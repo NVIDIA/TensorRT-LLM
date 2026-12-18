@@ -75,11 +75,14 @@ DLManagedTensor._fields_ = [
 ]
 
 
-# A no-op deleter that doesn't perform any operation
+# DLManagedTensor structs stay alive until the consumer calls their deleter (torch may do so after
+# the Python owner of the struct is gone).
+_live_managed_tensors = {}
+
+
 @CFUNCTYPE(None, POINTER(DLManagedTensor))
-def no_op_deleter(dmt_ptr):
-    # You can also call cudaFree here if you want to free memory when the tensor's lifecycle ends
-    pass
+def _release_managed_tensor(dmt_ptr):
+    _live_managed_tensors.pop(ctypes.cast(dmt_ptr, c_void_p).value, None)
 
 
 # Wrapper class to prevent Python garbage collection of DLPack-related objects
@@ -158,11 +161,16 @@ def create_dlpack_capsule(ptr, segment_size, segment_stride, num_segments, torch
     dltensor.shape = ctypes.cast(shape_array, POINTER(c_int64))
     dltensor.strides = ctypes.cast(stride_array, POINTER(c_int64))
     dltensor.byte_offset = 0
-    # Construct DLManagedTensor and set deleter to no-op (you can also call cudaFree here)
+    # Construct DLManagedTensor; its deleter only releases the struct (the memory is not freed)
     managed_tensor = DLManagedTensor()
     managed_tensor.dl_tensor = dltensor
     managed_tensor.manager_ctx = None
-    managed_tensor.deleter = no_op_deleter
+    managed_tensor.deleter = _release_managed_tensor
+    _live_managed_tensors[ctypes.addressof(managed_tensor)] = (
+        managed_tensor,
+        shape_array,
+        stride_array,
+    )
     # Note: Must ensure that shape_array and managed_tensor are not garbage collected by Python,
     # A simple way is to attach them to the capsule object.
     # Call PyCapsule_New to create capsule

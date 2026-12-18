@@ -94,7 +94,10 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from . import unpool_gather_boundary as _f1
-from .projection_inbox import HAS_CUTE_DSL, MAX_ROWS, WIDE_MAX_ROWS, WORLDS
+from .projection_inbox import HAS_CUTE_DSL, MAX_ROWS, WIDE_MAX_ROWS
+
+#: Group sizes of a direct unpool transport: the gather boundary's (TP4, TP8, TP16).
+WORLDS = _f1.UNPOOL_WORLDS
 
 #: Width of the residual stream; one rank's unpool slice is ``local_columns(TP)`` of it.
 HIDDEN = _f1.HIDDEN
@@ -118,7 +121,7 @@ def workspace_bytes(max_rows: int = MAX_ROWS) -> int:
 
 
 def check_layout(world: int, max_rows: int) -> None:
-    """Raise unless ``(world, max_rows)`` is a served layout: 8 or 32 rows at TP4 or TP8.
+    """Raise unless ``(world, max_rows)`` is a served layout: 8 rows at TP4, TP8 or TP16, or 32 rows.
 
     unpool-fuse: the 32-row layout at TP8 (``sm107_defaults.SM103_TEP8_UNPOOL_DIRECT_WIDE_ENV``). Its kernel is
     the TP8 wide gather boundary's (four CTAs a row, each spanning two peers' slices, every thread
@@ -626,7 +629,7 @@ class UnpoolDirectWorkspace:
 
         if mapping.tp_size not in WORLDS or mapping.enable_attention_dp or mapping.cp_size != 1:
             raise ValueError(
-                "the direct unpool transport needs TP4 or TP8 without attention DP or CP"
+                "the direct unpool transport needs TP4, TP8 or TP16 without attention DP or CP"
             )
         check_layout(int(mapping.tp_size), int(max_rows))
         self.rank = mapping.tp_rank

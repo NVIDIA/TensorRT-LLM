@@ -910,7 +910,8 @@ def install_python_dependencies(llm_src):
         shell=True,
         check=True)
     subprocess.run(
-        "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple "
+        "pip3 install --extra-index-url "
+        "https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple "
         "--ignore-installed trt-test-db==1.8.5+bc6df7",
         shell=True,
         check=True)

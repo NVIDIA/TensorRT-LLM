@@ -186,6 +186,7 @@ def _resp_self(dist, group_tp):
     fake.responses = {}
     fake.result_wait_queues = {}
     fake._maybe_record_hang_diagnostic_phase = lambda *a, **k: None
+    fake._publish_responses = lambda responses: PyExecutor._publish_responses(fake, responses)
     return fake
 
 

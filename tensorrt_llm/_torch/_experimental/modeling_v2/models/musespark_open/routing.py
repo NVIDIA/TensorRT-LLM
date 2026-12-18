@@ -6,9 +6,11 @@
 ``route`` is one forward-reading decision on three facts: the GPU, the model
 and the parallel layout. Two layouts have a target: TEP (``_tep``), and, on sm107,
 four pipeline stages of one rank each (``_pp_ctx``), which serves a context server.
-When the facts fit neither, ``route`` raises ``NoTarget`` stating every fact it
-read. In ``auto`` the engine then uses the built-in MuseSparkOpen implementation;
-in ``require`` it raises that error.
+On sm103 two more have one: attention data-parallel over 8, 4, 16 or 32 ranks with the
+experts EP over the same ranks (``_dep`` over ``_DEP_SIZES``: the ``..._sm_107__dep8`` target),
+and the TP1 context instance of a DWDP group (``_dwdp``). When the facts fit none,
+``route`` raises ``NoTarget`` stating every fact it read. In ``auto`` the engine then uses
+the built-in MuseSparkOpen implementation; in ``require`` it raises that error.
 
 A third layout has an opt-in target on sm107: attention data-parallel over 4, 8 or 16
 ranks with the experts expert-parallel over the same ranks (``_dep``), routed to
@@ -24,9 +26,11 @@ flat ``MuseSparkOpenConfig`` and writes ``MuseSparkOpenOmniForCausalLM`` as its
 architecture, so ``_router_index`` keys on that name and every criterion below is
 read off the flat config.
 
-There is one target per GPU architecture: ``muse_spark_open_816b_a42b_nvfp4__sm_103__tep``
+There is one TEP target per GPU architecture: ``muse_spark_open_816b_a42b_nvfp4__sm_103__tep``
 on sm103 and ``muse_spark_open_816b_a42b_nvfp4__sm_107__tep`` on sm107. They share no
-code. Each claims every tensor-parallel size of its layout. Which fast paths a
+code. Each claims every tensor-parallel size of its layout. The DEP target
+``muse_spark_open_816b_a42b_nvfp4__sm_107__dep8`` (one target, its compositions per size and per
+architecture) claims attention DP over ``_DEP_SIZES`` ranks on sm103. Which fast paths a
 deployment runs is the target's own decision at construction
 (``dispatch.compose``): the composition of its tensor-parallel size when the GPU
 topology and the speculative decoding mode are the ones the compositions are
@@ -70,6 +74,10 @@ from ..._router_index import NoTarget
 # (its ``dispatch.SM107_FUSED_KERNELS``).
 _SM103 = (10, 3)
 _SM107 = (10, 7)
+#: The attention-DP sizes the DEP target claims: eight ranks (``modeling.TARGET_PATHS``), four ranks
+#: (``modeling.TARGET_PATHS_DEP4``), sixteen ranks (``modeling.TARGET_PATHS_DEP16``) and thirty-two ranks
+#: (``modeling.TARGET_PATHS_DEP32``).
+_DEP_SIZES = (8, 4, 16, 32)
 
 # The checkpoint's config shape, read off the flat config; see the gpt_oss routing
 # module for what shape-sniffing does and does not pin. The attention fields fix
@@ -110,32 +118,40 @@ def _tep(m: Any) -> bool:
     )
 
 
-#: GB300 TEP8 F11 (``muse_spark_open_816b_a42b_nvfp4__sm_103__tep8``): opt-in, the same switch the served GB300
-#: TEP8 images read (``sm107_defaults.SM103_TEP8_F11_ENV`` there).
+#: GB300 TEP8 F11 (``muse_spark_open_816b_a42b_nvfp4__sm_103__tep8``): opt-in. Unset, sm103 TEP serves the
+#: ``muse_spark_open_816b_a42b_nvfp4__sm_103__tep`` target as before.
 _SM103_TEP8_F11_ENV = "MUSESPARK_OPEN_SM103_TEP8_F11"
 
 
+#: sm103 TEP16 through the F11 target, opt-in on top of the F11 switch (off by default).
+_SM103_TEP16_ENV = "MUSESPARK_OPEN_SM103_TEP16"
+
+
 def _sm103_tep8_f11(m: Any) -> bool:
-    """sm103 TEP8 under ``MUSESPARK_OPEN_SM103_TEP8_F11=1``: the GB300 F11 target (the TEP8 levers,
-    their ``MUSESPARK_OPEN_SM103_TEP8_*`` / ``MUSESPARK_OPEN_TEP8_*`` switches read as they were served).
-    Unset: the sm103 TEP target as upstream."""
+    """sm103 TEP8 under ``MUSESPARK_OPEN_SM103_TEP8_F11=1``: the GB300 F11 target, its
+    ``MUSESPARK_OPEN_SM103_TEP8_*`` / ``MUSESPARK_OPEN_TEP8_*`` switches read as the target reads them.
+    Also sm103 TEP16 under ``MUSESPARK_OPEN_SM103_TEP16=1`` (its composition is ``TARGET_PATHS[(103, 16)]``)."""
     import os
 
-    return int(m.tp_size) == 8 and os.environ.get(_SM103_TEP8_F11_ENV, "") == "1"
+    if os.environ.get(_SM103_TEP8_F11_ENV, "") != "1":
+        return False
+    tp = int(m.tp_size)
+    return tp == 8 or (tp == 16 and os.environ.get(_SM103_TEP16_ENV, "") == "1")
 
 
 def apply_deployment_defaults(
     pretrained_config: Any, mapping: Any, compute_capability: Tuple[int, int], facts: Any
 ) -> None:
     """Before ``route``: the kernel switches this deployment runs unless its environment sets them
-    (``deployment_defaults``). For the configurations ``route`` serves: TEP on sm103, and TEP or the
-    four-stage PP context server on sm107."""
+    (``deployment_defaults``). For the configurations ``route`` serves: on sm103 TEP, the DWDP context
+    server and the attention-DP generation server; on sm107 TEP and the four-stage PP context server."""
     shape = tuple(getattr(pretrained_config, name, None) for name in _SHAPE_FIELDS)
     if shape != _SHAPE:
         return
     cc = tuple(compute_capability)
     if not (
-        (cc == _SM103 and _tep(mapping)) or (cc == _SM107 and (_tep(mapping) or _pp_ctx(mapping)))
+        (cc == _SM103 and (_tep(mapping) or _dwdp(mapping) or _dep(mapping, _DEP_SIZES)))
+        or (cc == _SM107 and (_tep(mapping) or _pp_ctx(mapping)))
     ):
         return
     from . import deployment_defaults
@@ -170,10 +186,10 @@ DEP_TARGET_ENV = "MUSESPARK_OPEN_DEP_TARGET"
 _DEP_RANKS = (4, 8, 16)
 
 
-def _dep(m: Any) -> bool:
+def _dep(m: Any, sizes: Tuple[int, ...] = _DEP_RANKS) -> bool:
     """Attention data-parallel over 4, 8 or 16 ranks (every rank runs all heads on its own
     requests) with the experts expert-parallel over the same ranks, one expert slot window
-    per rank.
+    per rank. The sm103 DEP target passes its own ``sizes`` (``_DEP_SIZES``).
 
     As with ``_tep``, the split decides which weights each rank loads and into which shapes
     (every rank holds the whole attention and its window of expert slots), so it selects a
@@ -182,7 +198,7 @@ def _dep(m: Any) -> bool:
     """
     return (
         m.world_size == m.tp_size
-        and m.tp_size in _DEP_RANKS
+        and m.tp_size in sizes
         and m.moe_ep_size == m.tp_size
         and m.moe_tp_size == 1
         and m.pp_size == 1
@@ -198,6 +214,25 @@ def _dep_routed() -> bool:
     did before the target existed.
     """
     return os.environ.get(DEP_TARGET_ENV, "").strip() == "1"
+
+
+def _dwdp(m: Any) -> bool:
+    """One TP1 context instance of a DWDP group: all heads and, after the DWDP pull, all experts on one GPU.
+
+    The same per-rank attention as attention DP, with no expert parallelism: DWDP pulls the peers' experts
+    instead of dispatching tokens. It selects the DWDP target (``muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp``), checked before
+    ``_tep``, which a TP1 mapping also satisfies.
+    """
+    return (
+        m.world_size == 1
+        and m.tp_size == 1
+        and m.moe_ep_size == 1
+        and m.moe_tp_size == 1
+        and m.pp_size == 1
+        and m.cp_size == 1
+        and not m.enable_attention_dp
+        and int(getattr(m, "dwdp_size", 1) or 1) > 1
+    )
 
 
 def route(
@@ -242,6 +277,25 @@ def route(
 
     # Muse-Spark-Open-816B-A42B on sm103 or sm107, tensor-parallel attention and
     # expert-parallel MoE over the same ranks.
+    # Muse-Spark-Open-816B-A42B on sm103, data-parallel attention over eight, four, sixteen or
+    # thirty-two ranks and expert-parallel MoE over the same ranks (disjoint from _tep: attention DP).
+    if model and capability == _SM103 and _dep(mapping, _DEP_SIZES):
+        # fmt: off
+        # isort: off
+        from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
+        # isort: on
+        # fmt: on
+        return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
+
+    # A DWDP TP1 context instance on sm103: the DWDP target.
+    if model and capability == _SM103 and _dwdp(mapping):
+        # fmt: off
+        # isort: off
+        from .muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Dwdp
+        # isort: on
+        # fmt: on
+        return ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Dwdp
+
     served = model and _tep(mapping)
     if not served:
         raise NoTarget(
@@ -251,9 +305,10 @@ def route(
             f"moe_tp={mapping.moe_tp_size} attention_dp={mapping.enable_attention_dp}; the "
             "musespark_open targets are Muse-Spark-Open-816B-A42B on sm103 and on sm107, "
             "attention tensor-parallel and the experts expert-parallel over the same ranks at "
-            "any size (moe_tp 1, pp 1, cp 1, no attention DP), and on sm107 four pipeline "
+            "any size (moe_tp 1, pp 1, cp 1, no attention DP), on sm107 four pipeline "
             "stages of one rank each (world 4 = pp 4, tp 1, moe_ep 1, moe_tp 1, cp 1, no "
-            "attention DP)"
+            "attention DP), and on sm103 attention DP over 8, 4, 16 or 32 ranks (the experts EP "
+            "over the same ranks, moe_tp 1, pp 1, cp 1) or a DWDP TP1 context instance"
         )
 
     # One line per target, and at this depth, on purpose: the claims suite reads the

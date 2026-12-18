@@ -57,8 +57,11 @@ WARPS = THREADS // 32
 MAX_RANKS = 16
 SENTINEL = 0x80000000
 BUFFERS = 2
-#: Tokens per launch (grid tokens x 8 CTAs, resident at once on every rank).
-MAX_TOKENS = 256  # (TP16: 384)
+#: Tokens per launch (grid tokens x 8 CTAs, resident at once on every rank): 512 (33..64 requests at K = 7).
+#: The token-loop build's CMAX clusters finalize up to 4 tokens each. A token's arithmetic and its cluster
+#: (``token % clusters``) do not depend on MAX_TOKENS; only the slot addresses and the counter step do, so
+#: 257..512-token calls run one launch instead of the flat transport's evenly split calls.
+MAX_TOKENS = 512
 #: The token-loop build (``FinalizeTP16LoopKernel``): at most CMAX clusters (CMAX x 8 CTAs resident at once on a
 #: GPU), each finalizing up to NMAX tokens (cluster c: tokens c, c + C, c + 2C, ...).
 CMAX = 128

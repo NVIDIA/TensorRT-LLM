@@ -1,0 +1,36 @@
+# System: GB300 NVL72 (4 GPUs and 2 Graces per node, 4 NICs). Owns the link rates and per-byte costs (PathConfig) and
+# the host-memory switches. The rates are measured on these nodes: no probe
+# measures them at start-up, so they are the evidence below. What a probe or the hello reports (HBM and DRAM per NUMA
+# node, the NIC rails, the NVLink fabric domain) is not repeated here.
+
+[facts]
+nvlink_peer_read = { value = 829, unit = "GB/s", source = "copy engine, 1-8 MiB pieces in one batched call" }
+nvlink_peer_read_per_call = { value = 315, unit = "GB/s", source = "one copy call per 2 MiB piece (~4 us fixed cost each)" }
+c2c = { value = "194 out / 212 in", unit = "GB/s", source = "GPU <-> its own Grace" }
+nic = { value = "55.5 put / 42.9 get", unit = "GB/s per NIC", source = "4 per node, rails 0-1 on NUMA 0, 2-3 on NUMA 1; one transfer uses one NIC" }
+mappings_per_node = { value = 524288, source = "live VMM mappings, shared by every process; cudaMalloc fails at the limit" }
+watermark_boost = { value = "on", source = "a pinned host arena raises its NUMA node's watermark boost to the maximum" }
+gen_land_slowdown = { value = "0.023-0.030 over C2C, 0.045-0.066 over one NIC rail", unit = "% decode step per GB/s landed", source = "copies into a decoding GPU while it decodes, on two clusters of these nodes; a 1 % budget is 33 GB/s over the copy engines and 15 GB/s over the NIC on both (TRTLLM_ATRIUM_GEN_LAND_GBPS)" }
+
+[set.path]
+c2c_out = 194e9
+c2c_in = 212e9
+nvl_read = 815e9
+nvl_write = 770e9
+fabric_host_read = 211e9
+fabric_host_write = 193e9
+graces_per_node = 2
+nic = 55e9
+nics_per_node = 4
+nic_gpu_read = 43e9
+
+[set.ctx.rank]
+TRTLLM_ATRIUM_HOST_UNIFIED = 1
+TRTLLM_ATRIUM_HOST_UNBOOST = 1
+
+[set.gen.rank]
+TRTLLM_ATRIUM_HOST_UNIFIED = 1
+TRTLLM_ATRIUM_HOST_UNBOOST = 1
+# (a deployment sets it: the code's default 0 is unpaced, a landing's rung posts all its slices at once; the
+# landing's expected time, its deadline at the engine, follows it; gen_land_slowdown in [facts])
+TRTLLM_ATRIUM_GEN_LAND_GBPS = "33,15"

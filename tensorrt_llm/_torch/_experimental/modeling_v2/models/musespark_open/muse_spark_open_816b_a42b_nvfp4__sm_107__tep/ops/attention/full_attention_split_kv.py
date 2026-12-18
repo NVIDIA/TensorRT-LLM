@@ -243,7 +243,8 @@ def _compiled_kernel(
     ``rescale_cols`` builds on many rescales (in the op's build and in the fold build).
     ``fold = (eps, q_scale, permuted)``
     builds ``full_attention_prep_fold``'s kernel (``FullAttnSplitKvFoldKernel``: the raw projection, the
-    prep's norm and the step's K/V append inside), without the pre-wait prefetch;
+    prep's norm and the step's K/V append inside), with the pre-wait prefetch only when
+    ``prefetch`` is set (``full_attention_prep_fold.FOLD_PREFETCH``);
     ``app_wait=False`` (its loader does not wait for the append) is that op's tests' negative
     control. ``min_pages`` other than ``MIN_PAGES`` (fewer pages per split, so that the step's
     two pages can sit in two CTAs) exists for that op's tests too; the ops build neither.
@@ -286,10 +287,11 @@ def _compiled_kernel(
     else:
         # The fold build of 2..4 sequences (``full_attention_prep_fold_multi``) stages pages like
         # the multi-sequence build; one sequence is the stock fold build.
-        assert not prefetch and k_tile and p_split, (prefetch, k_tile, p_split)
+        assert k_tile and p_split, (k_tile, p_split)
         eps, q_scale, permuted = fold
         kernel = fk.FullAttnSplitKvFoldKernel(
             enable_pdl=enable_pdl,
+            prefetch=prefetch,
             eps=eps,
             q_scale=q_scale,
             permuted=permuted,

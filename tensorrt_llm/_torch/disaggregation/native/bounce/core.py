@@ -568,6 +568,9 @@ class BounceTransport(ABC):
     def record_failure(self, rid_slice, peer_rank) -> None:
         """Handle a writer's failure; free the region once all writers reported."""
 
+    def note_jit_send(self, event: str, value: float = 0.0) -> None:
+        """Sender-side just-in-time grant events for the periodic counter line (no-op here)."""
+
     @abstractmethod
     def close(self) -> None:
         """Stop the scatter worker, deregister memory, free the arenas."""

@@ -16,6 +16,7 @@
  */
 
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/utils/hotCheck.h"
 
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
@@ -121,12 +122,12 @@ Slot SlotAllocator::takeFreeSlot()
     Slot slot;
     if (mNumReadyRecycledSlots > 0)
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but deque is empty");
+        KVCM2_HOT_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but deque is empty");
         slot = std::move(mRecycledSlots.front());
         mRecycledSlots.pop_front();
-        TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "ready recycled slot has no valid id");
+        KVCM2_HOT_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "ready recycled slot has no valid id");
         --mNumReadyRecycledSlots;
-        TLLM_CHECK_DEBUG_WITH_INFO(slot.readyEvent.isClosed(), "ready recycled slot has non-null event");
+        KVCM2_HOT_CHECK_DEBUG_WITH_INFO(slot.readyEvent.isClosed(), "ready recycled slot has non-null event");
     }
     else if (mNumActiveSlots < std::min(mCapacity, mTargetCapacity))
     {
@@ -136,7 +137,7 @@ Slot SlotAllocator::takeFreeSlot()
     {
         slot = std::move(mRecycledSlots.front());
         mRecycledSlots.pop_front();
-        TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "non-ready recycled slot has no valid id");
+        KVCM2_HOT_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "non-ready recycled slot has no valid id");
     }
     mOccupiedMask.set(toSizeT(slot.slotId()));
     return slot;
@@ -198,7 +199,7 @@ void SlotAllocator::release(Slot slot)
     {
         scrubEvents();
     }
-    TLLM_CHECK_DEBUG(check());
+    KVCM2_HOT_CHECK_DEBUG(check());
 }
 
 void SlotAllocator::expand(SlotCount newNumSlots)

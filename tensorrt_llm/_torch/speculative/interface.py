@@ -50,10 +50,30 @@ from ..pyexecutor.sampler import penalties as penalty_ops
 from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import greedy_search_sampling_batch
+from . import rs_guard, rs_slot_chain
 from .block_verification import block_verification_enabled, verify_drafts
 from .compact_draft_probs import (CompactDraftProbs, DeferredDraftProbs,
                                   compact_draft_probs_requested,
                                   compact_store_refusal, private_verify_scratch)
+from .rs_fused import chain as rs_chain_split
+from .rs_fused import path_sample as rs_path_sample
+from .rs_fused import probs as rs_fused_probs
+
+#: TRTLLM_SPEC_PAD_ONEHOT_ASYNC (default on; 0 turns it off): ``write_padding_onehot_draft_probs`` uploads the padding requests' slot
+#: ids pinned and non-blocking. The plain ``torch.tensor(list, device=cuda)`` is a pageable copy, which PyTorch follows
+#: with a synchronization of the current stream: the host waits for the forward step already queued there, inside the
+#: next step's input preparation, so the GPU then idles while the host finishes that preparation. It runs for every
+#: generation request that enters a step with no draft tokens (each first step of a gen-only benchmark request; the
+#: dynamic draft-length toggle). The rows are written with index_fill_ over basic-slice views (an advanced-index
+#: assignment with device ids synchronizes too). Same rows written with the same values in the same stream order.
+_PAD_ONEHOT_ASYNC = os.environ.get("TRTLLM_SPEC_PAD_ONEHOT_ASYNC", "1") == "1"
+#: TRTLLM_SPEC_PAD_ONEHOT_CHECK=N (default 0, needs TRTLLM_SPEC_PAD_ONEHOT_ASYNC=1): the first N calls per
+#: process that write rows also read the written rows back (a synchronizing read, N calls only) and compare them bit for
+#: bit with the rows the synchronous path writes (0.0, and 1.0 at draft-vocab id 0); one summary line after the N-th.
+_PAD_ONEHOT_CHECK = int(
+    os.environ.get("TRTLLM_SPEC_PAD_ONEHOT_CHECK", "0") or "0")
+_PAD_ONEHOT_CHECK_STATS = [0, 0,
+                           0]  # calls checked, rows checked, rows not equal
 
 
 @triton.jit
@@ -1067,6 +1087,20 @@ class SpecMetadata:
             self.batch_slot_ids = torch.empty((self.max_num_requests, ),
                                               dtype=torch.long,
                                               device='cuda')
+        # RS NaN guard counters + one latch per slot row (eager: never inside a capture).
+        if self.draft_probs is not None:
+            rs_guard.ensure_state(self.draft_probs.device,
+                                  self.draft_probs.shape[0])
+            if rs_slot_chain.enabled():
+                # Build the in-place rejection kernel here (eager), never
+                # inside a CUDA-graph capture.
+                rs_slot_chain.prepare()
+                if rs_chain_split.enabled():
+                    rs_chain_split.prepare(self.draft_probs.device)
+            if rs_fused_probs.enabled():
+                rs_fused_probs.prepare(self.draft_probs.device)
+            if rs_path_sample.enabled():
+                rs_path_sample.prepare(self.draft_probs.device)
         # full_draft_probs (d2t-expanded) is read only when draft and target
         # vocabularies differ; skip it otherwise. Zero-filled once.
         if (self.full_draft_probs is None and self.vocab_size > 0
@@ -1269,6 +1303,23 @@ class SpecMetadata:
                              dtype=torch.long,
                              device=compact.device), draft_len, onehot_vocab)
             return
+        if _PAD_ONEHOT_ASYNC:
+            # Pinned and stream-ordered, as the penalty slots above (a pageable
+            # upload waits for the queued forward step first), and index_fill_
+            # over basic-slice views, as write_context_onehot_draft_probs (an
+            # advanced-index assignment with device ids also synchronizes).
+            slots = torch.tensor(padding_slot_ids,
+                                 dtype=torch.long,
+                                 pin_memory=prefer_pinned()).to(
+                                     self.draft_probs.device, non_blocking=True)
+            self.draft_probs[:, :draft_len, :onehot_vocab].index_fill_(
+                0, slots, 0.0)
+            self.draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
+            if (_PAD_ONEHOT_CHECK_STATS[0] < _PAD_ONEHOT_CHECK
+                    and not torch.cuda.is_current_stream_capturing()):
+                self._check_padding_onehot_rows(padding_slot_ids, draft_len,
+                                                onehot_vocab)
+            return
         if _DEVICE_ONEHOT_SCALARS:
             logger.info_once(
                 "Speculative decoding: padding-slot one-hot draft-prob rows "
@@ -1301,6 +1352,36 @@ class SpecMetadata:
         self.draft_probs[:, :draft_len, :onehot_vocab].index_fill_(
             0, slots, 0.0)
         self.draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
+
+    def _check_padding_onehot_rows(self, padding_slot_ids, draft_len,
+                                   onehot_vocab):
+        """``TRTLLM_SPEC_PAD_ONEHOT_CHECK``: the rows the async path wrote, read back after the writes (stream-ordered)
+        through an index built from the host list (not the async-uploaded one), against the synchronous path's values.
+        Never raises: a failure of the check itself is logged and ends it."""
+        try:
+            idx = torch.tensor(padding_slot_ids,
+                               dtype=torch.long,
+                               device=self.draft_probs.device)
+            got = self.draft_probs.index_select(
+                0, idx)[:, :draft_len, :onehot_vocab].contiguous()
+            want = torch.zeros_like(got)
+            want[:, :, 0] = 1.0
+            # bit patterns, row by row (0.0 vs -0.0 and NaN payloads count as different)
+            bad = int(
+                (got.view(torch.uint8)
+                 != want.view(torch.uint8)).flatten(1).any(dim=1).sum().item())
+            st = _PAD_ONEHOT_CHECK_STATS
+            st[0] += 1
+            st[1] += len(padding_slot_ids)
+            st[2] += bad
+            if bad or st[0] == _PAD_ONEHOT_CHECK:
+                logger.info(
+                    f"pad-onehot check (TRTLLM_SPEC_PAD_ONEHOT_ASYNC): {st[0]} calls, {st[1]} rows, "
+                    f"{st[2]} rows not bitwise equal to the synchronous path's (draft_len {draft_len}, "
+                    f"width {onehot_vocab}, dtype {self.draft_probs.dtype})")
+        except Exception as e:  # noqa: BLE001 - a check never fails the step
+            logger.warning(f"pad-onehot check failed, stopped: {e!r}")
+            _PAD_ONEHOT_CHECK_STATS[0] = _PAD_ONEHOT_CHECK
 
     def dp_num_tokens(self) -> int:
         """Return the attention-DP token count for the current batch.
@@ -1600,6 +1681,9 @@ class SpecMetadata:
         if (self.use_rejection_sampling
                 or self.enable_penalty) and self.batch_slot_ids is not None:
             self._upload_batch_slot_ids(per_request_slot_ids)
+            if self.use_rejection_sampling:
+                rs_guard.note_slots(requests, per_request_slot_ids,
+                                    self.dummy_slot_row)
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
         # logits before sampling, so an all-greedy batch is penalized too (its argmax
@@ -2360,6 +2444,14 @@ class SpecWorkerBase(nn.Module, ABC):
                     # the target probabilities exist (DeferredDraftProbs).
                     draft_probs = DeferredDraftProbs(compact, gen_slot_ids,
                                                      draft_len, stored_vocab)
+                elif rs_slot_chain.usable(spec_metadata.draft_probs,
+                                          gen_slot_ids, draft_len, stored_vocab,
+                                          logits.shape[-1],
+                                          spec_metadata.is_ragged_verify):
+                    # TRTLLM_RS_SLOT_CHAIN=1: the rejection kernel reads the
+                    # slot rows in place (no gather; bitwise the stock path).
+                    draft_probs = rs_slot_chain.SlotRows(
+                        spec_metadata.draft_probs, gen_slot_ids, draft_len)
                 else:
                     draft_probs = spec_metadata.draft_probs[
                         gen_slot_ids, :draft_len, :stored_vocab]
@@ -2565,11 +2657,39 @@ class SpecWorkerBase(nn.Module, ABC):
         Returns:
             ``logits`` with the padding requests' rows zeroed.
         """
+        is_padding = SpecWorkerBase._padding_row_mask(logits, spec_metadata,
+                                                      num_contexts, batch_size,
+                                                      rows_per_request,
+                                                      packed_verify)
+        if is_padding is None:
+            return logits
+        if inplace:
+            _zero_masked_rows_(logits, is_padding)
+            return logits
+        return logits.masked_fill(is_padding.unsqueeze(-1), 0.0)
+
+    def _stock_methods(self, *names: str) -> bool:
+        """Whether the named methods are SpecWorkerBase's own on this worker (neither overridden
+        nor patched): the fused rejection-sampling kernels (rs_fused) reproduce exactly those."""
+        for name in names:
+            got = getattr(self, name)
+            if getattr(got, "__func__",
+                       got) is not getattr(SpecWorkerBase, name):
+                return False
+        return True
+
+    @staticmethod
+    def _padding_row_mask(logits: torch.Tensor, spec_metadata,
+                          num_contexts: int, batch_size: int,
+                          rows_per_request: int,
+                          packed_verify: bool) -> Optional[torch.Tensor]:
+        """The ``[rows]`` bool mask of ``logits`` rows that ``_zero_padding_rows``
+        zeroes, or None where it is a no-op."""
         slot_ids = getattr(spec_metadata, "batch_slot_ids", None)
         dummy_slot_row = getattr(spec_metadata, "dummy_slot_row", 0)
         num_gens = batch_size - num_contexts
         if slot_ids is None or dummy_slot_row <= 0 or num_gens <= 0:
-            return logits
+            return None
         is_padding = slot_ids[num_contexts:batch_size] == dummy_slot_row
         if packed_verify and spec_metadata.is_ragged_verify:
             lens = spec_metadata.verify_lens
@@ -2581,13 +2701,10 @@ class SpecWorkerBase(nn.Module, ABC):
                                                  lens.to(torch.long),
                                                  output_size=logits.shape[0])
         elif logits.shape[0] != num_gens * rows_per_request:
-            return logits
+            return None
         elif rows_per_request > 1:
             is_padding = is_padding.repeat_interleave(rows_per_request)
-        if inplace:
-            _zero_masked_rows_(logits, is_padding)
-            return logits
-        return logits.masked_fill(is_padding.unsqueeze(-1), 0.0)
+        return is_padding
 
     def advanced_sample_draft(self,
                               logits: torch.Tensor,
@@ -2787,7 +2904,16 @@ class SpecWorkerBase(nn.Module, ABC):
         Per-token sampling-parameter tensors (`temperatures / top_ks / top_ps / min_ps`)
         are laid out as `[ctx (1 each), gen (draft_len+1 each)]`, matching the
         logits layout, so slicing is symmetric for both subsets.
+
+        A worker may define ``_sparse_rejection_verify`` (same arguments): when it returns a
+        result, that is this method's result (the worker verified the step itself).
         """
+        sparse_verify = getattr(self, "_sparse_rejection_verify", None)
+        if sparse_verify is not None:
+            result = sparse_verify(logits, draft_tokens, draft_probs,
+                                   num_contexts, batch_size, spec_metadata)
+            if result is not None:
+                return result
         device = logits.device
         vocab_size = logits.shape[-1]
         num_gens = batch_size - num_contexts
@@ -2823,24 +2949,52 @@ class SpecWorkerBase(nn.Module, ABC):
             gen_end = num_contexts + num_gen_logits
 
             temperatures = spec_metadata.temperatures[gen_start:gen_end]
-            # Only the CUDA-graph padding requests' rows change, and no request
-            # reads those rows of the step's logits.
-            gen_logits = self._zero_padding_rows(gen_logits,
-                                                 spec_metadata,
-                                                 num_contexts,
-                                                 batch_size,
-                                                 runtime_draft_len + 1,
-                                                 packed_verify=True,
-                                                 inplace=True)
-            # The target distribution the acceptance test divides by. It must be
-            # filtered exactly as the draft probs were (see advanced_sample_draft),
-            # which is why both use the same backend selection on the same mode --
-            # a mismatch here corrupts acceptance silently rather than raising.
-            target_probs_flat = self._compute_probs_from_logits(
-                spec_metadata.advanced_sampling_mode, gen_logits, temperatures,
-                spec_metadata.top_ks[gen_start:gen_end],
-                spec_metadata.top_ps[gen_start:gen_end],
-                spec_metadata.min_ps[gen_start:gen_end])
+            # TRTLLM_RS_FUSED_PROBS=1: the padding rows' zeroing, the target
+            # distribution and the NaN guard's sanitizer in one launch, bit for
+            # bit the three below (rs_fused/probs.py); rs_row_bad is its flags.
+            fused_rows_bad = None
+            fused = (not is_ragged
+                     and spec_metadata.advanced_sampling_mode.is_fused
+                     and rs_fused_probs.usable(gen_logits)
+                     and runtime_draft_len >= 1 and self._stock_methods(
+                         "_zero_padding_rows", "_compute_probs_from_logits"))
+            if fused:
+                full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+                pad_rows = self._padding_row_mask(gen_logits,
+                                                  spec_metadata,
+                                                  num_contexts,
+                                                  batch_size,
+                                                  runtime_draft_len + 1,
+                                                  packed_verify=True)
+                target_probs_flat, fused_rows_bad = rs_fused_probs.fused_probs(
+                    gen_logits,
+                    temperatures,
+                    spec_metadata.top_ks[gen_start:gen_end],
+                    spec_metadata.top_ps[gen_start:gen_end],
+                    spec_metadata.min_ps[gen_start:gen_end],
+                    pad_rows.contiguous() if pad_rows is not None else None,
+                    full_draft_tokens,
+                    sanitize=rs_guard.enabled())
+            else:
+                # Only the CUDA-graph padding requests' rows change, and no
+                # request reads those rows of the step's logits.
+                gen_logits = self._zero_padding_rows(gen_logits,
+                                                     spec_metadata,
+                                                     num_contexts,
+                                                     batch_size,
+                                                     runtime_draft_len + 1,
+                                                     packed_verify=True,
+                                                     inplace=True)
+                # The target distribution the acceptance test divides by. It
+                # must be filtered exactly as the draft probs were (see
+                # advanced_sample_draft), which is why both use the same backend
+                # selection on the same mode -- a mismatch here corrupts
+                # acceptance silently rather than raising.
+                target_probs_flat = self._compute_probs_from_logits(
+                    spec_metadata.advanced_sampling_mode, gen_logits,
+                    temperatures, spec_metadata.top_ks[gen_start:gen_end],
+                    spec_metadata.top_ps[gen_start:gen_end],
+                    spec_metadata.min_ps[gen_start:gen_end])
             if is_ragged:
                 from .ragged_helpers import (fill_padded_rows_onehot,
                                              scatter_ragged_to_padded)
@@ -2863,6 +3017,9 @@ class SpecWorkerBase(nn.Module, ABC):
                     private_verify_scratch(logits, target_probs_flat,
                                            target_probs))
 
+            if isinstance(draft_probs, rs_slot_chain.SlotRows) and (
+                    draft_probs.shape[-1] != vocab_size or is_ragged):
+                draft_probs = draft_probs.gather()
             draft_vocab_size = draft_probs.shape[-1]
             assert draft_probs.shape[0] == num_gens, (
                 f"draft_probs batch mismatch: {draft_probs.shape[0]} != "
@@ -2922,7 +3079,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 fill_padded_rows_onehot(full_draft_probs,
                                         verify_lens=draft_lens)
 
-            full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+            if not fused:
+                full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
 
             # One entry per gen request.
             seed, offset = self._rng_state_per_request(
@@ -2931,11 +3089,24 @@ class SpecWorkerBase(nn.Module, ABC):
                 batch_size,
                 slot=spec_metadata.rng_accept_slot)
 
+            # RS NaN guard (rs_guard; TRTLLM_RS_NAN_GUARD=0 turns it off): a
+            # target row with a non-finite value or no mass sends flashinfer's
+            # chain_speculative_sampling to an uninitialized shared-memory id.
+            # Such rows become a point mass on the position's draft token; any
+            # other row is not written (finite inputs: bitwise unchanged).
+            if fused:
+                rs_row_bad = fused_rows_bad
+            else:
+                target_probs, rs_row_bad = rs_guard.sanitize_target_probs(
+                    target_probs, full_draft_tokens)
+
             if block_verification_enabled() and not is_ragged:
                 # Joint (block) verification: lossless like the token-level
                 # rule below, and it accepts at least as many drafts. Batches
                 # above TRTLLM_SPEC_BLOCK_VERIFICATION_MAX_BATCH, and ragged
                 # (confidence-scheduled) windows, keep the token-level rule.
+                if isinstance(full_draft_probs, rs_slot_chain.SlotRows):
+                    full_draft_probs = full_draft_probs.gather()
                 gen_accepted, gen_num_accepted = verify_drafts(
                     full_draft_tokens,
                     full_draft_probs,
@@ -2946,6 +3117,29 @@ class SpecWorkerBase(nn.Module, ABC):
                     batch_slot_ids[num_contexts:batch_size],
                     dummy_slot=spec_metadata.dummy_slot_row,
                     token_level=rejection_sampling_one_model)
+            elif (isinstance(full_draft_probs, rs_slot_chain.SlotRows)
+                  and rs_chain_split.enabled()):
+                # TRTLLM_RS_CHAIN_SPLIT=<splits>: the slot chain with the
+                # vocabulary split over several CTAs per request (bit for bit).
+                gen_accepted, gen_num_accepted = (
+                    rs_chain_split.rejection_sampling_slots_split(
+                        full_draft_probs,
+                        full_draft_tokens,
+                        target_probs,
+                        deterministic=True,
+                        seed=seed,
+                        offset=offset,
+                    ))
+            elif isinstance(full_draft_probs, rs_slot_chain.SlotRows):
+                gen_accepted, gen_num_accepted = (
+                    rs_slot_chain.rejection_sampling_slots(
+                        full_draft_probs,
+                        full_draft_tokens,
+                        target_probs,
+                        deterministic=True,
+                        seed=seed,
+                        offset=offset,
+                    ))
             else:
                 gen_accepted, gen_num_accepted = rejection_sampling_one_model(
                     draft_probs=full_draft_probs,
@@ -2963,6 +3157,19 @@ class SpecWorkerBase(nn.Module, ABC):
                 # Slice bounds are Python ints (static at CUDA-graph capture time).
                 gen_accepted[:,
                              1:runtime_draft_len + 1].copy_(full_draft_tokens)
+
+            # Emitted ids outside [0, vocab) -> the position's draft token
+            # (only the uninitialized fallback emits them), and the counters.
+            rs_guard.guard_emitted_ids(
+                gen_accepted,
+                gen_num_accepted,
+                full_draft_tokens,
+                rs_row_bad,
+                spec_metadata.batch_slot_ids[num_contexts:batch_size]
+                if spec_metadata.batch_slot_ids is not None else None,
+                getattr(spec_metadata, "dummy_slot_row", 0),
+                vocab_size,
+                forced=self.force_num_accepted_tokens != 0.0)
 
             accepted_tokens[num_contexts:] = gen_accepted
             num_accepted_tokens[num_contexts:] = gen_num_accepted

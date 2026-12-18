@@ -57,6 +57,7 @@ from tensorrt_llm.logger import logger
 
 from ... import dispatch as _tp_agreement
 from ...ops.comm import pool_publish_fp4quant as _pool
+from ...ops.comm import pool_publish_fp4quant_fast as _pool_fast
 from ...ops.comm import projection_publish as _publish
 from ...sm107_defaults import env as _sm107_env
 from ..projection_gathers.gathers import MuseSparkOpenTepGatedResidual, MuseSparkOpenTepGatherMoE
@@ -98,6 +99,13 @@ WIDE = _sm107_env(WIDE_ENV, "").strip().lower()
 if WIDE not in ("", "0", "splitk", "splitk1", "cublas"):
     raise ValueError(f"{WIDE_ENV} must be splitk, splitk1 or cublas, got {WIDE!r}")
 WIDE = "" if WIDE == "0" else WIDE
+#: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL`` naming ``pool_fork`` (default off): the 65..``WIDE_MAX_ROWS``-row
+#: pool publications of ``WIDE=splitk`` with ``WIDE_ONE`` (one split-K launch, which reads only the weight before its
+#: dependency wait) also turn the preparation stream's fork from the post-attention hop into a programmatic edge, as the
+#: 33..64-row publications do under ``MUSESPARK_OPEN_TEP8_POOL_PROGRAMMATIC_FORK``. Launch timing only.
+POOL_FORK_WIDE = "pool_fork" in [
+    v.strip().lower() for v in (_sm107_env("MUSESPARK_OPEN_TEP8_ROUTE_TAIL", "") or "").split(",")
+]
 WIDE_MAX_ROWS_ENV = "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS"
 WIDE_MAX_ROWS = int(_sm107_env(WIDE_MAX_ROWS_ENV, "") or 128)
 if not 65 <= WIDE_MAX_ROWS <= MAX_ROWS:
@@ -462,6 +470,16 @@ class PublishedProjections:
                 f"{tuple(weight.shape)}); the cuBLAS producer is not certified here"
             )
         if self._wide and rows > _publish.SPLITK_MAX_ROWS:
+            if (
+                POOL_FORK_WIDE
+                and site == "pool"
+                and self._wide == "splitk"
+                and getattr(_publish, "WIDE_ONE", False)
+                and getattr(_publish, "TEP8_POOL_PROGRAMMATIC", False)
+                and _publish.wide_splitk_tactic(hidden_states.shape[1], weight.shape[0], rows)
+                is not None
+            ):
+                self._programmatic_pool_fork(moe, hidden_states, weight, slot, wide=True)
             if self._wide in ("splitk", "splitk1"):
                 chunked = (
                     _publish.publish_projection_chunked
@@ -491,7 +509,7 @@ class PublishedProjections:
         self._report(site, rows)
         return slot
 
-    def _programmatic_pool_fork(self, moe, hidden_states, weight, slot) -> None:
+    def _programmatic_pool_fork(self, moe, hidden_states, weight, slot, wide: bool = False) -> None:
         """While capturing, turn the preparation stream's fork edge from the post-attention hop into a programmatic
         edge, when the split-K producer (which waits on its prerequisite grid before reading) publishes this call."""
         stream = getattr(moe, "_prepare_stream", None)
@@ -505,7 +523,7 @@ class PublishedProjections:
         stream.fork_sources = None
         if torch.cuda.current_stream().cuda_stream != stream.cuda_stream:
             return
-        if _publish._splitk_tactic(hidden_states, weight, slot) is None:
+        if not wide and _publish._splitk_tactic(hidden_states, weight, slot) is None:
             return
         try:
             changed = _publish.programmatic_from(stream, sources)
@@ -535,9 +553,25 @@ class PublishedProjections:
                 "published but its pre-expert quantization no longer fits"
             )
         gain, global_scale = args
-        fp4, scale = _pool.pool_publish_rmsnorm_fp4quant(
-            self.pool, buffer, self._rows, gain, global_scale, moe.pre_expert_norm.variance_epsilon
-        )
+        if _pool_fast.ENABLED and self.pool.world == 8:
+            # MUSESPARK_OPEN_TEP8_POOL_QUANT_FAST=1: the same consumer four threads wide per row (same bits)
+            fp4, scale = _pool_fast.pool_publish_rmsnorm_fp4quant_fast(
+                self.pool,
+                buffer,
+                self._rows,
+                gain,
+                global_scale,
+                moe.pre_expert_norm.variance_epsilon,
+            )
+        else:
+            fp4, scale = _pool.pool_publish_rmsnorm_fp4quant(
+                self.pool,
+                buffer,
+                self._rows,
+                gain,
+                global_scale,
+                moe.pre_expert_norm.variance_epsilon,
+            )
         self._unconsumed -= 1
         return Fp4QuantizedTensor(fp4, scale, is_sf_swizzled=False)
 

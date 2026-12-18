@@ -167,6 +167,9 @@ SsmLayerConfig = _cpp.SsmLayerConfig
 StorageStatistics = _cpp.StorageStatistics
 SsmSnapshotIterationStatsDelta = _cpp.SsmSnapshotIterationStatsDelta
 SwaScratchReuseConfig = _cpp.SwaScratchReuseConfig
+# The SWA endpoint page-priority rule in C++ (create_kv_cache's custom_priority_callback); None with a
+# library built before it existed.
+SwaEndpointPriority = getattr(_cpp, "SwaEndpointPriority", None)
 UniqueToken = _cpp.UniqueToken
 _KVCache = _cpp._KVCache
 _cpp_introspection = getattr(_cpp, "_introspection", None)
@@ -286,6 +289,7 @@ __all__ = [
     "StreamingBlockStoredData",
     "StreamingEventSink",
     "StreamingEventStats",
+    "SwaEndpointPriority",
     "SwaScratchReuseConfig",
     "TokenId",
     "TokenIdExt",

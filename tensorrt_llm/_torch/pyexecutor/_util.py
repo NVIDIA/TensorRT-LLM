@@ -1146,6 +1146,16 @@ class KvCacheCreator:
             cache_transceiver_config=self._cache_transceiver_config)
         cls = self._validate_or_fallback_kv_cache_manager_v2(
             cls, model_config, kv_cache_config)
+        manager_class = runtime_hooks_of(getattr(model_engine, "model",
+                                                 None)).kv_cache_manager_class
+        if manager_class is not None:
+            chosen = manager_class(cls, kv_cache_config)
+            if not (isinstance(chosen, type) and issubclass(chosen, cls)):
+                raise TypeError(
+                    f"{type(model_engine.model).__name__}'s kv_cache_manager_class hook "
+                    f"returned {chosen!r}, not {cls.__name__} or a subclass of it"
+                )
+            cls = chosen
         if is_hybrid_linear(model_config.pretrained_config):
             logger.info_once(
                 f"Selected hybrid KV cache manager: {cls.__name__}",

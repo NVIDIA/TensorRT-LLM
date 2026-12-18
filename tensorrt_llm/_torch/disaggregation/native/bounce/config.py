@@ -74,7 +74,7 @@ _SEND_STREAM_MODES = (
 def send_stream_mode_from_env() -> int:
     """Read the send-stream creation mode from the env. Unset or empty is 0; any value other than
     0, 1 or 2 raises ValueError, because silently keeping the blocking stream would hide a typo in
-    the setting."""
+    a benchmark recipe."""
     raw = os.environ.get(_SEND_STREAM_NONBLOCKING_ENV)
     if raw is None or raw.strip() == "":
         return SEND_STREAM_BLOCKING
@@ -108,7 +108,7 @@ _DIRECTIONS = (DIRECTION_BOTH, DIRECTION_RECV, DIRECTION_SEND)
 
 def direction_from_env() -> str:
     """Read the region scope from the env. Unset or empty is "both"; any other value than "both",
-    "recv" or "send" raises ValueError, so a typo cannot silently change the regions."""
+    "recv" or "send" raises ValueError, so a recipe typo cannot silently change the regions."""
     raw = os.environ.get(_DIRECTION_ENV)
     if raw is None or raw.strip() == "":
         return DIRECTION_BOTH
@@ -134,7 +134,7 @@ DEFAULT_JIT_WAIT_MS = 1000
 
 def bounce_jit_from_env() -> bool:
     """Read the just-in-time grant switch. Unset or empty is off; any value other than 0 or 1
-    raises ValueError, so a typo cannot silently keep the dispatch-time reserve."""
+    raises ValueError, so a recipe typo cannot silently keep the dispatch-time reserve."""
     raw = os.environ.get(_JIT_ENV)
     if raw is None or raw.strip() == "":
         return False
@@ -199,6 +199,46 @@ def recv_scatter_tuned_from_env() -> bool:
     return value == "1"
 
 
+# Parking (sender side, default on): a flow whose grant ask is answered RETRY gives its worker
+# thread back. It is parked with its wait deadline and asked again every 2 ms between the other
+# flows the thread serves; later flows of the same (request, peer) wait behind it, so a peer's
+# slices keep their order. 0 restores the blocking loop (the thread sleeps between asks, and every
+# flow hashed to it waits).
+_JIT_PARK_ENV = "TRTLLM_KV_BOUNCE_JIT_PARK"
+# Receiver-side fairness (generation side): once a writer has been refused for this long (ms), a
+# grant that would leave no contiguous room for it is refused too, so a stream of small flows
+# cannot starve a large one (the grant is all-or-nothing on the writer's bytes). 0 turns it off.
+_JIT_FAIR_MS_ENV = "TRTLLM_KV_BOUNCE_JIT_FAIR_MS"
+DEFAULT_JIT_FAIR_MS = 50
+
+
+def bounce_jit_park_from_env() -> bool:
+    """Read the sender's parking switch. Unset or empty is on; any value other than 0 or 1 raises
+    ValueError."""
+    raw = os.environ.get(_JIT_PARK_ENV)
+    if raw is None or raw.strip() == "":
+        return True
+    value = raw.strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{_JIT_PARK_ENV}={raw!r} is not supported; expected 0 or 1")
+    return value == "1"
+
+
+def bounce_jit_fair_ms_from_env() -> int:
+    """Read the receiver's starvation threshold in ms. Unset or empty is the default; a value that
+    is not an integer of at least 0 raises ValueError."""
+    raw = os.environ.get(_JIT_FAIR_MS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_JIT_FAIR_MS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{_JIT_FAIR_MS_ENV}={raw!r} is not an integer") from None
+    if value < 0:
+        raise ValueError(f"{_JIT_FAIR_MS_ENV}={value} must be >= 0")
+    return value
+
+
 def _round_up(a: int, b: int) -> int:
     return (a + b - 1) // b * b
 
@@ -236,6 +276,33 @@ class FixedSizing(Sizing):
 
 # bounce takes at most this fraction of the free memory left after the cache pool
 _HEADROOM_FRACTION = 0.5
+# Opt-in override of that fraction (default 0.5 keeps today's clamp). The KV estimate is taken in a
+# profiling pass that already holds the bounce region at its configured size, so the final pass's
+# free memory includes that region plus the CUDA-graph / activation headroom the estimate reserved.
+# At 0.5 the final region can be clamped below the size the estimate charged, and the difference
+# is stranded (neither KV nor bounce). A larger fraction lets the final region keep the charged size;
+# pair it with a configured size the final pass can grant (kv_cache_bounce_size_mb).
+_HEADROOM_FRACTION_ENV = "TRTLLM_KV_BOUNCE_HEADROOM_FRACTION"
+_HEADROOM_FRACTION_MAX = 0.95
+
+
+def headroom_fraction_from_env() -> float:
+    """Read the free-memory fraction the bounce regions may take together. Unset or empty is 0.5;
+    a value that is not a number in (0, 0.95] raises ValueError, so a recipe typo cannot silently
+    change the clamp."""
+    raw = os.environ.get(_HEADROOM_FRACTION_ENV)
+    if raw is None or raw.strip() == "":
+        return _HEADROOM_FRACTION
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{_HEADROOM_FRACTION_ENV}={raw!r} is not a number") from None
+    if not 0.0 < value <= _HEADROOM_FRACTION_MAX:
+        raise ValueError(
+            f"{_HEADROOM_FRACTION_ENV}={value} must be in (0, {_HEADROOM_FRACTION_MAX}]"
+        )
+    return value
+
 
 # Opt-in override of that fraction (default 0.5). Read where the transport is sized, so set it on the
 # worker that owns the regions. A larger share lets a fixed-size region fit when less memory is free
@@ -267,11 +334,14 @@ def fit_within_free(
     *,
     free_bytes: int,
     chunk_bytes: int,
-    max_free_fraction: float = _HEADROOM_FRACTION,
+    max_free_fraction: Optional[float] = None,
     num_regions: int = 2,
 ) -> Optional[int]:
     """Clamp each region so all ``num_regions`` together stay within the allowed fraction of free
-    memory, rounded down to a chunk. Returns None if not even one chunk fits."""
+    memory (None: TRTLLM_KV_BOUNCE_HEADROOM_FRACTION, default 0.5), rounded down to a chunk. Returns
+    None if not even one chunk fits."""
+    if max_free_fraction is None:
+        max_free_fraction = headroom_fraction_from_env()
     budget_per_dir = (
         int(free_bytes * max_free_fraction) // num_regions // chunk_bytes
     ) * chunk_bytes

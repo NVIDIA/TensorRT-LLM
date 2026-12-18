@@ -1187,6 +1187,21 @@ void backOffMatch(std::vector<BlockRadixTree::MatchResult>& matched, int backoff
 }
 } // namespace
 
+std::vector<Block*> BlockRadixTree::walkFullBlocks(
+    ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest) const
+{
+    std::vector<Block*> blocks;
+    for (auto const& step : matchTokenPath(reuseScope, tokens, knownNoDigest, /*enablePartialMatch=*/false))
+    {
+        if (step.numMatchedTokens != mTokensPerBlock)
+        {
+            break;
+        }
+        blocks.push_back(step.block);
+    }
+    return blocks;
+}
+
 BlockRadixTree::ReuseMatch BlockRadixTree::match(
     ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, bool enablePartialMatch, int backoff) const
 {

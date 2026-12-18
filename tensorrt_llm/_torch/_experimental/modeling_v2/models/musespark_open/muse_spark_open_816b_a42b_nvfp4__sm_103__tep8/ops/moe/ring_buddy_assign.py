@@ -60,6 +60,7 @@ from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
 
 from ...sm107_defaults import env as _sm107_env
+from . import ring_buddy_assign_cute as _rb_cute
 
 #: Model geometry: 256 experts over the 8 expert-parallel ranks of tep8 (the
 #: defaults), or over the 4 of tep4 (``ranks=4``).
@@ -67,8 +68,9 @@ EXPERTS = 256
 RANKS = 8
 BLOCK = EXPERTS // RANKS
 TOP_K = 8
-#: The ring sizes the kernel serves: expert-parallel ranks -> experts per block.
-RING_SIZES = {8: EXPERTS // 8, 4: EXPERTS // 4}
+#: The ring sizes the kernel serves: expert-parallel ranks -> experts per block (tep16: 16 ranks
+#: of 16-expert blocks, a 16-bit presence word per block in the 32-bit lanes).
+RING_SIZES = {8: EXPERTS // 8, 4: EXPERTS // 4, 16: EXPERTS // 16}
 
 
 #: Opt-in: with
@@ -89,6 +91,8 @@ def block_of(ranks: int) -> int:
         return RING_SIZES[8]
     elif ranks == 4:
         return RING_SIZES[4]
+    elif ranks == 16:
+        return RING_SIZES[16]
     raise ValueError(f"ring_buddy_assign serves rings of {sorted(RING_SIZES)} ranks, got {ranks}")
 
 
@@ -136,18 +140,31 @@ _META_TRIGGER = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TRIGGER", "") == "1"
 #: Warps of the program when it also writes the tables (lab, cold chain at 64 / 48 / 32 / 16 rows: 8 warps
 #: -3.09 / -2.86 / -2.54 / -1.73 us against the routing-kernel chain, 4 warps -2.43 / -2.48 / -2.83 / -1.63).
 _META_WARPS = int(_sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_WARPS", "8"))
+#: Opt-in: ``MUSESPARK_OPEN_TEP8_RB_SMALL_WARPS=N`` runs the table-writing program of calls of at most 16 rows with N
+#: warps (GB300, 16 rows: 4 warps 2.70-2.76 us, 8 warps 3.21 us per call; more rows stay faster at 8). Launch shape
+#: only. Unset: ``_META_WARPS``.
+_RB_SMALL_WARPS = int(_sm107_env("MUSESPARK_OPEN_TEP8_RB_SMALL_WARPS", "") or 0)
+#: Opt-in: ``MUSESPARK_OPEN_TEP8_RB_CUTE=1`` runs the table-writing calls of the 8-rank ring (balanced, count rule or
+#: tile placement, no half window or trigger, at most 128 rows) on the CuTe DSL build ``ring_buddy_assign_cute``: the
+#: same local ids, BF16 weights, stats and tables, an expert's permuted rows in token order. Unset: this program.
+_RB_CUTE = _sm107_env("MUSESPARK_OPEN_TEP8_RB_CUTE", "") == "1"
 
 
-#: Opt-in: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT=1``
-#: places the TEP8 prerouted calls (``meta_tile``, balanced, two windows) of at least
-#: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_MIN_ROWS`` rows (default 33: bs5-8) by expert cost instead of expert count.
-#: An expert's cost is ``A + B * (tiles - 1)`` (tiles of ``meta_tile`` tokens;
-#: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_COST`` = ``A,B`` in 0.1 us, default 20,11: an expert's FP4 FC1 + FC2 cost
-#: and the cost of each extra tile). The ring flow is the count rule's on those costs; block ``b`` then moves its
-#: present experts in descending local index while the moved cost stays short of its outflow, the last one only if it
-#: lands closer. Every rank derives the same placement (integer arithmetic on the same ids), so each slot still runs on
-#: exactly one rank; only which experts move changes, so it is accuracy-equivalent to the count rule, not bitwise
-#: (per-rank finalize partials). Unset: the count rule.
+#: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL`` naming ``pad`` (default off; ``ops/moe/route_tail``): the tabled calls also write
+#: their padding rows (``PAD_SPREAD``). Launch-time choice only; the routed rows' entries are unchanged.
+_PAD_SPREAD = "pad" in [
+    v.strip().lower() for v in (_sm107_env("MUSESPARK_OPEN_TEP8_ROUTE_TAIL", "") or "").split(",")
+]
+
+#: Opt-in: ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT=1`` places the TEP8 prerouted calls (``meta_tile``, balanced, two
+#: windows) of at least ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_MIN_ROWS`` rows (default 33: bs5-8) by expert cost instead
+#: of expert count. An expert's cost is ``A + B * (tiles - 1)`` (tiles of ``cost_tile`` tokens, ``meta_tile`` unless the
+#: caller names one; ``MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_COST`` = ``A,B`` in 0.1 us, default 20,11: an expert's FP4
+#: FC1 + FC2 cost and the cost of each extra tile). The ring flow is the count rule's on those costs; block ``b`` then
+#: moves its present experts in descending local index while the moved cost stays short of its outflow, the last one
+#: only if it lands closer. Every rank derives the same placement (integer arithmetic on the same ids), so each slot
+#: still runs on exactly one rank; only which experts move changes, so it is accuracy-equivalent to the count rule, not
+#: bitwise (per-rank finalize partials). Unset: the count rule.
 _TILE_PLACEMENT = _sm107_env("MUSESPARK_OPEN_TEP8_TILE_PLACEMENT", "") == "1"
 _TILE_MIN_ROWS = int(_sm107_env("MUSESPARK_OPEN_TEP8_TILE_PLACEMENT_MIN_ROWS", "33") or 33)
 _TILE_COST = tuple(
@@ -247,11 +264,15 @@ def _ring_buddy_assign_kernel(
     COST_A: tl.constexpr = 20,
     COST_B: tl.constexpr = 11,
     PDL: tl.constexpr = False,
+    COST_TILE: tl.constexpr = 8,
+    PAD_SPREAD: tl.constexpr = False,
 ):
     if PDL:
         # RB_PDL: wait for the routing kernel (a PDL predecessor) before reading anything it wrote
         gdc_wait()
-    tl.static_assert(BLOCK == 32 or BLOCK == 64, "one 32- or 64-bit presence word per block")
+    tl.static_assert(
+        BLOCK == 16 or BLOCK == 32 or BLOCK == 64, "one 32- or 64-bit presence word per block"
+    )
     tl.static_assert(not HALF or (BLOCK == 64 and BALANCE), "the half window: tep4, balanced")
     WIDE: tl.constexpr = BLOCK == 64
     UPPER: tl.constexpr = BLOCK // 2  # HALF_FROM
@@ -315,7 +336,7 @@ def _ring_buddy_assign_kernel(
         cnt2 = tl.reshape(hist, (2, EXPERTS))
         first = tl.arange(0, 2)[:, None] == 0
         cnt = tl.sum(tl.where(first, cnt2, 0), axis=0)  # [EXPERTS] tokens per expert
-        tiles_e = (cnt + TILE - 1) // TILE
+        tiles_e = (cnt + COST_TILE - 1) // COST_TILE
         cost_e = tl.where(cnt > 0, COST_A + COST_B * (tiles_e - 1), 0)  # [EXPERTS]
         cost_rb = tl.reshape(cost_e, (RANKS, BLOCK))  # [block, local index]
         wload = tl.sum(cost_rb, axis=1)  # [RANKS]
@@ -415,6 +436,14 @@ def _ring_buddy_assign_kernel(
         )
         tl.store(nnc_ptr, nnc)
         tl.store(tnp_ptr, nnc * TILE)
+        if PAD_SPREAD:
+            # Route tail ``pad``: every expert's last tile's padding rows name tokens spread over the call's rows
+            # (position % rows) instead of whatever the buffer held; FC1 gathers them too, and a buffer of zeros
+            # makes all of them the same row (an L2 hot spot). Padding rows' results are never read.
+            jj = tl.arange(0, TILE)
+            ppos = (cta_off + tiles - 1)[:, None] * TILE + jj[None, :]  # [BINS, TILE]
+            pmask = (tiles[:, None] > 0) & (ppos >= (cta_off * TILE + cnt)[:, None])
+            tl.store(p2t_ptr + ppos, ppos % (num_slots // 8), mask=pmask)
         if TRIGGER:
             # Every table write is visible GPU-wide before FC1, whose prologue reads the tables before it
             # waits on this grid, may launch.
@@ -611,6 +640,7 @@ class RingBuddyAssign(OpWrapper):
         half: bool = False,
         meta_tile: Optional[int] = None,
         wide: bool = False,
+        cost_tile: Optional[int] = None,
     ):
         block = block_of(ranks)
         static_from = block if static_from is None else static_from
@@ -669,6 +699,33 @@ class RingBuddyAssign(OpWrapper):
             and selected.shape[0] >= _TILE_MIN_ROWS
         )
         pdl = _RB_PDL and meta is not None and ranks == 8
+        if (
+            _RB_CUTE
+            and meta is not None
+            and balance
+            and not half
+            and ranks == 8
+            and static_from == block
+            and not _META_TRIGGER
+            and _rb_cute.takes(selected.shape[0], meta_tile)
+            and _rb_cute.launch(
+                selected,
+                weights,
+                local_ids,
+                weights_bf16,
+                stats,
+                meta,
+                rank,
+                meta_tile,
+                pdl,
+                tilew=tilew,
+                cost=(_TILE_COST[0], _TILE_COST[1], cost_tile or meta_tile),
+            )
+        ):
+            return local_ids, weights_bf16, stats, meta
+        meta_warps = _META_WARPS
+        if _RB_SMALL_WARPS and selected.shape[0] <= 16:
+            meta_warps = _RB_SMALL_WARPS
         _ring_buddy_assign_kernel[(1,)](
             selected,
             weights,
@@ -698,7 +755,9 @@ class RingBuddyAssign(OpWrapper):
             COST_A=_TILE_COST[0],
             COST_B=_TILE_COST[1],
             PDL=pdl,
-            num_warps=_META_WARPS if meta is not None else NUM_WARPS,
+            COST_TILE=cost_tile or (meta_tile if meta is not None else 8),
+            **({"PAD_SPREAD": True} if _PAD_SPREAD and meta is not None else {}),
+            num_warps=meta_warps if meta is not None else NUM_WARPS,
             launch_pdl=pdl,
         )
         if meta is not None:
@@ -716,6 +775,7 @@ class RingBuddyAssign(OpWrapper):
         half: bool = False,
         meta_tile: Optional[int] = None,
         wide: bool = False,
+        cost_tile: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The placement in plain Python over the host copy of ``selected``
         (``ring_windows.place_half`` with ``half``)."""
@@ -777,10 +837,14 @@ class RingBuddyAssign(OpWrapper):
         half: bool = False,
         meta_tile: Optional[int] = None,
         wide: bool = False,
+        cost_tile: Optional[int] = None,
     ) -> None:
         """Inputs the kernel would read past or misplace without an error."""
         assert meta_tile is None or (not half and meta_tile in (8, 16, 32, 64)), (
             "prerouted tables: the two-window call, 8..64-token tiles"
+        )
+        assert cost_tile is None or (meta_tile is not None and cost_tile in (8, 16, 32, 64)), (
+            "tile placement costs: tables' calls, 8..64-token tiles"
         )
         assert not half or ranks == 4, "the half window is a tep4 placement"
         assert ranks in RING_SIZES, f"ranks must be one of {sorted(RING_SIZES)}, got {ranks}"

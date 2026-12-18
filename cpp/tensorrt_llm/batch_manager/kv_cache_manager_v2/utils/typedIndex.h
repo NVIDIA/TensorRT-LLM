@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "kv_cache_manager_v2/utils/hotCheck.h"
 #include "tensorrt_llm/common/assert.h"
 #include <cstddef>
 #include <functional>
@@ -172,7 +173,8 @@ template <typename T, typename Tag, T DefaultValue>
 {
     if constexpr (std::is_signed<T>::value)
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(index.value() >= 0, "StrongIndex value must be non-negative for size_t conversion");
+        KVCM2_HOT_CHECK_DEBUG_WITH_INFO(
+            index.value() >= 0, "StrongIndex value must be non-negative for size_t conversion");
     }
     return static_cast<std::size_t>(index.value());
 }

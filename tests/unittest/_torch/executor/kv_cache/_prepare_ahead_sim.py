@@ -157,7 +157,12 @@ def build(sched_path):
     # to the stubs (sched_path may be a mutant outside the tree).
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
     pyexecutor = os.path.join(repo, "tensorrt_llm/_torch/pyexecutor")
-    for rel in ("kv_cache/disagg_gen_fit_gate.py", "pp_stage_agree.py"):
+    for rel in (
+        "kv_cache/disagg_gen_fit_gate.py",
+        "pp_stage_agree.py",
+        "scheduler/lockstep_token_balance.py",
+        "kv_hooks.py",
+    ):
         shutil.copy(
             os.path.join(pyexecutor, rel), os.path.join(root, "tensorrt_llm/_torch/pyexecutor", rel)
         )

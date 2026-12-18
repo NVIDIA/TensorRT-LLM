@@ -97,6 +97,22 @@ class AttnLifeCycle:
     def is_sparse(self) -> bool: ...
     def get_stale_range(self, history_length: int, tokens_per_block: int) -> HalfOpenRange: ...
 
+class SwaEndpointPriority:
+    """The sliding-window endpoint page-priority rule evaluated in C++.
+
+    Pass it as create_kv_cache's custom_priority_callback: no Python call per new page. Calling it gives the priority
+    of a page.
+    """
+
+    def __init__(self, prompt_length: int, tokens_per_block: int, rewind_tokens: int) -> None: ...
+    @property
+    def prompt_length(self) -> int: ...
+    @property
+    def tokens_per_block(self) -> int: ...
+    @property
+    def rewind_tokens(self) -> int: ...
+    def __call__(self, ordinal: int, life_cycle: object) -> int: ...
+
 CacheLevel = NewType("CacheLevel", int)
 TokenId = NewType("TokenId", int)
 TokenIdExt = Union[TokenId, bytes]
@@ -693,6 +709,13 @@ class _KVCache:
         valid_only: bool = False,
     ) -> Iterator[int]: ...
     def resize(self, capacity: int | None, history_length: int | None = None) -> bool: ...
+    def release_block_pages(self, layer_group_id: LayerGroupId, begin: int, end: int) -> int:
+        """Release this active cache's pages of blocks [begin, end) of one attention layer group.
+
+        A full-attention group's after their bytes were copied off the GPU, a window group's (after stop_committing(),
+        no scratch slots in use) once nothing reads the window again. Base page indices become BAD; then only close it
+        (after a window group's release, resize and resume raise).
+        """
     @property
     def capacity(self) -> int: ...
     @capacity.setter
@@ -877,6 +900,52 @@ class KVCacheManager:
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
     def clear_reusable_blocks(self) -> None: ...
+    def drop_committed_blocks(
+        self,
+        reuse_scope: ReuseScope | None,
+        input_tokens: Sequence[int],
+        block_ranges: Sequence[int],
+    ) -> dict[str, int]:
+        """Drop the committed pages of blocks [beg, end) along a token path from the reuse tree.
+
+        The blocks are pairs in ``block_ranges``, the path is the full-block token path of ``input_tokens``. Pages a
+        request holds are kept.
+        """
+    def reprioritize_committed_blocks(
+        self,
+        reuse_scope: ReuseScope | None,
+        input_tokens: Sequence[int],
+        block_ranges: Sequence[int],
+        priority: int,
+    ) -> dict[str, int]:
+        """Give the committed pages of blocks [beg, end) along the path ``priority``.
+
+        Queued ones are requeued under it, held ones keep it for their release.
+        """
+    def borrow_external_pages(
+        self, life_cycle: int, count: int, priority: int, floor: int, stream: int
+    ) -> list[int]:
+        """Lend ``count`` GPU slots of the pool group of ``life_cycle`` (HELD) as tags.
+
+        Empty unless all fit in free slots plus pages queued below ``floor``.
+        """
+    def hold_external_pages(self, tags: Sequence[int]) -> list[bool]: ...
+    def unhold_external_pages(self, tags: Sequence[int], priority: int, stream: int = 0) -> int: ...
+    def release_external_pages(self, tags: Sequence[int], stream: int = 0) -> int: ...
+    def take_revoked_external_pages(self) -> list[int]: ...
+    def external_page_slot_ids(self, tags: Sequence[int]) -> list[int]: ...
+    @property
+    def num_external_pages(self) -> int: ...
+    def num_evictable_pages_below(self, life_cycle: int, bound: int) -> int:
+        """Pages of the pool group queued for eviction below priority `bound`.
+
+        With the free slots, what a borrow at floor `bound` may take.
+        """
+    def external_page_generations(self, life_cycle: int) -> tuple[int, int]:
+        """(host address, number of slots) of the pool group's generation words.
+
+        One uint64 per slot, +1 whenever a lent slot is revoked or given back, before the slot is reused.
+        """
     def is_sparse(self, layer_id: LayerId, data_role: DataRole) -> bool:
         """Whether the named buffer uses sparse attention. Rejects unknown buffers."""
     def get_mem_pool_base_address(
@@ -893,7 +962,7 @@ class KVCacheManager:
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
         id: Any = None,
-        custom_priority_callback: Callable[[int, Any], Priority] = ...,
+        custom_priority_callback: Callable[[int, Any], Priority] | SwaEndpointPriority = ...,
         expected_prompt_length: int | None = None,
         text_only: bool | None = None,
         enable_request_stats: bool = False,

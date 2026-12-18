@@ -2345,6 +2345,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("is_end") = false)
         .def("stop_committing", &kv::KvCache::stopCommitting, nb::call_guard<nb::gil_scoped_release>())
         .def(
+            "release_block_pages",
+            [](kv::KvCache& self, int layerGroupId, int begin, int end)
+            { return self.releaseBlockPages(kv::LayerGroupId{layerGroupId}, begin, end); },
+            nb::arg("layer_group_id"), nb::arg("begin"), nb::arg("end"), nb::call_guard<nb::gil_scoped_release>(),
+            "Release this active cache's pages of blocks [begin, end) of one attention layer group: a "
+            "full-attention group's after their bytes were copied off the GPU, a window group's (after "
+            "stop_committing()) once nothing reads the window again. The base page indices become BAD; the cache may "
+            "then only be closed (after a window group's release, resize and resume raise). Returns the number of "
+            "pages released.")
+        .def(
             "get_base_page_indices",
             [](kv::KvCache const& self, int layerGroupId, int beamIdx)
             {
@@ -2996,6 +3006,94 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("is_sparse", &kv::KvCacheManager::isSparse, nb::arg("layer_id"), nb::arg("data_role"))
         .def(
             "clear_reusable_blocks", &kv::KvCacheManager::clearReusableBlocks, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "drop_committed_blocks",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                std::vector<int> blockRanges)
+            {
+                kv::ReuseScope const reuseScope = castReuseScope(std::move(reuseScopeObj));
+                auto const counts = withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->dropCommittedBlocks(reuseScope, view, knownNoDigest, blockRanges);
+                    });
+                nb::dict out;
+                out["matched_blocks"] = nb::cast(counts.matchedBlocks);
+                out["dropped"] = nb::cast(counts.dropped);
+                out["held"] = nb::cast(counts.held);
+                out["unqueued"] = nb::cast(counts.unqueued);
+                return out;
+            },
+            nb::arg("reuse_scope").none(), nb::arg("input_tokens"), nb::arg("block_ranges"),
+            "Drop the committed pages of blocks [beg, end) (block_ranges = beg0, end0, beg1, end1, ...) along the "
+            "full-block token path of input_tokens from the reuse tree, unless a request holds them. Returns counts "
+            "(matched_blocks, dropped, held, unqueued).")
+        .def(
+            "reprioritize_committed_blocks",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                std::vector<int> blockRanges, int priority)
+            {
+                kv::ReuseScope const reuseScope = castReuseScope(std::move(reuseScopeObj));
+                auto const counts = withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->reprioritizeCommittedBlocks(
+                            reuseScope, view, knownNoDigest, blockRanges, priority);
+                    });
+                nb::dict out;
+                out["matched_blocks"] = nb::cast(counts.matchedBlocks);
+                out["requeued"] = nb::cast(counts.requeued);
+                out["held"] = nb::cast(counts.held);
+                out["unqueued"] = nb::cast(counts.unqueued);
+                out["unchanged"] = nb::cast(counts.unchanged);
+                return out;
+            },
+            nb::arg("reuse_scope").none(), nb::arg("input_tokens"), nb::arg("block_ranges"), nb::arg("priority"),
+            "Give the committed pages of blocks [beg, end) (block_ranges pairs) along the full-block token path of "
+            "input_tokens priority `priority`: a queued page is requeued under it, a page a request holds keeps it "
+            "for its release. Returns counts (matched_blocks, requeued, held, unqueued, unchanged).")
+        .def(
+            "borrow_external_pages",
+            [](kv::KvCacheManager& self, int lifeCycle, int count, int priority, int floor, uintptr_t stream)
+            { return self.borrowExternalPages(kv::LifeCycleId{lifeCycle}, count, priority, floor, stream); },
+            nb::arg("life_cycle"), nb::arg("count"), nb::arg("priority"), nb::arg("floor"), nb::arg("stream"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Lend `count` GPU slots of the pool group of life cycle (layer group) `life_cycle`, HELD, as tags; "
+            "empty unless all fit in free slots plus pages queued below `floor`. `stream` waits for the slots' "
+            "previous users.")
+        .def("hold_external_pages", &kv::KvCacheManager::holdExternalPages, nb::arg("tags"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "unhold_external_pages",
+            [](kv::KvCacheManager& self, std::vector<uint64_t> const& tags, int priority, uintptr_t stream)
+            { return self.unholdExternalPages(tags, priority, stream); },
+            nb::arg("tags"), nb::arg("priority"), nb::arg("stream") = 0, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "release_external_pages",
+            [](kv::KvCacheManager& self, std::vector<uint64_t> const& tags, uintptr_t stream)
+            { return self.releaseExternalPages(tags, stream); },
+            nb::arg("tags"), nb::arg("stream") = 0, nb::call_guard<nb::gil_scoped_release>())
+        .def("take_revoked_external_pages", &kv::KvCacheManager::takeRevokedExternalPages,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("external_page_slot_ids", &kv::KvCacheManager::externalPageSlotIds, nb::arg("tags"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("num_external_pages", &kv::KvCacheManager::numExternalPages)
+        .def(
+            "num_evictable_pages_below",
+            [](kv::KvCacheManager const& self, int lifeCycle, int bound)
+            { return self.numEvictablePagesBelow(kv::LifeCycleId{lifeCycle}, bound); },
+            nb::arg("life_cycle"), nb::arg("bound"), nb::call_guard<nb::gil_scoped_release>(),
+            "Pages of the pool group of life cycle `life_cycle` queued for eviction below priority `bound`: with the "
+            "free slots, what borrow_external_pages with floor `bound` may take.")
+        .def(
+            "external_page_generations",
+            [](kv::KvCacheManager& self, int lifeCycle)
+            { return self.externalPageGenerations(kv::LifeCycleId{lifeCycle}); },
+            nb::arg("life_cycle"), nb::call_guard<nb::gil_scoped_release>(),
+            "(host address, number of slots) of the generation words of the pool group of `life_cycle`: one "
+            "uint64 per slot, +1 whenever a lent slot is revoked or given back, before the slot is reused.")
         .def(
             "create_kv_cache",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,

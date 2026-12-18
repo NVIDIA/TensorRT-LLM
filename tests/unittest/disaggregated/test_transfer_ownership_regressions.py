@@ -609,9 +609,9 @@ def test_gen_first_no_retry_adp_count_seal_waits_for_one_writer_group() -> None:
         to_bytes=Mock(return_value=b"receiver-request"),
     )
     receiver._build_recv_req_info = Mock(return_value=receiver_req)
-    overlaps = {
-        0: SimpleNamespace(ranks=[0, 1]),
-        1: SimpleNamespace(ranks=[2, 3]),
+    overlaps = {  # two writers per group, one PP stage (the fan-in check reads overlap_pp_size)
+        0: SimpleNamespace(ranks=[0, 1], overlap_pp_size=1),
+        1: SimpleNamespace(ranks=[2, 3], overlap_pp_size=1),
     }
     receiver._registrar = SimpleNamespace(
         get_peer_overlap=Mock(side_effect=lambda _peer, dp_rank: overlaps[dp_rank]),
@@ -1850,8 +1850,8 @@ def test_owned_kv_build_failure_settles_every_published_peer(monkeypatch) -> Non
     }
     results = [sender._send_task_queues[0].get_nowait() for _ in peers]
     assert sender._send_task_queues[0].empty()
-    assert {endpoint for endpoint, _ in results} == {"receiver"}
-    assert {transfer_mod._KV_RESULT_PREFIX.unpack(message[1])[2] for _, message in results} == {
+    assert {endpoint for endpoint, *_ in results} == {"receiver"}
+    assert {transfer_mod._KV_RESULT_PREFIX.unpack(message[1])[2] for _, message, *_ in results} == {
         1,
         2,
     }
@@ -2334,7 +2334,7 @@ def test_rejected_sender_slice_addresses_receiver_task(monkeypatch) -> None:
     sender._send_failed_task_result_to_receiver(task, info)
 
     make_result.assert_called_once_with(5, rid, 0, True, AgentResult.FAILED)
-    assert sender._send_task_queues[0].get_nowait() == (
+    assert sender._send_task_queues[0].get_nowait()[:2] == (
         "receiver",
         [MessageType.KV_AGENT_RESULT, b"failed"],
     )

@@ -23,6 +23,10 @@ Construction-time, before any CUDA graph capture: the workspace is reserved and 
 compiled and warmed up at the stage's head counts (``stage_library.prepare``). Agreed over the
 stages (``dispatch.agreed_install``): every stage checks its layers and builds the workspace,
 the outcome is agreed, and only then are the libraries inserted.
+
+The same install also serves the stage's sliding-window
+layers with the kernel's sliding-window build (``stage_swa``), checked, warmed up and agreed
+with the full-attention layers.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ from tensorrt_llm.logger import logger
 
 from ... import dispatch as _dispatch
 from . import stage_library as _stage
+from . import stage_swa as _swa
 
 
 def install(text_model, mapping, compute_capability: Optional[Tuple[int, int]]) -> int:
@@ -53,7 +58,11 @@ def install(text_model, mapping, compute_capability: Optional[Tuple[int, int]]) 
                 "full-attention layer"
             )
         try:
-            return _stage.prepare(layers, compute_capability)
+            prepared = _stage.prepare(layers, compute_capability)
+            swa = _swa.prepare_swa(
+                layers, compute_capability, prepared.workspace, prepared.num_ctas
+            )
+            return prepared, swa
         except ValueError:
             raise
         except Exception as error:  # noqa: BLE001 - the warm-up's failure must reach the agreement
@@ -62,13 +71,21 @@ def install(text_model, mapping, compute_capability: Optional[Tuple[int, int]]) 
                 f"up: {error!r}"
             ) from error
 
-    prepared = _dispatch.agreed_install(mapping, build, (ValueError, RuntimeError))
+    prepared, (sliding, window) = _dispatch.agreed_install(
+        mapping, build, (ValueError, RuntimeError)
+    )
     changed = prepared.commit()
+    swa_note = ""
+    if sliding:
+        swa_changed = _swa.commit_swa(sliding, window, prepared.workspace, prepared.num_ctas)
+        swa_note = (
+            f"; sliding-window build on its {swa_changed} sliding-window layers (window {window})"
+        )
     logger.info(
         f"{_dispatch.TAG} fmk_pure_context_fmha: pure context steps of stage "
         f"{text_model._pp_stage} run the multi-instance context FMHA on its {changed} "
         f"full-attention layers at {_dispatch.FMK_STAGE_HEADS[0]} / "
         f"{_dispatch.FMK_STAGE_HEADS[1]} heads ({prepared.num_ctas} CTAs, workspace "
-        f"{prepared.workspace.nbytes / 2**20:.1f} MiB; {_stage._fmk.build_note()})"
+        f"{prepared.workspace.nbytes / 2**20:.1f} MiB; {_stage._fmk.build_note()}){swa_note}"
     )
     return changed

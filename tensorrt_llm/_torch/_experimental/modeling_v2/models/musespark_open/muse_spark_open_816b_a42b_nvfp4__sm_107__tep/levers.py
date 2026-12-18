@@ -75,6 +75,13 @@ WIDE_MIN_ROWS = 2 * ROWS_PER_REQUEST
 #: and the parallel windowed context commit from one request.
 HC_MIN_BATCH = 48
 
+#: The wide TEP8 levers' row bands reach 512 rows (33..64 requests at K = 7); ``ROWS_HI`` is their last legal
+#: row count.
+ROWS_HI = 512
+#: The TEP8 routing levers (router push, ring-buddy placement, prerouted tables, tile placement) serve up to 256
+#: rows (not the 384-row band); ``ROUTE_HI`` is their last legal row count.
+ROUTE_HI = 256
+
 #: The prefix of every lever knob.
 PREFIX = "MUSESPARK_OPEN_LEVER_"
 #: Separates a lever name from a parameter key.
@@ -1805,8 +1812,8 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             + (
                 # The most rows of a TP8 slice the split-K producer publishes; 65..MAX_ROWS in one
                 # launch of the 33..64-row tactics (each row keeps its one-request bits).
-                # (To 256 in the same one launch.)
-                Param("MAX_ROWS", 64, 64, 256, default_for=_wide128(64)),
+                # (To 256 in the same one launch; up to 448 in the 512-row band.)
+                Param("MAX_ROWS", 64, 64, 448, default_for=_wide128(64)),
                 # The fewest rows of a decode step the publication takes (33: the cuBLAS census's
                 # floor). Below 33 only on the split-K producer: the 2..4-request steps then publish
                 # and join as 5..8-request steps do, instead of the 9..32-row gathers.
@@ -1881,6 +1888,21 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # 2..4: fewer, longer splits (33 / 22 / 17). Numeric (split boundaries), drafter only.
                 Param("WINDOW_TILES", 1, 1, 4),
                 Param("WINDOW_MIN_ROWS", 65, 9, 128),
+                # 0 (default): off. Otherwise TP8 drafter block decodes of at least this many
+                # rows (129: 17+ requests at K = 7) run the window attention on the
+                # multi-request op (kernels/wide_drafter_window_attention): at most
+                # WIDE_WINDOW_SPLITS pipelined splits of 64-key tiles per request (0: the op's
+                # TP4 table), WIDE_WINDOW_WARPS warps, WIDE_WINDOW_STAGES loads in flight,
+                # instead of 33 two-tile splits (792..1056 programs, several waves of the SMs).
+                # Numeric (split boundaries), drafter only.
+                Param("WIDE_WINDOW_MIN_ROWS", 0, 0, 1024, values=(0, *range(33, 1025))),
+                Param("WIDE_WINDOW_SPLITS", 11, 0, 64),
+                Param("WIDE_WINDOW_WARPS", 8, 4, 8, values=(4, 8)),
+                Param("WIDE_WINDOW_STAGES", 2, 2, 4),
+                # 0 (default): off. Otherwise TP8 draft heads of at least this many draft rows
+                # (requests x 7) exchange each rank's own top-k keys (kernels/wide_draft_topk:
+                # the same ids and values bit for bit, checked on tie-heavy probes at install).
+                Param("RANK_TOPK_MIN_ROWS", 0, 0, 1024, values=(0, *range(33, 1025))),
                 # The drafter's next GEMM weights asked of the L2 from a side stream while its
                 # non-HBM kernels run (kernels/drafter_l2_prefetch): 0 off; 1 o_proj + MLP conv
                 # coefficients behind the window attention; 2 also gate_up + down behind o_proj's
@@ -2039,7 +2061,8 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             # The most rows of a TP8 two-window call on the prerouted tables (16-token tiles
             # above 64 rows, the stock call's tile there).
             # (To 256, 32-token tiles at 129..256 rows.)
-            params=_ll_params() + (Param("TEP8_MAX_ROWS", 64, 64, 256, default_for=_wide128(64)),),
+            params=_ll_params()
+            + (Param("TEP8_MAX_ROWS", 64, 64, ROUTE_HI, default_for=_wide128(64)),),
         ),
         "tep8_ring_buddy_wide": Lever(
             Kind.NUMERIC,
@@ -2048,7 +2071,7 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             + (
                 # The most rows the TP8 ring-buddy placement takes (its one program covers 256;
                 # 129..256 on a 2048-slot tile).
-                Param("MAX_ROWS", 64, 9, 256, default_for=_wide128(64)),
+                Param("MAX_ROWS", 64, 9, ROUTE_HI, default_for=_wide128(64)),
                 # Warps of its table-writing program on the 1024-slot tile (65..128 rows).
                 Param("WIDE_WARPS", 8, 4, 32, values=(4, 8, 16, 32)),
             ),
@@ -2059,7 +2082,10 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             ALWAYS,
             # 1: the table-writing program releases the expert call (FC1) right after its own
             # dependency wait instead of at exit (launch timing only; default off).
-            params=_ll_params() + (Param("TRIGGER", 0, 0, 1),),
+            # PAD 1: its tabled calls also write the padding rows of every expert's last tile
+            # (permuted -> token entries FC1 gathers but never reads) as position % rows instead of
+            # leaving the buffer's contents (outputs unchanged; default off).
+            params=_ll_params() + (Param("TRIGGER", 0, 0, 1), Param("PAD", 0, 0, 1)),
         ),
         "tep8_tile_placement": Lever(
             Kind.NUMERIC,
@@ -2067,7 +2093,7 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             params=_ll_params()
             + (
                 Param("MIN_ROWS", 41, 9, 64),  # the fewest rows placed by tile cost
-                Param("MAX_ROWS", 64, 9, 256),  # the most rows placed by tile cost (to 256)
+                Param("MAX_ROWS", 64, 9, ROUTE_HI),  # the most rows placed by tile cost (to 256)
                 # An expert's cost A + B * (tiles - 1), in 0.1 us (GB300's 20 and 11 by default).
                 Param("COST_A", 20, 1, 255),
                 Param("COST_B", 11, 0, 255),
@@ -2112,11 +2138,10 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 Param("EARLY_TRIGGER", 0, 0, 1),
                 # With EARLY_TRIGGER (or RB_CUDA): the fewest rows of a routed call on the early-trigger build; fewer
                 # rows run a second routed build with the served trigger (same bits). 1 (default): every call.
-                # (EARLY -0.075 ms/step at 64 rows, +0.025 at 48.)
                 Param("EARLY_TRIGGER_MIN_ROWS", 1, 1, 256),
                 # The most rows a push call takes (128: the band served before; to 256, 17..32
                 # requests; v1 routing above ROUTE_ROW_MAX). The same logits / routing as at <= 128.
-                Param("TEP8_MAX_ROWS", 128, 128, 256),
+                Param("TEP8_MAX_ROWS", 128, 128, ROUTE_HI),
                 # (0: off) Calls above 128 rows route in a v2-only routed build (2 CTAs per SM, so 192 / 256
                 # rows stay resident and route in the push instead of the separate routing kernel); same bits.
                 Param("ROUTE_WIDE_V2", 0, 0, 1),
@@ -2184,8 +2209,15 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             params=_ll_params()
             + (
                 # The direct hop's last row count: 128 also publishes the 65..128-row o_proj;
-                # 256: the 129..256-row o_proj too (a 256-row workspace).
-                Param("MAX_ROWS", 64, 64, 256, values=(64, 128, 256), default_for=_wide128(64)),
+                # 256: the 129..256-row o_proj too (a 256-row workspace); 512: 257..512 rows as well.
+                Param(
+                    "MAX_ROWS",
+                    64,
+                    64,
+                    ROWS_HI,
+                    values=(64, 128, 256, 512),
+                    default_for=_wide128(64),
+                ),
                 # How o_proj of a 65..128-row step publishes: two 64-row launches, or one
                 # launch of 64-row (grid) or 128-row (tile128) token tiles; split_k 1 in each.
                 Param("PRODUCER", "grid", choices=("chunks", "grid", "tile128", "2cta"), one=True),

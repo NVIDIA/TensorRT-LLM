@@ -353,12 +353,17 @@ class FullAttnSplitKvFoldAttention:
                 ),
                 (
                     block_tables.dim() == 3
-                    and -(-block_tables.shape[2] // splits) > _v4.cta_pages(kv_heads),
+                    and -(-block_tables.shape[2] // _v4.grid_splits(splits, kv_heads))
+                    > _v4.cta_pages(kv_heads),
                     "more pages per split than the kernel stages",
                 ),
             )
         else:
             table_checks = (
+                (
+                    _v4.split_slots(kv_heads) > 1,
+                    "no multi-sequence build at one KV head per rank",
+                ),
                 (
                     block_tables.dim() != 3
                     or block_tables.shape[0] != requests

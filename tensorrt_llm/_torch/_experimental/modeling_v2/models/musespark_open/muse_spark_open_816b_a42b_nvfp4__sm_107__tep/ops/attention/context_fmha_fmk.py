@@ -70,6 +70,14 @@ sm100 build (other callers, e.g. the PP target's stage library, keep the build t
 
 The kernel's other schedule options (``qk_first``, ``p_store_split``, ``poly_exp``) stay at their
 defaults unless a call passes them.
+
+Sliding window. ``plan_context_fmha(..., window=W)`` with W > 0 plans sliding-window causal
+attention (the row at position p attends keys p - W < j <= p): an item starts at the tile of its
+first row's lowest in-window key, its cost is its tile count from there, and a stream-K cut never
+falls before the first tile every row of the item attends whole, so every piece holds a key of
+every row. ``paged_context_fmha_fmk`` then runs the kernel's sliding-window build
+(``plan.window``), which never reads the pages wholly below a unit's window. W = 0 is the
+unchanged causal plan and kernel.
 """
 
 from __future__ import annotations
@@ -148,6 +156,18 @@ QK_FIRST = 0
 P_STORE_SPLIT = 1
 #: Polynomial exponent words per 8 of calls that leave ``poly_exp`` None (0: off).
 POLY_EXP = 0
+#: The environment variable of the two-MMA-warp build (``mma2`` of the kernel, a pair-shared-S
+#: build only; unset or ``0`` off): 1 / 2 one MMA warp per S pair, 3 / 4 one MMA warp for the
+#: QKs and one for the P.Vs and row sums (the second warp on warp ``4 num_inst + 2`` / ``+ 3``).
+MMA2_ENV = "MUSESPARK_OPEN_FMK_MMA2"
+_MMA2_RAW = os.environ.get(MMA2_ENV, "").strip()
+if _MMA2_RAW not in ("", "0", "1", "2", "3", "4"):
+    raise ValueError(f"{MMA2_ENV} must be one of 0-4, got {_MMA2_RAW!r}")
+#: The two-MMA-warp build of calls that leave ``mma2`` None (where it applies; 0 off).
+MMA2 = int(_MMA2_RAW or 0)
+#: The optimisation level of calls that take ``mma2`` 3 / 4 from ``MMA2`` and leave ``opt_level``
+#: None.
+MMA2_SPLIT_OPT_LEVEL = 2
 
 
 def build_note() -> str:
@@ -165,6 +185,11 @@ def build_note() -> str:
         note += f", P store split {P_STORE_SPLIT}"
     if POLY_EXP:
         note += f", polynomial exponent {POLY_EXP}/8"
+    note += ", row sum on the tensor core"
+    if MMA2:
+        note += f", two MMA warps ({'per S pair' if MMA2 <= 2 else 'QK / P.V, opt-level 2'})"
+    note += ", window calls take key tiles diagonal first"
+    note += ", one-load S + deferred P publish + lean step"
     return note
 
 
@@ -184,9 +209,13 @@ class FmkPlan:
     tile_n: int
     makespan: float  # planned cost of the busiest CTA
     ideal: float  # total cost / num_ctas
+    window: int = 0  # sliding window (keys j > p - window for the row at position p); 0 = none
 
 
-def _items(q_lens, kv_lens, num_heads, num_kv_heads, num_inst, tile_n):
+def _items(q_lens, kv_lens, num_heads, num_kv_heads, num_inst, tile_n, window=0):
+    """(b, m, hg, t_end, first_masked, t_lo, t_lof): key tiles [t_lo, t_end) of the item; tiles
+    [t_lo, t_lof) hold keys below some row's sliding window (``window`` > 0; else t_lo = t_lof = 0),
+    tiles from first_masked on hold keys above some row's causal limit."""
     groups = num_heads // num_inst
     items = []
     for b, (ql, kl) in enumerate(zip(q_lens, kv_lens)):
@@ -197,9 +226,18 @@ def _items(q_lens, kv_lens, num_heads, num_kv_heads, num_inst, tile_n):
         for m in range(-(-ql // M_TILE)):
             t_end = min(last_tile_req, (off + m * M_TILE + M_TILE - 1) // tile_n) + 1
             first_masked = (off + m * M_TILE + 1) // tile_n
+            t_lo = t_lof = 0
+            if window > 0:
+                t_lo = min(max(off + m * M_TILE - window + 1, 0) // tile_n, t_end - 1)
+                t_lof = min(-(-max(off + m * M_TILE + M_TILE - window, 0) // tile_n), t_end)
             for hg in range(groups):
-                items.append((b, m, hg, t_end, min(first_masked, t_end)))
+                items.append((b, m, hg, t_end, min(first_masked, t_end), t_lo, t_lof))
     return items
+
+
+def _cost(it):
+    """Key tiles of an item (from its first tile)."""
+    return it[3] - it[5]
 
 
 def _lpt(items, num_ctas, item_overhead):
@@ -209,8 +247,8 @@ def _lpt(items, num_ctas, item_overhead):
     heap = [(0.0, k) for k in range(num_ctas)]
     for it in items:
         load, k = heapq.heappop(heap)
-        per_cta[k].append((it[0], it[1], it[2], 0, it[3], 0, 0))
-        load += it[3] + item_overhead
+        per_cta[k].append((it[0], it[1], it[2], it[5], it[3], 0, 0))
+        load += _cost(it) + item_overhead
         loads[k] = load
         heapq.heappush(heap, (load, k))
     return per_cta, loads, {}, 0
@@ -228,14 +266,14 @@ def _stream_k(items, num_ctas, share, item_overhead, piece_overhead, min_piece):
     num_slots = 0
     k = 0
     filled = 0.0
-    for idx, (b, m, hg, t_end, fm) in enumerate(items):
-        a = 0
+    for idx, (b, m, hg, t_end, fm, t_lo, t_lof) in enumerate(items):
+        a = t_lo
         while a < t_end:
             cap = share * (k + 1) - filled
-            need = (t_end - a) + (item_overhead if a == 0 else piece_overhead)
+            need = (t_end - a) + (item_overhead if a == t_lo else piece_overhead)
             if need <= cap + 0.5 or k == num_ctas - 1:
-                if a == 0:
-                    per_cta[k].append((b, m, hg, 0, t_end, 0, 0))
+                if a == t_lo:
+                    per_cta[k].append((b, m, hg, t_lo, t_end, 0, 0))
                 else:
                     per_cta[k].append((b, m, hg, a, t_end, 1, num_slots))
                     pieces[idx].append(num_slots)
@@ -245,15 +283,17 @@ def _stream_k(items, num_ctas, share, item_overhead, piece_overhead, min_piece):
                 break
             x = int(math.floor(cap - piece_overhead))
             x = min(x, fm - a)
-            if x < min_piece or t_end - (a + x) < min_piece:
+            # A cut never leaves a row without a key in the head piece: the head piece reaches
+            # past the first tile every row of the item attends whole (t_lof; 0 without window).
+            if x < min_piece or t_end - (a + x) < min_piece or (a == t_lo and a + x <= t_lof):
                 if cap < (t_end - a) / 2 + piece_overhead and k < num_ctas - 1:
                     # Too little room left here for a useful piece: close this CTA.
                     filled = share * (k + 1)
                     k += 1
                     continue
                 # The piece cannot be cut usefully: the CTA takes the rest whole.
-                if a == 0:
-                    per_cta[k].append((b, m, hg, 0, t_end, 0, 0))
+                if a == t_lo:
+                    per_cta[k].append((b, m, hg, t_lo, t_end, 0, 0))
                 else:
                     per_cta[k].append((b, m, hg, a, t_end, 1, num_slots))
                     pieces[idx].append(num_slots)
@@ -285,17 +325,19 @@ def plan_context_fmha(
     piece_overhead: float = PIECE_OVERHEAD,
     min_piece: int = 16,
     device: Optional[torch.device] = None,
+    window: int = 0,
 ) -> FmkPlan:
-    """The work units of one context call; see the module docstring.
+    """The work units of one context call; see the module docstring (``window`` > 0: the
+    sliding-window plan).
 
     The plan's int32 arrays reach ``device`` in one copy: from pinned host memory without a
     host wait when ``device`` is a CUDA device (the copy is ordered on the current stream, so a
     kernel launched after this call on that stream reads it), synchronously otherwise.
     """
-    items = _items(q_lens, kv_lens, num_heads, num_kv_heads, num_inst, tile_n)
-    items.sort(key=lambda it: -it[3])
+    items = _items(q_lens, kv_lens, num_heads, num_kv_heads, num_inst, tile_n, window)
+    items.sort(key=lambda it: -_cost(it))
     per_cta, loads, pieces, num_slots = _lpt(items, num_ctas, item_overhead)
-    total = sum(it[3] + item_overhead for it in items)
+    total = sum(_cost(it) + item_overhead for it in items)
     ideal = total / max(num_ctas, 1)
     if split and items:
         # A cut turns one whole item into two pieces; a stream-K split makes at most
@@ -358,6 +400,7 @@ def plan_context_fmha(
         tile_n=tile_n,
         makespan=max(loads) if loads else 0.0,
         ideal=ideal,
+        window=int(window),
     )
 
 
@@ -385,6 +428,20 @@ def _compiled_kernel(
     lazy_tau: float = 0.0,
     p_store_split: int = 1,
     poly_exp: int = 0,
+    ablate_sum: bool = False,
+    sum_mma: bool = False,
+    ablate_softmax: bool = False,
+    mma2: int = 0,
+    window: int = 0,
+    diag_first: bool = False,
+    qk_a_tmem: int = 0,
+    diag_skip: int = 0,
+    s_ld: int = 0,
+    p_defer: bool = False,
+    lean_step: bool = False,
+    diag_own: bool = False,
+    diag_dup: bool = False,
+    diag_kv2: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -415,6 +472,20 @@ def _compiled_kernel(
         lazy_tau=lazy_tau,
         p_store_split=p_store_split,
         poly_exp=poly_exp,
+        ablate_sum=ablate_sum,
+        sum_mma=sum_mma,
+        ablate_softmax=ablate_softmax,
+        mma2=mma2,
+        window=window,
+        diag_first=diag_first,
+        qk_a_tmem=qk_a_tmem,
+        diag_skip=diag_skip,
+        s_ld=s_ld,
+        p_defer=p_defer,
+        lean_step=lean_step,
+        diag_own=diag_own,
+        diag_dup=diag_dup,
+        diag_kv2=diag_kv2,
     )
     if opt_level is None:
         opt_level = 2 if rubin_mma else 1
@@ -583,8 +654,23 @@ def paged_context_fmha_fmk(
     lazy_tau: Optional[float] = None,
     p_store_split: Optional[int] = None,
     poly_exp: Optional[int] = None,
+    ablate_sum: bool = False,
+    sum_mma: Optional[bool] = None,
+    ablate_softmax: bool = False,
+    mma2: Optional[int] = None,
+    diag_first: Optional[bool] = None,
+    qk_a_tmem: int = 0,
+    diag_skip: int = 0,
+    s_ld: Optional[int] = None,
+    p_defer: Optional[bool] = None,
+    lean_step: Optional[bool] = None,
+    diag_own: bool = False,
+    diag_dup: bool = False,
+    diag_kv2: bool = False,
 ) -> torch.Tensor:
-    """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
+    """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts
+    (``plan.window`` > 0: sliding-window causal, the row at position p attends keys
+    p - window < j <= p; pages wholly below a unit's window are never read).
 
     ``q`` E4M3 ``[total_q, heads, 64]``; ``kv_pool`` E4M3 ``[blocks, kv_heads, 32, 64]``;
     ``table`` int32 ``[batch, 2, width]`` (K and V block of each page); ``cu_q`` int32
@@ -606,7 +692,22 @@ def paged_context_fmha_fmk(
     compile optimisation level (None: ``OPT_LEVEL``, else 2 for the ``kf`` build, else 1).
     ``lazy_tau`` the lazy O rescale threshold (None: ``LAZY_TAU``; 0 off), ``p_store_split`` the
     TMEM P store pieces (None: ``P_STORE_SPLIT`` where P is in TMEM, else 1), ``poly_exp`` the
-    polynomial exponent words per 8 (None: ``POLY_EXP`` with ``exp_f16x2``, else 0). No host
+    polynomial exponent words per 8 (None: ``POLY_EXP`` with ``exp_f16x2``, else 0). ``sum_mma``
+    the row sum on the tensor core (None: on for a ``pair_s`` ``exp_f16x2`` call without
+    ``ablate_sum``). ``mma2`` the two-MMA-warp build of a ``pair_s`` call (None: ``MMA2``).
+    ``qk_a_tmem`` (diagnostic, wrong values; pair-shared-S builds with P in
+    TMEM only): 1 QK A operand from TMEM, 2 no QK MMA; ``diag_skip`` (diagnostic, wrong values)
+    the step-attribution bit mask; ``s_ld`` the form of the softmax's S load (bitwise equal;
+    ``context_fmha_fmk_kernel``); ``p_defer`` the deferred P publish (bitwise equal; pair-shared-S
+    builds with P in TMEM only). ``s_ld`` / ``p_defer`` None: 1 / True where the build allows it,
+    else 0 / False. ``lean_step`` the softmax step's shorter scalar path (bitwise equal;
+    ``context_fmha_fmk_kernel``; None: on where the build allows it, else off). ``diag_own`` (diagnostic, wrong
+    values; pair-shared-S builds): every QK waits
+    for its own instance's previous S load instead of the pair partner's. ``diag_dup``
+    (diagnostic, wrong values): two softmax passes per barrier round. ``diag_first`` a
+    sliding-window call's key tiles from the causal diagonal down (None: on; not bitwise equal;
+    only with the pair-shared-S schedule without ``p_smem`` / ``self_issue`` / trace, else off).
+    No host
     synchronisation: every input is read on the device, in stream order.
     """
     import cuda.bindings.driver as cuda
@@ -627,14 +728,49 @@ def paged_context_fmha_fmk(
     if qk_first is None:
         qk_first = QK_FIRST
     qk_first = int(qk_first) if p_smem else 0
+    opt_level_given = opt_level is not None
     if opt_level is None:
         opt_level = OPT_LEVEL
     if lazy_tau is None:
         lazy_tau = 0.0 if ablate_rescale else LAZY_TAU
+    if mma2 is None:
+        mma2 = MMA2 if pair_s and not p_smem else 0
+        if mma2 >= 3 and not opt_level_given:
+            # The QK / P.V split build is faster at opt-level 2 than at the fast build's 3.
+            opt_level = MMA2_SPLIT_OPT_LEVEL
     if p_store_split is None:
         p_store_split = 1 if (p_smem or self_issue) else P_STORE_SPLIT
     if poly_exp is None:
         poly_exp = POLY_EXP if exp_f16x2 else 0
+    if sum_mma is None:
+        sum_mma = pair_s and exp_f16x2 and not ablate_sum
+    if diag_first is None:
+        diag_first = True
+    # The reverse tile walk is built for the served pair-shared-S schedule only.
+    diag_first = (
+        bool(diag_first)
+        and int(plan.window) > 0
+        and pair_s
+        and not p_smem
+        and not self_issue
+        and int(s_stages) == 1
+        and trace is None
+    )
+    # The one-load S and deferred P publish apply to the pair-shared-S schedule with P in TMEM.
+    defer_ok = (
+        pair_s
+        and not p_smem
+        and not self_issue
+        and int(s_stages) == 1
+        and trace is None
+        and int(plan.tile_n) == 64
+    )
+    if p_defer is None:
+        p_defer = defer_ok
+    if s_ld is None:
+        s_ld = 1 if defer_ok else 0
+    if lean_step is None:
+        lean_step = defer_ok
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -658,6 +794,20 @@ def paged_context_fmha_fmk(
         float(lazy_tau),
         int(p_store_split),
         int(poly_exp),
+        bool(ablate_sum),
+        bool(sum_mma),
+        bool(ablate_softmax),
+        int(mma2),
+        int(plan.window),
+        diag_first,
+        int(qk_a_tmem),
+        int(diag_skip),
+        int(s_ld),
+        bool(p_defer),
+        bool(lean_step),
+        bool(diag_own),
+        bool(diag_dup),
+        bool(diag_kv2),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)

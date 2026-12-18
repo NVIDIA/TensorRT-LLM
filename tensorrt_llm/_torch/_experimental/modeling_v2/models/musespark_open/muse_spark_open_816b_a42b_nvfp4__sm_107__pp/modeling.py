@@ -91,6 +91,7 @@ The weights are the stage's slice of the checkpoint, loaded by the built-in load
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Any, Optional, Tuple
 
 import torch
@@ -108,6 +109,8 @@ from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
 from tensorrt_llm.logger import logger
 
 from . import dispatch as _dispatch
+from . import overlap as _overlap
+from . import stages as _stages
 from . import weights as _weights
 from ._tep import module as _tep_module
 
@@ -230,6 +233,10 @@ class MuseSparkOpenPpModelingV2(MuseSparkOpenModel):
             return carry.forward_stage(
                 self, attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs
             )
+        if self._pp_extra_ffn or self._pp_dropped_ffn:
+            return _overlapped_pipeline_stage(
+                self, attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs
+            )
         return MuseSparkOpenModel._forward_pipeline_stage(
             self, attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs
         )
@@ -297,6 +304,90 @@ class PrefillTarget:
                 inputs_embeds=inputs_embeds,
                 **kwargs,
             )
+
+
+def _overlapped_pipeline_stage(
+    core: MuseSparkOpenPpModelingV2,
+    attn_metadata: AttentionMetadata,
+    input_ids: Optional[torch.IntTensor],
+    position_ids: Optional[torch.IntTensor],
+    inputs_embeds: Optional[torch.FloatTensor],
+    **kwargs,
+) -> torch.Tensor:
+    """``MuseSparkOpenModel._forward_pipeline_stage`` with the stage's layer loop run by
+    ``layer_halves.run_layers`` (a stage built with an overlapped boundary)."""
+    from tensorrt_llm._torch.distributed.communicator import pp_recv_tensors, pp_send_tensors
+
+    from . import layer_halves as _layer_halves
+
+    mapping = core.model_config.mapping
+    first, end = core._pp_stage
+    if mapping.is_first_pp_rank():
+        if inputs_embeds is None:
+            inputs_embeds = core.embed_tokens(input_ids)
+        embeds = core.embed_norm(inputs_embeds.to(core.dtype))
+        if core.m_emb != 1.0:
+            embeds = embeds * core.m_emb
+        hidden_states = embeds.to(torch.float32)
+        precomputed_attn_input = None
+    else:
+        rows = input_ids if input_ids is not None else inputs_embeds
+        shape = (rows.shape[0], core.model_config.pretrained_config.hidden_size)
+        hidden_states = torch.empty(shape, dtype=torch.float32, device=rows.device)
+        precomputed_attn_input = torch.empty(shape, dtype=core.dtype, device=rows.device)
+        pp_recv_tensors([hidden_states, precomputed_attn_input])
+    hidden_states, second = _layer_halves.run_layers(
+        core,
+        first,
+        end,
+        hidden_states,
+        precomputed_attn_input,
+        position_ids,
+        attn_metadata,
+        **kwargs,
+    )
+    if not mapping.is_last_pp_rank():
+        pp_send_tensors([hidden_states, second])
+        return hidden_states
+    return core.norm(hidden_states.to(core.dtype))
+
+
+def overlap_scope_boundaries(model_config: ModelConfig, drafter: Optional[Any]):
+    """The ``(layer, moved)`` pairs for the built-in ``pp_overlap_ffn`` scope from
+    ``MUSESPARK_OPEN_PP_OVERLAP`` (``overlap.parse_overlap_knob``), with the plan; ``((), None)``
+    when the knob is off.
+
+    Raises:
+        ValueError: for a malformed knob, a refused boundary, or a ``dynamic`` plan (its
+            per-micro-batch cut is not relayed to the next stage yet).
+    """
+    mapping = model_config.mapping
+    requested = _overlap.parse_overlap_knob(
+        os.environ.get(_overlap.KNOB), int(getattr(mapping, "pp_size", 1))
+    )
+    if not requested:
+        return (), None
+    pretrained = model_config.pretrained_config
+    num_layers = int(pretrained.num_hidden_layers)
+    every_n = int(pretrained.every_n_layers_nope)
+    partition = getattr(mapping, "pp_partition", None)
+    refusal = _stages.partition_refusal(num_layers, every_n, mapping.pp_size, partition)
+    if refusal is not None:
+        raise ValueError(f"{_dispatch.TAG} {_overlap.KNOB}: {refusal}")
+    plan = _overlap.overlap_plan(
+        _stages.stage_ranges(num_layers, mapping.pp_size, partition),
+        _stages.full_attention_layers(num_layers, every_n),
+        requested,
+        drafter.target_layers if drafter is not None else (),
+    )
+    if plan.refusals:
+        raise ValueError(f"{_dispatch.TAG} {_overlap.KNOB}: {plan.describe()}")
+    if any(boundary.mode != "handoff" for boundary in plan.boundaries):
+        raise ValueError(
+            f"{_dispatch.TAG} {_overlap.KNOB}: a dynamic boundary needs its per-micro-batch cut "
+            "relayed with the scheduled batch and a prefill graph per cut; only handoff runs"
+        )
+    return tuple((boundary.layer, True) for boundary in plan.boundaries), plan
 
 
 @contextlib.contextmanager
@@ -401,7 +492,10 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Pp(MuseSparkOpenOmniForConditiona
         _dispatch.require_served(
             model_config, mode, TARGET_PATHS, capability, snapshot, decision=decision
         )
-        with _builtin_scope(decision.drafter):
+        overlap_boundaries, overlap_plan = overlap_scope_boundaries(model_config, decision.drafter)
+        from tensorrt_llm._torch.models.modeling_musespark_open import pp_overlap_ffn
+
+        with _builtin_scope(decision.drafter), pp_overlap_ffn(overlap_boundaries):
             super().__init__(model_config, *args, **kwargs)
         plan = _dispatch.compose(
             self.llm.model,
@@ -415,6 +509,14 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Pp(MuseSparkOpenOmniForConditiona
         )
         self._plan = plan
         self._drafter = decision.drafter
+        if overlap_plan is not None:
+            if plan.enabled("context_fp8_dense"):
+                raise ValueError(
+                    f"{_dispatch.TAG} {_overlap.KNOB} does not run with context_fp8_dense (its "
+                    "MXFP8 pool / unpool copies are installed on the owned layers only)"
+                )
+            if plan.rank0:
+                logger.info(f"{_dispatch.TAG} {_overlap.KNOB}: {overlap_plan.describe()}")
         # The built-in constructor returns early when it is re-entered; adopt once.
         if not isinstance(self.llm.model, MuseSparkOpenPpModelingV2):
             carry = None

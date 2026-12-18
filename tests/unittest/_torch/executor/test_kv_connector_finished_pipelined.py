@@ -90,6 +90,8 @@ def _manager(comm=None, capacity=8):
     m.finished_async_loading_requests = {}
     m._deferred_load_terminations = {}
     m._finished_load_terminations = []
+    m._landing_dropped = {}  # GB300 in-pass landing state read by _poll_prefix_loads
+    m._landing_orphans = {}
     m._finished_round = kc._FinishedRound(comm, capacity=capacity) if comm is not None else None
     m.worker = _Worker()
     return m

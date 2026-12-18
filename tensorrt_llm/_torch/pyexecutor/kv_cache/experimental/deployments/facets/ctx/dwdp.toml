@@ -1,0 +1,9 @@
+# ctx DWDP, every size (the layout family: applied before a size's own facet, or alone when the size has none):
+# one-GPU context servers whose MoE expert weights are spread over the group's GPUs and pulled from the peers over
+# NVLink. Each GPU holds whole-head KV of its own requests. The engine settings are the launch recipe's; what atrium
+# needs of them (binding at arrival, launch-ahead, the chunk from max_num_tokens) its ranks read at start-up.
+
+[set.policy]                                 # as ctx DEP4: no directory flag differs
+ctx_pool = true
+ctx_pool_reserve = 0.05
+ctx_hold = true

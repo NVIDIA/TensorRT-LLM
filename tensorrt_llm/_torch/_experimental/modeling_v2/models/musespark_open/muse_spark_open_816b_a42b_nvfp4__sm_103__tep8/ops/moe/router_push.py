@@ -114,6 +114,15 @@ TOP_K = 8
 ROUTE_MIN_ROWS = int(_sm107_env("MUSESPARK_OPEN_TEP16_ROUTER_PUSH_ROUTE_MIN_ROWS", "1"))
 #: Step A v2: calls of at most this many rows route per row in every CTA of the cluster; v1 above.
 ROUTE_ROW_MAX = int(_sm107_env("MUSESPARK_OPEN_TEP16_ROUTER_PUSH_ROUTE_ROW_MAX", "64"))
+#: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL`` naming ``push128`` (default off; ``ops/moe/route_tail``): a TEP8 call the routed
+#: build cannot keep resident (the v1 routing tile, [16][256] floats, leaves one CTA per SM: 15 resident clusters, 113..128
+#: rows need 16) routes in the per-row-only build (``ROUTE_SMALL``: the v2 epilogue at every row count, its [3][256]
+#: scratch in the plain build's ``red``, so the plain build's residency). Same bits as ``_full_routing_kernel`` (the v2
+#: epilogue); the routing memo then serves the layer's ``routing.apply`` calls. Read once, at import.
+ROUTE_SMALL_ROW_MAX = 128
+_ROUTE_SMALL = "push128" in [
+    v.strip().lower() for v in (_sm107_env("MUSESPARK_OPEN_TEP8_ROUTE_TAIL", "") or "").split(",")
+]
 
 
 def armed() -> bool:
@@ -187,6 +196,9 @@ static_assert(ilog2(NCH) < 6, "K tree depth");
 #endif
 #ifndef ROUTE_LAB
 #define ROUTE_LAB 0
+#endif
+#ifndef ROUTE_SMALL
+#define ROUTE_SMALL 0  // per-row routing only (v2 at every row count): the routing scratch is [3][E], not [BM][E]
 #endif
 #if ROUTE
 // The weight sum's shuffle partners (element xor distances), the routing kernel's tree for a [256] FP32 sum with 2
@@ -381,7 +393,11 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   extern __shared__ __align__(16) unsigned char dyn[];
   u16* xs = reinterpret_cast<u16*>(dyn);                          // [BM][P][QX] BF16
   float* ws = reinterpret_cast<float*>(dyn + BM * P * QX * 2);    // [EG][P][QW] FP32
-#if ROUTE
+#if ROUTE && ROUTE_SMALL
+  // the per-row epilogue's [3][E] scratch reuses red: the build keeps the plain build's shared memory (and residency)
+  static_assert(NEG * CL == BM, "per-row routing: every row of a block routed by one CTA");
+  __shared__ __align__(16) float red[(CL * NL > 3 * E) ? CL * NL : 3 * E];
+#elif ROUTE
   // TP8: the v1 routing tile ([BM][E] floats) reuses red, which CL < 16 makes smaller than that
   __shared__ __align__(16) float red[(CL * NL > BM * E) ? CL * NL : BM * E];
 #else
@@ -389,8 +405,10 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
 #endif
   __shared__ __align__(16) float lg[NL];
   __shared__ u32 s_buf;
-#if ROUTE
+#if ROUTE && !ROUTE_SMALL
   static_assert(((CL * NL > BM * E) ? CL * NL : BM * E) >= BM * E, "the routing tile reuses red");
+#endif
+#if ROUTE
   __shared__ __align__(16) float bias_s[E];
 #endif
   const int t = threadIdx.x, lane = t & 31;
@@ -583,7 +601,7 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
     st_plain(out + (long long)(rb * BM + v / (E / 4)) * E + (v % (E / 4)) * 4, q[i]);
   }
   STAMP(7);
-#if ROUTE
+#if ROUTE && !ROUTE_SMALL
   // step A: the block's rows into the (consumed) split-partial buffer, then the routing method's selection
   {
     float* lgb = red;
@@ -642,6 +660,7 @@ class Kernel:
         extra: Tuple[str, ...] = (),
         timing: bool = False,
         route: bool = False,
+        route_small: bool = False,
     ):
         from cuda.bindings import driver as cu
         from cuda.bindings import nvrtc
@@ -660,7 +679,15 @@ class Kernel:
                 f"-DMAX_ROWS={int(max_rows)}".encode(),
                 f"-DTIMING={int(bool(timing))}".encode(),
             ]
-            + ([b"-DROUTE=1", f"-DROUTE_ROW_MAX={ROUTE_ROW_MAX}".encode()] if self.route else [])
+            + (
+                [
+                    b"-DROUTE=1",
+                    f"-DROUTE_ROW_MAX={ROUTE_SMALL_ROW_MAX if route_small else ROUTE_ROW_MAX}".encode(),
+                ]
+                + ([b"-DROUTE_SMALL=1"] if route_small else [])
+                if self.route
+                else []
+            )
             + [e.encode() for e in extra]
         )
         r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
@@ -874,6 +901,8 @@ class RouterPush:
         self.cluster = cluster
         #: step A's build (``ROUTE``), compiled at the first routed call (eager: the first call is never captured)
         self.route_kernel: Optional[Kernel] = None
+        #: step A's per-row-only build (``ROUTE_SMALL``, ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL=push128``)
+        self.route_small_kernel: Optional[Kernel] = None
         self.rbcnt = torch.zeros(self.kernel.clusters(MAX_ROWS), dtype=torch.int32, device=device)
         self._timed: Dict[int, Kernel] = {}
         self._keepalive = keepalive
@@ -884,6 +913,18 @@ class RouterPush:
                 self.device.index, self.world, self.cluster, self.kernel.tpl, route=True
             )
         return self.route_kernel
+
+    def route_small_build(self) -> Kernel:
+        if self.route_small_kernel is None:
+            self.route_small_kernel = Kernel(
+                self.device.index,
+                self.world,
+                self.cluster,
+                self.kernel.tpl,
+                route=True,
+                route_small=True,
+            )
+        return self.route_small_kernel
 
     @classmethod
     def from_mapping(
@@ -935,6 +976,7 @@ class RouterPush:
         timing: Optional[torch.Tensor] = None,
         tpl: Optional[int] = None,
         route: Optional[Tuple[torch.Tensor, float, torch.Tensor, torch.Tensor]] = None,
+        route_small: bool = False,
     ) -> torch.Tensor:
         """``route`` (step A): ``(bias [256] FP32, eps, selected [rows, 8] int32, weights [rows, 8] FP32)``; the
         kernel then also writes ``selected`` and ``weights`` as ``_full_routing_kernel`` would."""
@@ -944,7 +986,7 @@ class RouterPush:
         rargs = None
         if route is not None:
             bias, eps, sel, wts = route
-            k = self.route_build()
+            k = self.route_small_build() if route_small else self.route_build()
             if not k.fits(rows):
                 raise RuntimeError(
                     f"tp_router_push: the routed build does not keep {rows} rows resident"
@@ -1085,6 +1127,26 @@ def logits_routed(mapping, x: torch.Tensor, weight: torch.Tensor, scale: float, 
             weight,
             scale,
             route=(routing.e_score_correction_bias, float(routing.renorm_eps), sel, wts),
+        )
+        return out, sel, wts
+    if (
+        _ROUTE_SMALL
+        and push.world == 8
+        and rows <= ROUTE_SMALL_ROW_MAX
+        and route_eligible(routing, rows)
+        and not (capturing and push.route_small_kernel is None)
+        and push.route_small_build().fits(rows)
+    ):
+        # push128: the calls the routed build cannot keep resident (113..128 rows at TP8) route per row in the
+        # per-row-only build, whose shared memory is the plain build's
+        sel = torch.empty((rows, TOP_K), dtype=torch.int32, device=x.device)
+        wts = torch.empty((rows, TOP_K), dtype=torch.float32, device=x.device)
+        out = push(
+            x,
+            weight,
+            scale,
+            route=(routing.e_score_correction_bias, float(routing.renorm_eps), sel, wts),
+            route_small=True,
         )
         return out, sel, wts
     return push(x, weight, scale), None, None

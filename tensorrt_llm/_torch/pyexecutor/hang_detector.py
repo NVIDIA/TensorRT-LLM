@@ -590,6 +590,16 @@ class HangDetector:
         """Disarm hang detection until the next checkpoint."""
         self._deadline = math.inf
 
+    def seconds_since_checkpoint(self) -> Optional[float]:
+        """Seconds since the last checkpoint while detection is armed; None while paused, disarmed or stopped.
+
+        Lock-free (two float reads), for a watcher of its own (hang_dump.py).
+        """
+        deadline = self._deadline
+        if not self.active or deadline == math.inf:
+            return None
+        return time.monotonic() - (deadline - self.timeout)
+
     def cancel_task(self) -> None:
         """Compatibility alias for :meth:`disarm`.
 

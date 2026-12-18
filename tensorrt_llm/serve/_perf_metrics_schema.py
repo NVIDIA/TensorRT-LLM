@@ -35,6 +35,7 @@ class TimeBreakdownMetrics(TypedDict):
     ctx_chunk_metrics: NotRequired[List[StepMetrics]]
     ctx_gpu_forward_time: NotRequired[float]
     ctx_gpu_sample_time: NotRequired[float]
+    dp_rank: NotRequired[int]  # the attention-DP rank that ran the request (with attention DP only)
 
 
 class TimingMetrics(TypedDict):

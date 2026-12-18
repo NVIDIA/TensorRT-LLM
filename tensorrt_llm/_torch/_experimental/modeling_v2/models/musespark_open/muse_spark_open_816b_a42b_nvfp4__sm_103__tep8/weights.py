@@ -78,10 +78,22 @@ def install_loaded_features(
     projections for the large context calls, at the lever's parameters, with
     ``context_fp8_attn_gather``'s gather; collective).
     """
-    if plan.enabled("replicated_experts"):
+    split = _shared_ep_bf16_ring(text_model, plan)
+    if split is not None:
+        # shared EP (knob): owner-only window on the NVFP4 layers (their decode runs on the shared stack), the
+        # balanced ring window on the BF16 layers, as TEP8 serves them
+        _install_owner_window(split[0], mapping, plan)
+        _install_ring_buddy(split[1], mapping, plan)
+    elif plan.enabled("replicated_experts"):
         _install_ring_buddy(text_model, mapping, plan)
     elif plan.enabled("persistent_experts") or plan.enabled("bf16_routed_experts"):
         _install_owner_window(text_model, mapping, plan)
+    if os.environ.get("MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS", "").strip() == "1":
+        # Opt-in: online expert replicas in place of the ring buddy (replicated_experts must be off);
+        # after the owner-window install, whose hooks it wraps and whose stacks it re-points.
+        from .kernels.replicated_experts import online_replicas as _online_replicas
+
+        _online_replicas.install(text_model, mapping, plan)
     if plan.enabled("hot_replicas"):
         from .kernels.replicated_experts import hot_replicas as _hot_replicas
 
@@ -136,6 +148,45 @@ def install_loaded_features(
                 "qkv" in names,
                 "the QKV projection keeps BF16 here, so its input is gathered in BF16",
             )
+    if os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_GROUPS", "").strip() not in ("", "0", "1"):
+        from .kernels.shared_ep import install as _shared_ep
+
+        # Off by default; last, so its MoE class sits in front of every expert path above.
+        _shared_ep.install(text_model, mapping)
+    if os.environ.get("MUSESPARK_OPEN_ROUTE_REPLAY", "").strip():
+        from .kernels.shared_ep import replay as _route_replay
+
+        # Off by default: replayed real routing for performance A/B runs (either arm; changes outputs).
+        _route_replay.install(mapping)
+    if os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_STATS", "").strip():
+        from .kernels.shared_ep import stats as _shared_ep_stats
+
+        # Off by default: per-rank placement counts for A/B runs (either arm).
+        _shared_ep_stats.install(mapping)
+
+
+def _shared_ep_bf16_ring(text_model, plan: "_dispatch.Plan"):
+    """With shared EP and ``MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING=1`` (default off; ``replicated_experts``
+    dropped, an owner-window path planned): (NVFP4 layers, other MoE layers) as two layer views, else None."""
+    if (
+        os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING", "").strip() != "1"
+        or os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_GROUPS", "").strip() in ("", "0", "1")
+        or plan.enabled("replicated_experts")
+        or not (plan.enabled("persistent_experts") or plan.enabled("bf16_routed_experts"))
+    ):
+        return None
+    import types
+
+    from .kernels.replicated_experts.ring_buddy import expert_format
+
+    nvfp4, other = [], []
+    for layer in text_model.layers:
+        try:
+            fmt = expert_format(layer.feed_forward)
+        except (AttributeError, TypeError):  # not an expert leaf: the ring install skips it
+            fmt = None
+        (nvfp4 if fmt == "nvfp4" else other).append(layer)
+    return types.SimpleNamespace(layers=nvfp4), types.SimpleNamespace(layers=other)
 
 
 def _install_ring_buddy(text_model, mapping, plan: "_dispatch.Plan") -> None:
@@ -150,7 +201,8 @@ def _install_ring_buddy(text_model, mapping, plan: "_dispatch.Plan") -> None:
 
         extra["persistent_rows"] = _persistent.WIDE_MAX_ROWS
     if plan.enabled("three_window_placement"):
-        extra["windows"] = 3
+        # Three ring windows at tp 8, four at tp 16 (``ring_buddy.MULTI_WINDOWS``).
+        extra["windows"] = _ring_buddy.multi_windows(mapping) or 3
     if plan.enabled("bf16_routed_experts"):
         extra["bf16_unpacked"] = True
     batch_rows = _tep8_persistent_batch_rows(mapping, plan.enabled("persistent_experts"))

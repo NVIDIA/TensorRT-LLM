@@ -237,6 +237,41 @@ def test_cancelled_load_waits_for_every_rank(manager, req):
     assert req.request_id not in manager.finished_async_loading_requests
 
 
+def test_a_resumed_load_is_noted_to_the_scheduler_and_a_cancelled_one_is_not(manager, req):
+    """finish_prefix_loads tells a scheduler that has note_prefix_load_applied (the pool's request timeline) each
+    request it resumed -- in CONTEXT_INIT, schedulable from the next pass --, never one whose load ends a deferred
+    termination."""
+    noted = []
+    manager.scheduler.note_prefix_load_applied = lambda request: noted.append(
+        (request.request_id, request.state)
+    )
+
+    def accepted(
+        request,
+    ):  # accept(), with both lists the take walks on the batch (whatever builds it)
+        reservation = manager.reserve_prefix(request, 32)
+        manager.accept_prefix_load(request, 32, 96, [[10, 11, 12], [20, -1, 22]])
+        batch = ScheduledRequests()
+        batch.context_requests_last_chunk, batch.context_requests_chunking = [request], []
+        manager.build_scheduler_output(batch, None)
+        manager.take_scheduled_requests_pending_load(batch)
+        return reservation
+
+    reservation = accepted(req)
+    dispatch(manager)
+    manager.worker.finished = [reservation.reservation_id]
+    finish(manager)
+    assert noted == [(7, LlmRequestState.CONTEXT_INIT)]
+    other = SimpleNamespace(**vars(req))
+    other.request_id, other.state = 8, LlmRequestState.CONTEXT_INIT
+    reservation = accepted(other)
+    dispatch(manager)
+    assert manager.defer_load_termination(other)
+    manager.worker.finished = [reservation.reservation_id]
+    finish(manager)
+    assert noted == [(7, LlmRequestState.CONTEXT_INIT)]  # the cancelled one: not resumed, not noted
+
+
 def test_stale_completion_cannot_finish_a_replayed_allocation(manager, req):
     first = accept(manager, req)
     dispatch(manager)

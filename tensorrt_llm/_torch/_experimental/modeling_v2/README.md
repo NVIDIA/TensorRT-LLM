@@ -139,6 +139,17 @@ The targets, as `models/<family>/<target>`:
   (`placement.py`, the built-in load balancer's table). It serves its own decode MoE sequence
   over the one-sided all-to-all (`TARGET_PATHS` in `modeling.py`, each lever on only by its
   knob), with the TEP target's lever resolver and knob grammar through one seam (`_tep.py`).
+* `musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep8`: MuseSparkOpen 816B-A42B NVFP4
+  high-concurrency decode and prefill with attention data-parallel and the experts expert-parallel
+  over the same ranks, at eight ranks on two nodes (DEP8) and at four and sixteen ranks (DEP4,
+  DEP16), on sm_107 and on sm_103 (GB300: the paths that are not sm107-only, `SM103_PATHS` in
+  `modeling.py`). Each fast path's host code is a package under the target's `kernels/<path>/` and
+  its op entries are under `ops/`. `TARGET_PATHS` (`TARGET_PATHS_DEP4`, `TARGET_PATHS_DEP16`) in
+  `modeling.py` names the paths each (SM, speculative mode) runs, `dispatch.py` selects them at
+  construction and `layers.py` composes them into the built-in decoder layers. `runtime.py` holds
+  its executor hooks, the attention-DP context admission and the co-located K/V slot order of the
+  KV cache manager, which the engine calls through `RuntimeHooks.context_admission` and
+  `RuntimeHooks.kv_cache_manager_class` (`tensorrt_llm/_torch/pyexecutor/runtime_hooks.py`).
 * `qwen4_exp/qwen3_8_flash_next_nvfp4__sm_103__tp1`
 
 An entry, shared or owned, is one `OpWrapper` subclass: `__call__` is the op

@@ -37,6 +37,17 @@ Design points:
 * Work is launched only while the gate is closed (never during warmup) and
   drained when the gate opens, so it never overlaps CUDA-graph capture or a
   forward.
+
+Idle keepalive (a cluster's idle-GPU reaper cancelled a gen-only job after
+~38 min of idle GPUs while its prefill waited): from worker ready
+(:meth:`start_idle`, called once by the executor loop after warm-up, on every
+role) a daemon thread launches the same chunks once no forward has run for
+``TRTLLM_GPU_KEEPALIVE_IDLE_S`` seconds (default 0 = off: the fill-gate-only
+keepalive; a deployment may set 60). The executor
+calls :meth:`yield_for_work` before every forward and when a fetch brings new
+requests: it waits for the chunks in flight (at most depth x period) under the
+lock the thread launches under, and restarts the idle clock, so no chunk runs
+alongside a forward and none starts within the grace after one.
 """
 
 from __future__ import annotations
@@ -47,6 +58,7 @@ import signal
 import subprocess  # nosec B404 - runs this very file with sys.executable to isolate a Triton compiler abort
 import sys
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -58,6 +70,12 @@ if TYPE_CHECKING:
 KEEPALIVE_ENV_VAR_NAME = "TRTLLM_GPU_KEEPALIVE"
 
 _PERIOD_SEC = 0.1  # chunk length; keep under NVML's ~1/6 s utilization sample
+IDLE_ENV_VAR_NAME = "TRTLLM_GPU_KEEPALIVE_IDLE_S"
+_IDLE_DEFAULT_SEC = (
+    0.0  # off unless set; deployments may set 60 (an idle-GPU reaper can fire after ~38 min)
+)
+_IDLE_POLL_SEC = 1.0  # idle thread poll while waiting out the grace
+_IDLE_JOIN_SEC = 2.0
 _GRID_MULT = 2  # CTAs per SM, so every SM gets a warp even if another kernel holds some
 _QUEUE_DEPTH = 2  # chunks queued ahead of the GPU; bounds the drain when the gate opens
 _MM_DUTY = 0.05  # duty of the torch.mm fallback; a saturating GEMM slows other kernels ~8x
@@ -94,6 +112,15 @@ if _HAVE_TRITON:
         for _ in range(n_iters):
             x = x * 0.999 + 1.0
         tl.store(sink_ptr + tl.arange(0, 32), x)
+
+
+def _idle_grace_seconds() -> float:
+    """``TRTLLM_GPU_KEEPALIVE_IDLE_S``: seconds without a forward before the idle keepalive runs (default 0 = off)."""
+    raw = os.environ.get(IDLE_ENV_VAR_NAME, "")
+    try:
+        return max(float(raw), 0.0) if raw else _IDLE_DEFAULT_SEC
+    except ValueError:
+        return _IDLE_DEFAULT_SEC
 
 
 def _log() -> "Logger":
@@ -190,6 +217,17 @@ class GpuKeepalive:
         self._launches = 0
         self._last_launch = 0.0
         self._active = False
+        # Idle keepalive: the thread and the executor share the device state under this lock (re-entrant: the
+        # fill-gate path's tick() initialises under it too).
+        self._lock = threading.RLock()
+        self._last_work = time.monotonic()
+        self._idle_s = _idle_grace_seconds()
+        self._idle_thread: threading.Thread | None = None
+        self._idle_stop = threading.Event()
+        self._idle_role = ""
+        self._idle_chunks = 0  # chunks of the current idle episode
+        self._idle_episodes = 0
+        self._idle_launches = 0
 
     # ------------------------------------------------------------------ setup
     def _initialize(self) -> bool:
@@ -214,6 +252,28 @@ class GpuKeepalive:
             f"period={self.period_s}s depth={self.queue_depth}"
         )
         return True
+
+    def warm(self) -> None:
+        """TLLM_MUSESPARK_ROUTER_WARMUP=1 (the serving-kernel warm-up, serving_jit.py; PyExecutor at ready): one launch
+        of the spin kernel on a private stream, so its module is loaded now and not at the first idle chunk while
+        serving (otherwise every rank loaded it about a minute after ready). Never raises.
+
+        On this rank's device: it runs at the top of the event-loop thread, before the loop selects its device, and a
+        Triton launch goes to the current device -- device 0 on a fresh thread. Without the device scope every rank
+        but the first made a primary context on GPU 0 (2,932 MiB each on GB300 ctx nodes
+        -- GPU 0 had 5.9 GiB less free at ready, and the third rank's warm-up failed out of memory) and loaded
+        the module on the wrong GPU."""
+        if not _HAVE_TRITON or self._disabled:
+            return
+        try:
+            with torch.cuda.device(self.device):
+                stream = torch.cuda.Stream(device=self.device)
+                with torch.cuda.stream(stream):
+                    sink = torch.zeros(32, dtype=torch.float32, device=self.device)
+                    _spin_kernel[(1,)](1, sink, num_warps=1)
+                stream.synchronize()
+        except Exception as exc:  # noqa: BLE001 - best-effort: never fail the executor
+            _log().warning(f"[gpu-keepalive] warm-up launch failed: {exc!r}")
 
     def _poll_selftest(self, device_index: int) -> bool | None:
         """Drive the subprocess compile check without blocking; None while pending."""
@@ -310,6 +370,7 @@ class GpuKeepalive:
                 pass
             self._selftest = None
         self._inflight.clear()
+        self._idle_chunks = 0
         for name in ("_sink", "_a", "_b", "_c"):
             if hasattr(self, name):
                 setattr(self, name, None)
@@ -360,6 +421,10 @@ class GpuKeepalive:
 
     def tick(self) -> bool:
         """Queue a chunk while the gate is closed; True if one was launched."""
+        with self._lock:
+            return self._tick_locked()
+
+    def _tick_locked(self) -> bool:
         if self._disabled:
             return False
         try:
@@ -386,11 +451,120 @@ class GpuKeepalive:
 
     def drain(self) -> None:
         """Wait for queued chunks (at most queue_depth * period_s) and free the device side."""
-        self._finish(f"fill gate opened after {self._launches} chunks")
+        with self._lock:
+            self._finish(f"fill gate opened after {self._launches} chunks")
 
     def close(self) -> None:
-        """Executor shutdown: like :meth:`drain`, also while the gate is still closed."""
-        self._finish(f"closed with the fill gate still closed after {self._launches} chunks")
+        """Executor shutdown: stop the idle thread, then like :meth:`drain`, also while the gate is still closed."""
+        thread = self._idle_thread
+        if thread is not None:
+            self._idle_stop.set()
+            thread.join(_IDLE_JOIN_SEC)
+            _log().info(
+                f"[gpu-keepalive] idle keepalive stopped (role={self._idle_role}): {self._idle_episodes} idle "
+                f"episode(s), {self._idle_launches} idle chunk(s)"
+            )
+        with self._lock:
+            self._finish(f"closed with the fill gate still closed after {self._launches} chunks")
+
+    # ------------------------------------------------------------------ idle
+    def start_idle(self, role: str) -> bool:
+        """Worker ready (the executor loop starts after warm-up): start the idle keepalive thread. Once per process;
+        rank-local; never raises. False when off (grace 0), disabled or already started."""
+        if self._disabled or self._idle_s <= 0 or self._idle_thread is not None:
+            return False
+        self._idle_role = role or "unset"
+        self._last_work = time.monotonic()
+        try:
+            thread = threading.Thread(
+                target=self._idle_loop, name="gpu-keepalive-idle", daemon=True
+            )
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - best-effort: never fail the executor
+            self._disable(f"idle thread: {exc!r}")
+            return False
+        self._idle_thread = thread
+        _log().info(
+            f"[gpu-keepalive] enabled role={self._idle_role} at ready: after {self._idle_s:.0f} s without a forward "
+            f"the GPU runs keepalive chunks (period {self.period_s}s, depth {self.queue_depth}); every forward first "
+            "waits for them and restarts the idle clock"
+        )
+        return True
+
+    def _idle_loop(self) -> None:
+        try:
+            torch.cuda.set_device(self.device)
+        except Exception as exc:  # noqa: BLE001
+            self._disable(f"idle thread device: {exc!r}")
+            return
+        while not self._idle_stop.wait(self._idle_wait()):
+            with self._lock:
+                if self._disabled:
+                    return
+                if time.monotonic() - self._last_work >= self._idle_s:
+                    self._idle_launch()
+
+    def _idle_wait(self) -> float:
+        if self._idle_chunks:
+            return self.period_s / 2  # keep the queue at its depth
+        return min(_IDLE_POLL_SEC, max(self._idle_s / 4, 0.01))
+
+    def _idle_launch(self) -> bool:
+        """Under the lock, past the grace: one chunk if the queue has room (the fill-gate rules otherwise)."""
+        try:
+            if not self._initialized and not self._initialize():
+                return False
+            if self._reap_inflight() >= self.queue_depth:
+                return False
+            now = time.monotonic()
+            if self.mode == "mm" and now - self._last_launch < self.period_s:
+                return False
+            if not self._idle_chunks:
+                self._idle_episodes += 1
+                _log().info(
+                    f"[gpu-keepalive] idle: no forward for {now - self._last_work:.0f} s (role={self._idle_role}); "
+                    "keeping the GPU busy until the next forward"
+                )
+            self._launch_chunk()
+            self._last_launch = now
+            self._idle_chunks += 1
+            self._idle_launches += 1
+            if self.mode == "spin" and self._recalibrate_when_hot and self._launches >= 2:
+                self._recalibrate_when_hot = False
+                self._ns_per_iter = self._calibrate_spin()
+            return True
+        except Exception as exc:  # noqa: BLE001 - best-effort: never fail the executor
+            self._disable(f"idle error: {exc!r}")
+            return False
+
+    def yield_for_work(self) -> None:
+        """Before served GPU work (every forward; a fetch that brought requests): wait for the chunks in flight and
+        restart the idle clock, under the lock the idle thread launches under -- so no chunk overlaps the work and none
+        starts within the grace after it. Never raises; a no-op cost (one lock) when nothing is in flight, and
+        nothing at all without the idle thread (TRTLLM_GPU_KEEPALIVE_IDLE_S unset: the fill-gate keepalive only)."""
+        if self._idle_thread is None:
+            return
+        with self._lock:
+            self._last_work = time.monotonic()
+            if not self._inflight and not self._idle_chunks:
+                return
+            waited = 0.0
+            if self._inflight:
+                start = time.monotonic()
+                try:
+                    self._inflight[
+                        -1
+                    ].synchronize()  # one stream: the last chunk done means all are
+                except Exception as exc:  # noqa: BLE001
+                    self._disable(f"error: {exc!r}")
+                self._inflight.clear()
+                waited = time.monotonic() - start
+            if self._idle_chunks:
+                _log().info(
+                    f"[gpu-keepalive] yielded to served work after {self._idle_chunks} idle chunk(s) (waited "
+                    f"{1e3 * waited:.0f} ms; role={self._idle_role})"
+                )
+                self._idle_chunks = 0
 
     def _finish(self, message: str) -> None:
         if self._inflight:

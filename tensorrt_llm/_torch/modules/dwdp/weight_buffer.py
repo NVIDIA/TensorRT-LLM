@@ -42,7 +42,8 @@ except ImportError:
     logger = logging.getLogger(__name__)
 
 from .page_pool import PagePool, assign_buffer_slots, compute_slot_sizes
-from .specs import EdgeInfo, LayerWeightSpecs, MnnvlHandleSet, PageAlignedLayout
+from .specs import EdgeInfo, LayerWeightSpecs, MnnvlHandleSet, PageAlignedLayout, lookup_owner
+from .split_plan import owner_runs, plan_units
 from .vmm import (
     free_va,
     get_allocation_granularity,
@@ -110,6 +111,7 @@ class WeightBuffer:
         "_moe_layer_indices",
         "_buffer_slots",
         "_released",
+        "_split",
     )
 
     def __init__(
@@ -159,6 +161,8 @@ class WeightBuffer:
         self._layer_states: Dict[int, LayerBufferState] = {}
         self._moe_layer_indices: List[int] = sorted(layer_weight_specs.keys())
         self._released = False
+        # RING-SPLIT plan (``split_plan.plan_units`` + per-part views), or None: today's ring.
+        self._split: Optional[dict] = None
 
     @classmethod
     def create(
@@ -170,6 +174,8 @@ class WeightBuffer:
         dwdp_size: int,
         device_id: int,
         num_slots: int = 2,
+        peer_ranges=None,
+        split_layers=None,
     ) -> WeightBuffer:
         """Create all VA mappings and remote page pool.
 
@@ -189,6 +195,10 @@ class WeightBuffer:
             dwdp_size: Number of DWDP ranks.
             device_id: CUDA device ordinal.
             num_slots: Ring slots of the remote buffer (``DwdpConfig.num_prefetch_slots``).
+            peer_ranges: Per-peer expert ranges (RING-SPLIT only: the owners of a large layer's parts).
+            split_layers: RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1): layers whose MoE can run in expert windows; when
+                every layer larger than the common size is among them, those layers are pulled in slot-sized parts
+                through the ordinary ring slots instead of mapping all slots. None: today's ring.
 
         Returns:
             Ready-to-use WeightBuffer with all VA mappings established.
@@ -219,7 +229,17 @@ class WeightBuffer:
             # pool_page_size, the slot sizes are automatically aligned too.
             buffer._buffer_slots = assign_buffer_slots(layouts, num_slots)
             slot_sizes = compute_slot_sizes(layouts, buffer._buffer_slots)
-            if len(slot_sizes) > num_slots:  # larger layers map the pages of all ring slots
+            split = None
+            if split_layers is not None and len(slot_sizes) > num_slots:
+                split = buffer._plan_split(layouts, num_slots, peer_ranges, set(split_layers))
+            if split is not None:
+                buffer._split = split
+                buffer._buffer_slots = {
+                    layer: split["slots"][split["first_unit"][layer]]
+                    for layer in buffer._moe_layer_indices
+                }
+                slot_sizes = list(split["slot_bytes"])
+            elif len(slot_sizes) > num_slots:  # larger layers map the pages of all ring slots
                 larger = slot_sizes.pop()
                 slot_sizes = [max(size, -(-larger // num_slots)) for size in slot_sizes]
 
@@ -229,12 +249,42 @@ class WeightBuffer:
 
             # Step 3 & 4: Create composite VA mappings and tensor views
             for layer_idx in buffer._moe_layer_indices:
-                buffer._setup_layer(layer_idx, layouts[layer_idx])
+                if split is not None and layer_idx in split["parts"]:
+                    buffer._setup_split_layer(layer_idx, layouts[layer_idx])
+                else:
+                    buffer._setup_layer(layer_idx, layouts[layer_idx])
 
             logger.info(
                 f"[WeightBuffer] Created for {len(buffer._moe_layer_indices)} layers, "
                 f"local experts [{local_start}, {local_end}), DWDP size {dwdp_size}"
             )
+            gib = 1 << 30
+            if split is not None:
+                part_gib = [
+                    [
+                        round(b / gib, 2)
+                        for b, (lyr, p) in zip(split["unit_bytes"], split["units"])
+                        if lyr == x
+                    ]
+                    for x in sorted(split["parts"])
+                ]
+                logger.info(
+                    f"[WeightBuffer] RING-SPLIT ({'front' if split.get('front') else 'balanced'}): layers "
+                    f"{sorted(split['parts'])} pulled in "
+                    f"{[len(split['parts'][x]) for x in sorted(split['parts'])]} parts "
+                    f"of "
+                    f"{part_gib} GiB "
+                    f"(largest "
+                    f"{max(b for b, (_, p) in zip(split['unit_bytes'], split['units']) if p is not None) / gib:.2f}"
+                    " GiB), "
+                    f"{len(split['units'])} units per pass over {num_slots} slots; "
+                    f"ring {sum(slot_sizes) / gib:.2f} GiB (slots {[round(x / gib, 2) for x in slot_sizes]})"
+                )
+            else:
+                logger.info(
+                    f"[WeightBuffer] ring {sum(slot_sizes) / gib:.2f} GiB "
+                    f"(slots {[round(x / gib, 2) for x in slot_sizes]})"
+                )
 
             return buffer
 
@@ -434,6 +484,191 @@ class WeightBuffer:
             layer_state.remote_slices[name] = remote_slices
 
         self._layer_states[layer_idx] = layer_state
+
+    # --- RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1) ---
+
+    def _plan_split(self, layouts, num_slots: int, peer_ranges, split_layers) -> Optional[dict]:
+        """The split plan, or None (today's ring) when a large layer cannot be split. A large layer can be split
+        when its MoE runs in expert windows (``split_layers``) and every weight's experts are whole pool pages with
+        no pool padding or MNNVL edge, so an expert range maps a contiguous run of slot pages."""
+        page = self._pool_page_size
+        remote = {i: sum(x.pre_size + x.post_size for x in w.values()) for i, w in layouts.items()}
+        common = min(remote.values())
+        regular = {i: b for i, b in remote.items() if b == common}
+        large = {}
+        why = None
+        for layer in self._moe_layer_indices:
+            if layer in regular:
+                continue
+            ws = layouts[layer]
+            if layer not in split_layers:
+                why = f"layer {layer}'s MoE cannot run in expert windows"
+            elif peer_ranges is None:
+                why = "no peer ranges"
+            elif any(
+                x.expert_bytes % page
+                or x.pre_padding
+                or x.data_offset
+                or x.trailing_edge
+                or x.post_size != (x.num_experts - x.local_end) * x.expert_bytes
+                for x in ws.values()
+            ):
+                why = f"layer {layer}'s experts are not whole {page >> 20} MiB pool pages"
+            if why is not None:
+                logger.warning(f"[WeightBuffer] RING-SPLIT off: {why}; today's ring")
+                return None
+            num_experts = next(iter(ws.values())).num_experts
+            rem = [e for e in range(num_experts) if not self._local_start <= e < self._local_end]
+            runs = owner_runs(rem, lambda e: lookup_owner(e, peer_ranges))
+            large[layer] = (runs, [x.expert_bytes for x in ws.values()])
+        from .split_moe import split_front
+
+        plan = plan_units(self._moe_layer_indices, regular, large, num_slots, front=split_front())
+        if plan is None:
+            logger.warning(
+                "[WeightBuffer] RING-SPLIT off: a large layer has no part count that fits a slot"
+            )
+            return None
+        plan["first_unit"] = {}
+        for u, (layer, _) in enumerate(plan["units"]):
+            plan["first_unit"].setdefault(layer, u)
+        plan["views"] = {}  # layer -> [ {weight: [n_p, ...] tensor} per part ]
+        plan["luts"] = {}  # layer -> [ expert id -> position in part (n_p elsewhere) per part ]
+        return plan
+
+    def _setup_split_layer(
+        self, layer_idx: int, weight_layouts: Dict[str, PageAlignedLayout]
+    ) -> None:
+        """A split layer: the composite VA as ``_setup_layer`` (MNNVL region for the local experts), its remote
+        experts mapped onto the pages of their part's slot, plus one contiguous view per (part, weight) aliasing the
+        same pages (the pull destination and the windowed call's weights). No memory beyond the ring slots."""
+        split = self._split
+        parts = split["parts"][layer_idx]
+        first = split["first_unit"][layer_idx]
+        weight_specs = self._layer_weight_specs[layer_idx]
+        page = self._pool_page_size
+        layer_state = LayerBufferState(
+            layer_idx=layer_idx,
+            va_base=0,
+            va_size=0,
+            layouts=weight_layouts,
+            tensors={},
+            remote_slices={},
+            mappings=[],
+            va_regions=[],
+        )
+        # Page offset of (part, weight) inside the part's slot: the weights one after another.
+        offsets = []
+        for part in parts:
+            off, per_w = 0, {}
+            for name, layout in weight_layouts.items():
+                per_w[name] = off
+                off += sum(b - a for _, a, b in part) * layout.expert_bytes // page
+            offsets.append(per_w)
+        try:
+            for name, layout in weight_layouts.items():
+                spec = weight_specs[name]
+                handle = self._handles.get_handle(layer_idx, name)
+                va_base = reserve_va(layout.total_size, self._granularity)
+                layer_state.va_regions.append((va_base, layout.total_size))
+                mnnvl_va = va_base + layout.pre_size
+                map_handle(mnnvl_va, layout.mnnvl_size, handle, offset=0)
+                layer_state.mappings.append((mnnvl_va, layout.mnnvl_size))
+                for p, part in enumerate(parts):
+                    slot = split["slots"][first + p]
+                    pos = offsets[p][name]
+                    for _, a, b in part:
+                        size = (b - a) * layout.expert_bytes
+                        layer_state.mappings.extend(
+                            self._page_pool.map_pages(
+                                slot=slot,
+                                va_start=va_base + a * layout.expert_bytes,
+                                size=size,
+                                page_offset=pos,
+                            )
+                        )
+                        pos += size // page
+                set_access(va_base, layout.total_size, self._device_id)
+                full_tensor = tensor_from_ptr(
+                    ptr=va_base, shape=spec.full_shape, dtype=spec.dtype, device_id=self._device_id
+                )
+                layer_state.tensors[name] = full_tensor
+                layer_state.remote_slices[name] = self._compute_remote_slices(
+                    full_tensor, layout, spec.num_experts
+                )
+            views, luts = [], []
+            for p, part in enumerate(parts):
+                slot = split["slots"][first + p]
+                n_p = sum(b - a for _, a, b in part)
+                per_w = {}
+                for name, layout in weight_layouts.items():
+                    spec = weight_specs[name]
+                    size = n_p * layout.expert_bytes
+                    va = reserve_va(size, self._granularity)
+                    layer_state.va_regions.append((va, size))
+                    layer_state.mappings.extend(
+                        self._page_pool.map_pages(
+                            slot=slot, va_start=va, size=size, page_offset=offsets[p][name]
+                        )
+                    )
+                    set_access(va, size, self._device_id)
+                    per_w[name] = tensor_from_ptr(
+                        ptr=va,
+                        shape=(n_p,) + tuple(spec.full_shape[1:]),
+                        dtype=spec.dtype,
+                        device_id=self._device_id,
+                    )
+                views.append(per_w)
+                num_experts = next(iter(weight_specs.values())).num_experts
+                lut = torch.full((num_experts,), n_p, dtype=torch.int32)
+                i = 0
+                for _, a, b in part:
+                    lut[a:b] = torch.arange(i, i + b - a, dtype=torch.int32)
+                    i += b - a
+                luts.append(lut.to(f"cuda:{self._device_id}"))
+            split["views"][layer_idx] = views
+            split["luts"][layer_idx] = luts
+        except Exception:
+            for va, size in layer_state.mappings:
+                try:
+                    unmap_va(va, size)
+                except Exception:
+                    pass
+            for va, size in layer_state.va_regions:
+                try:
+                    free_va(va, size)
+                except Exception:
+                    pass
+            raise
+        self._layer_states[layer_idx] = layer_state
+
+    def split_units(self) -> Optional[List[Tuple[int, Optional[int]]]]:
+        """RING-SPLIT: the pass's units ``(layer, part or None)`` in order, or None (today's ring)."""
+        return None if self._split is None else list(self._split["units"])
+
+    def unit_slot(self, unit: int) -> int:
+        return self._split["slots"][unit]
+
+    def split_parts(self, layer_idx: int) -> List[List[Tuple[int, int, int]]]:
+        """The pieces ``(owner, first expert, end expert)`` of each part of a split layer."""
+        return self._split["parts"][layer_idx]
+
+    def part_view(self, layer_idx: int, part: int, name: str) -> torch.Tensor:
+        """``[n_p, ...]`` view of a part's experts (piece order) for weight ``name``."""
+        return self._split["views"][layer_idx][part][name]
+
+    def part_lut(self, layer_idx: int, part: int) -> torch.Tensor:
+        """``[num_experts]`` int32 on the device: expert id -> its position in the part, ``n_p`` elsewhere."""
+        return self._split["luts"][layer_idx][part]
+
+    def local_window_position(self, layer_idx: int) -> int:
+        """Where the local-expert window runs among a split layer's parts: after the parts the ring can pull before
+        the layer starts (front plan), so it covers the pull of the next one; first in the balanced plan."""
+        front = self._split.get("front")
+        return 0 if front is None else min(front, len(self._split["parts"][layer_idx]))
+
+    def is_split_layer(self, layer_idx: int) -> bool:
+        return self._split is not None and layer_idx in self._split["parts"]
 
     def _create_tensor_view(
         self,

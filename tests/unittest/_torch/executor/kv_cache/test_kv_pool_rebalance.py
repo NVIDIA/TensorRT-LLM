@@ -435,7 +435,9 @@ class TestConsumePreviousBatch:
 
         PyExecutor._consume_previous_batch_for_rebalance(exe)
 
-        exe._update_requests.assert_called_once_with(prev.sample_state)
+        exe._update_requests_settling_landings.assert_called_once_with(
+            prev.scheduled_requests, prev.sample_state
+        )
         exe._send_kv_async.assert_called_once()
         exe._flush_pending_transfer_responses.assert_called_once()
         exe._process_previous_batch.assert_called_once()

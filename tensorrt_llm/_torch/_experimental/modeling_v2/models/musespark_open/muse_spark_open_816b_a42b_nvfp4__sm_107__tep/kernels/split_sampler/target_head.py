@@ -102,6 +102,7 @@ calls of ``SpecDecOneEngineForCausalLM.forward``.
 
 from __future__ import annotations
 
+import os
 import socket
 import time
 from typing import Optional, Tuple
@@ -122,6 +123,7 @@ from ...dispatch import LAUNCH_PDL
 from ...ops.spec import head_sampler as _hs
 from ..pv_logits import gather as _pv_logits
 from ..rs_sampler import rs_common as _rs_common
+from . import sparse_rs as _sparse_rs
 from .head_gemm_report import HeadGemmReport
 
 #: The feature ids this module installs.
@@ -179,6 +181,15 @@ def lm_head_gemm_into(lm_head: Linear, x: torch.Tensor, out: torch.Tensor) -> No
     ):
         runner, tactic = cublas, -1
     runner([x2d, weight_t], tactic=tactic, bias=None, out=out)
+
+
+#: ``MUSESPARK_OPEN_SM107_TEP_DIST_CHUNKS`` (default 2): with ``wide_split_sampler``'s DIST_CHUNK, the most
+#: distributed-sampler calls one decode step is split into, i.e. steps of up to this many times the distributed
+#: sampler's rows take it (2: 129..256 rows at 128; 3: up to 384). Every call keeps at most its rows, so each row
+#: samples as it does at <= 256 rows.
+DIST_CHUNKS = int(os.environ.get("MUSESPARK_OPEN_SM107_TEP_DIST_CHUNKS", "2"))
+if not 2 <= DIST_CHUNKS <= 8:
+    raise ValueError(f"MUSESPARK_OPEN_SM107_TEP_DIST_CHUNKS is 2..8, got {DIST_CHUNKS}")
 
 
 def _chunkable(lm_head) -> bool:
@@ -441,6 +452,30 @@ def dist_setup(min_rows: int, mapping, shard: int, vocab_parallel: bool) -> tupl
     return int(min_rows), workspace
 
 
+def sparse_rs_setup(row_on_ranks: bool) -> int:
+    """``MUSESPARK_OPEN_SPARSE_RS``'s top-k cap (0: off), checked against the head's paths.
+
+    Raises:
+        ValueError: when the knob is on and no head path leaves a decode step's row on the ranks (neither
+            ``head_sampler_coop_fold``'s DIST_MIN_ROWS nor ``vocab_parallel_head``).
+    """
+    k_cap = _sparse_rs.requested_k_cap()
+    if not k_cap:
+        return 0
+    if not row_on_ranks:
+        raise ValueError(
+            f"[musespark_open] {_sparse_rs.ENV}={k_cap}: needs a head path that keeps the decode row on the ranks "
+            "(head_sampler_coop_fold DIST_MIN_ROWS or vocab_parallel_head)"
+        )
+    logger.info(
+        f"[musespark_open] {_sparse_rs.ENV}={k_cap}: sampled decode steps whose row stays on the ranks verify their "
+        f"drafts on the top-k candidates (1 <= top_k <= {k_cap}; min-p and top-p on the kept set; "
+        f"{k_cap + _sparse_rs.SLACK} candidates "
+        "per rank all-gathered; no logits all-gather, no dense target / draft probabilities)"
+    )
+    return k_cap
+
+
 class TargetHead:
     """The state the re-classed processor and worker share: the step's pending BF16 row."""
 
@@ -543,6 +578,42 @@ class TargetHead:
         )
         self.pending_dist = False
         self._dist_logged = False
+        # MUSESPARK_OPEN_SPARSE_RS: the rejection verify of a sampled step whose row stays on the ranks (the
+        # distributed sampler's or the vocabulary-parallel head's) on the top-k candidates (``sparse_rs``).
+        self.sparse_k_cap = sparse_rs_setup(self.dist is not None or self.vp is not None)
+        # The rank's candidates (top-k of the shard, soft cap, pack) in two launches (``sparse_rs_select``), the
+        # same words as the torch statements.
+        self.sparse_select = None
+        if self.sparse_k_cap:
+            from . import sparse_rs_select
+
+            self.sparse_select = sparse_rs_select
+            logger.info(
+                "[musespark_open] sparse_rs: the sparse verify's per-rank candidates are selected, soft-capped and "
+                "packed in two launches"
+            )
+        # The candidates' all-gather on an MNNVL inbox (``sparse_rs_mnnvl``) with the fast select / verify; the
+        # NCCL all-gather where the TP group has no MNNVL.
+        self.sparse_mnnvl = None
+        if self.sparse_k_cap:
+            from . import sparse_rs_mnnvl
+
+            try:
+                self.sparse_mnnvl = sparse_rs_mnnvl.SparseRsMnnvlGather(self.lm_head.mapping)
+                logger.info(
+                    "[musespark_open] sparse_rs: MNNVL inbox gather + fast select/verify "
+                    f"(TP{self.sparse_mnnvl.world}, max_rows={self.sparse_mnnvl.max_rows})"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"[musespark_open] sparse_rs: MNNVL gather unavailable ({exc!r}), "
+                    "falling back to NCCL allgather"
+                )
+        self.sparse_armed = False
+        self._sparse_logged = False
+        self.sparse_counts = (
+            torch.zeros(3, dtype=torch.int64, device=self.device) if self.sparse_k_cap else None
+        )
         # ``widen``'s HEAD_CHUNK_ROWS (0: off): the local LM-head GEMM of a call above MAX_ROWS rows as
         # GEMMs of at most this many rows (each row gets the bits of its <= MAX_ROWS-row call's shape).
         self.head_chunk_rows = 0
@@ -701,7 +772,7 @@ class TargetHead:
         rows = hidden_states.shape[0]
         if self.dist is not None and (
             self.dist_min_rows <= rows <= self.dist.max_rows
-            or (self.dist_chunk and _hs.MAX_ROWS < rows <= 2 * self.dist.max_rows)
+            or (self.dist_chunk and _hs.MAX_ROWS < rows <= DIST_CHUNKS * self.dist.max_rows)
         ):
             # head_sampler_coop_fold DIST_MIN_ROWS: the built-in Linear.forward's local GEMM, no all-gather; the
             # distributed sampler reads the shards (vocab_parallel_head's statements).
@@ -876,6 +947,7 @@ class TargetHead:
         offset: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """The fused sampler's tokens for the pending row; consumes it."""
+        self.sparse_armed = False
         if self.pending_row_owner:
             # lm_head_row_owner: the whole row from the pages first.
             self.row_owner.gather_into(logits)
@@ -993,6 +1065,149 @@ class TargetHead:
             topp_partials=self.topp_partials,
         )
 
+    def sparse_takes(
+        self, worker, logits, draft_tokens, num_contexts: int, batch_size: int, spec_metadata
+    ) -> bool:
+        """Whether the rejection verify of this step runs on the top-k candidates (``MUSESPARK_OPEN_SPARSE_RS``).
+
+        Host facts only, the same on every rank: the pending row stays on the ranks, a decode-only step of
+        ``batch_size`` requests x (K + 1) rows, no penalties, no ragged or block verification, and the compact
+        draft records (``TRTLLM_RS_COMPACT_DRAFT_PROBS``) hold the draft rows.
+        """
+        from tensorrt_llm._torch.speculative.block_verification import block_verification_enabled
+
+        return (
+            self.sparse_k_cap > 0
+            and self.owns(logits)
+            and self.pending_local is not None
+            and not self.pending_s2
+            and not self.pending_row_owner
+            and spec_metadata is not None
+            and num_contexts == 0
+            and batch_size > 0
+            and draft_tokens is not None
+            and draft_tokens.dim() == 2
+            and draft_tokens.shape[0] == batch_size
+            and self.pending_local.shape[0] == batch_size * (draft_tokens.shape[1] + 1)
+            and not getattr(spec_metadata, "enable_penalty", False)
+            and not spec_metadata.is_ragged_verify
+            and getattr(spec_metadata, "compact_draft_probs", None) is not None
+            and spec_metadata.batch_slot_ids is not None
+            and getattr(worker, "_d2t", None) is None
+            and not block_verification_enabled()
+            and worker._can_use_rejection_sampling(spec_metadata)
+        )
+
+    def sparse_verify(self, worker, draft_tokens, batch_size: int, spec_metadata):
+        """The built-in rejection verify's (accepted tokens, accepted counts) of the armed step, on the top-k
+        candidates (``sparse_rs``), with the built-in forced-acceptance tail; consumes the pending row.
+
+        Collective over the TP group (an all-gather of the candidates); every rank verifies alike.
+        """
+        from tensorrt_llm._torch.distributed import allgather
+
+        self.sparse_armed = False
+        local = self.pending_local
+        self.pending = None
+        self.pending_local = None
+        self.pending_dist = False
+        mapping = self.lm_head.mapping
+        rows = local.shape[0]
+        kk = draft_tokens.shape[1]
+        k_cap = self.sparse_k_cap
+        k_local = min(k_cap + _sparse_rs.SLACK, local.shape[1])
+        if not self._sparse_logged:
+            self._sparse_logged = True
+            logger.info(
+                f"[musespark_open] {_sparse_rs.ENV}={k_cap}: engaged on a {rows}-row sampled decode step "
+                f"({batch_size} requests, {k_local} candidates per rank)"
+            )
+        select = self.sparse_select
+        use_fast = self.sparse_mnnvl is not None
+        if select is not None and select.supported(local, k_local):
+            packed = select.fused_local_pack(
+                local, k_local, mapping.tp_rank, self.multiplier, self.soft_cap, fast=use_fast
+            )
+        else:
+            packed = _sparse_rs.pack(
+                *_sparse_rs.local_candidates(
+                    local, k_local, mapping.tp_rank, self.multiplier, self.soft_cap
+                )
+            )
+        if use_fast and self.sparse_mnnvl.supports(packed):
+            gathered = self.sparse_mnnvl.gather(packed)
+        else:
+            gathered = allgather(packed, mapping, dim=0)
+        min_ps = spec_metadata.min_ps[:rows] if spec_metadata.min_ps is not None else None
+        top_ps = spec_metadata.top_ps[:rows] if spec_metadata.top_ps is not None else None
+        compact = spec_metadata.compact_draft_probs
+        slots = spec_metadata.batch_slot_ids[:batch_size]
+        seed, offset = worker._rng_state_per_request(
+            spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot
+        )
+        counts = self.sparse_counts
+        if gathered.is_cuda:
+            # One launch: support, uniforms and chain test per request (``sparse_rs_kernel``).
+            from .sparse_rs_kernel import fused_verify
+
+            if not use_fast:
+                counts[0].add_(1)
+            accepted, num_accepted = fused_verify(
+                gathered.contiguous(),
+                mapping.tp_size,
+                rows,
+                spec_metadata.temperatures[:rows],
+                spec_metadata.top_ks[:rows],
+                top_ps,
+                min_ps,
+                k_cap,
+                draft_tokens,
+                compact.ids,
+                compact.vals,
+                slots,
+                seed,
+                offset,
+                counts,
+                _sparse_rs.U_BITS,
+                inc_step_count=use_fast,
+                num_warps=8 if use_fast else 4,
+            )
+        else:
+            counts[0].add_(1)
+            vals, cand_ids, last = _sparse_rs.unpack(gathered, mapping.tp_size, rows)
+            probs, overflow, outside = _sparse_rs.target_support(
+                vals,
+                last,
+                spec_metadata.temperatures[:rows],
+                spec_metadata.top_ks[:rows],
+                top_ps,
+                min_ps,
+                k_cap,
+            )
+            u = _sparse_rs.uniforms(seed, offset, kk + 1)
+            accepted, num_accepted = _sparse_rs.chain_verify(
+                probs, cand_ids, draft_tokens, compact.ids[slots, :kk], compact.vals[slots, :kk], u
+            )
+            counts[1].add_(overflow.sum())
+            counts[2].add_(outside.sum())
+        # The built-in method's forced-acceptance tail.
+        if worker.force_num_accepted_tokens != 0.0:
+            accepted[:, 1 : kk + 1].copy_(draft_tokens.to(torch.int32))
+        num_accepted = worker._apply_force_accepted_tokens(
+            num_accepted, 0, kk, spec_metadata=spec_metadata
+        )
+        return accepted, num_accepted
+
+    def sparse_report(self) -> str:
+        """The sparse verify's counters (steps, rows that may miss tied candidates, rows outside the contract)."""
+        if self.sparse_counts is None:
+            return ""
+        steps, overflow, outside = (int(x) for x in self.sparse_counts.tolist())
+        return (
+            f"[musespark_open] {_sparse_rs.ENV}={self.sparse_k_cap}: {steps} sparse verifies, "
+            f"{overflow} rows with possibly unsent tied candidates, {outside} rows outside the contract"
+        )
+
     def vocab_parallel(self, logits) -> bool:
         """Whether ``logits`` is the pending row of a vocab-parallel step."""
         return self.owns(logits) and self.pending_local is not None and not self.pending_dist
@@ -1102,6 +1317,7 @@ class TargetHead:
         under ``TRTLLM_RS_COMPACT_DRAFT_PROBS`` that verify rebuilds the draft rows in
         its storage once the target probabilities exist.
         """
+        self.sparse_armed = False
         gathered = self._gather_now(logits)
         return mark_private_verify_logits(
             soft_capped_logits(
@@ -1113,6 +1329,7 @@ class TargetHead:
         """Consume a pending row nothing sampled (resets its inbox words; a vocab-parallel or an
         ``s2`` row has none, and is dropped without a gather)."""
         self.rs_pending = None
+        self.sparse_armed = False
         if self.pending_s2:
             # An s2 row's exchanges run only in sample / materialize, on every rank alike.
             self.pending = None
@@ -1226,10 +1443,32 @@ class TargetHeadDFlashWorker(DFlashWorker):
             )
             and not head.row_owner_verifies(self, spec_metadata, num_contexts, batch_size)
         ):
-            logits = head.materialize(logits)
+            if head.sparse_takes(
+                self, logits, draft_tokens, num_contexts, batch_size, spec_metadata
+            ):
+                # MUSESPARK_OPEN_SPARSE_RS: the row stays on the ranks; the built-in rejection method hands the step
+                # to ``_sparse_rejection_verify``.
+                head.sparse_armed = True
+            else:
+                logits = head.materialize(logits)
         return super()._accept_draft_tokens(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata
         )
+
+    def _sparse_rejection_verify(
+        self, logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata
+    ):
+        """The built-in rejection method's result on the top-k candidates for a step ``_accept_draft_tokens`` armed
+        (``MUSESPARK_OPEN_SPARSE_RS``); None otherwise (the built-in body runs)."""
+        head = self._split_sampler_head
+        if not head.sparse_armed:
+            return None
+        if not head.owns(logits) or num_contexts != 0:
+            head.sparse_armed = False
+            raise RuntimeError(
+                "[musespark_open] sparse_rs: the armed verify received other logits or a context row"
+            )
+        return head.sparse_verify(self, draft_tokens, batch_size, spec_metadata)
 
     def _sample_tokens_for_batch(self, logits, spec_metadata, num_contexts, batch_size):
         head = self._split_sampler_head
@@ -1431,7 +1670,8 @@ def widen(llm, vp_max_rows: int = 0, head_chunk_rows: int = 0, dist_chunk: bool 
         head.dist_chunk = True
         logger.info(
             f"[musespark_open] wide_split_sampler DIST_CHUNK: decode steps of {_hs.MAX_ROWS + 1}.."
-            f"{2 * head.dist.max_rows} rows on the distributed sampler in calls of at most {head.dist.max_rows} rows"
+            f"{DIST_CHUNKS * head.dist.max_rows} rows on the distributed sampler in calls of at most "
+            f"{head.dist.max_rows} rows"
         )
     if head.max_rows == _hs.WIDE_MAX_ROWS:
         return False

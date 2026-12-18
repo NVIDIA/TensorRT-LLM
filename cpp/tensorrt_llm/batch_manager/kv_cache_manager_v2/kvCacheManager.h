@@ -127,6 +127,57 @@ public:
     // Clear all reusable (committed) blocks from the radix tree.
     void clearReusableBlocks();
 
+    // A handed-off chain leaves the reuse tree (no existing path calls this). For the blocks in
+    // [beg, end) of each range (`blockRanges` = beg0, end0, beg1, end1, ...) along the full-block
+    // token path of `tokens` under `reuseScope`, every life cycle's committed page that no request
+    // holds is dropped now: its slot goes back to the pool and the tree is pruned as on eviction.
+    // Dropping a full-attention (or sink) page removes its block's whole subtree, so every chain
+    // below that block leaves the tree too; a caller that keeps a shared prefix starts its ranges
+    // after it. A page a request holds stays with the request (counted `held`).
+    struct CommittedDropCounts
+    {
+        int matchedBlocks{0};
+        int dropped{0};
+        int held{0};
+        int unqueued{0};
+    };
+
+    CommittedDropCounts dropCommittedBlocks(
+        ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges);
+
+    // For blocks [beg, end) of blockRanges along the same path, every life cycle's committed page takes priority
+    // `priority`: a queued page is requeued under it (its LRU place among that priority's pages: now), a page a
+    // request holds keeps it for when it is released. A block whose page is gone (evicted, or its slot borrowed)
+    // is only counted among matched blocks. Counts: matched_blocks, requeued, held, unqueued, unchanged.
+    struct CommittedPriorityCounts
+    {
+        int matchedBlocks{0};
+        int requeued{0};
+        int held{0};
+        int unqueued{0};
+        int unchanged{0};
+    };
+
+    CommittedPriorityCounts reprioritizeCommittedBlocks(ReuseScope const& reuseScope, TokenSpan tokens,
+        bool knownNoDigest, std::vector<int> const& blockRanges, Priority priority);
+
+    // External pages: GPU slots lent to an owner outside the radix tree and the KvCaches (ExternalPage in page.h,
+    // StorageManager::borrowExternal and friends). Each takes the exclusive API lock. No other path calls them.
+    std::vector<uint64_t> borrowExternalPages(
+        LifeCycleId lifeCycle, int count, Priority priority, Priority floor, CudaStream stream);
+    std::vector<bool> holdExternalPages(std::vector<uint64_t> const& tags);
+    int unholdExternalPages(std::vector<uint64_t> const& tags, Priority priority, CudaStream stream);
+    int releaseExternalPages(std::vector<uint64_t> const& tags, CudaStream stream);
+    std::vector<uint64_t> takeRevokedExternalPages();
+    std::vector<int64_t> externalPageSlotIds(std::vector<uint64_t> const& tags);
+    int numExternalPages() const;
+    // Pages of the hot pool group of `lifeCycle` queued for eviction below `bound` (StorageManager::numEvictableBelow):
+    // with the free slots, what borrowExternalPages at floor `bound` may take.
+    int numEvictablePagesBelow(LifeCycleId lifeCycle, Priority bound) const;
+    // The generation words of the slots of the hot pool group of `lifeCycle` (StorageManager::externalGenerations):
+    // (host address, number of slots).
+    std::pair<uintptr_t, int64_t> externalPageGenerations(LifeCycleId lifeCycle);
+
     // ---- KvCache creation -------------------------------------------------
 
     // Create a new KvCache. Returned cache is SUSPENDED; call resume() with a stream.

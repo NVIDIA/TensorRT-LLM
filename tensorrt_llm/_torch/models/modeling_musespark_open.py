@@ -95,7 +95,18 @@ import contextlib
 import contextvars
 import copy
 import os
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Literal, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 import triton
@@ -423,6 +434,23 @@ def _ctx_fusions_enabled() -> bool:
 _CTX_FUSIONS = _ctx_fusions_enabled()
 _JOIN_MIN_ROWS = 128
 _JOIN_ROWS = 4
+
+
+_MODELING_V2 = "tensorrt_llm._torch._experimental.modeling_v2."
+
+
+def _ctx_fusions_stand_down(layers) -> None:
+    """The context-step fusions stand down for good when a modeling_v2 target re-classed the MoE blocks: the target
+    owns its own fusions, and the built-in ones do not fit its modules (e.g. TEP8 GEN's prologue MoE)."""
+    global _CTX_FUSIONS
+    if _CTX_FUSIONS and any(
+        type(getattr(layer, "feed_forward", None)).__module__.startswith(_MODELING_V2)
+        for layer in layers
+    ):
+        _CTX_FUSIONS = False
+        logger.info(
+            "[musespark_open] MUSESPARK_OPEN_CTX_FUSIONS stands down: a modeling_v2 target re-classed the MoE"
+        )
 
 
 def _capture_slice(
@@ -2747,6 +2775,37 @@ def _reserve_mnnvl_all_reduce_workspace(layers: nn.ModuleList, max_num_tokens: i
         get_or_scale_allreduce_mnnvl_workspace(mapping, dtype, buffer_size_bytes=size)
 
 
+#: TLLM_MUSESPARK_ROUTER_WARMUP=1 (default off; serving_jit.WARMUP_ENV): before serving, call the router once for every
+#: row count a forward of this rank can route, so no specialization of its kernels is compiled or loaded while serving.
+#: They are keyed by the row count: the tensor-core router takes it as a constexpr (TOKENS, SIZE = TOKENS x 256, every
+#: count in [16, 128] its own kernel; one run compiled TOKENS 49 twelve minutes into its measured window), the
+#: dep8 flat chain's BF16x3 routers by their tile and split-K buckets (Dep8MoE._d8_warm_router_once walks those), and
+#: a cached specialization still loads a module at its first use in each process. (The only other shape-keyed kernel
+#: in the shared Triton cache, _multi_request_prep_append_kernel, belongs to the sm_103 TEP model, which the DEP
+#: configurations do not run.) Kept below every @triton.jit of this file: a kernel's starting line is part of its
+#: Triton cache key, so moving one line would miss every cached specialization of it.
+ROUTER_WARMUP_ENV = "TLLM_MUSESPARK_ROUTER_WARMUP"
+_ROUTER_WARMED: set = set()
+
+
+def router_warmup_from_env() -> bool:
+    return os.environ.get(ROUTER_WARMUP_ENV, "0") == "1"
+
+
+def warm_router_rows(
+    router: Callable[[torch.Tensor], torch.Tensor], device: torch.device, rows: int
+) -> float:
+    """Call ``router`` once for every row count 1..rows on one zeroed BF16 ``[rows, 8192]`` scratch input (its
+    contiguous leading rows), the way a forward of that many tokens calls it; returns the host seconds taken."""
+    import time
+
+    hidden = torch.zeros((rows, 8192), device=device, dtype=torch.bfloat16)
+    start = time.monotonic()
+    for n in range(1, rows + 1):
+        router(hidden[:n])
+    return time.monotonic() - start
+
+
 class MuseSparkOpenMoE(nn.Module):
     """Router + pooled experts + per-expert post-norm combine + unpooler.
 
@@ -2795,6 +2854,9 @@ class MuseSparkOpenMoE(nn.Module):
             and torch.cuda.is_available()
             and fused_kernels_supported(torch.cuda.get_device_capability())
         )
+        self._router_warmup = router_warmup_from_env()
+        #: ROUTER_WARMUP_ENV: the warm-up walks every row count 1..this (the most a forward of this rank routes).
+        self._router_warmup_rows = int(getattr(model_config, "max_num_tokens", 0) or 8192)
         # EP reduces normalized local experts; pure TP must instead reduce
         # each expert's FC2 partials before its nonlinear normalization.
         pure_ep = self.mapping.moe_tp_size == 1 and (
@@ -2870,7 +2932,8 @@ class MuseSparkOpenMoE(nn.Module):
         # ``do_finalize=False`` -- the per-expert norm needs the unfinalized
         # triple on every layer, and the generic BF16 fallback
         # (CutlassFusedMoE) does not provide it. The MEGAMOE families have no
-        # BF16 member at all, so those requests also drop to TRTLLM here.
+        # BF16 member at all, and CUTEDSL's BF16 path always finalizes, so
+        # those requests also drop to TRTLLM here.
         layer_model_config = model_config
         layer_quant_config = None
         global_quant_config = model_config.quant_config
@@ -2885,6 +2948,7 @@ class MuseSparkOpenMoE(nn.Module):
                 kv_cache_quant_algo=global_quant_config.kv_cache_quant_algo
             )
             if str(getattr(model_config, "moe_backend", "")).upper() in (
+                "CUTEDSL",
                 "MEGAMOE_CUTEDSL",
                 "MEGAMOE_DEEPGEMM",
             ):
@@ -2997,11 +3061,38 @@ class MuseSparkOpenMoE(nn.Module):
             projected = torch.nn.functional.linear(hidden_states, weight)
         return workspace.gather(projected)
 
+    def _warm_router_once(self, weight: torch.Tensor) -> None:
+        """ROUTER_WARMUP_ENV: the first eager router call of this process on this device (the executor's start-up
+        warm-up) calls ``router_logits`` once for every row count it serves with Triton kernels, on a scratch input, so
+        every specialization its paths take (the projection kernel's row / warp variants, the tensor-core router's
+        token counts, the CuTe BF16x3 router's split-K buckets when it is on) is compiled or loaded before serving:
+        1..128, or 1.._router_warmup_rows with the CuTe BF16x3 router (above 128 rows the FP32 fallback,
+        ``self.router``, is cuBLAS: nothing to warm). Never inside a CUDA graph capture or torch.compile, never twice
+        per device. Outputs are discarded; no model state changes."""
+        if (
+            not weight.is_cuda
+            or weight.device.index in _ROUTER_WARMED
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        _ROUTER_WARMED.add(weight.device.index)
+        rows = self._router_warmup_rows
+        if not getattr(self, "_bf16x3_router_enabled", False):
+            rows = min(rows, 128)
+        seconds = warm_router_rows(self.router_logits, weight.device, rows)
+        logger.info(
+            f"[musespark_open] {ROUTER_WARMUP_ENV}=1: the router warmed for every row count 1..{rows} in "
+            f"{seconds:.2f} s on cuda:{weight.device.index}"
+        )
+
     def router_logits(
         self, hidden_states: torch.Tensor, router_input_f32: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         """FP32 router logits, scaled by the metap multiplier before routing."""
         weight = getattr(self.router, "weight", None)
+        if getattr(self, "_router_warmup", False) and weight is not None:
+            self._warm_router_once(weight)
         if (
             getattr(self, "_bf16x3_router_enabled", False)
             and weight is not None
@@ -3242,6 +3333,7 @@ class MuseSparkOpenMoE(nn.Module):
         attn_metadata: AttentionMetadata,
         *,
         sp_num_tokens: Optional[int] = None,
+        router_input_f32: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0] if sp_num_tokens is None else sp_num_tokens
         finalize_ar_used = False
@@ -3250,10 +3342,12 @@ class MuseSparkOpenMoE(nn.Module):
         if handed is not None:
             self.ctx_router_input = None
         if sp_num_tokens is None:
-            if handed is None or handed[0] is not hidden_states:
-                router_logits, pooled = self.prepare_moe_inputs(hidden_states)
-            else:
+            if router_input_f32 is not None:
+                router_logits, pooled = self.prepare_moe_inputs(hidden_states, router_input_f32)
+            elif handed is not None and handed[0] is hidden_states:
                 router_logits, pooled = self.prepare_moe_inputs(hidden_states, handed[1])
+            else:
+                router_logits, pooled = self.prepare_moe_inputs(hidden_states)
         else:
             if getattr(self.experts, "comm", None) is not None:
                 raise ValueError("Prefill sequence parallelism requires MoE without external comm")
@@ -3602,14 +3696,37 @@ class MuseSparkOpenDecoderLayer(DecoderLayer):
         # prep branch's separate post_attn_norm and add_attn, because there is
         # no longer a boundary between them to annotate.
         with self.nvtx("norm_add_attn"):
+            router_input_f32 = None
             if isinstance(attn_out, SplitProjection):
                 hidden_states, ffn_input = self._sp_tail_pipeline(self, hidden_states, attn_out)
             else:
-                hidden_states, ffn_input = self.add_attn._add_after_rmsnorm_and_norm(
-                    hidden_states, attn_out, self.post_attn_norm.variance_epsilon, self.pre_ffn_norm
-                )
+                if _CTX_FUSIONS and sp_num_tokens is None and attn_out.shape[0] > 128:
+                    from .._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.kernels.context_sequence_parallel.router_input import (  # noqa: E501
+                        join_with_router_input,
+                    )
+
+                    joined = join_with_router_input(
+                        self.add_attn,
+                        hidden_states,
+                        attn_out,
+                        self.post_attn_norm.variance_epsilon,
+                        self.pre_ffn_norm,
+                    )
+                    if joined is not None:
+                        hidden_states, ffn_input, router_input_f32 = joined
+                if router_input_f32 is None:
+                    hidden_states, ffn_input = self.add_attn._add_after_rmsnorm_and_norm(
+                        hidden_states,
+                        attn_out,
+                        self.post_attn_norm.variance_epsilon,
+                        self.pre_ffn_norm,
+                    )
         with self.nvtx("moe"):
-            if sp_num_tokens is None:
+            if sp_num_tokens is None and router_input_f32 is not None:
+                ffn_out = self.feed_forward(
+                    ffn_input, attn_metadata, router_input_f32=router_input_f32
+                )
+            elif sp_num_tokens is None:
                 ffn_out = self.feed_forward(ffn_input, attn_metadata)
             else:
                 ffn_out = self.feed_forward(ffn_input, attn_metadata, sp_num_tokens=sp_num_tokens)
@@ -3701,6 +3818,12 @@ class MuseSparkOpenModel(DecoderModel):
     #: ``(first, end)`` of this rank's decoder layers under pipeline
     #: parallelism, set by ``__pp_init__``; None runs every layer.
     _pp_stage: Optional[Tuple[int, int]] = None
+    #: Layers of the previous stage whose feed-forward half this stage also holds
+    #: (:func:`pp_overlap_ffn`); empty without an overlapped boundary.
+    _pp_extra_ffn: Tuple[int, ...] = ()
+    #: Own layers whose feed-forward half this stage does not hold (the next stage
+    #: runs it, :func:`pp_overlap_ffn`); empty without an overlapped boundary.
+    _pp_dropped_ffn: Tuple[int, ...] = ()
 
     def __init__(self, model_config: ModelConfig[MuseSparkOpenConfig]):
         super().__init__(model_config)
@@ -3791,6 +3914,9 @@ class MuseSparkOpenModel(DecoderModel):
             tp_nodes = len({rank // mapping.gpus_per_node for rank in mapping.tp_group})
             if mapping.tp_size == 8:
                 sharded_topology = mapping.moe_ep_size == 8
+            elif mapping.tp_size == 16 and os.getenv("MUSESPARK_OPEN_SM103_TEP16", "") == "1":
+                # TP16 / EP16 over four trays, opt-in with the TP16 composition's switch.
+                sharded_topology = mapping.moe_ep_size == 16 and tp_nodes == 4
             elif mapping.tp_size == 4:
                 sharded_topology = mapping.moe_ep_size == 4 and tp_nodes == 1
             else:
@@ -3832,6 +3958,9 @@ class MuseSparkOpenModel(DecoderModel):
             hidden_size=config.hidden_size, eps=config.rms_norm_eps, dtype=config.torch_dtype
         )
         self.dtype = config.torch_dtype
+        # The modeling_v2 target's context_prep op for context steps
+        # (MUSESPARK_OPEN_CTX_FUSIONS=1); None until the first forward decides.
+        self._context_prep = None
 
     def _install_context_prep(self):
         """The TEP4 modeling_v2 target's ``context_prep`` for every layer, or False.
@@ -3841,10 +3970,11 @@ class MuseSparkOpenModel(DecoderModel):
         ``preattn_prep`` op: the pre-attention prep chain (query / gate split, the
         per-head norms, the query pre-scale, RoPE, the concat) in one launch,
         bit-identical to the built-in chain. Above 512 rows the op runs vectorized.
-        Each attention-side join is also pointed at its layer's MoE
-        (``MuseSparkOpenGatedResidual._router_input_moe``).
         """
         if not _CTX_FUSIONS:
+            return False
+        # A modeling_v2 target that re-classed the attention modules owns their prep (its own preattn_prep).
+        if any(type(layer.self_attn) is not MuseSparkOpenAttention for layer in self.layers):
             return False
         from .._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep import (  # noqa: E501
             attention as _v2_attention,
@@ -3855,8 +3985,6 @@ class MuseSparkOpenModel(DecoderModel):
 
         for layer in self.layers:
             _v2_attention.MuseSparkOpenTepAttention.adopt(layer.self_attn)
-            # A plain attribute: nn.Module.__setattr__ would register the MoE as a child of the join.
-            object.__setattr__(layer.add_attn, "_router_input_moe", layer.feed_forward)
         return _vectorized_preattn_prep(_v2_prep.preattn_prep)
 
     def __pp_init__(self) -> None:
@@ -3885,12 +4013,20 @@ class MuseSparkOpenModel(DecoderModel):
             skip_forward(self.embed_tokens)
         if not mapping.is_last_pp_rank():
             skip_forward(self.norm)
+        extra, dropped = _pp_overlap_ffn_for(first, end, num_layers)
         for layer_idx, layer in enumerate(self.layers):
             if first <= layer_idx < end:
+                if layer_idx in dropped:
+                    for module in _ffn_half_modules(layer):
+                        remove_weights(module)
                 continue
-            keep = [layer.pre_qkv_proj_norm] if layer_idx == end else None
-            skip_forward(layer, ignore_modules=keep)
+            keep = [layer.pre_qkv_proj_norm] if layer_idx == end else []
+            if layer_idx in extra:
+                keep += _ffn_half_modules(layer)
+            skip_forward(layer, ignore_modules=keep or None)
         self._pp_stage = (first, end)
+        self._pp_extra_ffn = extra
+        self._pp_dropped_ffn = dropped
 
     def _forward_pipeline_stage(
         self,
@@ -3910,6 +4046,11 @@ class MuseSparkOpenModel(DecoderModel):
         """
         mapping = self.model_config.mapping
         first, end = self._pp_stage
+        if self._pp_extra_ffn or self._pp_dropped_ffn:
+            raise ValueError(
+                "MuseSparkOpen: a stage built with overlapped boundaries (pp_overlap_ffn) runs "
+                "only under a modeling target's stage forward"
+            )
         if mapping.is_first_pp_rank():
             if inputs_embeds is None:
                 inputs_embeds = self.embed_tokens(input_ids)
@@ -3999,6 +4140,8 @@ class MuseSparkOpenModel(DecoderModel):
         # FP32 residual stream, entered once.
         hidden_states = embeds.to(torch.float32)
 
+        if _CTX_FUSIONS:
+            _ctx_fusions_stand_down(self.layers)
         context_prep = self._context_prep
         if context_prep is None:
             context_prep = self._context_prep = self._install_context_prep()
@@ -4082,6 +4225,61 @@ def pp_dflash_context_server() -> Iterator[None]:
 def in_pp_dflash_context_server() -> bool:
     """Whether the caller runs inside :func:`pp_dflash_context_server`."""
     return _PP_DFLASH_CONTEXT_SERVER.get()
+
+
+# Overlapped pipeline-stage boundaries: per boundary layer, ``(layer, moved)``.
+_PP_OVERLAP_FFN: contextvars.ContextVar[Tuple[Tuple[int, bool], ...]] = contextvars.ContextVar(
+    "musespark_open_pp_overlap_ffn", default=()
+)
+
+
+@contextlib.contextmanager
+def pp_overlap_ffn(boundaries: Sequence[Tuple[int, bool]]) -> Iterator[None]:
+    """Build the pipeline stages inside with overlapped boundaries.
+
+    Each ``(layer, moved)`` names the last layer of a stage whose feed-forward half
+    (the MoE, the post-FFN norm and the FFN-side gated residual) the next stage
+    also holds; with ``moved`` the stage that owns the layer drops it, since the
+    next stage always runs it. Only the feed-forward half crosses: the layer's
+    attention and its KV cache stay on the stage ``Mapping.pp_layers`` gives it.
+    :meth:`MuseSparkOpenModel.__pp_init__` keeps the modules accordingly and the
+    weight loader loads each stage's halves. Running the halves is the modeling
+    target's stage forward; the built-in stage forward refuses such a stage.
+
+    The marker covers only the code inside the ``with`` block, on the calling
+    thread; empty (the default) builds the stages as ``Mapping.pp_layers`` splits
+    them.
+    """
+    token = _PP_OVERLAP_FFN.set(tuple((int(layer), bool(moved)) for layer, moved in boundaries))
+    try:
+        yield
+    finally:
+        _PP_OVERLAP_FFN.reset(token)
+
+
+def _pp_overlap_ffn_for(
+    first: int, end: int, num_layers: int
+) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """``(extra, dropped)`` for the stage ``[first, end)`` under :func:`pp_overlap_ffn`."""
+    extra, dropped = [], []
+    for layer, moved in _PP_OVERLAP_FFN.get():
+        if not 0 <= layer < num_layers - 1:
+            raise ValueError(f"MuseSparkOpen overlapped boundary layer {layer} is out of range")
+        if layer + 1 == first:
+            extra.append(layer)
+        elif layer + 1 == end and moved:
+            if end - first < 2:
+                raise ValueError(
+                    f"MuseSparkOpen stage [{first}, {end}) cannot hand the feed-forward half of "
+                    f"its only layer {layer} to the next stage"
+                )
+            dropped.append(layer)
+    return tuple(extra), tuple(dropped)
+
+
+def _ffn_half_modules(layer: nn.Module) -> List[nn.Module]:
+    """The modules of a decoder layer's feed-forward half."""
+    return [layer.feed_forward, layer.post_ffn_norm, layer.add_ffn]
 
 
 def _is_dflash_trtllm(spec_config: Any) -> bool:

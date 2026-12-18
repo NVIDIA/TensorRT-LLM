@@ -43,6 +43,7 @@ class _Worker:
         self._ctx_block_offset = offset
         self._ctx_block_divisor = divisor
         self._ctx_unified_cache = unified
+        self._ctx_alloc_pages = None
 
     def clone(self):
         other = object.__new__(_Worker)

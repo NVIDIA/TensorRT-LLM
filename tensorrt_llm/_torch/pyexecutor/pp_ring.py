@@ -117,18 +117,21 @@ def relay_lag(pp_size: int, num_micro_batches: int, async_relay: bool) -> int:
     return pp_size if async_relay else num_micro_batches
 
 
-def executed_microbatch_offset(is_last_pp_rank: bool, lag: int) -> int:
+def executed_microbatch_offset(is_last_pp_rank: bool, lag: int, last_rank_depth: int = 1) -> int:
     """Offset from the current slot to the slot whose sample state this rank relays now.
 
     The relay chain runs ``(pp_size - 1) -> 0 -> 1 -> ... -> (pp_size - 2)``: the
-    last rank relays the micro-batch it ran in the previous iteration, every other
-    rank the micro-batch launched ``lag - 1`` iterations earlier.
+    last rank relays the micro-batch it ran in the previous iteration (the one
+    launched ``last_rank_depth`` iterations earlier with ``TLLM_PP_ASYNC_DEPTH``,
+    ``pp_async_depth.py``), every other rank the micro-batch launched ``lag - 1``
+    iterations earlier.
 
     Args:
         is_last_pp_rank: whether this rank is the last pipeline stage.
         lag: the relay lag (``relay_lag``).
+        last_rank_depth: host run-ahead depth of the last stage (1: the stock loop).
     """
-    return -1 if is_last_pp_rank else 1 - lag
+    return -last_rank_depth if is_last_pp_rank else 1 - lag
 
 
 def last_rank_due_relay_slot(microbatch_id: int, lag: int, num_micro_batches: int) -> int:

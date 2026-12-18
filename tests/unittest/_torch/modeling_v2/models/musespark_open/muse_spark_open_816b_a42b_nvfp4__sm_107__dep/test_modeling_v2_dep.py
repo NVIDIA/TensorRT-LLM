@@ -292,6 +292,7 @@ _TEP_CLASS = type("ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Tep", (), {})
 _TEP103_CLASS = type("ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep", (), {})
 _PP_CLASS = type("ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Pp", (), {})
 _DEP_CLASS = type("ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep", (), {})
+_DEP8_CLASS = type("ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8", (), {})
 
 #: The sm107 TEP route's forced-acceptance policy calls, as (sm, tp).
 _FORCED_POLICY: list = []
@@ -299,7 +300,7 @@ _FORCED_POLICY: list = []
 
 @pytest.fixture
 def targets(monkeypatch):
-    """``route``'s four target imports and the sm107 TEP route's forced-acceptance policy,
+    """``route``'s five target imports and the sm107 TEP route's forced-acceptance policy,
     answered by stand-in modules; the DEP knob unset."""
     monkeypatch.delenv(_KNOB, raising=False)
     for package, cls in (
@@ -307,6 +308,7 @@ def targets(monkeypatch):
         (_TEP103_PKG, _TEP103_CLASS),
         (_PP_PKG, _PP_CLASS),
         (_DEP_PKG, _DEP_CLASS),
+        (f"{_FAMILY_PKG}.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8", _DEP8_CLASS),
     ):
         monkeypatch.setitem(sys.modules, package, _package(package, _FAMILY))
         monkeypatch.setitem(
@@ -421,11 +423,21 @@ def test_other_attention_dp_layouts_have_no_target(targets, monkeypatch, kwargs)
         ROUTING.route(_Config(), m, (10, 7), None)
 
 
-def test_dep_on_sm103_or_another_shape_has_no_target(targets, monkeypatch):
+def test_dep_on_sm103_routes_to_the_gb300_dep_target_and_another_shape_has_no_target(
+    targets, monkeypatch
+):
+    # sm103 attention DP is the GB300 DEP target's (``..._sm_107__dep8``), with or without the sm107 knob.
+    dep8_pkg = f"{_FAMILY_PKG}.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8"
+    dep8_class = type("ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8", (), {})
+    monkeypatch.setitem(sys.modules, dep8_pkg, _package(dep8_pkg, _FAMILY))
+    monkeypatch.setitem(
+        sys.modules,
+        f"{dep8_pkg}.modeling",
+        _module("modeling", **{dep8_class.__name__: dep8_class}),
+    )
     monkeypatch.setenv(_KNOB, "1")
     m = mapping(**dep(8))
-    with pytest.raises(_NoTarget):
-        ROUTING.route(_Config(), m, (10, 3), None)
+    assert ROUTING.route(_Config(), m, (10, 3), None) is dep8_class
     with pytest.raises(_NoTarget):
         ROUTING.route(_Config(num_experts=128), m, (10, 7), None)
 
@@ -444,8 +456,8 @@ def test_the_claims_suite_reads_the_dep_target_off_routing():
         "muse_spark_open_816b_a42b_nvfp4__sm_107__dep",
         "ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep",
     ) in routed
-    # The PP target, the sm103 TEP and TEP8 targets, the sm107 TEP target, and this one.
-    assert len(routed) == 5
+    # The PP target, the sm103 TEP, TEP8 and DWDP targets, the GB300 DEP target, the sm107 TEP target, and this one.
+    assert len(routed) == 7
     on_disk = {p.parent.name for p in _FAMILY.glob("*/modeling.py")}
     assert on_disk == {target for target, _ in routed}
 

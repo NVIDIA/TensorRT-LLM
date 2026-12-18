@@ -34,7 +34,7 @@ per window size) without any of them being special cases.
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -100,6 +100,9 @@ class KvCacheRegion:
     stride: int
     num_slots: int
     buffers: Tuple[KvCacheBufferRef, ...]
+    #: Element type of every buffer in the region when they all share one (e.g. FP8 target layers vs a BF16
+    #: drafter's layers in the same layer group), else None. A typed reader must not assume ``KvCacheLayout.dtype``.
+    dtype: Optional[torch.dtype] = None
 
     def address_of(self, slot_id: int) -> int:
         """Device address of this region for ``slot_id``."""
@@ -263,6 +266,25 @@ def _num_sink_tokens(init_config, local_layer_id: int) -> Optional[int]:
     return None if sinks is None else int(sinks)
 
 
+def _region_dtype(
+    manager: "KVCacheManagerV2", buffers: Sequence[KvCacheBufferRef]
+) -> Optional[torch.dtype]:
+    """The one element type of a region's key / value buffers (``manager.get_layer_dtype``), else None: a region
+    with other roles (block scales), mixed layer dtypes, or a manager that cannot tell."""
+    get = getattr(manager, "get_layer_dtype", None)
+    if get is None or not buffers:
+        return None
+    dtypes = set()
+    for buffer in buffers:
+        if buffer.role not in ("key", "value"):
+            return None
+        try:
+            dtypes.add(binding_to_torch_dtype(get(buffer.layer_id)))
+        except Exception:  # noqa: BLE001 - unknown is reported as None, never guessed
+            return None
+    return dtypes.pop() if len(dtypes) == 1 else None
+
+
 def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
     """Describe the cache's page regions for a KV connector.
 
@@ -304,20 +326,22 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
         for desc in impl.get_aggregated_pages(buffer_ids):
             if int(desc.layer_group_id) != layer_group_id:
                 continue
+            refs = tuple(
+                KvCacheBufferRef(
+                    layer_id=global_by_local[int(b.id.layer_id)],
+                    role=str(b.id.role),
+                    expansion=int(b.expansion),
+                )
+                for b in desc.buffers
+            )
             regions.append(
                 KvCacheRegion(
                     base=int(desc.base),
                     size=int(desc.size),
                     stride=int(desc.stride),
                     num_slots=num_slots,
-                    buffers=tuple(
-                        KvCacheBufferRef(
-                            layer_id=global_by_local[int(b.id.layer_id)],
-                            role=str(b.id.role),
-                            expansion=int(b.expansion),
-                        )
-                        for b in desc.buffers
-                    ),
+                    buffers=refs,
+                    dtype=_region_dtype(manager, refs),
                 )
             )
 

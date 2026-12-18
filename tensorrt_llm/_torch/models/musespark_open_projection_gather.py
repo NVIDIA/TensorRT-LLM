@@ -29,8 +29,8 @@ from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm.mapping import Mapping
 
 _PROGRAMS = 32
-# TP4 on one four-GPU GB300 node or TP8 over two.
-_WORLD_SIZES = (4, 8)
+# TP4 on one four-GPU GB300 node or TP8 over two; TP16 over four (the Triton kernel is generic in WORLD).
+_WORLD_SIZES = (4, 8, 16)
 _MAX_TOKENS = 128
 _MAX_COLUMNS = 8192
 _PAYLOAD_WORD_BYTES = 8
@@ -117,7 +117,9 @@ class ProjectionGatherWorkspace:
             or mapping.enable_attention_dp
             or mapping.cp_size != 1
         ):
-            raise ValueError("Projection gather requires TP4 or TP8 without attention DP or CP")
+            raise ValueError(
+                "Projection gather requires TP4, TP8 or TP16 without attention DP or CP"
+            )
         if not all(Distributed.get(mapping).tp_allgather(MnnvlMemory.supports_mnnvl())):
             raise ValueError("Projection gather requires NVLink on every TP rank")
         MnnvlMemory.initialize()

@@ -11,6 +11,7 @@ perception towers when they are built. The drafter's weights come from the
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenModel
@@ -84,7 +85,13 @@ def install_loaded_features(
     ``decode_qkv_mxfp8`` lever, ``decode_qkv_mxfp8.install`` (the published decode steps'
     QKV projections on those copies; collective).
     """
-    if plan.enabled("replicated_experts"):
+    split = _shared_ep_bf16_ring(text_model, plan)
+    if split is not None:
+        # shared_ep with MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING=1: the owner-only window on the NVFP4 layers
+        # (their decode runs on the shared stack), the ring window on the BF16 layers
+        _install_owner_window(split[0], mapping, plan)
+        _install_ring_buddy(split[1], mapping, plan)
+    elif plan.enabled("replicated_experts"):
         _install_ring_buddy(text_model, mapping, plan)
     elif plan.enabled("persistent_experts") or plan.enabled("bf16_routed_experts"):
         _install_owner_window(text_model, mapping, plan)
@@ -189,6 +196,62 @@ def install_loaded_features(
         # Lossy, on only by its knob; after context_fp8_dense, whose QKV copies it reads.
         # Its refusals are agreed over the TP group and raise: the knob asked for it.
         _decode_qkv_mxfp8.install(text_model, mapping, compute_capability)
+    if os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_GROUPS", "").strip() not in ("", "0", "1"):
+        from .kernels.shared_ep import install as _shared_ep
+
+        # Off by default; last, so its MoE class sits in front of every expert path above. Collective over the
+        # shared expert-parallel domain (every rank of every group).
+        _shared_ep.install(text_model, mapping)
+    if os.environ.get("MUSESPARK_OPEN_ROUTE_REPLAY", "").strip():
+        from .kernels.shared_ep import replay as _route_replay
+
+        # Off by default: replayed real routing for performance A/B runs (either arm; changes outputs).
+        _route_replay.install(mapping)
+    if os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_STATS", "").strip():
+        from .kernels.shared_ep import stats as _shared_ep_stats
+
+        # Off by default: per-rank placement counts for A/B runs (either arm).
+        _shared_ep_stats.install(mapping)
+
+
+def _shared_ep_bf16_ring(text_model, plan: "_dispatch.Plan"):
+    """With shared_ep and ``MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING=1`` (default off; ``replicated_experts``
+    dropped, an owner-window path planned): (NVFP4 layers, other MoE layers) as two layer views, else None.
+
+    ``=2`` (default off): the same split with ``replicated_experts`` kept on, so the BF16 layers keep the TP8 ring
+    and the levers built on it (``three_window_placement``, ``tep8_ring_buddy_wide`` / ``_pdl``,
+    ``tep8_tile_placement`` with its BF16 costs), as a 2xTEP8 deployment runs them; the NVFP4 layers stay on the
+    owner-only window their shared stacks are gathered from. Layer-fused paths that would run an NVFP4 layer's MoE
+    outside the shared class are refused."""
+    mode = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING", "").strip()
+    if (
+        mode not in ("1", "2")
+        or os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_GROUPS", "").strip() in ("", "0", "1")
+        or plan.enabled("replicated_experts") != (mode == "2")
+        or not (plan.enabled("persistent_experts") or plan.enabled("bf16_routed_experts"))
+    ):
+        return None
+    if mode == "2":
+        fused = [
+            name for name in ("megakernel", "row_owner_moe", "hot_replicas") if plan.enabled(name)
+        ]
+        if fused:
+            raise ValueError(
+                "[musespark_open] shared_ep: MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING=2 runs every NVFP4 decode MoE "
+                f"on the shared class; turn off {', '.join(fused)}"
+            )
+    import types
+
+    from .kernels.replicated_experts.ring_buddy import expert_format
+
+    nvfp4, other = [], []
+    for layer in text_model.layers:
+        try:
+            fmt = expert_format(layer.feed_forward)
+        except (AttributeError, TypeError):  # not an expert leaf: the ring install skips it
+            fmt = None
+        (nvfp4 if fmt == "nvfp4" else other).append(layer)
+    return types.SimpleNamespace(layers=nvfp4), types.SimpleNamespace(layers=other)
 
 
 def _install_ring_buddy(text_model, mapping, plan: "_dispatch.Plan") -> None:
@@ -196,7 +259,12 @@ def _install_ring_buddy(text_model, mapping, plan: "_dispatch.Plan") -> None:
     from .kernels.replicated_experts import ring_buddy as _ring_buddy
 
     extra = {"persistent": True} if plan.enabled("persistent_experts") else {}
-    if plan.enabled("wide_persistent_experts"):
+    if plan.enabled("persistent_experts"):
+        # The persistent kernel's per-slot compacted build serves every call up to its row limit.
+        from .ops.moe import persistent_experts as _persistent
+
+        extra["persistent_rows"] = _persistent.COMPACT_MAX_ROWS
+    elif plan.enabled("wide_persistent_experts"):
         # As _install_owner_window does: the persistent kernel's wide build serves the 9..16-row calls
         # over the ring-buddy stack's 64-expert window (the stock install passes it only there).
         from .ops.moe import persistent_experts as _persistent
@@ -243,7 +311,12 @@ def _install_owner_window(text_model, mapping, plan: "_dispatch.Plan") -> None:
     from .kernels.replicated_experts import ring_buddy as _ring_buddy
 
     extra = {"persistent": True} if plan.enabled("persistent_experts") else {}
-    if plan.enabled("wide_persistent_experts"):
+    if plan.enabled("persistent_experts"):
+        # The persistent kernel's per-slot compacted build serves every call up to its row limit.
+        from .ops.moe import persistent_experts as _persistent
+
+        extra["persistent_rows"] = _persistent.COMPACT_MAX_ROWS
+    elif plan.enabled("wide_persistent_experts"):
         from .ops.moe import persistent_experts as _persistent
 
         extra["persistent_rows"] = _persistent.WIDE_MAX_ROWS

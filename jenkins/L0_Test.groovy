@@ -188,11 +188,14 @@ ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
 // trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
 LLM_ARTIFACTS_CREDENTIALS_ID = LLM_ARTIFACTS_LOCATIONS.aws.credential
 
+// Proxy for nvcr.io on artifactory.nvidia.com. Its "docker" repository does not proxy nvcr.io.
+NVCR_PROXY_PREFIX = "${ARTIFACTORY_DOCKER_HOST}/nvcr-remote/"
+
 // DLFW torch image
-DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.09-py3"
+DLFW_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/pytorch:26.09-py3"
 
 MODEL_EXPRESS_VERSION = "0.5.1"
-MODEL_EXPRESS_SERVER_IMAGE = "urm.nvidia.com/docker/nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
+MODEL_EXPRESS_SERVER_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
 MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-alpine"
 
 //Ubuntu base image
@@ -1694,7 +1697,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             // finalizer/sweep does not reconcile already-freed resources. If cleanup was
             // skipped under a pending stage failure, leave the entry live for the sweep.
             if (!cleanupFailed) {
-                deregisterSlurmResource(stageName)
+                deregisterSlurmResource(stageName, nodeName)
             }
         }
     }
@@ -3237,7 +3240,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // finalizer/sweep does not reconcile already-freed resources. If cleanup was
             // skipped under a pending stage failure, leave the entry live for the sweep.
             if (!cleanupFailed) {
-                deregisterSlurmResource(stageName)
+                deregisterSlurmResource(stageName, jobUID)
             }
         }
     }
@@ -7102,6 +7105,139 @@ def infraDeferPredicate(Map stageScopes) {
     }
 }
 
+// The "Run LLMAPI Test" stage of a package sanity-check job (launchTestJobs): install the released wheel on a stock
+// image and run l0_sanity_check. A function of its own so that launchTestJobs stays under the JVM method-size limit
+// of the CPS-transformed script (MethodTooLargeException).
+def runLLMAPISanityTest(pipeline, key, values, stageName, gpu_type, k8s_arch, cpu_arch, cpver, pyver, wheelPath)
+{
+    stage("Run LLMAPI Test") {
+        def pipInstallSanitySpec = createKubernetesPodConfig(values[5], gpu_type, k8s_arch)
+        runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", stageName, { attemptTag, isFinalAttempt, retryContext = null ->
+            echo "###### Prerequisites Start ######"
+            echoNodeAndGpuInfo(pipeline, stageName)
+            // Clean up the pip constraint file from the base NGC PyTorch image.
+            if (values[5] == DLFW_IMAGE) {
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "[ -f /etc/pip/constraint.txt ] && : > /etc/pip/constraint.txt || true")
+                // Remove the python3-pygments pip package because the dlfw image already includes a Debian pygments package, which conflicts with the pip-installed version.
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get remove -y python3-pygments")
+                // Remove stale nvidia-cutlass-dsl from the base image to prevent namespace
+                // directory corruption when pip upgrades to the version required by tensorrt_llm.
+                trtllm_utils.llmExecStepWithRetry(
+                    pipeline,
+                    script: "pip3 uninstall -y nvidia-cutlass-dsl nvidia-cutlass-dsl-libs-base " +
+                        "nvidia-cutlass-dsl-libs-core nvidia-cutlass-dsl-libs-cu12 " +
+                        "nvidia-cutlass-dsl-libs-cu13 || true")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: 'rm -rf $(python3 -c "import site; print(site.getsitepackages()[0])")/nvidia_cutlass_dsl*')
+            }
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip git rsync curl wget")
+            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install 'requests>=2.32.4,<3'")
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 uninstall -y tensorrt")
+            if (values[5] != DLFW_IMAGE) {
+                def ubuntu_version = key.contains("UB2404") ? "ubuntu2404" : "ubuntu2204"
+                def platform = cpu_arch == X86_64_TRIPLE ? "x86_64" : "sbsa"
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "wget https://developer.download.nvidia.com/compute/cuda/repos/${ubuntu_version}/${platform}/cuda-keyring_1.1-1_all.deb")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "dpkg -i cuda-keyring_1.1-1_all.deb")
+                // Match the CUDA the DLFW base image builds the wheel with.
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y cuda-toolkit-13-4")
+            }
+            // Extra CUDA 13 PyTorch install for all bare-metal environments (Default PyTorch is for CUDA 12.8)
+            if (values[6]) {
+                echo "###### Extra CUDA 13 PyTorch install Start ######"
+                // Must match what requirements.txt resolves to from the public index: the
+                // wheel under test is linked against that libtorch, and a mismatch fails
+                // the import with an undefined c10 symbol instead of a version error.
+                // Use internal mirror instead of https://download.pytorch.org/whl/cu132 for better network stability.
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.14.0+cu132 torchvision==0.29.0+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cu128-remote/simple --extra-index-url https://download.pytorch.org/whl/cu132")
+            }
+
+            // Read the wheel, the packaged build, and whatever else the sanity tests
+            // read by name through the read helper before the wheel is installed. The
+            // helper removes its netrc after each read, the tests take these files
+            // instead of reading again, and their checkpoint upload is withheld
+            // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
+            // container once code from the wheel runs. The node's temporary directory
+            // is outside the checkout and outside the workspace that the sanity tests
+            // clear.
+            def config = VANILLA_CONFIG
+            if (cpu_arch == AARCH64_TRIPLE) {
+                config = LINUX_AARCH64_CONFIG
+            }
+            def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
+            sh "mkdir -p '${readDir}/wheel' '${readDir}/package'"
+            def wheelFile = "${readDir}/wheel/${wheelPath.tokenize('/').last()}"
+            // A wheel of about 2 GiB takes about 11 minutes at 3 MB/s.
+            timeout(time: 40, unit: 'MINUTES') {
+                fetchBuildArtifact(pipeline, "${UPLOAD_PATH}/${wheelPath}", wheelFile)
+            }
+            def packageName = BUILD_CONFIGS[config][TARNAME]
+            def packageFile = "${readDir}/package/${packageName}"
+            def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
+            timeout(time: 30, unit: 'MINUTES') {
+                fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
+            }
+            def sanityPostTag = "-SubJob-RunTest" + attemptTag
+            def sanityReads = prefetchTestlistReads(pipeline, stageName, sanityPostTag, "${readDir}/reads")
+
+            // A stock image, so nothing here went through Dockerfile.multi or
+            // install_base.sh: what a singleton MPI_Comm_spawn needs has to be
+            // redone by hand, or checkPipInstall's quickstart hangs in
+            // MpiPoolSession until the timeout. PRRTE will not fork its DVM as
+            // root without these (Open MPI 4 only checked that in mpirun), and
+            // PMIX_HOSTNAME is the hostname-too-long-for-MPI one -- see
+            // runLLMTestlistOnPlatform.
+            def libEnv = [
+                "OMPI_ALLOW_RUN_AS_ROOT=1",
+                "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1",
+                "PRTE_ALLOW_RUN_AS_ROOT=1",
+                "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1",
+                "PMIX_HOSTNAME=mpi-node0",
+            ]
+            if (env.alternativeTRT) {
+                stage("Replace TensorRT") {
+                    trtllm_utils.replaceWithAlternativeTRT(env.alternativeTRT, cpver)
+                }
+                libEnv += ["LD_LIBRARY_PATH+tensorrt=/usr/local/tensorrt/lib"]
+                libEnv += ["LD_LIBRARY_PATH+nvrtc=/usr/local/lib/python${pyver}/dist-packages/nvidia/cuda_nvrtc/lib"]
+            }
+            echo "###### Check pip install Start ######"
+            withEnv(libEnv) {
+                // Retry 2 times if timeout occurs.
+                sh "env | sort"
+                trtllm_utils.llmRetry(1, "checkPipInstall", {
+                    timeout(time: 30, unit: 'MINUTES') {
+                        checkPipInstall(pipeline, wheelFile)
+                    }
+                })
+            }
+            echo "###### Run LLMAPI tests Start ######"
+
+            // Resolve the real tensorrt_llm install location after pip install,
+            // and expose UCX shared libraries shipped inside the wheel
+            // (tensorrt_llm/libs/ucx/*.so and libtensorrt_llm_ucx_wrapper.so)
+            // so dlopen can find them at test runtime.
+            // Use `pip3 show` (metadata only) instead of `import tensorrt_llm`,
+            // because importing executes tensorrt_llm/__init__.py which prints a
+            // version banner to stdout and would pollute the captured path.
+            def trtllmLibsDir = sh(
+                script: "pip3 show tensorrt_llm | grep \"Location\" | awk -F\":\" '{ gsub(/ /, \"\", \$2); print \$2\"/tensorrt_llm/libs\"}'",
+                returnStdout: true,
+            ).replaceAll("\\s","")
+            libEnv += ["LD_LIBRARY_PATH+trtllm_ucx=${trtllmLibsDir}/ucx"]
+            libEnv += ["LD_LIBRARY_PATH+trtllm_libs=${trtllmLibsDir}"]
+
+            // The sanity tests run code from the wheel, so they upload no checkpoints. Their final archive goes through the Jenkins
+            // Artifactory plugin, which keeps its credential in the agent process.
+            CHECKPOINT_NETRC_WITHHELD << (stageName + sanityPostTag)
+            withEnv(libEnv) {
+                sh "env | sort"
+                runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, false, stageName, 1, 1, true, cpver, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
+            }
+        })
+    }
+}
+
 def launchTestJobs(pipeline, testFilter, globalVars)
 {
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
@@ -7818,132 +7954,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             }
 
             if (checkPipStage) {
-                stage("Run LLMAPI Test") {
-                    pipInstallSanitySpec = createKubernetesPodConfig(values[5], gpu_type, k8s_arch)
-                    runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[1], key), { attemptTag, isFinalAttempt, retryContext = null ->
-                        echo "###### Prerequisites Start ######"
-                        echoNodeAndGpuInfo(pipeline, toStageName(values[1], key))
-                        // Clean up the pip constraint file from the base NGC PyTorch image.
-                        if (values[5] == DLFW_IMAGE) {
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "[ -f /etc/pip/constraint.txt ] && : > /etc/pip/constraint.txt || true")
-                            // Remove the python3-pygments pip package because the dlfw image already includes a Debian pygments package, which conflicts with the pip-installed version.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get remove -y python3-pygments")
-                            // Remove stale nvidia-cutlass-dsl from the base image to prevent namespace
-                            // directory corruption when pip upgrades to the version required by tensorrt_llm.
-                            trtllm_utils.llmExecStepWithRetry(
-                                pipeline,
-                                script: "pip3 uninstall -y nvidia-cutlass-dsl nvidia-cutlass-dsl-libs-base " +
-                                    "nvidia-cutlass-dsl-libs-core nvidia-cutlass-dsl-libs-cu12 " +
-                                    "nvidia-cutlass-dsl-libs-cu13 || true")
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: 'rm -rf $(python3 -c "import site; print(site.getsitepackages()[0])")/nvidia_cutlass_dsl*')
-                        }
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip git rsync curl wget")
-                        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install 'requests>=2.32.4,<3'")
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 uninstall -y tensorrt")
-                        if (values[5] != DLFW_IMAGE) {
-                            def ubuntu_version = key.contains("UB2404") ? "ubuntu2404" : "ubuntu2204"
-                            def platform = cpu_arch == X86_64_TRIPLE ? "x86_64" : "sbsa"
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "wget https://developer.download.nvidia.com/compute/cuda/repos/${ubuntu_version}/${platform}/cuda-keyring_1.1-1_all.deb")
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "dpkg -i cuda-keyring_1.1-1_all.deb")
-                            // Match the CUDA the DLFW base image builds the wheel with.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y cuda-toolkit-13-4")
-                        }
-                        // Extra CUDA 13 PyTorch install for all bare-metal environments (Default PyTorch is for CUDA 12.8)
-                        if (values[6]) {
-                            echo "###### Extra CUDA 13 PyTorch install Start ######"
-                            // Must match what requirements.txt resolves to from the public index: the
-                            // wheel under test is linked against that libtorch, and a mismatch fails
-                            // the import with an undefined c10 symbol instead of a version error.
-                            // Use internal mirror instead of https://download.pytorch.org/whl/cu132 for better network stability.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.14.0+cu132 torchvision==0.29.0+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cu128-remote/simple --extra-index-url https://download.pytorch.org/whl/cu132")
-                        }
-
-                        // Read the wheel, the packaged build, and whatever else the sanity tests
-                        // read by name through the read helper before the wheel is installed. The
-                        // helper removes its netrc after each read, the tests take these files
-                        // instead of reading again, and their checkpoint upload is withheld
-                        // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
-                        // container once code from the wheel runs. The node's temporary directory
-                        // is outside the checkout and outside the workspace that the sanity tests
-                        // clear.
-                        def config = VANILLA_CONFIG
-                        if (cpu_arch == AARCH64_TRIPLE) {
-                            config = LINUX_AARCH64_CONFIG
-                        }
-                        def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
-                        sh "mkdir -p '${readDir}/wheel' '${readDir}/package'"
-                        def wheelFile = "${readDir}/wheel/${wheelPath.tokenize('/').last()}"
-                        // A wheel of about 2 GiB takes about 11 minutes at 3 MB/s.
-                        timeout(time: 40, unit: 'MINUTES') {
-                            fetchBuildArtifact(pipeline, "${UPLOAD_PATH}/${wheelPath}", wheelFile)
-                        }
-                        def packageName = BUILD_CONFIGS[config][TARNAME]
-                        def packageFile = "${readDir}/package/${packageName}"
-                        def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
-                        timeout(time: 30, unit: 'MINUTES') {
-                            fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
-                        }
-                        def sanityPostTag = "-SubJob-RunTest" + attemptTag
-                        def sanityReads = prefetchTestlistReads(pipeline, toStageName(values[1], key), sanityPostTag, "${readDir}/reads")
-
-                        // A stock image, so nothing here went through Dockerfile.multi or
-                        // install_base.sh: what a singleton MPI_Comm_spawn needs has to be
-                        // redone by hand, or checkPipInstall's quickstart hangs in
-                        // MpiPoolSession until the timeout. PRRTE will not fork its DVM as
-                        // root without these (Open MPI 4 only checked that in mpirun), and
-                        // PMIX_HOSTNAME is the hostname-too-long-for-MPI one -- see
-                        // runLLMTestlistOnPlatform.
-                        def libEnv = [
-                            "OMPI_ALLOW_RUN_AS_ROOT=1",
-                            "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1",
-                            "PRTE_ALLOW_RUN_AS_ROOT=1",
-                            "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1",
-                            "PMIX_HOSTNAME=mpi-node0",
-                        ]
-                        if (env.alternativeTRT) {
-                            stage("Replace TensorRT") {
-                                trtllm_utils.replaceWithAlternativeTRT(env.alternativeTRT, cpver)
-                            }
-                            libEnv += ["LD_LIBRARY_PATH+tensorrt=/usr/local/tensorrt/lib"]
-                            libEnv += ["LD_LIBRARY_PATH+nvrtc=/usr/local/lib/python${pyver}/dist-packages/nvidia/cuda_nvrtc/lib"]
-                        }
-                        echo "###### Check pip install Start ######"
-                        withEnv(libEnv) {
-                            // Retry 2 times if timeout occurs.
-                            sh "env | sort"
-                            trtllm_utils.llmRetry(1, "checkPipInstall", {
-                                timeout(time: 30, unit: 'MINUTES') {
-                                    checkPipInstall(pipeline, wheelFile)
-                                }
-                            })
-                        }
-                        echo "###### Run LLMAPI tests Start ######"
-
-                        // Resolve the real tensorrt_llm install location after pip install,
-                        // and expose UCX shared libraries shipped inside the wheel
-                        // (tensorrt_llm/libs/ucx/*.so and libtensorrt_llm_ucx_wrapper.so)
-                        // so dlopen can find them at test runtime.
-                        // Use `pip3 show` (metadata only) instead of `import tensorrt_llm`,
-                        // because importing executes tensorrt_llm/__init__.py which prints a
-                        // version banner to stdout and would pollute the captured path.
-                        def trtllmLibsDir = sh(
-                            script: "pip3 show tensorrt_llm | grep \"Location\" | awk -F\":\" '{ gsub(/ /, \"\", \$2); print \$2\"/tensorrt_llm/libs\"}'",
-                            returnStdout: true,
-                        ).replaceAll("\\s","")
-                        libEnv += ["LD_LIBRARY_PATH+trtllm_ucx=${trtllmLibsDir}/ucx"]
-                        libEnv += ["LD_LIBRARY_PATH+trtllm_libs=${trtllmLibsDir}"]
-
-                        // The sanity tests run code from the wheel, so they upload no checkpoints. Their final archive goes through the Jenkins
-                        // Artifactory plugin, which keeps its credential in the agent process.
-                        CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)
-                        withEnv(libEnv) {
-                            sh "env | sort"
-                            runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, false, toStageName(values[1], key), 1, 1, true, cpver, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
-                        }
-                    })
-                }
+                runLLMAPISanityTest(pipeline, key, values, toStageName(values[1], key), gpu_type, k8s_arch, cpu_arch, cpver, pyver, wheelPath)
             }
         }, {}, true)
     }]}
@@ -8251,7 +8262,7 @@ pipeline {
         //Workspace normally is: /home/jenkins/agent/workspace/LLM/L0_MergeRequest@tmp/
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
-        GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
+        GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
         PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1

@@ -35,7 +35,11 @@ Timeline visualization:
 
 from __future__ import annotations
 
+import collections
+import ctypes
 import logging
+import os
+import threading
 import traceback
 from typing import Dict, List, Optional, Tuple
 
@@ -57,6 +61,165 @@ from .weight_buffer import WeightBuffer
 # single-link contention.  Ported from the IPC-era DWDP contention
 # optimization (PR #12974) to the VA-based pipeline.
 MEMCPY_BATCH_SLICE_BYTES = 1 << 21
+
+
+def pull_slice_bytes(dwdp_size: int) -> int:
+    """Sub-slice size of the batched prefetch, sized so one round-robin round over the peers stays <= 8 MiB.
+
+    With every rank pulling at once, a copy engine keeps only a few MiB in flight; when one round over the
+    ``dwdp_size - 1`` peers is larger than that, each puller reads from a few peers at a time and the sources'
+    NVLink ports load unevenly (DWDP8 / DWDP16 pulls ran at ~450-480 GB/s per GPU with 2 MiB slices vs ~725 GB/s
+    with 1 MiB / 512 KiB). DWDP4 keeps 2 MiB. ``TRTLLM_DWDP_PULL_SLICE_BYTES`` overrides.
+    """
+    env = os.environ.get("TRTLLM_DWDP_PULL_SLICE_BYTES")
+    if env:
+        return int(env)
+    if dwdp_size <= 4:
+        return MEMCPY_BATCH_SLICE_BYTES
+    per_peer = (8 << 20) // (dwdp_size - 1)
+    return max(1 << 19, min(MEMCPY_BATCH_SLICE_BYTES, 1 << (per_peer.bit_length() - 1)))
+
+
+def interleave_peers(
+    per_peer: Dict[int, List[Tuple[int, int, int]]],
+) -> Tuple[List[int], List[int], List[int]]:
+    """Flatten per-peer ``(dst, src, size)`` sub-slices into one batch, round-robin across the peers in key order."""
+    lists = list(per_peer.values())
+    dst, src, sizes = [], [], []
+    for j in range(max((len(x) for x in lists), default=0)):
+        for x in lists:
+            if j < len(x):
+                dst.append(x[j][0])
+                src.append(x[j][1])
+                sizes.append(x[j][2])
+    return dst, src, sizes
+
+
+_CT_BATCH = None
+
+
+def pull_ctypes_enabled() -> bool:
+    """TRTLLM_DWDP_PULL_CTYPES=1 (or TRTLLM_DWDP_PULL_ISSUE_THREAD=1): issue the batched pulls through the driver
+    entry point cuMemcpyBatchAsync via ctypes with cached uint64 arrays (no per-descriptor Python conversion)."""
+    return (
+        os.environ.get("TRTLLM_DWDP_PULL_CTYPES", "0") == "1"
+        or os.environ.get("TRTLLM_DWDP_PULL_ISSUE_THREAD", "0") == "1"
+    )
+
+
+def ct_memcpy_batch(
+    nd, ns, nz, stream_handle: int, first: int = 0, count: Optional[int] = None
+) -> int:
+    """cuMemcpyBatchAsync(dst[first:first+count], src[...], size[...]) on ``stream_handle`` (stream-ordered source
+    access, as the runtime-binding path). Returns the CUresult as an int."""
+    global _CT_BATCH
+    if _CT_BATCH is None:
+        import numpy as np
+        from cuda.bindings import driver as cu
+
+        err, ver = cu.cuDriverGetVersion()
+        r = cu.cuGetProcAddress(
+            b"cuMemcpyBatchAsync", ver, cu.CUdriverProcAddress_flags.CU_GET_PROC_ADDRESS_DEFAULT
+        )
+        fn = ctypes.CFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        )(int(r[1]))
+        attr = cu.CUmemcpyAttributes()
+        attr.srcAccessOrder = cu.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+        _CT_BATCH = (fn, attr, np.zeros(1, dtype=np.uint64))
+    fn, attr, idx = _CT_BATCH
+    n = len(nd) - first if count is None else count
+    return fn(
+        nd.ctypes.data + 8 * first,
+        ns.ctypes.data + 8 * first,
+        nz.ctypes.data + 8 * first,
+        n,
+        int(attr.getPtr()),
+        idx.ctypes.data,
+        1,
+        stream_handle,
+    )
+
+
+class PullStats:
+    """TRTLLM_DWDP_PULL_STATS=<N> (off by default): per forward pass, the time the copy streams spent pulling peer
+    weights (each layer's copies between two timing events on its copy stream, summed over the pass), how long the
+    compute stream waited for them (from the moment it asked for a layer to that layer's copy end, when positive),
+    and the bytes pulled; one log line every N passes. Events are read only once complete (``query``): no sync."""
+
+    def __init__(self, every: int, first_layer: int):
+        self.every, self.first_layer = int(every), first_layer
+        self.pending = collections.deque()  # [layer, t0, t1, bytes, t_need or None]
+        self.by_layer = {}
+        self.acc = [0, 0.0, 0.0, 0]  # passes, pull ms, wait ms, bytes
+        self.pass_acc = [0.0, 0.0, 0]
+        self.passes_seen = 0
+
+    @classmethod
+    def from_env(cls, first_layer):
+        every = int(os.environ.get("TRTLLM_DWDP_PULL_STATS", "0") or 0)
+        return cls(every, first_layer) if every > 0 and first_layer is not None else None
+
+    @staticmethod
+    def mark(stream) -> torch.cuda.Event:
+        ev = torch.cuda.Event(enable_timing=True)
+        ev.record(stream)
+        return ev
+
+    def issued(self, layer, t0, t1, nbytes) -> None:
+        rec = [layer, t0, t1, nbytes, None]
+        self.pending.append(rec)
+        self.by_layer.setdefault(layer, collections.deque()).append(rec)
+
+    def needed(self, layer, t_need) -> None:
+        q = self.by_layer.get(layer)
+        if q:
+            q.popleft()[4] = t_need
+        if layer == self.first_layer:
+            self._drain()
+
+    def reset(self) -> None:
+        self.pending.clear()
+        self.by_layer.clear()
+        self.pass_acc = [0.0, 0.0, 0]
+
+    def _drain(self) -> None:
+        while (
+            self.pending
+            and self.pending[0][4] is not None
+            and self.pending[0][2].query()
+            and self.pending[0][4].query()
+        ):
+            layer, t0, t1, nbytes, t_need = self.pending.popleft()
+            if layer == self.first_layer and self.pass_acc[2]:
+                self._close_pass()
+            self.pass_acc[0] += t0.elapsed_time(t1)
+            self.pass_acc[1] += max(0.0, t_need.elapsed_time(t1))
+            self.pass_acc[2] += nbytes
+
+    def _close_pass(self) -> None:
+        a, p = self.acc, self.pass_acc
+        a[0] += 1
+        a[1] += p[0]
+        a[2] += p[1]
+        a[3] += p[2]
+        self.pass_acc = [0.0, 0.0, 0]
+        if a[0] >= self.every:
+            n = a[0]
+            logger.info(
+                f"[DWDP pull] {n} passes: pull {a[1] / n:.1f} ms/pass on the copy streams, compute waited "
+                f"{a[2] / n:.1f} ms/pass, {a[3] / n / 1e9:.2f} GB/pass, "
+                f"{a[3] / max(a[1], 1e-9) / 1e6:.0f} GB/s while pulling"
+            )
+            self.acc = [0, 0.0, 0.0, 0]
 
 
 class DWDPWeightManager:
@@ -91,10 +254,33 @@ class DWDPWeightManager:
         "_transport",
         "_use_batched_prefetch",
         "_batched_copy_plans",
+        "_slice_bytes",
+        "_slice_ctl",
+        "_slice_ctl_mtime",
         "_released",
         "_next_issue",
         "_next_bind",
         "_busy_slots",
+        "_pull_stats",
+        "_pull_bytes",
+        "_ct_plans",
+        "_ct_fn",
+        "_ct_attr",
+        "_ct_idx",
+        "_issue_chunk",
+        "_issue_thread",
+        "_issue_cv",
+        "_issue_jobs",
+        "_issue_enq",
+        "_issue_done",
+        "_buf_issue_seq",
+        "_issue_err",
+        "_device_id",
+        "_issue_ctl_mtime",
+        "_units",
+        "_unit_slots",
+        "_first_unit",
+        "_split_done",
     )
 
     def __init__(
@@ -198,20 +384,108 @@ class DWDPWeightManager:
         # every prefetch.
         self._use_batched_prefetch = contention_opt
         self._batched_copy_plans: Dict[int, Tuple[List[int], List[int], List[int]]] = {}
+        self._slice_bytes = pull_slice_bytes(dwdp_size)
+        # Measurement only (A/B in one server lifetime): a file holding a slice size in bytes; when its
+        # mtime changes the plans are rebuilt with that size. Unset in serving.
+        self._slice_ctl = os.environ.get("TRTLLM_DWDP_PULL_SLICE_CTL") or None
+        self._slice_ctl_mtime = None
         self._released = False
         # Positions in the MoE layer sequence of consecutive forward passes (p -> layer p % L);
         # a copy is issued in order once its slot is free, so the end of a pass pulls the next one.
         self._next_issue = 0
         self._next_bind = 0
         self._busy_slots = set()
+        # Opt-in (TRTLLM_DWDP_PULL_STATS=<N>): time every layer's pull on its copy stream and how long the compute
+        # stream waited for it; one log line every N forward passes (diagnostics, timing events; off: nothing).
+        self._pull_stats = PullStats.from_env(
+            self._moe_layer_indices[0] if self._moe_layer_indices else None
+        )
+        self._pull_bytes: Dict[int, int] = {}
+        # Host cost of the batched pull: at DWDP16 (512 KiB slices) a layer is ~16K copy descriptors and the
+        # runtime binding spends ~0.7-2 us each with the GIL held, so the executor thread spends ~0.6 s per pass
+        # enqueueing pulls. TRTLLM_DWDP_PULL_CTYPES=1: call the driver entry point cuMemcpyBatchAsync through
+        # ctypes with cached uint64 arrays (no per-element conversion; ctypes releases the GIL).
+        # TRTLLM_DWDP_PULL_ISSUE_THREAD=1 (implies ctypes): a dedicated host thread issues the per-layer batches in
+        # sequence order; the executor thread only queues them and, before binding a layer, waits until that
+        # layer's batch and its prefetch event are enqueued (normally long done). Same copies, same order.
+        # TRTLLM_DWDP_PULL_ISSUE_CHUNK=N: split a layer's batch into driver calls of <= N descriptors.
+        self._device_id = weight_buffer.device_id
+        self._issue_thread = None
+        self._issue_err = None
+        self._ct_plans: Dict[int, tuple] = {}
+        self._ct_fn = None
+        self._issue_chunk = int(os.environ.get("TRTLLM_DWDP_PULL_ISSUE_CHUNK", "0") or 0)
+        use_thread = os.environ.get("TRTLLM_DWDP_PULL_ISSUE_THREAD", "0") == "1"
+        if use_thread or os.environ.get("TRTLLM_DWDP_PULL_CTYPES", "0") == "1":
+            self._init_ctypes()
+        self._issue_cv = threading.Condition()
+        self._issue_jobs = collections.deque()
+        self._issue_enq = 0
+        self._issue_done = 0
+        self._buf_issue_seq: Dict[int, int] = {}
+        self._issue_ctl_mtime = None
+        if use_thread and self._use_batched_prefetch:
+            self._start_issue_thread()
+        # RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1, planned by the weight buffer): the pass is a sequence of units
+        # (a layer, or one part of a split layer); unit u uses ring slot unit_slot(u). None: today's per-layer ring.
+        self._units = weight_buffer.split_units() if hasattr(weight_buffer, "split_units") else None
+        if self._units is not None:
+            self._unit_slots = [weight_buffer.unit_slot(u) for u in range(len(self._units))]
+            self._first_unit = {}
+            for u, (layer, _) in enumerate(self._units):
+                self._first_unit.setdefault(layer, u)
+            self._split_done = set()
+            if self._pull_stats is not None:
+                self._pull_stats = PullStats(self._pull_stats.every, 0)  # keyed by unit index
 
         logger.info(
             f"[DWDPWeightManager] Initialized: rank={dwdp_rank}/{dwdp_size}, "
             f"moe_layers={len(self._moe_layer_indices)}, "
             f"weights={self._weight_names}, "
             f"experts_per_rank={self._experts_per_rank}, "
-            f"contention_opt={contention_opt}"
+            f"contention_opt={contention_opt}, pull_slice_bytes={self._slice_bytes}, "
+            "pull_issue="
+            f"{'thread' if self._issue_thread is not None else ('ctypes' if self._ct_fn is not None else 'binding')}"
         )
+
+    def _start_issue_thread(self) -> None:
+        if self._ct_fn is None:
+            self._init_ctypes()
+        self._issue_thread = threading.Thread(
+            target=self._issue_loop, name="dwdp-pull-issue", daemon=True
+        )
+        self._issue_thread.start()
+
+    def _poll_issue_ctl(self) -> None:
+        """Measurement only (A/B in one server lifetime): the third token of the slice ctl file selects the
+        issue path: inline (runtime binding), ct (ctypes, executor thread) or thread (ctypes, issue thread)."""
+        try:
+            mt = os.stat(self._slice_ctl).st_mtime_ns
+        except OSError:
+            return
+        if mt == self._issue_ctl_mtime:
+            return
+        self._issue_ctl_mtime = mt
+        try:
+            v = open(self._slice_ctl).read().split()
+        except OSError:
+            return
+        mode = v[2] if len(v) > 2 else "inline"
+        if self._issue_thread is not None and mode != "thread":
+            self._wait_issued(None)
+            with self._issue_cv:
+                self._issue_jobs.append(None)
+                self._issue_cv.notify_all()
+            self._issue_thread.join(timeout=60)
+            self._issue_thread = None
+        if mode == "inline":
+            self._ct_fn = None
+        elif mode == "ct":
+            if self._ct_fn is None:
+                self._init_ctypes()
+        elif mode == "thread" and self._issue_thread is None and self._use_batched_prefetch:
+            self._start_issue_thread()
+        logger.info(f"[DWDPWeightManager] pull issue mode -> {mode} (ctl file)")
 
     @property
     def weight_buffer(self) -> WeightBuffer:
@@ -269,20 +543,46 @@ class DWDPWeightManager:
                 f"Layer {layer_idx} is not a MoE layer. Valid layers: {self._moe_layer_indices}"
             )
 
+        if self._slice_ctl is not None:
+            self._poll_issue_ctl()
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         stream = self._copy_streams[self._issue_seq % len(self._copy_streams)]
         self._issue_seq += 1
+        last_buf = self._last_issued_buf if len(self._copy_streams) > 1 else None
+        self._last_issued_buf = buf_idx
 
+        if getattr(self, "_issue_thread", None) is not None:
+            with self._issue_cv:
+                self._issue_enq += 1
+                self._buf_issue_seq[buf_idx] = self._issue_enq
+                self._issue_jobs.append((self._issue_enq, layer_idx, buf_idx, stream, last_buf))
+                self._issue_cv.notify_all()
+        else:
+            self._issue_prefetch(layer_idx, buf_idx, stream, last_buf)
+
+        logger.debug(
+            f"[DWDPWeightManager] Prefetch enqueued: layer={layer_idx}, buf_slot={buf_idx}"
+        )
+
+    def _issue_prefetch(
+        self, layer_idx: int, buf_idx: int, stream: torch.cuda.Stream, last_buf
+    ) -> None:
+        """Enqueue one layer's pull on ``stream`` (on the executor thread, or on the issue thread)."""
+        if isinstance(layer_idx, tuple):  # RING-SPLIT unit ("unit", u)
+            self._issue_unit(layer_idx[1], buf_idx, stream, last_buf)
+            return
         with torch.cuda.stream(stream):
             # WAR hazard: wait until compute finishes reading this buffer slot
             # before overwriting it with new P2P data.
             for slot in self._ring_slots(buf_idx):
                 stream.wait_event(self._consume_events[slot])
             # Several copy streams: keep the copies in issue order (start after the previous layer's copies).
-            if len(self._copy_streams) > 1 and self._last_issued_buf is not None:
-                stream.wait_event(self._prefetch_events[self._last_issued_buf])
-            self._last_issued_buf = buf_idx
+            if last_buf is not None:
+                stream.wait_event(self._prefetch_events[last_buf])
 
+            stats = getattr(self, "_pull_stats", None)  # (managers built without __init__: tests)
+            if stats is not None:
+                t0 = stats.mark(stream)
             if self._use_batched_prefetch:
                 self._prefetch_layer_batched(layer_idx, stream)
             else:
@@ -290,10 +590,63 @@ class DWDPWeightManager:
 
             # RAW signal: record event so compute_stream knows copy is done.
             self._prefetch_events[buf_idx].record(stream)
+            if stats is not None:
+                stats.issued(layer_idx, t0, stats.mark(stream), self._layer_pull_bytes(layer_idx))
 
-        logger.debug(
-            f"[DWDPWeightManager] Prefetch enqueued: layer={layer_idx}, buf_slot={buf_idx}"
+    def _issue_loop(self) -> None:
+        """Issue thread: enqueue the queued layer pulls in order (TRTLLM_DWDP_PULL_ISSUE_THREAD=1)."""
+        torch.cuda.set_device(self._device_id)
+        while True:
+            with self._issue_cv:
+                while not self._issue_jobs:
+                    self._issue_cv.wait()
+                job = self._issue_jobs.popleft()
+            if job is None:
+                return
+            seq, layer_idx, buf_idx, stream, last_buf = job
+            try:
+                self._issue_prefetch(layer_idx, buf_idx, stream, last_buf)
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the executor thread
+                self._issue_err = exc
+            with self._issue_cv:
+                self._issue_done = seq
+                self._issue_cv.notify_all()
+
+    def _wait_issued(self, buf_idx: Optional[int] = None) -> None:
+        """Executor thread: block until the pull last queued for ``buf_idx`` (None: every queued pull) is enqueued."""
+        if getattr(self, "_issue_thread", None) is None:
+            return
+        with self._issue_cv:
+            need = self._issue_enq if buf_idx is None else self._buf_issue_seq.get(buf_idx, 0)
+            while self._issue_done < need and self._issue_err is None:
+                self._issue_cv.wait()
+        if self._issue_err is not None:
+            raise RuntimeError(f"DWDP pull issue thread failed: {self._issue_err!r}")
+
+    def _init_ctypes(self) -> None:
+        from cuda.bindings import driver as cu
+
+        err, ver = cu.cuDriverGetVersion()
+        r = cu.cuGetProcAddress(
+            b"cuMemcpyBatchAsync", ver, cu.CUdriverProcAddress_flags.CU_GET_PROC_ADDRESS_DEFAULT
         )
+        self._ct_fn = ctypes.CFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        )(int(r[1]))
+        attr = cu.CUmemcpyAttributes()
+        attr.srcAccessOrder = cu.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+        self._ct_attr = attr  # keep alive
+        import numpy as np
+
+        self._ct_idx = np.zeros(1, dtype=np.uint64)
 
     def _prefetch_layer_per_slice(self, layer_idx: int) -> None:
         """Default prefetch: one ``torch.Tensor.copy_`` per peer chunk."""
@@ -378,34 +731,33 @@ class DWDPWeightManager:
             for dst_ptr, src_ptr, total in triples:
                 offset = 0
                 while offset < total:
-                    sz = min(MEMCPY_BATCH_SLICE_BYTES, total - offset)
+                    sz = min(self._slice_bytes, total - offset)
                     sub_list.append((dst_ptr + offset, src_ptr + offset, sz))
                     offset += sz
             peer_subslices[peer] = sub_list
 
-        # Step 3: round-robin across peers.  At each round, take the next
-        # sub-slice from every peer that still has one, then advance.
-        # Peers naturally drop out as their sub-slice lists exhaust.
-        dst_ptrs: List[int] = []
-        src_ptrs: List[int] = []
-        sizes: List[int] = []
-        cursors = {peer: 0 for peer in peer_subslices}
-        while cursors:
-            for peer in list(cursors):
-                idx = cursors[peer]
-                if idx < len(peer_subslices[peer]):
-                    d, s, sz = peer_subslices[peer][idx]
-                    dst_ptrs.append(d)
-                    src_ptrs.append(s)
-                    sizes.append(sz)
-                    cursors[peer] = idx + 1
-                else:
-                    del cursors[peer]
-
-        return dst_ptrs, src_ptrs, sizes
+        # Step 3: round-robin across peers (or across the peers of each rotated group in turn).
+        return interleave_peers(peer_subslices)
 
     def _prefetch_layer_batched(self, layer_idx: int, stream: torch.cuda.Stream) -> None:
         """Batched prefetch: one ``cudaMemcpyBatchAsync`` per layer."""
+        if self._slice_ctl is not None:
+            try:
+                mt = os.stat(self._slice_ctl).st_mtime_ns
+            except OSError:
+                mt = None
+            if mt is not None and mt != self._slice_ctl_mtime:
+                self._slice_ctl_mtime = mt
+                try:
+                    sb = int(open(self._slice_ctl).read().split()[0])
+                except (OSError, ValueError, IndexError):
+                    sb = self._slice_bytes
+                if sb != self._slice_bytes:
+                    logger.info(
+                        f"[DWDPWeightManager] pull slice {self._slice_bytes} -> {sb} bytes (ctl file)"
+                    )
+                    self._slice_bytes = sb
+                    self._batched_copy_plans.clear()
         plan = self._batched_copy_plans.get(layer_idx)
         if plan is None:
             plan = self._build_batched_prefetch_copy_plan(layer_idx)
@@ -413,6 +765,40 @@ class DWDPWeightManager:
 
         dst_ptrs, src_ptrs, sizes = plan
         if not dst_ptrs:
+            return
+
+        if getattr(self, "_ct_fn", None) is not None:
+            arrs = self._ct_plans.get(layer_idx)
+            if arrs is None or arrs[3] is not plan:
+                import numpy as np
+
+                arrs = (
+                    np.array(dst_ptrs, dtype=np.uint64),
+                    np.array(src_ptrs, dtype=np.uint64),
+                    np.array(sizes, dtype=np.uint64),
+                    plan,
+                )
+                self._ct_plans[layer_idx] = arrs
+            nd, ns, nz, _ = arrs
+            n = len(nd)
+            step = self._issue_chunk if self._issue_chunk > 0 else n
+            attr_ptr = int(self._ct_attr.getPtr())
+            for a in range(0, n, step):
+                m = min(step, n - a)
+                err = self._ct_fn(
+                    nd.ctypes.data + 8 * a,
+                    ns.ctypes.data + 8 * a,
+                    nz.ctypes.data + 8 * a,
+                    m,
+                    attr_ptr,
+                    self._ct_idx.ctypes.data,
+                    1,
+                    stream.cuda_stream,
+                )
+                if err != 0:
+                    raise RuntimeError(
+                        f"cuMemcpyBatchAsync failed for DWDP prefetch (layer={layer_idx}, copies={m}): {err}"
+                    )
             return
 
         # Imported lazily because ``cuda.bindings.runtime`` is a heavy
@@ -464,6 +850,9 @@ class DWDPWeightManager:
             raise KeyError(
                 f"Layer {layer_idx} is not a MoE layer. Valid layers: {self._moe_layer_indices}"
             )
+        if getattr(self, "_units", None) is not None:
+            self._wait_and_bind_units(backend_module, layer_idx)
+            return
 
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         compute_stream = torch.cuda.current_stream(
@@ -472,13 +861,20 @@ class DWDPWeightManager:
         num_layers = len(self._moe_layer_indices)
         if layer_idx != self._moe_layer_indices[self._next_bind % num_layers]:
             # A pass stopped inside the sequence: drop its copies and restart at this layer.
+            self._wait_issued(None)
             torch.cuda.synchronize(self._weight_buffer.device_id)
             self._next_bind = self._next_issue = self._moe_layer_indices.index(layer_idx)
             self._busy_slots.clear()
+            if getattr(self, "_pull_stats", None) is not None:
+                self._pull_stats.reset()  # (the dropped copies are never bound)
         self.start_forward()
 
         # RAW hazard: wait until P2P copy into this slot is complete
         # before the forward pass reads the data.
+        stats = getattr(self, "_pull_stats", None)
+        if stats is not None:
+            stats.needed(layer_idx, stats.mark(compute_stream))
+        self._wait_issued(buf_idx)
         compute_stream.wait_event(self._prefetch_events[buf_idx])
 
         # Bind full [num_experts, ...] tensors to the backend module's parameters.
@@ -507,6 +903,9 @@ class DWDPWeightManager:
             raise KeyError(
                 f"Layer {layer_idx} is not a MoE layer. Valid layers: {self._moe_layer_indices}"
             )
+        if getattr(self, "_units", None) is not None:
+            self._record_compute_units(layer_idx)
+            return
 
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         compute_stream = torch.cuda.current_stream(
@@ -521,6 +920,9 @@ class DWDPWeightManager:
 
     def start_forward(self) -> None:
         """Issue, in sequence order, every copy whose buffer slot is free."""
+        if getattr(self, "_units", None) is not None:
+            self._start_forward_units()
+            return
         num_layers = len(self._moe_layer_indices)
         while True:
             layer_idx = self._moe_layer_indices[self._next_issue % num_layers]
@@ -531,6 +933,263 @@ class DWDPWeightManager:
             self.prefetch_layer(layer_idx)
             self._next_issue += 1
 
+    # --- RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1): units instead of layers ---
+
+    def _compute_stream(self):
+        return torch.cuda.current_stream(torch.device("cuda", self._weight_buffer.device_id))
+
+    def _start_forward_units(self) -> None:
+        """Issue, in unit order, every unit pull whose ring slot is free."""
+        n = len(self._units)
+        while True:
+            u = self._next_issue % n
+            slot = self._unit_slots[u]
+            if slot in self._busy_slots:
+                return
+            self._busy_slots.add(slot)
+            self._prefetch_unit(u)
+            self._next_issue += 1
+
+    def _prefetch_unit(self, u: int) -> None:
+        if self._slice_ctl is not None:
+            self._poll_issue_ctl()
+        buf_idx = self._unit_slots[u]
+        stream = self._copy_streams[self._issue_seq % len(self._copy_streams)]
+        self._issue_seq += 1
+        last_buf = self._last_issued_buf if len(self._copy_streams) > 1 else None
+        self._last_issued_buf = buf_idx
+        if self._issue_thread is not None:
+            with self._issue_cv:
+                self._issue_enq += 1
+                self._buf_issue_seq[buf_idx] = self._issue_enq
+                self._issue_jobs.append((self._issue_enq, ("unit", u), buf_idx, stream, last_buf))
+                self._issue_cv.notify_all()
+        else:
+            self._issue_unit(u, buf_idx, stream, last_buf)
+
+    def _issue_unit(self, u: int, buf_idx: int, stream: torch.cuda.Stream, last_buf) -> None:
+        """Enqueue unit ``u``'s pull on ``stream``: a whole layer, or one part of a split layer."""
+        layer_idx, part = self._units[u]
+        with torch.cuda.stream(stream):
+            stream.wait_event(self._consume_events[buf_idx])
+            if last_buf is not None:
+                stream.wait_event(self._prefetch_events[last_buf])
+            stats = self._pull_stats
+            if stats is not None:
+                t0 = stats.mark(stream)
+            if part is None:
+                if self._use_batched_prefetch:
+                    self._prefetch_layer_batched(layer_idx, stream)
+                else:
+                    self._prefetch_layer_per_slice(layer_idx)
+                nbytes = self._layer_pull_bytes(layer_idx) if stats is not None else 0
+            else:
+                plan = self._part_plan(layer_idx, part)
+                self._run_plan((layer_idx, part), plan, stream)
+                nbytes = int(sum(plan[2]))
+            self._prefetch_events[buf_idx].record(stream)
+            if stats is not None:
+                stats.issued(u, t0, stats.mark(stream), nbytes)
+
+    def _part_plan(self, layer_idx: int, part: int):
+        """``(dst, src, size)`` of one part: each piece's experts from its owner into the part view, sliced and
+        interleaved across peers like a layer's plan."""
+        key = (layer_idx, part)
+        plan = self._batched_copy_plans.get(key)
+        if plan is not None:
+            return plan
+        wb = self._weight_buffer
+        per_peer: Dict[int, List[Tuple[int, int, int]]] = {}
+        for name in wb.weight_names(layer_idx):
+            view = wb.part_view(layer_idx, part, name)
+            pos = 0
+            for owner, a, b in wb.split_parts(layer_idx)[part]:
+                peer_start = self._peer_ranges[owner][0]
+                src = self._peer_views[(owner, layer_idx, name)][a - peer_start : b - peer_start]
+                dst = view[pos : pos + b - a]
+                total = dst.numel() * dst.element_size()
+                lst = per_peer.setdefault(owner, [])
+                off = 0
+                while off < total:
+                    sz = min(self._slice_bytes, total - off)
+                    lst.append((dst.data_ptr() + off, src.data_ptr() + off, sz))
+                    off += sz
+                pos += b - a
+        plan = interleave_peers(per_peer)
+        self._batched_copy_plans[key] = plan
+        return plan
+
+    def _run_plan(self, key, plan, stream: torch.cuda.Stream) -> None:
+        """Issue a cached ``(dst, src, size)`` plan as one batched copy (ctypes when enabled)."""
+        dst_ptrs, src_ptrs, sizes = plan
+        if not dst_ptrs:
+            return
+        if self._ct_fn is not None:
+            arrs = self._ct_plans.get(key)
+            if arrs is None or arrs[3] is not plan:
+                import numpy as np
+
+                arrs = (
+                    np.array(dst_ptrs, dtype=np.uint64),
+                    np.array(src_ptrs, dtype=np.uint64),
+                    np.array(sizes, dtype=np.uint64),
+                    plan,
+                )
+                self._ct_plans[key] = arrs
+            nd, ns, nz, _ = arrs
+            n = len(nd)
+            step = self._issue_chunk if self._issue_chunk > 0 else n
+            attr_ptr = int(self._ct_attr.getPtr())
+            for a in range(0, n, step):
+                m = min(step, n - a)
+                err = self._ct_fn(
+                    nd.ctypes.data + 8 * a,
+                    ns.ctypes.data + 8 * a,
+                    nz.ctypes.data + 8 * a,
+                    m,
+                    attr_ptr,
+                    self._ct_idx.ctypes.data,
+                    1,
+                    stream.cuda_stream,
+                )
+                if err != 0:
+                    raise RuntimeError(
+                        f"cuMemcpyBatchAsync failed for DWDP prefetch ({key}, copies={m}): {err}"
+                    )
+            return
+        from cuda.bindings import runtime as cudart
+
+        attr = cudart.cudaMemcpyAttributes()
+        attr.srcAccessOrder = cudart.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
+        (err,) = cudart.cudaMemcpyBatchAsync(
+            dst_ptrs, src_ptrs, sizes, len(dst_ptrs), [attr], [0], 1, stream.cuda_stream
+        )
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(
+                f"cudaMemcpyBatchAsync failed for DWDP prefetch ({key}, copies={len(dst_ptrs)}): {err}"
+            )
+
+    def _sync_units_to(self, layer_idx: int) -> None:
+        """The pass must be at ``layer_idx``'s first unit; otherwise drop the queued copies and restart there."""
+        u0 = self._first_unit[layer_idx]
+        if self._next_bind % len(self._units) != u0:
+            self._wait_issued(None)
+            torch.cuda.synchronize(self._weight_buffer.device_id)
+            self._next_bind = self._next_issue = u0
+            self._busy_slots.clear()
+            self._split_done.clear()
+            if self._pull_stats is not None:
+                self._pull_stats.reset()
+
+    def _wait_and_bind_units(self, backend_module: torch.nn.Module, layer_idx: int) -> None:
+        self._sync_units_to(layer_idx)
+        self._start_forward_units()
+        u0 = self._first_unit[layer_idx]
+        if not self._weight_buffer.is_split_layer(layer_idx):
+            slot = self._unit_slots[u0]
+            compute_stream = self._compute_stream()
+            if self._pull_stats is not None:
+                self._pull_stats.needed(u0, self._pull_stats.mark(compute_stream))
+            self._wait_issued(slot)
+            compute_stream.wait_event(self._prefetch_events[slot])
+        else:
+            self._split_done.discard(layer_idx)
+        # A split layer binds without waiting: its windowed call waits per part (wait_part).
+        for name in self._weight_buffer.weight_names(layer_idx):
+            getattr(backend_module, name).data = self._weight_buffer.get_full_tensor(
+                layer_idx, name
+            )
+
+    def wait_part(self, layer_idx: int, part: int) -> None:
+        """Compute stream waits for part ``part`` of split layer ``layer_idx`` (must be the next unit to bind)."""
+        u = self._first_unit[layer_idx] + part
+        if self._next_bind % len(self._units) != u:
+            raise RuntimeError(
+                f"DWDP RING-SPLIT: layer {layer_idx} part {part} is not the next unit "
+                f"({self._next_bind % len(self._units)} != {u}); parts must run once, in order"
+            )
+        slot = self._unit_slots[u]
+        compute_stream = self._compute_stream()
+        if self._pull_stats is not None:
+            self._pull_stats.needed(u, self._pull_stats.mark(compute_stream))
+        self._wait_issued(slot)
+        compute_stream.wait_event(self._prefetch_events[slot])
+
+    def done_part(self, layer_idx: int, part: int) -> None:
+        """After part ``part``'s kernel is enqueued: release its slot and issue the pulls this unblocks."""
+        u = self._first_unit[layer_idx] + part
+        slot = self._unit_slots[u]
+        self._consume_events[slot].record(self._compute_stream())
+        self._busy_slots.discard(slot)
+        self._next_bind += 1
+        if u + 1 == len(self._units) or self._units[u + 1][0] != layer_idx:
+            self._split_done.add(layer_idx)
+        self._start_forward_units()
+
+    def num_parts(self, layer_idx: int) -> int:
+        return len(self._weight_buffer.split_parts(layer_idx))
+
+    def split_windows(
+        self, layer_idx: int, gemm1_weights: torch.Tensor, gemm2_weights: torch.Tensor
+    ):
+        """The windows of split layer ``layer_idx``: the local experts (no wait), then each part."""
+        from .split_moe import Window
+
+        wb = self._weight_buffer
+        ls, le = wb.local_start, wb.local_end
+        wins = []
+        g1, g2 = "w3_w1_weight", "w2_weight"
+        for p in range(self.num_parts(layer_idx)):
+            v1, v2 = wb.part_view(layer_idx, p, g1), wb.part_view(layer_idx, p, g2)
+            wins.append(
+                Window(
+                    v1,
+                    v2,
+                    0,
+                    v1.shape[0],
+                    wb.part_lut(layer_idx, p),
+                    wait=(lambda p=p: self.wait_part(layer_idx, p)),
+                    done=(lambda p=p: self.done_part(layer_idx, p)),
+                )
+            )
+        wins.insert(
+            wb.local_window_position(layer_idx),
+            Window(gemm1_weights[ls:le], gemm2_weights[ls:le], ls, le - ls),
+        )
+        return wins
+
+    def _record_compute_units(self, layer_idx: int) -> None:
+        compute_stream = self._compute_stream()
+        u0 = self._first_unit[layer_idx]
+        n = len(self._units)
+        if self._weight_buffer.is_split_layer(layer_idx):
+            # Parts the windowed call did not release (a call that ran unsplit, or no call): release them now.
+            while (
+                layer_idx not in self._split_done
+                and self._next_bind % n >= u0
+                and self._units[self._next_bind % n][0] == layer_idx
+            ):
+                p = self._next_bind % n - u0
+                self.wait_part(layer_idx, p)
+                self.done_part(layer_idx, p)
+            self._split_done.discard(layer_idx)
+            return
+        slot = self._unit_slots[u0]
+        self._consume_events[slot].record(compute_stream)
+        self._busy_slots.discard(slot)
+        self._next_bind += 1
+        self._start_forward_units()
+
+    def _layer_pull_bytes(self, layer_idx: int) -> int:
+        """Bytes a layer's prefetch copies from its peers (cached per layer; for the pull statistics)."""
+        cache = self._pull_bytes
+        if layer_idx not in cache:
+            plan = self._batched_copy_plans.get(
+                layer_idx
+            ) or self._build_batched_prefetch_copy_plan(layer_idx)
+            cache[layer_idx] = int(sum(plan[2]))
+        return cache[layer_idx]
+
     def _ring_slots(self, buf_idx: int):
         """Ring slots whose pages buffer slot ``buf_idx`` maps."""
         num_slots = self._weight_buffer.num_slots
@@ -540,6 +1199,12 @@ class DWDPWeightManager:
         """Synchronize outstanding work and release all owned VMM resources."""
         if self._released:
             return
+        if getattr(self, "_issue_thread", None) is not None:
+            with self._issue_cv:
+                self._issue_jobs.append(None)
+                self._issue_cv.notify_all()
+            self._issue_thread.join(timeout=60)
+            self._issue_thread = None
 
         # Teardown is outside the inference hot path. A device synchronization
         # makes both compute and copy-stream users of the composite VA quiescent

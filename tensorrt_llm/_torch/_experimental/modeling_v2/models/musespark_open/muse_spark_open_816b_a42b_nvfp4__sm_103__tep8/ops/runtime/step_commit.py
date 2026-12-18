@@ -67,7 +67,7 @@ from tensorrt_llm.logger import logger
 
 from ...sm107_defaults import env as _sm107_env
 
-KIND_COPY, KIND_GATHER, KIND_FILL, KIND_BLOCKS = 0, 1, 2, 3
+KIND_COPY, KIND_GATHER, KIND_FILL, KIND_BLOCKS, KIND_OPBLOCKS = 0, 1, 2, 3, 4
 
 #: int64 fields per descriptor: kind, dst, src, count, a4, a5, a6, unused.
 DESC_FIELDS = 8
@@ -118,13 +118,18 @@ def _step_commit_kernel(desc_addr, BLOCK: tl.constexpr):
         elif kind == 2:
             values = tl.zeros([BLOCK], dtype=tl.int32) + a5.to(tl.int32)
             tl.store(dst + offs * a6, values, mask=mask)
-        else:
+        elif kind == 3:
             pages = tl.load(src + offs, mask=mask, cache_modifier=".cv")
             scaled = pages * a4.to(tl.int32)
             bad = pages == -1
             tl.store(dst + offs, tl.where(bad, 0, scaled), mask=mask)
             dst_v = a6.to(tl.pointer_type(tl.int32))
             tl.store(dst_v + offs, tl.where(bad, 0, scaled + a5.to(tl.int32)), mask=mask)
+        else:
+            base = tl.load(src + offs, mask=mask, cache_modifier=".cv")
+            bad_page = a6.to(tl.int32)
+            converted = base * a4.to(tl.int32) + a5.to(tl.int32)
+            tl.store(dst + offs, tl.where(base == bad_page, bad_page, converted), mask=mask)
 
 
 @triton.jit(do_not_specialize=["desc_addr"])
@@ -157,13 +162,18 @@ def _step_commit_kernel_v2(desc_addr, BLOCK: tl.constexpr):
         elif kind == 2:
             values = tl.zeros([BLOCK], dtype=tl.int32) + a5.to(tl.int32)
             tl.store(dst + offs * a6, values, mask=mask)
-        else:
+        elif kind == 3:
             pages = tl.load(src + offs, mask=mask, cache_modifier=".cv")
             scaled = pages * a4.to(tl.int32)
             bad = pages == -1
             tl.store(dst + offs, tl.where(bad, 0, scaled), mask=mask)
             dst_v = a6.to(tl.pointer_type(tl.int32))
             tl.store(dst_v + offs, tl.where(bad, 0, scaled + a5.to(tl.int32)), mask=mask)
+        else:
+            base = tl.load(src + offs, mask=mask, cache_modifier=".cv")
+            bad_page = a6.to(tl.int32)
+            converted = base * a4.to(tl.int32) + a5.to(tl.int32)
+            tl.store(dst + offs, tl.where(base == bad_page, bad_page, converted), mask=mask)
 
 
 def _split_pieces(rows: np.ndarray, block: int) -> np.ndarray:
@@ -341,6 +351,19 @@ class StepStaging:
     ) -> None:
         """Record the block-offset transform of one host page-index row's first ``count`` columns."""
         self._add(KIND_BLOCKS, dst_k_addr, src_addr, count, scale, kv_offset, dst_v_addr)
+
+    def op_blocks(self, dst_addr: int, row: np.ndarray, scale: int, offset: int, bad: int) -> None:
+        """Record one attention-op table lane: ``dst[i] = bad if row[i] == bad else row[i] * scale + offset``
+        (``KVCacheManagerV2._convert_batch_block_offsets``'s transform) over an int32 host page-index row,
+        snapshot into the data area now: the host table changes for the next step before this launch runs."""
+        payload = np.ascontiguousarray(row, dtype=np.int32).view(np.uint8)
+        nbytes = payload.nbytes
+        start = (self.data_used + _ALIGN - 1) // _ALIGN * _ALIGN
+        if start + nbytes > self._data_np.shape[0]:
+            raise RuntimeError(f"StepStaging: data area of {self._data_np.shape[0]} bytes is full")
+        self._data_np[start : start + nbytes] = payload
+        self.data_used = start + nbytes
+        self._add(KIND_OPBLOCKS, dst_addr, self._data_base + start, nbytes // 4, scale, offset, bad)
 
     # Execution -------------------------------------------------------------
 

@@ -2459,3 +2459,26 @@ def test_the_plc_lookup_of_the_image_tags_has_a_time_limit() -> None:
         "imageKeyToTagLookup = [failure: e.toString()]",
     ]
     assert not re.search(r"\btimeout\(", "\n".join(read + lookup))
+
+
+GITHUB_MIRROR_ADDRESS = re.compile(r"""\bGITHUB_MIRROR=["']?(https?://[^\s"']+)""")
+
+
+def test_pipelines_set_one_github_mirror() -> None:
+    # This repository has no Groovy file that the pipeline files all load, so each one that sets
+    # the mirror writes the address itself.
+    mirrors = {}
+    for pipeline in sorted((REPO_ROOT / "jenkins").glob("*.groovy")):
+        text = pipeline.read_text()
+        addresses = GITHUB_MIRROR_ADDRESS.findall(text)
+        # Every assignment of the mirror gives an address that is read here.
+        assigned = len(re.findall(r"\bGITHUB_MIRROR\s*=(?!=)", text))
+        assert assigned == len(addresses), (
+            f"{pipeline}: sets GITHUB_MIRROR {assigned} time(s), {len(addresses)} of them with an "
+            "address that this test can read"
+        )
+        if addresses:
+            mirrors[pipeline] = sorted(set(addresses))
+    assert mirrors, "no pipeline file sets GITHUB_MIRROR"
+    distinct = {address for addresses in mirrors.values() for address in addresses}
+    assert distinct == {"https://artifactory.nvidia.com/artifactory/github-go-remote"}, mirrors

@@ -1552,7 +1552,7 @@ def test_prefix_load_recovery_lifetime(
 
     queue_checks = 0
 
-    def can_queue(scheduled: ScheduledRequests) -> tuple[bool, bool]:
+    def can_queue(scheduled: ScheduledRequests, idle_skip: bool = False) -> tuple[bool, bool]:
         nonlocal queue_checks
         queue_checks += 1
         assert queue_checks == 1

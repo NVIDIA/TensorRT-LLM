@@ -51,8 +51,9 @@ def test_orchestration_modules_do_not_depend_on_py_executor(module) -> None:
 
 def test_executor_facing_surface_is_a_closed_set() -> None:
     """The executor-owned behavior the coordinator can trigger is a closed set:
-    six effects plus one registry mutation. Growing it is a design decision,
-    not a convenience."""
+    seven effects plus one registry mutation. Growing it is a design decision,
+    not a convenience (the seventh, restart_for_bad_verdict: the unified KV
+    pool's send gate)."""
     assert _public_methods(ExecutorEffects) == {
         "terminate_request",
         "stage_transfer_response",
@@ -60,6 +61,7 @@ def test_executor_facing_surface_is_a_closed_set() -> None:
         "fail_fatal",
         "prepare_gen_resources",
         "revert_ctx_alloc",
+        "restart_for_bad_verdict",
     }
     assert _public_methods(ActiveRequestRegistry) == {
         "active_requests",

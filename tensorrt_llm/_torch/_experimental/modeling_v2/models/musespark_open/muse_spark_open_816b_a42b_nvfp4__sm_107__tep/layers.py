@@ -952,7 +952,27 @@ def _build_wide_direct(
         wait_first=not _wide.DIRECT_POLL_FIRST,
         fb_layout=True,
     )
-    publication = _wide.DirectPublication(workspace, dispatchers, call.joins)
+    wide = None
+    if _wide.DIRECT128 and workspace.max_rows == _wide.DIRECT256_MAX_ROWS:
+        # A second, 512-row workspace for the 257..512-row steps only.
+        wide = _wide.WideDirectWorkspace(
+            mapping,
+            multicast=True,
+            variants=variants,
+            early_launch=True,
+            max_rows=_wide.DIRECT512_MAX_ROWS,
+            wide_min_rows=_wide.SERVED_DIRECT_WIDE_MIN_ROWS,
+            smem_pad=_wide.SERVED_DIRECT_PAD,
+            pad_rows=_wide.DIRECT128_PAD_ROWS,
+            wait_first=not _wide.DIRECT_POLL_FIRST,
+            fb_layout=True,
+        )
+        logger.info(
+            f"[musespark_open] tep8_direct_hop: decode steps of {workspace.max_rows + 1}.."
+            f"{wide.max_rows} rows publish o_proj directly on a second {wide.max_rows}-row workspace "
+            f"(+{wide.workspace_bytes / 2**20:.1f} MiB fabric per rank); the {workspace.max_rows}-row one is unchanged"
+        )
+    publication = _wide.DirectPublication(workspace, dispatchers, call.joins, wide)
     _wide._DIRECT_PUBLICATION = publication
     mode, stages = _wide.DIRECT128_PRODUCER
     producer = (

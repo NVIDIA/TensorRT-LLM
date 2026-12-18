@@ -28,7 +28,8 @@ the same forward's output gate; a forward that ended with partials pending raise
 its attention output was never written.
 
 Numerics: not bit-identical to the built-in FMHA (``full_attention_split_kv``'s module docstring: Q as
-two E4M3 terms, P in E4M3 against a running maximum, FP16 partials, a fixed-order merge);
+two E4M3 terms, P in E4M3 scaled by 448 against the exact running maximum, fp32 partials, a
+fixed-order fp32 merge);
 deterministic; no cache byte changes. ``SplitKvCensus`` logs, once per captured decode graph, how
 many full-attention layers run the partials and merge, and warns about the ones that do not
 at a step the fold covers.
@@ -38,7 +39,7 @@ build on one CTA per SM; a tep4 rank (32 query / 4 KV heads) launches its two-pa
 ``SMs / 2`` splits per pair, again one CTA per SM. Any other rank shape is refused.
 
 The spill-free build (``install_spill_free``, after ``install``): those layers launch the
-kernel with ``rescale_cols = full_attention_split_kv.SPILL_FREE_RESCALE_COLS``: the rare O
+kernel with ``rescale_cols = full_attention_split_kv.SPILL_FREE_RESCALE_COLS``: the O
 rescale runs in 16-column chunks, so the softmax warps do not spill part of S on every tile.
 Bit-identical to the default build.
 """
@@ -173,8 +174,13 @@ class SplitKvCall:
             (
                 requests == 1
                 and tables.dim() == 3
-                and -(-tables.shape[2] // self.splits) > _v4.cta_pages(kv_heads),
+                and -(-tables.shape[2] // _v4.grid_splits(self.splits, kv_heads))
+                > _v4.cta_pages(kv_heads),
                 "more pages per split than the kernel stages",
+            ),
+            (
+                requests > 1 and _v4.split_slots(kv_heads) > 1,
+                "no multi-sequence build at one KV head per rank",
             ),
             (
                 requests > 1
@@ -396,7 +402,8 @@ def _split_kv_class(base: type) -> type:
 
 def rank_tp(attention) -> Optional[int]:
     """The tensor-parallel size whose kernel build serves this attention's per-rank heads: 8
-    for 16 query / 2 KV heads, 4 for 32 query / 4 KV heads, else None (no build)."""
+    for 16 query / 2 KV heads, 4 for 32 query / 4 KV heads, 16 for 8 query / 1 KV head (the
+    halves build), else None (no build)."""
     for tp, kv_heads in _v4.RANK_KV_HEADS.items():
         if attention.num_key_value_heads == kv_heads and attention.num_heads == _v4.q_heads(
             kv_heads
@@ -446,7 +453,7 @@ def install(model: torch.nn.Module) -> int:
                 (
                     rank_tp(attention) is None,
                     f"{attention.num_heads} query / {attention.num_key_value_heads} KV heads per "
-                    "rank: neither a tep8 rank's (16 / 2) nor a tep4 rank's (32 / 4)",
+                    "rank: not a tep8 rank's (16 / 2), a tep4 rank's (32 / 4) or a TP16 rank's (8 / 1)",
                 ),
                 (
                     get_bmm1_scale(attention.attn) != SOFTMAX_SCALE,
@@ -473,6 +480,9 @@ def install(model: torch.nn.Module) -> int:
         kv_heads = _v4.RANK_KV_HEADS[8]
     elif tp == 4:
         kv_heads = _v4.RANK_KV_HEADS[4]
+    elif tp == 16:
+        # One KV head per rank: the halves build, one CTA per SM writing two splits each.
+        kv_heads = _v4.RANK_KV_HEADS[16]
     else:
         raise ValueError(f"[musespark_open] full_attention_split_kv has no build for tp {tp}")
     splits = _v4.default_splits(kv_heads, sms)
@@ -483,10 +493,15 @@ def install(model: torch.nn.Module) -> int:
         attention._split_kv_census = census
         attention._split_kv_splits = splits
         attention._split_kv_kv_heads = kv_heads
+    shape = (
+        f"{kv_heads // _v4.KV_HEADS} pair(s) x {splits} splits"
+        if _v4.split_slots(kv_heads) == 1
+        else f"{_v4.grid_splits(splits, kv_heads)} CTAs x {_v4.split_slots(kv_heads)} splits"
+    )
     logger.info(
         f"[musespark_open] full_attention_split_kv: the decode FMHA of {len(full)} full-attention "
         f"layers runs as full_attention_split_kv partials (the tep{tp} build: "
-        f"{kv_heads} KV heads per rank, {kv_heads // _v4.KV_HEADS} pair(s) x {splits} splits), "
+        f"{kv_heads} KV heads per rank, {shape}), "
         "merged in combine_norm_gate, on the steps full_attention_prep_append folds"
     )
     return len(full)

@@ -73,6 +73,22 @@ JOIN_ROLE = "qkv"
 #: returns): on the smallest steps the prefetch's traffic beside the finalize / unpool / boundary can cost the QKV more
 #: than it saves. Unset or 0 = the image's fast path exactly. Scheduling only: bitwise.
 SKIP_ROWS = int(_sm107_env("MUSESPARK_OPEN_NEXT_QKV_PREFETCH_SKIP_ROWS", "") or 0)
+#: Opt-in: ``MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE=<lo>-<hi>`` also forks the prefetch on
+#: decode steps of ``lo..hi`` rows above the 8-row tactic table (``fork_rows`` only reads that table, so the wide
+#: 9..32-row and wide64 33..64-row QKV calls never got one; with ``DROP_WEIGHT_PREFETCH=qkv`` their weight then
+#: streams cold from HBM after the boundary: nsys TEP8 bs4 QKV 7.5 us post-boundary vs 5.2 us HBM floor).
+#: The fork is the same named fork, joined by the QKV dispatcher at every row count; the prefetch reads an
+#: immutable weight and writes nothing anyone reads: bitwise. ``SKIP_ROWS`` still applies. Unset = unchanged.
+_WIDE = _sm107_env("MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE", "").strip()
+WIDE_ROWS = tuple(int(v) for v in _WIDE.split("-")) if _WIDE else None
+if WIDE_ROWS is not None and (len(WIDE_ROWS) != 2 or not 9 <= WIDE_ROWS[0] <= WIDE_ROWS[1] <= 128):
+    raise ValueError(
+        f"[musespark_open] MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE={_WIDE!r}: expected lo-hi within 9-128"
+    )
+
+
+def _wide_takes(rows: int) -> bool:
+    return WIDE_ROWS is not None and WIDE_ROWS[0] <= rows <= WIDE_ROWS[1]
 
 
 class QkvPrefetch:
@@ -96,7 +112,7 @@ class QkvPrefetch:
 
     def ask(self, weight: torch.Tensor, rows: int) -> None:
         """Fork the prefetch of ``weight`` after the current stream's work, at ``rows``."""
-        if rows in self.rows and rows > SKIP_ROWS:
+        if (rows in self.rows or _wide_takes(rows)) and rows > SKIP_ROWS:
             # The launch is built after the fork made its sink (first eager fork).
             self.fork.fork(lambda: self.launches(weight, rows)(), device=weight.device)
 
@@ -229,6 +245,12 @@ def install(model, plan) -> QkvPrefetch:
         f"stream forked after the expert launch on {len(converted)} of {len(layers) - 1} "
         f"layers, layer 0's at the start of the decode forward; joined at the QKV GEMM; "
         f"rows {sorted(rows)}"
+        + (
+            f"; wide rows {WIDE_ROWS[0]}..{WIDE_ROWS[1]} "
+            f"(MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE)"
+            if WIDE_ROWS
+            else ""
+        )
         + (
             f"; MUSESPARK_OPEN_NEXT_QKV_PREFETCH_SKIP_ROWS={SKIP_ROWS}: none at <= {SKIP_ROWS} rows"
             if SKIP_ROWS

@@ -1,0 +1,8 @@
+# ctx DEP4: one 4-GPU context server per node (attention data parallel, experts over the same 4 GPUs). Its parallel
+# shape and engine settings are its launch recipe's; what atrium needs of them (binding, synchronisation, server size)
+# is the capability record its ranks report.
+
+[set.policy]                                 # ctx HBM takes at-rest units (the ctx pool)
+ctx_pool = true
+ctx_pool_reserve = 0.05
+ctx_hold = true

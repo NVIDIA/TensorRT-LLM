@@ -10,28 +10,35 @@ reduces all splits' partials serially at the end. This entry is one CuTe DSL ker
 share of the sequence's 32-key pages (computed on the device from ``seq_lens``), streams each
 page through TMA tensor boxes (V in one 4 KB box, K in two 2 KB boxes, one per KV head) into a
 16-stage ring, scores each 128-key tile with one N=128 MMA per Q term and K block, and writes
-one partial per row -- the normalized O in FP16 and its log2-sum-exp -- with no in-kernel
+one partial per row -- the normalized O in fp32 and its log2-sum-exp -- with no in-kernel
 combine. ``combine_norm_gate`` (the attention norm-gate that follows) merges the partials.
 That is the tep8 rank's shape (16 query / 2 KV heads). A tep4 rank's 4 KV heads are two such
 pairs: the grid is ``splits x 2`` CTAs with half as many splits, and every CTA computes what the
-tep8 build computes on its pair's slice of the operand, the pool and the partials.
+tep8 build computes on its pair's slice of the operand, the pool and the partials. A TP16 rank's
+one KV head (8 query heads) runs the halves build: ``num_splits / 2`` CTAs, each holding the head
+in both of its head slots over two adjacent page ranges (the splits ``2 s`` and ``2 s + 1`` of the
+tep8 rule at ``num_splits``), so its partials are bit for bit the tep8 build's at ``num_splits``
+for that head (``split_slots``, ``grid_splits``; one sequence only).
 
 It writes no cache byte: the step's K/V and its query are written before it by the
 ``full_attention_prep_append`` folded prep (``preattn_prep_append``), whose BF16 fused operand ``[q' | k' | v]`` is this
 op's ``qkv``.
 
-Numerics (not bit-identical to the built-in path). Q enters as ``Q_hi + Q_lo``, two E4M3
-terms (``Q_hi`` the nearest 4-significant-bit value, ``Q_lo`` the E4M3 rounding of the rest),
-which keeps Q at about BF16 precision; the built-in path rounds Q to one E4M3 term, which
-dominates its error. K/V are the cache's E4M3 values. P is rounded to E4M3 after a scale-up by
-2^4 against a running maximum that is only raised when the new maximum exceeds it by more than
-2^4 (log2 units); the denominator sums the unrounded P. S and P.V accumulate in fp32; each
-split stores its normalized O (times the V dequant scale) in FP16 with an fp32 log2-sum-exp.
-The split of pages over CTAs is static and the combine reduces in a fixed order, so the result
-is deterministic run to run. ``rescale_cols`` (16: the spill-free build) only changes how many O
-columns the softmax warps' rescale of their accumulator holds in registers at once (the default
-64 makes ptxas spill part of S on every tile): the same multiply per element, the same bits, no
-other access.
+Numerics (not bit-identical to the built-in path; ``numerics``, the op's build is ``"precise"``). Q
+enters as ``Q_hi + Q_lo``, two E4M3 terms (``Q_hi`` the nearest 4-significant-bit value, ``Q_lo``
+the E4M3 rounding of the rest), which keeps Q at about BF16 precision; the built-in path rounds Q to
+one E4M3 term, which dominates its error. K/V are the cache's E4M3 values. P is rounded to E4M3 as
+``448 * 2^((s - m) sc)`` against the exact running maximum ``m`` (O and the sum are rescaled
+whenever a tile raises a row's maximum), the built-in kernel's scale, so a row's largest P is 448
+(exact in E4M3); the denominator sums the unrounded P. S and P.V accumulate in fp32; each split
+stores its normalized O (times the V dequant scale) in fp32 with an fp32 log2-sum-exp, and the
+combine merges in fp32. For the tests and benches only (never the op's default): ``"precise_bf16"``
+stores BF16 partial O, and ``"legacy"`` is the image's numerics (FP16 partial O, P scaled by 2^4
+against a maximum raised only when it grows by more than 2^4, log2 units). The split of pages over
+CTAs is static and the combine reduces in a fixed order, so the result is deterministic run to run.
+``rescale_cols`` (16: the spill-free build) only changes how many O columns the softmax warps'
+rescale of their accumulator holds in registers at once (the default 64 makes ptxas spill part of S
+on every tile): the same multiply per element, the same bits, no other access.
 
 Ownership and progress (per launch; ``eff = min(grid, ceil(pages / MIN_PAGES))`` with
 ``MIN_PAGES = 4``, the number of CTAs that hold keys, derived on the device from ``seq_lens``;
@@ -59,7 +66,7 @@ Ownership and progress (per launch; ``eff = min(grid, ceil(pages / MIN_PAGES))``
   (``o_done``). Freed by the MMA warp after a named barrier with the 256 softmax threads, which
   they reach only after reading O.
 * Partials. Row ``R = token * 16 + query head`` of split ``s`` is written by exactly one thread
-  pair of CTA ``s`` (32 FP16 values each; the log2-sum-exp by the first). A CTA with no keys
+  pair of CTA ``s`` (32 fp32 values each; the log2-sum-exp by the first). A CTA with no keys
   (``s >= eff``) writes ``-inf`` as its rows' log2-sum-exp and no O. The combine gives a
   ``-inf`` split weight 0; given the step's ``seq_lens`` it derives ``eff`` as this kernel does
   and reads neither the O nor the log2-sum-exp of the splits ``>= eff``. Every partial store
@@ -126,8 +133,9 @@ MAX_ROWS = 8
 #: Output rows of a tep8 step: (token, query head) pairs.
 OUT_ROWS = MAX_ROWS * Q_HEADS
 #: KV heads of one rank per tensor-parallel size the kernel is built for (16 KV heads in the
-#: model): one pair at tep8, two at tep4. Any other rank shape has no build.
-RANK_KV_HEADS = {8: KV_HEADS, 4: 2 * KV_HEADS}
+#: model): one pair at tep8, two at tep4, one head at TP16 (the halves build: ``split_slots``).
+#: Any other rank shape has no build.
+RANK_KV_HEADS = {8: KV_HEADS, 4: 2 * KV_HEADS, 16: 1}
 #: Largest grid the combine reads partials for.
 MAX_SPLITS = 512
 #: Page ids one CTA stages in shared memory per table row in the tep8 build (``cta_pages``).
@@ -145,6 +153,22 @@ MULTI_MAX_REQUESTS = 4
 #: of the splits follows its share of the pages, so a split may cover up to
 #: ``requests * pages / (splits - requests)`` of one sequence's pages.
 MULTI_CTA_PAGES_FACTOR = 4
+#: The numerics of a build (``numerics``): partial O dtype, rescale threshold tau and P pre-scale
+#: (log2 units). ``"precise"`` is the op's build (fp32 partial O; P = E4M3(448 * 2^((s - m) sc))
+#: against the exact running maximum); ``"precise_bf16"`` (BF16 partial O) and ``"legacy"`` (the
+#: image's numerics: FP16 partial O, P scaled by 2^4 against a maximum raised only by more than
+#: 2^4) exist for the tests and benches only.
+PRECISE = "precise"
+NUMERICS = {
+    PRECISE: (torch.float32, 0.0, math.log2(448.0)),
+    "precise_bf16": (torch.bfloat16, 0.0, math.log2(448.0)),
+    "legacy": (torch.float16, 4.0, 4.0),
+}
+
+
+def partial_dtype(numerics: str = PRECISE) -> torch.dtype:
+    """The partial O dtype of the ``numerics`` build (fp32 in the op's build)."""
+    return NUMERICS[numerics][0]
 
 
 def q_heads(kv_heads: int) -> int:
@@ -165,17 +189,32 @@ def out_rows(kv_heads: int) -> int:
 def cta_pages(kv_heads: int) -> int:
     """Page ids one CTA of the ``kv_heads`` build stages per table row: 256 at tep8, 512 at tep4
     (whose pairs of KV heads split the SMs, so each CTA covers twice the pages of a tep8 CTA at
-    the same context)."""
-    if kv_heads == RANK_KV_HEADS[8]:
+    the same context), 256 at TP16 (a CTA's two virtual splits cover about a tep8 CTA's pages)."""
+    if kv_heads == RANK_KV_HEADS[8] or kv_heads == RANK_KV_HEADS[16]:
         return MAX_CTA_PAGES
     elif kv_heads == RANK_KV_HEADS[4]:
         return 2 * MAX_CTA_PAGES
     raise ValueError(f"full_attention_split_kv has no build for {kv_heads} KV heads per rank")
 
 
+def split_slots(kv_heads: int) -> int:
+    """Partial columns (splits) one CTA writes: 2 in the TP16 halves build (one KV head per rank:
+    the CTA's two head slots take that head over two adjacent page ranges, virtual splits
+    ``2 s`` and ``2 s + 1``), else 1."""
+    return 2 if kv_heads == RANK_KV_HEADS[16] else 1
+
+
+def grid_splits(num_splits: int, kv_heads: int) -> int:
+    """The CTAs per pair of KV heads that write ``num_splits`` partial columns (``split_slots``)."""
+    return num_splits // split_slots(kv_heads)
+
+
 def default_splits(kv_heads: int, sm_count: int) -> int:
     """The splits of one pair of KV heads the target launches: one CTA per SM over the grid's
-    ``splits x pairs``: every SM at tep8 (one pair), half of them at tep4 (two pairs)."""
+    ``splits x pairs``: every SM at tep8 (one pair), half of them at tep4 (two pairs); at TP16
+    one CTA per SM writing two splits each (``split_slots``)."""
+    if kv_heads == RANK_KV_HEADS[16]:
+        return 2 * sm_count
     if kv_heads == RANK_KV_HEADS[8]:
         return sm_count
     elif kv_heads == RANK_KV_HEADS[4]:
@@ -203,13 +242,13 @@ def request_splits(lengths, num_splits: int) -> list:
 
 
 def partial_buffers(
-    num_splits: int, device, kv_heads: int = KV_HEADS, reqs: int = 1
+    num_splits: int, device, kv_heads: int = KV_HEADS, reqs: int = 1, numerics: str = PRECISE
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Uninitialized partial buffers for ``num_splits`` splits: FP16 O ``[8 hq, splits, 64]``
-    and fp32 log2-sum-exp ``[8 hq, splits]`` (row = token * hq + query head; hq = 16 at tep8,
-    32 at tep4)."""
+    """Uninitialized partial buffers for ``num_splits`` splits: O ``[8 hq, splits, 64]`` (fp32
+    in the op's build, ``partial_dtype(numerics)``) and fp32 log2-sum-exp ``[8 hq, splits]``
+    (row = token * hq + query head; hq = 16 at tep8, 32 at tep4)."""
     rows = reqs * out_rows(kv_heads)
-    part_o = torch.empty(rows, num_splits, HEAD_DIM, dtype=torch.float16, device=device)
+    part_o = torch.empty(rows, num_splits, HEAD_DIM, dtype=partial_dtype(numerics), device=device)
     part_lse = torch.empty(rows, num_splits, dtype=torch.float32, device=device)
     return part_o, part_lse
 
@@ -224,22 +263,24 @@ def _compiled_kernel(
     k_tile: bool = True,
     p_split: bool = True,
     rescale_cols: int = HEAD_DIM,
-    rescale_log2: float = 4.0,
+    rescale_log2: Optional[float] = None,
     fold: Optional[Tuple[float, float, bool]] = None,
     app_wait: bool = True,
     min_pages: int = MIN_PAGES,
     kv_heads: int = KV_HEADS,
     reqs: int = 1,
+    numerics: str = PRECISE,
 ):
     """The compiled kernel of one build. ``loader_wait=False`` (the loader never waits for the
     predecessor) exists for the PDL tests' negative control; ``k_tile=False`` and
     ``p_split=False`` (slower builds of the same values) exist for the op test's bitwise check
     of those builds. The op never builds any of them. ``rescale_cols`` (16 or 32: the O rescale
     in chunks, no register spill; ``SPILL_FREE_RESCALE_COLS`` is the spill-free build) gives
-    the same values as the default 64, in the op's build and in the fold build. ``rescale_log2``
-    other than 4 (how far a row's maximum must rise before O is rescaled; other values change
-    the rounding of P) exists for the op test, which rescales on every rise to compare the
-    ``rescale_cols`` builds on many rescales (in the op's build and in the fold build).
+    the same values as the default 64, in the op's build and in the fold build. ``numerics``
+    (``NUMERICS``) picks the partial O dtype, the rescale threshold and the P pre-scale: the op's
+    build is ``"precise"``; the others exist for the tests and benches. ``rescale_log2`` (None:
+    the numerics' own threshold; how far a row's maximum must rise before O is rescaled, which
+    changes the rounding of P) overrides the threshold for the tests only.
     ``fold = (eps, q_scale, permuted)``
     builds ``full_attention_prep_fold``'s kernel (``FullAttnSplitKvFoldKernel``: the raw projection, the
     prep's norm and the step's K/V append inside), without the pre-wait prefetch;
@@ -255,6 +296,14 @@ def _compiled_kernel(
 
     from . import full_attention_split_kv_kernel as fk
 
+    part_torch, tau, pre = NUMERICS[numerics]
+    if rescale_log2 is not None:
+        tau = rescale_log2
+    part_cute = {
+        torch.float32: cutlass.Float32,
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float16: cutlass.Float16,
+    }[part_torch]
     shared = (
         (HEAD_DIM, fk.D),
         (PAGE, fk.PAGE),
@@ -274,7 +323,9 @@ def _compiled_kernel(
             k_tile=k_tile,
             p_split=p_split,
             rescale_cols=rescale_cols,
-            rescale_log2=rescale_log2,
+            rescale_log2=tau,
+            p_pre_log2=pre,
+            partial_dtype=part_cute,
             kv_heads=kv_heads,
             max_cta_pages=cta_pages(kv_heads) * (MULTI_CTA_PAGES_FACTOR if reqs > 1 else 1),
             **({"reqs": reqs} if reqs > 1 else {}),
@@ -294,7 +345,9 @@ def _compiled_kernel(
             loader_wait=loader_wait,
             app_wait=app_wait,
             rescale_cols=rescale_cols,
-            rescale_log2=rescale_log2,
+            rescale_log2=tau,
+            p_pre_log2=pre,
+            partial_dtype=part_cute,
             kv_heads=kv_heads,
             max_cta_pages=cta_pages(kv_heads) * (MULTI_CTA_PAGES_FACTOR if reqs > 1 else 1),
             **({"reqs": reqs} if reqs > 1 else {}),
@@ -305,7 +358,7 @@ def _compiled_kernel(
         cutlass.Int32,  # block table
         cutlass.Int32,  # seq_lens
         cutlass.Float32,  # kv scale
-        cutlass.Float16,  # partial O
+        part_cute,  # partial O
         cutlass.Float32,  # partial log2-sum-exp
     )
     with torch.cuda.device(device_index):
@@ -333,11 +386,13 @@ def compiled_key(
     rescale_cols: int = HEAD_DIM,
     kv_heads: int = KV_HEADS,
     reqs: int = 1,
+    numerics: str = PRECISE,
 ) -> tuple:
     """The key ``_compiled_keys`` holds once that build is compiled: ``(device index, PDL,
     prefetch, evict_first)``, with ``("rescale_cols", n)`` appended for a chunked-rescale build
-    (``rescale_cols`` other than 64), ``("kv_heads", n)`` for the tep4 build and ``("reqs", n)``
-    for the multi-sequence build of ``n`` sequences."""
+    (``rescale_cols`` other than 64), ``("kv_heads", n)`` for the tep4 build, ``("reqs", n)``
+    for the multi-sequence build of ``n`` sequences and ``("numerics", name)`` for a test or
+    bench build other than the precise one."""
     key = (device_index, bool(enable_pdl), bool(prefetch), bool(evict_first))
     if rescale_cols != HEAD_DIM:
         key += (("rescale_cols", int(rescale_cols)),)
@@ -345,13 +400,19 @@ def compiled_key(
         key += (("kv_heads", int(kv_heads)),)
     if reqs != 1:
         key += (("reqs", int(reqs)),)
+    if numerics != PRECISE:
+        key += (("numerics", str(numerics)),)
     return key
 
 
 def build_options(key: tuple) -> dict:
     """The keyword options of ``_compiled_kernel`` a key's suffix (past its first four or, for
     the fold, five entries) names."""
-    return {name: value for name, value in key if name in ("rescale_cols", "kv_heads", "reqs")}
+    return {
+        name: value
+        for name, value in key
+        if name in ("rescale_cols", "kv_heads", "reqs", "numerics")
+    }
 
 
 class FullAttnSplitKv(OpWrapper):
@@ -360,7 +421,8 @@ class FullAttnSplitKv(OpWrapper):
     The rank's shape is the pool's KV heads ``G`` (``kv_pool.shape[1]``): 2 at tep8, 4 at tep4
     (``RANK_KV_HEADS``), with ``H = 8 G`` query heads. Reads Q (BF16, the first ``H`` heads of
     the fused operand ``[rows, (H + 2 G) * 64]``) and the FP8 paged cache, which must already
-    hold the step's K/V. Writes, into ``part_o`` ``[8 H, num_splits, 64]`` FP16 and
+    hold the step's K/V. Writes, into ``part_o`` ``[8 H, num_splits, 64]`` fp32 (the
+    ``numerics`` build's ``partial_dtype``: BF16 or FP16 in the test builds) and
     ``part_lse`` ``[8 H, num_splits]`` fp32 (row = token * H + query head; rows of tokens >=
     rows are not written; ``num_splits`` is per pair of KV heads, the grid
     ``num_splits x G / 2``), each split's normalized
@@ -373,13 +435,14 @@ class FullAttnSplitKv(OpWrapper):
     streams the pages below the step's first new position before the dependency wait;
     ``evict_first`` loads K/V with the L2 evict-first policy. Neither changes a value.
 
-    Loud preconditions (ValueError): BF16 qkv of 1..8 rows and width ``(H + 2 G) * 64`` (1280
-    at tep8, 2560 at tep4) with a unit last stride and 16-byte aligned rows; a contiguous FP8
-    E4M3 pool ``[blocks, G, 32, 64]`` with G 2 or 4; an int32 ``[2, pages]`` block table with
-    a unit last stride and at most ``cta_pages(G)`` (256 at tep8, 512 at tep4) pages per split;
-    int32 ``seq_lens``; an fp32 scale; ``1 <= num_splits <= 512``; partial buffers of the
-    shapes above; every tensor 16-byte aligned on one sm_103 or sm_107 device. The first call
-    per device and build compiles the kernel, which must not happen inside a CUDA-graph capture.
+    Loud preconditions (ValueError): BF16 qkv of 1..8 rows and width ``(H + 2 G) * 64`` (1280 at
+    tep8, 2560 at tep4) with a unit last stride and 16-byte aligned rows; a contiguous FP8 E4M3 pool
+    ``[blocks, G, 32, 64]`` with G 2 or 4; an int32 ``[2, pages]`` block table with a unit last
+    stride and at most ``cta_pages(G)`` (256 at tep8, 512 at tep4) pages per split; int32
+    ``seq_lens``; an fp32 scale; ``1 <= num_splits <= 512``; ``numerics`` in ``NUMERICS``; partial
+    buffers of the shapes above and the build's dtype; every tensor 16-byte aligned on one sm_103 or
+    sm_107 device. The first call per device and build compiles the kernel, which must not happen
+    inside a CUDA-graph capture.
 
     Not certified: more than one sequence per call, other head counts or widths, other page
     sizes, sliding windows.
@@ -422,6 +485,7 @@ class FullAttnSplitKv(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        numerics: str = PRECISE,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         rows = qkv.shape[0] if qkv.dim() == 2 else 0
         kv_heads = kv_pool.shape[1] if kv_pool.dim() == 4 else 0
@@ -431,8 +495,12 @@ class FullAttnSplitKv(OpWrapper):
                 f"{PAGE}, {HEAD_DIM}] with G KV heads in {sorted(RANK_KV_HEADS.values())}; got "
                 f"{tuple(kv_pool.shape)}"
             )
+        if numerics not in NUMERICS:
+            raise ValueError(
+                f"full_attention_split_kv numerics is one of {sorted(NUMERICS)}; got {numerics!r}"
+            )
         if part_o is None or part_lse is None:
-            part_o, part_lse = partial_buffers(num_splits, qkv.device, kv_heads)
+            part_o, part_lse = partial_buffers(num_splits, qkv.device, kv_heads, numerics=numerics)
         tensors = (qkv, kv_pool, block_tables, seq_lens, kv_scale_orig_quant, part_o, part_lse)
         width = block_tables.shape[1] if block_tables.dim() == 2 else 0
         if (
@@ -452,13 +520,15 @@ class FullAttnSplitKv(OpWrapper):
             or width < 1
             or block_tables.stride(-1) != 1
             or not 1 <= num_splits <= MAX_SPLITS
+            or num_splits % split_slots(kv_heads) != 0
+            or (split_slots(kv_heads) > 1 and prefetch)
             or rescale_cols not in RESCALE_COLS
-            or -(-width // num_splits) > cta_pages(kv_heads)
+            or -(-width // grid_splits(num_splits, kv_heads)) > cta_pages(kv_heads)
             or seq_lens.dtype != torch.int32
             or seq_lens.numel() < 1
             or kv_scale_orig_quant.dtype != torch.float32
             or kv_scale_orig_quant.numel() < 1
-            or part_o.dtype != torch.float16
+            or part_o.dtype != partial_dtype(numerics)
             or tuple(part_o.shape) != (out_rows(kv_heads), num_splits, HEAD_DIM)
             or not part_o.is_contiguous()
             or part_lse.dtype != torch.float32
@@ -474,8 +544,9 @@ class FullAttnSplitKv(OpWrapper):
                 f"{PAGE}, {HEAD_DIM}] with G KV heads in {sorted(RANK_KV_HEADS.values())}, BF16 "
                 f"qkv [1..{MAX_ROWS}, (8 G + 2 G) * {HEAD_DIM}] (unit last stride, rows a multiple "
                 "of 8 elements apart), an int32 [2, pages] block table (unit last stride, at most "
-                f"{cta_pages(kv_heads)} pages per split), int32 seq_lens, an fp32 "
-                f"scale, 1..{MAX_SPLITS} splits and contiguous partials FP16 [64 G, splits, "
+                f"{cta_pages(kv_heads)} pages per CTA), int32 seq_lens, an fp32 "
+                f"scale, 1..{MAX_SPLITS} splits (a multiple of {split_slots(kv_heads)}; no prefetch "
+                f"at one KV head) and contiguous partials {partial_dtype(numerics)} [64 G, splits, "
                 f"{HEAD_DIM}] / fp32 [64 G, splits]; got "
                 f"qkv {qkv.dtype} {tuple(qkv.shape)} strides {tuple(qkv.stride())}, pool "
                 f"{kv_pool.dtype} {tuple(kv_pool.shape)}, table {block_tables.dtype} "
@@ -486,7 +557,9 @@ class FullAttnSplitKv(OpWrapper):
                 f"devices {[str(t.device) for t in tensors]}"
             )
         device_index = qkv.device.index
-        key = compiled_key(device_index, enable_pdl, prefetch, evict_first, rescale_cols, kv_heads)
+        key = compiled_key(
+            device_index, enable_pdl, prefetch, evict_first, rescale_cols, kv_heads, 1, numerics
+        )
         if torch.cuda.is_current_stream_capturing() and key not in _compiled_keys:
             raise RuntimeError(
                 "full_attention_split_kv compiles on its first call per device and build; make that call "
@@ -509,7 +582,7 @@ class FullAttnSplitKv(OpWrapper):
             kv_pool.shape[0],
             width,
             block_tables.stride(0),
-            num_splits,
+            grid_splits(num_splits, kv_heads),
             cuda.CUstream(torch.cuda.current_stream(qkv.device).cuda_stream),
         )
         return part_o, part_lse
@@ -528,18 +601,19 @@ class FullAttnSplitKv(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        numerics: str = PRECISE,
     ) -> torch.Tensor:
         """fp32 attention over the cache with the op's Q, as one merged partial per row.
 
-        What the op's partials merge to (``merge_partials``) up to its rounding of P, its FP16
-        partial store and its accumulation order: the cache holds E4M3, and Q is the op's
-        ``Q_hi + Q_lo``, formed here exactly as the kernel forms it (IEEE fp32 Veltkamp split,
-        E4M3 round-to-nearest with saturation). Everything after that is fp32, with TF32 off for
-        the two matmuls (``true_fp32_matmul``), and P stays fp32. Returns the fp32 attention
-        output ``[rows, H * 64]`` (times the V dequant scale), not the partials: how the op
-        cuts the keys (``num_splits``), launches (``enable_pdl``, ``prefetch``,
-        ``evict_first``) and where it writes (``part_o``, ``part_lse``) change nothing it
-        computes, and are ignored here.
+        What the op's partials merge to (``merge_partials``) up to its rounding of P, its partial
+        store (fp32 in the op's build) and its accumulation order: the cache holds E4M3, and Q is
+        the op's ``Q_hi + Q_lo``, formed here exactly as the kernel forms it (IEEE fp32 Veltkamp
+        split, E4M3 round-to-nearest with saturation). Everything after that is fp32, with TF32 off
+        for the two matmuls (``true_fp32_matmul``), and P stays fp32. Returns the fp32 attention
+        output ``[rows, H * 64]`` (times the V dequant scale), not the partials: how the op cuts the
+        keys (``num_splits``), launches (``enable_pdl``, ``prefetch``, ``evict_first``), where it
+        writes (``part_o``, ``part_lse``) and its ``numerics`` change nothing it computes, and are
+        ignored here.
         """
         rows = qkv.shape[0]
         kv_heads = kv_pool.shape[1]
@@ -590,6 +664,7 @@ class FullAttnSplitKv(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        numerics: str = PRECISE,
     ) -> None:
         """Inputs the kernel takes and answers wrongly, with no error.
 
@@ -628,10 +703,11 @@ class FullAttnSplitKvMulti(OpWrapper):
     sequence's splits. Partials: ``part_o`` ``[R * 8 H, num_splits, 64]`` and ``part_lse``
     ``[R * 8 H, num_splits]``, sequence ``r``'s rows at ``r * 8 H + token * H + query head`` and
     its splits at ``0 .. its splits - 1`` of the split axis (the rest of its split axis
-    unwritten); ``combine_norm_gate`` with ``requests`` merges them.
+    unwritten); ``combine_norm_gate`` with ``requests`` merges them. ``numerics`` and the
+    partials' dtype as the one-sequence call's (fp32 O in the op's build).
 
-    Numerics: per sequence bit for bit the one-sequence call's partials at a ``num_splits``
-    equal to that sequence's splits; deterministic.
+    Numerics: per sequence bit for bit the one-sequence call's partials (same ``numerics``) at a
+    ``num_splits`` equal to that sequence's splits; deterministic.
 
     Loud preconditions (ValueError): the one-sequence call's, with ``R`` in 2..4, ``R * M`` rows,
     an int32 ``[R, 2, pages]`` table (unit last stride, a sequence's K and V rows adjacent) with
@@ -668,18 +744,29 @@ class FullAttnSplitKvMulti(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        numerics: str = PRECISE,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         reqs = block_tables.shape[0] if block_tables.dim() == 3 else 0
         kv_heads = kv_pool.shape[1] if kv_pool.dim() == 4 else 0
-        if kv_heads not in RANK_KV_HEADS.values() or not 2 <= reqs <= MULTI_MAX_REQUESTS:
+        if (
+            kv_heads not in RANK_KV_HEADS.values()
+            or split_slots(kv_heads) > 1
+            or not 2 <= reqs <= MULTI_MAX_REQUESTS
+        ):
+            # No multi-sequence build at one KV head per rank (TP16).
             raise ValueError(
                 "full_attention_split_kv_multi takes a pool [blocks, G, "
                 f"{PAGE}, {HEAD_DIM}] with G in {sorted(RANK_KV_HEADS.values())} and an int32 "
                 f"[R, 2, pages] table with R in 2..{MULTI_MAX_REQUESTS}; got pool "
                 f"{tuple(kv_pool.shape)}, table {tuple(block_tables.shape)}"
             )
+        if numerics not in NUMERICS:
+            raise ValueError(
+                f"full_attention_split_kv_multi numerics is one of {sorted(NUMERICS)}; got "
+                f"{numerics!r}"
+            )
         if part_o is None or part_lse is None:
-            part_o, part_lse = partial_buffers(num_splits, qkv.device, kv_heads, reqs)
+            part_o, part_lse = partial_buffers(num_splits, qkv.device, kv_heads, reqs, numerics)
         tensors = (qkv, kv_pool, block_tables, seq_lens, kv_scale_orig_quant, part_o, part_lse)
         width = block_tables.shape[2]
         total_rows = qkv.shape[0] if qkv.dim() == 2 else 0
@@ -708,7 +795,7 @@ class FullAttnSplitKvMulti(OpWrapper):
             or seq_lens.numel() < reqs
             or kv_scale_orig_quant.dtype != torch.float32
             or kv_scale_orig_quant.numel() < 1
-            or part_o.dtype != torch.float16
+            or part_o.dtype != partial_dtype(numerics)
             or tuple(part_o.shape) != (reqs * out_rows(kv_heads), num_splits, HEAD_DIM)
             or not part_o.is_contiguous()
             or part_lse.dtype != torch.float32
@@ -723,7 +810,8 @@ class FullAttnSplitKvMulti(OpWrapper):
                 f"aligned: the one-sequence call's pool, BF16 qkv [R x 1..{MAX_ROWS}, (8 G + 2 G) "
                 f"* {HEAD_DIM}], an int32 [R, 2, pages] table (K and V rows adjacent, at most "
                 f"{stages} pages per split in the worst case), int32 seq_lens of at least R, an "
-                f"fp32 scale, R < splits <= {MAX_SPLITS} and partials FP16 [R 64 G, splits, "
+                f"fp32 scale, R < splits <= {MAX_SPLITS} and partials {partial_dtype(numerics)} "
+                f"[R 64 G, splits, "
                 f"{HEAD_DIM}] / fp32 [R 64 G, splits]; got qkv {qkv.dtype} {tuple(qkv.shape)} "
                 f"strides {tuple(qkv.stride())}, pool {kv_pool.dtype} {tuple(kv_pool.shape)}, "
                 f"table {block_tables.dtype} {tuple(block_tables.shape)} strides "
@@ -733,7 +821,7 @@ class FullAttnSplitKvMulti(OpWrapper):
                 f"rescale_cols {rescale_cols}, devices {[str(t.device) for t in tensors]}"
             )
         key = compiled_key(
-            qkv.device.index, enable_pdl, False, evict_first, rescale_cols, kv_heads, reqs
+            qkv.device.index, enable_pdl, False, evict_first, rescale_cols, kv_heads, reqs, numerics
         )
         if torch.cuda.is_current_stream_capturing() and key not in _compiled_keys:
             raise RuntimeError(
@@ -775,6 +863,7 @@ class FullAttnSplitKvMulti(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        numerics: str = PRECISE,
     ) -> torch.Tensor:
         """The one-sequence reference of each sequence, rows stacked: ``[R * M, H * 64]`` fp32."""
         reqs = block_tables.shape[0]
@@ -806,6 +895,7 @@ class FullAttnSplitKvMulti(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        numerics: str = PRECISE,
     ) -> None:
         """Each sequence as the one-sequence call's ``is_valid`` checks it."""
         reqs = block_tables.shape[0]

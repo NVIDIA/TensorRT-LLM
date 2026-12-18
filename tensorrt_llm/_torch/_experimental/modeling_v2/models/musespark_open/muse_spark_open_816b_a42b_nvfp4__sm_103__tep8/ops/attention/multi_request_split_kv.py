@@ -9,7 +9,7 @@ call. This entry takes either and is two launches:
 
 * ``multi_request_split_kv_kernel`` (CuTe DSL, tcgen05): one CTA per SM per pair of KV heads;
   the pages every request attends are concatenated and each CTA takes an equal contiguous share,
-  cut at request boundaries into segments; one partial per segment (normalized O in FP16 and
+  cut at request boundaries into segments; one partial per segment (normalized O in fp32 and
   its log2-sum-exp) at slot ``CTA + request``;
 * ``_combine_kernel`` (Triton): per (request, token, KV head's group of 8 query heads) the
   request's slot range, recomputed from ``seq_lens`` exactly as the kernel cuts the pages,
@@ -36,10 +36,13 @@ kernels after the dependency wait); K/V are the cache's E4M3 bytes, read through
 Numerics (not bit-identical to the built-in FMHA): those of ``full_attention_split_kv`` (the
 8-row one-sequence kernel this target serves to a single request): an E4M3 Q enters as is (the
 same values the built-in kernel multiplies), a BF16 Q as two E4M3 terms ``Q_hi + Q_lo``
-(BF16-class), K/V are the cache's E4M3 values, P is rounded to E4M3 after a scale-up by 2^4
-against a running maximum raised only when it grows by more than 2^4 (log2 units), the
-denominator sums the unrounded P, S and P.V accumulate in fp32, every partial is stored as FP16
-normalized O with an fp32 log2-sum-exp, and the combine merges in fp32 in a fixed slot order.
+(BF16-class), K/V are the cache's E4M3 values, P is rounded to E4M3 as ``448 * 2^((s - m) sc)``
+against the exact running maximum ``m`` (the built-in kernel's scale; O and the sum are rescaled
+whenever a tile raises a row's maximum), the denominator sums the unrounded P, S and P.V
+accumulate in fp32, every partial is stored as fp32 normalized O with an fp32 log2-sum-exp, and
+the combine merges in fp32 in a fixed slot order. ``numerics`` other than ``"precise"``
+(``full_attention_split_kv.NUMERICS``: BF16 partial O, or the image's legacy FP16 partials with
+P scaled by 2^4 against a maximum raised only by more than 2^4) exist for tests and benches only.
 The page split depends only on ``seq_lens`` and the grid, so the result is deterministic run to
 run. ``nq=1`` (a BF16 Q as one E4M3 rounding) is a timing variant the target does not launch.
 
@@ -77,6 +80,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import (
 )
 
 from ...sm107_defaults import env as _sm107_env
+from .full_attention_split_kv import NUMERICS, PRECISE, partial_dtype
 
 #: Head width, tokens per page, query heads per KV head.
 HEAD_DIM = 64
@@ -151,17 +155,24 @@ def slots_needed(num_work: int, requests: int) -> int:
 
 
 def workspace_for(
-    device, kv_heads: int = 4, num_work: Optional[int] = None, requests: int = REQUEST_BUILDS[0]
+    device,
+    kv_heads: int = 4,
+    num_work: Optional[int] = None,
+    requests: int = REQUEST_BUILDS[0],
+    numerics: str = PRECISE,
 ):
     """Uninitialized partial buffers for any batch of up to ``request_build(requests)``
-    requests: FP16 O ``[slots, 8 hq, 64]`` and fp32 log2-sum-exp ``[slots, 8 hq]``."""
+    requests: O ``[slots, 8 hq, 64]`` (fp32 in the op's build, ``partial_dtype(numerics)``) and
+    fp32 log2-sum-exp ``[slots, 8 hq]``."""
     device = torch.device(device)
     if num_work is None:
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         num_work = default_num_work(kv_heads, sms)
     slots = slots_needed(num_work, request_build(requests))
     hq = kv_heads * Q_PER_KV
-    part_o = torch.empty(slots, MAX_ROWS * hq, HEAD_DIM, dtype=torch.float16, device=device)
+    part_o = torch.empty(
+        slots, MAX_ROWS * hq, HEAD_DIM, dtype=partial_dtype(numerics), device=device
+    )
     part_lse = torch.empty(slots, MAX_ROWS * hq, dtype=torch.float32, device=device)
     return part_o, part_lse
 
@@ -201,9 +212,11 @@ def _compiled_kernel(
     device_scale: bool = False,
     stages: Optional[int] = None,
     max_requests: int = REQUEST_BUILDS[0],
+    numerics: str = PRECISE,
 ):
     """The compiled split kernel of one build (its ring depth from ``ring_stages`` unless
-    ``stages`` is given)."""
+    ``stages`` is given; ``numerics`` as ``full_attention_split_kv``'s, the op's build
+    ``"precise"``)."""
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -214,6 +227,12 @@ def _compiled_kernel(
     assert (mk.MAX_ROWS, mk.REQUEST_BUILDS) == (MAX_ROWS, REQUEST_BUILDS)
     if stages is None:
         stages = ring_stages(device_index, 1 if q_fp8 else nq)
+    part_torch, tau, pre = NUMERICS[numerics]
+    part_cute = {
+        torch.float32: cutlass.Float32,
+        torch.bfloat16: cutlass.BFloat16,
+        torch.float16: cutlass.Float16,
+    }[part_torch]
     kernel = mk.MultiRequestSplitKvKernel(
         enable_pdl=enable_pdl,
         kv_heads=kv_heads,
@@ -225,13 +244,16 @@ def _compiled_kernel(
         q_fp8=q_fp8,
         device_scale=device_scale,
         max_requests=max_requests,
+        rescale_log2=tau,
+        p_pre_log2=pre,
+        partial_dtype=part_cute,
     )
     dtypes = (
         cutlass.Float8E4M3FN if q_fp8 else cutlass.BFloat16,  # q
         cutlass.Float8E4M3FN,  # pool
         cutlass.Int32,  # block table
         cutlass.Int32,  # seq_lens
-        cutlass.Float16,  # partial O
+        part_cute,  # partial O
         cutlass.Float32,  # partial log2-sum-exp
     )
     with torch.cuda.device(device_index):
@@ -270,17 +292,19 @@ def compiled_key(
     q_fp8: bool = False,
     device_scale: bool = False,
     requests: int = REQUEST_BUILDS[0],
+    numerics: str = PRECISE,
 ) -> tuple:
     """The build a call of ``requests`` requests launches; an E4M3 Q is one term whatever
     ``nq`` says."""
     return (int(device_index), bool(enable_pdl), int(kv_heads), int(window),
             1 if q_fp8 else int(nq), int(rescale_cols), bool(q_fp8),
-            bool(device_scale), request_build(int(requests)))  # fmt: skip
+            bool(device_scale), request_build(int(requests)), str(numerics))  # fmt: skip
 
 
 def _compile(key: tuple):
     return _compiled_kernel(*key[:4], nq=key[4], rescale_cols=key[5], q_fp8=key[6],
-                            device_scale=key[7], max_requests=key[8])  # fmt: skip
+                            device_scale=key[7], max_requests=key[8],
+                            numerics=key[9])  # fmt: skip
 
 
 def precompile(
@@ -291,6 +315,7 @@ def precompile(
     q_fp8: bool = False,
     device_scale: bool = False,
     requests: int = REQUEST_BUILDS[0],
+    numerics: str = PRECISE,
 ) -> tuple:
     """Compile one build of the split kernel (outside any CUDA-graph capture); returns its key.
 
@@ -304,6 +329,7 @@ def precompile(
         q_fp8=q_fp8,
         device_scale=device_scale,
         requests=requests,
+        numerics=numerics,
     )
     _compile(key)
     _compiled_keys.add(key)
@@ -436,8 +462,9 @@ class MultiRequestSplitKv(OpWrapper):
     cache; ``bmm1_scale[0]`` and ``bmm2_scale[0]`` are read on the device after the dependency
     wait), or BF16 with both scales as host floats. Also reads the pool ``[blocks, G, 32, 64]``
     FP8 E4M3 (which must already hold the step's K/V), ``block_tables`` int32 ``[B, 2, pages]``
-    and ``seq_lens`` int32 ``[B]``. ``workspace`` is ``workspace_for``'s pair (allocated per
-    call when None). ``num_work`` (CTAs per pair) defaults to ``SMs / (G / 2)``.
+    and ``seq_lens`` int32 ``[B]``. ``workspace`` is ``workspace_for``'s pair of the same
+    ``numerics`` (allocated per call when None; fp32 partial O in the op's build). ``num_work``
+    (CTAs per pair) defaults to ``SMs / (G / 2)``.
 
     Loud preconditions (ValueError): E4M3 or BF16 Q with a unit last stride and 16-byte aligned
     rows, both scales host floats or both fp32 device tensors,
@@ -480,6 +507,7 @@ class MultiRequestSplitKv(OpWrapper):
         workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         num_work: Optional[int] = None,
         nq: int = NQ,
+        numerics: str = PRECISE,
     ) -> torch.Tensor:
         q2 = q.reshape(q.shape[0], -1) if q.dim() == 3 else q
         rows = q2.shape[0] if q2.dim() == 2 else 0
@@ -494,8 +522,12 @@ class MultiRequestSplitKv(OpWrapper):
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
         if num_work is None:
             num_work = default_num_work(kv_heads, sms)
+        if numerics not in NUMERICS:
+            raise ValueError(
+                f"multi_request_split_kv numerics is one of {sorted(NUMERICS)}; got {numerics!r}"
+            )
         if workspace is None:
-            workspace = workspace_for(q.device, kv_heads, num_work, max(requests, 1))
+            workspace = workspace_for(q.device, kv_heads, num_work, max(requests, 1), numerics)
         part_o, part_lse = workspace
         out2 = out.reshape(out.shape[0], -1) if out.dim() == 3 else out
         per = rows // requests if requests else 0
@@ -533,7 +565,7 @@ class MultiRequestSplitKv(OpWrapper):
             or out2.dtype != torch.bfloat16
             or tuple(out2.shape) != tuple(q2.shape)
             or out2.stride(-1) != 1
-            or part_o.dtype != torch.float16
+            or part_o.dtype != partial_dtype(numerics)
             or part_lse.dtype != torch.float32
             or part_o.shape[0] < slots_needed(num_work, requests)
             or tuple(part_o.shape[1:]) != (MAX_ROWS * hq, HEAD_DIM)
@@ -553,7 +585,8 @@ class MultiRequestSplitKv(OpWrapper):
                 f"{MAX_REQUESTS}), a contiguous FP8 E4M3 pool [blocks, G, {PAGE}, {HEAD_DIM}], "
                 "an int32 [B, 2, pages] table, contiguous int32 seq_lens [B], a BF16 out of q's "
                 "shape, bmm1 / bmm2 scales both host floats or both fp32 device tensors, and "
-                "partial buffers of at least num_work + B slots; got "
+                f"partial buffers ({partial_dtype(numerics)} O) of at least num_work + B slots; "
+                "got "
                 f"q {q.dtype} {tuple(q.shape)} strides {tuple(q.stride())}, pool {kv_pool.dtype} "
                 f"{tuple(kv_pool.shape)}, table {block_tables.dtype} {tuple(block_tables.shape)} "
                 f"strides {tuple(block_tables.stride())}, seq_lens {seq_lens.dtype} "
@@ -571,6 +604,7 @@ class MultiRequestSplitKv(OpWrapper):
             q_fp8=q_fp8,
             device_scale=device_scale,
             requests=requests,
+            numerics=numerics,
         )
         if torch.cuda.is_current_stream_capturing() and key not in _compiled_keys:
             raise RuntimeError(
@@ -645,12 +679,13 @@ class MultiRequestSplitKv(OpWrapper):
         workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         num_work: Optional[int] = None,
         nq: int = NQ,
+        numerics: str = PRECISE,
     ) -> torch.Tensor:
         """fp32 attention over the cache with the op's Q (an E4M3 Q as is; a BF16 Q as
         ``Q_hi + Q_lo``, or one E4M3 term for ``nq=1``, formed exactly as the kernel forms them),
         P unrounded, TF32 off. Device scales are read on the host (``bmm1_scale[0]``,
         ``bmm2_scale[0]``). Returns ``[B M, H 64]`` fp32 (times ``bmm2_scale``); ``out`` is not
-        written."""
+        written; ``numerics`` changes nothing here."""
         q_fp8 = q.dtype == torch.float8_e4m3fn
         if isinstance(bmm1_scale, torch.Tensor):
             bmm1_scale = float(bmm1_scale.reshape(-1)[0])
@@ -711,6 +746,7 @@ class MultiRequestSplitKv(OpWrapper):
         workspace: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         num_work: Optional[int] = None,
         nq: int = NQ,
+        numerics: str = PRECISE,
     ) -> None:
         """Inputs the kernels take and answer wrongly, with no error.
 

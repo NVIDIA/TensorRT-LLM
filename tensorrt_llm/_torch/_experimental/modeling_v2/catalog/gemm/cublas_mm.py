@@ -18,7 +18,7 @@ class CublasMm(OpWrapper):
     is -- the targets pass `weight.t()` and no transpose kernel runs.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # Both targets use this for every dense projection, so the cells are the
     # three argument shapes that differ in kind rather than in size: fused bias
@@ -44,12 +44,31 @@ class CublasMm(OpWrapper):
             why="decode-shaped: one token, the shape every projection sees per step",
             spec=dict(m=1, k=7168, n=1536, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
+        # The Muse Spark Open dep8 target's vocab-parallel LM head on sm107: the rows of all
+        # eight attention-DP ranks (8 x S) against one rank's 25,256-row vocab shard.
+        Cell(
+            why="muse dep8 vocab-parallel head, S=32 rows per rank: 256 x 8192 -> 25256",
+            spec=dict(m=256, k=8192, n=25256, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="muse dep8 vocab-parallel head, S=8 rows per rank: 64 x 8192 -> 25256",
+            spec=dict(m=64, k=8192, n=25256, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="muse dep8 vocab-parallel head, S=1 row per rank: 8 x 8192 -> 25256",
+            spec=dict(m=8, k=8192, n=25256, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
     )
 
     note = """
     `output_buffer_kind` and `group` are the op's multi-stream and collective
-    arguments. Both shipped targets leave them at their defaults, so neither is
-    a cell axis and neither is certified here.
+    arguments. Every caller leaves them at their defaults, so neither is a cell
+    axis and neither is certified here.
+
+    SM_107: the Muse Spark Open dep8 target's vocab-parallel LM head calls it on
+    `[8 * S, 8192] @ [8192, 25256]` (S = 1..32 rows per rank). There cuBLAS runs
+    without split-K, so the product of a row does not depend on S: that target's
+    test compares it bit for bit with the built-in low-M head GEMM at 8..32 rows.
     """
 
     def __call__(

@@ -109,6 +109,8 @@ withCredentials([string(credentialsId: 'gitlab-llm-repo-id', variable: 'GITLAB_P
 
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
 ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
+// Docker Hub image for the preparation pod, pulled through the proxy.
+BUILDPACK_SCM_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
 
 // Container configuration
 def getContainerURIs()

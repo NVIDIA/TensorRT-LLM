@@ -31,6 +31,12 @@ together), and writes all eight vectors to the shared-memory tile where the
 built-in ``cp.async`` copy would have put them. The quantization phase reads
 the row from that tile instead of from global memory -- the same bits.
 
+At TP16 (256-column slices) vector ``v`` of a thread spans two ranks' slices: the
+row's first warp reads rank ``2 v``'s half, its second warp rank ``2 v + 1``'s, at
+word ``4 (lane % 32)``; the warp of this rank's parity sends its vector to every
+inbox segment, its own included, and every thread polls all eight (compile-time
+branch; the TP8 / TP4 statements are unchanged).
+
 With ``return_gathered`` (the default) the gathered BF16 row is also written
 out, as the built-in gather would have; without it the kernel skips that
 store.
@@ -55,7 +61,14 @@ import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
 
-from .projection_inbox import HAS_CUTE_DSL, MAX_ROWS, WIDE_ROWS, WORLDS, ProjectionInbox
+# WORLDS is re-exported: kernels/projection_gathers reads it as pool_gather_fp4quant.WORLDS.
+from .projection_inbox import (  # noqa: F401
+    HAS_CUTE_DSL,
+    MAX_ROWS,
+    WIDE_ROWS,
+    WORLDS,
+    ProjectionInbox,
+)
 
 #: Width of the pooled (expert) activation.
 HIDDEN = 4096
@@ -68,8 +81,13 @@ _VECTOR_SPAN_WORDS = 256
 
 
 def local_columns(world: int) -> int:
-    """Columns of the pool output one of ``world`` ranks computes (512 at TP8, 1024 at TP4)."""
+    """Columns of the pool output one of ``world`` ranks computes (512 at TP8, 1024 at TP4, 256 at TP16)."""
     return HIDDEN // world
+
+
+#: The TP sizes the kernel's inbox addressing is written for (the inbox's own are
+#: ``projection_inbox.WORLDS``).
+KERNEL_WORLDS = (4, 8, 16)
 
 
 try:
@@ -169,7 +187,7 @@ if _AVAILABLE:
                 and self.vec_size == 8
                 and self.num_vec_blocks == _VECTORS
                 and self.num_vec_blocks * self.vec_size * self.threads_per_row == HIDDEN
-                and world in WORLDS
+                and world in KERNEL_WORLDS
             ):
                 raise ValueError(
                     "flashinfer's RMSNormFP4QuantKernel geometry changed: "
@@ -185,14 +203,19 @@ if _AVAILABLE:
             self.capacity = capacity
             self.row_words = local_columns(world) // 2
             # Vector v of a thread lies in rank owner(v)'s slice, at word
-            # offset(v) + 4 * lane of its row: at TP8 one vector per rank, at TP4 two.
+            # offset(v) + 4 * lane of its row: at TP8 one vector per rank, at TP4 two;
+            # at TP16 in rank owner(v) + lane // 32's, at word 4 * (lane % 32).
             self.per_rank = _VECTORS // world
             self.stale_poll = stale_poll
 
         def owner(self, v: int) -> int:
+            if self.world > _VECTORS:
+                return v * (self.world // _VECTORS)
             return v // self.per_rank
 
         def offset(self, v: int) -> int:
+            if self.world > _VECTORS:
+                return 0
             return (v % self.per_rank) * _VECTOR_SPAN_WORDS
 
         @cute.jit
@@ -316,83 +339,83 @@ if _AVAILABLE:
             slot = Uint32(0)
             row_words = self.row_words
             world = self.world
-            if actual_row_idx < M:
-                last_tag, last_slot = load_state(state)
-                tag = next_tag(last_tag)
-                slot = (last_slot ^ Uint32(1)) & Uint32(1)
-                word = Int64(lane_in_row * 4)
-                row64 = Int64(actual_row_idx)
-                received = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
-                # This rank's own vectors: loaded, then sent to every peer.
-                for v in cutlass.range_constexpr(_VECTORS):
-                    if cutlass.const_expr(self.owner(v) == self.peer_rank):
-                        at = row64 * row_words + word + self.offset(v)
-                        l0, l1, l2, l3 = load_words(local + at * 4)
-                        received[4 * v] = l0
-                        received[4 * v + 1] = l1
-                        received[4 * v + 2] = l2
-                        received[4 * v + 3] = l3
+            if cutlass.const_expr(world > _VECTORS):
+                if actual_row_idx < M:
+                    last_tag, last_slot = load_state(state)
+                    tag = next_tag(last_tag)
+                    slot = (last_slot ^ Uint32(1)) & Uint32(1)
+                    h = lane_in_row // 32
+                    word16 = Int64((lane_in_row % 32) * 4)
+                    row64 = Int64(actual_row_idx)
+                    received = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
+                    # TP16: the warp of this rank's parity sends its vector to every segment,
+                    # its own included; every thread polls and clears all eight vectors.
+                    if h == self.peer_rank % 2:
+                        l0, l1, l2, l3 = load_words(local + (row64 * row_words + word16) * 4)
                         sent = (
                             (Int64(slot) * world + self.peer_rank) * self.capacity + row64
-                        ) * row_words + (word + self.offset(v))
+                        ) * row_words + word16
                         for b in cutlass.range_constexpr(world):
-                            if cutlass.const_expr(b != self.peer_rank):
-                                publish_words(
-                                    inbox + Int64(b) * stride + sent * 8, l0, l1, l2, l3, tag
-                                )
-                own = inbox + Int64(self.peer_rank) * stride
-                if cutlass.const_expr(self.stale_poll):
-                    # Bit v of `stale` is set while vector v's words carry an old tag;
-                    # only those vectors are read again, the others keep their words.
-                    tags = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
-                    stale = Uint32(0)
-                    for v in cutlass.range_constexpr(_VECTORS):
-                        if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                            publish_words(inbox + Int64(b) * stride + sent * 8, l0, l1, l2, l3, tag)
+                    own = inbox + Int64(self.peer_rank) * stride
+                    stale = Uint32(1)
+                    while stale != Uint32(0):
+                        stale = Uint32(0)
+                        for v in cutlass.range_constexpr(_VECTORS):
                             box = (
-                                (Int64(slot) * world + self.owner(v)) * self.capacity + row64
-                            ) * row_words + (word + self.offset(v))
+                                (Int64(slot) * world + Int64(self.owner(v) + h)) * self.capacity
+                                + row64
+                            ) * row_words + word16
                             p0, t0, p1, t1, p2, t2, p3, t3 = poll_words(own + box * 8)
                             received[4 * v] = p0
                             received[4 * v + 1] = p1
                             received[4 * v + 2] = p2
                             received[4 * v + 3] = p3
-                            tags[4 * v] = t0
-                            tags[4 * v + 1] = t1
-                            tags[4 * v + 2] = t2
-                            tags[4 * v + 3] = t3
-                            stale = stale | stale_bit(t0, t1, t2, t3, tag, Uint32(1 << v))
-                    while stale != Uint32(0):
-                        polled = stale
-                        stale = Uint32(0)
-                        for v in cutlass.range_constexpr(_VECTORS):
-                            if cutlass.const_expr(self.owner(v) != self.peer_rank):
-                                box = (
-                                    (Int64(slot) * world + self.owner(v)) * self.capacity + row64
-                                ) * row_words + (word + self.offset(v))
-                                p0, t0, p1, t1, p2, t2, p3, t3 = poll_words_if(
-                                    own + box * 8,
-                                    (polled >> Uint32(v)) & Uint32(1),
-                                    received[4 * v],
-                                    tags[4 * v],
-                                    received[4 * v + 1],
-                                    tags[4 * v + 1],
-                                    received[4 * v + 2],
-                                    tags[4 * v + 2],
-                                    received[4 * v + 3],
-                                    tags[4 * v + 3],
-                                )
-                                received[4 * v] = p0
-                                received[4 * v + 1] = p1
-                                received[4 * v + 2] = p2
-                                received[4 * v + 3] = p3
-                                tags[4 * v] = t0
-                                tags[4 * v + 1] = t1
-                                tags[4 * v + 2] = t2
-                                tags[4 * v + 3] = t3
-                                stale = stale | stale_bit(t0, t1, t2, t3, tag, Uint32(1 << v))
-                else:
-                    stale = Uint32(1)
-                    while stale != Uint32(0):
+                            stale = stale | any_stale(t0, t1, t2, t3, tag)
+                    gathered_row = mX.iterator.toint() + row64 * (H * 2)
+                    for v in cutlass.range_constexpr(_VECTORS):
+                        box = (
+                            (Int64(slot) * world + Int64(self.owner(v) + h)) * self.capacity + row64
+                        ) * row_words + word16
+                        clear_words(own + box * 8)
+                        w0 = received[4 * v]
+                        w1 = received[4 * v + 1]
+                        w2 = received[4 * v + 2]
+                        w3 = received[4 * v + 3]
+                        column = v * (2 * _VECTOR_SPAN_WORDS) + lane_in_row * 8
+                        _store_shared_words(sX.iterator + row_in_block * H + column, w0, w1, w2, w3)
+                        if cutlass.const_expr(store_gathered):
+                            _store_global_words(gathered_row + Int64(column) * 2, w0, w1, w2, w3)
+            else:
+                if actual_row_idx < M:
+                    last_tag, last_slot = load_state(state)
+                    tag = next_tag(last_tag)
+                    slot = (last_slot ^ Uint32(1)) & Uint32(1)
+                    word = Int64(lane_in_row * 4)
+                    row64 = Int64(actual_row_idx)
+                    received = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
+                    # This rank's own vectors: loaded, then sent to every peer.
+                    for v in cutlass.range_constexpr(_VECTORS):
+                        if cutlass.const_expr(self.owner(v) == self.peer_rank):
+                            at = row64 * row_words + word + self.offset(v)
+                            l0, l1, l2, l3 = load_words(local + at * 4)
+                            received[4 * v] = l0
+                            received[4 * v + 1] = l1
+                            received[4 * v + 2] = l2
+                            received[4 * v + 3] = l3
+                            sent = (
+                                (Int64(slot) * world + self.peer_rank) * self.capacity + row64
+                            ) * row_words + (word + self.offset(v))
+                            for b in cutlass.range_constexpr(world):
+                                if cutlass.const_expr(b != self.peer_rank):
+                                    publish_words(
+                                        inbox + Int64(b) * stride + sent * 8, l0, l1, l2, l3, tag
+                                    )
+                    own = inbox + Int64(self.peer_rank) * stride
+                    if cutlass.const_expr(self.stale_poll):
+                        # Bit v of `stale` is set while vector v's words carry an old tag;
+                        # only those vectors are read again, the others keep their words.
+                        tags = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
                         stale = Uint32(0)
                         for v in cutlass.range_constexpr(_VECTORS):
                             if cutlass.const_expr(self.owner(v) != self.peer_rank):
@@ -404,22 +427,72 @@ if _AVAILABLE:
                                 received[4 * v + 1] = p1
                                 received[4 * v + 2] = p2
                                 received[4 * v + 3] = p3
-                                stale = stale | any_stale(t0, t1, t2, t3, tag)
-                gathered_row = mX.iterator.toint() + row64 * (H * 2)
-                for v in cutlass.range_constexpr(_VECTORS):
-                    if cutlass.const_expr(self.owner(v) != self.peer_rank):
-                        box = (
-                            (Int64(slot) * world + self.owner(v)) * self.capacity + row64
-                        ) * row_words + (word + self.offset(v))
-                        clear_words(own + box * 8)
-                    w0 = received[4 * v]
-                    w1 = received[4 * v + 1]
-                    w2 = received[4 * v + 2]
-                    w3 = received[4 * v + 3]
-                    column = v * (2 * _VECTOR_SPAN_WORDS) + lane_in_row * 8
-                    _store_shared_words(sX.iterator + row_in_block * H + column, w0, w1, w2, w3)
-                    if cutlass.const_expr(store_gathered):
-                        _store_global_words(gathered_row + Int64(column) * 2, w0, w1, w2, w3)
+                                tags[4 * v] = t0
+                                tags[4 * v + 1] = t1
+                                tags[4 * v + 2] = t2
+                                tags[4 * v + 3] = t3
+                                stale = stale | stale_bit(t0, t1, t2, t3, tag, Uint32(1 << v))
+                        while stale != Uint32(0):
+                            polled = stale
+                            stale = Uint32(0)
+                            for v in cutlass.range_constexpr(_VECTORS):
+                                if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                                    box = (
+                                        (Int64(slot) * world + self.owner(v)) * self.capacity
+                                        + row64
+                                    ) * row_words + (word + self.offset(v))
+                                    p0, t0, p1, t1, p2, t2, p3, t3 = poll_words_if(
+                                        own + box * 8,
+                                        (polled >> Uint32(v)) & Uint32(1),
+                                        received[4 * v],
+                                        tags[4 * v],
+                                        received[4 * v + 1],
+                                        tags[4 * v + 1],
+                                        received[4 * v + 2],
+                                        tags[4 * v + 2],
+                                        received[4 * v + 3],
+                                        tags[4 * v + 3],
+                                    )
+                                    received[4 * v] = p0
+                                    received[4 * v + 1] = p1
+                                    received[4 * v + 2] = p2
+                                    received[4 * v + 3] = p3
+                                    tags[4 * v] = t0
+                                    tags[4 * v + 1] = t1
+                                    tags[4 * v + 2] = t2
+                                    tags[4 * v + 3] = t3
+                                    stale = stale | stale_bit(t0, t1, t2, t3, tag, Uint32(1 << v))
+                    else:
+                        stale = Uint32(1)
+                        while stale != Uint32(0):
+                            stale = Uint32(0)
+                            for v in cutlass.range_constexpr(_VECTORS):
+                                if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                                    box = (
+                                        (Int64(slot) * world + self.owner(v)) * self.capacity
+                                        + row64
+                                    ) * row_words + (word + self.offset(v))
+                                    p0, t0, p1, t1, p2, t2, p3, t3 = poll_words(own + box * 8)
+                                    received[4 * v] = p0
+                                    received[4 * v + 1] = p1
+                                    received[4 * v + 2] = p2
+                                    received[4 * v + 3] = p3
+                                    stale = stale | any_stale(t0, t1, t2, t3, tag)
+                    gathered_row = mX.iterator.toint() + row64 * (H * 2)
+                    for v in cutlass.range_constexpr(_VECTORS):
+                        if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                            box = (
+                                (Int64(slot) * world + self.owner(v)) * self.capacity + row64
+                            ) * row_words + (word + self.offset(v))
+                            clear_words(own + box * 8)
+                        w0 = received[4 * v]
+                        w1 = received[4 * v + 1]
+                        w2 = received[4 * v + 2]
+                        w3 = received[4 * v + 3]
+                        column = v * (2 * _VECTOR_SPAN_WORDS) + lane_in_row * 8
+                        _store_shared_words(sX.iterator + row_in_block * H + column, w0, w1, w2, w3)
+                        if cutlass.const_expr(store_gathered):
+                            _store_global_words(gathered_row + Int64(column) * 2, w0, w1, w2, w3)
 
             # ==============================================================
             # Phase 2: sum of squares (flashinfer's, unchanged). Each thread

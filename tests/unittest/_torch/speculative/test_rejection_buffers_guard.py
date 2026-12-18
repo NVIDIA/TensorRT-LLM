@@ -22,11 +22,25 @@ import types
 import pytest
 import torch
 
+from tensorrt_llm._torch.speculative import rs_guard
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="rejection buffers are CUDA tensors"
 )
+
+
+@pytest.fixture(autouse=True)
+def _rs_guard_without_audit_thread(monkeypatch):
+    """``prepare_rejection_sampling_buffers`` allocates the RS NaN guard's counters (``rs_guard.ensure_state``), which
+    starts the guard's daemon audit thread when ``AUDIT_S > 0``. pytest-threadleak checks for new threads right after
+    the test call, before any fixture teardown, so the thread must not start here: these tests are about the buffers
+    (the guard and its audit have their own tests in ``test_rs_nan_guard.py``, which do the same)."""
+    monkeypatch.setattr(rs_guard, "AUDIT_S", 0.0)
+    monkeypatch.setattr(rs_guard, "_STATE", None)
+    yield
+    rs_guard._STATE = None
+
 
 R, K, V = 8, 4, 32  # max_num_requests, max_draft_len, vocab_size
 

@@ -66,6 +66,18 @@ __all__ = [
 # point, so routing through the rank-0 RPC shim is correct.
 _MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({"sleep", "wakeup"})
 
+#: Default on (``0`` turns it off): a proxy that `trtllm-llmapi-launch` spawned (TLLM_SPAWN_PROXY_PROCESS=1) skips the
+#: leader's throwaway CUDA stream below, so it creates no CUDA context on its GPU: that process runs no
+#: kernels, and the context (about 2.1 GiB with CUDA_MODULE_LOADING=EAGER) lowers rank 0's free memory and, through
+#: the KV quota aligned to the smallest rank, every rank's KV cache.
+SPAWN_PROXY_SKIP_CUDA_STREAM_ENV = "TLLM_SPAWN_PROXY_SKIP_CUDA_STREAM"
+
+
+def _leader_needs_cuda_stream() -> bool:
+    """Whether the leader creates its CUDA stream (and with it a CUDA context) before starting the workers."""
+    return not (get_spawn_proxy_process_env()
+                and os.getenv(SPAWN_PROXY_SKIP_CUDA_STREAM_ENV, "1") == "1")
+
 
 def _check_collective_rpc_guard(
     model_world_size: int,
@@ -916,7 +928,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         # importing its module in every worker whether or not it is ever used.
         from tensorrt_llm._torch.models.modeling_utils import \
             export_external_model_modules
-        _init_leader_cuda_stream()
+        if _leader_needs_cuda_stream():
+            _init_leader_cuda_stream()
 
         # Strip the tokenizer from worker_kwargs to avoid MPI pickle failures.
         # Tokenizers using trust_remote_code=True reference classes in the

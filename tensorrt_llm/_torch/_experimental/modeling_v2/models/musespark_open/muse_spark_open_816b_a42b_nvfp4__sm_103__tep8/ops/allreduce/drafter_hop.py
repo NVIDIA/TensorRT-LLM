@@ -46,7 +46,8 @@ reduced rows ``t`` and ``t - 1``, so a row's slot has two readers (the CTAs of
 rows ``t`` and ``t + 1``) and cannot be reset by its reader as it is read. The
 workspace therefore holds one receive area per hop site (``sites``; the drafter
 calls the sites in the same order on every rank and step), each ``8 source
-ranks x 8 rows x 8192`` BF16, every 32-bit word initialized to the sentinel
+ranks x 8 rows x 8192`` BF16 (16 source ranks in a 16-rank group, ``layout_ranks``),
+every 32-bit word initialized to the sentinel
 ``0xFFFEFFFE`` (two BF16 NaNs with a payload no arithmetic produces). A slot row
 holds its 8192 values thread-major (thread ``j`` of CTA ``c`` at ``8 (128 c +
 j)``), so each warp's accesses to it are 512 contiguous bytes; on a ``direct``
@@ -161,7 +162,11 @@ def wide_served_rows(capability: Optional[Tuple[int, int]] = None) -> int:
     return rows
 
 
-#: Largest tensor-parallel group; slots are laid out for it whatever the group size.
+#: Tensor-parallel group sizes the hop serves: one tray (TP4), two (TP8), four (TP16). The
+#: stale-slot mask of a poll holds two rows of every rank in 32 bits, so 16 is the ceiling.
+RANK_COUNTS = (4, 8, 16)
+#: Source slabs per area of the 4- and 8-rank layouts (a TP4 group lays its slabs out as TP8
+#: does); a 16-rank group's area holds 16 (``layout_ranks``).
 MAX_RANKS = 8
 #: BF16 values per thread.
 VECTOR = 8
@@ -191,6 +196,12 @@ SLAB_BYTES = MAX_ROWS * ROW_BYTES
 AREA_BYTES = MAX_RANKS * SLAB_BYTES
 #: Fewest sites a workspace may have (the reset argument needs 3).
 MIN_SITES = 3
+
+
+def layout_ranks(ranks: int) -> int:
+    """Source slabs per area of an 8-row workspace of a group of ``ranks``: ``MAX_RANKS`` up to 8
+    ranks (``AREA_BYTES``), one per rank above."""
+    return max(int(ranks), MAX_RANKS)
 
 
 try:
@@ -859,7 +870,7 @@ class DrafterHopWorkspace:
     """Transport memory of the fused drafter hop for one tensor-parallel group.
 
     Private to this op (its protocol is not the built-in MNNVL all-reduce's).
-    ``sites`` receive areas of ``AREA_BYTES`` each, one per hop site of a
+    ``sites`` receive areas of ``AREA_BYTES`` each (16 slabs at 16 ranks), one per hop site of a
     drafter forward; calls must name the sites in order ``0 .. sites - 1``,
     repeatedly, on every rank, serialized on one stream.
 
@@ -915,8 +926,8 @@ class DrafterHopWorkspace:
         self.pdl = _LAUNCH_PDL
         self.early_trigger = bool(early_trigger)
         self.direct = bool(direct)
-        if self.ranks not in (4, MAX_RANKS):
-            raise ValueError(f"the fused drafter hop serves 4 or 8 ranks, got {self.ranks}")
+        if self.ranks not in RANK_COUNTS:
+            raise ValueError(f"the fused drafter hop serves {RANK_COUNTS} ranks, got {self.ranks}")
         if self.sites < MIN_SITES:
             raise ValueError(f"the fused drafter hop needs at least {MIN_SITES} sites")
         self.max_rows = int(max_rows)
@@ -941,7 +952,8 @@ class DrafterHopWorkspace:
             self.area_bytes = self.ranks * self.max_rows * ROW_BYTES
         else:
             self.areas = self.sites
-            self.area_bytes = AREA_BYTES
+            # AREA_BYTES at 4 and 8 ranks.
+            self.area_bytes = layout_ranks(self.ranks) * SLAB_BYTES
         self.device = torch.device("cuda", _mnnvl_device_index(mapping))
         self._kernels = {}
         self._comm = _get_mnnvl_workspace_comm(mapping)
@@ -1063,7 +1075,7 @@ class DrafterHopWorkspace:
         """
         if not self.direct or self.wide:
             raise RuntimeError("direct_output is only for a direct (poll-only) workspace")
-        start = (site % self.sites) * AREA_BYTES + self.rank * SLAB_BYTES
+        start = (site % self.sites) * self.area_bytes + self.rank * SLAB_BYTES
         flat = self._mc.view(torch.bfloat16)
         return flat[start // 2 : start // 2 + rows * HIDDEN].view(rows, HIDDEN)
 

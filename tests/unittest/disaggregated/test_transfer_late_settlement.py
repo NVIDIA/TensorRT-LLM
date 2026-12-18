@@ -462,7 +462,8 @@ def test_listener_failure_uses_worker_stream_in_ownership_bridge() -> None:
     message = [transfer_mod.MessageType.KV_AGENT_RESULT, b"failed"]
     sender._route_result_messages_to_receiver(info, "receiver", [message], defer_to_worker=False)
     sender._get_or_connect_dealer.assert_not_called()
-    assert sender._send_task_queues[0].get_nowait() == ("receiver", message)
+    # The rejection carries its (request, peer) stream: it waits behind that stream's parked flow.
+    assert sender._send_task_queues[0].get_nowait() == ("receiver", message, (401, 7))
     sender._shutdown = True
 
 

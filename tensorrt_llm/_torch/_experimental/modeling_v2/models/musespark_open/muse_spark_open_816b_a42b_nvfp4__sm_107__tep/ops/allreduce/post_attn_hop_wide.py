@@ -190,6 +190,31 @@ SERVED_DIRECT = False
 SERVED_ENTRY_TRIGGER = False
 
 
+def _parse_large_grid(spec: str) -> Tuple[int, int, int]:
+    if not spec:
+        return (0, 0, 0)
+    kind, min_blocks, lo = (int(v) for v in spec.split(":"))
+    if kind not in (2, 3) or not 0 <= min_blocks <= 8 or lo <= MAX_ROWS // 4:
+        raise ValueError(
+            "MUSESPARK_OPEN_SM107_TEP8_HOP_LARGE is '<kind 2|3>:<min blocks 0..8>:<first rows>' "
+            f"with first rows above {MAX_ROWS // 4}, got {spec!r}"
+        )
+    return (kind, min_blocks, lo)
+
+
+#: ``MUSESPARK_OPEN_SM107_TEP8_HOP_LARGE=<kind>:<min_blocks>:<lo>`` (default off): two-shot calls of
+#: at least ``lo`` even rows on 8-rank groups run the two-row grid ``kind`` (2: two rows per
+#: 256-thread CTA, each thread both; 3: two rows per 512-thread CTA) launched with
+#: ``min_blocks`` resident CTAs per SM as the register bound (0: the compiler's). Above 256 rows the
+#: served two-row 512-thread grid keeps one CTA per SM (80 registers per thread), so a call runs in
+#: several waves of clusters, each a full scatter / sum / gather round trip. Both grids compute
+#: every row's bits as the one-row kernel does, and the register bound changes no arithmetic:
+#: bitwise. Calls below ``lo`` rows are unchanged.
+LARGE_GRID = _parse_large_grid(
+    __import__("os").environ.get("MUSESPARK_OPEN_SM107_TEP8_HOP_LARGE", "")
+)
+
+
 def configure(
     *,
     direct: bool = False,
@@ -246,10 +271,9 @@ def configure(
     global SERVED_DIRECT_ROWS, DIRECT_MAX_ROWS, DIRECT128, DIRECT128_PRODUCER, DIRECT_POLL_FIRST
     if r2 not in ("0", "1", "w"):
         raise ValueError(f"r2 is '0', '1' or 'w', got {r2!r}")
-    if int(direct_max_rows) not in (64, DIRECT128_MAX_ROWS, DIRECT256_MAX_ROWS):
-        raise ValueError(
-            f"direct_max_rows is 64, {DIRECT128_MAX_ROWS} or {DIRECT256_MAX_ROWS}, got {direct_max_rows}"
-        )
+    legal = (64, DIRECT128_MAX_ROWS, DIRECT256_MAX_ROWS, DIRECT512_MAX_ROWS)
+    if int(direct_max_rows) not in legal:
+        raise ValueError(f"direct_max_rows is one of {legal}, got {direct_max_rows}")
     if direct_producer not in DIRECT128_PRODUCER_STAGES:
         raise ValueError(
             f"direct_producer is one of {sorted(DIRECT128_PRODUCER_STAGES)}, "
@@ -428,6 +452,8 @@ if HAS_CUTE_DSL:
             self.scatter_rows = max_rows // ranks
             self.scatter_base = BUFFERS * ranks * self.slab_bytes
             self.gather_base = self.scatter_base + BUFFERS * ranks * self.scatter_rows * ROW_BYTES
+            #: The two-row grids' register bound (``LARGE_GRID``): resident CTAs per SM, 0 none.
+            self.launch_min_blocks = 0
 
         @cute.jit
         def __call__(
@@ -933,7 +959,7 @@ if HAS_CUTE_DSL:
             dry: Int32,
             stream: cuda.CUstream,
         ):
-            self.kernel(
+            launcher = self.kernel(
                 partial,
                 residual,
                 alpha,
@@ -955,14 +981,26 @@ if HAS_CUTE_DSL:
                 rows,
                 rank,
                 dry,
-            ).launch(
-                grid=[(rows // 2) * self.cluster, 1, 1],
-                block=[self.threads, 1, 1],
-                cluster=[self.cluster, 1, 1],
-                smem=self.slots * 4 * 4 * 4 + 32 + self.smem_pad,
-                stream=stream,
-                use_pdl=self.pdl and self.early_launch,
             )
+            if cutlass.const_expr(self.launch_min_blocks > 0):
+                launcher.launch(
+                    grid=[(rows // 2) * self.cluster, 1, 1],
+                    block=[self.threads, 1, 1],
+                    cluster=[self.cluster, 1, 1],
+                    smem=self.slots * 4 * 4 * 4 + 32 + self.smem_pad,
+                    stream=stream,
+                    use_pdl=self.pdl and self.early_launch,
+                    min_blocks_per_mp=self.launch_min_blocks,
+                )
+            else:
+                launcher.launch(
+                    grid=[(rows // 2) * self.cluster, 1, 1],
+                    block=[self.threads, 1, 1],
+                    cluster=[self.cluster, 1, 1],
+                    smem=self.slots * 4 * 4 * 4 + 32 + self.smem_pad,
+                    stream=stream,
+                    use_pdl=self.pdl and self.early_launch,
+                )
 
         @cute.jit
         def owner_sum(self, scatter_address, source_bytes, own, reduced: cute.Tensor, rank: Int32):
@@ -1414,7 +1452,7 @@ if HAS_CUTE_DSL:
             dry: Int32,
             stream: cuda.CUstream,
         ):
-            self.kernel(
+            launcher = self.kernel(
                 partial,
                 residual,
                 alpha,
@@ -1436,14 +1474,26 @@ if HAS_CUTE_DSL:
                 rows,
                 rank,
                 dry,
-            ).launch(
-                grid=[(rows // 2) * self.cluster, 1, 1],
-                block=[2 * self.threads, 1, 1],
-                cluster=[self.cluster, 1, 1],
-                smem=self.slots * 4 * 4 * 4 + 32 + self.smem_pad,
-                stream=stream,
-                use_pdl=self.pdl and self.early_launch,
             )
+            if cutlass.const_expr(self.launch_min_blocks > 0):
+                launcher.launch(
+                    grid=[(rows // 2) * self.cluster, 1, 1],
+                    block=[2 * self.threads, 1, 1],
+                    cluster=[self.cluster, 1, 1],
+                    smem=self.slots * 4 * 4 * 4 + 32 + self.smem_pad,
+                    stream=stream,
+                    use_pdl=self.pdl and self.early_launch,
+                    min_blocks_per_mp=self.launch_min_blocks,
+                )
+            else:
+                launcher.launch(
+                    grid=[(rows // 2) * self.cluster, 1, 1],
+                    block=[2 * self.threads, 1, 1],
+                    cluster=[self.cluster, 1, 1],
+                    smem=self.slots * 4 * 4 * 4 + 32 + self.smem_pad,
+                    stream=stream,
+                    use_pdl=self.pdl and self.early_launch,
+                )
 
         @cute.jit
         def reduce_w(
@@ -1750,6 +1800,11 @@ if HAS_CUTE_DSL:
         ``wait_first``: ``griddepcontrol.wait`` before the polls (the 8-row direct consumer's
         order); otherwise after them, before the residual load (the polls are Lamport, the
         coefficients immutable).
+        Owner first (two-row grid, calls of a multiple of ``ranks`` rows): row slot
+        ``i = 2 (b // cluster) + h`` of the grid takes this rank's own rows first
+        (``rank + ranks i`` for ``i < rows / ranks``), then the other rows in ascending order, so
+        every owner sum is in the first CTAs dispatched on each rank. Each row's thread -> column
+        map, sum, reduction order and boundary are unchanged (bitwise).
         """
 
         def __init__(
@@ -1780,6 +1835,7 @@ if HAS_CUTE_DSL:
                 max_rows,
                 smem_pad,
             )
+            self.owner_first = bool(wide)
             # Scatter slots feature-block-major ([64-feature block][max_rows / ranks slots][64])
             # instead of [slot][8192] (``fb_layout``): the producer's per-owner runs are then
             # contiguous.
@@ -1820,7 +1876,7 @@ if HAS_CUTE_DSL:
             else:
                 grid = [rows * self.cluster, 1, 1]
                 block = [self.threads, 1, 1]
-            self.kernel(
+            launcher = self.kernel(
                 residual,
                 alpha,
                 beta,
@@ -1841,7 +1897,8 @@ if HAS_CUTE_DSL:
                 rank,
                 parity,
                 dry,
-            ).launch(
+            )
+            launcher.launch(
                 grid=grid,
                 block=block,
                 cluster=[self.cluster, 1, 1],
@@ -1881,6 +1938,18 @@ if HAS_CUTE_DSL:
                 half = tid // self.threads
                 t = tid % self.threads
                 row = (cute.arch.block_idx()[0] // self.cluster) * 2 + half
+                if cutlass.const_expr(self.owner_first):
+                    if rows % self.ranks == 0:
+                        slot_index = row
+                        own_rows = rows // self.ranks
+                        if slot_index < own_rows:
+                            row = rank + self.ranks * slot_index
+                        else:
+                            other = slot_index - own_rows
+                            residue = other % (self.ranks - 1)
+                            if residue >= rank:
+                                residue = residue + 1
+                            row = self.ranks * (other // (self.ranks - 1)) + residue
             else:
                 half = 0
                 t = tid
@@ -2030,7 +2099,7 @@ if HAS_CUTE_DSL:
                             reduced[0], reduced[1], reduced[2], reduced[3], Uint32(1)
                         )
                     _reset_x4(receive_address + gather, Uint32(1))
-                if cutlass.const_expr(self.pdl and not self.entry_trigger):
+                if cutlass.const_expr(self.pdl):
                     cute.arch.griddepcontrol_launch_dependents()
                 if cutlass.const_expr(self.pdl and not self.wait_first):
                     cute.arch.griddepcontrol_wait()
@@ -2183,7 +2252,14 @@ if HAS_CUTE_DSL:
     ):
         # rows_per_cta: 1 one row per CTA (_WideHopKernel); 2 two rows per thread (_WideHop2Kernel);
         # 3 two rows per 512-thread CTA (_WideHop2wKernel, the key's third value).
-        cls = {1: _WideHopKernel, 2: _WideHop2Kernel, 3: _WideHop2wKernel}[rows_per_cta]
+        # 4 / 5: kinds 2 / 3 under ``LARGE_GRID``'s register bound.
+        cls = {
+            1: _WideHopKernel,
+            2: _WideHop2Kernel,
+            3: _WideHop2wKernel,
+            4: _WideHop2Kernel,
+            5: _WideHop2wKernel,
+        }[rows_per_cta]
         kernel = cls(
             ranks,
             multicast,
@@ -2198,7 +2274,8 @@ if HAS_CUTE_DSL:
             smem_pad,
             cluster,
         )
-        kernel.entry_trigger = bool(entry_trigger)
+        if rows_per_cta in (4, 5):
+            kernel.launch_min_blocks = LARGE_GRID[1]
         with torch.cuda.device(device_index):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             return cute.compile(
@@ -2460,8 +2537,20 @@ class WideHopWorkspace:
     def _stream(self):
         return cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
 
+    def takes_large(self, rows: int) -> bool:
+        """Whether a call of ``rows`` rows runs ``LARGE_GRID``'s two-row grid (row count only)."""
+        return (
+            LARGE_GRID[0] != 0
+            and self.ranks == _hop.MAX_RANKS
+            and rows >= self.two_shot_rows
+            and rows >= LARGE_GRID[2]
+            and rows % 2 == 0
+        )
+
     def takes_r2(self, rows: int) -> bool:
         """Whether a call of ``rows`` rows runs two rows per CTA (the same on every rank)."""
+        if self.takes_large(rows):
+            return True
         return self.r2 and rows >= self.two_shot_rows and rows >= self.r2_min_rows and rows % 2 == 0
 
     def variant(self, rows: int) -> Tuple[bool, int, int]:
@@ -2469,6 +2558,8 @@ class WideHopWorkspace:
         same on every rank). ``rows_per_cta`` 1 is one row per CTA (``_WideHopKernel``), 2 two
         rows per thread, 3 two rows per 512-thread CTA; ``pad`` the dynamic SMEM pad in bytes."""
         two_shot = rows >= self.two_shot_rows
+        if self.takes_large(rows):
+            return two_shot, LARGE_GRID[0] + 2, 0
         kind = (3 if self.r2_wide else 2) if self.takes_r2(rows) else 1
         pad = self.smem_pad if self.pad_rows[0] <= rows <= self.pad_rows[1] else 0
         return two_shot, kind, pad
@@ -2539,7 +2630,7 @@ class WideDirectWorkspace:
         smem_pad: int = 177408,
         pad_rows: Tuple[int, int] = (9, 40),
         wait_first: bool = True,
-        fb_layout: bool = False,
+        fb_layout: bool = True,
     ):
         from tensorrt_llm._torch.distributed.ops import (
             _get_mnnvl_workspace_comm,
@@ -2748,6 +2839,16 @@ DIRECT128_MAX_ROWS = 128
 #: same split_k-1 one-launch producer (``DIRECT128_PRODUCER``'s grid / tile128 tiles over 2..4
 #: token tiles, or 64-row chunks). Order-only against the cuBLAS o_proj it replaces there.
 DIRECT256_MAX_ROWS = 256
+#: ``direct_max_rows`` 512 also takes 257..512 rows (33..64 requests) on a 512-row workspace (64 slots per source,
+#: 32 MiB of fabric per rank), o_proj of those steps on the same split_k-1 one-launch producer (2..8 token tiles of
+#: the grid / tile128 build). Order-only against the cuBLAS o_proj + two-shot hop those steps run otherwise; steps of
+#: at most 256 rows are unchanged.
+DIRECT512_MAX_ROWS = 512
+#: With ``direct_max_rows`` 256 the direct publication keeps its 256-row workspace for the 33..256-row steps
+#: (unchanged) and adds a second workspace of ``DIRECT512_MAX_ROWS`` rows (its own fabric, counter and slots) for
+#: the 257..512-row steps, which otherwise run cuBLAS o_proj + the two-shot hop. o_proj of those steps scatters on
+#: the split_k-1 one-launch producer and the joins run the same direct consumer kernel (the workspace's slot strides
+#: only), so each row of a 257..512-row step is summed and normalized as in a <= 256-row step.
 DIRECT128_PAD_ROWS = (0, 64)
 #: ``(mode, ab_stages)`` of the 65..128-row o_proj producer: ``chunks`` (two serial 64-row
 #: launches of the served tactic, PDL-chained), ``grid`` (one launch, a 64-row token tile per
@@ -2772,6 +2873,29 @@ DIRECT_POLL_FIRST = False
 #: ``direct_l2_prefetch`` (``configure``; the ``tep8_direct_hop`` lever's L2_PREFETCH): the scatter o_proj
 #: producer's idle warp 3 prefetches its CTA's weight tile into L2 at kernel entry (loads only, same bits).
 DIRECT_L2_PREFETCH = False
+
+
+def owner_first_row(slot: int, rows: int, rank: int, ranks: int) -> int:
+    """The row that row slot ``slot`` of the direct consumer's two-row grid takes (owner first: the
+    two-row grid's slots take this rank's own rows in its first CTAs, so every owner sum is published from
+    the first resident wave; launch order only, bitwise).
+
+    The device map of ``_WideDirectKernel``: this rank's own rows ``rank + ranks i`` first, then
+    the other rows in ascending order; a call whose rows are not a multiple of ``ranks`` keeps
+    the identity map.
+    """
+    if rows % ranks:
+        return slot
+    own = rows // ranks
+    if slot < own:
+        return rank + ranks * slot
+    other = slot - own
+    residue = other % (ranks - 1)
+    if residue >= rank:
+        residue += 1
+    return ranks * (other // (ranks - 1)) + residue
+
+
 #: The direct consumer's grid: two rows per 512-thread CTA from this many (even) rows; its SMEM
 #: pad (bytes, 0 off).
 SERVED_DIRECT_WIDE_MIN_ROWS = 41
@@ -2783,7 +2907,13 @@ class DirectPublication:
     dispatchers (by identity; layer ``l`` publishes with parity ``l % 2``, as ``DirectPublish``),
     the joins and the armed step."""
 
-    def __init__(self, workspace: "WideDirectWorkspace", dispatchers, joins) -> None:
+    def __init__(
+        self,
+        workspace: "WideDirectWorkspace",
+        dispatchers,
+        joins,
+        wide: Optional["WideDirectWorkspace"] = None,
+    ) -> None:
         if len(dispatchers) != len(joins) or len(joins) % 2:
             raise ValueError(
                 "the direct publication needs one o_proj per join and an even layer count"
@@ -2793,13 +2923,25 @@ class DirectPublication:
         self.dispatchers = tuple(dispatchers)
         self.joins = tuple(joins)
         self.views = workspace.producer_views()
+        #: The second workspace, for steps of more rows than ``workspace`` holds (None: none).
+        self.wide = wide
+        self.wide_views = wide.producer_views() if wide is not None else None
         self.rows: Optional[int] = None
         self.poisoned: Optional[str] = None
+
+    def _space(self, rows: Optional[int] = None):
+        """``(workspace, views)`` of a step of ``rows`` rows (default: the armed step)."""
+        rows = self.rows if rows is None else rows
+        if self.wide is not None and rows is not None and rows > self.workspace.max_rows:
+            return self.wide, self.wide_views
+        return self.workspace, self.views
 
     def takes(self, rows: int) -> bool:
         """Whether a decode step of ``rows`` rows publishes directly (the row count only: every rank alike)."""
         lo, hi = SERVED_DIRECT_ROWS
-        return max(lo, MIN_ROWS) <= rows <= min(hi, self.workspace.max_rows)
+        if max(lo, MIN_ROWS) <= rows <= min(hi, self.workspace.max_rows):
+            return True
+        return self.wide is not None and self.workspace.max_rows < rows <= self.wide.max_rows
 
     def target(self, dispatcher, rows: int):
         """``(view, peer_stride, fb_layout)`` for a claimed o_proj dispatcher's call of the armed step, else None."""
@@ -2808,12 +2950,14 @@ class DirectPublication:
         parity = self.parity.get(id(dispatcher))
         if parity is None:
             return None
-        return self.views[parity][:rows], self.workspace.peer_stride, self.workspace.fb_layout
+        space, views = self._space(rows)
+        return views[parity][:rows], space.peer_stride, space.fb_layout
 
     def target_slots(self) -> int:
-        """Slots per source of the workspace (the scatter producer's fb-layout feature-block stride):
+        """Slots per source of the armed step's workspace (the scatter producer's fb-layout feature-block stride):
         8 on the 64-row workspace, 16 on hop128's."""
-        return self.workspace.max_rows // self.workspace.ranks
+        space = self._space()[0]
+        return space.max_rows // space.ranks
 
     def chunk_view(self, view: torch.Tensor, row0: int, rows: int) -> torch.Tensor:
         """hop128: the producer view of the ``rows``-row chunk starting at token ``row0`` (a
@@ -2822,16 +2966,15 @@ class DirectPublication:
         (only its address and shape are used)."""
         if row0 % 8:
             raise ValueError(f"direct hop chunk at token {row0}: chunks start at multiples of 8")
-        step = 64 if self.workspace.fb_layout else HIDDEN
+        space = self._space()[0]
+        step = 64 if space.fb_layout else HIDDEN
         off = (row0 // 8) * step
-        if off + rows * HIDDEN > self.workspace.max_rows * HIDDEN:
+        if off + rows * HIDDEN > space.max_rows * HIDDEN:
             raise ValueError(
                 f"direct hop chunk of {rows} rows at token {row0} overruns the "
-                f"{self.workspace.max_rows}-row slab"
+                f"{space.max_rows}-row slab"
             )
-        full = torch.as_strided(
-            view, (self.workspace.max_rows * HIDDEN,), (1,), view.storage_offset()
-        )
+        full = torch.as_strided(view, (space.max_rows * HIDDEN,), (1,), view.storage_offset())
         return full[off : off + rows * HIDDEN].view(rows, HIDDEN)
 
     def arm(self, rows: int) -> None:
@@ -2861,20 +3004,21 @@ class DirectPublication:
         )
         try:
             self.workspace.reset()
+            if self.wide is not None:
+                self.wide.reset()
         except Exception as reset_error:  # noqa: BLE001
             self.poisoned = repr(reset_error)
 
     def consume(self, parity, branch, residual, alpha, beta, weight, post_eps, pre_eps, norm_fp32):
-        if branch.data_ptr() != self.views[parity].data_ptr():
+        space, views = self._space(int(residual.shape[0]))
+        if branch.data_ptr() != views[parity].data_ptr():
             logger.warning_once(
                 "[musespark_open] tep8_direct_hop: an o_proj partial did not come from the scatter "
                 "producer; copied into the slots before the consumer",
                 key="musespark_open.tep8_direct_hop.copied_partial",
             )
-            self.workspace.scatter_copy(branch, parity)
-        return self.workspace.launch(
-            residual, alpha, beta, weight, post_eps, pre_eps, norm_fp32, parity
-        )
+            space.scatter_copy(branch, parity)
+        return space.launch(residual, alpha, beta, weight, post_eps, pre_eps, norm_fp32, parity)
 
 
 #: The model's direct publication (layers.py sets it when it builds one); the dispatcher reads it.
@@ -3209,9 +3353,11 @@ if HAS_SCATTER_GEMM:
                 self.scatter_smem = (
                     (_smem_bytes(tactic, tactic.ab_stages) + 1023) // 1024
                 ) * 1024 + 1024
-            elif tactic.split_k != 1 or (fb_layout and (tactic.mma_m != 64 or tactic.mma_n != 64)):
+            elif tactic.split_k != 1 or (
+                fb_layout and (tactic.mma_m != 64 or tactic.mma_n not in (32, 64))
+            ):
                 raise ValueError(
-                    f"the scatter epilogue serves split_k 1 (fb layout: 64 x 64 tiles) only, got {tactic}"
+                    f"the scatter epilogue serves split_k 1 (fb layout: 64 x (32 | 64) tiles) only, got {tactic}"
                 )
             else:
                 self.scatter_smem = utils.get_smem_capacity_in_bytes("sm_100")
@@ -3672,34 +3818,59 @@ if HAS_SCATTER_GEMM:
             elif cutlass.const_expr(self.fb_layout):
                 # Feature-block-major slots: owner p's area holds [feature block of cta_m][slots][cta_m
                 # features] (``self.slots`` slots: 8 on the 64-row workspace, 16 on hop128's), so this
-                # CTA's 8 tokens for owner p are one contiguous (8 * cta_m * 2)-byte run, and each warp
-                # instruction writes 4 consecutive slots (4 x 128 B, contiguous) of one owner.
+                # CTA's tokens for owner p are one contiguous run, and each warp instruction writes
+                # 4 consecutive slots (4 x 128 B, contiguous) of one owner.
                 warp = epi_tid // 32
                 lane = epi_tid % 32
                 fchunk = lane % chunks
-                for j in cutlass.range_constexpr(4):
-                    p = warp + 4 * (j // 2)
-                    s = 4 * (j % 2) + lane // chunks
-                    tok = p + 8 * s
-                    if tok < rows:
-                        cute.copy(
-                            atom,
-                            cute.make_tensor(
-                                (sT.iterator + tok * pitch + fchunk * 8).align(16),
-                                cute.make_layout((8,)),
-                            ),
-                            vec,
-                        )
-                        dst = (
-                            gD_tile.iterator
-                            + cutlass.Int64(bidx) * ((self.slots - 1) * self.cta_m)
-                            + cutlass.Int64(p) * peer_stride_el
-                            + s * self.cta_m
-                            + fchunk * 8
-                        )
-                        cute.copy(
-                            atom, vec, cute.make_tensor(dst.align(16), cute.make_layout((8,)))
-                        )
+                if cutlass.const_expr(self.cta_n == 32):
+                    for j in cutlass.range_constexpr(2):
+                        p = warp + 4 * j
+                        s = lane // chunks
+                        tok = p + 8 * s
+                        if tok < rows:
+                            cute.copy(
+                                atom,
+                                cute.make_tensor(
+                                    (sT.iterator + tok * pitch + fchunk * 8).align(16),
+                                    cute.make_layout((8,)),
+                                ),
+                                vec,
+                            )
+                            dst = (
+                                gD_tile.iterator
+                                + cutlass.Int64(bidx) * ((self.slots - 1) * self.cta_m)
+                                + cutlass.Int64(p) * peer_stride_el
+                                + s * self.cta_m
+                                + fchunk * 8
+                            )
+                            cute.copy(
+                                atom, vec, cute.make_tensor(dst.align(16), cute.make_layout((8,)))
+                            )
+                else:
+                    for j in cutlass.range_constexpr(4):
+                        p = warp + 4 * (j // 2)
+                        s = 4 * (j % 2) + lane // chunks
+                        tok = p + 8 * s
+                        if tok < rows:
+                            cute.copy(
+                                atom,
+                                cute.make_tensor(
+                                    (sT.iterator + tok * pitch + fchunk * 8).align(16),
+                                    cute.make_layout((8,)),
+                                ),
+                                vec,
+                            )
+                            dst = (
+                                gD_tile.iterator
+                                + cutlass.Int64(bidx) * ((self.slots - 1) * self.cta_m)
+                                + cutlass.Int64(p) * peer_stride_el
+                                + s * self.cta_m
+                                + fchunk * 8
+                            )
+                            cute.copy(
+                                atom, vec, cute.make_tensor(dst.align(16), cute.make_layout((8,)))
+                            )
             for j in cutlass.range_constexpr(
                 0
                 if (self.fb_layout or self.wide_tiles)
@@ -3812,9 +3983,10 @@ if HAS_SCATTER_GEMM:
         m, n, k = _validate_runtime_tensors(a, b, None, out)
         if tactic.split_k != 1 or tactic.mma_m != 64 or tactic.mma_n not in (64, 128):
             raise ValueError(f"wide scatter: split_k 1, 64 x (64 | 128) tiles; got {tactic}")
-        if not 1 <= m <= DIRECT256_MAX_ROWS or n != 8192 or k <= 0 or k % _CTA_K:
+        limit = DIRECT512_MAX_ROWS
+        if not 1 <= m <= limit or n != 8192 or k <= 0 or k % _CTA_K:
             raise ValueError(
-                f"wide scatter: 1..{DIRECT256_MAX_ROWS} rows, 8192 columns, K a multiple of "
+                f"wide scatter: 1..{limit} rows, 8192 columns, K a multiple of "
                 f"{_CTA_K}; got {m} x {n} x {k}"
             )
         if peer_stride_bytes % 16 or slots * 8 < m or slots % 8:

@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import traceback
 from typing import Dict, List, Optional, Tuple
 
@@ -52,6 +53,7 @@ from torch import nn
 from tensorrt_llm.logger import logger
 
 from .specs import LayerWeightSpecs, PeerRanges, WeightSpec, lookup_owner
+from .split_moe import SplitBf16OpBackend, split_large_enabled
 from .transport import DWDPTransport, _export_handle, _import_handle
 from .vmm import (
     VARegion,
@@ -63,7 +65,13 @@ from .vmm import (
     tensor_from_ptr,
 )
 from .weight_buffer import WeightBuffer
-from .weight_manager import DWDPWeightManager
+from .weight_manager import (
+    DWDPWeightManager,
+    ct_memcpy_batch,
+    interleave_peers,
+    pull_ctypes_enabled,
+    pull_slice_bytes,
+)
 
 # Sentinel attribute to mark idempotent setup completion.
 # Must match the attribute name read in DeepseekV3Model.forward().
@@ -245,6 +253,8 @@ def setup_dwdp(
 
     # 5. WeightBuffer: composite VA layout
     logger.info("[DWDP Setup] Creating weight buffer (composite VA layout)...")
+    # RING-SPLIT (TRTLLM_DWDP_SPLIT_LARGE=1): the layers whose MoE can run in expert windows.
+    split_layers = _split_capable_layers(model, layer_indices) if split_large_enabled() else None
     try:
         weight_buffer = WeightBuffer.create(
             layer_weight_specs=layer_weight_specs,
@@ -254,6 +264,8 @@ def setup_dwdp(
             dwdp_size=mapping.dwdp_size,
             device_id=device_id,
             num_slots=num_prefetch_slots,
+            peer_ranges=transport.get_peer_ranges() if split_layers is not None else None,
+            split_layers=split_layers,
         )
     except BaseException:
         _release_during_rollback(transport, "transport")
@@ -317,6 +329,10 @@ def setup_dwdp(
             decoder_model.dwdp_dense = DenseDWDP(
                 model, comm, mapping.dwdp_rank, device_id, num_dense_slots
             )
+        for layer_idx in layer_indices:
+            if weight_buffer.is_split_layer(layer_idx):
+                _, leaf = _get_moe_and_experts(decoder_model.layers[layer_idx])
+                leaf.op_backend = SplitBf16OpBackend(leaf.op_backend, weight_manager, layer_idx)
     except BaseException:
         _release_during_rollback(weight_manager, "weight manager")
         raise
@@ -329,6 +345,20 @@ def setup_dwdp(
 
     logger.info("[DWDP Setup] Setup complete.")
     return weight_manager
+
+
+def _split_capable_layers(model: nn.Module, layer_indices: List[int]) -> List[int]:
+    """RING-SPLIT: the MoE layers whose leaf is FlashInfer's TRTLLM-Gen BF16 MoE (``run_moe`` ->
+    ``op_backend.run_bf16_moe``, routing separated): those can run in expert windows."""
+    layers = _get_decoder_model(model).layers
+    out = []
+    for layer_idx in layer_indices:
+        _, leaf = _get_moe_and_experts(layers[layer_idx])
+        if (leaf is not None and type(leaf).__name__ == "FlashinferTrtllmGenBf16Impl"
+                and hasattr(getattr(leaf, "op_backend", None), "run_bf16_moe")):
+            out.append(layer_idx)
+    logger.info(f"[DWDP Setup] RING-SPLIT: layers that can run in expert windows: {out}")
+    return out
 
 
 def teardown_dwdp(
@@ -443,6 +473,17 @@ class DenseDWDP:
             w.data = shared.view(w.dtype).view(-1, *w.shape[1:])[: len(w)]
             w._capsule_wrapper = shared._capsule_wrapper
         self._stream = torch.cuda.Stream(device_id)
+        # One cudaMemcpyBatchAsync per layer with the peers' rows interleaved in pull_slice_bytes() pieces (as the
+        # MoE prefetch) instead of one whole-row copy per peer, which reads a single peer at a time
+        # (TRTLLM_DWDP_DENSE_BATCH=0: the per-peer copies). Same bytes, same destinations.
+        self._rank, self._size = rank, size
+        self._batch = os.environ.get("TRTLLM_DWDP_DENSE_BATCH", "1") != "0"
+        self._slice = pull_slice_bytes(size)
+        self._plans: Dict[int, Tuple[List[int], List[int], List[int]]] = {}
+        self._ctl = os.environ.get("TRTLLM_DWDP_PULL_SLICE_CTL") or None
+        self._ctl_mtime = None
+        self._ct = pull_ctypes_enabled()
+        self._ct_plans: Dict[int, tuple] = {}
         self._ready = [torch.cuda.Event() for _ in range(self._num_slots)]
         self._consumed = [torch.cuda.Event() for _ in range(self._num_slots)]
         self._holders = [-1] * self._num_slots
@@ -471,14 +512,79 @@ class DenseDWDP:
         comm.Barrier()
         return shared
 
+    def _poll_ctl(self) -> None:
+        # Measurement only: the ctl file holds '<slice bytes> [dense batch 0|1]'.
+        try:
+            mt = os.stat(self._ctl).st_mtime_ns
+        except OSError:
+            return
+        if mt == self._ctl_mtime:
+            return
+        self._ctl_mtime = mt
+        try:
+            v = open(self._ctl).read().split()
+            self._slice = int(v[0])
+            if len(v) > 1:
+                self._batch = v[1] != "0"
+            if len(v) > 2:
+                self._ct = v[2] != "inline"
+        except (OSError, ValueError, IndexError):
+            return
+        self._plans.clear()
+        self._ct_plans.clear()
+
+    def _plan(self, i: int, slot: int) -> Tuple[List[int], List[int], List[int]]:
+        n = self._row
+        per = {}
+        for p, rows in enumerate(self._store):
+            if p == self._rank:
+                continue
+            d0 = self._slots[slot, p * n : (p + 1) * n].data_ptr()
+            s0 = rows[i * n : (i + 1) * n].data_ptr()
+            per[p] = [(d0 + o, s0 + o, min(self._slice, n - o)) for o in range(0, n, self._slice)]
+        if not per:
+            return [], [], []
+        return interleave_peers(per)
+
     def _fetch(self, i: int) -> None:
         slot, n = i % self._num_slots, self._row
         self._holders[slot] = i
+        if self._ctl is not None:
+            self._poll_ctl()
         with torch.cuda.stream(self._stream):
             self._stream.wait_event(self._consumed[slot])
-            for p, rows in enumerate(self._store):
-                dst = self._slots[slot, p * n : (p + 1) * n]
-                dst.copy_(rows[i * n : (i + 1) * n], non_blocking=True)
+            if self._batch:
+                key = i * self._num_slots + slot
+                plan = self._plans.get(key)
+                if plan is None:
+                    plan = self._plans[key] = self._plan(i, slot)
+                own = self._slots[slot, self._rank * n : (self._rank + 1) * n]
+                own.copy_(self._store[self._rank][i * n : (i + 1) * n], non_blocking=True)
+                if plan[0] and self._ct:
+                    arrs = self._ct_plans.get(key)
+                    if arrs is None or arrs[3] is not plan:
+                        import numpy as np
+
+                        arrs = self._ct_plans[key] = (np.array(plan[0], dtype=np.uint64),
+                                                      np.array(plan[1], dtype=np.uint64),
+                                                      np.array(plan[2], dtype=np.uint64), plan)
+                    err = ct_memcpy_batch(arrs[0], arrs[1], arrs[2], self._stream.cuda_stream)
+                    if err != 0:
+                        raise RuntimeError(f"cuMemcpyBatchAsync failed for DenseDWDP layer {i}: {err}")
+                elif plan[0]:
+                    from cuda.bindings import runtime as cudart
+
+                    attr = cudart.cudaMemcpyAttributes()
+                    attr.srcAccessOrder = cudart.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
+                    (err,) = cudart.cudaMemcpyBatchAsync(
+                        plan[0], plan[1], plan[2], len(plan[0]), [attr], [0], 1, self._stream.cuda_stream
+                    )
+                    if err != cudart.cudaError_t.cudaSuccess:
+                        raise RuntimeError(f"cudaMemcpyBatchAsync failed for DenseDWDP layer {i}: {err}")
+            else:
+                for p, rows in enumerate(self._store):
+                    dst = self._slots[slot, p * n : (p + 1) * n]
+                    dst.copy_(rows[i * n : (i + 1) * n], non_blocking=True)
             self._ready[slot].record()
 
     def _prime(self, *_) -> None:

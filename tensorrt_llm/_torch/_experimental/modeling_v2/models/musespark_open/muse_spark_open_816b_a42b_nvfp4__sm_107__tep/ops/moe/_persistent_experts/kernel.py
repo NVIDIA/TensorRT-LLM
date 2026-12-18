@@ -96,6 +96,7 @@ FC1_MT = 2 * INTER // 128  # 64 FC1 tiles per expert
 FC2_MT = HIDDEN // 128  # 32 FC2 tiles per expert
 TILES_PER_EXPERT = FC1_MT + FC2_MT
 MAX_SLOTS = NTOK * TOP_K  # distinct experts a step can select
+MAX_VSLOTS = 96  # worst-case virtual slots for compact16 (M <= 64, L <= 64, width 16)
 
 A_STAGE_BYTES = 128 * KTILE // 2
 SFA_STAGE_BYTES = 128 * KTILE // 16
@@ -284,13 +285,34 @@ class PersistentExpertsKernel:
         early_deadline_ns: int = 100_000,
         early_poll_ns: int = 32,
         ntok: int = NTOK,
+        compact: int = 0,
+        b_stages: int = 0,
+        die_local: int = 0,
     ):
         assert num_ctas <= MAX_CTAS
         assert num_local in (32, 64, 96)
+        assert die_local == 0 or num_ctas % 2 == 0, "die_local requires an even CTA grid"
         # fastroute's warp-local bit set is two words wide
         assert num_local <= 64 or fastroute == 0, "fastroute supports windows up to 64"
         self.g = Geometry(ntok)
         self.ntok = ntok
+        self.compact = int(compact)
+        self.die_local = int(die_local)
+        if self.compact != 0:
+            assert ntok == 16, "compact mode requires ntok=16"
+            assert num_local <= 64 and early_ids == 0 and fastroute == 0
+            self.max_slots = MAX_VSLOTS
+            self.b_stages = b_stages if b_stages > 0 else 16
+            assert self.b_stages % 2 == 0, "compact16 b_stages must be even"
+            self.sfb_bytes = (self.b_stages - 1) * self.g.sfb_stage + 3 * self.g.sfb_chunk + 512
+            self.num_b_bar = 2 * self.b_stages
+            self.slot_k_words = (self.max_slots * self.ntok) // 4
+        else:
+            self.max_slots = MAX_SLOTS
+            self.b_stages = B_STAGES
+            self.sfb_bytes = self.g.sfb_bytes
+            self.num_b_bar = NUM_BAR
+            self.slot_k_words = MAX_SLOTS * self.ntok
         assert acc_stages * ntok <= TMEM_SFA_COL
         # A wide build's slot table keeps 64 slots: at most 64 distinct local experts.
         assert ntok == NTOK or (num_local <= 64 and early_ids == 0)
@@ -355,12 +377,12 @@ class PersistentExpertsKernel:
             self.tiled_mma, self.mma_tiler, self.sf_vec_size, self.num_stages
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            self.tiled_mma, self.mma_tiler, cutlass.Float4E2M1FN, B_STAGES
+            self.tiled_mma, self.mma_tiler, cutlass.Float4E2M1FN, self.b_stages
         )
         # Standard SFB layout (defines the TMEM layout) and the compact SMEM
         # layout actually used for storage (see SFB_CHUNK_STRIDE and ``Geometry``).
         self.sfb_smem_layout_std = blockscaled_utils.make_smem_layout_sfb(
-            self.tiled_mma, self.mma_tiler, self.sf_vec_size, B_STAGES
+            self.tiled_mma, self.mma_tiler, self.sf_vec_size, self.b_stages
         )
         self.sfb_smem_layout_staged = cute.make_layout(
             self.sfb_smem_layout_std.shape,
@@ -386,6 +408,7 @@ class PersistentExpertsKernel:
         flag_addr: Int64,
         img_addr: Int64,
         trace_addr: Int64,
+        smid_map_addr: Int64,
         num_tokens: Int32,
         stream,
     ):
@@ -435,7 +458,7 @@ class PersistentExpertsKernel:
         class SharedStorage:
             ring_mbar: cute.struct.MemRange[cutlass.Int64, 2 * self.num_stages]
             acc_mbar: cute.struct.MemRange[cutlass.Int64, 2 * self.acc_stages]
-            b_mbar: cute.struct.MemRange[cutlass.Int64, NUM_BAR]
+            b_mbar: cute.struct.MemRange[cutlass.Int64, self.num_b_bar]
             tmem_holding: cutlass.Int32
             hstage: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int64, self.g.hstage_bytes // 8], 16
@@ -443,11 +466,15 @@ class PersistentExpertsKernel:
             misc: cute.struct.MemRange[cutlass.Int32, 8]
             bitmap: cute.struct.MemRange[cutlass.Uint32, self.bitmap_words]
             slot_ids: cute.struct.MemRange[cutlass.Int32, self.g.route]
-            slot_expert: cute.struct.MemRange[cutlass.Int32, MAX_SLOTS]
-            slot_mask: cute.struct.MemRange[cutlass.Uint32, MAX_SLOTS]
-            slot_k: cute.struct.MemRange[cutlass.Int32, MAX_SLOTS * self.ntok]
+            slot_expert: cute.struct.MemRange[cutlass.Int32, self.max_slots]
+            slot_mask: cute.struct.MemRange[cutlass.Uint32, self.max_slots]
+            slot_k: cute.struct.MemRange[cutlass.Int32, self.slot_k_words]
+            slot_tok: cute.struct.MemRange[
+                cutlass.Int32, self.slot_k_words if self.compact != 0 else 4
+            ]
+            exp_buf: cute.struct.MemRange[cutlass.Int32, 3 * 64 if self.compact != 0 else 4]
             expert_slot: cute.struct.MemRange[cutlass.Int32, self.expert_slots]
-            slot_scalars: cute.struct.MemRange[cutlass.Float32, 3 * MAX_SLOTS]
+            slot_scalars: cute.struct.MemRange[cutlass.Float32, 3 * self.max_slots]
             sA: cute.struct.Align[
                 cute.struct.MemRange[
                     cutlass.Float4E2M1FN, cute.cosize(self.a_smem_layout_staged.outer)
@@ -467,7 +494,7 @@ class PersistentExpertsKernel:
                 1024,
             ]
             sSFB: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Float8E4M3FN, self.g.sfb_bytes], 1024
+                cute.struct.MemRange[cutlass.Float8E4M3FN, self.sfb_bytes], 1024
             ]
 
         self.shared_storage = SharedStorage
@@ -500,6 +527,7 @@ class PersistentExpertsKernel:
             flag_addr,
             img_addr,
             trace_addr,
+            smid_map_addr,
             num_tokens,
         ).launch(
             grid=[self.num_ctas, 1, 1],
@@ -541,6 +569,7 @@ class PersistentExpertsKernel:
         flag_addr: Int64,
         img_addr: Int64,
         trace_addr: Int64,
+        smid_map_addr: Int64,
         num_tokens: Int32,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -551,6 +580,15 @@ class PersistentExpertsKernel:
         cta = Int32(cta)
         grid = Int32(grid)
         grid0 = grid
+        my_die = Int32(0)
+        sched_cta = cta
+        sched_grid0 = grid0
+        if cutlass.const_expr(self.die_local != 0):
+            sm = ptx.smid_u32()
+            entry = ptx.ld_nc_u32(smid_map_addr + Int64(sm) * 4)
+            my_die = Int32(entry & Uint32(1))
+            sched_cta = Int32((entry >> Uint32(1)) & Uint32(0x7FFF))
+            sched_grid0 = Int32(entry >> Uint32(16))
 
         if warp_idx == TMA_WARP:
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_a1)
@@ -578,7 +616,7 @@ class PersistentExpertsKernel:
         b_mbar = storage.b_mbar.data_ptr()
         if warp_idx == MMA_WARP:
             with cute.arch.elect_one():
-                for i in cutlass.range_constexpr(NUM_BAR):
+                for i in cutlass.range_constexpr(self.num_b_bar):
                     cute.arch.mbarrier_init(b_mbar + i, 1)
         cute.arch.mbarrier_init_fence()
         if warp_idx == 0:
@@ -587,20 +625,27 @@ class PersistentExpertsKernel:
         s_misc = storage.misc.get_tensor(cute.make_layout(8))
         s_bitmap = storage.bitmap.get_tensor(cute.make_layout(self.bitmap_words))
         s_ids = storage.slot_ids.get_tensor(cute.make_layout(self.g.route))
-        s_slot_expert = storage.slot_expert.get_tensor(cute.make_layout(MAX_SLOTS))
-        s_slot_mask = storage.slot_mask.get_tensor(cute.make_layout(MAX_SLOTS))
-        s_slot_k = storage.slot_k.get_tensor(cute.make_layout(MAX_SLOTS * self.ntok))
+        s_slot_expert = storage.slot_expert.get_tensor(cute.make_layout(self.max_slots))
+        s_slot_mask = storage.slot_mask.get_tensor(cute.make_layout(self.max_slots))
+        s_slot_k = storage.slot_k.get_tensor(cute.make_layout(self.slot_k_words))
         s_expert_slot = storage.expert_slot.get_tensor(cute.make_layout(self.expert_slots))
-        if tidx < MAX_SLOTS:
-            s_slot_mask[tidx] = Uint32(0)
-            s_expert_slot[tidx] = Int32(-1)
-        if cutlass.const_expr(self.expert_slots > MAX_SLOTS):
-            if (tidx >= MAX_SLOTS) & (tidx < self.expert_slots):
+        if cutlass.const_expr(self.compact != 0):
+            s_exp_buf = storage.exp_buf.get_tensor(cute.make_layout(3 * 64))
+            if tidx < 128:
+                s_exp_buf[tidx] = Int32(0)
+        else:
+            if tidx < MAX_SLOTS:
+                s_slot_mask[tidx] = Uint32(0)
                 s_expert_slot[tidx] = Int32(-1)
-        for i in cutlass.range_constexpr(MAX_SLOTS * self.ntok // NUM_THREADS):
-            s_slot_k[tidx + i * NUM_THREADS] = Int32(TOP_K)  # above every slot index (atomic min)
-        if tidx < self.bitmap_words:
-            s_bitmap[tidx] = Uint32(0)
+            if cutlass.const_expr(self.expert_slots > MAX_SLOTS):
+                if (tidx >= MAX_SLOTS) & (tidx < self.expert_slots):
+                    s_expert_slot[tidx] = Int32(-1)
+            for i in cutlass.range_constexpr(MAX_SLOTS * self.ntok // NUM_THREADS):
+                s_slot_k[tidx + i * NUM_THREADS] = Int32(
+                    TOP_K
+                )  # above every slot index (atomic min)
+            if tidx < self.bitmap_words:
+                s_bitmap[tidx] = Uint32(0)
         cute.arch.sync_threads()
         if tidx == 0:
             self._stamp(trace_addr, cta, TR_ENTRY)
@@ -621,6 +666,8 @@ class PersistentExpertsKernel:
         else:
             if warp_idx != TMA_WARP:
                 epoch = self._next_epoch(epoch_addr, cta)
+        if tidx == 0:
+            ptx.red_add_relaxed_gpu_u32(epoch_addr + MAX_CTAS * 4, Uint32(1))
         if cutlass.const_expr(self.early_ids == 0):
             if tidx == 0:
                 self._stamp(trace_addr, cta, TR_WAITED)
@@ -628,71 +675,172 @@ class PersistentExpertsKernel:
             self._delay_spin(DELAY_ENTRY * 53, cta)
 
         # -------- window ids -> sorted slots of the active local experts --------
-        # Warps 0-1, one lane per (token, slot).
-        if tidx < self.g.route:
-            t = tidx // TOP_K
-            gid = Int32(-1)
-            if t < num_tokens:
-                if cutlass.const_expr(self.early_ids != 0):
-                    gid = self._early_id(tidx, ids_addr, epoch, trace_addr, cta)
-                else:
-                    gid = Int32(ptx.ld_u32(ids_addr + tidx * 4))
-            local = (gid >= 0) & (gid < self.num_local)
-            lid = Int32(-1)
-            if local:
-                lid = gid
-                ptx.atom_or_shared_u32(
-                    Int32(storage.bitmap.data_ptr().toint()) + (gid // 32) * 4,
-                    Uint32(1) << Uint32(gid % 32),
-                )
-            s_ids[tidx] = lid
-        self._route_barrier(warp_idx)
-        # Every thread has read its epoch word: advance it for the next launch.
-        if tidx == 0:
-            ptx.st_relaxed_gpu_u32(epoch_addr + cta * 4, epoch)
-            s_misc[0] = ptx.popc_u32(s_bitmap[0]) + ptx.popc_u32(s_bitmap[1])
-            if cutlass.const_expr(self.bitmap_words > 2):
-                s_misc[0] = s_misc[0] + ptx.popc_u32(s_bitmap[2])
-        if tidx < self.num_local:
-            e = tidx
-            word = s_bitmap[e // 32]
-            if ((word >> Uint32(e % 32)) & Uint32(1)) != Uint32(0):
-                below = word & ((Uint32(1) << Uint32(e % 32)) - Uint32(1))
-                prefix = ptx.popc_u32(below)
-                if e >= 32:
-                    prefix = prefix + ptx.popc_u32(s_bitmap[0])
-                if cutlass.const_expr(self.bitmap_words > 2):
-                    if e >= 64:
-                        prefix = prefix + ptx.popc_u32(s_bitmap[1])
-                s_slot_expert[prefix] = e
-                s_expert_slot[e] = prefix
-        self._route_barrier(warp_idx)
-        if tidx < self.g.route:
-            lid = s_ids[tidx]
-            if lid >= 0:
+        if cutlass.const_expr(self.compact != 0):
+            # Per-slot compacted routing for M <= 64, L <= 64 into virtual slots of width 16.
+            # exp_buf layout (3 * 64 Int32): [mask_lo(64) | mask_hi(64) | exp_base(64)].
+            # Using 64-bit per-expert bitmasks + popc rank guarantees identical token-to-(slot,col)
+            # order on every CTA (no cross-warp atomic arrival nondeterminism).
+            s_exp_buf = storage.exp_buf.get_tensor(cute.make_layout(3 * 64))
+            exp_buf_base = Int32(storage.exp_buf.data_ptr().toint())
+            slot_tok_base = Int32(storage.slot_tok.data_ptr().toint())
+            slot_k_base = Int32(storage.slot_k.data_ptr().toint())
+            lids = [Int32(-1)] * TOP_K
+            if tidx < num_tokens:
+                bit = Uint32(1) << Uint32(tidx % 32)
+                w_off = Int32(0)
+                if tidx >= 32:
+                    w_off = Int32(64)
+                # Vectorized 2x16B load of all 8 topk_ids for token tidx in one L2 round trip.
+                row_addr = ids_addr + Int64(tidx * TOP_K) * 4
+                g_lo = ptx.ld_v4_u32(row_addr)
+                g_hi = ptx.ld_v4_u32(row_addr + 16)
+                g_all = [
+                    Int32(g_lo[0]),
+                    Int32(g_lo[1]),
+                    Int32(g_lo[2]),
+                    Int32(g_lo[3]),
+                    Int32(g_hi[0]),
+                    Int32(g_hi[1]),
+                    Int32(g_hi[2]),
+                    Int32(g_hi[3]),
+                ]
+                for k in cutlass.range_constexpr(TOP_K):
+                    gid = g_all[k]
+                    ok = (gid >= 0) & (gid < self.num_local)
+                    for kp in cutlass.range_constexpr(k):
+                        if lids[kp] == gid:
+                            ok = False
+                    lid = Int32(-1)
+                    out_idx = Int32(-1)
+                    if ok:
+                        lid = gid
+                        out_idx = tidx * TOP_K + k
+                        ptx.atom_or_shared_u32(exp_buf_base + (w_off + gid) * 4, bit)
+                    lids[k] = lid
+                    if cta == 0:
+                        ptx.st_u32(index_addr + (tidx * TOP_K + k) * 4, Uint32(out_idx))
+            self._route_barrier(warp_idx)
+            # 64-thread (2-warp) parallel prefix sum of virtual slots nv = ceil(c / 16).
+            c_e = Int32(0)
+            nv_e = Int32(0)
+            scan_val = Int32(0)
+            if tidx < 64:
+                if tidx < self.num_local:
+                    c_e = ptx.popc_u32(Uint32(s_exp_buf[tidx])) + ptx.popc_u32(
+                        Uint32(s_exp_buf[64 + tidx])
+                    )
+                    if c_e > 0:
+                        nv_e = (c_e + 15) // 16
+                scan_val = nv_e
+                for d in cutlass.range_constexpr(5):
+                    delta = 1 << d
+                    up = ptx.shfl_up_s32(scan_val, delta)
+                    if lane >= delta:
+                        scan_val = scan_val + up
+                if lane == 31:
+                    s_misc[1 + warp_idx] = scan_val
+            self._route_barrier(warp_idx)
+            if tidx < 64:
+                w0_tot = s_misc[1]
+                base = scan_val - nv_e
+                if tidx >= 32:
+                    base = base + w0_tot
+                s_exp_buf[128 + tidx] = base
+                if tidx == 0:
+                    ptx.st_relaxed_gpu_u32(epoch_addr + cta * 4, epoch)
+                    s_misc[0] = w0_tot + s_misc[2]
+                j = Int32(0)
+                while j < nv_e:
+                    rem = c_e - j * 16
+                    if rem > 16:
+                        rem = Int32(16)
+                    s_slot_expert[base + j] = tidx
+                    s_slot_mask[base + j] = Uint32(rem)
+                    j = j + 1
+            self._route_barrier(warp_idx)
+            if tidx < num_tokens:
+                below_mask = (Uint32(1) << Uint32(tidx % 32)) - Uint32(1)
+                for k in cutlass.range_constexpr(TOP_K):
+                    lid = lids[k]
+                    if lid >= 0:
+                        lo_m = Uint32(s_exp_buf[lid])
+                        pos = Int32(0)
+                        if tidx < 32:
+                            pos = ptx.popc_u32(lo_m & below_mask)
+                        else:
+                            hi_m = Uint32(s_exp_buf[64 + lid])
+                            pos = ptx.popc_u32(lo_m) + ptx.popc_u32(hi_m & below_mask)
+                        sl = s_exp_buf[128 + lid] + (pos // 16)
+                        col = pos - (pos // 16) * 16
+                        ptx.sts_u8(slot_tok_base + sl * 16 + col, Uint32(tidx))
+                        ptx.sts_u8(slot_k_base + sl * 16 + col, Uint32(k))
+            self._route_barrier(warp_idx)
+        else:
+            # Warps 0-1, one lane per (token, slot).
+            if tidx < self.g.route:
                 t = tidx // TOP_K
-                sl = s_expert_slot[lid]
-                # A token that names one local expert in several slots is routed
-                # to it once, through its first such slot (TRTLLM-gen's routing
-                # also lays out one row per (token, expert)): the smallest k wins.
-                ptx.atom_min_shared_s32(
-                    Int32(storage.slot_k.data_ptr().toint()) + (sl * self.ntok + t) * 4,
-                    tidx % TOP_K,
-                )
-                ptx.atom_or_shared_u32(
-                    Int32(storage.slot_mask.data_ptr().toint()) + sl * 4, Uint32(1) << Uint32(t)
-                )
-        self._route_barrier(warp_idx)
+                gid = Int32(-1)
+                if t < num_tokens:
+                    if cutlass.const_expr(self.early_ids != 0):
+                        gid = self._early_id(tidx, ids_addr, epoch, trace_addr, cta)
+                    else:
+                        gid = Int32(ptx.ld_u32(ids_addr + tidx * 4))
+                local = (gid >= 0) & (gid < self.num_local)
+                lid = Int32(-1)
+                if local:
+                    lid = gid
+                    ptx.atom_or_shared_u32(
+                        Int32(storage.bitmap.data_ptr().toint()) + (gid // 32) * 4,
+                        Uint32(1) << Uint32(gid % 32),
+                    )
+                s_ids[tidx] = lid
+            self._route_barrier(warp_idx)
+            # Every thread has read its epoch word: advance it for the next launch.
+            if tidx == 0:
+                ptx.st_relaxed_gpu_u32(epoch_addr + cta * 4, epoch)
+                s_misc[0] = ptx.popc_u32(s_bitmap[0]) + ptx.popc_u32(s_bitmap[1])
+                if cutlass.const_expr(self.bitmap_words > 2):
+                    s_misc[0] = s_misc[0] + ptx.popc_u32(s_bitmap[2])
+            if tidx < self.num_local:
+                e = tidx
+                word = s_bitmap[e // 32]
+                if ((word >> Uint32(e % 32)) & Uint32(1)) != Uint32(0):
+                    below = word & ((Uint32(1) << Uint32(e % 32)) - Uint32(1))
+                    prefix = ptx.popc_u32(below)
+                    if e >= 32:
+                        prefix = prefix + ptx.popc_u32(s_bitmap[0])
+                    if cutlass.const_expr(self.bitmap_words > 2):
+                        if e >= 64:
+                            prefix = prefix + ptx.popc_u32(s_bitmap[1])
+                    s_slot_expert[prefix] = e
+                    s_expert_slot[e] = prefix
+            self._route_barrier(warp_idx)
+            if tidx < self.g.route:
+                lid = s_ids[tidx]
+                if lid >= 0:
+                    t = tidx // TOP_K
+                    sl = s_expert_slot[lid]
+                    # A token that names one local expert in several slots is routed
+                    # to it once, through its first such slot (TRTLLM-gen's routing
+                    # also lays out one row per (token, expert)): the smallest k wins.
+                    ptx.atom_min_shared_s32(
+                        Int32(storage.slot_k.data_ptr().toint()) + (sl * self.ntok + t) * 4,
+                        tidx % TOP_K,
+                    )
+                    ptx.atom_or_shared_u32(
+                        Int32(storage.slot_mask.data_ptr().toint()) + sl * 4, Uint32(1) << Uint32(t)
+                    )
+            self._route_barrier(warp_idx)
         # (with fastroute the TMA warp reads unsynchronized values here and
         # never uses them)
         num_slots = s_misc[0]
-        grid, total, n_early = self._schedule(num_slots, cta, grid0)
+        grid, total, n_early = self._schedule(num_slots, sched_cta, sched_grid0)
         if cutlass.const_expr(self.trace != 0):
             if tidx == 0:
                 self._stamp(trace_addr, cta, TR_ROUTED)
                 mine = Int32(0)
-                if cta < total:
-                    mine = (total - cta + grid - 1) // grid
+                if sched_cta < total:
+                    mine = (total - sched_cta + grid - 1) // grid
                 ptx.st_u64(trace_addr + (Int64(cta) * TRACE_WORDS + TR_TILES) * 8, Int64(mine))
         if cutlass.const_expr(self.early_ids != 0):
             # Early ids: the weight TMA warp streams now and never waits (it reads
@@ -722,7 +870,9 @@ class PersistentExpertsKernel:
                 ids_addr,
                 num_tokens,
                 cta,
-                grid0,
+                sched_cta,
+                sched_grid0,
+                my_die,
                 s_slot_expert,
                 num_slots,
                 grid,
@@ -743,6 +893,8 @@ class PersistentExpertsKernel:
                 sfb_smem_layout_staged,
                 sfb_smem_layout_std,
                 cta,
+                sched_cta,
+                my_die,
                 grid,
                 num_slots,
                 n_early,
@@ -750,46 +902,74 @@ class PersistentExpertsKernel:
                 trace_addr,
             )
         if warp_idx >= X_WARP0:
-            self._load_x(tidx - 32 * X_WARP0, x_addr, xsf_addr, num_tokens, storage, b_mbar)
-            if tidx == 32 * X_WARP0:
-                self._stamp(trace_addr, cta, TR_X)
-            if warp_idx >= FETCH_WARP0:
-                if cutlass.const_expr(self.handoff == 0):
-                    self._fetch_images(
-                        warp_idx - FETCH_WARP0,
-                        lane,
-                        storage,
-                        b_mbar,
-                        flag_addr,
-                        img_addr,
-                        epoch,
-                        cta,
-                        grid,
-                        num_slots,
-                        n_early,
-                        total,
-                        trace_addr,
-                    )
-                else:
-                    self._fetch_tagged(
-                        warp_idx - FETCH_WARP0,
-                        lane,
-                        storage,
-                        b_mbar,
-                        img_addr,
-                        epoch,
-                        cta,
-                        grid,
-                        num_slots,
-                        n_early,
-                        total,
-                        trace_addr,
-                    )
+            if cutlass.const_expr(self.compact != 0):
+                self._fetch_b_ring_compact16(
+                    warp_idx - FETCH_WARP0,
+                    tidx - 32 * X_WARP0,
+                    lane,
+                    x_addr,
+                    xsf_addr,
+                    storage,
+                    s_slot_mask,
+                    b_mbar,
+                    flag_addr,
+                    img_addr,
+                    epoch,
+                    sched_cta,
+                    my_die,
+                    grid,
+                    num_slots,
+                    n_early,
+                    total,
+                )
+            else:
+                self._load_x(tidx - 32 * X_WARP0, x_addr, xsf_addr, num_tokens, storage, b_mbar)
+                if tidx == 32 * X_WARP0:
+                    self._stamp(trace_addr, cta, TR_X)
+                if warp_idx >= FETCH_WARP0:
+                    if cutlass.const_expr(self.handoff == 0):
+                        self._fetch_images(
+                            warp_idx - FETCH_WARP0,
+                            lane,
+                            storage,
+                            b_mbar,
+                            flag_addr,
+                            img_addr,
+                            epoch,
+                            cta,
+                            sched_cta,
+                            my_die,
+                            grid,
+                            num_slots,
+                            n_early,
+                            total,
+                            trace_addr,
+                        )
+                    else:
+                        self._fetch_tagged(
+                            warp_idx - FETCH_WARP0,
+                            lane,
+                            storage,
+                            b_mbar,
+                            img_addr,
+                            epoch,
+                            cta,
+                            sched_cta,
+                            my_die,
+                            grid,
+                            num_slots,
+                            n_early,
+                            total,
+                            trace_addr,
+                        )
         if warp_idx < EPI_WARPS:
             # off the critical path and the tail: the epilogue warps are idle
             # until the first accumulator
-            if cta == 0:
-                self._write_row_map(tidx, index_addr, num_tokens, s_ids, s_expert_slot, s_slot_k)
+            if cutlass.const_expr(self.compact == 0):
+                if cta == 0:
+                    self._write_row_map(
+                        tidx, index_addr, num_tokens, s_ids, s_expert_slot, s_slot_k
+                    )
             self._retag_rotation_slot(tidx, flag_addr, img_addr, epoch, cta, grid0, num_slots)
             self._epilogue(
                 tiled_mma,
@@ -810,14 +990,17 @@ class PersistentExpertsKernel:
                 img_addr,
                 epoch,
                 cta,
+                sched_cta,
+                my_die,
                 grid,
                 num_slots,
                 n_early,
                 total,
                 trace_addr,
             )
-            # the successor (the finalize all-reduce) may start launching
-            cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.die_local == 0):
+                # the successor (the finalize all-reduce) may start launching
+                cute.arch.griddepcontrol_launch_dependents()
             # every epilogue warp is done with TMEM before it is released
             ptx.bar_sync(BAR_EPI, 32 * EPI_WARPS)
             if tidx == 0:
@@ -827,6 +1010,18 @@ class PersistentExpertsKernel:
                     Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding
                 )
                 cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+        if cutlass.const_expr(self.die_local != 0):
+            # Hold every CTA (including idle total==0 CTAs) until all grid0 CTAs of this
+            # launch have entered, guaranteeing 1-to-1 unique %smid occupancy with zero SM reuse.
+            cute.arch.sync_threads()
+            if tidx == 0:
+                target = epoch * Uint32(grid0)
+                arrive_addr = epoch_addr + MAX_CTAS * 4
+                while Int32(ptx.ld_relaxed_gpu_u32(arrive_addr) - target) < Int32(0):
+                    ptx.nanosleep(32)
+            cute.arch.sync_threads()
+            if warp_idx == 0:
+                cute.arch.griddepcontrol_launch_dependents()
 
     # ------------------------------------------------------------------
     @cute.jit
@@ -904,7 +1099,7 @@ class PersistentExpertsKernel:
         after a full trip of the 32-bit counter, which is impossible within
         65 launches.
         """
-        r = Int32(epoch % Uint32(MAX_SLOTS))
+        r = Int32(epoch % Uint32(self.max_slots))
         if r >= num_slots:
             words = FC1_MT
             if cutlass.const_expr(self.handoff != 0):
@@ -940,16 +1135,17 @@ class PersistentExpertsKernel:
 
     # ------------------------------------------------------------------
     @cute.jit
-    def _schedule(self, num_slots, cta, grid):
+    def _schedule(self, num_slots, sched_cta, grid):
         """(working grid, this CTA's tile-list length, early slots) of a launch."""
-        total = num_slots * TILES_PER_EXPERT
+        tpe = TILES_PER_EXPERT // 2 if self.die_local != 0 else TILES_PER_EXPERT
+        total = num_slots * tpe
         if cutlass.const_expr(self.balance != 0):
             # Keep the number of rounds the full grid needs, on as few CTAs as
             # that allows, so every working CTA runs the same number of tiles.
             rounds = (total + grid - 1) // grid
             if rounds > 0:
                 wgrid = (total + rounds - 1) // rounds
-                if cta >= wgrid:
+                if sched_cta >= wgrid:
                     total = Int32(0)
                 grid = wgrid
         n_early = Int32(0)
@@ -1015,41 +1211,50 @@ class PersistentExpertsKernel:
         round is the last round (or there is none) every slot is row-major:
         then the FC2 tiles that wait do so only for their last k-blocks.
         """
-        fc1_total = num_slots * FC1_MT
-        rounds = (num_slots * TILES_PER_EXPERT + grid - 1) // grid
+        fc1_mt = FC1_MT // 2 if self.die_local != 0 else FC1_MT
+        fc2_mt = FC2_MT // 2 if self.die_local != 0 else FC2_MT
+        tpe = fc1_mt + fc2_mt
+        fc1_total = num_slots * fc1_mt
+        rounds = (num_slots * tpe + grid - 1) // grid
         early = Int32(0)
         if fc1_total > 0:
             r_mixed = fc1_total // grid
             in_mixed = grid * (r_mixed + 1) - fc1_total
             if (in_mixed < grid) & (r_mixed + 1 < rounds):
-                early = (in_mixed + FC2_MT - 1) // FC2_MT
+                early = (in_mixed + fc2_mt - 1) // fc2_mt
                 if early > num_slots:
                     early = num_slots
-                cap = (grid * r_mixed) // FC1_MT
+                cap = (grid * r_mixed) // fc1_mt
                 if early > cap:
                     early = cap
         return early
 
     @cute.jit
-    def _decode(self, p, num_slots, n_early):
+    def _decode(self, p, num_slots, n_early, my_die):
         """Tile position -> (is FC2, slot, 128-row tile index within the slot)."""
-        fc1_total = num_slots * FC1_MT
+        fc1_mt = FC1_MT // 2 if self.die_local != 0 else FC1_MT
+        fc2_mt = FC2_MT // 2 if self.die_local != 0 else FC2_MT
+        fc1_total = num_slots * fc1_mt
         is_fc2 = Int32(0)
-        slot = p // FC1_MT
-        mt = p - slot * FC1_MT
+        slot = p // fc1_mt
+        mt = p - slot * fc1_mt
         if cutlass.const_expr(self.order != 0):
             # early slots slot-major, then the rest tile-row-major
-            if p >= n_early * FC1_MT:
+            if p >= n_early * fc1_mt:
                 if p < fc1_total:
-                    q = p - n_early * FC1_MT
+                    q = p - n_early * fc1_mt
                     rest = num_slots - n_early
                     mt = q // rest
                     slot = n_early + (q - mt * rest)
         if p >= fc1_total:
             q = p - fc1_total
             is_fc2 = Int32(1)
-            slot = q // FC2_MT
-            mt = q - slot * FC2_MT
+            slot = q // fc2_mt
+            mt = q - slot * fc2_mt
+        if cutlass.const_expr(self.die_local != 0):
+            # Map local die tile index mt to physical tile index on my_die:
+            # 2 MiB chunks = 8 tiles of 256 KiB; even chunks on die 0, odd chunks on die 1.
+            mt = ((mt // 8) * 2 + my_die) * 8 + (mt % 8)
         return is_fc2, slot, mt
 
     # ------------------------------------------------------------------
@@ -1073,7 +1278,9 @@ class PersistentExpertsKernel:
         ids_addr,
         num_tokens,
         cta,
-        grid0,
+        sched_cta,
+        sched_grid0,
+        my_die,
         s_slot_expert,
         num_slots,
         grid,
@@ -1089,7 +1296,7 @@ class PersistentExpertsKernel:
             # warps derive through shared memory
             lo, hi = self._ids_bitmap(lane, ids_addr, num_tokens)
             num_slots = ptx.popc_u32(lo) + ptx.popc_u32(hi)
-            grid, total, n_early = self._schedule(num_slots, cta, grid0)
+            grid, total, n_early = self._schedule(num_slots, sched_cta, sched_grid0)
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
         sSFA = storage.sSFA.get_tensor(sfa_smem_layout_staged)
         thr_mma = tiled_mma.get_slice(0)
@@ -1135,10 +1342,10 @@ class PersistentExpertsKernel:
         tAgSFA2 = cute.filter_zeros(tAgSFA2)
 
         state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_stages)
-        p = cta
+        p = sched_cta
         j = Int32(0)
         while p < total:
-            is_fc2, slot, mt = self._decode(p, num_slots, n_early)
+            is_fc2, slot, mt = self._decode(p, num_slots, n_early, my_die)
             expert = Int32(0)
             if cutlass.const_expr(self.fastroute != 0):
                 expert = self._nth_expert(lo, hi, slot)
@@ -1215,6 +1422,8 @@ class PersistentExpertsKernel:
         sfb_smem_layout_staged,
         sfb_smem_layout_std,
         cta,
+        sched_cta,
+        my_die,
         grid,
         num_slots,
         n_early,
@@ -1263,64 +1472,114 @@ class PersistentExpertsKernel:
 
         if cutlass.const_expr(self.trace >= 2):
             # timeline: the first weight stage landed, whatever the activations do
-            if cta < total:
+            if sched_cta < total:
                 ring.consumer_wait(ring_state)
                 if lane == 0:
                     self._stamp(trace_addr, cta, TR_W0)
-        # the activation operand (FC1 B) is in shared memory
-        cute.arch.mbarrier_wait(b_mbar + X_BAR, 0)
-        j2 = Int32(0)  # FC2 tiles of this CTA so far
-        p = cta
-        while p < total:
-            is_fc2, slot, mt = self._decode(p, num_slots, n_early)
-            buf = j2 % IMG_BUFS
-            use_phase = (j2 // IMG_BUFS) % 2
-            b0 = Int32(X_STAGE0)
-            if is_fc2 != 0:
-                b0 = Int32(IMG_STAGE0) + buf * FC2_KB
-            acc_pipe.producer_acquire(acc_state)
-            tCtAcc = tCtAcc_base[(None, None, None, acc_state.index)]
-            tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-            kb = Int32(0)
-            while kb < FC1_KB:
-                if is_fc2 != 0:
-                    # this k-block's intermediate columns have landed
-                    cute.arch.mbarrier_wait(b_mbar + IMG_FULL_BAR + buf * FC2_KB + kb, use_phase)
-                ring.consumer_wait(ring_state)
-                if cutlass.const_expr(self.trace != 0):
-                    if (kb == 0) & (lane == 0):
-                        self._tile_stamp(trace_addr, cta, (p - cta) // grid, 1)
-                cute.copy(
-                    copy_s2t_sfa,
-                    tCsSFA_s2t[(None, None, None, None, ring_state.index)],
-                    tCtSFA_s2t,
-                )
-                cute.copy(copy_s2t_sfb, tCsSFB_s2t[(None, None, None, None, b0 + kb)], tCtSFB_s2t)
-                for kp in cutlass.range_constexpr(num_kphases):
-                    tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                    tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
-                    cute.gemm(
-                        tiled_mma,
-                        tCtAcc,
-                        tCrA[(None, None, kp, ring_state.index)],
-                        tCrB[(None, None, kp, b0 + kb)],
-                        tCtAcc,
+        if cutlass.const_expr(self.compact != 0):
+            step = Int32(0)
+            p = sched_cta
+            while p < total:
+                acc_pipe.producer_acquire(acc_state)
+                tCtAcc = tCtAcc_base[(None, None, None, acc_state.index)]
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                kb = Int32(0)
+                while kb < FC1_KB:
+                    st = step % self.b_stages
+                    ph = (step // self.b_stages) % 2
+                    cute.arch.mbarrier_wait(b_mbar + st, ph)
+                    ring.consumer_wait(ring_state)
+                    if cutlass.const_expr(self.trace != 0):
+                        if (kb == 0) & (lane == 0):
+                            self._tile_stamp(trace_addr, cta, (p - sched_cta) // grid, 1)
+                    cute.copy(
+                        copy_s2t_sfa,
+                        tCsSFA_s2t[(None, None, None, None, ring_state.index)],
+                        tCtSFA_s2t,
                     )
-                    tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                ring.consumer_release(ring_state)
-                ring_state.advance()
-                kb = kb + 1
-            if cutlass.const_expr(self.trace != 0):
-                if lane == 0:
-                    self._tile_stamp(trace_addr, cta, (p - cta) // grid, 2)
-            if is_fc2 != 0:
-                # the image buffer is free once these MMAs have completed
-                with cute.arch.elect_one():
-                    tcgen05.commit(b_mbar + IMG_EMPTY_BAR + buf)
-                j2 = j2 + 1
-            acc_pipe.producer_commit(acc_state)
-            acc_state.advance()
-            p = p + grid
+                    cute.copy(copy_s2t_sfb, tCsSFB_s2t[(None, None, None, None, st)], tCtSFB_s2t)
+                    for kp in cutlass.range_constexpr(num_kphases):
+                        tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                        tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                        cute.gemm(
+                            tiled_mma,
+                            tCtAcc,
+                            tCrA[(None, None, kp, ring_state.index)],
+                            tCrB[(None, None, kp, st)],
+                            tCtAcc,
+                        )
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                    ring.consumer_release(ring_state)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(b_mbar + self.b_stages + st)
+                    ring_state.advance()
+                    step = step + 1
+                    kb = kb + 1
+                if cutlass.const_expr(self.trace != 0):
+                    if lane == 0:
+                        self._tile_stamp(trace_addr, cta, (p - sched_cta) // grid, 2)
+                acc_pipe.producer_commit(acc_state)
+                acc_state.advance()
+                p = p + grid
+        else:
+            # the activation operand (FC1 B) is in shared memory
+            cute.arch.mbarrier_wait(b_mbar + X_BAR, 0)
+            j2 = Int32(0)  # FC2 tiles of this CTA so far
+            p = sched_cta
+            while p < total:
+                is_fc2, slot, mt = self._decode(p, num_slots, n_early, my_die)
+                buf = j2 % IMG_BUFS
+                use_phase = (j2 // IMG_BUFS) % 2
+                b0 = Int32(X_STAGE0)
+                if is_fc2 != 0:
+                    b0 = Int32(IMG_STAGE0) + buf * FC2_KB
+                acc_pipe.producer_acquire(acc_state)
+                tCtAcc = tCtAcc_base[(None, None, None, acc_state.index)]
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                kb = Int32(0)
+                while kb < FC1_KB:
+                    if is_fc2 != 0:
+                        # this k-block's intermediate columns have landed
+                        cute.arch.mbarrier_wait(
+                            b_mbar + IMG_FULL_BAR + buf * FC2_KB + kb, use_phase
+                        )
+                    ring.consumer_wait(ring_state)
+                    if cutlass.const_expr(self.trace != 0):
+                        if (kb == 0) & (lane == 0):
+                            self._tile_stamp(trace_addr, cta, (p - sched_cta) // grid, 1)
+                    cute.copy(
+                        copy_s2t_sfa,
+                        tCsSFA_s2t[(None, None, None, None, ring_state.index)],
+                        tCtSFA_s2t,
+                    )
+                    cute.copy(
+                        copy_s2t_sfb, tCsSFB_s2t[(None, None, None, None, b0 + kb)], tCtSFB_s2t
+                    )
+                    for kp in cutlass.range_constexpr(num_kphases):
+                        tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
+                        tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
+                        cute.gemm(
+                            tiled_mma,
+                            tCtAcc,
+                            tCrA[(None, None, kp, ring_state.index)],
+                            tCrB[(None, None, kp, b0 + kb)],
+                            tCtAcc,
+                        )
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                    ring.consumer_release(ring_state)
+                    ring_state.advance()
+                    kb = kb + 1
+                if cutlass.const_expr(self.trace != 0):
+                    if lane == 0:
+                        self._tile_stamp(trace_addr, cta, (p - sched_cta) // grid, 2)
+                if is_fc2 != 0:
+                    # the image buffer is free once these MMAs have completed
+                    with cute.arch.elect_one():
+                        tcgen05.commit(b_mbar + IMG_EMPTY_BAR + buf)
+                    j2 = j2 + 1
+                acc_pipe.producer_commit(acc_state)
+                acc_state.advance()
+                p = p + grid
         acc_pipe.producer_tail(acc_state)
 
     # ------------------------------------------------------------------
@@ -1394,6 +1653,222 @@ class PersistentExpertsKernel:
         if q == 0:
             cute.arch.mbarrier_arrive(b_mbar + X_BAR)
 
+    @cute.jit
+    def _fetch_b_ring_compact16(
+        self,
+        half,
+        q,
+        lane,
+        x_addr,
+        xsf_addr,
+        storage,
+        s_slot_mask,
+        b_mbar,
+        flag_addr,
+        img_addr,
+        epoch,
+        sched_cta,
+        my_die,
+        grid,
+        num_slots,
+        n_early,
+        total,
+    ):
+        """Warps 6-7 (compact16): unified B-ring producer.
+        Warp 0 handles even k-blocks (0, 2, ..., 14) and warp 1 handles odd k-blocks
+        (1, 3, ..., 15) for BOTH FC1 (per-slot compacted X gather, zero cross-warp bar_sync)
+        and FC2 (tagged handoff=1 or bulk_g2s handoff=0)."""
+        sb = Int32(storage.sB.data_ptr().toint())
+        ssfb = Int32(storage.sSFB.data_ptr().toint())
+        slot_tok_base = Int32(storage.slot_tok.data_ptr().toint())
+        full0 = Int32(b_mbar.toint())
+        # Per-lane mapping within one 32-thread warp for 16 rows x 128B codes (4 chunks/lane)
+        # and 16 rows x 16B scales (2 words/lane).
+        c_n = []
+        c_c16 = []
+        c_off = []
+        for i in cutlass.range_constexpr(4):
+            idx = lane + 32 * i
+            ni = idx // 8
+            c16i = idx - ni * 8
+            c_n.append(ni)
+            c_c16.append(c16i)
+            c_off.append(ni * 128 + ((c16i ^ (ni % 8)) * 16))
+        s_n = []
+        s_c4 = []
+        s_off = []
+        for i in cutlass.range_constexpr(2):
+            idx = lane + 32 * i
+            ni = idx // 4
+            c4i = idx - ni * 4
+            s_n.append(ni)
+            s_c4.append(c4i)
+            s_off.append(c4i * self.g.sfb_chunk + ni * 16)
+
+        # Precompute tagged-handoff unpack offsets (handoff=1, ntok=16 -> 18 words/lane)
+        tag_src_off = []
+        tag_dst_off = []
+        tag_is_sf = []
+        if cutlass.const_expr(self.handoff != 0):
+            for i in cutlass.range_constexpr(self.g.tag_lane_words):
+                gw = lane + 32 * i
+                t4 = gw // self.g.tag_tile_words
+                w = gw - t4 * self.g.tag_tile_words
+                r = w // 8
+                wr = w - r * 8
+                c16 = 2 * t4 + wr // 4
+                off_b = r * 128 + ((c16 ^ self._sw(r)) * 16) + (wr % 4) * 4
+                off_s = t4 * self.g.sfb_chunk + (w - self.g.tag_code_words) * 16
+                sf = Int32(0)
+                off = off_b
+                if w >= self.g.tag_code_words:
+                    sf = Int32(1)
+                    off = off_s
+                tag_src_off.append(gw * 8)
+                tag_dst_off.append(off)
+                tag_is_sf.append(sf)
+
+        step = Int32(0)
+        p = sched_cta
+        while p < total:
+            is_fc2, slot, mt = self._decode(p, num_slots, n_early, my_die)
+            if is_fc2 == 0:
+                cnt = Int32(s_slot_mask[slot])
+                c_tok = []
+                for i in cutlass.range_constexpr(4):
+                    tk = Int32(0)
+                    if c_n[i] < cnt:
+                        tk = Int32(ptx.lds_u8(slot_tok_base + slot * 16 + c_n[i]))
+                    c_tok.append(tk)
+                s_tok = []
+                for i in cutlass.range_constexpr(2):
+                    tk = Int32(0)
+                    if s_n[i] < cnt:
+                        tk = Int32(ptx.lds_u8(slot_tok_base + slot * 16 + s_n[i]))
+                    s_tok.append(tk)
+                kb = Int32(half)
+                while kb < FC1_KB:
+                    my_step = step + kb
+                    st = my_step % self.b_stages
+                    if my_step >= self.b_stages:
+                        cute.arch.mbarrier_wait(
+                            b_mbar + self.b_stages + st, ((my_step // self.b_stages) - 1) % 2
+                        )
+                    c_vals = []
+                    for i in cutlass.range_constexpr(4):
+                        d0 = Uint32(0)
+                        d1 = Uint32(0)
+                        d2 = Uint32(0)
+                        d3 = Uint32(0)
+                        if c_n[i] < cnt:
+                            d = ptx.ld_v4_u32(
+                                x_addr + Int64(c_tok[i]) * X_ROW_BYTES + (kb * 8 + c_c16[i]) * 16
+                            )
+                            d0 = d[0]
+                            d1 = d[1]
+                            d2 = d[2]
+                            d3 = d[3]
+                        c_vals.append((d0, d1, d2, d3))
+                    s_vals = []
+                    for i in cutlass.range_constexpr(2):
+                        sv = Uint32(0)
+                        if s_n[i] < cnt:
+                            sv = ptx.ld_u32(
+                                xsf_addr + Int64(s_tok[i]) * X_SF_ROW_BYTES + (kb * 4 + s_c4[i]) * 4
+                            )
+                        s_vals.append(sv)
+                    for i in cutlass.range_constexpr(4):
+                        dv = c_vals[i]
+                        ptx.sts_v4_u32(
+                            sb + st * self.g.b_stage_bytes + c_off[i], dv[0], dv[1], dv[2], dv[3]
+                        )
+                    for i in cutlass.range_constexpr(2):
+                        ptx.sts_u32(ssfb + st * self.g.sfb_stage + s_off[i], s_vals[i])
+                    ptx.fence_proxy_async_shared()
+                    cute.arch.sync_warp()
+                    if lane == 0:
+                        cute.arch.mbarrier_arrive(b_mbar + st)
+                    kb = kb + 2
+                step = step + FC1_KB
+            else:
+                if cutlass.const_expr(self.handoff != 0):
+                    # Both fetch warps work in parallel: warp 0 takes even k-blocks, warp 1 odd.
+                    slot_base = img_addr + Int64(slot) * self.g.tag_slot_bytes
+                    kb = Int32(half)
+                    while kb < FC2_KB:
+                        my_step = step + kb
+                        st = my_step % self.b_stages
+                        if my_step >= self.b_stages:
+                            cute.arch.mbarrier_wait(
+                                b_mbar + self.b_stages + st, ((my_step // self.b_stages) - 1) % 2
+                            )
+                        src = slot_base + Int64(kb * self.g.tag_kb_bytes)
+                        done_kb = Int32(0)
+                        while done_kb == 0:
+                            ok = Int32(1)
+                            pl = []
+                            for i in cutlass.range_constexpr(self.g.tag_lane_words):
+                                lo, hi = ptx.ld_relaxed_gpu_u64_pair(src + Int64(tag_src_off[i]))
+                                pl.append(lo)
+                                if hi != epoch:
+                                    ok = Int32(0)
+                            if ptx.ballot_u32(ok) == Uint32(0xFFFFFFFF):
+                                for i in cutlass.range_constexpr(self.g.tag_lane_words):
+                                    if tag_is_sf[i] != 0:
+                                        ptx.sts_u32(
+                                            ssfb + st * self.g.sfb_stage + tag_dst_off[i], pl[i]
+                                        )
+                                    else:
+                                        ptx.sts_u32(
+                                            sb + st * self.g.b_stage_bytes + tag_dst_off[i], pl[i]
+                                        )
+                                ptx.fence_proxy_async_shared()
+                                cute.arch.sync_warp()
+                                if lane == 0:
+                                    cute.arch.mbarrier_arrive(b_mbar + st)
+                                done_kb = Int32(1)
+                        kb = kb + 2
+                    step = step + FC2_KB
+                else:
+                    if half == 0:
+                        kb = Int32(0)
+                        while kb < FC2_KB:
+                            st = step % self.b_stages
+                            if step >= self.b_stages:
+                                cute.arch.mbarrier_wait(
+                                    b_mbar + self.b_stages + st, ((step // self.b_stages) - 1) % 2
+                                )
+                            seen = Int32(1)
+                            fa = Int64(0)
+                            if lane < 4:
+                                seen = Int32(0)
+                                fa = flag_addr + (slot * FC1_MT + 4 * kb + lane) * 4
+                            while ptx.ballot_u32(seen) != Uint32(0xFFFFFFFF):
+                                if seen == 0:
+                                    if ptx.ld_acquire_gpu_u32(fa) == epoch:
+                                        seen = Int32(1)
+                            cute.arch.sync_warp()
+                            if lane == 0:
+                                ptx.fence_proxy_async_global()
+                                bar = full0 + st * 8
+                                ptx.mbar_arrive_expect_tx(bar, Int32(self.g.img_kb_tx))
+                                src = img_addr + Int64(slot) * self.g.img_bytes
+                                ptx.bulk_g2s(
+                                    sb + st * self.g.b_stage_bytes,
+                                    src + kb * self.g.b_stage_bytes,
+                                    Int32(self.g.b_stage_bytes),
+                                    bar,
+                                )
+                                ptx.bulk_g2s(
+                                    ssfb + st * self.g.sfb_stage,
+                                    src + self.g.img_b_bytes + kb * self.g.sfb_stage,
+                                    Int32(self.g.sfb_stage),
+                                    bar,
+                                )
+                            step = step + 1
+                            kb = kb + 1
+            p = p + grid
+
     # ------------------------------------------------------------------
     @cute.jit
     def _fetch_images(
@@ -1406,6 +1881,8 @@ class PersistentExpertsKernel:
         img_addr,
         epoch,
         cta,
+        sched_cta,
+        my_die,
         grid,
         num_slots,
         n_early,
@@ -1431,9 +1908,9 @@ class PersistentExpertsKernel:
         full0 = Int32((b_mbar + IMG_FULL_BAR).toint())
         kb_base = half * (FC2_KB // 2)
         j2 = Int32(0)
-        p = cta
+        p = sched_cta
         while p < total:
-            is_fc2, slot, mt = self._decode(p, num_slots, n_early)
+            is_fc2, slot, mt = self._decode(p, num_slots, n_early, my_die)
             if is_fc2 != 0:
                 buf = j2 % IMG_BUFS
                 use = j2 // IMG_BUFS
@@ -1502,6 +1979,8 @@ class PersistentExpertsKernel:
         img_addr,
         epoch,
         cta,
+        sched_cta,
+        my_die,
         grid,
         num_slots,
         n_early,
@@ -1546,9 +2025,9 @@ class PersistentExpertsKernel:
             dst_off.append(off)
             is_sf.append(sf)
         j2 = Int32(0)
-        p = cta
+        p = sched_cta
         while p < total:
-            is_fc2, slot, mt = self._decode(p, num_slots, n_early)
+            is_fc2, slot, mt = self._decode(p, num_slots, n_early, my_die)
             if is_fc2 != 0:
                 buf = j2 % IMG_BUFS
                 use = j2 // IMG_BUFS
@@ -1627,6 +2106,8 @@ class PersistentExpertsKernel:
         img_addr,
         epoch,
         cta,
+        sched_cta,
+        my_die,
         grid,
         num_slots,
         n_early,
@@ -1634,14 +2115,16 @@ class PersistentExpertsKernel:
         trace_addr,
     ):
         hst = Int32(storage.hstage.data_ptr().toint())
+        slot_tok_base = Int32(storage.slot_tok.data_ptr().toint())
+        slot_k_base = Int32(storage.slot_k.data_ptr().toint())
         # per-slot scalars, loaded once per launch, long before the first
-        # accumulator is ready: [alpha1 | scale_c | alpha2] x MAX_SLOTS
-        s_scal = storage.slot_scalars.get_tensor(cute.make_layout(3 * MAX_SLOTS))
+        # accumulator is ready: [alpha1 | scale_c | alpha2] x self.max_slots
+        s_scal = storage.slot_scalars.get_tensor(cute.make_layout(3 * self.max_slots))
         if tidx < num_slots:
             e_t = s_slot_expert[tidx]
             s_scal[tidx] = ptx.ld_nc_f32(alpha1_addr + e_t * 4)
-            s_scal[MAX_SLOTS + tidx] = ptx.ld_nc_f32(scale_c_addr + e_t * 4)
-            s_scal[2 * MAX_SLOTS + tidx] = ptx.ld_nc_f32(alpha2_addr + e_t * 4)
+            s_scal[self.max_slots + tidx] = ptx.ld_nc_f32(scale_c_addr + e_t * 4)
+            s_scal[2 * self.max_slots + tidx] = ptx.ld_nc_f32(alpha2_addr + e_t * 4)
         ptx.bar_sync(BAR_EPI, 32 * EPI_WARPS)
         acc_tmem_ptr = cute.arch.retrieve_tmem_ptr(
             Float32, alignment=16, ptr_to_buffer_holding_addr=storage.tmem_holding
@@ -1657,14 +2140,14 @@ class PersistentExpertsKernel:
         # FC2: physical row 32 w + lane of a tile holds hidden index
         # 32 w + 4 (lane % 8) + lane // 8 (TRTLLM-gen's 32-row shuffle).
         hid_in_tile = warp_idx * 32 + (lane % 8) * 4 + lane // 8
-        p = cta
+        p = sched_cta
         while p < total:
-            is_fc2, slot, mt = self._decode(p, num_slots, n_early)
+            is_fc2, slot, mt = self._decode(p, num_slots, n_early, my_die)
             mask = s_slot_mask[slot]
             acc_pipe.consumer_wait(acc_state)
             if cutlass.const_expr(self.trace != 0):
                 if (tidx == 0) & (is_fc2 == 0):
-                    jt = (p - cta) // grid
+                    jt = (p - sched_cta) // grid
                     if jt < TR_MAX_TILES:
                         self._stamp(trace_addr, cta, TR_EPI0 + 3 * jt)
             taddr = (
@@ -1682,23 +2165,35 @@ class PersistentExpertsKernel:
             acc_state.advance()
             if is_fc2 != 0:
                 # TRTLLM-gen's FC2 epilogue: FMUL2 (IEEE) then cvt.rn.satfinite.bf16
-                a2 = s_scal[2 * MAX_SLOTS + slot]
+                a2 = s_scal[2 * self.max_slots + slot]
                 col = mt * 128 + hid_in_tile
-                for n in cutlass.range_constexpr(self.ntok):
-                    if ((mask >> Uint32(n)) & Uint32(1)) != Uint32(0):
-                        row = n * TOP_K + s_slot_k[slot * self.ntok + n]
-                        ptx.st_u16(
-                            rows_addr + (Int64(row) * HIDDEN + col) * 2,
-                            ptx.bf16_bits(ptx.mul_rn(v[n], a2)),
-                        )
+                if cutlass.const_expr(self.compact != 0):
+                    cnt = Int32(mask)
+                    for n in cutlass.range_constexpr(self.ntok):
+                        if n < cnt:
+                            tok = Int32(ptx.lds_u8(slot_tok_base + slot * 16 + n))
+                            ks = Int32(ptx.lds_u8(slot_k_base + slot * 16 + n))
+                            row = tok * TOP_K + ks
+                            ptx.st_u16(
+                                rows_addr + (Int64(row) * HIDDEN + col) * 2,
+                                ptx.bf16_bits(ptx.mul_rn(v[n], a2)),
+                            )
+                else:
+                    for n in cutlass.range_constexpr(self.ntok):
+                        if ((mask >> Uint32(n)) & Uint32(1)) != Uint32(0):
+                            row = n * TOP_K + s_slot_k[slot * self.ntok + n]
+                            ptx.st_u16(
+                                rows_addr + (Int64(row) * HIDDEN + col) * 2,
+                                ptx.bf16_bits(ptx.mul_rn(v[n], a2)),
+                            )
             else:
                 s_gate = s_scal[slot]
-                s_c = s_scal[MAX_SLOTS + slot]
+                s_c = s_scal[self.max_slots + slot]
                 self._swiglu_quant_to_stage(v, warp_idx, lane, mask, s_gate, s_c, num_tokens, hst)
                 ptx.bar_sync(BAR_EPI, 32 * EPI_WARPS)
                 if cutlass.const_expr(self.trace != 0):
                     if tidx == 0:
-                        jt = (p - cta) // grid
+                        jt = (p - sched_cta) // grid
                         if jt < TR_MAX_TILES:
                             self._stamp(trace_addr, cta, TR_EPI0 + 3 * jt + 1)
                 if cutlass.const_expr(self.delay & DELAY_PRODUCER):
@@ -1734,7 +2229,7 @@ class PersistentExpertsKernel:
                     ptx.bar_sync(BAR_EPI, 32 * EPI_WARPS)
                     if cutlass.const_expr(self.trace != 0):
                         if tidx == 0:
-                            jt = (p - cta) // grid
+                            jt = (p - sched_cta) // grid
                             if jt < TR_MAX_TILES:
                                 self._stamp(trace_addr, cta, TR_EPI0 + 3 * jt + 2)
                 else:
@@ -1765,7 +2260,7 @@ class PersistentExpertsKernel:
                     ptx.bar_sync(BAR_EPI, 32 * EPI_WARPS)
                     if tidx == 0:
                         if cutlass.const_expr(self.trace != 0):
-                            jt = (p - cta) // grid
+                            jt = (p - sched_cta) // grid
                             if jt < TR_MAX_TILES:
                                 self._stamp(trace_addr, cta, TR_EPI0 + 3 * jt + 2)
                         if cutlass.const_expr(self.publish == 0):
@@ -1775,7 +2270,7 @@ class PersistentExpertsKernel:
                             ptx.st_release_gpu_u32(flag_addr + (slot * FC1_MT + mt) * 4, epoch)
             if cutlass.const_expr(self.trace != 0):
                 if tidx == 0:
-                    self._tile_stamp(trace_addr, cta, (p - cta) // grid, 3)
+                    self._tile_stamp(trace_addr, cta, (p - sched_cta) // grid, 3)
             p = p + grid
 
     @cute.jit
@@ -1818,23 +2313,50 @@ class PersistentExpertsKernel:
         rcp6 = Float32(RCP6_F32)
         for p in cutlass.range_constexpr(self.ntok // 2):
             n0 = 2 * p
-            g0 = cute.arch.shuffle_sync_down(v[n0], 8)
-            g1 = cute.arch.shuffle_sync_down(v[n0 + 1], 8)
-            x = ptx.mul_rn_x2(g0, g1, t_neg, t_neg)
-            d = ptx.add_rn_x2(ptx.ex2_approx(x[0]), ptx.ex2_approx(x[1]), one, one)
-            gs = ptx.mul_rn_x2(g0, g1, ptx.rcp_approx_ftz(d[0]), ptx.rcp_approx_ftz(d[1]))
-            u = ptx.fma_rn_zero_x2(v[n0], v[n0 + 1], s_gate, s_gate)
-            hh = ptx.mul_rn_x2(u[0], u[1], gs[0], gs[1])
-            h0 = Float32(0.0)
-            h1 = Float32(0.0)
-            if is_up:
-                h0 = hh[0]
-                h1 = hh[1]
-            # (amax|h|) * sC == max(|h| * sC): rounding is monotone and sC > 0
-            a = ptx.mul_rn_x2(self._block_amax(h0), self._block_amax(h1), s_c, s_c)
-            q = ptx.mul_rn_x2(a[0], a[1], rcp6, rcp6)
-            self._quant_store(h0, q[0], s_c, n0, mask, num_tokens, warp_idx, lane, hst)
-            self._quant_store(h1, q[1], s_c, n0 + 1, mask, num_tokens, warp_idx, lane, hst)
+            if cutlass.const_expr(self.compact != 0):
+                cnt = Int32(mask)
+                if n0 < cnt:
+                    g0 = cute.arch.shuffle_sync_down(v[n0], 8)
+                    g1 = cute.arch.shuffle_sync_down(v[n0 + 1], 8)
+                    x = ptx.mul_rn_x2(g0, g1, t_neg, t_neg)
+                    d = ptx.add_rn_x2(ptx.ex2_approx(x[0]), ptx.ex2_approx(x[1]), one, one)
+                    gs = ptx.mul_rn_x2(g0, g1, ptx.rcp_approx_ftz(d[0]), ptx.rcp_approx_ftz(d[1]))
+                    u = ptx.fma_rn_zero_x2(v[n0], v[n0 + 1], s_gate, s_gate)
+                    hh = ptx.mul_rn_x2(u[0], u[1], gs[0], gs[1])
+                    h0 = Float32(0.0)
+                    h1 = Float32(0.0)
+                    if is_up:
+                        h0 = hh[0]
+                        h1 = hh[1]
+                    a = ptx.mul_rn_x2(self._block_amax(h0), self._block_amax(h1), s_c, s_c)
+                    q = ptx.mul_rn_x2(a[0], a[1], rcp6, rcp6)
+                    self._quant_store(h0, q[0], s_c, n0, mask, cnt, warp_idx, lane, hst)
+                    self._quant_store(h1, q[1], s_c, n0 + 1, mask, cnt, warp_idx, lane, hst)
+                else:
+                    if lane < 8:
+                        ptx.sts_u8(hst + n0 * 32 + warp_idx * 8 + lane, Uint32(0))
+                        ptx.sts_u8(hst + (n0 + 1) * 32 + warp_idx * 8 + lane, Uint32(0))
+                    if lane == 0:
+                        ptx.sts_u8(hst + self.g.hstage_sf + n0 * 4 + warp_idx, Uint32(0))
+                        ptx.sts_u8(hst + self.g.hstage_sf + (n0 + 1) * 4 + warp_idx, Uint32(0))
+            else:
+                g0 = cute.arch.shuffle_sync_down(v[n0], 8)
+                g1 = cute.arch.shuffle_sync_down(v[n0 + 1], 8)
+                x = ptx.mul_rn_x2(g0, g1, t_neg, t_neg)
+                d = ptx.add_rn_x2(ptx.ex2_approx(x[0]), ptx.ex2_approx(x[1]), one, one)
+                gs = ptx.mul_rn_x2(g0, g1, ptx.rcp_approx_ftz(d[0]), ptx.rcp_approx_ftz(d[1]))
+                u = ptx.fma_rn_zero_x2(v[n0], v[n0 + 1], s_gate, s_gate)
+                hh = ptx.mul_rn_x2(u[0], u[1], gs[0], gs[1])
+                h0 = Float32(0.0)
+                h1 = Float32(0.0)
+                if is_up:
+                    h0 = hh[0]
+                    h1 = hh[1]
+                # (amax|h|) * sC == max(|h| * sC): rounding is monotone and sC > 0
+                a = ptx.mul_rn_x2(self._block_amax(h0), self._block_amax(h1), s_c, s_c)
+                q = ptx.mul_rn_x2(a[0], a[1], rcp6, rcp6)
+                self._quant_store(h0, q[0], s_c, n0, mask, num_tokens, warp_idx, lane, hst)
+                self._quant_store(h1, q[1], s_c, n0 + 1, mask, num_tokens, warp_idx, lane, hst)
 
     @cute.jit
     def _block_amax(self, h):
@@ -1858,7 +2380,10 @@ class PersistentExpertsKernel:
         partner = cute.arch.shuffle_sync_down(h, 16)
         c = ptx.mul_rn_x2(ptx.mul_ftz(h, osc), ptx.mul_ftz(partner, osc), s_c, s_c)
         byte = ptx.cvt_e2m1x2(c[0], c[1])
-        routed = (((mask >> Uint32(n)) & Uint32(1)) != Uint32(0)) & (n < num_tokens)
+        if cutlass.const_expr(self.compact != 0):
+            routed = n < num_tokens
+        else:
+            routed = (((mask >> Uint32(n)) & Uint32(1)) != Uint32(0)) & (n < num_tokens)
         if not routed:
             byte = Uint32(0)
             sf = Uint32(0)

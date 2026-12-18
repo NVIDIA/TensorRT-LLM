@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fabric inbox for the column-sharded pool/unpool projections at TP4 or TP8, and its PTX.
+"""Fabric inbox for the column-sharded pool/unpool projections at TP4, TP8 or TP16, and its PTX.
 
 The sharded projections compute ``N/world`` output columns per rank and need every
 rank's slice before the next op. The built-in path gathers them with a
@@ -44,8 +44,13 @@ from tensorrt_llm._mnnvl_utils import MnnvlMemory
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm.mapping import Mapping
 
-#: Rank counts the inbox connects: the attention TP group of tep4 (one tray) or tep8
-#: (two trays). An inbox's own count is ``ProjectionInbox.world``.
+#: Rank counts the inbox connects: the attention TP group of tep4 (one tray), tep8
+#: (two trays) or tep16 (four trays). An inbox's own count is ``ProjectionInbox.world``.
+INBOX_WORLDS = (4, 8, 16)
+#: The rank counts the fused pool consumers that import this name (``pool_gather_fp4quant``,
+#: ``pool_gather_route``) are written for: their thread maps give each rank whole vectors of a
+#: row at 4 and 8 ranks only. The unpool consumers take every ``INBOX_WORLDS`` count
+#: (``unpool_gather_boundary.UNPOOL_WORLDS``).
 WORLDS = (4, 8)
 #: Widths of the two sharded projections' outputs: the pool (8192 -> 4096) and
 #: the unpool (4096 -> 8192).
@@ -94,11 +99,12 @@ def row_words_of(width: int, world: int) -> int:
 
 
 class ProjectionInbox:
-    """The receive slots of one sharded-projection site on every rank of a TP4 or TP8 group.
+    """The receive slots of one sharded-projection site on every rank of a TP4, TP8 or TP16 group.
 
     ``row_words`` is the number of 32-bit payload words one rank contributes per
     row: half its local column count (``row_words_of``: at TP8 512 for the
-    unpool's 1024 local columns and 256 for the pool's 512, at TP4 1024 and 512).
+    unpool's 1024 local columns and 256 for the pool's 512, at TP4 1024 and 512,
+    at TP16 256 and 128).
     Construction is collective over the TP group.
 
     ``max_rows`` is the most rows one call may carry: ``MAX_ROWS`` (8), or
@@ -115,8 +121,12 @@ class ProjectionInbox:
     """
 
     def __init__(self, mapping: Mapping, row_words: int, max_rows: int = MAX_ROWS) -> None:
-        if mapping.tp_size not in WORLDS or mapping.enable_attention_dp or mapping.cp_size != 1:
-            raise ValueError("ProjectionInbox needs TP4 or TP8 without attention DP or CP")
+        if (
+            mapping.tp_size not in INBOX_WORLDS
+            or mapping.enable_attention_dp
+            or mapping.cp_size != 1
+        ):
+            raise ValueError("ProjectionInbox needs TP4, TP8 or TP16 without attention DP or CP")
         world = mapping.tp_size
         if max_rows not in ROW_CAPACITIES:
             # Wide pool inbox: a wide inbox at TP8 too (wide_prologue's pool route inbox); the fused unpool

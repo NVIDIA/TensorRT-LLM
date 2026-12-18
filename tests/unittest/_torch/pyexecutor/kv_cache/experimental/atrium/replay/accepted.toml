@@ -1,0 +1,5 @@
+# Message-replay differences this commit makes by design (tests/replay/replay_check.py, "Differences by design"):
+#
+#   difference = []
+
+difference = []

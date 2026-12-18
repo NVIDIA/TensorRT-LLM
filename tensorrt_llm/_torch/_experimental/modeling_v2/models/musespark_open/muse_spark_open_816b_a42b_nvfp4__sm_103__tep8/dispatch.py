@@ -527,6 +527,12 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "the NVFP4 experts of 4096..8192-row calls on the Rubin CuTe DSL GEMMs",
         "load",
     ),
+    FastPath(
+        "draft_head_sampled",
+        "sampled drafts (rejection sampling) on the draft head's lattice, walked in one launch",
+        "draft",
+        ("draft_head",),
+    ),
 )
 
 #: The name of every fast path.
@@ -551,6 +557,7 @@ LEVER_NAMES: FrozenSet[str] = frozenset(
         "head_sampler_coop_fold",
         "head_multimem_gather",
         "prefill_cutedsl_experts",
+        "draft_head_sampled",
     }
 )
 #: The fast paths a composition is built from; a composition lists its levers explicitly.
@@ -621,6 +628,8 @@ class Topology:
 ONE_TRAY_OF_4 = Topology("one node of 4 in one NVLink domain", 1)
 #: The TP group over two nodes of four GPUs in one NVLink domain.
 TWO_TRAYS_OF_4 = Topology("two nodes of 4 in one NVLink domain", 2)
+#: TPGEN: the TP group over four nodes of four GPUs in one NVLink domain (TP16).
+FOUR_TRAYS_OF_4 = Topology("four nodes of 4 in one NVLink domain", 4)
 
 
 #: What a composition is keyed by: the GPU architecture as an SM number
@@ -983,6 +992,13 @@ def _mnnvl_bf16_all_reduce(text_model, model_config) -> bool:
 
 def _fabric_finalize(text_model, model_config) -> bool:
     workspace = getattr(text_model, "_finalize_ar_workspace", None)
+    mapping = getattr(model_config, "mapping", None)
+    if workspace is None and int(getattr(mapping, "tp_size", 0) or 0) == 16:
+        # TPGEN: at TP16 the built-in builds no fused finalize workspace; finalize_transport's install builds a
+        # standalone one (kernels/finalize_transport/transport.py), which holds when nothing refuses it.
+        from .kernels.finalize_transport import transport as _finalize_transport
+
+        return _finalize_transport.standalone_refusal(text_model) is None
     return workspace is not None and all(
         getattr(layer.feed_forward, "_finalize_ar_workspace", None) is workspace
         for layer in text_model.layers
@@ -1190,7 +1206,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition(
         "ninja and nvcc for the head sampler's build (torch.utils.cpp_extension)",
         _head_sampler_toolchain,
-        ("split_sampler",),
+        ("split_sampler", "draft_head_sampled"),
     ),
 )
 

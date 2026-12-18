@@ -22,11 +22,39 @@ keeps the clamped index as the next predecessor. Tokens, distributions and
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
+
+#: ``MUSESPARK_OPEN_DRAFT_PATH_SAMPLE_BLOCK``: the walk's threads per request. Unset or 0: the shipped
+#: sampler's block of the call (1024 up to 128 requests, else 512). 256: a 256-thread CTA per request,
+#: the same bits (``_head_sampler/head_sampler.cu``: the top_k-wide row's elements sit on the first
+#: threads at any block that holds them, the other threads carry the reductions' identities, and the
+#: threshold search's 256 buckets need 256 threads), fewer warps at each of the walk's block barriers.
+#: 512 / 1024: that shipped block at every row count. 32: one warp walks each neutral request (no top-k below
+#: top_k, no top-p, no min-p) with the request's scores staged in shared memory, the same bits (warp 0 runs the
+#: block's reduce and scan on the lanes that hold the row; ``draftPathSampleWarpKernel``); any other request
+#: runs the 256-thread body. 16: every (position, predecessor) row of a neutral request evaluated at once (the
+#: same statements on 4-lane groups) and the Philox draws up front, then a one-thread walk of that table
+#: (``draftPathSampleTableKernel``); the same bits.
+BLOCK_ENV = "MUSESPARK_OPEN_DRAFT_PATH_SAMPLE_BLOCK"
+BLOCKS = (0, 16, 32, 256, 512, 1024)
+
+
+def configured_block() -> int:
+    """``BLOCK_ENV`` as an int of ``BLOCKS`` (0 when unset).
+
+    Raises:
+        ValueError: for any other value.
+    """
+    raw = os.environ.get(BLOCK_ENV, "").strip()
+    block = int(raw) if raw else 0
+    if block not in BLOCKS:
+        raise ValueError(f"{BLOCK_ENV} must be one of {BLOCKS}, got {raw!r}")
+    return block
 
 
 class DraftPathSample(OpWrapper):
@@ -83,6 +111,7 @@ class DraftPathSample(OpWrapper):
         slot_span: int,
         draft_probs: Optional[torch.Tensor] = None,
         slots: Optional[torch.Tensor] = None,
+        block: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         tokens, probs = torch.ops.musespark_open_sm107_head_sampler.draft_path_sample(
             edges,
@@ -98,6 +127,7 @@ class DraftPathSample(OpWrapper):
             slot_span,
             draft_probs,
             slots,
+            block,
         )
         return tokens, probs.transpose(0, 1)
 
@@ -116,6 +146,7 @@ class DraftPathSample(OpWrapper):
         slot_span: int,
         draft_probs: Optional[torch.Tensor] = None,
         slots: Optional[torch.Tensor] = None,
+        block: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The built-in sampled walk and its ``draft_probs`` scatter, without the zeroing.
 
@@ -157,6 +188,7 @@ class DraftPathSample(OpWrapper):
         slot_span: int,
         draft_probs: Optional[torch.Tensor] = None,
         slots: Optional[torch.Tensor] = None,
+        block: int = 0,
     ) -> None:
         if unary.dim() != 3 or unary.dtype != torch.float32 or not unary.is_contiguous():
             raise ValueError("unary must be contiguous fp32 [B, K, top_k]")
@@ -171,6 +203,8 @@ class DraftPathSample(OpWrapper):
             raise ValueError("candidate_ids must be contiguous")
         if (draft_probs is None) != (slots is None):
             raise ValueError("draft_probs and slots go together")
+        if block not in BLOCKS:
+            raise ValueError(f"block must be one of {BLOCKS}, got {block}")
         if draft_probs is not None and (
             draft_probs.dim() != 3
             or draft_probs.stride(-1) != 1

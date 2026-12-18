@@ -55,6 +55,8 @@ rest of the built-in prepare runs in its original order.
 from __future__ import annotations
 
 import math
+import os
+import time
 from collections import Counter
 from typing import Any, Optional
 
@@ -66,6 +68,116 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
 from .ops.runtime import step_commit as _sc
+from .sm107_defaults import env as _sm107_env
+
+#: ``MUSESPARK_OPEN_STAGING_WITH_DRAFT_KV=1``: stage steps whose attention metadata carries a draft KV cache manager
+#: (the paged drafter context arena of a TRTLLM drafter backend) instead of declining them. The stager records the
+#: target's writes as on any step; the draft manager's block-offset copy, which writes only its own table, stays native.
+#: Unset: such steps keep the built-in prepare.
+_STAGE_WITH_DRAFT_KV = _sm107_env("MUSESPARK_OPEN_STAGING_WITH_DRAFT_KV", "") == "1"
+#: ``MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS=1``: stage the block-table copy of a manager with attention-op tables
+#: (``_attention_op_pool_groups``: per-group SWA / full tables) as step_commit OPBLOCKS descriptors instead of declining
+#: it to the native snapshot + convert launch. The readable columns get the native words. Unset: unchanged.
+_STAGE_OP_POOL_BLOCKS = _sm107_env("MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS", "") == "1"
+#: A/B aid: ``MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS_AB_PERIOD_S=<P>`` stages op-pool block tables only in
+#: even P-second wall-clock windows (the same windows on every rank); odd windows decline them as without the switch.
+_OP_POOL_AB_PERIOD = float(_sm107_env("MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS_AB_PERIOD_S", "") or 0)
+_OP_POOL_OFF_FILE = _sm107_env("MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS_OFF_FILE", "") or ""
+_OP_POOL_OFF = [False, 0]
+
+
+_OP_POOL_CHECK = [
+    int(_sm107_env("MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS_CHECK", "") or 0),
+    0,
+    0,
+]  # left, steps, bad
+_OPB_PENDING = [None]
+
+
+def _opb_remember(stager, dst, groups, rows, pages, cols) -> None:
+    """_CHECK: keep this step's expected readable words (the native transform of the snapshot rows)."""
+    if _OP_POOL_CHECK[0] <= 0:
+        return
+    exp = []
+    for t, g in enumerate(groups):
+        for seq, row in enumerate(rows):
+            base = np.array(pages[g.pool_id, row, 0, :cols], dtype=np.int32)
+            for lane, off in ((0, 0), (1, int(g.kv_offset))):
+                exp.append(
+                    (
+                        t,
+                        seq,
+                        lane,
+                        np.where(base == _BAD_PAGE, _BAD_PAGE, base * int(g.scale) + off).astype(
+                            np.int32
+                        ),
+                    )
+                )
+    _OPB_PENDING[0] = (
+        dst,
+        cols,
+        exp,
+        stager.counts["prepare staged"],
+        stager.counts["prepare aborted"],
+    )
+
+
+def _opb_verify(stager) -> None:
+    """_CHECK: compare the previous staged step's tables (its launch has run: the stager reset waited for it)."""
+    pend = _OPB_PENDING[0]  # module-level: the stager object is per step, its counts are shared
+    if pend is None or _OP_POOL_CHECK[0] <= 0:
+        return
+    dst, cols, exp, staged0, aborted0 = pend
+    if stager.counts["prepare staged"] == staged0 and stager.counts["prepare aborted"] == aborted0:
+        return  # another manager's call in the same step: the recorded step has not launched yet
+    _OPB_PENDING[0] = None
+    if (
+        stager.counts["prepare staged"] != staged0 + 1
+        or stager.counts["prepare aborted"] != aborted0
+    ):
+        return  # that step was discarded, or steps passed without a check: nothing to compare
+    torch.cuda.synchronize()
+    got = dst[:, :, :, :cols].cpu().numpy()
+    bad = sum(int((got[t, seq, lane] != e).sum()) for t, seq, lane, e in exp)
+    _OP_POOL_CHECK[0] -= 1
+    _OP_POOL_CHECK[1] += 1
+    _OP_POOL_CHECK[2] += bad
+    if bad or _OP_POOL_CHECK[0] == 0:
+        logger.info(
+            f"[musespark_open] opb check: {_OP_POOL_CHECK[1]} staged steps compared, "
+            f"{_OP_POOL_CHECK[2]} mismatching words" + (f" (this step {bad})" if bad else "")
+        )
+
+
+_OP_POOL_NATIVE = _sm107_env("MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE", "") == "1"
+
+
+def _ab_on() -> bool:
+    """The A/B aids: off while _OFF_FILE exists (checked every 256 calls) and in the odd windows of _AB_PERIOD_S."""
+    if _OP_POOL_OFF_FILE:
+        _OP_POOL_OFF[1] += 1
+        if _OP_POOL_OFF[1] % 256 == 1:
+            _OP_POOL_OFF[0] = os.path.exists(_OP_POOL_OFF_FILE)
+        if _OP_POOL_OFF[0]:
+            return False
+    return _OP_POOL_AB_PERIOD <= 0 or int(time.time() // _OP_POOL_AB_PERIOD) % 2 == 0
+
+
+def _op_pool_native() -> bool:
+    """MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE=1: an op-pool block-table write declines alone (native copy) instead of
+    declining the whole window; subject to the same A/B aids."""
+    return _OP_POOL_NATIVE and _ab_on()
+
+
+def _stage_op_pool_blocks() -> bool:
+    """``_STAGE_OP_POOL_BLOCKS``, subject to the A/B aids."""
+    if not _STAGE_OP_POOL_BLOCKS:
+        return False
+    return _ab_on()
+
+
+#: The host tables' unallocated page index (``tensorrt_llm.runtime.kv_cache_manager_v2.BAD_PAGE_INDEX``).
+_BAD_PAGE = -1
 
 #: Store slot count (one per request: the sampler's ``max_batch_size``) above
 #: which the sample-store launch declines. A step records 3 descriptors per
@@ -444,10 +556,32 @@ class _PrepareStager:
             True if the copy is recorded; False if it is declined (the caller
             copies), which it is after an earlier decline.
         """
+        _opb_verify(
+            self
+        )  # _CHECK: the previous step's staged tables are still in dst (nothing else wrote them)
         if self._after_decline():
             self._forget_blocks()
             return False
         host = getattr(manager, "host_kv_cache_block_offsets", None)
+        if (
+            _stage_op_pool_blocks()
+            and getattr(manager, "_attention_op_pool_groups", None) is not None
+        ):
+            return self._op_pool_block_offsets(
+                manager, host, dst, request_ids, beam_width, num_contexts, num_seqs
+            )
+        if _op_pool_native() and getattr(manager, "_attention_op_pool_groups", None) is not None:
+            # The manager's native op-pool copy writes only this table and reads nothing the window
+            # records, so decline this write alone: the step's other writes keep their one staged launch.
+            self._forget_blocks()
+            self.counts["block offsets native (op pool), window kept"] += 1
+            if self.counts["block offsets native (op pool), window kept"] in (1, 1000, 100000):
+                logger.info(
+                    f"[musespark_open] op-pool block offsets native, window kept: "
+                    f"{self.counts['block offsets native (op pool), window kept']} steps; "
+                    f"counts {dict(self.counts)}"
+                )
+            return False
         if (
             host is None
             or getattr(manager, "sparse_metadata_batch", None) is not None
@@ -539,6 +673,78 @@ class _PrepareStager:
     def _forget_blocks(self) -> None:
         if self.blocks_memo is not None:
             self.blocks_memo.forget()
+
+    def _op_pool_block_offsets(
+        self,
+        manager: Any,
+        host: Optional[torch.Tensor],
+        dst: torch.Tensor,
+        request_ids: list[int],
+        beam_width: int,
+        num_contexts: int,
+        num_seqs: int,
+    ) -> bool:
+        """``KVCacheManagerV2._copy_batch_block_offsets_by_op_pool`` over the readable columns only.
+
+        Table ``t`` (group ``g``) lane ``l`` of sequence ``s`` is ``bad if base == bad else base * g.scale + o_l``
+        (``o_0 = 0``, ``o_1 = g.kv_offset``) with ``base`` the request's host page-index row of ``g.pool_id``; the rows
+        are snapshot into the staging data area at record time, as the native path snapshots them before its async copy
+        (the host table changes for the next step before the launch runs). Columns past ``block_offsets``'s readable
+        bound keep their previous words: no kernel reads them.
+        """
+        groups = manager._attention_op_pool_groups
+        if (
+            host is None
+            or getattr(manager, "sparse_metadata_batch", None) is not None
+            or getattr(manager, "_use_per_layer_page_tables", True)
+            or not dst.is_cuda
+            or dst.dtype != torch.int32
+            or host.dtype != torch.int32
+            or not dst.is_contiguous()
+            or not host.is_contiguous()
+            or dst.dim() != 4
+            or host.dim() != 4
+            or dst.shape[0] < len(groups)
+            or dst.shape[2] != 2
+            or dst.shape[3] != host.shape[3]
+            or num_seqs > dst.shape[1]
+            or beam_width > getattr(manager, "max_copy_beam_width", 0)
+        ):
+            return self._decline_blocks("block offsets: layout or manager mode")
+        tokens_per_block = int(manager.tokens_per_block)
+        num_blocks = host.shape[3]
+        cols = 0
+        for rid in request_ids:
+            kv_cache = manager.kv_cache_map.get(rid)
+            if kv_cache is None:
+                return self._decline_blocks("block offsets: request without a KV cache")
+            cols = max(cols, math.ceil(int(kv_cache.capacity) / tokens_per_block) + 1)
+        cols = min(cols, num_blocks)
+        copy_idx = manager.index_mapper.get_copy_index(request_ids, num_contexts, beam_width, False)
+        rows = copy_idx.tolist()
+        if len(rows) != num_seqs:
+            return self._decline_blocks("block offsets: copy index length")
+        lanes = 2 * len(groups) * num_seqs
+        if not self.staging.room(lanes, lanes * cols * 4, lanes):
+            return self._decline_blocks("staging block full")
+        pages = host.numpy()
+        seq_words = 2 * num_blocks
+        for t, g in enumerate(groups):
+            for seq, row in enumerate(rows):
+                base = pages[g.pool_id, row, 0, :cols]
+                k = _addr(dst, (t * dst.shape[1] + seq) * seq_words)
+                self.staging.op_blocks(self._dst(k, cols * 4), base, int(g.scale), 0, _BAD_PAGE)
+                self.staging.op_blocks(
+                    self._dst(k + num_blocks * 4, cols * 4),
+                    base,
+                    int(g.scale),
+                    int(g.kv_offset),
+                    _BAD_PAGE,
+                )
+        self.block_cols = cols
+        self.block_seqs = num_seqs
+        _opb_remember(self, dst, groups, rows, pages, cols)
+        return True
 
     def _decline_blocks(self, reason: str) -> bool:
         """Decline the block-offset copy: the caller's native copy rewrites the table, so the memo resets."""
@@ -705,7 +911,8 @@ class StepInputStaging:
                 "attention metadata type",
             ),
             (
-                getattr(attn_metadata, "draft_kv_cache_manager", None) is not None,
+                getattr(attn_metadata, "draft_kv_cache_manager", None) is not None
+                and not _STAGE_WITH_DRAFT_KV,
                 "draft KV cache manager",
             ),
             (runner.guided_decoder is not None, "guided decoding"),

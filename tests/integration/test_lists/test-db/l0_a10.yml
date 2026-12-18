@@ -217,13 +217,16 @@ l0_a10:
   - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v2-host_offloading]
   - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v2-beam_search]
   - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v2-attention_dp]
-  - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v1]
-  - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v2]
+  - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v1-switch_off]
+  - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v1-switch_on_unchunked]
+  - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v2-switch_off]
+  - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v2-switch_on_unchunked]
   - llmapi/test_llm_api_connector.py::test_connector_spec_dec_is_rejected_on_v2_only[kv_cache_manager_v1]
   - llmapi/test_llm_api_connector.py::test_connector_spec_dec_is_rejected_on_v2_only[kv_cache_manager_v2]
   - llmapi/test_llm_api_connector.py::test_connector_max_utilization_is_rejected_on_v1_only[kv_cache_manager_v1]
   - llmapi/test_llm_api_connector.py::test_connector_max_utilization_is_rejected_on_v1_only[kv_cache_manager_v2]
   - llmapi/test_llm_api_connector.py::test_connector_e2e_persistent_cache[kv_cache_manager_v2]
+  - llmapi/test_llm_api_connector.py::test_connector_e2e_persistent_cache_block_reuse_off_chunked_prefill
   - llmapi/test_llm_api_connector.py::test_connector_reservations_hold_source_without_transmission
   - llmapi/test_llm_api_connector.py::test_connector_cancel_drains_real_prefix_load[alone-True]
   - llmapi/test_llm_api_connector.py::test_connector_cancel_drains_real_prefix_load[alone-False]

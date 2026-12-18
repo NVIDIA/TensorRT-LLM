@@ -679,6 +679,19 @@ def pre_expert_norm_amax(norm_weight: torch.Tensor, hidden_size: int) -> float:
     return float(hidden_size**0.5 * gain.abs().max().item())
 
 
+#: The checkpoint suffixes of a decoder layer's feed-forward half (``load_layer(part="ffn")``):
+#: the MoE, the post-FFN norm and the FFN-side gated residual. Every other key of the layer
+#: belongs to its attention half.
+_FFN_HALF_SUFFIXES = ("feed_forward.", "post_ffn_norm.", "add_ffn.")
+
+
+def layer_key_half(key: str, layer_idx: int) -> str:
+    """``"ffn"`` or ``"attention"``: the half of decoder layer ``layer_idx`` a checkpoint key
+    of that layer belongs to (``load_layer``'s ``part``)."""
+    rest = key[len(f"model.layers.{layer_idx}.") :]
+    return "ffn" if rest.startswith(_FFN_HALF_SUFFIXES) else "attention"
+
+
 def load_layer(
     model,
     layer,
@@ -686,11 +699,26 @@ def load_layer(
     weights,
     accounting: WeightAccounting,
     open_format: bool = False,
+    part: str = "all",
+) -> None:
+    """Load decoder layer ``layer_idx``: ``part`` ``"all"`` (the default), or only its
+    ``"attention"`` half (the pre-QKV norm, the attention, the attention-side gated residual
+    and the pre-FFN norm) or its ``"ffn"`` half (the post-FFN norm, the FFN-side gated
+    residual and the MoE), for a pipeline stage that runs one half of the layer."""
+    if part not in ("all", "attention", "ffn"):
+        raise ValueError(f"load_layer part {part!r} is not all, attention or ffn")
+    if part != "ffn":
+        _load_layer_attention_half(model, layer, layer_idx, weights, accounting, open_format)
+    if part != "attention":
+        _load_layer_ffn_half(model, layer, layer_idx, weights, accounting)
+
+
+def _load_layer_attention_half(
+    model, layer, layer_idx: int, weights, accounting: WeightAccounting, open_format: bool
 ) -> None:
     config = model.config
     prefix = f"model.layers.{layer_idx}"
     attn_prefix = f"{prefix}.self_attn"
-    ffn_prefix = f"{prefix}.feed_forward"
 
     _copy_param(
         layer.pre_qkv_proj_norm.weight,
@@ -725,11 +753,20 @@ def load_layer(
     )
 
     _copy_param(layer.add_attn.gate, _materialize(weights, f"{prefix}.add_attn.gate", accounting))
-    _copy_param(layer.add_ffn.gate, _materialize(weights, f"{prefix}.add_ffn.gate", accounting))
     _copy_param(
         layer.pre_ffn_norm.weight,
         _materialize(weights, f"{prefix}.pre_ffn_norm.weight", accounting),
     )
+
+
+def _load_layer_ffn_half(
+    model, layer, layer_idx: int, weights, accounting: WeightAccounting
+) -> None:
+    config = model.config
+    prefix = f"model.layers.{layer_idx}"
+    ffn_prefix = f"{prefix}.feed_forward"
+
+    _copy_param(layer.add_ffn.gate, _materialize(weights, f"{prefix}.add_ffn.gate", accounting))
     _copy_param(
         layer.post_ffn_norm.weight,
         _materialize(weights, f"{prefix}.post_ffn_norm.weight", accounting),
@@ -992,7 +1029,10 @@ def _load_pipeline_stage(
     last layers are read, and quantized at load if asked, only on the stages
     that run them. A non-last stage also loads the next stage's first
     ``pre_qkv_proj_norm``: its last layer computes that norm in the fused
-    boundary. No payload of another stage's tensor is read.
+    boundary. No payload of another stage's tensor is read. With an overlapped
+    boundary (``_pp_extra_ffn`` / ``_pp_dropped_ffn``, empty by default) the stage
+    loads the feed-forward half of the previous stage's last layer, and only the
+    attention half of a last layer whose feed-forward half the next stage runs.
     """
     first, end = stage
     layers = model.model.layers
@@ -1016,11 +1056,29 @@ def _load_pipeline_stage(
     else:
         accounting.ignored_other_stage.update(("model.norm.weight", "lm_head.weight"))
 
+    # Overlapped stage boundaries (``MuseSparkOpenModel.__pp_init__``): a layer whose
+    # feed-forward half runs on the next stage loads only its attention half here, and the
+    # next stage loads that feed-forward half.
+    extra_ffn = set(getattr(model.model, "_pp_extra_ffn", ()))
+    dropped_ffn = set(getattr(model.model, "_pp_dropped_ffn", ()))
     for layer_idx, layer in enumerate(layers):
-        if first <= layer_idx < end:
-            load_layer(model, layer, layer_idx, weights, accounting, open_format=open_format)
-            continue
         keys = keys_by_layer.get(layer_idx, [])
+        if first <= layer_idx < end or layer_idx in extra_ffn:
+            if layer_idx in extra_ffn:
+                part = "ffn"
+            elif layer_idx in dropped_ffn:
+                part = "attention"
+            else:
+                part = "all"
+            load_layer(
+                model, layer, layer_idx, weights, accounting, open_format=open_format, part=part
+            )
+            if part != "all":
+                other = "attention" if part == "ffn" else "ffn"
+                accounting.ignored_other_stage.update(
+                    key for key in keys if layer_key_half(key, layer_idx) == other
+                )
+            continue
         if layer_idx == end:
             norm_key = f"model.layers.{layer_idx}.self_attn.pre_qkv_proj_norm.weight"
             _copy_param(layer.pre_qkv_proj_norm.weight, _materialize(weights, norm_key, accounting))

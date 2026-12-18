@@ -97,6 +97,7 @@ from tensorrt_llm.logger import logger
 
 from ...ops.spec import head_sampler
 from ...ops.spec.draft_path_sample import DraftPathSample
+from ...ops.spec.draft_path_sample import configured_block as configured_path_sample_block
 from ...ops.spec.draft_path_walk import DraftPathWalk
 from ...ops.spec.draft_shard_topk import CHUNK, FINITE_KEYS, NUM_WARPS, DraftShardTopK
 from ...ops.spec.draft_topk_merge import SORT_SLOTS, DraftTopKMerge
@@ -107,6 +108,8 @@ draft_shard_topk = DraftShardTopK()
 draft_topk_merge = DraftTopKMerge()
 draft_path_walk = DraftPathWalk()
 draft_path_sample = DraftPathSample()
+#: ``draft_path_sample``'s threads per request (``MUSESPARK_OPEN_DRAFT_PATH_SAMPLE_BLOCK``; 0: the shipped block).
+DRAFT_PATH_SAMPLE_BLOCK = configured_path_sample_block()
 
 #: Attribute of the zero-copy block-logits stand-in that carries the draft tokens.
 TOKENS_ATTR = "_draft_head_tokens"
@@ -125,6 +128,11 @@ SHARD_ATTR = "_draft_head_shard"
 DEFERRED_ATTR = "_draft_head_deferred"
 #: Drafter attribute: why the deferring transform's last call applied the transform in full.
 DECLINED_ATTR = "_draft_head_declined"
+#: Worker attribute: while set (``verify_fold``'s sampled tail), the sampled draft step leaves its
+#: compact draft-probability record write to the caller and stores the
+#: ``(store_ids, store_vals, slots, candidate_ids, proposal)`` it would have written here instead.
+RECORDS_DEFER_ATTR = "_draft_head_records_defer"
+RECORDS_ATTR = "_draft_head_records"
 #: The drafter method the built-in worker calls on the draft logits.
 TRANSFORM_METHOD = "apply_draft_logit_transform"
 
@@ -730,6 +738,12 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
             # The built-in zeroing of the rows the walk writes, as the built-in method runs it.
             draft_probs[slots, : unary.shape[1], :full_vocab] = draft_probs.new_zeros(())
             spec_metadata.draft_probs_last_dim = full_vocab
+        if DRAFT_PATH_SAMPLE_BLOCK:
+            logger.info_once(
+                f"[musespark_open] draft_path_sample BLOCK={DRAFT_PATH_SAMPLE_BLOCK}: engaged (sampled draft walk at "
+                f"{DRAFT_PATH_SAMPLE_BLOCK} threads per request)",
+                key="musespark_open.draft_path_sample_block",
+            )
         tokens, proposal = draft_path_sample(
             edges,
             unary,
@@ -744,12 +758,29 @@ class ShardedDraftHeadDFlashWorker(DFlashWorker):
             _RNG_SLOT_SPAN,
             draft_probs,
             slots,
+            DRAFT_PATH_SAMPLE_BLOCK,
         )
         compact = getattr(spec_metadata, "compact_draft_probs", None)
         if compact is not None:
             # TRTLLM_RS_COMPACT_DRAFT_PROBS: the rows the kernel would scatter (it writes
             # ``proposal`` at ``ids``), kept as records.
-            compact.write_rows(spec_metadata.batch_slot_ids[gen], ids, proposal, full_vocab)
+            if self.__dict__.get(RECORDS_DEFER_ATTR):
+                # The caller writes them with the step's tail (verify_fold's sampled tail).
+                if compact.vocab_size != full_vocab or proposal.shape != ids.shape:
+                    raise ValueError(
+                        "[musespark_open] draft_head: deferred compact records do not match the store "
+                        f"(vocab {full_vocab} vs {compact.vocab_size}, ids {tuple(ids.shape)}, "
+                        f"proposal {tuple(proposal.shape)})"
+                    )
+                self.__dict__[RECORDS_ATTR] = (
+                    compact.ids,
+                    compact.vals,
+                    spec_metadata.batch_slot_ids[gen],
+                    ids,
+                    proposal,
+                )
+            else:
+                compact.write_rows(spec_metadata.batch_slot_ids[gen], ids, proposal, full_vocab)
             spec_metadata.draft_probs_last_dim = full_vocab
         return tokens, full_vocab
 

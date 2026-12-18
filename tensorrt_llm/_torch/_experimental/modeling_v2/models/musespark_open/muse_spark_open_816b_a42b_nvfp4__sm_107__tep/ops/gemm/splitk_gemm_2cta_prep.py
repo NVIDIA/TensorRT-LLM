@@ -83,6 +83,12 @@ MAX_SEQS = 128
 #: arithmetic unchanged.
 KF651_V2 = __import__("os").environ.get("MUSESPARK_OPEN_DX_MR_KF651_V2", "") == "1"
 
+#: K extent of one A/B stage of the 2-CTA prep fold: 64 (default) or 128; a call takes 128 only when its K is a
+#: whole number of ``128 * split_k`` tiles.
+QKV_PREPFOLD_KTILE = int(
+    __import__("os").environ.get("MUSESPARK_OPEN_SM107_TEP8_QKV_PREPFOLD_KTILE", "64") or 64
+)
+
 
 class PrepFold(NamedTuple):
     """The compile-time shape of the folded prep."""
@@ -352,6 +358,20 @@ def _st_b32(address, w, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _arrive_remote_mbar(mbar_ptr, peer_rank: Int32, *, loc=None, ip=None):
+    """Arrive on a peer CTA's mbarrier in the cluster (0 tx bytes)."""
+    _asm(
+        None,
+        [_two._map_shared_rank(mbar_ptr, peer_rank, loc=loc, ip=ip).ir_value()],
+        "mbarrier.arrive.expect_tx.shared::cluster.b64 _, [$0], 0;",
+        "r",
+        loc,
+        ip,
+        side_effects=True,
+    )
+
+
 def _square_sum(x):
     """``_inverse_rms``'s in-lane sum: ``libdevice.add_rn`` (``add.rn.ftz.f32`` in the prep's PTX) of
     the squares (``mul.f32``) in element order."""
@@ -365,11 +385,24 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
     """``SplitK2CtaGemmKernel`` (reduce-scatter, k_tile 64) with the prep in its epilogue; see the
     module docstring."""
 
-    def __init__(self, split_k: int, use_pdl: bool, fold: PrepFold, prestage: bool = False):
+    def __init__(
+        self,
+        split_k: int,
+        use_pdl: bool,
+        fold: PrepFold,
+        prestage: bool = False,
+        ntiles: int = 1,
+        k_tile: int = 64,
+    ):
         super().__init__(
-            split_k, use_pdl, 0, True, True, 64, prestage
+            split_k, use_pdl, 0, True, True, k_tile, prestage
         )  # A prefetch on; no operand-load hoist (PDL transitivity risk in the server)
         self.early_trigger = KF651_V2
+        if int(ntiles) not in (1, 2, 3, 4):
+            raise ValueError(f"prep fold ntiles must be 1..4, got {ntiles}")
+        self.ntiles = int(ntiles)
+        #: Cluster-rank distance between the K-slice CTAs of one tile.
+        self.k_rank_stride = 2
         self.fold = fold
         #: Token blocks this CTA reduces and preps (4 blocks of 32 tokens per 128-token tile).
         self.blocks_per_cta = (_two.MAX_ROWS // TOKEN_BLOCK) // self.split_k
@@ -410,7 +443,9 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
             raise ValueError(f"prep fold: epilogue subtiles of {epi_mn}, not 64 x 64")
         a_one = sm100_utils.make_smem_layout_a(tiled_mma, self.mma_tiler, a_dtype, 1)
         b_one = sm100_utils.make_smem_layout_b(tiled_mma, self.mma_tiler, a_dtype, 1)
-        stage_bytes = cute.size_in_bytes(a_dtype, a_one) + cute.size_in_bytes(a_dtype, b_one)
+        stage_bytes = cute.size_in_bytes(a_dtype, a_one) + self.ntiles * cute.size_in_bytes(
+            a_dtype, b_one
+        )
         tile_elems = self.cta_tile_shape_mnk[0] * self.cta_tile_shape_mnk[1]
         if self.cta_tile_shape_mnk[0] != HEAD_DIM or self.cta_tile_shape_mnk[1] != _two.MAX_ROWS:
             raise ValueError(
@@ -430,11 +465,11 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
             tiled_mma, self.mma_tiler, a_dtype, stages
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            tiled_mma, self.mma_tiler, a_dtype, stages
+            tiled_mma, self.mma_tiler, a_dtype, stages * self.ntiles
         )
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         self.num_tmem_alloc_cols = utils.get_num_tmem_alloc_cols(
-            tiled_mma.make_fragment_C(cute.append(acc_shape, 1)), arch="sm_100"
+            tiled_mma.make_fragment_C(cute.append(acc_shape, self.ntiles)), arch="sm_100"
         )
         return tiled_mma
 
@@ -476,8 +511,8 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
             c.element_type,
         )
         atom_thr_size = cute.size(tiled_mma.thr_id.shape)
-        a_op = sm100_utils.cluster_shape_to_tma_atom_A((2, 1), tiled_mma.thr_id)
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
+        a_op = sm100_utils.cluster_shape_to_tma_atom_A((2, 1), tiled_mma.thr_id)
         tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
             a_op, a, a_smem_layout, self.mma_tiler, tiled_mma, self.pair_layout_vmnk.shape
         )
@@ -488,10 +523,15 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
         )
         a_copy = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy = cute.size_in_bytes(self.a_dtype, b_smem_layout)
-        self.num_tma_load_bytes = (a_copy + b_copy) * atom_thr_size
+        self.num_tma_load_bytes = (a_copy + self.ntiles * b_copy) * atom_thr_size
+        grid_y = (
+            self.split_k
+            if cutlass.const_expr(self.ntiles > 1)
+            else cute.ceil_div(c.layout.shape[1], self.cta_tile_shape_mnk[1]) * self.split_k
+        )
         grid = (
             cute.ceil_div(c.layout.shape[0], self.cta_tile_shape_mnk[0]),
-            cute.ceil_div(c.layout.shape[1], self.cta_tile_shape_mnk[1]) * self.split_k,
+            grid_y,
             1,
         )
         self.kernel(
@@ -581,8 +621,8 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
         is_leader_cta = mma_tile_coord_v == 0
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         k_rank = bidy % self.split_k
-        tile_m = bidx // 2
         tile_n = bidy // self.split_k
+        tile_m = bidx // 2
         tidx, _, _ = cute.arch.thread_idx()
 
         @cute.struct
@@ -590,7 +630,8 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
             ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
             acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
             tmem_dealloc_mbar: cutlass.Int64
-            reduce_mbar: cutlass.Int64
+            reduce_mbar: cute.struct.MemRange[cutlass.Int64, self.ntiles]
+            mb_free_mbar: cute.struct.MemRange[cutlass.Int64, 1]
             tmem_holding_buf: cutlass.Int32
 
         smem = utils.SmemAllocator()
@@ -615,10 +656,14 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
             ),
             cta_layout_vmnk=cluster_layout_vmnk,
         )
-        reduce_mbar = storage.reduce_mbar.ptr
+        reduce_mbars = storage.reduce_mbar.data_ptr()
+        mb_free_mbars = storage.mb_free_mbar.data_ptr()
         if warp_idx == self.epilogue_warp_id[0]:
             with cute.arch.elect_one():
-                cute.arch.mbarrier_init(reduce_mbar, 1)
+                for tn_init in cutlass.range_constexpr(self.ntiles):
+                    cute.arch.mbarrier_init(reduce_mbars + tn_init, 1)
+                if cutlass.const_expr(self.ntiles > 1 and self.split_k > 1):
+                    cute.arch.mbarrier_init(mb_free_mbars, self.split_k - 1)
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=32 * len((self.mma_warp_id, *self.epilogue_warp_id)),
@@ -646,7 +691,7 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
         )
         mailbox = smem.allocate_tensor(
             element_type=cutlass.Float32,
-            layout=cute.make_layout(self.mailbox_elems),
+            layout=cute.make_layout(max(self.mailbox_elems, 32)),
             byte_alignment=128,
         )
         stage = smem.allocate_tensor(
@@ -689,14 +734,13 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
         tCrA = tiled_mma.make_fragment_A(sA)
         tCrB = tiled_mma.make_fragment_B(sB)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
-        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, 1))
+        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.ntiles))
 
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         # TMA warp: the 2-CTA kernel's, without the early dependent release.
         if warp_idx == self.tma_warp_id:
             tAgA_slice = tAgA[(None, tile_m, None, 0)]
-            tBgB_slice = tBgB[(None, tile_n, None, 0)]
             ab_producer.reset()
             pre = Int32(0)
             if cutlass.const_expr(self.prestage):
@@ -716,58 +760,122 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
                 cute.arch.griddepcontrol_wait()
                 if cutlass.const_expr(self.early_trigger):
                     cute.arch.griddepcontrol_launch_dependents()
-            if cutlass.const_expr(self.prestage):
-                for kk in cutlass.range(0, pre, 1, unroll=1):
+            if cutlass.const_expr(self.ntiles == 1):
+                tBgB_slice = tBgB[(None, tile_n, None, 0)]
+                if cutlass.const_expr(self.prestage):
+                    for kk in cutlass.range(0, pre, 1, unroll=1):
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, k_begin + kk)],
+                            tBsB[(None, kk)],
+                            tma_bar_ptr=ab_pipeline.sync_object_full.get_barrier(kk),
+                        )
+                peek = ab_producer.try_acquire()
+                for k_tile in cutlass.range(pre, k_tiles, 1, unroll=1):
+                    handle = ab_producer.acquire_and_advance(peek)
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_slice[(None, k_begin + handle.count)],
+                        tAsA[(None, handle.index)],
+                        tma_bar_ptr=handle.barrier,
+                    )
                     cute.copy(
                         tma_atom_b,
-                        tBgB_slice[(None, k_begin + kk)],
-                        tBsB[(None, kk)],
-                        tma_bar_ptr=ab_pipeline.sync_object_full.get_barrier(kk),
+                        tBgB_slice[(None, k_begin + handle.count)],
+                        tBsB[(None, handle.index)],
+                        tma_bar_ptr=handle.barrier,
                     )
-            peek = ab_producer.try_acquire()
-            for k_tile in cutlass.range(pre, k_tiles, 1, unroll=1):
-                handle = ab_producer.acquire_and_advance(peek)
-                cute.copy(
-                    tma_atom_a,
-                    tAgA_slice[(None, k_begin + handle.count)],
-                    tAsA[(None, handle.index)],
-                    tma_bar_ptr=handle.barrier,
-                )
-                cute.copy(
-                    tma_atom_b,
-                    tBgB_slice[(None, k_begin + handle.count)],
-                    tBsB[(None, handle.index)],
-                    tma_bar_ptr=handle.barrier,
-                )
-                peek = cutlass.Boolean(1)
-                if handle.count + 1 < k_tiles:
-                    peek = ab_producer.try_acquire()
+                    peek = cutlass.Boolean(1)
+                    if handle.count + 1 < k_tiles:
+                        peek = ab_producer.try_acquire()
+            else:
+                if cutlass.const_expr(self.prestage):
+                    for kk in cutlass.range(0, pre, 1, unroll=1):
+                        for tn in cutlass.range_constexpr(self.ntiles):
+                            cute.copy(
+                                tma_atom_b,
+                                tBgB[(None, tn, k_begin + kk, 0)],
+                                tBsB[(None, kk * self.ntiles + tn)],
+                                tma_bar_ptr=ab_pipeline.sync_object_full.get_barrier(kk),
+                            )
+                peek = ab_producer.try_acquire()
+                for k_tile in cutlass.range(pre, k_tiles, 1, unroll=1):
+                    handle = ab_producer.acquire_and_advance(peek)
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_slice[(None, k_begin + handle.count)],
+                        tAsA[(None, handle.index)],
+                        tma_bar_ptr=handle.barrier,
+                    )
+                    for tn in cutlass.range_constexpr(self.ntiles):
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB[(None, tn, k_begin + handle.count, 0)],
+                            tBsB[(None, handle.index * self.ntiles + tn)],
+                            tma_bar_ptr=handle.barrier,
+                        )
+                    peek = cutlass.Boolean(1)
+                    if handle.count + 1 < k_tiles:
+                        peek = ab_producer.try_acquire()
             ab_producer.tail()
 
-        # MMA warp: the 2-CTA kernel's.
+        # MMA warp: the 2-CTA kernel's (multi-tile-N shares sA across all ntiles accumulators).
         if warp_idx == self.mma_warp_id:
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            tCtAcc = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)[(None, None, None, 0)]
+            tCtAcc_all = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             acc_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)
             ab_consumer.reset()
             peek_full = cutlass.Boolean(1)
             if is_leader_cta:
                 peek_full = ab_consumer.try_wait()
                 acc_pipeline.producer_acquire(acc_state)
-            tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-            for k_tile in cutlass.range(0, k_tiles, 1, unroll=1):
+            if cutlass.const_expr(self.ntiles == 1):
+                tCtAcc = tCtAcc_all[(None, None, None, 0)]
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                for k_tile in cutlass.range(0, k_tiles, 1, unroll=1):
+                    if is_leader_cta:
+                        handle = ab_consumer.wait_and_advance(peek_full)
+                        num_kblocks = cute.size(tCrA, mode=[2])
+                        for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
+                            crd = (None, None, kblock_idx, handle.index)
+                            cute.gemm(tiled_mma, tCtAcc, tCrA[crd], tCrB[crd], tCtAcc)
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                        handle.release()
+                        peek_full = cutlass.Boolean(1)
+                        if handle.count + 1 < k_tiles:
+                            peek_full = ab_consumer.try_wait()
+            else:
+                num_kblocks = cute.size(tCrA, mode=[2])
+                # Peel k_tile == 0 so ACCUMULATE is False on kblock 0 for every tn, True thereafter.
                 if is_leader_cta:
                     handle = ab_consumer.wait_and_advance(peek_full)
-                    num_kblocks = cute.size(tCrA, mode=[2])
-                    for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
-                        crd = (None, None, kblock_idx, handle.index)
-                        cute.gemm(tiled_mma, tCtAcc, tCrA[crd], tCrB[crd], tCtAcc)
-                        tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                    for tn in cutlass.range_constexpr(self.ntiles):
+                        tCtAcc_tn = tCtAcc_all[(None, None, None, tn)]
+                        tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                        for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
+                            crd_a = (None, None, kblock_idx, handle.index)
+                            crd_b = (None, None, kblock_idx, handle.index * self.ntiles + tn)
+                            cute.gemm(tiled_mma, tCtAcc_tn, tCrA[crd_a], tCrB[crd_b], tCtAcc_tn)
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                     handle.release()
                     peek_full = cutlass.Boolean(1)
                     if handle.count + 1 < k_tiles:
                         peek_full = ab_consumer.try_wait()
+                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                for k_tile in cutlass.range(1, k_tiles, 1, unroll=1):
+                    if is_leader_cta:
+                        handle = ab_consumer.wait_and_advance(peek_full)
+                        for tn in cutlass.range_constexpr(self.ntiles):
+                            tCtAcc_tn = tCtAcc_all[(None, None, None, tn)]
+                            for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
+                                crd_a = (None, None, kblock_idx, handle.index)
+                                crd_b = (None, None, kblock_idx, handle.index * self.ntiles + tn)
+                                cute.gemm(tiled_mma, tCtAcc_tn, tCrA[crd_a], tCrB[crd_b], tCtAcc_tn)
+                        handle.release()
+                        peek_full = cutlass.Boolean(1)
+                        if handle.count + 1 < k_tiles:
+                            peek_full = ab_consumer.try_wait()
             if is_leader_cta:
                 acc_pipeline.producer_commit(acc_state)
             acc_state.advance()
@@ -787,20 +895,26 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
             tAcc_epi = cute.flat_divide(tCtAcc_base[((None, None), 0, 0, None)], epi_tile)
             tiled_copy_t2r = tcgen05.make_tmem_copy(copy_atom_t2r, tAcc_epi[(None, None, 0, 0, 0)])
             thr_copy_t2r = tiled_copy_t2r.get_slice(tidx)
-            tTR_tAcc = thr_copy_t2r.partition_S(tAcc_epi)[(None, None, None, None, None, 0)]
-            tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
+            tTR_tAcc_all = thr_copy_t2r.partition_S(tAcc_epi)
             gC_epi = cute.flat_divide(tCgC[((None, None), 0, 0, None, None, None)], epi_tile)
-            tTR_gC = thr_copy_t2r.partition_D(gC_epi)[
-                (None, None, None, None, None, tile_m, tile_n, 0)
-            ]
-            tTR_gC = cute.group_modes(tTR_gC, 3, cute.rank(tTR_gC))
+            tTR_gC_all = thr_copy_t2r.partition_D(gC_epi)
             cC_epi = cute.flat_divide(tCcC[((None, None), 0, 0, None, None, None)], epi_tile)
-            tTR_cC = thr_copy_t2r.partition_D(cC_epi)[
-                (None, None, None, None, None, tile_m, tile_n, 0)
-            ]
-            tTR_cC = cute.group_modes(tTR_cC, 3, cute.rank(tTR_cC))
-            tTR_rAcc = cute.make_rmem_tensor(tTR_gC[(None, None, None, 0)].shape, self.acc_dtype)
-            subtiles = cute.size(tTR_tAcc.shape, mode=[3])
+            tTR_cC_all = thr_copy_t2r.partition_D(cC_epi)
+            tTR_tAcc0 = cute.group_modes(
+                tTR_tAcc_all[(None, None, None, None, None, 0)], 3, cute.rank(tTR_tAcc_all) - 1
+            )
+            tTR_gC0 = cute.group_modes(
+                tTR_gC_all[(None, None, None, None, None, tile_m, Int32(0), 0)],
+                3,
+                cute.rank(tTR_gC_all) - 3,
+            )
+            tTR_cC0 = cute.group_modes(
+                tTR_cC_all[(None, None, None, None, None, tile_m, Int32(0), 0)],
+                3,
+                cute.rank(tTR_cC_all) - 3,
+            )
+            tTR_rAcc = cute.make_rmem_tensor(tTR_gC0[(None, None, None, 0)].shape, self.acc_dtype)
+            subtiles = cute.size(tTR_tAcc0.shape, mode=[3])
             vals = cute.size(tTR_rAcc)
             groups = vals // 4
             nq = self.blocks_per_cta
@@ -809,12 +923,11 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
             heads_q = fold.num_q_heads
             heads_kv = fold.num_kv_heads
             rows_n = mC_mnl.shape[1]
-            n_base = tile_n * _two.MAX_ROWS
 
             # This thread's column half (wm) and its slot among the 64 threads of a token half;
             # this CTA's head (its 64 columns) and the head's kind: 0 query, 1 key, 2 value, 3 gate.
             lane = tidx % 32
-            first = tTR_cC[(None, None, None, 0)][0]
+            first = tTR_cC0[(None, None, None, 0)][0]
             m_first = first[0]
             head = m_first // HEAD_DIM
             t64 = ((m_first % HEAD_DIM) // 32) * 32 + lane
@@ -859,185 +972,244 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
 
             acc_pipeline.consumer_wait(acc_state)
             if tidx == 0:
-                cute.arch.mbarrier_arrive_and_expect_tx(reduce_mbar, self.mailbox_elems * 4)
-            # Send every token block another K slice reduces.
-            for s in cutlass.range_constexpr(subtiles):
-                blk = (tTR_cC[(None, None, None, s)][0][1] - n_base) // TOKEN_BLOCK
-                dest = blk % split_k
-                if dest != k_rank:
-                    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
-                    j = k_rank - cutlass.select_(k_rank > dest, Int32(1), Int32(0))
-                    base = (j * nq + blk // split_k) * groups
-                    for gs in cutlass.range_constexpr(groups):
-                        _two._store_remote_v4(
-                            tTR_rAcc[4 * gs],
-                            tTR_rAcc[4 * gs + 1],
-                            tTR_rAcc[4 * gs + 2],
-                            tTR_rAcc[4 * gs + 3],
-                            mailbox.iterator + ((base + gs) * 64 + t64) * 4,
-                            reduce_mbar,
-                            cta_rank + 2 * (dest - k_rank),
-                        )
+                for tn_arm in cutlass.range_constexpr(self.ntiles):
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        reduce_mbars + tn_arm, self.mailbox_elems * 4
+                    )
 
-            # The prep's operands of this CTA's tokens (after the accumulator wait, so after the
-            # TMA warp's dependency wait), in flight while the partials arrive.
             lane8 = tidx % 8
             slot = tidx // 8
             p_size = Int32(1) << log2_p
-            meta = []
-            for it in cutlass.range_constexpr(nq * 2):
-                tt = (it % 2) * 16 + slot
-                row = n_base + ((it // 2) * split_k + k_rank) * TOKEN_BLOCK + tt
-                row_c = cutlass.min(row, rows_n - 1)
-                seq = row_c // rows_per_seq
-                pos_c = (
-                    Int32(_ld_b32(seq_lens + Int64(seq) * 4)) - rows_per_seq + row_c % rows_per_seq
-                )
-                table = bt + (Int64(seq) * bt_stride_seq + Int64(pos_c >> log2_p)) * 4
-                page_k = Int32(_ld_b32(table))
-                page_v = Int32(_ld_b32(table + bt_stride_kv * 4))
-                rope = None
-                if cutlass.const_expr(fold.apply_rope):
-                    if cutlass.const_expr(fold.positions_int64):
-                        rp = Int32(_ld_b32(positions + Int64(row_c) * 8))
-                    else:
-                        rp = Int32(_ld_b32(positions + Int64(row_c) * 4))
-                    table_row = cos_sin + (Int64(rp) * HEAD_DIM + Int64(lane8 * 4)) * 4
-                    rope = (_ld_v4(table_row), _ld_v4(table_row + Int64(128)))
-                meta.append((tt, row, pos_c, page_k, page_v, rope))
-
-            # Reduce this CTA's token blocks in slice order; BF16 into out and the staging tile.
-            cute.arch.mbarrier_wait(reduce_mbar, 0)
-            for s in cutlass.range_constexpr(subtiles):
-                blk = (tTR_cC[(None, None, None, s)][0][1] - n_base) // TOKEN_BLOCK
-                if blk % split_k == k_rank:
-                    q = blk // split_k
-                    cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
-                    for gr in cutlass.range_constexpr(groups):
-                        for ir in cutlass.range_constexpr(4):
-                            own = tTR_rAcc[4 * gr + ir]
-                            acc = own
-                            for r in cutlass.range_constexpr(split_k):
-                                jr = cutlass.min(
-                                    Int32(r)
-                                    - cutlass.select_(Int32(r) > k_rank, Int32(1), Int32(0)),
-                                    Int32(split_k - 2),
-                                )
-                                off = (((jr * nq + q) * groups + gr) * 64 + t64) * 4 + ir
-                                term = cutlass.select_(Int32(r) == k_rank, own, mailbox[off])
-                                if cutlass.const_expr(r == 0):
-                                    acc = term
-                                else:
-                                    acc = acc + term
-                            tTR_rAcc[4 * gr + ir] = acc
-                    tTR_gC_s = tTR_gC[(None, None, None, s)]
-                    tTR_cC_s = tTR_cC[(None, None, None, s)]
-                    for vr in cutlass.range_constexpr(vals):
-                        value = tTR_rAcc[vr].to(self.c_dtype)
-                        coord = tTR_cC_s[vr]
-                        if cute.elem_less(coord, mC_mnl.shape):
-                            tTR_gC_s[vr] = value
-                        stage[
-                            (q * TOKEN_BLOCK + (coord[1] - n_base) % TOKEN_BLOCK) * STAGE_STRIDE
-                            + coord[0]
-                            - head * HEAD_DIM
-                        ] = value
-
-            # The prep's program 0: the FMHA's scale words and the cumulative query lengths.
-            if bidx == 0:
-                if bidy == 0:
-                    if tidx == 0:
-                        u = _bits_float(_ld_b32(quant_orig))
-                        word = _mul_rn(_mul_rn(u, u), bmm1_host)
-                        _st_b32(bmm1, _float_bits(word))
-                        _st_b32(bmm1 + Int64(4), _float_bits(_mul_rn(word, Float32(LOG2E))))
-                        _st_b32(bmm2, _float_bits(_mul_rn(o_scale, u)))
-                    if rows_per_seq > 1:
-                        for c in cutlass.range_constexpr(2):
-                            seq_i = tidx + 128 * c
-                            if seq_i <= num_seqs:
-                                _st_b32(cu_seqlens + Int64(seq_i) * 4, Uint32(seq_i * rows_per_seq))
-
-            cute.arch.barrier(barrier_id=FOLD_BARRIER_ID, number_of_threads=self.epilog_threads)
-
-            # The packed prep's item (row, head) per 8 threads, element for element.
             scale_bf16 = _round_bf16(_bits_float(_ld_b32(orig_quant)))
             out_width = (heads_q + 2 * heads_kv) * HEAD_DIM
-            for it in cutlass.range_constexpr(nq * 2):
-                tt, row, pos_c, page_k, page_v, rope = meta[it]
-                valid = row < rows_n
-                w = _ld_shared_v4(
-                    stage.iterator + ((it // 2) * TOKEN_BLOCK + tt) * STAGE_STRIDE + lane8 * 8
+
+            for tn_i in cutlass.range_constexpr(self.ntiles):
+                cur_tile_n = Int32(tn_i) if cutlass.const_expr(self.ntiles > 1) else tile_n
+                n_base = cur_tile_n * _two.MAX_ROWS
+                tTR_tAcc = cute.group_modes(
+                    tTR_tAcc_all[(None, None, None, None, None, tn_i)],
+                    3,
+                    cute.rank(tTR_tAcc_all) - 1,
                 )
-                x = []
-                for kw in cutlass.range_constexpr(4):
-                    low, high = _unpack_bf16x2(w[kw])
-                    x.append(low)
-                    x.append(high)
-                cache_slot = Int64((hidx * p_size + (pos_c & (p_size - 1))) * HEAD_DIM + lane8 * 8)
-                page_elems = Int64(heads_kv) * Int64(p_size) * HEAD_DIM
-                # Every kind computes both paths (the kind is CTA-uniform; only the stores branch):
-                # the query / key norm (+ RoPE) and the E4M3 copies of its output and of the input.
-                total = _square_sum(x)
-                total = _add_rn(total, _shfl_bfly(total, Uint32(1)))
-                total = _add_rn(total, _shfl_bfly(total, Uint32(2)))
-                total = _add_rn(total, _shfl_bfly(total, Uint32(4)))
-                inverse_rms = _rsqrt_ftz(_add_rn(_div_full(total, Float32(64.0)), eps))
-                scale = cutlass.select_(kind == 0, q_scale, Float32(1.0))
-                y = [_round_bf16(_mul_rn(_round_bf16(_mul_rn(xn, inverse_rms)), scale)) for xn in x]
-                if cutlass.const_expr(fold.apply_rope):
-                    cos_w, sin_w = rope
-                    for pr in cutlass.range_constexpr(4):
-                        cos = _bits_float(cos_w[pr])
-                        sin = _bits_float(sin_w[pr])
-                        even, odd = y[2 * pr], y[2 * pr + 1]
-                        y[2 * pr] = _fma_ftz(even, cos, _mul_ftz(_neg(odd), sin))
-                        y[2 * pr + 1] = _fma_ftz(odd, cos, _mul_ftz(even, sin))
-                normed = [_pack_bf16x2(y[2 * kp], y[2 * kp + 1]) for kp in range(4)]
-                e_qk = [_round_bf16(_mul_rn(_round_bf16(yn), scale_bf16)) for yn in y]
-                qk01, qk23 = _e4m3x8(*e_qk)
-                e_v = [_round_bf16(_mul_rn(xv, scale_bf16)) for xv in x]
-                v01, v23 = _e4m3x8(*e_v)
-                words = [cutlass.select_(kind < 2, normed[kp], w[kp]) for kp in range(4)]
-                # qkv_out: query / key heads normalized, value heads as projected; gate_out: the gate.
-                out_head = cutlass.select_(
-                    kind == 0,
-                    hidx,
-                    cutlass.select_(kind == 1, heads_q + hidx, heads_q + heads_kv + hidx),
+                tTR_gC = cute.group_modes(
+                    tTR_gC_all[(None, None, None, None, None, tile_m, cur_tile_n, 0)],
+                    3,
+                    cute.rank(tTR_gC_all) - 3,
                 )
-                if valid:
-                    if kind < 3:
-                        _st_v4(
-                            qkv_out
-                            + (Int64(row) * out_width + Int64(out_head * HEAD_DIM + lane8 * 8)) * 2,
-                            words[0],
-                            words[1],
-                            words[2],
-                            words[3],
-                        )
-                    if kind == 0:
-                        _st_v2(
-                            q8 + (Int64(row) * heads_q + Int64(hidx)) * HEAD_DIM + Int64(lane8 * 8),
-                            qk01,
-                            qk23,
-                        )
-                    if kind == 1:
-                        _st_v2(pool + Int64(page_k) * page_elems + cache_slot, qk01, qk23)
-                    if kind == 2:
-                        _st_v2(pool + Int64(page_v) * page_elems + cache_slot, v01, v23)
-                    if kind == 3:
-                        _st_v4(
-                            gate_out
-                            + (
-                                Int64(row) * (heads_q * HEAD_DIM)
-                                + Int64(hidx * HEAD_DIM + lane8 * 8)
+                tTR_cC = cute.group_modes(
+                    tTR_cC_all[(None, None, None, None, None, tile_m, cur_tile_n, 0)],
+                    3,
+                    cute.rank(tTR_cC_all) - 3,
+                )
+                if cutlass.const_expr(tn_i > 0):
+                    # Wait for local stage to be free from tn_i - 1 prep.
+                    cute.arch.barrier(
+                        barrier_id=FOLD_BARRIER_ID, number_of_threads=self.epilog_threads
+                    )
+                    if cutlass.const_expr(self.split_k > 1):
+                        cute.arch.mbarrier_wait(mb_free_mbars, (tn_i - 1) & 1)
+
+                # Send every token block another K slice reduces.
+                for s in cutlass.range_constexpr(subtiles):
+                    blk = (tTR_cC[(None, None, None, s)][0][1] - n_base) // TOKEN_BLOCK
+                    dest = blk % split_k
+                    if dest != k_rank:
+                        cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
+                        j = k_rank - cutlass.select_(k_rank > dest, Int32(1), Int32(0))
+                        base = (j * nq + blk // split_k) * groups
+                        for gs in cutlass.range_constexpr(groups):
+                            _two._store_remote_v4(
+                                tTR_rAcc[4 * gs],
+                                tTR_rAcc[4 * gs + 1],
+                                tTR_rAcc[4 * gs + 2],
+                                tTR_rAcc[4 * gs + 3],
+                                mailbox.iterator + (((base + gs) * 64 + t64) * 4),
+                                reduce_mbars + tn_i,
+                                cta_rank + self.k_rank_stride * (dest - k_rank),
                             )
-                            * 2,
-                            w[0],
-                            w[1],
-                            w[2],
-                            w[3],
-                        )
+
+                # The prep's operands of this CTA's tokens (after the accumulator wait, so after the
+                # TMA warp's dependency wait), in flight while the partials arrive.
+                meta = []
+                for it in cutlass.range_constexpr(nq * 2):
+                    tt = (it % 2) * 16 + slot
+                    row = n_base + ((it // 2) * split_k + k_rank) * TOKEN_BLOCK + tt
+                    row_c = cutlass.min(row, rows_n - 1)
+                    seq = row_c // rows_per_seq
+                    pos_c = (
+                        Int32(_ld_b32(seq_lens + Int64(seq) * 4))
+                        - rows_per_seq
+                        + row_c % rows_per_seq
+                    )
+                    table = bt + (Int64(seq) * bt_stride_seq + Int64(pos_c >> log2_p)) * 4
+                    page_k = Int32(_ld_b32(table))
+                    page_v = Int32(_ld_b32(table + bt_stride_kv * 4))
+                    rope = None
+                    if cutlass.const_expr(fold.apply_rope):
+                        if cutlass.const_expr(fold.positions_int64):
+                            rp = Int32(_ld_b32(positions + Int64(row_c) * 8))
+                        else:
+                            rp = Int32(_ld_b32(positions + Int64(row_c) * 4))
+                        table_row = cos_sin + (Int64(rp) * HEAD_DIM + Int64(lane8 * 4)) * 4
+                        rope = (_ld_v4(table_row), _ld_v4(table_row + Int64(128)))
+                    meta.append((tt, row, pos_c, page_k, page_v, rope))
+
+                # Reduce this CTA's token blocks in slice order; BF16 into out and the staging tile.
+                cute.arch.mbarrier_wait(reduce_mbars + tn_i, 0)
+                for s in cutlass.range_constexpr(subtiles):
+                    blk = (tTR_cC[(None, None, None, s)][0][1] - n_base) // TOKEN_BLOCK
+                    if blk % split_k == k_rank:
+                        q = blk // split_k
+                        cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
+                        if cutlass.const_expr(split_k > 1):
+                            for gr in cutlass.range_constexpr(groups):
+                                for ir in cutlass.range_constexpr(4):
+                                    own = tTR_rAcc[4 * gr + ir]
+                                    acc = own
+                                    for r in cutlass.range_constexpr(split_k):
+                                        jr = cutlass.min(
+                                            Int32(r)
+                                            - cutlass.select_(
+                                                Int32(r) > k_rank, Int32(1), Int32(0)
+                                            ),
+                                            Int32(split_k - 2),
+                                        )
+                                        off = (((jr * nq + q) * groups + gr) * 64 + t64) * 4 + ir
+                                        term = cutlass.select_(
+                                            Int32(r) == k_rank, own, mailbox[off]
+                                        )
+                                        if cutlass.const_expr(r == 0):
+                                            acc = term
+                                        else:
+                                            acc = acc + term
+                                    tTR_rAcc[4 * gr + ir] = acc
+                        tTR_gC_s = tTR_gC[(None, None, None, s)]
+                        tTR_cC_s = tTR_cC[(None, None, None, s)]
+                        for vr in cutlass.range_constexpr(vals):
+                            value = tTR_rAcc[vr].to(self.c_dtype)
+                            coord = tTR_cC_s[vr]
+                            if cute.elem_less(coord, mC_mnl.shape):
+                                tTR_gC_s[vr] = value
+                            stage[
+                                (q * TOKEN_BLOCK + (coord[1] - n_base) % TOKEN_BLOCK) * STAGE_STRIDE
+                                + coord[0]
+                                - head * HEAD_DIM
+                            ] = value
+
+                # The prep's program 0: the FMHA's scale words and the cumulative query lengths.
+                if cutlass.const_expr(tn_i == 0):
+                    if bidx == 0:
+                        if bidy == 0:
+                            if tidx == 0:
+                                u = _bits_float(_ld_b32(quant_orig))
+                                word = _mul_rn(_mul_rn(u, u), bmm1_host)
+                                _st_b32(bmm1, _float_bits(word))
+                                _st_b32(bmm1 + Int64(4), _float_bits(_mul_rn(word, Float32(LOG2E))))
+                                _st_b32(bmm2, _float_bits(_mul_rn(o_scale, u)))
+                            if rows_per_seq > 1:
+                                for c in cutlass.range_constexpr(2):
+                                    seq_i = tidx + 128 * c
+                                    if seq_i <= num_seqs:
+                                        _st_b32(
+                                            cu_seqlens + Int64(seq_i) * 4,
+                                            Uint32(seq_i * rows_per_seq),
+                                        )
+
+                cute.arch.barrier(barrier_id=FOLD_BARRIER_ID, number_of_threads=self.epilog_threads)
+                if cutlass.const_expr(tn_i + 1 < self.ntiles and self.split_k > 1):
+                    # Signal peer K-slice CTAs that this CTA finished reading its mailbox for tn_i.
+                    if tidx == 0:
+                        for p in cutlass.range_constexpr(split_k):
+                            if Int32(p) != k_rank:
+                                _arrive_remote_mbar(
+                                    mb_free_mbars,
+                                    cta_rank + self.k_rank_stride * (Int32(p) - k_rank),
+                                )
+
+                # The packed prep's item (row, head) per 8 threads, element for element.
+                for it in cutlass.range_constexpr(nq * 2):
+                    tt, row, pos_c, page_k, page_v, rope = meta[it]
+                    valid = row < rows_n
+                    w = _ld_shared_v4(
+                        stage.iterator + ((it // 2) * TOKEN_BLOCK + tt) * STAGE_STRIDE + lane8 * 8
+                    )
+                    x = []
+                    for kw in cutlass.range_constexpr(4):
+                        low, high = _unpack_bf16x2(w[kw])
+                        x.append(low)
+                        x.append(high)
+                    cache_slot = Int64(
+                        (hidx * p_size + (pos_c & (p_size - 1))) * HEAD_DIM + lane8 * 8
+                    )
+                    page_elems = Int64(heads_kv) * Int64(p_size) * HEAD_DIM
+                    # Every kind computes both paths (the kind is CTA-uniform; only the stores branch):
+                    # the query / key norm (+ RoPE) and the E4M3 copies of its output and of the input.
+                    total = _square_sum(x)
+                    total = _add_rn(total, _shfl_bfly(total, Uint32(1)))
+                    total = _add_rn(total, _shfl_bfly(total, Uint32(2)))
+                    total = _add_rn(total, _shfl_bfly(total, Uint32(4)))
+                    inverse_rms = _rsqrt_ftz(_add_rn(_div_full(total, Float32(64.0)), eps))
+                    scale = cutlass.select_(kind == 0, q_scale, Float32(1.0))
+                    y = [
+                        _round_bf16(_mul_rn(_round_bf16(_mul_rn(xn, inverse_rms)), scale))
+                        for xn in x
+                    ]
+                    if cutlass.const_expr(fold.apply_rope):
+                        cos_w, sin_w = rope
+                        for pr in cutlass.range_constexpr(4):
+                            cos = _bits_float(cos_w[pr])
+                            sin = _bits_float(sin_w[pr])
+                            even, odd = y[2 * pr], y[2 * pr + 1]
+                            y[2 * pr] = _fma_ftz(even, cos, _mul_ftz(_neg(odd), sin))
+                            y[2 * pr + 1] = _fma_ftz(odd, cos, _mul_ftz(even, sin))
+                    normed = [_pack_bf16x2(y[2 * kp], y[2 * kp + 1]) for kp in range(4)]
+                    e_qk = [_round_bf16(_mul_rn(_round_bf16(yn), scale_bf16)) for yn in y]
+                    qk01, qk23 = _e4m3x8(*e_qk)
+                    e_v = [_round_bf16(_mul_rn(xv, scale_bf16)) for xv in x]
+                    v01, v23 = _e4m3x8(*e_v)
+                    words = [cutlass.select_(kind < 2, normed[kp], w[kp]) for kp in range(4)]
+                    # qkv_out: query / key heads normalized, value heads as projected; gate_out: the gate.
+                    out_head = cutlass.select_(
+                        kind == 0,
+                        hidx,
+                        cutlass.select_(kind == 1, heads_q + hidx, heads_q + heads_kv + hidx),
+                    )
+                    if valid:
+                        if kind < 3:
+                            _st_v4(
+                                qkv_out
+                                + (Int64(row) * out_width + Int64(out_head * HEAD_DIM + lane8 * 8))
+                                * 2,
+                                words[0],
+                                words[1],
+                                words[2],
+                                words[3],
+                            )
+                        if kind == 0:
+                            _st_v2(
+                                q8
+                                + (Int64(row) * heads_q + Int64(hidx)) * HEAD_DIM
+                                + Int64(lane8 * 8),
+                                qk01,
+                                qk23,
+                            )
+                        if kind == 1:
+                            _st_v2(pool + Int64(page_k) * page_elems + cache_slot, qk01, qk23)
+                        if kind == 2:
+                            _st_v2(pool + Int64(page_v) * page_elems + cache_slot, v01, v23)
+                        if kind == 3:
+                            _st_v4(
+                                gate_out
+                                + (
+                                    Int64(row) * (heads_q * HEAD_DIM)
+                                    + Int64(hidx * HEAD_DIM + lane8 * 8)
+                                )
+                                * 2,
+                                w[0],
+                                w[1],
+                                w[2],
+                                w[3],
+                            )
             with cute.arch.elect_one():
                 acc_pipeline.consumer_release(acc_state)
             acc_state.advance()
@@ -1112,8 +1284,15 @@ class SplitK2CtaPrepFoldKernel(_two.SplitK2CtaGemmKernel):
 
 
 @functools.cache
-def _compiled(split_k: int, use_pdl: bool, prestage: bool, fold: PrepFold):
-    kernel = SplitK2CtaPrepFoldKernel(split_k, use_pdl, fold, prestage)
+def _compiled(
+    split_k: int,
+    use_pdl: bool,
+    prestage: bool,
+    fold: PrepFold,
+    ntiles: int = 1,
+    k_tile: int = 64,
+):
+    kernel = SplitK2CtaPrepFoldKernel(split_k, use_pdl, fold, prestage, ntiles, k_tile)
     dummy = _torch.empty(16, dtype=_torch.bfloat16, device="cuda")
     ptr = lambda: make_ptr(  # noqa: E731
         cutlass.BFloat16, dummy.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
@@ -1122,7 +1301,7 @@ def _compiled(split_k: int, use_pdl: bool, prestage: bool, fold: PrepFold):
     return cute.compile(
         kernel.fold_wrapper,
         2304,
-        128,
+        128 * ntiles,
         8192,
         ptr(),
         ptr(),
@@ -1315,7 +1494,20 @@ def run_splitk_2cta_prep_fold(
         cos_sin is not None,
         positions is not None and positions.dtype == _torch.int64,
     )
-    compiled = _compiled(int(split_k), bool(pdl), bool(prestage), fold)
+    use_ktile = (
+        QKV_PREPFOLD_KTILE
+        if (QKV_PREPFOLD_KTILE in (64, 128) and k % (QKV_PREPFOLD_KTILE * int(split_k)) == 0)
+        else 64
+    )
+    compiled = _compiled(int(split_k), bool(pdl), bool(prestage), fold, 1, use_ktile)
+    if use_ktile != 64:
+        from tensorrt_llm.logger import logger
+
+        logger.info_once(
+            f"[musespark_open] QKV_PREPFOLD_KTILE={use_ktile}: 2-CTA QKV prep fold running with "
+            f"k_tile={use_ktile}, split_k={split_k} (rows={rows})",
+            key=f"musespark_open.tep8_qkv_ktile_{use_ktile}_{split_k}",
+        )
     mk = lambda t: make_ptr(  # noqa: E731
         cutlass.BFloat16, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
     )

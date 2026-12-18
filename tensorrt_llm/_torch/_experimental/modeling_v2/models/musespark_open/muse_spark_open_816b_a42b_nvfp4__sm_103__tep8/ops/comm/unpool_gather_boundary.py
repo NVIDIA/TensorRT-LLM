@@ -57,12 +57,17 @@ import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
 
-from .projection_inbox import HAS_CUTE_DSL, MAX_ROWS, WIDE_ROWS, WORLDS, ProjectionInbox
+from .projection_inbox import HAS_CUTE_DSL, INBOX_WORLDS, MAX_ROWS, WIDE_ROWS, ProjectionInbox
 
 #: Width of the residual stream the boundary normalizes.
 HIDDEN = 8192
 #: Where the kernel triggers its dependents' launch (see the module docstring).
 TRIGGERS = {"exit": 0, "after_wait": 1, "entry": 2}
+#: Group sizes this boundary gathers from: every inbox's. Each thread picks the one peer its
+#: own 8 columns belong to (``peer = flat // per_peer``), so a CTA may span several peers'
+#: slices (TP16 at 1..8 rows: 512-column slices, 1024 columns a CTA) and every (peer, word)
+#: pair is still sent and polled by exactly one thread.
+UNPOOL_WORLDS = INBOX_WORLDS
 
 
 def local_columns(world: int) -> int:
@@ -126,7 +131,7 @@ if _AVAILABLE:
             # four 2048-column CTAs a row): each thread still picks its one peer from its own
             # columns (``peer = flat // per_peer``), so every (peer, word) pair is sent and
             # polled by exactly one thread whatever the CTA geometry.
-            if world not in WORLDS or self.iters != 1 or local_columns(world) % 8:
+            if world not in UNPOOL_WORLDS or self.iters != 1 or local_columns(world) % 8:
                 raise ValueError(f"rows={m} gives a boundary geometry this gather cannot feed")
             if capacity not in (MAX_ROWS, WIDE_ROWS) or not 1 <= m <= capacity:
                 raise ValueError(f"rows={m} do not fit an inbox of {capacity} rows per slot")

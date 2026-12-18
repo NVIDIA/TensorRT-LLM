@@ -58,9 +58,13 @@ PAIR_TILE_MN = (128, 128)
 MAX_ROWS = 128
 #: The most activation rows one launch takes: ceil(rows / MAX_ROWS) token tiles on grid y
 #: (``tile_n = blockIdx.y // split_k``), each tile's rows computed as in a one-tile launch.
-MAX_CALL_ROWS = 256
+MAX_CALL_ROWS = 512
 #: K extents of one A/B stage.
 K_TILES = (64, 128)
+#: Token widths of a pair tile (kernel N). 256 (``tile_n``, the split_k-1 scatter producer only) puts a whole
+#: 129..256-row call on one token tile: one 2-CTA MMA of N 256 per K block, ceil(N / 128) pairs in one wave
+#: instead of two token tiles' pairs in two. Each element is still one full-K FP32 accumulation in K order.
+TILE_NS = (64, 128, 256)
 #: Split-K sizes this kernel serves (cluster (2, split_k) <= 8 CTAs: portable).
 SPLIT_KS = (1, 2, 4)
 _OPTIN_SMEM_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
@@ -117,6 +121,9 @@ class SplitK2CtaGemmKernel:
         prestage: bool = False,
         scatter_slots: int = 0,
         scatter_peer_stride_el: int = 0,
+        tile_n: int = 128,
+        oversized: bool = False,
+        vec_store: bool = False,
     ):
         #: Scatter epilogue (the TEP8 direct hop's o_proj producer, hop128 fb layout): element (feature m,
         #: token t) goes to C + (m // 64) * slots * 64 + (t // 8) * 64 + m % 64 + (t % 8) * peer_stride_el
@@ -145,7 +152,18 @@ class SplitK2CtaGemmKernel:
         self.prestage = bool(prestage) and self.use_pdl
         self.requested_stages = int(ab_stages)
         self.acc_dtype = cutlass.Float32
-        self.mma_tiler_mn = PAIR_TILE_MN
+        if int(tile_n) not in TILE_NS or (
+            int(tile_n) > PAIR_TILE_MN[1] and (int(split_k) != 1 or int(scatter_slots) <= 0)
+        ):
+            raise ValueError(
+                f"tile_n is one of {TILE_NS}; above {PAIR_TILE_MN[1]} only for the split_k-1 scatter, got "
+                f"{tile_n} at split_k {split_k}"
+            )
+        #: Tokens of one pair tile (kernel N).
+        self.tile_n = int(tile_n)
+        self.oversized = bool(oversized)
+        self.vec_store = bool(vec_store) and self.scatter_slots == 0 and not self.rs
+        self.mma_tiler_mn = (PAIR_TILE_MN[0], self.tile_n)
         self.cluster_shape_mn = (2, self.split_k)
         self.cta_group = tcgen05.CtaGroup.TWO
         self.epilogue_warp_id = (0, 1, 2, 3)
@@ -193,8 +211,16 @@ class SplitK2CtaGemmKernel:
             self.mailbox_elems = (self.split_k - 1) * tile_elems // self.split_k
         else:
             self.mailbox_elems = (self.split_k - 1) * tile_elems
-        fit = (_OPTIN_SMEM_BYTES - self.mailbox_elems * 4 - 2048) // stage_bytes
-        stages = min(fit, 12)
+        cap = _OPTIN_SMEM_BYTES
+        max_stg = 12
+        if self.oversized:
+            from . import splitk_gemm as _sk1
+
+            _sk1._resolve_smem_capacity()
+            cap = _sk1._SMEM_CAPACITY_BYTES
+            max_stg = 16
+        fit = (cap - self.mailbox_elems * 4 - 2048) // stage_bytes
+        stages = min(fit, max_stg)
         if self.requested_stages:
             stages = min(stages, self.requested_stages)
         if stages < 2:
@@ -595,13 +621,12 @@ class SplitK2CtaGemmKernel:
                                     tTR_rAcc[4 * g + i] = tTR_rAcc[4 * g + i] + mailbox[off + i]
                         tTR_gC_s = tTR_gC[(None, None, None, s)]
                         tTR_cC_s = tTR_cC[(None, None, None, s)]
-                        if cutlass.const_expr(self.scatter_slots > 0):
-                            # Scatter: stage the rounded tile token-major in the (now free) A stages, as the
-                            # 1-CTA scatter producer does; the 16-byte stores follow after the subtile loop.
+                        if cutlass.const_expr(self.scatter_slots > 0 or self.vec_store):
+                            # Stage the rounded tile token-major in the (now free) A stages for 16-byte stores.
                             for v in cutlass.range_constexpr(vals):
                                 crd = tTR_cC_s[v]
                                 st = cute.make_tensor(
-                                    sT_ptr + (crd[0] % 64) + (crd[1] % 128) * pitch,
+                                    sT_ptr + (crd[0] % 64) + (crd[1] % self.tile_n) * pitch,
                                     cute.make_layout(1),
                                 )
                                 st[0] = tTR_rAcc[v].to(self.c_dtype)
@@ -609,10 +634,40 @@ class SplitK2CtaGemmKernel:
                             for v in cutlass.range_constexpr(vals):
                                 if cute.elem_less(tTR_cC_s[v], mC_mnl.shape):
                                     tTR_gC_s[v] = tTR_rAcc[v].to(self.c_dtype)
+            if cutlass.const_expr(self.vec_store):
+                if k_rank == 0:
+                    cute.arch.barrier(barrier_id=3, number_of_threads=self.epilog_threads)
+                    atom = cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(), self.c_dtype, num_bits_per_copy=128
+                    )
+                    vec = cute.make_rmem_tensor(cute.make_layout((8,)), self.c_dtype)
+                    fchunk = tidx % 8
+                    tok_base = tidx // 8
+                    t0 = tile_n * self.tile_n
+                    m0 = bidx * 64
+                    n_dim = mC_mnl.shape[0]
+                    rows_dim = mC_mnl.shape[1]
+                    for r_step in cutlass.range_constexpr(self.tile_n // 16):
+                        tok = tok_base + r_step * 16
+                        if t0 + tok < rows_dim:
+                            src = cute.make_tensor(
+                                (sT_ptr + tok * pitch + fchunk * 8).align(16),
+                                cute.make_layout((8,)),
+                            )
+                            dst = cute.make_tensor(
+                                (
+                                    mC_mnl.iterator
+                                    + Int64(t0 + tok) * Int64(n_dim)
+                                    + Int64(m0 + fchunk * 8)
+                                ).align(16),
+                                cute.make_layout((8,)),
+                            )
+                            cute.copy(atom, src, vec)
+                            cute.copy(atom, vec, dst)
             if cutlass.const_expr(self.scatter_slots > 0):
                 # hop128 fb layout from the staged tile (the 1-CTA scatter producer's wide-tile store, cta_m 64,
-                # cta_n 128): token tok of this tile (owner p = tok % 8, slot s = tok // 8) goes to slot
-                # t0 / 8 + s of owner p; each 8-thread group writes one 128-byte run.
+                # cta_n tile_n): token tok of this tile (owner p = tok % 8, slot s = tok // 8) goes to slot
+                # t0 / 8 + s of owner p; each 8-thread group writes one 128-byte run (8 rounds per 128 tokens).
                 cute.arch.barrier(barrier_id=3, number_of_threads=self.epilog_threads)
                 atom = cute.make_copy_atom(
                     cute.nvgpu.CopyUniversalOp(), self.c_dtype, num_bits_per_copy=128
@@ -621,8 +676,8 @@ class SplitK2CtaGemmKernel:
                 warp = tidx // 32
                 lane = tidx % 32
                 fchunk = lane % 8
-                t0 = tile_n * 128
-                for j in cutlass.range_constexpr(8):
+                t0 = tile_n * self.tile_n
+                for j in cutlass.range_constexpr(self.tile_n // 16):
                     p = warp + 4 * ((j // 2) % 2)
                     sl = 4 * (j % 2) + lane // 8 + 8 * (j // 4)
                     tok = p + 8 * sl
@@ -677,6 +732,9 @@ def _compiled(
     prestage: bool = False,
     scatter_slots: int = 0,
     scatter_peer_stride_el: int = 0,
+    tile_n: int = 128,
+    oversized: bool = False,
+    vec_store: bool = False,
 ):
     kernel = SplitK2CtaGemmKernel(
         split_k,
@@ -688,6 +746,9 @@ def _compiled(
         prestage,
         scatter_slots,
         scatter_peer_stride_el,
+        tile_n,
+        oversized,
+        vec_store,
     )
     dummy = _torch.empty(16, dtype=_torch.bfloat16, device="cuda")
     ptr = lambda: make_ptr(  # noqa: E731
@@ -733,6 +794,9 @@ def run_splitk_2cta(
     rs: bool = False,
     k_tile: int = 64,
     prestage: bool = False,
+    tile_n: int = 128,
+    oversized: bool = False,
+    vec_store: bool = False,
 ) -> _torch.Tensor:
     """``out = x @ w.T`` in one launch (see the module docstring); ``rs`` the reduce-scatter
     epilogue (``SplitK2CtaGemmKernel``)."""
@@ -745,6 +809,11 @@ def run_splitk_2cta(
         bool(rs),
         int(k_tile),
         bool(prestage),
+        0,
+        0,
+        int(tile_n),
+        bool(oversized),
+        bool(vec_store),
     )
     mk = lambda t: make_ptr(  # noqa: E731
         cutlass.BFloat16, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
@@ -763,12 +832,16 @@ def run_splitk_2cta_scatter(
     slots: int,
     prestage: bool = True,
     prefetch_a: bool = True,
+    tile_n: int = 128,
+    k_tile: int = 64,
+    oversized: bool = False,
 ) -> _torch.Tensor:
     """The hop128 direct-scatter o_proj producer on the 2-CTA kernel at split_k 1 (B4): ``out`` [rows, 8192] is
     the producer view of token 0 (only its address is used); token t of feature m lands as ``run_splitk_scatter_wide``
     stores it (fb layout, ``slots`` slots per source). split_k 1: one full-K FP32 accumulation in K order per
-    element, rounded once -- the served producer's bits."""
-    rows, n, k = check(x, w, out, 1, 64)
+    element, rounded once -- the served producer's bits. ``tile_n`` 256: 256-token pair tiles (one token tile up to
+    256 rows, one wave of 64 pairs), the same per-element accumulation."""
+    rows, n, k = check(x, w, out, 1, k_tile)
     if n != 8192 or peer_stride_bytes % 16 or slots % 8 or slots * 8 < rows:
         raise ValueError(
             f"2-CTA scatter: 8192 columns, {slots} slots >= rows / 8, 16-B stride; got {rows} x {n}"
@@ -779,10 +852,13 @@ def run_splitk_2cta_scatter(
         0,
         bool(prefetch_a),
         False,
-        64,
+        int(k_tile),
         bool(prestage),
         int(slots),
         int(peer_stride_bytes // 2),
+        int(tile_n),
+        bool(oversized),
+        False,
     )
     mk = lambda t: make_ptr(  # noqa: E731
         cutlass.BFloat16, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16

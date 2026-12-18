@@ -19,19 +19,23 @@ built-in router.
 
 Numerics: bitwise; see ``stage_moe``.
 
+Both residual joins of the stage's context calls run the vectorized CUDA join (``rows``,
+``cuda_join``) where it takes the call.
+
 Construction-time; agreed over the stages (``dispatch.agreed_install``): every stage checks
 its layers, the outcome is agreed, and only then are the layers re-classed.
 """
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Tuple
 
 from tensorrt_llm.logger import logger
 
 from ... import dispatch as _dispatch
 from ..._tep import module as _tep_module
 from .. import stage_moe as _stage_moe
+from . import rows as _rows
 
 
 class StageAttnJoin:
@@ -56,10 +60,12 @@ class StageAttnJoin:
             and moe.stage_takes(branch)
             and _stage_moe.fp32_router_input_takes(moe, branch)
         ):
-            router_input = _tep_module("kernels.context_sequence_parallel.router_input")
-            joined = router_input.join_with_router_input(
-                self, residual, branch, eps, next_norm, gain
-            )
+            joined = _rows.join_router_rows(self, residual, branch, eps, next_norm, gain)
+            if joined is None:
+                router_input = _tep_module("kernels.context_sequence_parallel.router_input")
+                joined = router_input.join_with_router_input(
+                    self, residual, branch, eps, next_norm, gain
+                )
             if joined is not None:
                 updated, next_input, fp32_rows = joined
                 moe.stage_router_input = (next_input, fp32_rows)
@@ -67,18 +73,19 @@ class StageAttnJoin:
         return super()._add_after_rmsnorm_and_norm(residual, branch, eps, next_norm, gain)
 
 
-_CLASSES: Dict[type, type] = {}
+_CLASSES: Dict[Tuple[type, type], type] = {}
 
 
-def _with_mixin(base: type) -> type:
-    """``base`` with ``StageAttnJoin`` in front, one class per base."""
-    if issubclass(base, StageAttnJoin):
+def _with_mixin(base: type, mixin: type = StageAttnJoin) -> type:
+    """``base`` with ``mixin`` in front, one class per (base, mixin)."""
+    if issubclass(base, mixin):
         return base
-    if base not in _CLASSES:
-        _CLASSES[base] = type(
-            "StageAttnJoinOver" + base.__name__, (StageAttnJoin, base), {"__module__": __name__}
+    key = (base, mixin)
+    if key not in _CLASSES:
+        _CLASSES[key] = type(
+            mixin.__name__ + "Over" + base.__name__, (mixin, base), {"__module__": __name__}
         )
-    return _CLASSES[base]
+    return _CLASSES[key]
 
 
 def install(text_model, mapping, step: "_stage_moe.StageStep") -> int:
@@ -87,7 +94,8 @@ def install(text_model, mapping, step: "_stage_moe.StageStep") -> int:
     Raises ``ValueError`` on every stage alike when some stage refuses (a layer whose
     ``add_attn`` or MoE is not the built-in one).
     """
-    layers = _dispatch.owned_layers(text_model)
+    layers = _dispatch.join_layers(text_model)
+    moe_layers = _dispatch.ffn_layers(text_model)
 
     def check() -> None:
         from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenGatedResidual
@@ -102,10 +110,10 @@ def install(text_model, mapping, step: "_stage_moe.StageStep") -> int:
                 f"{_dispatch.TAG} context_router_input re-classes the built-in gated residual; "
                 f"layers {wrong} carry another class"
             )
-        _stage_moe.check(layers)
+        _stage_moe.check(moe_layers)
 
     _dispatch.agreed_install(mapping, check, (ValueError,))
-    _stage_moe.adopt(layers, step, router_input=True)
+    _stage_moe.adopt(moe_layers, step, router_input=True)
     for layer in layers:
         join = layer.add_attn
         mixed = _with_mixin(type(join))
@@ -115,9 +123,15 @@ def install(text_model, mapping, step: "_stage_moe.StageStep") -> int:
         # MoE under the join's children (the module tree would hold it twice).
         object.__setattr__(join, "_stage_step", step)
         object.__setattr__(join, "_stage_moe", layer.feed_forward)
+        ffn_join = layer.add_ffn
+        if not isinstance(ffn_join, _rows.StageFfnJoin):
+            ffn_join.__class__ = _with_mixin(type(ffn_join), _rows.StageFfnJoin)
+        object.__setattr__(ffn_join, "_stage_step", step)
+    _rows._cuda_join.precompile()
     logger.info(
         f"{_dispatch.TAG} context_router_input: the attention-side join of the {len(layers)} "
         f"layers of stage {text_model._pp_stage} writes the router's FP32 input on context "
         f"calls of {_stage_moe.MIN_ROWS} rows or more (no BF16 -> FP32 copy before the router)"
+        + "; both residual joins run the sm_107 vectorized CUDA join"
     )
     return len(layers)

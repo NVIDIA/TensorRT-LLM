@@ -1267,7 +1267,7 @@ class DecoderRunner(ScheduledModelRunner):
             # Helix CP does not support warmup with context requests.
             if self.mapping.has_cp_helix() and num_tokens != num_gen_tokens:
                 continue
-            if num_gen_tokens and self._config.context_only:
+            if num_gen_tokens and getattr(self._config, "context_only", False):
                 continue
             try:
                 with self._release_batch_context(
@@ -1380,7 +1380,7 @@ class DecoderRunner(ScheduledModelRunner):
             )
 
         for num_tokens, num_gen_requests in warmup_requests_configs:
-            if num_gen_requests and self._config.context_only:
+            if num_gen_requests and getattr(self._config, "context_only", False):
                 continue
             warmup_request = self._create_warmup_request(
                 resource_manager, num_tokens=num_tokens, num_gen_requests=num_gen_requests
@@ -1539,7 +1539,7 @@ class DecoderRunner(ScheduledModelRunner):
         if (
             self.guided_decoder is None
             and not self.mapping.has_pp()
-            and not self._config.context_only
+            and not getattr(self._config, "context_only", False)
         ):
             # Add generation request to warmup the autotuner cache.
             warmup_configs.append((1 + self._config.max_total_draft_tokens, 1))
@@ -3279,6 +3279,11 @@ class DecoderRunner(ScheduledModelRunner):
         # Any full pass invalidates the steady-state cache; it is re-recorded
         # at the end of this pass when the batch qualifies.
         self._steady_gen_cache = None
+        # TLLM_HOST_PHASE_PREPARE_SUBS: the pieces below as sub-timers (prep.<piece>), None otherwise.
+        laps_of = getattr(self, "host_laps", None)
+        laps = laps_of() if laps_of is not None else None
+        if laps is not None:
+            laps.next("prep.ctx_requests")
 
         # Hoist self.use_mrope to a function-scope local so the per-request /
         # per-context-request mrope branches use LOAD_FAST instead of LOAD_ATTR.
@@ -3479,6 +3484,8 @@ class DecoderRunner(ScheduledModelRunner):
             text_token_indices_ctx = None
             mm_token_indices = None
 
+        if laps is not None:
+            laps.next("prep.gen_requests")
         # Requests with draft tokens are treated like extend requests. Dummy extend requests should be
         # at the end of extend_requests.
         extend_requests = []
@@ -3935,6 +3942,8 @@ class DecoderRunner(ScheduledModelRunner):
             # reachable for text-only batches on MRoPE models.
             mrope_delta_read_seq_slots.clear()
 
+        if laps is not None:
+            laps.next("prep.host_tensors")
         previous_batch_len = len(previous_batch_indices)
 
         def previous_seq_slots_device():
@@ -4226,8 +4235,12 @@ class DecoderRunner(ScheduledModelRunner):
         # and KVCacheParams holds the list by reference. Snapshot the true
         # pre-prepare counts so the steady-gen recording below stores values
         # that the per-step prepare() can re-clamp from scratch.
+        if laps is not None:
+            laps.next("prep.attn_metadata")
         num_cached_tokens_snapshot = list(num_cached_tokens_per_seq)
         attn_metadata.prepare()
+        if laps is not None:
+            laps.next("prep.extra_lora")
         extra_model_inputs = extra_inputs.build(attn_metadata, resource_manager)
 
         peft_cache_manager = resource_manager and resource_manager.get_resource_manager(
@@ -4254,6 +4267,8 @@ class DecoderRunner(ScheduledModelRunner):
             spec_metadata.num_generations = scheduled_requests.num_generation_requests
             spec_metadata.seq_lens = sequence_lengths
 
+        if laps is not None:
+            laps.next("prep.dp_counts")
         spec_all_rank_counts = None
         if spec_metadata is not None and self._config.enable_attention_dp:
             (attn_all_rank_num_tokens, spec_all_rank_counts) = (
@@ -4266,6 +4281,8 @@ class DecoderRunner(ScheduledModelRunner):
                 mapping=self.mapping,
                 dist=self.dist,
             )
+        if laps is not None:
+            laps.next("prep.padding_inputs")
         # A breakable-graph batch that will not replay must not be padded
         # either: the eager path runs attention on attn_metadata.num_tokens
         # (real) tokens while the rest of the model body keeps the padded
@@ -4352,6 +4369,8 @@ class DecoderRunner(ScheduledModelRunner):
         if bool(lora_params):
             inputs["lora_params"] = lora_params
 
+        if laps is not None:
+            laps.next("prep.spec_metadata")
         if spec_metadata is not None:
             total_draft_lens = sum(draft_lens)
             spec_metadata.draft_tokens = self.draft_tokens_cuda[:total_draft_lens]
@@ -4381,6 +4400,8 @@ class DecoderRunner(ScheduledModelRunner):
             if self._config.enable_attention_dp:
                 set_spec_metadata_all_rank_num_tokens(spec_metadata, *spec_all_rank_counts)
 
+        if laps is not None:
+            laps.next("prep.tail")
         if mm_token_indices is not None:
             ship_multimodal_indices(
                 inputs,
@@ -4464,6 +4485,8 @@ class DecoderRunner(ScheduledModelRunner):
                 }
 
         gather_ids_device = self.gather_ids_cuda[: len(gather_ids)] if enable_spec_decode else None
+        if laps is not None:
+            laps.end()
         return inputs, gather_ids_device, runtime_draft_len
 
     @nvtx_range("_prepare_inputs")
@@ -4622,6 +4645,11 @@ class DecoderRunner(ScheduledModelRunner):
         with self.cuda_graph_runner.pad_batch(
             graph_requests, resource_manager, runtime_draft_len
         ) as padded_graph_requests:
+            # The rows the padding added to this forward (every rank under attention DP pads to the largest batch's
+            # graph): the iteration line's cuda_graph_padding_rows, counted in its num_generation_tokens.
+            self.iter_states["cuda_graph_padding_rows"] = getattr(
+                self.cuda_graph_runner, "last_padding_rows", 0
+            )
             # Callee already no-ops when use_mrope=False, but the Python call /
             # frame setup itself is non-trivial under high concurrency. Gating
             # at the caller avoids that overhead for non-mrope models.
@@ -4731,22 +4759,30 @@ class DecoderRunner(ScheduledModelRunner):
                     enable_spec_decode=enable_spec_decode,
                     promoted=bool(execution_promoted_context_ids),
                 )
+            host_sub = getattr(
+                self, "host_sub", None
+            )  # TLLM_HOST_PHASE_FORWARD_SUBS: the executor's sub-timers
             try:
-                inputs, gather_ids, runtime_draft_len = self._prepare_inputs(
-                    execution_requests,
-                    kv_cache_manager,
-                    attn_metadata,
-                    spec_metadata,
-                    new_tensors_device,
-                    cache_indirection_buffer,
-                    resource_manager,
-                    can_run_graph,
-                    execution_promoted_context_ids,
-                    use_lora_graph=use_lora_graph,
-                    enable_spec_decode=enable_spec_decode,
-                    runtime_draft_len=runtime_draft_len,
-                    is_dummy=is_dummy,
-                )
+                with (
+                    host_sub("forward.prepare_inputs")
+                    if host_sub is not None
+                    else contextlib.nullcontext()
+                ):
+                    inputs, gather_ids, runtime_draft_len = self._prepare_inputs(
+                        execution_requests,
+                        kv_cache_manager,
+                        attn_metadata,
+                        spec_metadata,
+                        new_tensors_device,
+                        cache_indirection_buffer,
+                        resource_manager,
+                        can_run_graph,
+                        execution_promoted_context_ids,
+                        use_lora_graph=use_lora_graph,
+                        enable_spec_decode=enable_spec_decode,
+                        runtime_draft_len=runtime_draft_len,
+                        is_dummy=is_dummy,
+                    )
             except BaseException:
                 if stager is not None:
                     stager.discard()
@@ -4800,11 +4836,16 @@ class DecoderRunner(ScheduledModelRunner):
                         and not has_multimodal_inputs
                         and breakable_runner.has_graph(num_tokens)
                     )
-                    if can_run_breakable_graph and not breakable_runner.is_warming_up:
-                        outputs = breakable_runner.execute(num_tokens, forward_step)
-                    else:
-                        # real eager or BCG warmup or PCG
-                        outputs = forward_step()
+                    with (
+                        host_sub("forward.run")
+                        if host_sub is not None
+                        else contextlib.nullcontext()
+                    ):
+                        if can_run_breakable_graph and not breakable_runner.is_warming_up:
+                            outputs = breakable_runner.execute(num_tokens, forward_step)
+                        else:
+                            # real eager or BCG warmup or PCG
+                            outputs = forward_step()
                 else:
                     needs_capture = self.cuda_graph_runner.needs_capture(key)
                     if needs_capture:

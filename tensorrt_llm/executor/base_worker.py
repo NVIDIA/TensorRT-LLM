@@ -86,6 +86,23 @@ def _init_hf_modules():
 _init_hf_modules()
 
 
+def _kv_l1_endpoints() -> Optional[List[str]]:
+    """The side-channel endpoints of the cross-worker shared L1, by rank.
+
+    One per attention-DP rank of this server (TRTLLM_KV_L1_GLOBAL), or None
+    when it is not running.
+    """
+    from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.global_settings import \
+        l1_global_enabled
+    if not l1_global_enabled():
+        return None
+    from tensorrt_llm._torch.pyexecutor.connectors.l1_peer import get_service
+    service = get_service()
+    if service is None or not getattr(service, "global_on", False):
+        return None
+    return list(service.endpoints)
+
+
 class BaseWorker(GenerationExecutor):
 
     class WorkerExit(GeneratorExit):
@@ -1043,7 +1060,12 @@ class BaseWorker(GenerationExecutor):
         if self.engine is None or self.engine.kv_cache_transceiver is None:
             logger.warning("Engine or kv cache transceiver is not initialized")
             return {}
-        return self.engine.kv_cache_transceiver.get_disaggregated_params()
+        params = self.engine.kv_cache_transceiver.get_disaggregated_params()
+        endpoints = _kv_l1_endpoints()
+        if endpoints:
+            # /server_info moves them to a key of their own.
+            params = {**params, "kv_l1_endpoints": endpoints}
+        return params
 
     def get_cache_transceiver(self) -> Optional["KvCacheTransceiver"]:
         if self.engine is None:

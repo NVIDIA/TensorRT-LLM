@@ -154,6 +154,7 @@ class NvFp4WeightView:
     fc2_global_scale: torch.Tensor
     expert_size_per_partition: int
     slot_start: int
+    fc1_up_global_scale: Optional[torch.Tensor] = None
 
 
 @torch.compile(options={"max-autotune": True})
@@ -342,7 +343,8 @@ class CuteDslFusedMoENvfp4Runner(TunableRunner):
                  scaling_vector_size: int = 16,
                  use_direct_expert_metadata: bool = False,
                  use_locality_domain: bool = False,
-                 workload_identity: Optional[Tuple] = None):
+                 workload_identity: Optional[Tuple] = None,
+                 do_finalize: bool = True):
         super().__init__()
         self.forward_impl = forward_impl
         self.num_experts = num_experts
@@ -358,6 +360,7 @@ class CuteDslFusedMoENvfp4Runner(TunableRunner):
         self.output_dtype = output_dtype
         self.scaling_vector_size = scaling_vector_size
         self.workload_identity = workload_identity
+        self.do_finalize = do_finalize
 
     def unique_id(self):
         identity = (
@@ -477,7 +480,8 @@ class CuteDslFusedMoENvfp4Runner(TunableRunner):
         count_native_kwargs = {} if self.use_locality_domain else dict(
             recv_expert_count=recv_expert_count,
             deep_ep_expert_capacity=deep_ep_expert_capacity,
-            use_count_native_expert_metadata=self.use_direct_expert_metadata)
+            use_count_native_expert_metadata=self.use_direct_expert_metadata,
+            do_finalize=self.do_finalize)
         return self.forward_impl(*forward_inputs,
                                  enable_alltoall=self.enable_alltoall,
                                  tile_size=tile_size,
@@ -689,6 +693,9 @@ class CuteDslFusedMoE(MoEImplBase):
         supports_deep_ep_direct_metadata=True)
 
     input_requirement = MoEInputRequirement(routing_scales_dtype=torch.float32)
+
+    # The SM100/103 SwiGLU epilogue scales the up half by its own global scale.
+    takes_up_alpha = True
 
     # Kinds mirror the act-fusion kernels' own SUPPORTED_ACTIVATION_TYPES.
     # There are two of them and ``run_moe_nvfp4`` picks between them by SM:
@@ -958,6 +965,7 @@ class CuteDslFusedMoE(MoEImplBase):
             fc2_global_scale=self.quant_scales.fc2_global,
             expert_size_per_partition=self.expert_size_per_partition,
             slot_start=self.slot_start,
+            fc1_up_global_scale=getattr(self, "fc31_up_alpha", None),
         )
 
     @property
@@ -986,6 +994,13 @@ class CuteDslFusedMoE(MoEImplBase):
 
     def _supports_load_balancer(self) -> bool:
         return True
+
+    def supports_unfinalized_output(self) -> bool:
+        # do_finalize=False runs the plain NVFP4 FC2 grouped GEMM, which SM107
+        # lacks. Asked before create_weights, so read the quant config.
+        return (self.quant_config is not None
+                and self.quant_config.layer_quant_mode.has_nvfp4()
+                and get_sm_version() != 107)
 
     def _check_configs(self):
         assert self._weights_created
@@ -1067,6 +1082,7 @@ class CuteDslFusedMoE(MoEImplBase):
         recv_expert_count: Optional[torch.Tensor] = None,
         deep_ep_expert_capacity: Optional[int] = None,
         use_deep_ep_direct_metadata: bool = False,
+        do_finalize: bool = True,
     ) -> torch.Tensor:
         """NVFP4 MoE computation.
 
@@ -1162,11 +1178,12 @@ class CuteDslFusedMoE(MoEImplBase):
             top_k=effective_top_k,
             num_local_experts=weight_view.expert_size_per_partition,
             local_expert_offset=weight_view.slot_start,
-            enable_finalize_fusion=self.use_fused_finalize,
+            enable_finalize_fusion=self.use_fused_finalize and do_finalize,
             enable_alltoall=enable_alltoall,
             workload_identity=workload_identity,
             use_direct_expert_metadata=use_direct_expert_metadata,
             use_locality_domain=use_locality_domain,
+            do_finalize=do_finalize,
         )
 
         if use_direct_expert_metadata:
@@ -1192,11 +1209,13 @@ class CuteDslFusedMoE(MoEImplBase):
         recv_expert_count: Optional[torch.Tensor] = None,
         deep_ep_expert_capacity: Optional[int] = None,
         use_count_native_expert_metadata: bool = False,
+        do_finalize: bool = True,
     ) -> torch.Tensor:
         """Non-DWDP NVFP4 MoE implementation using single-tensor ops."""
         output_dtype = torch.bfloat16
         sm_version = get_sm_version()
         use_rubin = (sm_version == 107 and IS_CUTLASS_DSL_RUBIN_AVAILABLE)
+        use_fused_finalize = self.use_fused_finalize and do_finalize
 
         effective_top_k = token_selected_experts.size(1)
         esp = weight_view.expert_size_per_partition
@@ -1247,7 +1266,7 @@ class CuteDslFusedMoE(MoEImplBase):
             )
 
         has_aux_streams = self._has_moe_output_memset_aux_stream()
-        if self.use_fused_finalize and has_aux_streams:
+        if use_fused_finalize and has_aux_streams:
             memset_stream = self._moe_output_memset_run_stream()
             self.event_dict[EventType.Main].record()
             moe_output.record_stream(memset_stream)
@@ -1311,6 +1330,7 @@ class CuteDslFusedMoE(MoEImplBase):
         else:
             gather_act_kwargs["activation_type"] = self.activation_type
             gather_act_kwargs["swiglu_limit_scalar"] = self.act_clamp
+            gather_act_kwargs["alpha_up"] = weight_view.fc1_up_global_scale
         gather_act_kwargs["activation_type"] = self.activation_type
         # ``act_alpha`` / ``act_beta`` are where ``SiTuActivation.constants()``
         # lands: gate_softcap -> alpha, linear_softcap -> beta, both reduced to
@@ -1324,7 +1344,7 @@ class CuteDslFusedMoE(MoEImplBase):
 
         x, x_sf = gather_act_op(**gather_act_kwargs)
 
-        if self.use_fused_finalize:
+        if use_fused_finalize:
             if has_aux_streams:
                 self.event_dict[EventType.MoeOutputMemset].wait()
             elif use_count_native_expert_metadata:
@@ -1415,6 +1435,8 @@ class CuteDslFusedMoE(MoEImplBase):
                 tile_size=tile_size,
                 output_dtype=output_dtype,
             )
+            if not do_finalize:
+                return x, token_final_scales, expanded_idx_to_permuted_idx
             torch.ops.trtllm.moe_unpermute_inplace(
                 permuted_input=x,
                 output=moe_output,
@@ -2012,6 +2034,7 @@ class CuteDslFusedMoE(MoEImplBase):
                 recv_expert_count=plan.recv_expert_count,
                 deep_ep_expert_capacity=plan.deep_ep_expert_capacity,
                 use_deep_ep_direct_metadata=plan.use_deep_ep_direct_metadata,
+                do_finalize=ctx.do_finalize,
             )
         elif self.has_deepseek_fp8_block_scales:
             result = self.run_moe_fp8_block_scales(

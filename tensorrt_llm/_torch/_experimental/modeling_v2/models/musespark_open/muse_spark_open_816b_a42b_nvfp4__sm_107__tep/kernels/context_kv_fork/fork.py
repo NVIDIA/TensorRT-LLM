@@ -1967,7 +1967,9 @@ class ContextKvForkDFlashWorker(DFlashWorker):
         bonus = gen_accepted_tokens.gather(1, bonus_idx).squeeze(1).long()
         ctx_len_gen = self._ctx_len[slots]
         j_block = torch.arange(block_size, dtype=torch.long, device="cuda")
-        ctx_len_now = (ctx_len_gen + gen_num_accepted.long()).clamp_(max=self._max_ctx)
+        # Keep the whole draft block below max_ctx (see DFlashWorker).
+        ctx_len_cap = self._max_ctx - block_size
+        ctx_len_now = (ctx_len_gen + gen_num_accepted.long()).clamp_(max=ctx_len_cap)
         query_position_ids = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
 
         # Past the main stream's last read of _ctx_len: the side stream may

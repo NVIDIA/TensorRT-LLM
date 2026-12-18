@@ -22,7 +22,10 @@ slots in physical GPU order, so two ranks on one socket never pick the same core
 other thread of the process tree (loader / saver / probe threads, Mooncake transfer threads, MPI and UCX helpers,
 child processes) off the dedicated cores of every GPU on the node, re-checking every 1 s for 3 minutes and every 5 s
 after, so threads created later (a thread pool spawned lazily by the executor thread inherits its mask) are moved
-too, and re-asserts the executor thread's own mask if something rebinds it.
+too, and re-asserts the executor thread's own mask if something rebinds it. Under trtllm-llmapi-launch the endpoint's
+server process is not this process's child but its sibling (both are children of the launcher's shell, which
+exports its pid as `TLLM_LLMAPI_LAUNCH_PID`): the tree is then the launcher's, so the server's threads are kept off
+the dedicated cores too, as they are when the server is the executor process's child (disaggregated_mpi_worker).
 
 Interaction with `TLLM_NUMA_AWARE_WORKER_AFFINITY=1` (`llmapi.utils.configure_cpu_affinity`): that binds every
 thread to its GPU's NUMA CPUs first, and `PyExecutor.start_worker` re-applies it to all threads just before the
@@ -49,6 +52,7 @@ from tensorrt_llm.logger import logger
 __all__ = ["EXECUTOR_PIN_ENV", "maybe_pin_executor_thread", "plan_pin"]
 
 EXECUTOR_PIN_ENV = "TRTLLM_EXECUTOR_THREAD_PIN"
+LAUNCH_PID_ENV = "TLLM_LLMAPI_LAUNCH_PID"  # trtllm-llmapi-launch's shell
 PIN_CORES_ENV = "TRTLLM_M31_HS_PIN_CORES"
 PIN_RESERVE_TAIL_ENV = "TRTLLM_M31_HS_PIN_RESERVE_TAIL"
 
@@ -197,6 +201,51 @@ def _local_rank(device: int) -> int:
     return device
 
 
+def _ppid(pid: int, proc: str = "/proc") -> Optional[int]:
+    try:
+        # /proc/<pid>/stat: pid (comm) state ppid ...; comm may hold spaces and parentheses
+        return int(_read(f"{proc}/{pid}/stat").rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def remask_root(pid: int, env=None, proc: str = "/proc") -> int:
+    """The process whose tree the remask covers: trtllm-llmapi-launch's shell (`TLLM_LLMAPI_LAUNCH_PID`) when it is an
+    ancestor of `pid`, else `pid` (srun / MPI-world launches, a stale or foreign value, an unreadable parent)."""
+    raw = (os.environ if env is None else env).get(LAUNCH_PID_ENV, "").strip()
+    if not raw.isdigit():
+        return pid
+    launcher, cur = int(raw), pid
+    for _ in range(64):
+        cur = _ppid(cur, proc)
+        if cur is None or cur <= 1:
+            return pid
+        if cur == launcher:
+            return launcher
+    return pid
+
+
+def tree_tids(root: int, proc: str = "/proc"):
+    """(pid, tid) of every thread of `root`'s process tree (children read from /proc/<pid>/task/<tid>/children)."""
+    pending, seen = [root], set()
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            tids = os.listdir(f"{proc}/{pid}/task")
+        except OSError:
+            continue
+        for name in tids:
+            yield pid, int(name)
+            try:
+                children = _read(f"{proc}/{pid}/task/{name}/children")
+            except OSError:
+                continue
+            pending.extend(int(child) for child in children.split())
+
+
 def _remask_loop(exec_tid: int, dedicated: Set[int], exclude: Set[int], allowed: Set[int]) -> None:
     started = time.monotonic()
     self_tid = threading.get_native_id()
@@ -204,38 +253,22 @@ def _remask_loop(exec_tid: int, dedicated: Set[int], exclude: Set[int], allowed:
         os.sched_setaffinity(0, allowed - exclude)
     except OSError:
         _stats["remask_err"] += 1
-    root = os.getpid()
+    root = remask_root(os.getpid())
     while True:
-        pending, seen = [root], set()
-        while pending:
-            pid = pending.pop()
-            if pid in seen:
+        for _, tid in tree_tids(root):
+            if tid == self_tid:
                 continue
-            seen.add(pid)
             try:
-                tids = os.listdir(f"/proc/{pid}/task")
-            except OSError:
-                continue
-            for name in tids:
-                tid = int(name)
-                if tid == self_tid:
-                    continue
-                try:
-                    current = os.sched_getaffinity(tid)
-                    if tid == exec_tid:
-                        if current != dedicated:
-                            os.sched_setaffinity(tid, dedicated)
-                            _stats["remask"] += 1
-                    elif current & exclude:
-                        os.sched_setaffinity(tid, remask_target(current, allowed, exclude))
+                current = os.sched_getaffinity(tid)
+                if tid == exec_tid:
+                    if current != dedicated:
+                        os.sched_setaffinity(tid, dedicated)
                         _stats["remask"] += 1
-                except OSError:
-                    _stats["remask_err"] += 1
-                try:
-                    children = _read(f"/proc/{pid}/task/{tid}/children")
-                except OSError:
-                    continue
-                pending.extend(int(child) for child in children.split())
+                elif current & exclude:
+                    os.sched_setaffinity(tid, remask_target(current, allowed, exclude))
+                    _stats["remask"] += 1
+            except OSError:
+                _stats["remask_err"] += 1
         time.sleep(1.0 if time.monotonic() - started < 180 else 5.0)
 
 
@@ -279,9 +312,11 @@ def _pin(rank, device: Optional[int] = None) -> str:
         daemon=True,
     )
     thread.start()
+    root = remask_root(os.getpid())
     return (
         f"cpus={format_cpus(dedicated)} gpu={gpu} slot={slot} src={src} exclude={format_cpus(exclude)} "
-        f"allowed={len(allowed)} numa_aware={os.environ.get('TLLM_NUMA_AWARE_WORKER_AFFINITY', 'unset')}"
+        f"allowed={len(allowed)} numa_aware={os.environ.get('TLLM_NUMA_AWARE_WORKER_AFFINITY', 'unset')} "
+        f"tree={'launcher' if root != os.getpid() else 'self'}:{root}"
     )
 
 

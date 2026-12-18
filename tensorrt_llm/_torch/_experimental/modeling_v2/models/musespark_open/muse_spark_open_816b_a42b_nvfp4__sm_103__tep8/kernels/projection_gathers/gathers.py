@@ -5,7 +5,8 @@
 With ``MUSESPARK_OPEN_SHARDED_PROJECTIONS=1`` the built-in MoE computes its
 pool (8192 -> 4096) and unpool (4096 -> 8192) projections as column slices per
 rank of its TP8 (two trays) or TP4 (one tray) group and gathers each slice with
-a separate fabric kernel. On decode steps
+a separate fabric kernel (at TP16, four trays, ``ops/comm/sharded_projections``
+sets the same state up). On decode steps
 of at most 8 rows this fast path hands the slices straight to their consumers:
 
 * unpool: ``ops/comm/unpool_gather_boundary`` gathers the slice
@@ -524,7 +525,8 @@ def install(model: MuseSparkOpenModel, *, unpool: bool, pool: bool) -> dict:
             raise ValueError(
                 "[musespark_open] projection_gathers fuses the sharded projections' gathers; it needs "
                 "MUSESPARK_OPEN_SHARDED_PROJECTIONS=1 (TP8/EP8 or single-node TP4/EP4; on "
-                "sm107 with MUSESPARK_OPEN_SM107_FUSED_KERNELS=1)"
+                "sm107 with MUSESPARK_OPEN_SM107_FUSED_KERNELS=1), or at TP16/EP16 "
+                "ops/comm/sharded_projections.install"
             )
         for module, classes in (
             (layer, (MuseSparkOpenDecoderLayer,)),
@@ -538,6 +540,10 @@ def install(model: MuseSparkOpenModel, *, unpool: bool, pool: bool) -> dict:
                 )
     mapping = layers[0].mapping
     world = mapping.tp_size
+    # The fused pool consumer's thread map serves the group sizes its module names
+    # (``KERNEL_WORLDS`` where it declares them, else the inbox module's TP4 / TP8 ``WORLDS``);
+    # at another size the pool site keeps the built-in gather (the same on every rank).
+    pool = pool and world in getattr(_pool, "KERNEL_WORLDS", _pool.WORLDS)
     unpool, pool = fusable_sites(mapping, unpool=unpool, pool=pool)
     if not (unpool or pool):
         logger.warning(

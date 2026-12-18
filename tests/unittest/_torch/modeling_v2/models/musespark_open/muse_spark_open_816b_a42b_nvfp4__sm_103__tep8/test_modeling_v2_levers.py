@@ -218,6 +218,7 @@ SERVED_AT = {
     "drafter_preamble_from_commit": ({(107, 8)}, "lossless-bitwise", False),
     "head_sampler_coop_fold": ({(107, 4), (107, 8)}, "lossless-bitwise", False),
     "head_multimem_gather": ({(107, 8)}, "flagged", False),
+    "draft_head_sampled": (set(), "flagged", False),
     "half_window_experts": ({(103, 4), (107, 4)}, "composition", True),
     "hot_replicas": ({(103, 4), (107, 4)}, "composition", True),
     "prefill_cutedsl_experts": ({(107, 4)}, "composition", True),
@@ -255,7 +256,12 @@ def test_no_lever_without_a_stock_rule_is_served_on_sm103():
 
 def test_no_lossy_or_flagged_lever_is_on_by_default_anywhere():
     lossy = {name for name, row in ROWS.items() if row.kind.value in ("lossy", "flagged")}
-    assert lossy == {"context_fp8_dense", "context_fp8_attn_gather", "head_multimem_gather"}
+    assert lossy == {
+        "context_fp8_dense",
+        "context_fp8_attn_gather",
+        "head_multimem_gather",
+        "draft_head_sampled",
+    }
     for name in lossy:
         assert ROWS[name].stock is None, name
     for key, paths in TARGET_PATHS.items():

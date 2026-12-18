@@ -25,6 +25,15 @@ it on the served call: the first ``n`` eager calls of each layer (never inside a
 capture) also run unpinned twice, and the per-(token, slot) rows of the three calls are
 compared bit for bit and logged.
 
+``MUSESPARK_OPEN_PP_BF16_EXPERT_TILE_MIN_ROWS=<rows>`` (``MIN_ROWS_FLOOR..MAX_ROWS``; unset =
+``MIN_ROWS``) lowers the smallest call the pin acts on, so the partial context steps (request
+tails, small packed steps) of the BF16 expert layers run the pinned tile too; untuned, those calls
+also take the 32- or 64-row fallback tile. A call whose shape does not offer the pinned tactic keeps
+the op's own choice, as above. ``MUSESPARK_OPEN_PP_BF16_EXPERT_TILE_SMALL=64`` pins token tile
+64 (config 0) for the calls of ``MIN_ROWS_FLOOR`` rows up to that floor (exclusive), where tile 128
+leaves most of an expert's tile empty. Same numerics argument: every tactic reduces in the same K
+order.
+
 Unset (or ``off``), nothing is installed and the stage is the built-in one.
 """
 
@@ -53,6 +62,12 @@ TACTICS = {"128": (128, 0)}
 #: The rows of the calls the pin acts on: the context steps of 4096..8192 tokens.
 MIN_ROWS = 4096
 MAX_ROWS = 8192
+#: The knob that lowers the pin's row floor below ``MIN_ROWS``, and the lowest floor it accepts.
+MIN_ROWS_ENV = "MUSESPARK_OPEN_PP_BF16_EXPERT_TILE_MIN_ROWS"
+MIN_ROWS_FLOOR = 1024
+#: The knob for the calls below the row floor: unset or ``off`` keeps their own choice.
+SMALL_ENV = "MUSESPARK_OPEN_PP_BF16_EXPERT_TILE_SMALL"
+SMALL_TACTICS = {"64": (64, 0)}
 #: The experts of every MoE layer (the leaf must hold all of them on a stage).
 EXPERTS = 256
 
@@ -71,6 +86,43 @@ def knob() -> Optional[Tuple[int, int]]:
             f"{_dispatch.TAG} {ENV}={value!r}: expected one of off, {', '.join(sorted(TACTICS))}"
         )
     return TACTICS[value]
+
+
+def min_rows() -> int:
+    """The smallest call the pin acts on (``MIN_ROWS_ENV``, default ``MIN_ROWS``).
+
+    Raises:
+        ValueError: for a value that is not an integer in ``MIN_ROWS_FLOOR..MAX_ROWS``.
+    """
+    value = os.environ.get(MIN_ROWS_ENV, "").strip()
+    if not value:
+        return MIN_ROWS
+    try:
+        rows = int(value)
+    except ValueError as error:
+        raise ValueError(f"{_dispatch.TAG} {MIN_ROWS_ENV}={value!r} is not an integer") from error
+    if not MIN_ROWS_FLOOR <= rows <= MAX_ROWS:
+        raise ValueError(
+            f"{_dispatch.TAG} {MIN_ROWS_ENV}={value!r}: expected {MIN_ROWS_FLOOR}..{MAX_ROWS}"
+        )
+    return rows
+
+
+def small_knob() -> Optional[Tuple[int, int]]:
+    """The ``(tile_N, config)`` for the calls below the row floor, or None (``SMALL_ENV``).
+
+    Raises:
+        ValueError: for a value other than unset, ``off`` or a key of ``SMALL_TACTICS``.
+    """
+    value = os.environ.get(SMALL_ENV, "").strip().lower()
+    if value in ("", "off", "0"):
+        return None
+    if value not in SMALL_TACTICS:
+        raise ValueError(
+            f"{_dispatch.TAG} {SMALL_ENV}={value!r}: expected one of off, "
+            f"{', '.join(sorted(SMALL_TACTICS))}"
+        )
+    return SMALL_TACTICS[value]
 
 
 def check_calls() -> int:
@@ -257,7 +309,14 @@ def _report(layer_idx: int, rows: int, repeat: dict, pinned: dict) -> None:
     )
 
 
-def _wrap(moe, layer_idx: int, tactic: Tuple[int, int], checks: int) -> None:
+def _wrap(
+    moe,
+    layer_idx: int,
+    tactic: Tuple[int, int],
+    checks: int,
+    floor: int,
+    small: Optional[Tuple[int, int]] = None,
+) -> None:
     experts = moe.experts
     prior = experts.forward
     remaining = [checks]
@@ -267,18 +326,19 @@ def _wrap(moe, layer_idx: int, tactic: Tuple[int, int], checks: int) -> None:
             not isinstance(x, torch.Tensor)
             or x.dim() != 2
             or x.dtype != torch.bfloat16
-            or not MIN_ROWS <= x.shape[0] <= MAX_ROWS
+            or not (MIN_ROWS_FLOOR if small is not None else floor) <= x.shape[0] <= MAX_ROWS
             or torch.compiler.is_compiling()
         ):
             return prior(x, router_logits, *args, **kwargs)
         rows = int(x.shape[0])
+        call_tactic = tactic if rows >= floor else small
         capturing = torch.cuda.is_current_stream_capturing()
         key = (layer_idx, rows, capturing)
         if key not in _LOGGED and len(_LOGGED) < 64:
             _LOGGED.add(key)
             logger.info(
                 f"{_dispatch.TAG} bf16_expert_tile: layer {layer_idx} call of {rows} rows runs "
-                f"{OP} at tactic {list(tactic)} (capturing {capturing})"
+                f"{OP} at tactic {list(call_tactic)} (capturing {capturing})"
             )
         off = repeat = None
         if remaining[0] > 0 and not capturing:
@@ -286,7 +346,7 @@ def _wrap(moe, layer_idx: int, tactic: Tuple[int, int], checks: int) -> None:
             off = _clone(prior(x, router_logits, *args, **kwargs))
             repeat = _diff(off, prior(x, router_logits, *args, **kwargs))
         outer = _PIN.tactic
-        _PIN.tactic = tactic
+        _PIN.tactic = call_tactic
         try:
             result = prior(x, router_logits, *args, **kwargs)
         finally:
@@ -313,13 +373,16 @@ def install(text_model, mapping) -> List[int]:
     if tactic is None:
         return []
     checks = check_calls()
-    local = (list(tactic), checks)
+    floor = min_rows()
+    small = small_knob()
+    local = (list(tactic), checks, floor, list(small) if small else None)
     seen: Sequence[Any] = (
         [local] if _dispatch.group_size(mapping) <= 1 else _dispatch._allgather(mapping, local)
     )
     if any(tuple(map(str, other)) != tuple(map(str, local)) for other in seen):
         raise ValueError(
-            f"{_dispatch.TAG} bf16_expert_tile: the stages disagree on {ENV} / {CHECK_ENV}: "
+            f"{_dispatch.TAG} bf16_expert_tile: the stages disagree on {ENV} / {CHECK_ENV} / "
+            f"{MIN_ROWS_ENV} / {SMALL_ENV}: "
             f"{[list(other) for other in seen]}"
         )
 
@@ -336,11 +399,12 @@ def install(text_model, mapping) -> List[int]:
 
     layers, skipped = _dispatch.agreed_install(mapping, build, (ValueError, ImportError))
     for layer in layers:
-        _wrap(layer.feed_forward, int(layer.layer_idx), tactic, checks)
+        _wrap(layer.feed_forward, int(layer.layer_idx), tactic, checks, floor, small)
     installed = [int(layer.layer_idx) for layer in layers]
     logger.info(
         f"{_dispatch.TAG} bf16_expert_tile: {ENV} pins {OP} to tactic {list(tactic)} for the "
-        f"{MIN_ROWS}..{MAX_ROWS}-row expert calls of layers {installed} on stage "
+        f"{floor}..{MAX_ROWS}-row expert calls of layers {installed} (tactic "
+        f"{list(small) if small else None} for the {MIN_ROWS_FLOOR}..{floor - 1}-row ones) on stage "
         f"{text_model._pp_stage} (in-situ check of {checks} eager calls per layer); "
         f"{len(skipped)} other layers keep their expert call"
     )

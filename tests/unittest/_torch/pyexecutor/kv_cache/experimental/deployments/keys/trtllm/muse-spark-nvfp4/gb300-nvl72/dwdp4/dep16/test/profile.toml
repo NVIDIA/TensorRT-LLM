@@ -1,0 +1,3 @@
+# ctx DWDP4 + gen DEP16. Experimental: no simulator baseline of its own yet.
+key = "trtllm/muse-spark-nvfp4/gb300-nvl72/dwdp4/dep16/test"
+status = "experimental"

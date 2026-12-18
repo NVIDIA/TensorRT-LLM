@@ -91,6 +91,7 @@ from ...ops.spec.dflash_verify_fold import (
     VerifyFold,
     dflash_verify_fold,
 )
+from ...ops.spec.draft_path_sample_tail import draft_path_sample_tail
 from ...ops.spec.draft_path_walk_tail import draft_path_walk_tail
 from ..draft_head import head as _draft_head
 from ..drafter_block_decode import block_decode as _block_decode
@@ -356,6 +357,9 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
     #: ``rejection_fold`` (with ``verify_fold``): a rejection-sampled step's bookkeeping too.
     _fold_rejection: bool = False
     _fold_path_walk_tail: bool = False
+    #: With ``path_walk_tail``: a sampled draft step's compact record
+    #: write, KV-length rewind and next input tokens in one launch after the sampled walk. Same bits.
+    _fold_sampled_tail: bool = False
     #: ``drafter_preamble_from_commit``: a forked folded step's commit writes the preamble.
     _fold_preamble: bool = False
     #: Reports a step a lever left to the path below it (``dispatch.Plan.declined``), or None.
@@ -1042,7 +1046,21 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
                 )
                 return tokens.to(torch.int32), full_vocab
             gen_logits = self._draft_head_transformed(draft_model, gen_logits)
-        return super()._sample_dflash2_block(
+        args = None
+        if self._fold_sampled_tail and num_contexts == 0:
+            args = self._path_walk_tail_args(self._fold_current(), gen_logits, spec_metadata)
+        if args is None:
+            return super()._sample_dflash2_block(
+                draft_model,
+                gen_logits,
+                block_hidden_states,
+                anchor_tokens,
+                spec_metadata,
+                num_contexts,
+                batch_size,
+            )
+        return self._sample_dflash2_block_tail(
+            args,
             draft_model,
             gen_logits,
             block_hidden_states,
@@ -1051,6 +1069,53 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
             num_contexts,
             batch_size,
         )
+
+    def _sample_dflash2_block_tail(
+        self,
+        args,
+        draft_model,
+        gen_logits,
+        block_hidden_states,
+        anchor_tokens,
+        spec_metadata,
+        num_contexts,
+        batch_size,
+    ):
+        """The sampled draft, then its compact records, KV-length rewind and next input tokens in one launch.
+
+        The draft head leaves the compact record write to this method (``RECORDS_DEFER_ATTR``); a step
+        whose arguments the fused tail cannot take writes them as the draft head would and keeps the
+        built-in rewind and next-token methods.
+        """
+        step = self._fold_current()
+        kv_lens, rewind, batch_indices = args
+        self.__dict__[_draft_head.RECORDS_DEFER_ATTR] = True
+        self.__dict__[_draft_head.RECORDS_ATTR] = None
+        try:
+            tokens, vocab = super()._sample_dflash2_block(
+                draft_model,
+                gen_logits,
+                block_hidden_states,
+                anchor_tokens,
+                spec_metadata,
+                num_contexts,
+                batch_size,
+            )
+        finally:
+            self.__dict__[_draft_head.RECORDS_DEFER_ATTR] = False
+            records = self.__dict__.pop(_draft_head.RECORDS_ATTR, None)
+        call = (tokens, step.accepted, step.num_accepted, batch_indices, kv_lens, rewind, records)
+        if draft_path_sample_tail.refusal(*call) is not None:
+            if records is not None:
+                store_ids, store_vals, slots, ids, proposal = records
+                spec_metadata.compact_draft_probs.write_rows(slots, ids, proposal, vocab)
+            return tokens, vocab
+        next_tokens = draft_path_sample_tail(*call)
+        step.tail = _Tail(tokens, next_tokens, kv_lens is not None, batch_indices)
+        if kv_lens is not None:
+            # The tail has rewound kv_lens_cuda (as the greedy tail walk does).
+            self._kv_rewind_pending = False
+        return tokens, vocab
 
     def _apply_dflash2_selector(
         self, draft_model, gen_logits, block_hidden_states, anchor_tokens, spec_metadata
@@ -1254,6 +1319,7 @@ def install(
         raise ValueError(f"[musespark_open] {','.join(selected)} cannot run here: {reason}")
     preamble = bool(preamble and verify_fold)
     late_join = bool(late_join and preamble)
+    sampled_tail = bool(path_walk_tail)
     rejection = bool(rejection and verify_fold)
     if isinstance(spec_worker, SpecLoopFoldDFlashWorker):
         changed = (
@@ -1271,6 +1337,8 @@ def install(
         spec_worker._fold_declined = declined
         spec_worker._fold_verify_pdl = verify_pdl
         spec_worker._fold_late_join = late_join
+        changed = changed or spec_worker._fold_sampled_tail != sampled_tail
+        spec_worker._fold_sampled_tail = sampled_tail
         return changed
     cls = type(spec_worker)
     composed = _COMPOSED_WORKERS.get(cls)
@@ -1292,12 +1360,14 @@ def install(
     spec_worker._fold_declined = declined
     spec_worker._fold_verify_pdl = verify_pdl
     spec_worker._fold_late_join = late_join
+    spec_worker._fold_sampled_tail = sampled_tail
     sites = [
         name
         for on, name in (
             (verify_fold, "the acceptance kernel"),
             (rejection, "the rejection-sampled steps' fold"),
             (path_walk_tail, "the draft-head walk"),
+            (sampled_tail, "one launch after the sampled walk"),
         )
         if on
     ]

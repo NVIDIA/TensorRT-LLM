@@ -177,16 +177,19 @@ class OpenAIDisaggregatedService(OpenAIService):
                 if hooks:
                     hooks.on_ctx_dispatch(request)
                 ctx_req = self._get_ctx_request(request, disagg_request_id)
+                routed_id = disagg_request_id
                 # ctx generator is empty
                 ctx_server, ctx_route_info = await self._ctx_router.get_next_server(
                     ctx_req, exclude_server=gen_server, req_id=disagg_request_id
                 )
                 self._apply_ctx_route_info(ctx_req, ctx_route_info)
+                self._attach_kv_l1_hint(ctx_req, ctx_route_info)
                 ctx_response = await self._ctx_client.send_request(
                     ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
                 )
                 await self._verify_ctx_response(ctx_response)
                 ctx_response_disagg_params = ctx_response.choices[0].disaggregated_params
+                await self._note_kv_l1_placement(routed_id, ctx_server, ctx_response_disagg_params)
                 if ctx_response_disagg_params.disagg_request_id is not None:
                     disagg_request_id = ctx_response_disagg_params.disagg_request_id
                     if hooks:
@@ -225,6 +228,22 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # make up for this by returning a done generator
                 return done_generator()
             return ctx_response
+
+    @staticmethod
+    def _attach_kv_l1_hint(ctx_req: UCompletionRequest, ctx_info) -> None:
+        """Put the context router's cross-worker donor hint on the context request (TRTLLM_KV_L1_GLOBAL)."""
+        hint = ctx_info.get("kv_l1_hint") if isinstance(ctx_info, dict) else None
+        if hint is not None and ctx_req.disaggregated_params is not None:
+            ctx_req.disaggregated_params.kv_l1_hint = hint
+
+    async def _note_kv_l1_placement(self, routed_id, ctx_server, ctx_disagg_params) -> None:
+        """Tell the context router which attention-DP rank served the prompt (feeds its cross-worker index)."""
+        try:
+            await self._ctx_router.note_ctx_placement(
+                routed_id, ctx_server, getattr(ctx_disagg_params, "ctx_dp_rank", None)
+            )
+        except Exception as e:  # noqa: BLE001 - the index misses one placement, the request goes on
+            logger.warning(f"Recording the context placement for the KV L1 index failed: {e}")
 
     def _need_gen(self, response: UCompletionResponse) -> bool:
         if response and response.choices[0].finish_reason not in _GEN_PENDING_FINISH_REASONS:

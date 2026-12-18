@@ -87,7 +87,9 @@ class PrefillCuteDslExperts:
         """``fc1_options`` / ``fc2_options``: extra keyword arguments of the FC1 / FC2 runners
         (their launch options; none changes the arithmetic). ``mtile_handoff`` in both: FC2
         reads each M tile once its FC1 tiles are stored (one counter buffer per op, allocated
-        zeroed outside any capture, left zero by every FC1 / FC2 pair)."""
+        zeroed outside any capture, left zero by every FC1 / FC2 pair). ``fc2_options`` may
+        also set ``mma_k64`` (default True); ``False`` issues FC2 with the 128-deep SM107 MMA,
+        whose fp32 partial sums round differently from TRTLLM-gen's FC2."""
         from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as _ops
 
         self.backend = backend
@@ -116,8 +118,7 @@ class PrefillCuteDslExperts:
             torch.bfloat16,
             store_permuted=True,
             trtllm_gen_n_shuffle=True,
-            mma_k64=True,
-            **(fc2_options or {}),
+            **{"mma_k64": True, **(fc2_options or {})},
         )
         self._scales_key = None
         self._scales = None

@@ -151,6 +151,14 @@ class SlotAllocator:
                     if remaining <= 0 or not self._cv.wait(timeout=remaining):
                         return None
 
+    def can_fit(self, size: int) -> bool:
+        """Whether a contiguous region of ``size`` bytes is free right now (reserves nothing)."""
+        size = _div_up(size, _ALIGN) * _ALIGN
+        if size <= 0 or size > self._cap:
+            return False
+        with self._cv:
+            return self._find_free_start(size) is not None
+
     def release(self, slot_id: int) -> None:
         with self._cv:
             self._in_use.pop(slot_id, None)

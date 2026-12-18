@@ -36,6 +36,7 @@ not enter it. An expert's rows do not depend on the window it is read from.
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Dict, Optional, Tuple
 
@@ -54,9 +55,33 @@ MAX_ROWS = 8
 #: Rows the wide build serves (``wide_persistent_experts``, windows of at most 64 experts):
 #: a TP4 decode step of two requests at K = 7, on an MMA N of 16.
 WIDE_MAX_ROWS = 16
+#: Rows the per-slot compacted ringed-SMEM build serves (windows of at most 64 experts):
+#: B4 (<= 32 rows) and B8 (<= 64 rows), compacted into virtual slots of MMA N = 16.
+COMPACT_MAX_ROWS = 64
 #: What the wide build changes in the device's ``OPTIONS``: its B operand and compact scale
 #: stages are twice the 8-row build's, so four weight stages fit in shared memory.
 WIDE_OPTIONS: Dict[str, int] = {"num_stages": 4}
+
+
+def _parse_opt_env(name: str, defaults: Dict[str, int]) -> Dict[str, int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return dict(defaults)
+    out = dict(defaults)
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        k, v = part.split("=", 1)
+        out[k.strip()] = int(v.strip())
+    return out
+
+
+#: Default compile-time overrides for the per-slot compacted ringed-SMEM build (17..64 rows).
+COMPACT16_OPTIONS: Dict[str, int] = _parse_opt_env(
+    "MUSESPARK_OPEN_PERSIST_COMPACT16_OPTIONS",
+    {"num_stages": 6, "b_stages": 16, "acc_stages": 4, "handoff": 1},
+)
 #: Expert windows the kernel is compiled for.
 WINDOWS = (32, 64, 96)
 SF_VEC = 16
@@ -196,33 +221,46 @@ class _Workspace:
     once, outside graph capture, and never re-initialized.
     """
 
-    def __init__(self, device: torch.device, num_ctas: int, ntok: int = MAX_ROWS):
-        from ._persistent_experts.kernel import FC1_MT, MAX_CTAS, MAX_SLOTS, TRACE_WORDS, Geometry
+    def __init__(
+        self, device: torch.device, num_ctas: int, ntok: int = MAX_ROWS, compact: bool = False
+    ):
+        from ._persistent_experts.kernel import (
+            FC1_MT,
+            MAX_CTAS,
+            MAX_SLOTS,
+            MAX_VSLOTS,
+            TRACE_WORDS,
+            Geometry,
+        )
 
         assert num_ctas <= MAX_CTAS
         self.num_ctas = num_ctas
-        self.epoch = torch.zeros(MAX_CTAS, dtype=torch.int32, device=device)
-        self.flags = torch.zeros(MAX_SLOTS * FC1_MT, dtype=torch.int32, device=device)
-        self.images = torch.zeros(
-            MAX_SLOTS * Geometry(ntok).ws_slot_bytes, dtype=torch.uint8, device=device
-        )
+        slots = MAX_VSLOTS if compact else MAX_SLOTS
+        slot_bytes = Geometry(ntok).ws_slot_bytes
+        self.epoch = torch.zeros(MAX_CTAS + 1, dtype=torch.int32, device=device)
+        self.flags = torch.zeros(slots * FC1_MT, dtype=torch.int32, device=device)
+        self.images = torch.zeros(slots * slot_bytes, dtype=torch.uint8, device=device)
         self.trace = torch.zeros(num_ctas, TRACE_WORDS, dtype=torch.int64, device=device)
 
 
 def _workspace(
-    device: torch.device, num_ctas: int, handoff: Optional[int] = None, ntok: int = MAX_ROWS
+    device: torch.device,
+    num_ctas: int,
+    handoff: Optional[int] = None,
+    ntok: int = MAX_ROWS,
+    compact: bool = False,
 ) -> _Workspace:
     """The workspace of this device, grid, hand-off protocol and build width (its own epochs)."""
     if handoff is None:
         handoff = _config(device)[1]["handoff"]
     key = (_device_index(device), num_ctas, int(handoff))
-    if ntok != MAX_ROWS:
-        key = key + (int(ntok),)
+    if ntok != MAX_ROWS or compact:
+        key = key + (int(ntok), int(compact))
     with _LOCK:
         ws = _WORKSPACES.get(key)
         if ws is None:
             _refuse_under_capture("workspace")
-            ws = _Workspace(device, num_ctas, ntok)
+            ws = _Workspace(device, num_ctas, ntok, compact=compact)
             _WORKSPACES[key] = ws
     return ws
 
@@ -277,7 +315,18 @@ def _pointers(w13, w13_sf, w2, w2_sf):
     ]
 
 
-_NUM_ADDRS = 12
+_NUM_ADDRS = 13
+
+
+def _die_local_table(device: torch.device, w13: torch.Tensor, w2: torch.Tensor):
+    """Return the ``%smid -> (die_cta << 1) | die`` table when die-local scheduling applies (both weight
+    stacks aligned to two die chunks), else None."""
+    from ...kernels.replicated_experts import die_local as _die_local
+
+    align = 2 * _die_local.CHUNK
+    if (w13.data_ptr() % align) != 0 or (w2.data_ptr() % align) != 0:
+        return None
+    return _die_local.sm_die_map(device)
 
 
 def _early_options(early) -> Dict[str, int]:
@@ -301,19 +350,30 @@ def _compiled(
     w2_sf,
     early=None,
     ntok: int = MAX_ROWS,
+    compact: bool = False,
+    die_local: bool = False,
 ):
     """(compiled launcher, grid size, options) for this device's configuration and window.
 
     With ``early`` (an ``EarlyExpertIds``), the variant that takes its ids from
     that buffer's tagged words before its dependency wait (``early_expert_ids``).
     With ``ntok = WIDE_MAX_ROWS``, the wide build (``WIDE_OPTIONS`` applied; no early ids).
+    With ``compact = True``, the per-slot compacted ringed-SMEM build (``ntok = 16``, M <= 64).
+    With ``die_local = True``, die-local CTA tile scheduling (die-0 SMs read die-0 2 MiB chunks,
+    die-1 SMs read die-1 2 MiB chunks).
     """
     num_ctas, options = _config(device)
     extra = _early_options(early)
-    if ntok != MAX_ROWS:
+    if compact:
+        assert early is None, "compact16 build has no early-ids variant"
+        options = dict(options, **COMPACT16_OPTIONS)
+        extra = {"ntok": WIDE_MAX_ROWS, "compact": 1}
+    elif ntok != MAX_ROWS:
         assert early is None, "the wide build has no early-ids variant"
         options = dict(options, **WIDE_OPTIONS)
         extra = {"ntok": int(ntok)}
+    if die_local:
+        extra = dict(extra, die_local=1)
     key = (_device_index(device), num_local, num_ctas, tuple(sorted(options.items())))
     if extra:
         key = key + (tuple(sorted(extra.items())),)
@@ -467,7 +527,10 @@ class PersistentExperts(OpWrapper):
         device = hidden_states.device
         rows_in = hidden_states.shape[0]
         num_local = gemm1_weights.shape[0]
+        compact = rows_in > WIDE_MAX_ROWS
         ntok = MAX_ROWS if rows_in <= MAX_ROWS else WIDE_MAX_ROWS
+        smid_map = _die_local_table(device, gemm1_weights, gemm2_weights)
+        use_dl = smid_map is not None
         fn, num_ctas, options = _compiled(
             device,
             num_local,
@@ -476,8 +539,10 @@ class PersistentExperts(OpWrapper):
             gemm2_weights,
             gemm2_weights_scale,
             ntok=ntok,
+            compact=compact,
+            die_local=use_dl,
         )
-        ws = _workspace(device, num_ctas, options["handoff"], ntok)
+        ws = _workspace(device, num_ctas, options["handoff"], ntok, compact=compact)
         if _EARLY and ntok == MAX_ROWS:
             from . import early_expert_ids as _early_ids
 
@@ -491,6 +556,7 @@ class PersistentExperts(OpWrapper):
                     gemm2_weights,
                     gemm2_weights_scale,
                     early=early,
+                    die_local=use_dl,
                 )
         rows = torch.empty(rows_in * TOP_K, HIDDEN, dtype=torch.bfloat16, device=device)
         index = torch.empty(rows_in, TOP_K, dtype=torch.int32, device=device)
@@ -507,6 +573,7 @@ class PersistentExperts(OpWrapper):
             ws.flags.data_ptr(),
             ws.images.data_ptr(),
             ws.trace.data_ptr(),
+            smid_map.data_ptr() if smid_map is not None else 0,
         )
         fn(
             *_pointers(gemm1_weights, gemm1_weights_scale, gemm2_weights, gemm2_weights_scale),
@@ -524,15 +591,31 @@ class PersistentExperts(OpWrapper):
         gemm2_weights_scale: torch.Tensor,
         early=None,
         wide: bool = False,
+        compact16: bool = False,
     ) -> None:
         """Compile the kernel for this window and create its workspace, now.
 
         Call it eagerly (at install time, before any graph capture): a call
         under capture that would have to do either refuses. With ``early`` (the
         workspace's ``EarlyExpertIds``) the early-ids variant
-        is compiled too; with ``wide``, the wide build and its workspace as well.
+        is compiled too; with ``wide`` / ``compact16``, those builds and their
+        workspaces as well.
         """
         device = gemm1_weights.device
+        use_dl = _die_local_table(device, gemm1_weights, gemm2_weights) is not None
+        if compact16:
+            _, num_ctas, options = _compiled(
+                device,
+                gemm1_weights.shape[0],
+                gemm1_weights,
+                gemm1_weights_scale,
+                gemm2_weights,
+                gemm2_weights_scale,
+                ntok=WIDE_MAX_ROWS,
+                compact=True,
+                die_local=use_dl,
+            )
+            _workspace(device, num_ctas, options["handoff"], WIDE_MAX_ROWS, compact=True)
         if wide:
             _, num_ctas, options = _compiled(
                 device,
@@ -542,6 +625,7 @@ class PersistentExperts(OpWrapper):
                 gemm2_weights,
                 gemm2_weights_scale,
                 ntok=WIDE_MAX_ROWS,
+                die_local=use_dl,
             )
             _workspace(device, num_ctas, options["handoff"], WIDE_MAX_ROWS)
         _, num_ctas, options = _compiled(
@@ -551,6 +635,7 @@ class PersistentExperts(OpWrapper):
             gemm1_weights_scale,
             gemm2_weights,
             gemm2_weights_scale,
+            die_local=use_dl,
         )
         _workspace(device, num_ctas, options["handoff"])
         if early is not None:
@@ -562,6 +647,7 @@ class PersistentExperts(OpWrapper):
                 gemm2_weights,
                 gemm2_weights_scale,
                 early=early,
+                die_local=use_dl,
             )
         torch.cuda.synchronize(device)
 
@@ -638,7 +724,7 @@ class PersistentExperts(OpWrapper):
         """Inputs the kernel would read past or misread without an error."""
         m = hidden_states.shape[0]
         num_local = gemm1_weights.shape[0]
-        limit = WIDE_MAX_ROWS if num_local <= 64 else MAX_ROWS
+        limit = COMPACT_MAX_ROWS if num_local <= 64 else MAX_ROWS
         assert 1 <= m <= limit, f"one launch serves 1..{limit} rows on this window, got {m}"
         assert hidden_states.dtype == torch.uint8 and hidden_states.is_contiguous(), (
             "hidden_states must be contiguous packed NVFP4 bytes"

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The fused expert finalize + all-reduce at TP8 or TP4, on the fused hop's transport.
+"""The fused expert finalize + all-reduce at TP4, TP8 or TP16, on the fused hop's transport.
 
 The built-in ``FinalizeIpcWorkspace.finalize`` (``tensorrt_llm/_torch/models/
 musespark_open_finalize_ar.py``) normalizes each selected expert row on its own
@@ -24,6 +24,14 @@ bit for bit as well. A TP8 workspace laid out for more than 16 tokens
 flat (``flat``), the built-in TP8 kernel's order at those counts (one CTA per
 token, the same 16 warps and column map), so those are bit for bit the
 built-in's too.
+
+At TP16 (four trays) the built-in model builds no fused finalize workspace, so a
+TP16 workspace wraps none (``legacy`` is None): it takes every call the built-in
+MoE hands a fused workspace (1..``TP16_MAX_TOKENS`` tokens, the built-in's own
+bound), on a layout of that many tokens, with the TP8 orders -- the cluster-8
+build up to ``CLUSTER8_TOKENS`` tokens, the ``flat`` build above -- and the
+built-in's input contract. Its 16 ranks publish through the multicast address
+only (the kernel takes ``MAX_RANKS`` peer pointers).
 
 
 * **Publication.** One store per thread to the slot's multicast address: the
@@ -158,6 +166,9 @@ MAX_TOKENS = 16
 WIDE_MAX_TOKENS = 32
 #: The layouts a workspace can have, and the group sizes each serves.
 LAYOUT_RANK_COUNTS = {MAX_TOKENS: (4, 8), WIDE_MAX_TOKENS: (4,)}
+#: The layout of a TP16 workspace: every call the built-in MoE hands a fused finalize
+#: workspace (its ``_MAX_TOKENS``), since there is no built-in TP16 workspace to fall back to.
+TP16_MAX_TOKENS = 128
 #: The built-in TP8 kernel's cluster-8 range; above it the built-in runs one CTA per token.
 CLUSTER8_TOKENS = 16
 #: Flat finalize (MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_32=1, or MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS=32|64):
@@ -182,8 +193,9 @@ CLUSTER = 8
 VECTOR = 8
 THREADS = HIDDEN // (CLUSTER * VECTOR)
 #: The tensor-parallel group sizes the transport is laid out for: TP4 on one tray,
-#: TP8 over two. The kernel takes ``MAX_RANKS`` peer pointers whatever the size.
-RANK_COUNTS = (4, 8)
+#: TP8 over two, TP16 over four. The kernel takes ``MAX_RANKS`` peer pointers whatever
+#: the size; a TP16 group publishes through the multicast address only.
+RANK_COUNTS = (4, 8, 16)
 MAX_RANKS = 8
 SENTINEL = 0x80000000
 BUFFERS = 2
@@ -224,23 +236,30 @@ assert grid_shift(MAX_TOKENS) == GRID_SHIFT
 def has_layout(max_tokens: int, ranks: int) -> bool:
     """Whether a workspace of a group of ``ranks`` can have the ``max_tokens`` layout.
 
-    ``LAYOUT_RANK_COUNTS``'s layouts, and at TP8 the ``TP8_MAX_TOKENS`` one.
+    ``LAYOUT_RANK_COUNTS``'s layouts, at TP8 the ``TP8_MAX_TOKENS`` one and at TP16 the
+    ``TP16_MAX_TOKENS`` one.
     """
-    return ranks in LAYOUT_RANK_COUNTS.get(max_tokens, ()) or (
-        ranks == 8 and max_tokens == TP8_MAX_TOKENS
+    return (
+        ranks in LAYOUT_RANK_COUNTS.get(max_tokens, ())
+        or (ranks == 8 and max_tokens == TP8_MAX_TOKENS)
+        or (ranks == 16 and max_tokens == TP16_MAX_TOKENS)
     )
 
 
 def default_max_tokens(ranks: int) -> int:
-    """The layout of a group of ``ranks`` unless one is asked for: ``TP8_MAX_TOKENS`` at TP8, else ``MAX_TOKENS``."""
+    """The layout of a group of ``ranks`` unless one is asked for: ``TP8_MAX_TOKENS`` at TP8,
+    ``TP16_MAX_TOKENS`` at TP16, else ``MAX_TOKENS``."""
+    if ranks == 16:
+        return TP16_MAX_TOKENS
     return TP8_MAX_TOKENS if ranks == 8 else MAX_TOKENS
 
 
 def kernel_cluster(num_tokens: int, ranks: int) -> int:
     """CTAs per token of the built-in split whose summation order this kernel's build for a
     ``num_tokens``-token call reproduces: the cluster of 8 at TP8 up to ``CLUSTER8_TOKENS``
-    tokens; one CTA per token above it (the ``flat`` build) and at TP4 (``flat_sum``)."""
-    return CLUSTER if ranks == 8 and num_tokens <= CLUSTER8_TOKENS else 1
+    tokens; one CTA per token above it (the ``flat`` build) and at TP4 (``flat_sum``).
+    TP16, which has no built-in kernel, takes the TP8 split."""
+    return CLUSTER if ranks in (8, 16) and num_tokens <= CLUSTER8_TOKENS else 1
 
 
 #: Bytes one ``push`` value occupies in a receiving CTA (one 16-byte ``st.async``).
@@ -274,8 +293,8 @@ class Transport:
 #: Opt-in: ``MUSESPARK_OPEN_FINALIZE_TRIGGER`` = ``entry``
 #: moves the dependent-launch trigger of the transport ``finalize_transport`` installs to right after this
 #: kernel's own ``griddepcontrol.wait`` (module docstring), so the unpool's split-K GEMM launches and stages its
-#: weight while this kernel waits for its peers; unset or ``late`` is the default placement. Read at import. Every value is the
-#: same either way: only where the dependents may launch moves.
+#: weight while this kernel waits for its peers; unset or ``late`` is the default placement. Read at import. Every
+#: value is the same either way: only where the dependents may launch moves.
 FINALIZE_TRIGGER_ENV = "MUSESPARK_OPEN_FINALIZE_TRIGGER"
 #: The transport ``finalize_transport`` installs.
 DEFAULT = Transport(trigger=_sm107_env(FINALIZE_TRIGGER_ENV, "late").strip() or "late")
@@ -588,6 +607,11 @@ if HAS_CUTE_DSL:
         ):
             if ranks not in RANK_COUNTS:
                 raise ValueError(f"the finalize transport serves {RANK_COUNTS} ranks, got {ranks}")
+            if ranks > MAX_RANKS and transport.publish != "multicast":
+                raise ValueError(
+                    f"the finalize transport publishes through the multicast address at {ranks} "
+                    f"ranks (unicast peers: at most {MAX_RANKS})"
+                )
             if not has_layout(max_tokens, ranks):
                 raise ValueError(
                     f"the finalize transport has no {max_tokens}-token layout at {ranks} ranks"
@@ -971,8 +995,16 @@ def _pdl_enabled() -> bool:
     return _legacy is not None and _legacy._pdl_enabled()
 
 
+class _DeviceOnly:
+    """What the built-in ``FinalizeIpcWorkspace._validate`` reads of its workspace: the device."""
+
+    def __init__(self, device: torch.device):
+        self._device = device
+
+
 class FinalizeTransportWorkspace:
-    """This transport's memory and state for one TP4 or TP8 group, in front of a built-in workspace.
+    """This transport's memory and state for one TP4 or TP8 group, in front of a built-in workspace
+    (TP16: standalone).
 
     ``finalize`` has the built-in ``FinalizeIpcWorkspace.finalize`` signature and
     input contract: calls of 1..``max_tokens`` tokens run this module's kernel,
@@ -992,6 +1024,11 @@ class FinalizeTransportWorkspace:
     (the TP8 one at TP8). A TP8 layout above ``CLUSTER8_TOKENS`` tokens also
     builds the ``flat`` kernel, which runs its calls of ``CLUSTER8_TOKENS + 1``
     ..``max_tokens`` tokens on the same receive area and counter (flat finalize).
+
+    At TP16 ``legacy`` is None (the built-in builds no TP16 workspace): the layout is
+    ``TP16_MAX_TOKENS`` tokens, the cluster-8 and ``flat`` builds split the calls as at TP8,
+    the input contract is the built-in's (``FinalizeIpcWorkspace._validate``), and a call of
+    more tokens raises (the built-in MoE hands a fused workspace none).
     """
 
     def __init__(
@@ -1020,6 +1057,8 @@ class FinalizeTransportWorkspace:
                 f"the finalize transport has no {max_tokens}-token layout at TP{mapping.tp_size}"
             )
         self.legacy = legacy
+        #: TP16: no built-in workspace is wrapped; this one takes every call it is handed.
+        self.standalone = legacy is None
         self.transport = transport
         self.ranks = mapping.tp_size
         self.rank = mapping.tp_rank
@@ -1035,27 +1074,42 @@ class FinalizeTransportWorkspace:
         try:
             if not HAS_CUTE_DSL:
                 raise RuntimeError("the CuTe DSL or the built-in finalize module is unavailable")
-            if type(legacy) is not _legacy.FinalizeIpcWorkspace or legacy._closed:
-                raise RuntimeError(f"expected an open FinalizeIpcWorkspace, got {type(legacy)!r}")
-            if legacy._ranks != self.ranks:
-                raise RuntimeError(
-                    f"the wrapped workspace serves {legacy._ranks} ranks, the group {self.ranks}"
-                )
-            if self.ranks == 8 and not legacy._use_mnnvl:
-                raise RuntimeError("the wrapped TP8 workspace is not the fabric one")
-            if self.ranks == 4 and (legacy._use_mnnvl or mapping.is_multi_node()):
-                raise RuntimeError("the wrapped TP4 workspace is not the single-tray IPC one")
-            # Every call this workspace takes must be split by the built-in kernel the way the
-            # build that runs it adds (``kernel_cluster``): checked at every token count, since a
-            # TP8 layout above CLUSTER8_TOKENS spans both of the built-in's TP8 splits.
-            for tokens in range(1, self.max_tokens + 1):
-                if _legacy._cluster_for_tokens(tokens, self.ranks) != kernel_cluster(
-                    tokens, self.ranks
-                ):
+            if self.standalone:
+                # TP16: nothing to wrap; this workspace takes every call (``TP16_MAX_TOKENS``).
+                if self.ranks != 16 or self.max_tokens != TP16_MAX_TOKENS:
                     raise RuntimeError(
-                        f"the built-in TP{self.ranks} kernel does not split a {tokens}-token "
-                        "call the way this kernel's order assumes"
+                        f"a finalize transport without a built-in workspace serves TP16 with the "
+                        f"{TP16_MAX_TOKENS}-token layout, got TP{self.ranks} and "
+                        f"{self.max_tokens} tokens"
                     )
+                if transport.publish != "multicast":
+                    raise RuntimeError("the TP16 finalize transport publishes through multicast")
+            else:
+                if type(legacy) is not _legacy.FinalizeIpcWorkspace or legacy._closed:
+                    raise RuntimeError(
+                        f"expected an open FinalizeIpcWorkspace, got {type(legacy)!r}"
+                    )
+                if legacy._ranks != self.ranks:
+                    raise RuntimeError(
+                        f"the wrapped workspace serves {legacy._ranks} ranks, "
+                        f"the group {self.ranks}"
+                    )
+                if self.ranks == 8 and not legacy._use_mnnvl:
+                    raise RuntimeError("the wrapped TP8 workspace is not the fabric one")
+                if self.ranks == 4 and (legacy._use_mnnvl or mapping.is_multi_node()):
+                    raise RuntimeError("the wrapped TP4 workspace is not the single-tray IPC one")
+                # Every call this workspace takes must be split by the built-in kernel the way
+                # the build that runs it adds (``kernel_cluster``): checked at every token
+                # count, since a TP8 layout above CLUSTER8_TOKENS spans both of the built-in's
+                # TP8 splits.
+                for tokens in range(1, self.max_tokens + 1):
+                    if _legacy._cluster_for_tokens(tokens, self.ranks) != kernel_cluster(
+                        tokens, self.ranks
+                    ):
+                        raise RuntimeError(
+                            f"the built-in TP{self.ranks} kernel does not split a {tokens}-token "
+                            "call the way this kernel's order assumes"
+                        )
             if torch.cuda.get_device_capability(self.device) not in ((10, 3), (10, 7)):
                 raise RuntimeError("the finalize transport runs on SM103 or SM107 only")
             size = workspace_bytes(self.ranks, self.max_tokens)
@@ -1080,25 +1134,26 @@ class FinalizeTransportWorkspace:
                 f"{f' (this rank: {error!r})' if error is not None else ''}"
             ) from error
         receive = self._uc[self.rank].data_ptr()
-        peers = [t.data_ptr() for t in self._uc]
+        # Peer pointers past the group are never dereferenced; a TP16 group's kernel publishes
+        # through multicast and dereferences none.
+        peers = [t.data_ptr() for t in self._uc] if self.ranks <= MAX_RANKS else []
         self._fixed = (
             self.control.data_ptr(),
             receive,
             self._mc.data_ptr(),
-            # Peer pointers past the group are never dereferenced.
-            *(peers + [receive] * (MAX_RANKS - self.ranks)),
+            *(peers + [receive] * (MAX_RANKS - len(peers))),
         )
         error = None
         try:
             self._compiled = _compiled_kernel(
                 self.device.index, transport, self.pdl, self.ranks, self.max_tokens
             )
-            # Flat finalize: TP8 calls of 17..max_tokens tokens take the flat-sum build.
+            # Flat finalize: TP8 (TP16) calls of 17..max_tokens tokens take the flat-sum build.
             self._compiled_flat = (
                 _compiled_kernel(
                     self.device.index, transport, self.pdl, self.ranks, self.max_tokens, True
                 )
-                if self.ranks == 8 and self.max_tokens > CLUSTER8_TOKENS
+                if self.ranks in (8, 16) and self.max_tokens > CLUSTER8_TOKENS
                 else self._compiled
             )
             # A dry launch loads the module now, not inside a capture.
@@ -1195,14 +1250,30 @@ class FinalizeTransportWorkspace:
                 return self.wide.finalize(
                     gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
                 )
+            if self.standalone:
+                raise ValueError(
+                    f"the TP{self.ranks} finalize transport takes 1..{self.max_tokens} tokens, "
+                    f"got {num_tokens!r}"
+                )
             return self.legacy.finalize(
                 gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
             )
-        if self.legacy._closed:
-            raise RuntimeError("the wrapped MuseSparkOpen finalize workspace is closed")
-        rows, row_stride = self.legacy._validate(
-            gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
-        )
+        if self.standalone:
+            rows, row_stride = _legacy.FinalizeIpcWorkspace._validate(
+                _DeviceOnly(self.device),
+                gemm2_output,
+                indices,
+                routing_weights,
+                norm_weight,
+                eps,
+                num_tokens,
+            )
+        else:
+            if self.legacy._closed:
+                raise RuntimeError("the wrapped MuseSparkOpen finalize workspace is closed")
+            rows, row_stride = self.legacy._validate(
+                gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
+            )
         out = torch.empty((num_tokens, HIDDEN), dtype=torch.bfloat16, device=self.device)
         self._launch(
             gemm2_output.data_ptr() if rows > 0 else 0,
@@ -1314,7 +1385,8 @@ class FinalizeAllReduceTransport(OpWrapper):
             raise ValueError(
                 f"finalize_allreduce_transport serves 1..{MAX_TOKENS} tokens "
                 f"(1..{WIDE_MAX_TOKENS} on a TP4 workspace serving its wide calls, "
-                f"1..{TP8_MAX_TOKENS} on a TP8 workspace of the TP8 layout)"
+                f"1..{TP8_MAX_TOKENS} on a TP8 workspace of the TP8 layout, "
+                f"1..{TP16_MAX_TOKENS} on a TP16 workspace)"
             )
         return workspace.finalize(
             gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
@@ -1366,5 +1438,5 @@ def log_once_enabled(
     logger.info(
         f"[musespark_open] finalize_transport: fused expert finalize + all-reduce of all {layers} layers on the "
         f"{transport.label()} transport (publish/arrival/reduction/trigger) for calls of "
-        f"{calls}; the built-in kernel above that"
+        f"{calls}; the built-in path above that"
     )

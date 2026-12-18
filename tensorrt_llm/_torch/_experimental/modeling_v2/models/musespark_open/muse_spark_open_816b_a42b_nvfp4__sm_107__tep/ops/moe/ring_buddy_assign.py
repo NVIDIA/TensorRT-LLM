@@ -89,6 +89,11 @@ _RB_TRIGGER = False
 #: nsys (rank 0): the Triton program ends 3.4 / 4.1 / 3.9 / 4.3 us after the router push
 #: at bs8 / 9 / 12 / 16 and FC1 waits for it.
 _CUDA_TABLES = False
+#: The ``tep8_ring_buddy_pdl`` lever's PAD (``configure(pad_spread=True)``): the Triton program's tabled
+#: calls also write every expert's last tile's padding rows (``PAD_SPREAD``). FC1 gathers every row of a
+#: tile, padding rows too, and never reads their results; left as the buffer held them (a fresh
+#: ``torch.empty`` per call) they name arbitrary or identical rows. Off: left unwritten.
+_PAD_SPREAD = False
 
 
 def block_of(ranks: int) -> int:
@@ -111,7 +116,7 @@ def block_of(ranks: int) -> int:
 #: the same [SLOTS, RANKS] program at every tile, and smaller calls keep their tile. (The GB300
 #: port, ``sm_103__tep8``, serves 128 rows on this program: device gate kernel == reference.)
 MAX_SLOTS = 2048
-#: ``MAX_SLOTS`` was 1024 (128 rows); 2048 lets the same program place the 129..256-row TEP8 steps
+#: 2048 slots (256 rows) let the same program place the 129..256-row TEP8 steps
 #: (17..32 requests) when ``tep8_ring_buddy_wide``'s MAX_ROWS is raised past 128 (a 2048-slot tile). The
 #: CUDA tables program (``ring_buddy_cuda``, one 1024-thread CTA) keeps its own 1024-slot bound.
 CUDA_MAX_SLOTS = 1024
@@ -209,6 +214,7 @@ def configure(
     cuda_tables: bool = False,
     bf16_tile_cost: Tuple[int, int] = (0, 0),
     bf16_tile: int = 8,
+    pad_spread: bool = False,
 ) -> None:
     """Set the settings this module reads when it launches the placement kernel.
 
@@ -234,6 +240,8 @@ def configure(
             (``_BF16_TILE_COST``); A = 0 (default) keeps their count rule.
         bf16_tile: the token tile those costs count in (``_BF16_TILE``; one of
             ``BF16_TILE_CHOICES``, 8 by default).
+        pad_spread: the ``tep8_ring_buddy_pdl`` lever's PAD: the Triton program's tabled calls
+            write their padding rows as position % rows (``_PAD_SPREAD``).
 
     Raises:
         ValueError: if ``tile_cost`` is not two integers in ``TILE_COST_A_RANGE`` /
@@ -249,7 +257,7 @@ def configure(
         _TILE_MAX_ROWS, \
         _TILE_COST, \
         _WIDE_WARPS
-    global _CUDA_TABLES
+    global _CUDA_TABLES, _PAD_SPREAD
     global _BF16_TILE_COST, _BF16_TILE
     if int(wide_warps) not in WIDE_WARPS_CHOICES:
         raise ValueError(f"wide_warps is one of {WIDE_WARPS_CHOICES}, got {wide_warps!r}")
@@ -283,6 +291,7 @@ def configure(
     _RB_PDL = bool(rb_pdl)
     _RB_TRIGGER = bool(rb_trigger)
     _CUDA_TABLES = bool(cuda_tables)
+    _PAD_SPREAD = bool(pad_spread)
     _TILE_PLACEMENT = bool(tile_placement)
     _TILE_MIN_ROWS = int(tile_min_rows)
     _TILE_MAX_ROWS = int(tile_max_rows)
@@ -443,6 +452,7 @@ def _ring_buddy_assign_kernel(
     COST_B: tl.constexpr = 11,
     PDL: tl.constexpr = False,
     TRIGGER: tl.constexpr = False,
+    PAD_SPREAD: tl.constexpr = False,
 ):
     if PDL:
         # tep8_ring_buddy_pdl: wait for the routing kernel (a PDL predecessor) before reading
@@ -617,6 +627,13 @@ def _ring_buddy_assign_kernel(
         )
         tl.store(nnc_ptr, nnc)
         tl.store(tnp_ptr, nnc * TILE)
+        if PAD_SPREAD:
+            # Every expert's last tile's padding rows name rows spread over the call
+            # (position % rows): FC1 gathers them too and never reads their results.
+            jj = tl.arange(0, TILE)
+            ppos = (cta_end - 1)[:, None] * TILE + jj[None, :]  # [BINS, TILE]
+            pmask = (tiles[:, None] > 0) & (ppos >= (cta_off * TILE + cnt)[:, None])
+            tl.store(p2t_ptr + ppos, ppos % (num_slots // 8), mask=pmask)
 
     from_prev = ((ranks[:, None] + RANKS - 1) % RANKS) == ranks[None, :]
     x_prev = tl.sum(tl.where(from_prev, x[None, :], 0), axis=1)
@@ -743,6 +760,7 @@ class RingBuddyAssign(OpWrapper):
         half: bool = False,
         meta_tile: Optional[int] = None,
         bf16: bool = False,
+        ids_only: bool = False,
     ):
         block = block_of(ranks)
         static_from = block if static_from is None else static_from
@@ -753,7 +771,7 @@ class RingBuddyAssign(OpWrapper):
         slots = max(16, triton.next_power_of_2(num_slots))
         meta = None
         ctas = 16
-        if meta_tile is not None:
+        if meta_tile is not None and not ids_only:
             # The two-window call's prerouted tables, written by the same program.
             rows = selected.shape[0]
             sizes = meta_sizes(rows, 2 * block, meta_tile)
@@ -772,6 +790,27 @@ class RingBuddyAssign(OpWrapper):
         cost_a, cost_b, tile = (
             rule if tilew else (*_TILE_COST, meta_tile if meta is not None else 8)
         )
+        if (
+            ids_only
+            and ranks == 8
+            and bool(balance or half)
+            and not half
+            and 0 < num_slots <= CUDA_MAX_SLOTS
+        ):
+            from . import ring_buddy_cuda as _rbc
+
+            if _rbc.launch_ids(
+                selected,
+                weights,
+                rank,
+                local_ids,
+                weights_bf16,
+                stats,
+                tile=tile,
+                tilew=tilew,
+                cost=(cost_a, cost_b),
+            ):
+                return local_ids, weights_bf16, stats
         pdl = _RB_PDL and meta is not None and ranks == 8
         if (
             _CUDA_TABLES
@@ -822,6 +861,7 @@ class RingBuddyAssign(OpWrapper):
             COST_B=cost_b,
             PDL=pdl,
             **({"TRIGGER": True} if pdl and _RB_TRIGGER else {}),
+            **({"PAD_SPREAD": True} if _PAD_SPREAD and meta is not None else {}),
             num_warps=program_warps(slots, meta is not None),
             launch_pdl=pdl,
         )

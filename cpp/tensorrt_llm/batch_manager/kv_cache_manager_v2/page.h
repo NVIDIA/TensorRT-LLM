@@ -25,6 +25,7 @@
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
 #include "kv_cache_manager_v2/utils/sharedPtr.h"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -52,8 +53,8 @@ public:
     CacheLevel cacheLevel;
     // PrioritizedEvictionPolicy keys a scheduled page's sub-queue by evictionPriority(), which equals
     // this value unless the page is demoted. Changing it while the page is scheduled would erase from
-    // the wrong list, so change it only through StorageManager::setPriority(), which re-queues a
-    // scheduled page under the new value.
+    // the wrong list, so change it only while the page is not scheduled (KvCacheManager::reprioritizeCommittedBlocks
+    // takes it out of the queue first) or through StorageManager::setPriority(), which re-queues a scheduled page.
     Priority priority;
     WeakPtr<PageHolder> holder;     // empty → DROPPABLE
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
@@ -68,6 +69,13 @@ public:
     virtual ~Page();
 
     virtual bool isCommitted() const = 0;
+
+    // An ExternalPage: a GPU slot lent to an owner outside the radix tree and the KvCaches
+    // (KvCacheManager::borrowExternalPages). Evictable while DROPPABLE, like a committed page.
+    virtual bool isExternal() const
+    {
+        return false;
+    }
 
     PageStatus status() const noexcept;
 
@@ -166,6 +174,43 @@ public:
     // CommittedPage::numTokensInBlock for its attention and SSM interpretations.
     SharedPtr<CommittedPage> convertToCommitted(
         SharedPtr<Block> block, CachedCudaEvent readyEvent, int numTokensInBlock);
+};
+
+// ---------------------------------------------------------------------------
+// ExternalPage — one GPU slot lent to an owner outside the radix tree and the KvCaches
+// (DEP-KVCM's context L1 store: KvCacheManager::borrowExternalPages).
+//
+// The owner names the page by `tag` and holds it HELD (its PageHolder lives in the
+// StorageManager's external table) while it copies into or out of the slot. Released to
+// DROPPABLE, the page sits in the eviction queue at its priority, and the eviction list owns
+// it: an allocation that cannot be met otherwise evicts it like a droppable committed page
+// (allocation never waits). Destroyed that way it records `tag` as revoked, which the owner
+// drains at its next step boundary, and bumps the slot's generation word before the slot goes
+// back to the pool (StorageManager::externalGenerations), so a reader that copies the slot
+// without the owner's help sees the word change before any new owner's write lands.
+// Only single-level (GPU-only) configurations lend slots: an evicted external page is
+// dropped, never migrated.
+// ---------------------------------------------------------------------------
+class ExternalPage : public Page
+{
+public:
+    uint64_t tag;
+    // Set when the owner gives the slot back or moves it to a replacement page: no revocation.
+    bool released{false};
+
+    ExternalPage(StorageManager* mgr, LifeCycleId lc, Priority prio, uint64_t externalTag);
+
+    ~ExternalPage() override;
+
+    bool isCommitted() const override
+    {
+        return false;
+    }
+
+    bool isExternal() const override
+    {
+        return true;
+    }
 };
 
 // ---------------------------------------------------------------------------

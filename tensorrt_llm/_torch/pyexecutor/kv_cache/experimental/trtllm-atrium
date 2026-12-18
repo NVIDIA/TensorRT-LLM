@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Run TensorRT-LLM's vendored Atrium (kv_cache/experimental/atrium) outside a TensorRT-LLM process.
+
+usage: trtllm-atrium service|hostd [ARGS...]    python3 -m atrium.service|atrium.hostd ARGS
+       trtllm-atrium profiles [ARGS...]         python3 -m atrium.profiles ARGS (validate, explain, env, ...)
+       trtllm-atrium prebuild                   compile Atrium's native helpers ahead of the servers
+
+The directory service, the host daemons and the profile tools do not need TensorRT-LLM itself: this puts
+kv_cache/experimental first on sys.path (found without importing tensorrt_llm, which would load the library and MPI)
+and runs the main() that ``python3 -m atrium.<service|hostd|profiles>`` runs, exiting with its status. prebuild builds
+the helpers into TRTLLM_ATRIUM_NATIVE_DIR (default ~/.cache/atrium), where the servers' Atrium finds them.
+"""
+
+import importlib
+import importlib.util
+import os
+import sys
+
+# the modules whose main() python3 -m atrium.<command> runs
+ENTRY = {
+    "service": "atrium.service.main",
+    "hostd": "atrium.hostd.daemon",
+    "profiles": "atrium.profiles.__main__",
+}
+
+
+def _prebuild() -> int:
+    native = importlib.import_module("atrium.mover.native")
+    here = os.path.dirname(native.__file__)
+    for src, prefix in (("_pacer.c", "pacer"), ("_epoch.c", "epoch")):
+        try:
+            print("atrium native", os.path.basename(native.built(os.path.join(here, src), prefix)))
+        except Exception as e:  # noqa: BLE001 - reported; the servers build it on first use
+            print("atrium native", src, "FAILED", repr(e)[:160])
+    try:
+        print("atrium nicloop", bool(importlib.import_module("atrium.mover.nicloop").native_lib()))
+    except Exception as e:  # noqa: BLE001
+        print("atrium nicloop FAILED", repr(e)[:160])
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] not in (*ENTRY, "prebuild"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    spec = importlib.util.find_spec("tensorrt_llm")
+    if spec is None or not spec.submodule_search_locations:
+        print("trtllm-atrium: tensorrt_llm is not installed", file=sys.stderr)
+        return 2
+    sys.path.insert(
+        0,
+        os.path.join(
+            spec.submodule_search_locations[0], "_torch", "pyexecutor", "kv_cache", "experimental"
+        ),
+    )
+    cmd = sys.argv.pop(1)
+    if cmd == "prebuild":
+        return _prebuild()
+    sys.argv[0] = f"atrium.{cmd}"
+    rc = importlib.import_module(ENTRY[cmd]).main(sys.argv[1:])
+    return rc if isinstance(rc, int) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

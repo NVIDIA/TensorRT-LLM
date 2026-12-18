@@ -1448,11 +1448,14 @@ def test_connector_priorities_default(enforce_single_worker,
 
 
 @pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("ctx_no_reuse", [False, True],
+                         ids=["switch_off", "switch_on_unchunked"])
 @pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True],
                          ids=["kv_cache_manager_v1", "kv_cache_manager_v2"],
                          indirect=True)
 def test_connector_block_reuse_off_is_rejected_on_v2_only(
-        enforce_single_worker, model_with_connector, use_kv_cache_manager_v2):
+        enforce_single_worker, model_with_connector, use_kv_cache_manager_v2,
+        ctx_no_reuse, monkeypatch):
     """`enable_block_reuse=False` with a connector: V2 refuses, V1 does not.
 
     The asymmetry is deliberate and both halves are pinned here, because each
@@ -1476,7 +1479,15 @@ def test_connector_block_reuse_off_is_rejected_on_v2_only(
     Asserting V1 still constructs is the load-bearing half: a guard written
     against the config instead of the manager would reject both, and this is
     what says so.
+
+    `TRTLLM_KV_POOL_CTX_NO_REUSE=1` does not change this without chunked
+    prefill (this model's default): the context attention would not read the
+    served prefix from its pages, which is exactly the drift above. The case
+    it allows -- chunked prefill on -- is
+    `test_connector_e2e_persistent_cache_block_reuse_off_chunked_prefill`.
     """
+    if ctx_no_reuse:
+        monkeypatch.setenv("TRTLLM_KV_POOL_CTX_NO_REUSE", "1")
     model_fn, _, _ = model_with_connector
     llm_kwargs = dict(kv_cache_config=KvCacheConfig(
         free_gpu_memory_fraction=0.1, enable_block_reuse=False))
@@ -1625,6 +1636,38 @@ def test_connector_e2e_persistent_cache(enforce_single_worker,
     agree whether or not the cache is ever consulted - so (2) is what makes
     this a real correctness test rather than a tautology.
     """
+    _run_persistent_cache_e2e(monkeypatch, use_kv_cache_manager_v2)
+
+
+@pytest.mark.threadleak(enabled=False)
+def test_connector_e2e_persistent_cache_block_reuse_off_chunked_prefill(
+        enforce_single_worker, monkeypatch):
+    """`TRTLLM_KV_POOL_CTX_NO_REUSE=1` on V2: block reuse off, chunked prefill on.
+
+    The positive half of `test_connector_block_reuse_off_is_rejected_on_v2_only`.
+    With chunked prefill the context attention reads the cached prefix from
+    its pages, so a connector-served prefix is attended to even though the
+    local radix tree matches and commits nothing: the warm run must read
+    blocks back from the connector (nothing else can serve them with reuse
+    off) and stay on the cold run's tokens, as in
+    `test_connector_e2e_persistent_cache`.
+    """
+    monkeypatch.setenv("TRTLLM_KV_POOL_CTX_NO_REUSE", "1")
+    _run_persistent_cache_e2e(monkeypatch,
+                              True,
+                              enable_block_reuse=False,
+                              enable_chunked_prefill=True)
+
+
+def _run_persistent_cache_e2e(monkeypatch,
+                              use_kv_cache_manager_v2,
+                              enable_block_reuse=True,
+                              enable_chunked_prefill=None):
+    """The persistent-cache connector's cold / warm runs and their checks.
+
+    (`test_connector_e2e_persistent_cache`); `enable_block_reuse` for the
+    KvCacheConfig and, when given, `enable_chunked_prefill` for the LLM.
+    """
     # sys.path, not __extra_import_path__: the connector module is imported by
     # name from inside tensorrt_llm, not by this file. monkeypatch restores the
     # entry at teardown so a failure cannot leak it into later tests.
@@ -1680,8 +1723,11 @@ def test_connector_e2e_persistent_cache(enforce_single_worker,
             disable_overlap_scheduler=True,
             kv_cache_config=KvCacheConfig(
                 free_gpu_memory_fraction=0.1,
+                enable_block_reuse=enable_block_reuse,
                 use_kv_cache_manager_v2=use_kv_cache_manager_v2),
         )
+        if enable_chunked_prefill is not None:
+            llm_kwargs["enable_chunked_prefill"] = enable_chunked_prefill
 
         prompt = (
             "Nvidia Corporation is an American technology company "

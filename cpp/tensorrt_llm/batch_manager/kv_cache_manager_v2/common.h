@@ -39,6 +39,8 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 // Delegates to DebugConfig::isCheckDebugEnabled() for consistency with TLLM_CHECK_DEBUG.
 // ---------------------------------------------------------------------------
 extern bool const gDebug; // true == debug mode (expensive assertions enabled)
+// TLLM_KV_CACHE_MANAGER_V2_FAST_PAGES=1: see utils/hotCheck.h.
+extern bool const gFastPages;
 
 // ---------------------------------------------------------------------------
 // Enumerations

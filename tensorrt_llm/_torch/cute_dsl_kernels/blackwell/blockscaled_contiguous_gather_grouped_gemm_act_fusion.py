@@ -276,6 +276,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         ... )
     """
 
+    #: Free the overlapping accumulator (MMA N = 256: two 256-column buffers 48 columns apart in tensor memory) as
+    #: soon as the next tile may write it: the gated epilogue loads first the 64-column subtile that holds the
+    #: overlapped columns (phase 0: the gate subtile of the pair it processes first; phase 1: the up subtile), frees
+    #: the accumulator, then loads the other subtile. The default frees it only after a whole pair -- in phase 0 after
+    #: the second pair -- so the next tile's MMA waits on the epilogue. Only when the release happens changes: every
+    #: output bit is the same. Set on the class (``gen_levers`` ``cute_fc1_early_release``) before the first compile;
+    #: the runner's kernel cache does not key on it.
+    early_acc_release: bool = False
+
     def __init__(
         self,
         sf_vec_size: int,
@@ -291,6 +300,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         trtllm_gen_gated_layout: bool = False,
+        acc_release_by_iteration: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and fused activation.
@@ -356,6 +366,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # 64-deep MMA the accumulators are TRTLLM-gen's, so the output codes and
         # block scales are meant to equal TRTLLM-gen's gated-activation GEMM.
         self.trtllm_gen_gated_layout = trtllm_gen_gated_layout
+        # Overlapping accumulator: release it after the epilogue's first TMEM load (in processing order,
+        # which is reversed on stage 0) instead of at real subtile 0, i.e. the last load on stage 0.
+        self.acc_release_by_iteration = acc_release_by_iteration
         clamped = 0 <= swiglu_limit < float("inf")
         if trtllm_gen_gated_layout and (
             self.activation_type != ActivationType.Swiglu or clamped or use_expert_counts
@@ -678,6 +691,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.epi_tile_n_required = (2 if self.is_gated else 1) * cute.size(self.epi_tile[1])
         # Only when overlapping_accum is enabled, we need to release accumulator buffer early in epilogue
         self.iter_acc_early_release_in_epilogue = self.num_sf_tmem_cols // self.epi_tile_n_required
+        self.acc_release_loop_idx = self.iter_acc_early_release_in_epilogue * (
+            2 if self.is_gated else 1
+        )
 
     @cute.jit
     def _expert_count_tile_info(
@@ -2457,8 +2473,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     # gate scale; output scale (applied by the quantization)
                     alpha_val = alpha_tuple[0][(expert_idx, 0)]
                     scale_c_val = alpha_tuple[0][(expert_idx, 1)]
+                    alpha_up_val = alpha_val
                 else:
                     alpha_val = alpha_tuple[0][expert_idx]
+                    alpha_up_val = alpha_tuple[-1][expert_idx]
 
                 #
                 # Slice to per mma tile index
@@ -2536,8 +2554,29 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         #
                         tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx * 2)]
                         tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx * 2 + 1)]
-                        cute.copy(tiled_copy_t2r, tTR_tAcc_mn_up, tTR_rAcc_up)
-                        cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
+                        if cutlass.const_expr(self._early_acc_release_split()):
+                            if subtile_idx == 0:
+                                # The first pair holds the overlapped columns: buffer 0's last 48 (its gate
+                                # subtile, phase 0, reverse order) or buffer 1's first 48 (its up subtile, phase
+                                # 1). Load that subtile, free the accumulator, then load the other one.
+                                if reverse_subtile:
+                                    cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
+                                    cute.arch.fence_view_async_tmem_load()
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+                                    acc_consumer_state.advance()
+                                    cute.copy(tiled_copy_t2r, tTR_tAcc_mn_up, tTR_rAcc_up)
+                                else:
+                                    cute.copy(tiled_copy_t2r, tTR_tAcc_mn_up, tTR_rAcc_up)
+                                    cute.arch.fence_view_async_tmem_load()
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+                                    acc_consumer_state.advance()
+                                    cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
+                            else:
+                                cute.copy(tiled_copy_t2r, tTR_tAcc_mn_up, tTR_rAcc_up)
+                                cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
+                        else:
+                            cute.copy(tiled_copy_t2r, tTR_tAcc_mn_up, tTR_rAcc_up)
+                            cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
                     else:
                         #
                         # Non-gated: Load single accumulator subtile
@@ -2548,7 +2587,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     #
                     # Async arrive accumulator buffer empty earlier when overlapping_accum is enabled
                     #
-                    if cutlass.const_expr(self.overlapping_accum):
+                    if cutlass.const_expr(self.overlapping_accum and self.acc_release_by_iteration):
+                        if subtile_idx == self.acc_release_loop_idx:
+                            # Fence for TMEM load
+                            cute.arch.fence_view_async_tmem_load()
+                            acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
+                    elif cutlass.const_expr(
+                        self.overlapping_accum and not self._early_acc_release_split()
+                    ):
                         if real_subtile_idx == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
                             cute.arch.fence_view_async_tmem_load()
@@ -2565,7 +2612,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         )
                     elif cutlass.const_expr(self.activation_type == ActivationType.Swiglu):
                         acc_vec_gate = tTR_rAcc_gate.load()
-                        self._apply_swiglu_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
+                        self._apply_swiglu_epilogue(
+                            acc_vec_up, acc_vec_gate, alpha_val, tCompute, alpha_up_val
+                        )
                     elif cutlass.const_expr(self.activation_type == ActivationType.SiTu):
                         acc_vec_gate = tTR_rAcc_gate.load()
                         self._apply_situ_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
@@ -2833,6 +2882,18 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
     #      load path in ``__call__`` (mirror the existing Swiglu branch).
     # ------------------------------------------------------------------
 
+    def _early_acc_release_split(self) -> bool:
+        """Whether the epilogue frees the overlapping accumulator between the first pair's two subtile loads
+        (``early_acc_release``): gated activation, overlapping accumulator, overlap within one 64-column subtile."""
+        return bool(
+            self.early_acc_release
+            and not self.acc_release_by_iteration
+            and self.overlapping_accum
+            and self.is_gated
+            and self.iter_acc_early_release_in_epilogue == 0
+            and self.num_sf_tmem_cols <= cute.size(self.epi_tile[1])
+        )
+
     @cute.jit
     def _trtllm_gen_gated_split(self, tAccLo: cute.Tensor, tAccHi: cute.Tensor):
         """Gather up / gate for 64 output columns from TRTLLM-gen gated FC1 accumulators.
@@ -2903,8 +2964,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         acc_vec_gate: cute.Tensor,
         alpha_val,
         tCompute: cute.Tensor,
+        alpha_up_val,
     ):
-        """SwiGLU: ``tCompute[i] = (alpha * up[i]) * silu(alpha * gate[i])``
+        """SwiGLU: ``tCompute[i] = (alpha_up * up[i]) * silu(alpha * gate[i])``
 
         ``up`` and ``gate`` come from the two interleaved accumulator
         subtiles loaded by the caller.
@@ -2915,7 +2977,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
                 acc_vec_up_alpha = cute.arch.mul_packed_f32x2(
                     (acc_vec_up[i], acc_vec_up[i + 1]),
-                    (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val)),
+                    (cutlass.Float32(alpha_up_val), cutlass.Float32(alpha_up_val)),
                 )
                 acc_vec_gate_alpha = cute.arch.mul_packed_f32x2(
                     (acc_vec_gate[i], acc_vec_gate[i + 1]),
@@ -2961,7 +3023,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 )
         else:
             for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
-                acc_vec_up_alpha = acc_vec_up[i] * cutlass.Float32(alpha_val)
+                acc_vec_up_alpha = acc_vec_up[i] * cutlass.Float32(alpha_up_val)
                 acc_vec_gate_alpha = acc_vec_gate[i] * cutlass.Float32(alpha_val)
                 if cutlass.const_expr(self.has_swiglu_limit):
                     acc_vec_gate_alpha = fmin(acc_vec_gate_alpha, self.swiglu_limit)
@@ -3722,6 +3784,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         c_ptr: cute.Pointer,
         c_sf_ptr: cute.Pointer,
         alpha_ptr: cute.Pointer,
+        alpha_up_ptr: cute.Pointer,
         tile_idx_to_group_idx_ptr: cute.Pointer,
         tile_idx_to_mn_limit_ptr: cute.Pointer,
         token_id_mapping_ptr: cute.Pointer,
@@ -3771,6 +3834,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             alpha = cute.make_tensor(alpha_ptr, layout=cute.make_layout((l, 2), stride=(1, l)))
         else:
             alpha = cute.make_tensor(alpha_ptr, layout=cute.make_layout((l,)))
+        # The up half's global scale; the same pointer as alpha unless the gate/up scales are split.
+        alpha_up = cute.make_tensor(alpha_up_ptr, layout=cute.make_layout((l,)))
         b = cute.make_tensor(b_ptr, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2)))
         b_sf = cute.make_tensor(
             b_sf_ptr,
@@ -3803,7 +3868,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             tile_idx_to_mn_limit,
             token_id_mapping,
             num_non_exiting_tiles,
-            alpha,
+            (alpha, alpha_up),
             expert_capacity,
             max_active_clusters=max_active_clusters,
             stream=stream,

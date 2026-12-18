@@ -31,6 +31,10 @@ INTERNAL_DISAGG_AUTH_HEADER = "x-trtllm-disagg-auth"
 SUBAGENT_AFFINITY_AUTH_HEADER = "x-trtllm-subagent-affinity-auth"
 _SIGNATURE_PREFIX = "sha256="
 _INTERNAL_DISAGG_AUTH_FIELDS = ("encoded_opaque_state", "ctx_info_endpoint")
+# Protected too, but signed only when present, so a request without them signs
+# exactly as before (frontends and workers of different versions keep agreeing).
+# kv_l1_hint names an endpoint the context worker connects to.
+_OPTIONAL_INTERNAL_DISAGG_AUTH_FIELDS = ("kv_l1_hint",)
 _MISSING_AUTH_KEY_WARNING = (
     "Internal disaggregated authentication key is required for protected "
     "disaggregated request fields. In a future release the requirement to "
@@ -50,8 +54,8 @@ def _warn_missing_auth_key() -> None:
 def request_requires_internal_disagg_auth(request: UCompletionRequest) -> bool:
     disaggregated_params = getattr(request, "disaggregated_params", None)
     return disaggregated_params is not None and any(
-        getattr(disaggregated_params, field_name) is not None
-        for field_name in get_internal_disagg_auth_fields()
+        getattr(disaggregated_params, field_name, None) is not None
+        for field_name in get_internal_disagg_auth_fields() + _OPTIONAL_INTERNAL_DISAGG_AUTH_FIELDS
     )
 
 
@@ -70,6 +74,10 @@ def _auth_payload(request: UCompletionRequest) -> bytes:
         for field_name in get_internal_disagg_auth_fields()
         for value in [getattr(disaggregated_params, field_name)]
     }
+    for field_name in _OPTIONAL_INTERNAL_DISAGG_AUTH_FIELDS:
+        value = getattr(disaggregated_params, field_name, None)
+        if value is not None:
+            payload[field_name] = value
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 

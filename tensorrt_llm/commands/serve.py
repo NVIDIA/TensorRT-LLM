@@ -969,6 +969,21 @@ def launch_visual_gen_server(
             )
 
 
+def _allow_serving_process_ptrace() -> None:
+    """Under Yama ptrace_scope 1, let a profiler of this user attach to this serving process.
+
+    It builds no executor, so no HangDump makes the call. Only with TLLM_SERVE_ALLOW_PTRACE=1 or TLLM_HANG_DUMP_PYSPY
+    set; default off, nothing is called (hang_dump.allow_ptrace_if_enabled).
+    """
+    from tensorrt_llm._torch.pyexecutor import hang_dump
+    allowed = hang_dump.allow_ptrace_if_enabled()
+    if allowed is not None:
+        logger.info(
+            f"serving process {os.getpid()}: prctl(PR_SET_PTRACER, ANY) "
+            f"{'set' if allowed else 'refused'} ({hang_dump.SERVE_ALLOW_PTRACE_ENV} / "
+            f"{hang_dump.HANG_DUMP_PYSPY_ENV})")
+
+
 @click.command("serve")
 @click.argument("model", type=str)
 @stability_option(
@@ -1380,6 +1395,7 @@ def serve(
     MODEL: model name or Hugging Face checkpoint path
     """
     logger.set_level(log_level)
+    _allow_serving_process_ptrace()
 
     if not grpc and grpc_protocol != "smg":
         raise click.UsageError("--grpc-protocol requires --grpc")
@@ -2615,11 +2631,17 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
             DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX)
         server_cfg = disagg_cfg.server_configs[int(instance_idx)]
 
-        llm_args = _build_llm_args_from_disagg_server_cfg(server_cfg.other_args)
+        other_args = dict(server_cfg.other_args)
+        # A server option, not an LLM arg: the instance's chat template (trtllm-serve's --chat_template, which
+        # disaggregated_mpi_worker takes no CLI flags for). Unset: the model directory's template, as before.
+        chat_template = other_args.pop("chat_template", None)
+        llm_args = _build_llm_args_from_disagg_server_cfg(other_args)
 
         # Ignore the non-LLM args
         llm_args.pop("router", None)
-        _launch_disaggregated_server(config_file, llm_args)
+        _launch_disaggregated_server(config_file,
+                                     llm_args,
+                                     chat_template=chat_template)
         return
 
     is_leader, instance_idx, sub_comm = split_world_comm(
@@ -2641,7 +2663,10 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         # NOTE: the resulting llm_args is currently unused; _launch_disaggregated_leader
         # does not take it. Keeping the call symmetric with the client branch above
         # so any future use of llm_args here behaves the same way.
-        _build_llm_args_from_disagg_server_cfg(server_cfg.other_args)
+        _build_llm_args_from_disagg_server_cfg({
+            k: v
+            for k, v in server_cfg.other_args.items() if k != "chat_template"
+        })
 
         _launch_disaggregated_leader(sub_comm, instance_idx, config_file,
                                      log_level)
@@ -2684,7 +2709,9 @@ class DisaggWorkerEnvs(StrEnum):
     TLLM_DISAGG_WORKER_PROCESS_ID = "TRTLLM_DISAGG_WORKER_PROCESS_ID"
 
 
-def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
+def _launch_disaggregated_server(disagg_config_file: str,
+                                 llm_args: dict,
+                                 chat_template: Optional[str] = None):
     # Launching the server
     instance_idx = os.environ.get(DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX)
     assert instance_idx is not None, f"{DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX} should be set by the launcher"
@@ -2705,6 +2732,8 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
         # Disagg ctx/gen MPI workers must not enter multi-frontend mode.
         "multi_frontend_enabled": False,
     }
+    if chat_template is not None:
+        launch_kwargs["chat_template"] = chat_template
     internal_disagg_auth_key = getattr(disagg_config,
                                        "internal_request_auth_key", None)
     if internal_disagg_auth_key is not None:

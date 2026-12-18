@@ -215,7 +215,7 @@ def _invoke_update_iter_stats(
 ):
     """Call real ``PyExecutor._update_iter_stats`` unbound; return the stats.
 
-    Patches ``torch.cuda.mem_get_info`` so the method can run on hosts
+    Patches ``_iter_stats_mem_get_info`` so the method can run on hosts
     without a live CUDA context (the call is unconditional for
     ``gpu_mem_usage`` but the value is not consumed by the fields
     under test).
@@ -258,7 +258,7 @@ def _invoke_update_iter_stats(
         stats.specdec_stats = SpecDecodingStats()
 
     with patch(
-        "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
+        "tensorrt_llm._torch.pyexecutor.py_executor._iter_stats_mem_get_info",
         return_value=(1 << 30, 1 << 30),
     ):
         PyExecutor._update_iter_stats(
@@ -1055,7 +1055,7 @@ def test_update_iter_stats_does_not_overwrite_construction_iter():
     stats.iter = 17
 
     with patch(
-        "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
+        "tensorrt_llm._torch.pyexecutor.py_executor._iter_stats_mem_get_info",
         return_value=(1 << 30, 1 << 30),
     ):
         PyExecutor._update_iter_stats(

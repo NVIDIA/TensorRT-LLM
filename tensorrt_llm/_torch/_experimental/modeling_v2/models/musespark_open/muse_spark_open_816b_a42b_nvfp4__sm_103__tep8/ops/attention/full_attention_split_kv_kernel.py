@@ -20,10 +20,19 @@ query rows of a CTA are the 64 rows of each KV head of its pair
 (row = head * 64 + token * 8 + q-head-in-group); Q' is block-diagonal over the two 64-wide head
 slices of the 128-wide K dimension, so S = Q' K'^T computes every row against its own head's
 keys in one M=128 MMA per 128-key tile, and O = P V' gives each row its own head's 64 output
-columns. Two softmax warpgroups take alternating 128-key tiles with their own running max/sum and TMEM O
-accumulator, then merge in the CTA into one partial: normalized O in FP16 and a log2-sum-exp,
-stored per (token, query head) row and split. There is no combine here: the consumer (the
-attention norm-gate, ``combine_norm_gate``) merges the splits.
+columns. Two softmax warpgroups take alternating 128-key tiles with their own running max/sum and
+TMEM O accumulator, then merge in the CTA into one partial: normalized O (fp32 in the op's build)
+and a log2-sum-exp, stored per (token, query head) row and split. There is no combine here: the
+consumer (the attention norm-gate, ``combine_norm_gate``) merges the splits.
+
+The halves build (``kv_heads`` 1: a TP16 rank's 8 query heads and one KV head) keeps that CTA:
+its two head slots hold the rank's one head over two adjacent page ranges, the virtual splits
+``2 s`` and ``2 s + 1`` of ``2 x grid`` cut by the tep8 rule (Q' carries the same 8 query
+heads in both slots; K and V come in one 2 KB box per slot and page, a page past its slot's range
+as id -1), and slot ``h`` writes partial column ``2 s + h``. Each slot computes exactly what a
+tep8 CTA computes on that range, so the partials are the tep8 kernel's (grid ``2 x grid``) for
+that head, bit for bit. Because the other slot's rows multiply a slot's K by their zero Q half,
+the last page's unwritten K rows are zeroed in shared memory as well as its V rows.
 
 Before its dependency wait a CTA reads only data that no kernel of the step writes: the
 sequence length, the KV scale and its page ids (staged in shared memory with one coalesced
@@ -77,8 +86,12 @@ D = 64
 HKV = 2
 G = 8
 HQ = HKV * G
-#: KV heads of one rank the kernel is built for: tep8 (2: one pair) and tep4 (4: two pairs).
-RANK_KV_HEADS = (2, 4)
+#: KV heads of one rank the kernel is built for: tep8 (2: one pair), tep4 (4: two pairs) and
+#: TP16 (1: the halves build, ``FullAttnSplitKvKernel.halves``).
+RANK_KV_HEADS = (1, 2, 4)
+#: Partial columns one CTA of the halves build (one KV head per rank) writes: its two head slots
+#: take the rank's one head over two adjacent page ranges (virtual splits 2 s and 2 s + 1).
+HALVES_SLOTS = 2
 #: Width of the tep8 fused-QKV operand row: 16 query heads, then 2 K heads, then 2 V heads.
 QKV_WIDTH = (HQ + 2 * HKV) * D
 #: Width of the tep8 raw QKV projection row the fold build reads: 16 query heads and their 16
@@ -100,6 +113,15 @@ MAX_CTA_PAGES = 256
 RESCALE_COLS = (16, 32, D)
 #: softmax scale 1/sqrt(64) in log2 units.
 SM_SCALE_LOG2 = math.log2(math.e) / math.sqrt(D)
+#: The op's build rounds P = 448 * 2^((s - m) sc) to E4M3 against the exact running maximum ``m``
+#: (``rescale_log2`` 0: O and the sum are rescaled on every rise of a row's maximum), so a row's
+#: largest P is 448, E4M3's largest finite value, which is exact (an exponent a few fp32 ulps above
+#: log2(448) still rounds to 448 under RN satfinite). The legacy build (tests and benches only) used
+#: a 2^4 pre-scale against a maximum raised only by more than 2^4.
+P_PRE_LOG2 = math.log2(448.0)
+#: Partial O storage of a build (``partial_dtype``): fp32 in the op's build; BF16 and the legacy
+#: FP16 for the tests and benches only.
+PARTIAL_DTYPES = (Float32, BF16, F16)
 #: ``CacheHintSm90::EVICT_FIRST``: the TMA loads' L2 eviction priority (each K/V byte is read
 #: once per step, so it should not displace the weights the next kernels read).
 EVICT_FIRST_POLICY = 0x12F0000000000000
@@ -270,7 +292,12 @@ class FullAttnSplitKvKernel:
     warpgroup converts pages 2-3, and sums the row after the release. Neither changes a value:
     ``k_tile=False`` and ``p_split=False`` are slower, the op builds neither, and the op test
     checks that each gives the op's build's bits.
-    ``rescale_cols`` is how many O columns the (rare) rescale of a warpgroup's accumulator holds
+    ``rescale_log2`` (tau), ``p_pre_log2`` and ``partial_dtype`` are the numerics: the op's
+    build rescales on every rise of a row's maximum (tau 0), rounds P = 448 * 2^((s - m) sc) to
+    E4M3 (``P_PRE_LOG2``) and stores fp32 partial O; the legacy build (tau 4, pre 4, FP16) and BF16
+    partials exist for the tests and benches only. The log2-sum-exp is ``m sc - pre + log2(l)``
+    with the build's own pre-scale, so every build's partials merge alike.
+    ``rescale_cols`` is how many O columns the rescale of a warpgroup's accumulator holds
     in registers at once. At 64 (the whole head, the default build) those 64 registers are live
     next to the tile's 128 S values under the softmax warps' 208-register cap, and ptxas spills
     part of S to local memory on every tile; at 16 (the spill-free build) or 32 the rescale loads,
@@ -285,8 +312,8 @@ class FullAttnSplitKvKernel:
         evict_first: bool = True,
         k_tile: bool = True,
         stages: int = _FA_STAGES,
-        rescale_log2: float = 4.0,
-        p_pre_log2: float = 4.0,
+        rescale_log2: float = 0.0,
+        p_pre_log2: float = P_PRE_LOG2,
         regs_softmax: int = 208,
         regs_other: int = 64,
         min_pages: int = 4,
@@ -296,6 +323,7 @@ class FullAttnSplitKvKernel:
         kv_heads: int = HKV,
         max_cta_pages: int = MAX_CTA_PAGES,
         reqs: int = 1,
+        partial_dtype=Float32,
     ):
         self.enable_pdl = enable_pdl
         self.prefetch = prefetch and enable_pdl
@@ -306,6 +334,8 @@ class FullAttnSplitKvKernel:
         self.stages = stages
         self.tau = rescale_log2
         self.pre = p_pre_log2
+        assert partial_dtype in PARTIAL_DTYPES, partial_dtype
+        self.partial_dtype = partial_dtype
         self.nq = 2
         self.mma_warp = 8
         self.load_warp = 9
@@ -330,7 +360,17 @@ class FullAttnSplitKvKernel:
         assert kv_heads in RANK_KV_HEADS, kv_heads
         assert max_cta_pages % MAX_CTA_PAGES == 0, max_cta_pages
         self.kv_heads = kv_heads
-        self.pairs = kv_heads // HKV
+        # TP16, one KV head per rank (the halves build): the CTA's two head slots take that head
+        # over two adjacent page ranges, virtual splits 2 s and 2 s + 1 of 2 x grid, each the
+        # tep8 CTA's computation on its range; partials at columns 2 s + h. Every other build
+        # leaves ``halves`` False, and its code is the image's (the halves code is const_expr).
+        self.halves = kv_heads == 1
+        self.pairs = 1 if self.halves else kv_heads // HKV
+        assert not self.halves or (k_tile and reqs == 1 and not self.prefetch), (
+            k_tile,
+            reqs,
+            self.prefetch,
+        )
         self.hq = kv_heads * G
         self.max_cta_pages = max_cta_pages
         self.qkv_width = (self.hq + 2 * kv_heads) * D
@@ -382,7 +422,7 @@ class FullAttnSplitKvKernel:
         table_ptr: cute.Pointer,  # Int32 [reqs, 2, table_width], row stride table_stride
         seq_lens_ptr: cute.Pointer,  # Int32 [reqs]
         kv_scale_ptr: cute.Pointer,  # Float32 [1] (kv_scale_orig_quant)
-        part_o_ptr: cute.Pointer,  # F16 [reqs * hq * MAX_ROWS rows, num_splits, 64]
+        part_o_ptr: cute.Pointer,  # partial_dtype [reqs * hq * MAX_ROWS rows, num_splits, 64]
         part_lse_ptr: cute.Pointer,  # Float32 [reqs * hq * MAX_ROWS rows, num_splits]
         rows: Int32,  # per sequence
         qkv_stride: Int32,
@@ -410,8 +450,17 @@ class FullAttnSplitKvKernel:
             part_rows = self.reqs * self.hq * MAX_ROWS
         else:
             part_rows = self.hq * MAX_ROWS
-        part_o = cute.make_tensor(part_o_ptr, cute.make_layout(part_rows * num_splits * D))
-        part_lse = cute.make_tensor(part_lse_ptr, cute.make_layout(part_rows * num_splits))
+        if cutlass.const_expr(self.halves):
+            # The halves build: HALVES_SLOTS partial columns per CTA (``num_splits`` is the grid).
+            part_o = cute.make_tensor(
+                part_o_ptr, cute.make_layout(part_rows * num_splits * HALVES_SLOTS * D)
+            )
+            part_lse = cute.make_tensor(
+                part_lse_ptr, cute.make_layout(part_rows * num_splits * HALVES_SLOTS)
+            )
+        else:
+            part_o = cute.make_tensor(part_o_ptr, cute.make_layout(part_rows * num_splits * D))
+            part_lse = cute.make_tensor(part_lse_ptr, cute.make_layout(part_rows * num_splits))
 
         one = tcgen05.CtaGroup.ONE
         K = OperandMajorMode.K
@@ -482,10 +531,33 @@ class FullAttnSplitKvKernel:
                 tma_op, mK, sK_one, qk_tiler, qk_mma, (1, 1, 1)
             )
             k_bytes = cute.size_in_bytes(F8, sK_one)
-        tma_atom_v, tma_v = cute.nvgpu.make_tiled_tma_atom_B(
-            tma_op, mV, sV_one, pv_tiler, pv_mma, (1, 1, 1)
-        )
-        self.page_bytes = k_bytes + cute.size_in_bytes(F8, sV_one)
+        halves_extra = ()
+        if cutlass.const_expr(self.halves):
+            # The halves build's V: one 2 KB box per head slot (its own page id), into that slot's
+            # half of the stage ([slot][32 keys][64 B], the layout the PV operand view reads:
+            # stage st, slot h at st * 4 KB + h * 2 KB). An N=64 MN-major box view of sV's bytes.
+            pv_mma_box = sm100_utils.make_trivial_tiled_mma(
+                F8, F8, K, MN, Float32, one, (128, D), tcgen05.OperandSource.TMEM
+            )
+            pv_box_tiler = (128, D, PAGE)
+            sVb_layout = _ab_layout(pv_mma_box, pv_box_tiler, "B", kinds.MN_SW64, HKV * self.stages)
+            assert cute.cosize(sVb_layout) == cute.cosize(sV_layout)
+            # V pool as one head's B operand: (dims 64, keys 32, block) at one KV head per rank.
+            mVb = cute.make_tensor(
+                pool.iterator,
+                cute.make_layout((D, PAGE, NKV * num_blocks), stride=(1, D, PAGE * D)),
+            )
+            sVb_one = cute.select(sVb_layout, mode=[0, 1, 2])
+            tma_atom_v, tma_v = cute.nvgpu.make_tiled_tma_atom_B(
+                tma_op, mVb, sVb_one, pv_box_tiler, pv_mma_box, (1, 1, 1)
+            )
+            self.page_bytes = k_bytes + HKV * cute.size_in_bytes(F8, sVb_one)
+            halves_extra = (pv_mma_box, sVb_layout)
+        else:
+            tma_atom_v, tma_v = cute.nvgpu.make_tiled_tma_atom_B(
+                tma_op, mV, sV_one, pv_tiler, pv_mma, (1, 1, 1)
+            )
+            self.page_bytes = k_bytes + cute.size_in_bytes(F8, sV_one)
 
         stages = self.stages
         max_cta_pages = self.max_cta_pages
@@ -537,7 +609,12 @@ class FullAttnSplitKvKernel:
         if cutlass.const_expr(self.fold is not None):
             # The fold build's kernel also takes the pool (the append's generic stores).
             args = args + (pool,)
-        self.kernel(*args).launch(
+        if cutlass.const_expr(self.halves):
+            # The halves build's kernel also takes the per-slot V box MMA and layout.
+            launcher = self.kernel_halves(*(args + halves_extra))
+        else:
+            launcher = self.kernel(*args)
+        launcher.launch(
             grid=(num_splits, self.pairs, 1),
             block=[self.threads, 1, 1],
             smem=SharedStorage.size_in_bytes(),
@@ -594,6 +671,59 @@ class FullAttnSplitKvKernel:
             None,
         )
 
+    @cute.kernel
+    def kernel_halves(
+        self,
+        qk_mma: cute.TiledMma,
+        qk_mma_tile: cute.TiledMma,
+        qk_mma_box: cute.TiledMma,
+        pv_mma: cute.TiledMma,
+        tma_atom_k: cute.CopyAtom,
+        tma_k: cute.Tensor,
+        tma_atom_v: cute.CopyAtom,
+        tma_v: cute.Tensor,
+        qkv: cute.Tensor,
+        table: cute.Tensor,
+        seq_lens: cute.Tensor,
+        kv_scale: cute.Tensor,
+        part_o: cute.Tensor,
+        part_lse: cute.Tensor,
+        rows: Int32,
+        sQ_layout: cute.ComposedLayout,
+        sK_layout: cute.ComposedLayout,
+        sKb_layout: cute.ComposedLayout,
+        sV_layout: cute.ComposedLayout,
+        p_layout: cute.ComposedLayout,
+        pv_mma_box: cute.TiledMma,
+        sVb_layout: cute.ComposedLayout,
+    ):
+        """``kernel`` of the halves build (one KV head per rank): also the per-slot V boxes."""
+        self.body(
+            qk_mma,
+            qk_mma_tile,
+            qk_mma_box,
+            pv_mma,
+            tma_atom_k,
+            tma_k,
+            tma_atom_v,
+            tma_v,
+            qkv,
+            table,
+            seq_lens,
+            kv_scale,
+            part_o,
+            part_lse,
+            rows,
+            sQ_layout,
+            sK_layout,
+            sKb_layout,
+            sV_layout,
+            p_layout,
+            None,
+            pv_mma_box,
+            sVb_layout,
+        )
+
     @cute.jit
     def body(
         self,
@@ -618,8 +748,11 @@ class FullAttnSplitKvKernel:
         sV_layout,
         p_layout,
         pool,
+        pv_mma_box=None,
+        sVb_layout=None,
     ):
-        """The kernel's body, shared by the op's build (``pool`` None) and the fold build."""
+        """The kernel's body, shared by the op's build (``pool`` None) and the fold build, and by
+        their halves builds (``pv_mma_box`` / ``sVb_layout``: the per-slot V boxes)."""
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         split, _, _ = cute.arch.block_idx()
@@ -704,20 +837,49 @@ class FullAttnSplitKvKernel:
         M = rows
         past = L - M
         n_pages = (L + PAGE - 1) // PAGE
-        eff = cutlass.min(lcount, (n_pages + self.min_pages - 1) // self.min_pages)
-        p_lo = lsplit * n_pages // eff
-        p_hi = (lsplit + 1) * n_pages // eff
-        key_lo = p_lo * PAGE
-        key_hi = cutlass.min(p_hi * PAGE, L)
-        n_tiles = (p_hi - p_lo + PAGES_PER_TILE - 1) // PAGES_PER_TILE
-        last_page_tail = (key_hi == L) & ((L % PAGE) != 0) & (p_hi > p_lo)
-        last_idx = (L - 1) // PAGE - p_lo  # page index (within this split) of the last key
-        vfix_tile = last_idx // PAGES_PER_TILE
+        hgeo = None
+        if cutlass.const_expr(self.halves):
+            # The halves build: CTA ``split`` serves the virtual splits lsplit = 2 split (head
+            # slot 0, pages [p_lo, p_mid)) and lsplit + 1 (slot 1, pages [p_mid, p_hi)) of
+            # lcount = 2 x grid, each cut by the tep8 rule over lcount splits (slot 1 is key-less
+            # when lsplit + 1 >= eff). [p_lo, p_hi) is the CTA's contiguous range (its page ids);
+            # tile t holds pages p_lo + 4 t .. and p_mid + 4 t .. of the two slots.
+            lsplit = HALVES_SLOTS * split
+            lcount = HALVES_SLOTS * nsplit
+            eff = cutlass.min(lcount, (n_pages + self.min_pages - 1) // self.min_pages)
+            p_lo = lsplit * n_pages // eff
+            p_mid = (lsplit + 1) * n_pages // eff
+            p_hi = cutlass.select_(lsplit + 1 < eff, (lsplit + 2) * n_pages // eff, p_mid)
+            key_lo = p_lo * PAGE
+            key_hi = cutlass.min(p_hi * PAGE, L)
+            n_b = p_hi - p_mid
+            n_tiles = (cutlass.max(p_mid - p_lo, n_b) + PAGES_PER_TILE - 1) // PAGES_PER_TILE
+            last_page_tail = (key_hi == L) & ((L % PAGE) != 0) & (p_hi > p_lo)
+            # The last key's page is the last of slot 1 when slot 1 holds pages, else of slot 0.
+            tail_slot = cutlass.select_(n_b > 0, Int32(1), Int32(0))
+            last_idx = (L - 1) // PAGE - cutlass.select_(n_b > 0, p_mid, p_lo)
+            vfix_tile = last_idx // PAGES_PER_TILE
+            hgeo = (p_mid, cutlass.min(p_mid * PAGE, L), tail_slot, storage.sK.data_ptr())
+        else:
+            eff = cutlass.min(lcount, (n_pages + self.min_pages - 1) // self.min_pages)
+            p_lo = lsplit * n_pages // eff
+            p_hi = (lsplit + 1) * n_pages // eff
+            key_lo = p_lo * PAGE
+            key_hi = cutlass.min(p_hi * PAGE, L)
+            n_tiles = (p_hi - p_lo + PAGES_PER_TILE - 1) // PAGES_PER_TILE
+            last_page_tail = (key_hi == L) & ((L % PAGE) != 0) & (p_hi > p_lo)
+            last_idx = (L - 1) // PAGE - p_lo  # page index (within this split) of the last key
+            vfix_tile = last_idx // PAGES_PER_TILE
         dequant = Float32(1.0) / scale
 
         bars = (kv_full, kv_empty, s_full, p_full, o_done, q_full, p_full2)
-        geo = (L, M, past, p_lo, p_hi, key_lo, key_hi, n_tiles, last_page_tail, last_idx,
-               vfix_tile, lsplit, nsplit)  # fmt: skip
+        if cutlass.const_expr(self.halves):
+            # The partials' split stride is the virtual split count.
+            geo = (L, M, past, p_lo, p_hi, key_lo, key_hi, n_tiles, last_page_tail, last_idx,
+                   vfix_tile, lsplit, lcount)  # fmt: skip
+        else:
+            geo = (L, M, past, p_lo, p_hi, key_lo, key_hi, n_tiles, last_page_tail, last_idx,
+                   vfix_tile, lsplit, nsplit)  # fmt: skip
         # Everything derived from the tiled MMAs is built here, before any role region: the
         # MMA role mutates the tiled MMAs (ACCUMULATE field) and later regions must not use
         # values defined inside it.
@@ -743,14 +905,26 @@ class FullAttnSplitKvKernel:
                 cute.group_modes(sK, 0, 3),
                 cute.group_modes(qk_thr.partition_B(gK), 0, 3),
             )
-        gV = cute.flat_divide(tma_v, (ROWS, PAGE))
-        tVsV, tVgV = cpasync.tma_partition(
-            tma_atom_v,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sV, 0, 3),
-            cute.group_modes(pv_thr.partition_B(gV), 0, 3),
-        )
+        if cutlass.const_expr(self.halves):
+            # One slot's 64 x 32 V box: box 2 st + h is slot h of stage st.
+            sVb = storage.sV.get_tensor(sVb_layout.outer, swizzle=sVb_layout.inner)
+            gV = cute.flat_divide(tma_v, (D, PAGE))
+            tVsV, tVgV = cpasync.tma_partition(
+                tma_atom_v,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sVb, 0, 3),
+                cute.group_modes(pv_mma_box.get_slice(0).partition_B(gV), 0, 3),
+            )
+        else:
+            gV = cute.flat_divide(tma_v, (ROWS, PAGE))
+            tVsV, tVgV = cpasync.tma_partition(
+                tma_atom_v,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(sV, 0, 3),
+                cute.group_modes(pv_thr.partition_B(gV), 0, 3),
+            )
         tOrV = pv_thr.make_fragment_B(sV)
         o_acc_layout = pv_thr.make_fragment_C(pv_thr.partition_shape_C((128, ROWS))).layout
         s_tile_layout = qk_tile_thr.make_fragment_C(
@@ -780,7 +954,18 @@ class FullAttnSplitKvKernel:
             # setmaxnreg sits inside each role's branch so ptxas allocates per role.
             if warp == self.load_warp:
                 cute.arch.setmaxregister_decrease(self.regs_other)
-                if cutlass.const_expr(self.fold is not None):
+                if cutlass.const_expr(self.halves):
+                    if cutlass.const_expr(self.fold is not None):
+                        self.load_role(
+                            tma_atom_k, tKsK, tKgK, tma_atom_v, tVsV, tVgV, table, ids, bars, geo,
+                            unused_bars, hgeo,
+                        )  # fmt: skip
+                    else:
+                        self.load_role(
+                            tma_atom_k, tKsK, tKgK, tma_atom_v, tVsV, tVgV, table, ids, bars, geo,
+                            None, hgeo,
+                        )  # fmt: skip
+                elif cutlass.const_expr(self.fold is not None):
                     self.load_role(
                         tma_atom_k, tKsK, tKgK, tma_atom_v, tVsV, tVgV, table, ids, bars, geo,
                         unused_bars,
@@ -796,14 +981,42 @@ class FullAttnSplitKvKernel:
             # TMEM release: the MMA warp and the softmax warps meet (tmem_bar) before the free.
             if warp == self.mma_warp:
                 cute.arch.setmaxregister_decrease(self.regs_other)
-                self.mma_role(qk_issue, pv_mma, frags, tmem, storage.sV.data_ptr(), bars, geo)
+                if cutlass.const_expr(self.halves):
+                    self.mma_role(
+                        qk_issue, pv_mma, frags, tmem, storage.sV.data_ptr(), bars, geo, hgeo
+                    )
+                else:
+                    self.mma_role(qk_issue, pv_mma, frags, tmem, storage.sV.data_ptr(), bars, geo)
                 tmem_bar.arrive_and_wait()
                 tmem_end = tmem.retrieve_ptr(Float32)
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_end)
             if warp < self.mma_warp:
                 cute.arch.setmaxregister_increase(self.regs_softmax)
-                if cutlass.const_expr(self.fold is not None):
+                if cutlass.const_expr(self.halves):
+                    xch_halves = None
+                    if cutlass.const_expr(self.fold is not None):
+                        xch_halves = storage.unused.data_ptr()
+                    self.softmax_role(
+                        qkv,
+                        s_tile_layout,
+                        tScS,
+                        o_acc_layout,
+                        tOcO,
+                        storage.sQ.data_ptr(),
+                        storage.sml.data_ptr(),
+                        tmem,
+                        part_o,
+                        part_lse,
+                        dequant,
+                        tidx,
+                        warp,
+                        bars,
+                        geo,
+                        xch_halves,
+                        hgeo,
+                    )
+                elif cutlass.const_expr(self.fold is not None):
                     self.softmax_role(
                         qkv,
                         s_tile_layout,
@@ -845,14 +1058,22 @@ class FullAttnSplitKvKernel:
             # A split with no keys: its rows' log2-sum-exp is -inf (weight 0 in the combine);
             # thread i writes the row of token i // 16 and query head 16 pair + i % 16.
             # The store waits for the predecessor like every other global write here.
-            if tidx < HQ * M:
-                if cutlass.const_expr(self.enable_pdl):
-                    cute.arch.griddepcontrol_wait()
-                if cutlass.const_expr(self.pairs == 1):
-                    row_r = tidx
-                else:
-                    row_r = (tidx // HQ) * self.hq + pair * HQ + tidx % HQ
-                part_lse[row_r * nsplit + lsplit] = -Float32.inf
+            if cutlass.const_expr(self.halves):
+                # Both slots key-less: thread i writes row i % (8 M) of column lsplit + i // (8 M).
+                if tidx < HALVES_SLOTS * self.hq * M:
+                    if cutlass.const_expr(self.enable_pdl):
+                        cute.arch.griddepcontrol_wait()
+                    row_r = tidx % (self.hq * M)
+                    part_lse[row_r * lcount + lsplit + tidx // (self.hq * M)] = -Float32.inf
+            else:
+                if tidx < HQ * M:
+                    if cutlass.const_expr(self.enable_pdl):
+                        cute.arch.griddepcontrol_wait()
+                    if cutlass.const_expr(self.pairs == 1):
+                        row_r = tidx
+                    else:
+                        row_r = (tidx // HQ) * self.hq + pair * HQ + tidx % HQ
+                    part_lse[row_r * nsplit + lsplit] = -Float32.inf
         if cutlass.const_expr(self.fold is not None and self.enable_pdl):
             # The fold build waits before it exits, on every path of every thread: its
             # predecessor is the QKV projection, which releases it early, and kernels after
@@ -865,9 +1086,72 @@ class FullAttnSplitKvKernel:
 
     # ------------------------------------------------------------------ load warp
     @cute.jit
+    def _load_stage_halves(
+        self, tma_atom_k, tKsK, tKgK, tma_atom_v, tVsV, tVgV, ids, kv_full, st, idx, p_lo, p_hi,
+        n_mine, first_new, policy, app, hgeo,
+    ):  # fmt: skip
+        """The halves build's load of stage ``st`` (page ``idx`` of each slot's range): slot 0's
+        page ``p_lo + idx`` into head slot 0, slot 1's ``p_mid + idx`` into head slot 1 (K: the
+        tile slot's per-head 2 KB boxes, V: the stage's per-slot 2 KB boxes). A page past its
+        slot's range loads id -1 (TMA out of bounds: zeros), as the tep8 build's padding pages."""
+        p_mid = hgeo[0]
+        page_a = p_lo + idx
+        page_b = p_mid + idx
+        valid_a = page_a < p_mid
+        valid_b = page_b < p_hi
+        if cutlass.const_expr(self.fold is not None and self.app_wait):
+            # As the tep8 build: a page of this CTA's range holding a key of the step's rows is
+            # loaded only after this CTA's side warps appended them.
+            if ((page_a >= first_new) & valid_a) | ((page_b >= first_new) & valid_b):
+                cute.arch.mbarrier_wait(app, 0)
+        safe_a = cutlass.min(idx, n_mine - 1)
+        safe_b = cutlass.min(p_mid - p_lo + idx, n_mine - 1)
+        kids = (
+            cutlass.select_(valid_a, ids[0, safe_a], Int32(-1)),
+            cutlass.select_(valid_b, ids[0, safe_b], Int32(-1)),
+        )
+        vids = (
+            cutlass.select_(valid_a, ids[1, safe_a], Int32(-1)),
+            cutlass.select_(valid_b, ids[1, safe_b], Int32(-1)),
+        )
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(kv_full + st, self.page_bytes)
+        box = (st // PAGES_PER_TILE) * (HKV * PAGES_PER_TILE) + st % PAGES_PER_TILE
+        for h in cutlass.range_constexpr(HKV):
+            if cutlass.const_expr(self.evict_first):
+                cute.copy(
+                    tma_atom_k,
+                    tKgK[None, 0, 0, kids[h]],
+                    tKsK[None, box + h * PAGES_PER_TILE],
+                    tma_bar_ptr=kv_full + st,
+                    cache_policy=policy,
+                )
+                cute.copy(
+                    tma_atom_v,
+                    tVgV[None, 0, 0, vids[h]],
+                    tVsV[None, HKV * st + h],
+                    tma_bar_ptr=kv_full + st,
+                    cache_policy=policy,
+                )
+            else:
+                cute.copy(
+                    tma_atom_k,
+                    tKgK[None, 0, 0, kids[h]],
+                    tKsK[None, box + h * PAGES_PER_TILE],
+                    tma_bar_ptr=kv_full + st,
+                )
+                cute.copy(
+                    tma_atom_v,
+                    tVgV[None, 0, 0, vids[h]],
+                    tVsV[None, HKV * st + h],
+                    tma_bar_ptr=kv_full + st,
+                )
+
+    @cute.jit
     def load_role(
-        self, tma_atom_k, tKsK, tKgK, tma_atom_v, tVsV, tVgV, table, ids, bars, geo, app=None
-    ):
+        self, tma_atom_k, tKsK, tKgK, tma_atom_v, tVsV, tVgV, table, ids, bars, geo, app=None,
+        hgeo=None,
+    ):  # fmt: skip
         S = self.stages
         kv_full, kv_empty, s_full, p_full, o_done, q_full, p_full2 = bars
         (L, M, past, p_lo, p_hi, key_lo, key_hi, n_tiles, last_page_tail, last_idx,
@@ -921,81 +1205,87 @@ class FullAttnSplitKvKernel:
                 idx = t * PAGES_PER_TILE + p
                 st = idx % S
                 cute.arch.mbarrier_wait(kv_empty + st, (idx // S + 1) % 2)
-                page = p_lo + idx
-                if cutlass.const_expr(self.prefetch and self.loader_wait):
-                    if page >= first_new:
-                        cute.arch.griddepcontrol_wait()
-                if cutlass.const_expr(self.fold is not None and self.app_wait):
-                    # The fold build: a page that holds a key of the step's rows is loaded only
-                    # after this CTA's side warps appended those keys (their generic stores,
-                    # then ``fence.proxy.async.global``, then their arrival on ``app``). Only a
-                    # page of this CTA's range waits: the padding slots of its last tile
-                    # (page >= p_hi) load nothing, and a CTA whose range ends before the step's
-                    # first page has side warps that never arrive.
-                    if (page >= first_new) & (page < p_hi):
-                        cute.arch.mbarrier_wait(app, 0)
-                valid = page < p_hi
-                safe = cutlass.min(idx, n_mine - 1)
-                kid = cutlass.select_(valid, ids[0, safe], Int32(-1))
-                vid = cutlass.select_(valid, ids[1, safe], Int32(-1))
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(kv_full + st, self.page_bytes)
-                # This CTA's pair of the page's K and V heads: pool heads 2 pair, 2 pair + 1.
-                kpair = self.pairs * kid + pair
-                vpair = self.pairs * vid + pair
-                if cutlass.const_expr(self.k_tile):
-                    # Head h of this page: box (slot * 2 + h) * 4 + page-in-tile of the K slots.
-                    box = (st // PAGES_PER_TILE) * (HKV * PAGES_PER_TILE) + st % PAGES_PER_TILE
-                    for h in cutlass.range_constexpr(HKV):
-                        if cutlass.const_expr(self.evict_first):
-                            cute.copy(
-                                tma_atom_k,
-                                tKgK[None, 0, 0, HKV * kpair + h],
-                                tKsK[None, box + h * PAGES_PER_TILE],
-                                tma_bar_ptr=kv_full + st,
-                                cache_policy=policy,
-                            )
-                        else:
-                            cute.copy(
-                                tma_atom_k,
-                                tKgK[None, 0, 0, HKV * kpair + h],
-                                tKsK[None, box + h * PAGES_PER_TILE],
-                                tma_bar_ptr=kv_full + st,
-                            )
-                elif cutlass.const_expr(self.evict_first):
-                    cute.copy(
-                        tma_atom_k,
-                        tKgK[None, 0, 0, kpair],
-                        tKsK[None, st],
-                        tma_bar_ptr=kv_full + st,
-                        cache_policy=policy,
-                    )
+                if cutlass.const_expr(self.halves):
+                    self._load_stage_halves(
+                        tma_atom_k, tKsK, tKgK, tma_atom_v, tVsV, tVgV, ids, kv_full, st, idx,
+                        p_lo, p_hi, n_mine, first_new, policy, app, hgeo,
+                    )  # fmt: skip
                 else:
-                    cute.copy(
-                        tma_atom_k,
-                        tKgK[None, 0, 0, kpair],
-                        tKsK[None, st],
-                        tma_bar_ptr=kv_full + st,
-                    )
-                if cutlass.const_expr(self.evict_first):
-                    cute.copy(
-                        tma_atom_v,
-                        tVgV[None, 0, 0, vpair],
-                        tVsV[None, st],
-                        tma_bar_ptr=kv_full + st,
-                        cache_policy=policy,
-                    )
-                else:
-                    cute.copy(
-                        tma_atom_v,
-                        tVgV[None, 0, 0, vpair],
-                        tVsV[None, st],
-                        tma_bar_ptr=kv_full + st,
-                    )
+                    page = p_lo + idx
+                    if cutlass.const_expr(self.prefetch and self.loader_wait):
+                        if page >= first_new:
+                            cute.arch.griddepcontrol_wait()
+                    if cutlass.const_expr(self.fold is not None and self.app_wait):
+                        # The fold build: a page that holds a key of the step's rows is loaded only
+                        # after this CTA's side warps appended those keys (their generic stores,
+                        # then ``fence.proxy.async.global``, then their arrival on ``app``). Only a
+                        # page of this CTA's range waits: the padding slots of its last tile
+                        # (page >= p_hi) load nothing, and a CTA whose range ends before the step's
+                        # first page has side warps that never arrive.
+                        if (page >= first_new) & (page < p_hi):
+                            cute.arch.mbarrier_wait(app, 0)
+                    valid = page < p_hi
+                    safe = cutlass.min(idx, n_mine - 1)
+                    kid = cutlass.select_(valid, ids[0, safe], Int32(-1))
+                    vid = cutlass.select_(valid, ids[1, safe], Int32(-1))
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(kv_full + st, self.page_bytes)
+                    # This CTA's pair of the page's K and V heads: pool heads 2 pair, 2 pair + 1.
+                    kpair = self.pairs * kid + pair
+                    vpair = self.pairs * vid + pair
+                    if cutlass.const_expr(self.k_tile):
+                        # Head h of this page: box (slot * 2 + h) * 4 + page-in-tile of the K slots.
+                        box = (st // PAGES_PER_TILE) * (HKV * PAGES_PER_TILE) + st % PAGES_PER_TILE
+                        for h in cutlass.range_constexpr(HKV):
+                            if cutlass.const_expr(self.evict_first):
+                                cute.copy(
+                                    tma_atom_k,
+                                    tKgK[None, 0, 0, HKV * kpair + h],
+                                    tKsK[None, box + h * PAGES_PER_TILE],
+                                    tma_bar_ptr=kv_full + st,
+                                    cache_policy=policy,
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_k,
+                                    tKgK[None, 0, 0, HKV * kpair + h],
+                                    tKsK[None, box + h * PAGES_PER_TILE],
+                                    tma_bar_ptr=kv_full + st,
+                                )
+                    elif cutlass.const_expr(self.evict_first):
+                        cute.copy(
+                            tma_atom_k,
+                            tKgK[None, 0, 0, kpair],
+                            tKsK[None, st],
+                            tma_bar_ptr=kv_full + st,
+                            cache_policy=policy,
+                        )
+                    else:
+                        cute.copy(
+                            tma_atom_k,
+                            tKgK[None, 0, 0, kpair],
+                            tKsK[None, st],
+                            tma_bar_ptr=kv_full + st,
+                        )
+                    if cutlass.const_expr(self.evict_first):
+                        cute.copy(
+                            tma_atom_v,
+                            tVgV[None, 0, 0, vpair],
+                            tVsV[None, st],
+                            tma_bar_ptr=kv_full + st,
+                            cache_policy=policy,
+                        )
+                    else:
+                        cute.copy(
+                            tma_atom_v,
+                            tVgV[None, 0, 0, vpair],
+                            tVsV[None, st],
+                            tma_bar_ptr=kv_full + st,
+                        )
 
     # ------------------------------------------------------------------ MMA warp
     @cute.jit
-    def qk_tile(self, qk_mma_in, tmem_ptr, buf, tSrQ, tSrK, kv_full, t, s_acc_layout):
+    def qk_tile(self, qk_mma_in, tmem_ptr, buf, tSrQ, tSrK, kv_full, t, s_acc_layout, zfix=None):
         S = self.stages
         # A private copy: setting ACCUMULATE must not leak this region's value to the caller.
         qk_mma = _private_mma(qk_mma_in)
@@ -1004,6 +1294,11 @@ class FullAttnSplitKvKernel:
             for p in cutlass.range_constexpr(PAGES_PER_TILE):
                 idx = t * PAGES_PER_TILE + p
                 cute.arch.mbarrier_wait(kv_full + idx % S, (idx // S) % 2)
+            if cutlass.const_expr(zfix is not None):
+                # The halves build: the tail page's unwritten K and V rows, before this QK.
+                sv_ptr, sk_ptr, L, tail, last_idx, vfix_tile, tail_slot = zfix
+                if tail & (t == vfix_tile):
+                    self._zero_tail_halves(sv_ptr, sk_ptr, L, last_idx, tail_slot, t)
             slot = t % (S // PAGES_PER_TILE)
             acc = cute.make_tensor(tmem_ptr + buf * 128, s_acc_layout)
             for q in cutlass.range_constexpr(self.nq):
@@ -1022,6 +1317,31 @@ class FullAttnSplitKvKernel:
                         cute.gemm(qk_mma, acc, tSrQ[None, None, k, q], tSrK[None, None, k, st], acc)
 
     @cute.jit
+    def _zero_tail_halves(self, sv_ptr, sk_ptr, L, last_idx, tail_slot, t):
+        """The halves build: zero the K and V rows at or past L of the last page (head slot
+        ``tail_slot`` of tile ``t``) in shared memory, by the MMA warp after it waited for the
+        tile's pages and before it issues the tile's QK. V as the tep8 build zeroes it (an E4M3 NaN
+        times P = 0 is NaN); K too, because here the other slot's rows multiply this slot's K by
+        their zero Q half (0 x NaN is NaN), where the tep8 build's other head sits at the same,
+        masked, key positions. The stage cannot be refilled before PV(t)'s kv_empty commit."""
+        S = self.stages
+        pg = last_idx % PAGES_PER_TILE
+        st = last_idx % S
+        r0 = L % PAGE
+        lane = cute.arch.lane_idx()
+        sv_i32 = cute.make_tensor(cute.recast_ptr(sv_ptr, dtype=Int32), cute.make_layout(S * 1024))
+        sk_i32 = cute.make_tensor(cute.recast_ptr(sk_ptr, dtype=Int32), cute.make_layout(S * 1024))
+        n_words = (PAGE - r0) * (D // 4)
+        # V stage st: [slot][32 keys][64 B]; K tile slot t % (S / 4): [slot][128 keys][64 B].
+        v0 = st * 1024 + tail_slot * 512 + r0 * 16
+        k0 = (t % (S // PAGES_PER_TILE)) * 4096 + tail_slot * 2048 + pg * 512 + r0 * 16
+        for i in cutlass.range(lane, n_words, 32, unroll=1):
+            sv_i32[v0 + i] = Int32(0)
+            sk_i32[k0 + i] = Int32(0)
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_warp()
+
+    @cute.jit
     def pv_tile(
         self, pv_mma_in, tmem_ptr, buf, tOrP0, tOrV, o_acc_layout, t, p0=0, p1=PAGES_PER_TILE
     ):
@@ -1037,12 +1357,15 @@ class FullAttnSplitKvKernel:
             cute.gemm(pv_mma, tOtO, a[None, None, 0], tOrV[None, None, 0, st], tOtO)
 
     @cute.jit
-    def mma_role(self, qk_mma, pv_mma, frags, tmem, sv_ptr, bars, geo):
+    def mma_role(self, qk_mma, pv_mma, frags, tmem, sv_ptr, bars, geo, hgeo=None):
         S = self.stages
         kv_full, kv_empty, s_full, p_full, o_done, q_full, p_full2 = bars
         (L, M, past, p_lo, p_hi, key_lo, key_hi, n_tiles, last_page_tail, last_idx,
          vfix_tile, split_, nsplit_) = geo  # fmt: skip
         tSrQ, tSrK, tOrV, s_acc_layout, o_acc_layout, p_layout = frags
+        zfix = None
+        if cutlass.const_expr(self.halves):
+            zfix = (sv_ptr, hgeo[3], L, last_page_tail, last_idx, vfix_tile, hgeo[2])
         tmem.allocate(self.tmem_cols)
         tmem.wait_for_alloc()
         tmem_ptr = tmem.retrieve_ptr(Float32)
@@ -1052,31 +1375,32 @@ class FullAttnSplitKvKernel:
         cute.arch.mbarrier_wait(q_full, 0)
         _fence_after()
         if n_tiles > 0:
-            self.qk_tile(qk_mma, tmem_ptr, 0, tSrQ, tSrK, kv_full, Int32(0), s_acc_layout)
+            self.qk_tile(qk_mma, tmem_ptr, 0, tSrQ, tSrK, kv_full, Int32(0), s_acc_layout, zfix)
             with cute.arch.elect_one():
                 tcgen05.commit(s_full)
         if n_tiles > 1:
-            self.qk_tile(qk_mma, tmem_ptr, 1, tSrQ, tSrK, kv_full, Int32(1), s_acc_layout)
+            self.qk_tile(qk_mma, tmem_ptr, 1, tSrQ, tSrK, kv_full, Int32(1), s_acc_layout, zfix)
             with cute.arch.elect_one():
                 tcgen05.commit(s_full + 1)
         for t in cutlass.range(n_tiles, unroll=1):
             buf = t % 2
             cute.arch.mbarrier_wait(p_full + buf, (t // 2) % 2)
-            if last_page_tail & (t == vfix_tile):
-                # V rows at or past L in the last page may hold any bytes (an E4M3 NaN times
-                # P = 0 is NaN): zero them. This warp waited for that page's load in QK(t), and
-                # the stage cannot be refilled before PV(t)'s kv_empty commit below.
-                st = last_idx % S
-                r0 = L % PAGE
-                lane = cute.arch.lane_idx()
-                sv_i32 = cute.make_tensor(
-                    cute.recast_ptr(sv_ptr, dtype=Int32), cute.make_layout(S * 1024)
-                )
-                n_words = (PAGE - r0) * (D // 4)  # per head
-                for i in cutlass.range(lane, 2 * n_words, 32, unroll=1):
-                    sv_i32[st * 1024 + (i // n_words) * 512 + r0 * 16 + i % n_words] = Int32(0)
-                cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.sync_warp()
+            if cutlass.const_expr(not self.halves):
+                if last_page_tail & (t == vfix_tile):
+                    # V rows at or past L in the last page may hold any bytes (an E4M3 NaN times
+                    # P = 0 is NaN): zero them. This warp waited for that page's load in QK(t), and
+                    # the stage cannot be refilled before PV(t)'s kv_empty commit below.
+                    st = last_idx % S
+                    r0 = L % PAGE
+                    lane = cute.arch.lane_idx()
+                    sv_i32 = cute.make_tensor(
+                        cute.recast_ptr(sv_ptr, dtype=Int32), cute.make_layout(S * 1024)
+                    )
+                    n_words = (PAGE - r0) * (D // 4)  # per head
+                    for i in cutlass.range(lane, 2 * n_words, 32, unroll=1):
+                        sv_i32[st * 1024 + (i // n_words) * 512 + r0 * 16 + i % n_words] = Int32(0)
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.sync_warp()
             _fence_after()
             if cutlass.const_expr(self.p_split):
                 # Pages 0-1 as soon as their P is in TMEM, pages 2-3 after the second half.
@@ -1091,7 +1415,7 @@ class FullAttnSplitKvKernel:
                 for p in cutlass.range_constexpr(PAGES_PER_TILE):
                     tcgen05.commit(kv_empty + (t * PAGES_PER_TILE + p) % S)
             if t + 2 < n_tiles:
-                self.qk_tile(qk_mma, tmem_ptr, buf, tSrQ, tSrK, kv_full, t + 2, s_acc_layout)
+                self.qk_tile(qk_mma, tmem_ptr, buf, tSrQ, tSrK, kv_full, t + 2, s_acc_layout, zfix)
                 with cute.arch.elect_one():
                     tcgen05.commit(s_full + buf)
 
@@ -1122,9 +1446,14 @@ class FullAttnSplitKvKernel:
             t = tidx - 32 * (self.load_warp + 1)
             item = t // 4
             qm = t % 4
-            row = item // 2
-            # The rank's KV head: head item % 2 of this CTA's pair.
-            kvh = pair * HKV + item % 2
+            if cutlass.const_expr(self.halves):
+                # One KV head per rank: item = row (items 8..15 append nothing).
+                row = item
+                kvh = 0
+            else:
+                row = item // 2
+                # The rank's KV head: head item % 2 of this CTA's pair.
+                kvh = pair * HKV + item % 2
             row_c = cutlass.min(row, M - 1)
             pos = past + row_c
             pg = pos // PAGE
@@ -1231,6 +1560,7 @@ class FullAttnSplitKvKernel:
         bars,
         geo,
         xch_ptr=None,
+        hgeo=None,
     ):
         kv_full, kv_empty, s_full, p_full, o_done, q_full, p_full2 = bars
         (L, M, past, p_lo, p_hi, key_lo, key_hi, n_tiles, last_page_tail, last_idx,
@@ -1242,8 +1572,12 @@ class FullAttnSplitKvKernel:
         ri = r % D
         tok = ri // G
         gq = ri % G
-        # The row's query head among the rank's: query gq of head h of this CTA's pair.
-        qh = pair * HQ + h * G + gq
+        if cutlass.const_expr(self.halves):
+            # One KV head per rank: both head slots hold the rank's query gq (slot h = page range).
+            qh = gq
+        else:
+            # The row's query head among the rank's: query gq of head h of this CTA's pair.
+            qh = pair * HQ + h * G + gq
         row_valid = tok < M
         qpos = past + tok
 
@@ -1401,7 +1735,14 @@ class FullAttnSplitKvKernel:
         neg_inf = -Float32.inf
         m = neg_inf
         l = Float32(0.0)  # noqa: E741 - the softmax denominator
-        lim = cutlass.min(key_hi - 1, qpos)
+        if cutlass.const_expr(self.halves):
+            # This row's slot: keys [key_lo, ka_hi) (slot 0) or [key_mid, key_hi) (slot 1).
+            p_mid, ka_hi, tail_slot_, sk_ptr_ = hgeo
+            key_first = cutlass.select_(h == 0, key_lo, p_mid * PAGE)
+            lim = cutlass.min(cutlass.select_(h == 0, ka_hi, key_hi) - 1, qpos)
+        else:
+            key_first = key_lo
+            lim = cutlass.min(key_hi - 1, qpos)
         my_tiles = (n_tiles - wg + 1) // 2
         for u in cutlass.range(my_tiles, unroll=1):
             t = wg + 2 * u
@@ -1409,7 +1750,7 @@ class FullAttnSplitKvKernel:
             _fence_after()
             cute.copy(ld_s, tLtS, rS)
             cute.arch.fence_view_async_tmem_load()
-            key0 = key_lo + t * TILE_KEYS
+            key0 = key_first + t * TILE_KEYS
             if key0 + TILE_KEYS - 1 > lim:
                 for j in cutlass.range_constexpr(TILE_KEYS):
                     rS[j] = cutlass.select_(key0 + j <= lim, rS[j], neg_inf)
@@ -1589,13 +1930,21 @@ class FullAttnSplitKvKernel:
             res[j] = a0 * x0 + a1 * x1
         # Output row of (token, query head): token * hq + the rank's query head.
         R = tok * self.hq + qh
+        if cutlass.const_expr(self.halves):
+            # Head slot h writes virtual split split + h (geo: split = 2 x CTA, nsplit = 2 x grid).
+            col = split + h
+        else:
+            col = split
         if row_valid:
-            poff = cute.assume((R * nsplit + split) * D + wg * (D // 2), divby=8)
-            cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(
-                res.load().to(F16)
-            )
+            poff = cute.assume((R * nsplit + col) * D + wg * (D // 2), divby=8)
+            if cutlass.const_expr(self.partial_dtype == Float32):
+                cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(res.load())
+            else:
+                cute.make_tensor(part_o.iterator + poff, cute.make_layout(D // 2)).store(
+                    res.load().to(self.partial_dtype)
+                )
             if wg == 0:
-                part_lse[R * nsplit + split] = cutlass.select_(
+                part_lse[R * nsplit + col] = cutlass.select_(
                     lsum > Float32(0.0),
                     mx_safe * sc - Float32(self.pre) + log2_approx(lsum),
                     neg_inf,
@@ -1620,8 +1969,8 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
     A class of its own so that its kernel symbol (``...FullAttnV4FoldKernel_object_at...``) is
     not the op's build's: it is audited as a kernel that waits before it exits, which the op's
     build is not. ``app_wait=False`` (the loader does not wait for the append) is a negative
-    control for the tests only; ``rescale_log2`` other than 4 (the base class's rescale
-    threshold) exists for the tests only too.
+    control for the tests only; ``rescale_log2``, ``p_pre_log2`` and ``partial_dtype`` other
+    than the base class's defaults (the precise numerics) exist for the tests and benches only too.
     """
 
     def __init__(
@@ -1635,10 +1984,12 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
         loader_wait: bool = True,
         app_wait: bool = True,
         rescale_cols: int = D,
-        rescale_log2: float = 4.0,
+        rescale_log2: float = 0.0,
         kv_heads: int = HKV,
         max_cta_pages: int = MAX_CTA_PAGES,
         reqs: int = 1,
+        p_pre_log2: float = P_PRE_LOG2,
+        partial_dtype=Float32,
     ):
         # Opt-in: ``reqs`` above 1 is the fold of a 2..4-sequence step (the base
         # kernel's multi-sequence build: ``request_of`` and the per-sequence Q, table and
@@ -1654,6 +2005,8 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
             kv_heads=kv_heads,
             max_cta_pages=max_cta_pages,
             reqs=reqs,
+            p_pre_log2=p_pre_log2,
+            partial_dtype=partial_dtype,
         )
         self.fold = (float(eps), float(q_scale), bool(permuted))
         self.app_wait = app_wait
@@ -1706,4 +2059,58 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
             sV_layout,
             p_layout,
             pool,
+        )
+
+    @cute.kernel
+    def kernel_halves(
+        self,
+        qk_mma: cute.TiledMma,
+        qk_mma_tile: cute.TiledMma,
+        qk_mma_box: cute.TiledMma,
+        pv_mma: cute.TiledMma,
+        tma_atom_k: cute.CopyAtom,
+        tma_k: cute.Tensor,
+        tma_atom_v: cute.CopyAtom,
+        tma_v: cute.Tensor,
+        qkv: cute.Tensor,
+        table: cute.Tensor,
+        seq_lens: cute.Tensor,
+        kv_scale: cute.Tensor,
+        part_o: cute.Tensor,
+        part_lse: cute.Tensor,
+        rows: Int32,
+        sQ_layout: cute.ComposedLayout,
+        sK_layout: cute.ComposedLayout,
+        sKb_layout: cute.ComposedLayout,
+        sV_layout: cute.ComposedLayout,
+        p_layout: cute.ComposedLayout,
+        pool: cute.Tensor,
+        pv_mma_box: cute.TiledMma,
+        sVb_layout: cute.ComposedLayout,
+    ):
+        """``kernel`` of the fold's halves build (one KV head per rank)."""
+        self.body(
+            qk_mma,
+            qk_mma_tile,
+            qk_mma_box,
+            pv_mma,
+            tma_atom_k,
+            tma_k,
+            tma_atom_v,
+            tma_v,
+            qkv,
+            table,
+            seq_lens,
+            kv_scale,
+            part_o,
+            part_lse,
+            rows,
+            sQ_layout,
+            sK_layout,
+            sKb_layout,
+            sV_layout,
+            p_layout,
+            pool,
+            pv_mma_box,
+            sVb_layout,
         )

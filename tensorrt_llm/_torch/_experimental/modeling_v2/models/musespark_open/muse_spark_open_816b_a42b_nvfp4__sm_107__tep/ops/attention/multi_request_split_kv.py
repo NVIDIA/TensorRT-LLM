@@ -105,14 +105,17 @@ RING_STAGES = dict(_SM107_RING_STAGES)
 #: kernel (``multi_request_split_kv_kernel_kf651``, ring KF651_STAGES) and its combine (``_kf_post_kernel``: the
 #: kernel's tile-aligned partition, read from the slot map CTA 0 publishes). Order-only vs the served pair.
 KF651 = __import__("os").environ.get("MUSESPARK_OPEN_DX_MR_KF651", "") == "1"
-KF651_STAGES = 24
+KF651_STAGES = int(__import__("os").environ.get("MUSESPARK_OPEN_DX_MR_KF651_STAGES", "24"))
 KF651_REGS_SOFTMAX = 208
 #: KF651 v3: softmax/other register split, SEG_PAD virtual tiles.
 KF651_REGS_OTHER = 80
 KF651_SEG_PAD = 2
 #: The KF651 kernel's CTA 0 publishes the request -> slot map from ONE warp (lanes 0..31): above 32 requests the
 #: combine would read unpublished slots (illegal address at 48 requests), so larger batches take the served pair.
-KF651_MAX_REQUESTS = 32
+#: 33..64-request decode steps run the KF651 pair too: the combine (``_kf_post_kernel``) derives every request's
+#: slot range from ``seq_lens`` (``MAXR`` 64) and does not read the map CTA 0 publishes, and the split kernel's
+#: 64-request build is the one the 1..32-request calls already compile, so the map's 32-lane limit does not bind.
+KF651_MAX_REQUESTS = 64
 #: KF651 v2 (``MUSESPARK_OPEN_DX_MR_KF651_V2=1`` with KF651): ``_kf_post_kernel``
 #: recomputes
 #: the request's slot range from ``seq_lens`` (immutable in the step; the same integers the split kernel's CTA 0

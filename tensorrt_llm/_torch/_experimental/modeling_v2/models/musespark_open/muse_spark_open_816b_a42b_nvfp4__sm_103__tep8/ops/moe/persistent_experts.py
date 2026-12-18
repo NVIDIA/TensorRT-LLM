@@ -81,6 +81,9 @@ BATCH_OPTIONS: Dict[int, Dict[str, int]] = {
 }
 #: Expert windows the kernel is compiled for.
 WINDOWS = (32, 64, 96)
+#: Windows other than ``WINDOWS`` the kernel is compiled for: ``online_replicas`` adds its 32 + R window when it
+#: installs (opt-in); empty otherwise.
+EXTRA_WINDOWS: set = set()
 SF_VEC = 16
 
 #: The kernel's compile-time options (``_persistent_experts/kernel.py``):
@@ -735,7 +738,9 @@ class PersistentExperts(OpWrapper):
             "topk_ids must be contiguous int32; the kernel reads raw words"
         )
         assert topk_ids.numel() == m * TOP_K, f"topk_ids must be [M, {TOP_K}]"
-        assert num_local in WINDOWS, f"the kernel is compiled for windows {WINDOWS}"
+        assert num_local in WINDOWS or num_local in EXTRA_WINDOWS, (
+            f"the kernel is compiled for windows {WINDOWS} and {sorted(EXTRA_WINDOWS)}"
+        )
         for name, t, shape in (
             ("gemm1_weights", gemm1_weights, (num_local, 2 * INTER, HIDDEN // 2)),
             ("gemm2_weights", gemm2_weights, (num_local, HIDDEN, INTER // 2)),

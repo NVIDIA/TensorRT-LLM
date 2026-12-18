@@ -40,6 +40,7 @@
 
 #pragma once
 
+#include "kv_cache_manager_v2/utils/hotCheck.h"
 #include "tensorrt_llm/common/assert.h"
 #include <cstddef>
 #include <memory>
@@ -501,14 +502,14 @@ public:
     SharedPtr<T> sharedFromThis()
     {
         auto sp = mWeakThis.lock();
-        TLLM_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
+        KVCM2_HOT_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
         return sp;
     }
 
     SharedPtr<T const> sharedFromThis() const
     {
         auto sp = mWeakThis.lock();
-        TLLM_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
+        KVCM2_HOT_CHECK_DEBUG_WITH_INFO(sp, "sharedFromThis() called on object not owned by SharedPtr");
         // Convert SharedPtr<T> to SharedPtr<T const> via the converting constructor.
         return sp;
     }

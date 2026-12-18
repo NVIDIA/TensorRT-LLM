@@ -799,13 +799,9 @@ def test_head_node_role():
 
     head, basis = shd.head_node_role("10.0.0.9:8700", route_to=route, resolve=broken)
     assert head is True and "sized as head" in basis
+    assert shd.head_node_role("10.0.0.9:8700", ["node0081"], hostname="node0081.example")[0] is True
     assert (
-        shd.head_node_role("10.0.0.9:8700", ["node0081"], hostname="node0081.example")[0]
-        is True
-    )
-    assert (
-        shd.head_node_role("10.0.0.9:8700", ["node0081.example"], hostname="node0082")[0]
-        is False
+        shd.head_node_role("10.0.0.9:8700", ["node0081.example"], hostname="node0082")[0] is False
     )
 
 

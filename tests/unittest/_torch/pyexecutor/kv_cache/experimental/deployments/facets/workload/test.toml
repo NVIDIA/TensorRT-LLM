@@ -1,0 +1,33 @@
+# Workload: test (the vendored tests' workload). Hand-set toy values, fitted to no trace: the value policy's settings
+# and the priors of the features the tests turn on (core/config.py PRIORS names each feature's). The code leaves the
+# priors unset, so a deployment states its own workload's; the service takes them with --profile workload=NAME (or a
+# key). Test-only: the package's deployments folder ships no workload facet.
+
+[set.service]
+policy = "value"
+# in-flight dedupe (policy.dedupe)
+dedupe_wait_s = 6.0                          # below the rank's 10 s admit timeout (TRTLLM_ATRIUM_ADMIT_TIMEOUT_S)
+dedupe_min_tokens = 2048
+dedupe_max_per_rank = 2
+
+[set.policy]
+ladder = true
+green = "watermark"
+victim_sample = 128
+fork_snapshots = true
+reclaim_order = "d3"
+strict_room = true
+dedupe = true
+# the age ladder, at a 100 s idle cap
+max_idle_s = 100.0
+cap_lead_s = 20.0
+idle_margin_s = 10.0
+cap_return_p = 0.5
+cap_seen_frac = 0.5
+dead_factor = 0.05
+hot_window_s = 5.0
+# fork points: the learned hazard's prior pseudo-counts (uninformed)
+fork_prior = [0.5, 0.5, 0.5, 0.5]
+fork_prior_weight = 1.0
+fork_gap_median_s = 60.0
+fork_gap_p90_s = 3600.0

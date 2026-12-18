@@ -162,7 +162,7 @@ _X1_EXPERTS = int(__import__("os").environ.get("MUSESPARK_OPEN_S316_EXPERT_L2", 
 _TEP8_PREROUTED_ROWS = range(9, 65)
 #: The prerouted tables' largest row count (sizes the op's index scratch).
 TEP8_PREROUTED_MAX_ROWS = 256
-#: (Was 128.) 129..256 rows (17..32 requests) take 32-token tables (``_prerouted_tile``).
+#: 129..256 rows (17..32 requests) take 32-token tables (``_prerouted_tile``).
 #: The ``tep8_ring_buddy_wide`` lever (``configure(tep8_max_rows=64)``): the most decode rows the
 #: balanced tep8 stack serves (``_State.max_rows``); None keeps ``MAX_ROWS``.
 _TEP8_MAX_ROWS: Optional[int] = None
@@ -202,13 +202,39 @@ def _x1_join(device) -> None:
         torch.cuda.current_stream(device).wait_event(done)
 
 
+def _tep8_prerouted_tile32_max_rows() -> int:
+    """``MUSESPARK_OPEN_SM107_TEP8_PREROUTED_TILE32_MAX_ROWS`` (default 0 = off; 256..384):
+    keeps TP8 two-window prerouted tables on 32-token tiles up to this row count instead of
+    stepping to 64-token tiles above 256 rows, using the runner's default config at tile 32."""
+    spec = (
+        __import__("os")
+        .environ.get("MUSESPARK_OPEN_SM107_TEP8_PREROUTED_TILE32_MAX_ROWS", "")
+        .strip()
+    )
+    if not spec:
+        return 0
+    hi = int(spec)
+    if not 256 <= hi <= 384:
+        raise ValueError(
+            f"MUSESPARK_OPEN_SM107_TEP8_PREROUTED_TILE32_MAX_ROWS must be 256..384, got {spec!r}"
+        )
+    return hi
+
+
+_PREROUTED_TILE32_MAX_ROWS = _tep8_prerouted_tile32_max_rows()
+
+
 def _prerouted_tile(rows: int) -> int:
     """The token tile of the prerouted tables of a ``rows``-row two-window call: 8 up to 64 rows,
-    16 at 65..128, 32 at 129..256 (the stock call's fallback tile on the 64-expert window there:
-    nextPowerOfTwo(rows * top_k / 64))."""
+    16 at 65..128, 32 at 129..256, 64 at 257..512 (the stock call's fallback tile on the 64-expert window
+    there: nextPowerOfTwo(rows * top_k / 64)); 32 up to ``_PREROUTED_TILE32_MAX_ROWS`` when that is set."""
     if rows <= 64:
         return _PREROUTED_TILE
-    return 2 * _PREROUTED_TILE if rows <= 128 else 4 * _PREROUTED_TILE
+    if rows <= 128:
+        return 2 * _PREROUTED_TILE
+    if _PREROUTED_TILE32_MAX_ROWS and rows <= _PREROUTED_TILE32_MAX_ROWS:
+        return 4 * _PREROUTED_TILE
+    return 4 * _PREROUTED_TILE if rows <= 256 else 8 * _PREROUTED_TILE
 
 
 def _stock_tactic(
@@ -340,6 +366,20 @@ def _stock_tactic(
         # nextPowerOfTwo(rows * top_k / window), clamped to its smallest tile (8).
         avg = -(-rows * TOP_K // window)
         tile = max(8, 1 << max(avg - 1, 0).bit_length())
+        if (
+            tile != table_tile
+            and _PREROUTED_TILE32_MAX_ROWS
+            and table_tile == 4 * _PREROUTED_TILE
+            and 257 <= rows <= _PREROUTED_TILE32_MAX_ROWS
+        ):
+            tile = table_tile
+            logger.info_once(
+                f"[musespark_open] prerouted_experts (tep8) "
+                f"PREROUTED_TILE32_MAX_ROWS={_PREROUTED_TILE32_MAX_ROWS}: "
+                f"257..{_PREROUTED_TILE32_MAX_ROWS}-row two-window calls stay on {tile}-token "
+                "tables (default config at tile 32) instead of 64-token tiles",
+                key="musespark_open.tep8_prerouted.tile32_max_rows",
+            )
         if tile != table_tile:
             return None
         hidden = 2 * x.fp4_tensor.shape[1]
@@ -635,6 +675,8 @@ class _State:
         # The per-rank loads (before, after) of the last placement; kept across
         # memo clears for the shadow validation mode.
         self.last_stats = None
+        # Row limit served by persistent_experts on this layer (0 = off); set by install().
+        self.persistent_rows = 0
 
     def current(self, router_logits: torch.Tensor):
         """The placement computed from ``router_logits`` as it is now, or None."""
@@ -764,21 +806,40 @@ def _patch_routing(moe, state: _State) -> None:
             and not torch.compiler.is_compiling()
         ):
             meta = None
+            rows_in = router_logits.shape[0]
+            # 9..16-row calls stay on the prerouted path, not persistent_experts.
+            will_persist = (
+                state.persistent_rows > 0
+                and rows_in <= state.persistent_rows
+                and not 9 <= rows_in <= 16
+            )
             if (
                 _X1_EXPERTS > 0
                 and _TEP8_PREROUTED
                 and state.kind == "nvfp4"
                 and not state.half
                 and state.block == 32
-                and router_logits.shape[0] in _TEP8_PREROUTED_ROWS
+                and not will_persist
+                and rows_in in _TEP8_PREROUTED_ROWS
             ):
                 _x1_fork(selected, state.rank, state.stacks)
-            if (
+            if will_persist and state.kind == "nvfp4" and not state.half and state.block == 32:
+                local_ids, weights_bf16, stats = ring_buddy_assign(
+                    selected,
+                    weights,
+                    state.rank,
+                    state.balance,
+                    state.static_from,
+                    ranks=state.ranks,
+                    half=state.half,
+                    ids_only=True,
+                )
+            elif (
                 _TEP8_PREROUTED
                 and state.kind == "nvfp4"
                 and not state.half
                 and state.block == 32
-                and router_logits.shape[0] in _TEP8_PREROUTED_ROWS
+                and rows_in in _TEP8_PREROUTED_ROWS
                 and _prerouted.available()
             ):
                 local_ids, weights_bf16, stats, meta = ring_buddy_assign(
@@ -789,7 +850,7 @@ def _patch_routing(moe, state: _State) -> None:
                     state.static_from,
                     ranks=state.ranks,
                     half=state.half,
-                    meta_tile=_prerouted_tile(router_logits.shape[0]),
+                    meta_tile=_prerouted_tile(rows_in),
                 )
             else:
                 local_ids, weights_bf16, stats = ring_buddy_assign(
@@ -881,6 +942,11 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
                         if persistent_rows > _persistent.MAX_ROWS and window <= 64
                         else {}
                     ),
+                    **(
+                        {"compact16": True}
+                        if persistent_rows > _persistent.WIDE_MAX_ROWS and window <= 64
+                        else {}
+                    ),
                 )
 
     def call(stacks, x, local_ids, weights_bf16, meta=None):
@@ -888,11 +954,13 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
             return None
         x_sf = x.scaling_factor.reshape(-1).view(torch.float8_e4m3fn)
         window = stacks["w3_w1_weight"].shape[0]
+        rows_in = x.fp4_tensor.shape[0]
         served = (
             persistent_op is not None
             and window in persistent_windows
-            and x.fp4_tensor.shape[0]
-            <= (persistent_rows if window <= 64 else persistent_op.MAX_ROWS)
+            and rows_in <= (persistent_rows if window <= 64 else persistent_op.MAX_ROWS)
+            # The MAX_ROWS..WIDE_MAX_ROWS-row calls keep the prerouted path.
+            and not persistent_op.MAX_ROWS < rows_in <= persistent_op.WIDE_MAX_ROWS
         )
         if meta is not None and _PREROUTED and not served:
             outputs = _prerouted_call(
@@ -1447,6 +1515,8 @@ def install(
         )
         if layer_half and kind == "nvfp4":
             state.max_rows = half_max_rows
+        if persistent and kind == "nvfp4" and persistent_eligible(_backend(moe)):
+            state.persistent_rows = persistent_rows
         moe._replicated_experts = state
         if failed is None:
             _patch_routing(moe, state)
@@ -1511,6 +1581,15 @@ def install(
         f"communicator buffers); built-in path kept for layers {sorted(skipped)}: "
         f"{sorted(set(skipped.values()))}"
     )
+    if persistent and persistent_rows > 16:
+        from ...ops.moe import persistent_experts as _persistent
+
+        logger.info(
+            f"[musespark_open] persistent_experts_compact16: "
+            f"17..{persistent_rows} rows, window<=64 (9..16-row calls keep the prerouted path, "
+            f"die_local={bool(_die_local.enabled_for('w3_w1_weight'))}, ids_only=True, "
+            f"options={_persistent.COMPACT16_OPTIONS})"
+        )
     if _die_local.NAMES:
         logger.info(
             f"[musespark_open] die_local_experts: {_die_local.describe()}; free after install "

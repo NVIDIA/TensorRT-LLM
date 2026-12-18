@@ -261,7 +261,7 @@ def _update(fake, stats_iter: int):
         num_generation_requests=0,
     )
     with patch(
-        "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
+        "tensorrt_llm._torch.pyexecutor.py_executor._iter_stats_mem_get_info",
         return_value=(1 << 30, 1 << 30),
     ):
         PyExecutor._update_iter_stats(

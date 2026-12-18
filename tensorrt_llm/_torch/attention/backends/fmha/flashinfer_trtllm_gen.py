@@ -55,7 +55,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
 )
 from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import SkipSoftmaxParams
-from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
+from tensorrt_llm._utils import get_sm_version, prefer_pinned, torch_dtype_to_binding
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.functional import AttentionMaskType
@@ -77,6 +77,725 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+
+#: ``TRTLLM_FP8_CTX_ZERO_V_TAIL`` (default on; ``0`` turns it off): before the trtllm-gen paged context kernel runs on
+#: an 8-bit KV cache, zero the V rows past each context request's KV length in its last page. The kernel loads whole
+#: pages and multiplies masked (zero) probabilities into those rows, so a stale non-finite byte there (e4m3 0x7F / 0xFF)
+#: turns every query row of the request into NaN (measured on GB300). The context preprocess
+#: already does this for FP16 / BF16 caches (zeroPagedVCacheTail, NVBug 6641268) but skips quantized caches. A context
+#: request owns its last page exclusively (a partial block is never shared), so only its own unused rows are written;
+#: rows at or below the KV length are untouched, so the output is bitwise unchanged whenever those rows were finite.
+_FP8_CTX_ZERO_V_TAIL = os.environ.get("TRTLLM_FP8_CTX_ZERO_V_TAIL", "1") == "1"
+#: ``TRTLLM_FP8_CTX_V_TAIL_AUDIT=<N>`` (diagnostic, default 0 = off; needs the zeroing above): count the e4m3 NaN bytes
+#: (0x7F / 0xFF) the zeroing removes, on the device, and log the running totals every N zeroing calls (one host sync per
+#: N calls). Tells whether stale non-finite bytes reach context pages in a real run, and how often.
+_FP8_CTX_V_TAIL_AUDIT_EVERY = int(os.environ.get("TRTLLM_FP8_CTX_V_TAIL_AUDIT", "0") or 0)
+_V_TAIL_AUDIT = {"calls": 0, "nan_bytes": None, "pages_hit": None}
+#: ``TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED`` (default on, ``0`` off; needs ``TRTLLM_FP8_CTX_ZERO_V_TAIL``): the context
+#: zeroing above as ONE Triton launch per call (one program per request, ``_zero_context_v_tails_fused``) instead of ~13
+#: small torch launches (~24 with the audit). It writes 0 to exactly the bytes the torch path changes (the rows past
+#: each request's KV length in its last V page, every KV head; the torch path also writes the page's other rows back
+#: with their own values) and adds the same audit totals. Why: the eager Muse Spark context forward is held back by the
+#: CUDA launch queue (about 1,024 pending launches), and each sliding-window layer spent 26 of its 51
+#: launches here.
+_FP8_CTX_ZERO_V_TAIL_FUSED = os.environ.get("TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED", "1") == "1"
+
+
+def _zero_context_v_tails(
+    kv_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+) -> None:
+    """Zero the V rows past ``kv_lens[b]`` in request b's last page (``kv_pool`` is ``[blocks, kv_heads, page, dim]``,
+    ``block_tables`` ``[batch, 2 (K, V), pages]``). No host sync: requests whose length fills the page write back
+    their own unchanged page."""
+    if batch_size <= 0:
+        return
+    lens = kv_lens[:batch_size].to(torch.int64)
+    rem = torch.remainder(lens, tokens_per_block)
+    last = torch.div(lens - 1, tokens_per_block, rounding_mode="floor").clamp_min(0)
+    pages = block_tables[:batch_size, 1, :].gather(1, last.unsqueeze(1)).squeeze(1).to(torch.int64)
+    slots = torch.arange(tokens_per_block, device=lens.device)
+    stale = (slots.unsqueeze(0) >= rem.unsqueeze(1)) & (rem.unsqueeze(1) > 0)
+    pool = kv_pool.view(torch.uint8)
+    rows = pool.index_select(0, pages)
+    if _FP8_CTX_V_TAIL_AUDIT_EVERY > 0:
+        _audit_v_tails(rows, stale)
+    rows.masked_fill_(stale[:, None, :, None], 0)
+    pool.index_copy_(0, pages, rows)
+
+
+def _ctx_v_tail_audit_counters(device: torch.device) -> dict:
+    audit = _V_TAIL_AUDIT
+    if audit["nan_bytes"] is None:
+        audit["nan_bytes"] = torch.zeros((), dtype=torch.int64, device=device)
+        audit["pages_hit"] = torch.zeros((), dtype=torch.int64, device=device)
+    return audit
+
+
+def _ctx_v_tail_audit_tick() -> None:
+    """One zeroing call counted; every N calls the totals are logged (one host sync)."""
+    audit = _V_TAIL_AUDIT
+    audit["calls"] += 1
+    if audit["calls"] % _FP8_CTX_V_TAIL_AUDIT_EVERY == 0:
+        logger.warning(
+            f"FP8 context V-tail audit: {audit['calls']} zeroing calls, {int(audit['pages_hit'].item())} last-page "
+            f"V tails held e4m3 NaN bytes ({int(audit['nan_bytes'].item())} bytes zeroed)"
+        )
+
+
+def _audit_v_tails(rows: torch.Tensor, stale: torch.Tensor) -> None:
+    """TRTLLM_FP8_CTX_V_TAIL_AUDIT: accumulate the e4m3 NaN bytes in the rows about to be zeroed (device side)."""
+    nan_bytes = ((rows & 0x7F) == 0x7F) & stale[:, None, :, None]
+    per_page = nan_bytes.flatten(1).sum(dim=1)
+    audit = _ctx_v_tail_audit_counters(rows.device)
+    audit["nan_bytes"] += per_page.sum()
+    audit["pages_hit"] += (per_page > 0).sum()
+    _ctx_v_tail_audit_tick()
+
+
+@lru_cache(maxsize=None)
+def _ctx_zero_v_tail_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        pool,
+        table,
+        lens,
+        nan_bytes,
+        pages_hit,
+        table_stride,
+        page_stride,
+        head_stride,
+        HEADS: tl.constexpr,
+        PAGE: tl.constexpr,
+        ROW: tl.constexpr,
+        BLOCK: tl.constexpr,
+        AUDIT: tl.constexpr,
+    ):
+        # One request: the bytes of rows [n % PAGE, PAGE) of its last V page, every head (``_zero_context_v_tails``).
+        b = tl.program_id(0)
+        n = tl.load(lens + b).to(tl.int64)
+        rem = n % PAGE
+        valid = (n > 0) & (rem > 0)
+        last = tl.maximum(n - 1, 0) // PAGE
+        page = tl.load(table + b * table_stride + last, mask=valid, other=0).to(tl.int64)
+        count = tl.where(valid, (PAGE - rem) * ROW, 0)
+        hits = tl.zeros([BLOCK], dtype=tl.int32)
+        for h in range(HEADS):
+            base = pool + page * page_stride + h * head_stride + rem * ROW
+            for start in range(0, PAGE * ROW, BLOCK):
+                offs = start + tl.arange(0, BLOCK)
+                m = offs < count
+                if AUDIT:
+                    x = tl.load(base + offs, mask=m, other=0)
+                    hits += (((x & 0x7F) == 0x7F) & m).to(tl.int32)
+                tl.store(base + offs, tl.zeros([BLOCK], dtype=tl.uint8), mask=m)
+        if AUDIT:
+            total = tl.sum(hits, axis=0).to(tl.int64)
+            tl.atomic_add(nan_bytes, total, mask=total > 0)
+            tl.atomic_add(pages_hit, (total > 0).to(tl.int64), mask=total > 0)
+
+    return kernel
+
+
+def _zero_context_v_tails_fused(
+    kv_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+) -> None:
+    """``_zero_context_v_tails`` in one launch (TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED). Falls back to it for a layout the
+    kernel does not address (rows of a head not contiguous, a non-unit-stride page table, a CPU tensor)."""
+    if batch_size <= 0:
+        return
+    heads, page, dim = kv_pool.shape[1:]
+    v_table = block_tables[:, 1, :]
+    if (
+        not kv_pool.is_cuda
+        or kv_pool.element_size() != 1
+        or page != tokens_per_block
+        or kv_pool.stride(-1) != 1
+        or kv_pool.stride(-2) != dim
+        or v_table.stride(-1) != 1
+    ):
+        logger.warning_once(
+            f"TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED: pool {tuple(kv_pool.shape)} strides {kv_pool.stride()} / page table "
+            f"strides {v_table.stride()} not addressable by the fused kernel; this call runs the torch path",
+            key="fp8_ctx_zero_v_tail_fused_fallback",
+        )
+        _zero_context_v_tails(kv_pool, block_tables, kv_lens, batch_size, tokens_per_block)
+        return
+    logger.info_once(
+        "TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED: context V-tail zeroing runs as one launch per call",
+        key="fp8_ctx_zero_v_tail_fused_in_use",
+    )
+    pool = kv_pool.view(torch.uint8)
+    audit = _FP8_CTX_V_TAIL_AUDIT_EVERY > 0
+    counters = _ctx_v_tail_audit_counters(pool.device) if audit else None
+    _ctx_zero_v_tail_kernel()[(batch_size,)](
+        pool,
+        v_table,
+        kv_lens,
+        counters["nan_bytes"] if audit else kv_lens,
+        counters["pages_hit"] if audit else kv_lens,
+        v_table.stride(0),
+        pool.stride(0),
+        pool.stride(1),
+        HEADS=heads,
+        PAGE=page,
+        ROW=dim,
+        BLOCK=min(triton_next_pow2(page * dim), 4096),
+        AUDIT=audit,
+    )
+    if audit:
+        _ctx_v_tail_audit_tick()
+
+
+#: ``TRTLLM_FP8_GEN_ZERO_V_TAIL`` (default on; ``0`` turns it off): the generation-side twin of the context zeroing
+#: above. After the generation preprocess has appended the step's K/V (or ``prep_append_fold`` did) and before the
+#: decode FMHA (built-in trtllm-gen or the ``global_verify_split_kv`` stand-in) runs on an 8-bit KV cache, zero the V
+#: rows past each sequence's KV length in its last page. Covers every way a gen rank can hold stale bytes there: the
+#: tail of the last prompt page received from the context server, a page newly taken for decode (whatever its previous
+#: owner left), and rows of rejected drafts after a rollback. The last page holds the row this step wrote, so the
+#: sequence owns it; rows below the KV length are never written, so the output is bitwise unchanged whenever the stale
+#: rows were finite. One Triton launch per layer (CUDA-graph safe, no host sync).
+_FP8_GEN_ZERO_V_TAIL = os.environ.get("TRTLLM_FP8_GEN_ZERO_V_TAIL", "1") == "1"
+#: ``TRTLLM_DFLASH_ZERO_V_TAIL=1`` (default off): the same zeroing on the DFlash drafter's paged (BF16) context cache
+#: (``modeling_dflash``, TRTLLM drafter backend), before each drafter layer's block attention.
+_DFLASH_ZERO_V_TAIL = os.environ.get("TRTLLM_DFLASH_ZERO_V_TAIL", "0") == "1"
+#: ``TRTLLM_GEN_V_TAIL_AUDIT=<S>`` (diagnostic, default 0 = off; needs one of the two zeroings above): count, on the
+#: device inside the zeroing kernel, the non-finite elements it removes (e4m3 0x7F / 0xFF; BF16 / FP16 Inf or NaN) and
+#: the (sequence, KV head) tails that held any. One layer per site mirrors the totals into pinned host memory (an async
+#: copy, captured with the graph); a daemon thread reads that memory (no CUDA call) every S seconds and logs a WARNING
+#: line when the totals changed.
+_GEN_V_TAIL_AUDIT_S = float(os.environ.get("TRTLLM_GEN_V_TAIL_AUDIT", "0") or 0)
+#: ``TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE=<K>`` (default 0: the audit above as it is; needs it): the cheap audit. Its counters
+#: live in host-mapped pinned memory -- the kernels add into it (only a program that found something adds), so a step
+#: makes no D2H copy and the thread reads the totals there as before. K >= 2 with ``TRTLLM_FP8_GEN_SCRUB_HOIST``: the
+#: hoisted launch runs the audit's reads (each V tail before its zeroing, each window-start V page whole) only on the
+#: layers with (layer + step) % K == 0, ``step`` the hoisted launches so far (a device counter that a one-thread kernel
+#: advances after each launch); the other layers of the step run the unaudited code. Every layer is audited once every K
+#: steps, the KV bytes written are the same, and over any K consecutive steps the totals of a corruption present
+#: through them are those of one fully audited step. Per-layer calls (no hoist) audit every layer.
+_GEN_V_TAIL_AUDIT_SAMPLE = max(int(os.environ.get("TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE", "0") or 0), 0)
+#: ``TRTLLM_FP8_GEN_SCRUB_WINDOW_START`` (default: on whenever ``TRTLLM_FP8_GEN_ZERO_V_TAIL=1``; ``0`` / ``1`` force
+#: it): the sliding-window twin of the tail zeroing. The trtllm-gen FP8 decode kernel loads the whole page that holds
+#: the step's first in-window key and multiplies its masked rows -- the rows BEFORE the window start -- into the output
+#: (P = 0 x NaN = NaN; measured: one NaN byte in those rows makes the row non-finite, while pages
+#: wholly before that page are never read). Before the decode FMHA of a sliding-window layer, replace every NON-FINITE V
+#: byte in those leading rows by 0 and leave every finite byte as it is: the rows hold real, older tokens of the
+#: sequence (which a reused / relayed copy of the page may still read in-window), so only values that are invalid anyway
+#: are touched, and outputs are bitwise unchanged whenever those rows are finite. With the audit on it also counts the
+#: non-finite bytes it leaves in the IN-WINDOW rows of that page (real attention over garbage: an accuracy alarm, not
+#: something a scrub can repair).
+_FP8_GEN_SCRUB_WS = (
+    os.environ.get(
+        "TRTLLM_FP8_GEN_SCRUB_WINDOW_START", "1" if _FP8_GEN_ZERO_V_TAIL else "0"
+    ).strip()
+    == "1"
+)
+#: ``TRTLLM_FP8_GEN_SCRUB_HOIST`` (default on, ``0`` off; ``gen_scrub_hoist``): every layer's V-tail zeroing and
+#: window-start scrub of a decode step in ONE launch at the step's first layer (bitwise the per-layer launches: they
+#: only depend on the step's tables and lengths and never touch the rows the step appends); the other layers skip their
+#: calls.
+_FP8_GEN_SCRUB_HOIST = os.environ.get("TRTLLM_FP8_GEN_SCRUB_HOIST", "1").strip() == "1"
+_GEN_V_TAIL_AUDIT: dict = {}
+_GEN_V_TAIL_AUDIT_THREAD: list = []
+#: Bits that are all set exactly in a non-finite value, per element size (e4m3fn NaN: S.1111.111; BF16 Inf/NaN).
+_NONFINITE_MASK = {1: 0x7F, 2: 0x7F80}
+
+
+@lru_cache(maxsize=None)
+def _zero_v_tail_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        pool,
+        table,
+        lens,
+        counts,
+        table_stride,
+        page_stride,
+        head_stride,
+        PAGE: tl.constexpr,
+        ROW: tl.constexpr,
+        BLOCK: tl.constexpr,
+        AUDIT: tl.constexpr,
+        MASK: tl.constexpr,
+        MASKED_ADDS: tl.constexpr = False,
+    ):
+        b = tl.program_id(0)
+        h = tl.program_id(1)
+        n = tl.load(lens + b).to(tl.int64)
+        rem = n % PAGE
+        valid = (n > 0) & (rem > 0)
+        last = tl.maximum(n - 1, 0) // PAGE
+        page = tl.load(table + b * table_stride + last, mask=valid, other=0).to(tl.int64)
+        base = pool + page * page_stride + h * head_stride + rem * ROW
+        count = tl.where(valid, (PAGE - rem) * ROW, 0)
+        hits = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, PAGE * ROW, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < count
+            if AUDIT:
+                x = tl.load(base + offs, mask=m, other=0)
+                hits += (((x & MASK) == MASK) & m).to(tl.int32)
+            tl.store(base + offs, tl.zeros([BLOCK], dtype=pool.dtype.element_ty), mask=m)
+        if AUDIT:
+            total = tl.sum(hits, axis=0).to(tl.int64)
+            if MASKED_ADDS:
+                # host-mapped counters (TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE): only a program that found something adds
+                tl.atomic_add(counts, total, mask=total > 0)
+                tl.atomic_add(counts + 1, (total > 0).to(tl.int64), mask=total > 0)
+            else:
+                tl.atomic_add(counts, total)
+                tl.atomic_add(counts + 1, (total > 0).to(tl.int64))
+
+    return kernel
+
+
+def _gen_v_tail_audit_slot(site: str, key, device: torch.device, size: int = 2):
+    """The audit counters of ``site`` (``None`` while off) and whether ``key`` (a layer) mirrors them to the host."""
+    if _GEN_V_TAIL_AUDIT_S <= 0:
+        return None, False
+    slot = _GEN_V_TAIL_AUDIT.get(site)
+    if slot is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None, False  # allocate on an eager call (the warm-up runs before any capture)
+        if _GEN_V_TAIL_AUDIT_SAMPLE > 0:
+            # host-mapped: the kernels add into the pinned memory the thread reads (no copy)
+            host = torch.zeros(size, dtype=torch.int64, pin_memory=prefer_pinned())
+            slot = {"counts": host, "host": host, "key": key, "mapped": True}
+        else:
+            slot = {
+                "counts": torch.zeros(size, dtype=torch.int64, device=device),
+                "host": torch.zeros(size, dtype=torch.int64, pin_memory=prefer_pinned()),
+                "key": key,
+                "mapped": False,
+            }
+        _GEN_V_TAIL_AUDIT[site] = slot
+        if not _GEN_V_TAIL_AUDIT_THREAD:
+            import threading
+
+            thread = threading.Thread(
+                target=_gen_v_tail_audit_loop, name="gen-v-tail-audit", daemon=True
+            )
+            _GEN_V_TAIL_AUDIT_THREAD.append(thread)
+            thread.start()
+    return slot, slot["key"] == key
+
+
+def _gen_v_tail_audit_loop() -> None:
+    import time
+
+    from . import gen_scrub_hoist as gsh
+
+    seen: dict = {}
+    sampled = _GEN_V_TAIL_AUDIT_SAMPLE >= 2
+    note = (
+        f"; host-mapped counters, the hoisted launch audits each layer once every {_GEN_V_TAIL_AUDIT_SAMPLE} steps"
+        if sampled
+        else "; host-mapped counters"
+        if _GEN_V_TAIL_AUDIT_SAMPLE
+        else ""
+    )
+    logger.warning(
+        f"Gen V-tail audit armed: totals logged every {_GEN_V_TAIL_AUDIT_S:g} s when they change{note}"
+    )
+    while True:
+        time.sleep(_GEN_V_TAIL_AUDIT_S)
+        steps = sum(int(m.item()) for _, m in list(gsh._ROTATION.values())) if sampled else None
+        for site, slot in list(_GEN_V_TAIL_AUDIT.items()):
+            # pinned host memory: written by a captured async copy, or by the kernels themselves (host-mapped)
+            values = tuple(slot["host"].tolist())
+            if values != seen.get(site, (0,) * len(values)):
+                seen[site] = values
+                tail = ""
+                if steps is not None and site in ("target", "target_ws"):
+                    tail = (
+                        f" [sampled: {steps} hoisted steps so far, each layer audited once every "
+                        f"{_GEN_V_TAIL_AUDIT_SAMPLE}]"
+                    )
+                if site == "target_ws":
+                    logger.warning(
+                        f"Gen window-start audit: {values[1]} (sequence, KV head) window-start pages held non-finite V "
+                        f"bytes in their masked leading rows ({values[0]} bytes scrubbed to 0); {values[3]} held "
+                        f"non-finite V bytes in their IN-WINDOW rows ({values[2]} bytes, left as they are){tail}"
+                    )
+                elif site == "page0":
+                    logger.warning(
+                        f"Gen page-0 audit: {values[1]} (sliding-window decode step, KV head) reads of KV page index 0 "
+                        f"-- where evicted window entries are parked -- held non-finite bytes ({values[0]} bytes)"
+                    )
+                else:
+                    logger.warning(
+                        f"Gen V-tail audit [{site}]: {values[1]} (sequence, KV head) last-page V tails held non-finite "
+                        f"values ({values[0]} elements zeroed){tail}"
+                    )
+
+
+def zero_v_tails(
+    v_pages: torch.Tensor,
+    v_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+    site: str = "gen",
+    key=None,
+) -> None:
+    """Zero the V rows at and past ``kv_lens[b]`` in sequence b's last page, nothing else.
+
+    ``v_pages`` is ``[pages, kv_heads, tokens_per_block, head_dim]`` (any page / head strides; rows of a head
+    contiguous), ``v_table`` ``[batch, max_pages]`` holds sequence b's V page ids (last stride 1), ``kv_lens`` the KV
+    lengths the attention will use (int32 / int64). Sequences whose length fills the page (or is 0) write nothing.
+    """
+    if batch_size <= 0:
+        return
+    heads, page, dim = v_pages.shape[1:]
+    if page != tokens_per_block:
+        raise ValueError(f"V-tail zeroing: page {page} != tokens_per_block {tokens_per_block}")
+    if v_pages.stride(-1) != 1 or v_pages.stride(-2) != dim or v_table.stride(-1) != 1:
+        raise ValueError("V-tail zeroing needs contiguous rows and a unit-stride page table")
+    elt = v_pages.element_size()
+    if not v_pages.is_cuda or elt not in _NONFINITE_MASK:
+        _zero_v_tails_reference(v_pages, v_table, kv_lens, batch_size, tokens_per_block)
+        return
+    words = v_pages.view(torch.uint8 if elt == 1 else torch.int16)
+    slot, report = _gen_v_tail_audit_slot(site, key, v_pages.device)
+    block = min(triton_next_pow2(page * dim), 4096)
+    _zero_v_tail_kernel()[(batch_size, heads)](
+        words,
+        v_table,
+        kv_lens,
+        slot["counts"] if slot is not None else kv_lens,
+        v_table.stride(0),
+        words.stride(0),
+        words.stride(1),
+        PAGE=page,
+        ROW=dim,
+        BLOCK=block,
+        AUDIT=slot is not None,
+        MASK=_NONFINITE_MASK[elt],
+        MASKED_ADDS=slot is not None and slot["mapped"],
+    )
+    if report and not slot["mapped"]:
+        slot["host"].copy_(slot["counts"], non_blocking=True)
+
+
+def _scrub_hoist_call(
+    params,
+    attn,
+    meta,
+    kv_pool,
+    window_left,
+    q_len_per_req,
+    is_multi_token_gen,
+    has_fp4_kv,
+    dtype,
+    batch_beam,
+    attention_chunk_size,
+    cu_seqlens=None,
+) -> bool:
+    """``TRTLLM_FP8_GEN_SCRUB_HOIST``: whether this generation call's V-tail zeroing and window-start scrub are done
+    by the step's hoisted launch (``gen_scrub_hoist.ScrubHoist.layer_call``; the first layer launches it)."""
+    from . import gen_scrub_hoist as gsh
+
+    elt1 = kv_pool.element_size() == 1
+    zero = _FP8_GEN_ZERO_V_TAIL and elt1 and not has_fp4_kv
+    scrub = _FP8_GEN_SCRUB_WS and elt1 and not has_fp4_kv
+    layer = gsh.LayerFacts(
+        layer_idx=int(attn.local_layer_idx),
+        heads=int(attn.num_kv_heads),
+        dim=int(attn.head_dim),
+        page=int(params.tokens_per_block),
+        kv_factor=int(params.kv_factor),
+        total_num_blocks=int(params.total_num_blocks),
+        quant_mode=int(attn.quant_mode),
+        dtype=dtype,
+        cyclic=int(params.cyclic_attention_window_size),
+        chunk=int(attention_chunk_size or 0),
+        zero=bool(zero),
+        scrub=bool(scrub),
+    )
+    step = gsh.StepFacts(
+        lens_ptr=int(params.sequence_lengths.data_ptr()),
+        offsets_ptr=int(meta.kv_cache_block_offsets.data_ptr()),
+        batch=int(batch_beam),
+        seq_offset=int(params.seq_offset),
+        q_len=None if is_multi_token_gen or q_len_per_req is None else int(q_len_per_req),
+        max_past=int(params.max_past_kv_length),
+        cu_ptr=int(cu_seqlens.data_ptr())
+        if is_multi_token_gen and cu_seqlens is not None
+        else None,
+    )
+    multi_cu = cu_seqlens if is_multi_token_gen else None
+    slots = []
+    if _GEN_V_TAIL_AUDIT_S > 0 and kv_pool.is_cuda:
+        # the per-layer calls' slots (allocated on an eager call; a capture finds them or audits nothing)
+        for site, size in (("target", 2), ("target_ws", 4)):
+            slot, _ = _gen_v_tail_audit_slot(site, layer.layer_idx, kv_pool.device, size=size)
+            slots.append(slot)
+    else:
+        slots = [None, None]
+    audit = tuple(slot["counts"] if slot is not None else None for slot in slots)
+    # TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE >= 2: the rotating audit (its step counter, created on an eager call)
+    rotation = None
+    if _GEN_V_TAIL_AUDIT_SAMPLE >= 2 and any(slot is not None and slot["mapped"] for slot in slots):
+        rotation = gsh.rotation(kv_pool.device)
+    launches = gsh.HOIST.launches
+    done = gsh.HOIST.layer_call(
+        attn,
+        layer,
+        step,
+        kv_pool,
+        meta,
+        params.sequence_lengths,
+        window_left,
+        audit,
+        multi_cu,
+        sample=_GEN_V_TAIL_AUDIT_SAMPLE if rotation is not None else 0,
+        rot=rotation[0] if rotation is not None else None,
+    )
+    if gsh.HOIST.launches != launches:
+        if rotation is not None:
+            gsh.rotation_step(rotation)
+        for slot in slots:
+            if slot is not None and not slot["mapped"]:
+                slot["host"].copy_(slot["counts"], non_blocking=True)
+    return done
+
+
+def triton_next_pow2(n: int) -> int:
+    return 1 << max(int(n) - 1, 0).bit_length()
+
+
+@lru_cache(maxsize=None)
+def _page0_audit_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(pool, counts, head_stride, n_bytes, BLOCK: tl.constexpr):
+        # one program per KV head of page 0; a head's rows are contiguous
+        base = pool + tl.program_id(0).to(tl.int64) * head_stride
+        hits = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, n_bytes, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            x = tl.load(base + offs, mask=offs < n_bytes, other=0)
+            hits += ((x & 0x7F) == 0x7F).to(tl.int32)
+        total = tl.sum(hits, axis=0).to(tl.int64)
+        tl.atomic_add(counts, total, mask=total > 0)
+        tl.atomic_add(counts + 1, (total > 0).to(tl.int64), mask=total > 0)
+
+    return kernel
+
+
+def audit_page0(kv_pool: torch.Tensor, key) -> None:
+    """``TRTLLM_GEN_V_TAIL_AUDIT`` diagnostic (one layer per process: the first sliding-window layer that calls it):
+    count the e4m3 NaN bytes of KV page index 0 -- where ``copyBatchBlockOffsetsToDevice`` parks every evicted
+    (``BAD_PAGE_INDEX``) window entry, K and V alike -- right before the decode FMHA reads it. Non-zero means the
+    masked rows of every sliding-window step whose first KV tile spans evicted blocks hold NaN (P = 0 times NaN)."""
+    if (
+        _GEN_V_TAIL_AUDIT_S <= 0
+        or kv_pool is None
+        or kv_pool.element_size() != 1
+        or not kv_pool.is_cuda
+    ):
+        return
+    slot, report = _gen_v_tail_audit_slot("page0", key, kv_pool.device)
+    if slot is None or not report:
+        return
+    if kv_pool.dim() != 4 or kv_pool.stride(-1) != 1 or kv_pool.stride(-2) != kv_pool.shape[-1]:
+        return
+    words = kv_pool.view(torch.uint8)
+    heads, rows, dim = kv_pool.shape[1:]
+    _page0_audit_kernel()[(heads,)](words, slot["counts"], words.stride(1), rows * dim, BLOCK=2048)
+    if not slot["mapped"]:
+        slot["host"].copy_(slot["counts"], non_blocking=True)
+
+
+def _zero_v_tails_reference(
+    v_pages: torch.Tensor,
+    v_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+) -> None:
+    """Torch twin of :func:`zero_v_tails` (CPU, unit tests). Works on the raw bits (masked_fill has no e4m3 kernel)."""
+    v_pages = v_pages.view({1: torch.uint8, 2: torch.int16, 4: torch.int32}[v_pages.element_size()])
+    lens = kv_lens[:batch_size].to(torch.int64)
+    rem = torch.remainder(lens, tokens_per_block)
+    last = torch.div(lens - 1, tokens_per_block, rounding_mode="floor").clamp_min(0)
+    pages = v_table[:batch_size].gather(1, last.unsqueeze(1)).squeeze(1).to(torch.int64)
+    slots = torch.arange(tokens_per_block, device=lens.device)
+    stale = (
+        (slots.unsqueeze(0) >= rem.unsqueeze(1)) & (rem.unsqueeze(1) > 0) & (lens.unsqueeze(1) > 0)
+    )
+    rows = v_pages.index_select(0, pages)
+    rows.masked_fill_(stale[:, None, :, None], 0)
+    keep = stale.any(
+        dim=1
+    )  # a page two sequences point at (graph padding) is written by the stale ones only
+    v_pages.index_copy_(0, pages[keep], rows[keep])
+
+
+@lru_cache(maxsize=None)
+def _scrub_ws_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        pool,
+        table,
+        lens,
+        cu,
+        counts,
+        table_stride,
+        page_stride,
+        head_stride,
+        q_const,
+        window,
+        PAGE: tl.constexpr,
+        ROW: tl.constexpr,
+        BLOCK: tl.constexpr,
+        USE_CU: tl.constexpr,
+        AUDIT: tl.constexpr,
+        MASK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        h = tl.program_id(1)
+        n = tl.load(lens + b).to(tl.int64)
+        if USE_CU:
+            q = (tl.load(cu + b + 1) - tl.load(cu + b)).to(tl.int64)
+        else:
+            q = n * 0 + q_const
+        # first in-window key of the step's first query (position n - q, window_left = window - 1)
+        ws = n - q + 1 - window
+        ok = (ws > 0) & (q > 0)
+        wsb = tl.maximum(ws, 0) // PAGE
+        lead = ws - wsb * PAGE
+        page = tl.load(table + b * table_stride + wsb, mask=ok, other=-1).to(tl.int64)
+        ok = ok & (page >= 0)
+        base = pool + tl.maximum(page, 0) * page_stride + h * head_stride
+        lead_n = tl.where(ok, lead * ROW, 0)
+        all_n = tl.where(ok, PAGE * ROW, 0)
+        if AUDIT:
+            span = all_n
+        else:
+            span = lead_n
+        fixed = tl.zeros([BLOCK], dtype=tl.int32)
+        inwin = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, PAGE * ROW, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < span
+            x = tl.load(base + offs, mask=m, other=0)
+            nonfinite = ((x & MASK) == MASK) & m
+            fix = nonfinite & (offs < lead_n)
+            tl.store(base + offs, tl.zeros([BLOCK], dtype=pool.dtype.element_ty), mask=fix)
+            fixed += fix.to(tl.int32)
+            if AUDIT:
+                inwin += (nonfinite & (offs >= lead_n)).to(tl.int32)
+        if AUDIT:
+            f = tl.sum(fixed, axis=0).to(tl.int64)
+            w = tl.sum(inwin, axis=0).to(tl.int64)
+            tl.atomic_add(counts, f, mask=f > 0)
+            tl.atomic_add(counts + 1, (f > 0).to(tl.int64), mask=f > 0)
+            tl.atomic_add(counts + 2, w, mask=w > 0)
+            tl.atomic_add(counts + 3, (w > 0).to(tl.int64), mask=w > 0)
+
+    return kernel
+
+
+def scrub_window_start(
+    v_pages: torch.Tensor,
+    v_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+    window: int,
+    q_len: Optional[int] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    site: Optional[str] = "target_ws",
+    key=None,
+) -> None:
+    """(``site=None``: no audit; the K pages go through the same call with the K page table.)
+
+    Replace the non-finite V bytes of the rows BEFORE the window start in the page holding each sequence's first
+    in-window key (``kv_lens[b] - q_b + 1 - window``, ``q_b`` = ``q_len`` or ``cu_seqlens[b + 1] - cu_seqlens[b]``) by
+    0. Finite bytes are never written. ``v_pages`` ``[pages, kv_heads, tokens_per_block, head_dim]`` (rows of a head
+    contiguous), ``v_table`` ``[batch, max_pages]`` (V page ids, unit last stride). Sequences shorter than the window
+    write nothing.
+    """
+    if batch_size <= 0 or window <= 0:
+        return
+    if q_len is None and cu_seqlens is None:
+        raise ValueError("window-start scrub needs q_len or cu_seqlens")
+    heads, page, dim = v_pages.shape[1:]
+    if page != tokens_per_block:
+        raise ValueError(f"window-start scrub: page {page} != tokens_per_block {tokens_per_block}")
+    if v_pages.stride(-1) != 1 or v_pages.stride(-2) != dim or v_table.stride(-1) != 1:
+        raise ValueError("window-start scrub needs contiguous rows and a unit-stride page table")
+    elt = v_pages.element_size()
+    if not v_pages.is_cuda or elt not in _NONFINITE_MASK:
+        _scrub_window_start_reference(
+            v_pages, v_table, kv_lens, batch_size, tokens_per_block, window, q_len, cu_seqlens
+        )
+        return
+    words = v_pages.view(torch.uint8 if elt == 1 else torch.int16)
+    slot, report = (
+        (None, False) if site is None else _gen_v_tail_audit_slot(site, key, v_pages.device, size=4)
+    )
+    _scrub_ws_kernel()[(batch_size, heads)](
+        words,
+        v_table,
+        kv_lens,
+        cu_seqlens if cu_seqlens is not None else kv_lens,
+        slot["counts"] if slot is not None else kv_lens,
+        v_table.stride(0),
+        words.stride(0),
+        words.stride(1),
+        int(q_len) if q_len is not None else 0,
+        int(window),
+        PAGE=page,
+        ROW=dim,
+        BLOCK=min(triton_next_pow2(page * dim), 4096),
+        USE_CU=cu_seqlens is not None,
+        AUDIT=slot is not None,
+        MASK=_NONFINITE_MASK[elt],
+    )
+    if report and not slot["mapped"]:
+        slot["host"].copy_(slot["counts"], non_blocking=True)
+
+
+def _scrub_window_start_reference(
+    v_pages, v_table, kv_lens, batch_size, tokens_per_block, window, q_len, cu_seqlens
+) -> None:
+    """Torch twin of :func:`scrub_window_start` (CPU, unit tests)."""
+    if v_pages.element_size() == 1:
+        bits, mask = v_pages.view(torch.uint8), 0x7F
+    else:
+        bits, mask = v_pages.view(torch.int16), 0x7F80
+    for b in range(batch_size):
+        n = int(kv_lens[b])
+        q = int(q_len) if q_len is not None else int(cu_seqlens[b + 1]) - int(cu_seqlens[b])
+        ws = n - q + 1 - window
+        if ws <= 0 or q <= 0:
+            continue
+        wsb, lead = ws // tokens_per_block, ws % tokens_per_block
+        page = int(v_table[b, wsb])
+        if lead == 0 or page < 0:
+            continue
+        rows = bits[page, :, :lead, :]
+        rows.masked_fill_((rows & mask) == mask, 0)
 
 
 def _install_flashinfer_mla_decode_tuning_config_cache() -> None:
@@ -1127,6 +1846,20 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             if params.is_cross
             else AttentionMaskType(fwd.mask_type) == AttentionMaskType.causal
         )
+        if (
+            _FP8_CTX_ZERO_V_TAIL
+            and not params.is_cross
+            and kv_pool is not None
+            and kv_pool.element_size() == 1
+            and not has_fp4_kv
+        ):
+            (_zero_context_v_tails_fused if _FP8_CTX_ZERO_V_TAIL_FUSED else _zero_context_v_tails)(
+                kv_pool,
+                block_tables,
+                params.sequence_lengths,
+                params.batch_size,
+                params.tokens_per_block,
+            )
         # TRTLLM_MULTI_INSTANCE_CONTEXT_FMHA=1 (off by default): a full-attention context call the
         # multi-instance context FMHA serves runs there; every other call runs flashinfer's below.
         ran_multi_instance = _multi_instance_context.requested() and (
@@ -1295,6 +2028,62 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         has_fp4_kv = QuantMode(attn.quant_mode).has_fp4_kv_cache()
         if has_fp4_kv and kv_scale_pool is None:
             raise RuntimeError("trtllm-gen FP4 KV cache requires KV scale pool.")
+        hoisted = False
+        if _FP8_GEN_SCRUB_HOIST and not params.is_cross and kv_pool is not None:
+            hoisted = _scrub_hoist_call(
+                params,
+                attn,
+                meta,
+                kv_pool,
+                window_left,
+                q_len_per_req,
+                is_multi_token_gen,
+                has_fp4_kv,
+                attention_input.dtype,
+                batch_beam,
+                attention_chunk_size,
+                cu_seqlens,
+            )
+        if (
+            _FP8_GEN_ZERO_V_TAIL
+            and not hoisted
+            and not params.is_cross
+            and kv_pool is not None
+            and kv_pool.element_size() == 1
+            and not has_fp4_kv
+        ):
+            zero_v_tails(
+                kv_pool,
+                block_tables[:batch_beam, 1, :],
+                params.sequence_lengths,
+                batch_beam,
+                params.tokens_per_block,
+                site="target",
+                key=attn.local_layer_idx,
+            )
+        if window_left >= 0 and not params.is_cross and not has_fp4_kv:
+            if (
+                _FP8_GEN_SCRUB_WS
+                and not hoisted
+                and kv_pool is not None
+                and kv_pool.element_size() == 1
+            ):
+                # V (audited) and K pages: masked rows' scores are selected away, but a NaN K byte there costs
+                # nothing to clear and keeps the guarantee independent of how the kernel masks.
+                for kv_idx, site in ((1, "target_ws"), (0, None)):
+                    scrub_window_start(
+                        kv_pool,
+                        block_tables[:batch_beam, kv_idx, :],
+                        params.sequence_lengths,
+                        batch_beam,
+                        params.tokens_per_block,
+                        window_left + 1,
+                        q_len=q_len_per_req,
+                        cu_seqlens=cu_seqlens if is_multi_token_gen else None,
+                        site=site,
+                        key=attn.local_layer_idx,
+                    )
+            audit_page0(kv_pool, attn.local_layer_idx)
         if has_fp4_kv or fp8_context_fmha:
             q_processed = (
                 q_processed.view(torch.uint8)

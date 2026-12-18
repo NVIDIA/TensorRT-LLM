@@ -1,0 +1,9 @@
+# gen DEP16: one 16-GPU generation server over 4 nodes (attention data parallel, experts expert-parallel). Its
+# engine settings are its launch recipe's.
+
+[set.service]
+gen_pool = true                              # prompt FA stays in gen HBM at rest, read over the gen node's NICs
+
+[set.policy]
+gen_rest_reserve = 9900654592.0              # bytes per gen GPU kept free of at-rest units
+gen_watermarks = [0.15, 0.20]

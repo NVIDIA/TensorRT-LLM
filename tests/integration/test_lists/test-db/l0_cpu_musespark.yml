@@ -21,6 +21,11 @@ l0_cpu_musespark:
   # Picked up on l0_cpu through the unittest/_torch/modeling directory entry.
   - unittest/_torch/modeling/test_modeling_musespark_open_preprocess.py
   - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/test_modeling_v2_multi_request_split_kv_page64.py
+  # srt-slurm's launch of the DWDP context servers, shared-EP groups and Atrium services: TRTLLM_DWDP_RANK
+  # over a TCPStore, the group index claim, trtllm-atrium (the node group runs with the Atrium suite).
+  - unittest/_torch/modules/dwdp/test_dwdp_env_rendezvous.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep8/kernels/test_shared_ep_claim_group.py
+  - unittest/_torch/pyexecutor/kv_cache/experimental/test_trtllm_atrium_launcher.py
   # The cpu_only tests of DFlash on the TRTLLM attention backend, the shared target/draft KV
   # cache and the disaggregated KV transfer; l0_gb300_musespark.yml runs the rest.
   - unittest/_torch/speculative/hw_agnostic/test_dflash_draft_kv.py
@@ -54,6 +59,7 @@ l0_cpu_musespark:
   - unittest/_torch/executor/test_pp_admission_backpressure_loop.py
   - unittest/_torch/executor/test_pp_compact_spec_relay.py
   - unittest/_torch/executor/test_pp_adopt_admission_order.py
+  - unittest/_torch/executor/test_pp_async_depth.py
   - unittest/_torch/executor/test_pp_ctx_diag.py
   - unittest/_torch/executor/test_pp_ctx_diag_executor.py
   - unittest/_torch/executor/test_pp_dead_gen_send_timeout_loop.py
@@ -75,3 +81,10 @@ l0_cpu_musespark:
   - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep/test_dep_fast_paths_knob.py
   - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep/test_dep_mk_build.py
   - unittest/_torch/modeling/test_musespark_open_expert_slots.py
+  # The KV pool hooks loader, the Muse deployment defaults' read order, and the vendored Atrium suite
+  # (its conftest marks every test cpu_only).
+  - unittest/_torch/executor/test_kv_hooks.py
+  # The executor-thread pin's process tree under trtllm-llmapi-launch (a fake /proc).
+  - unittest/_torch/executor/test_executor_affinity_tree.py
+  - unittest/_torch/modeling_v2/models/musespark_open/test_deployment_defaults_read_order.py
+  - unittest/_torch/pyexecutor/kv_cache/experimental/atrium

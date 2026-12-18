@@ -774,6 +774,9 @@ TEP8_WIDE64_WIDE_MAX_ROWS = TEP8_WIDE64_MAX_ROWS
 TEP8_WIDE64_WIDE_LIMIT = 4 * TEP8_WIDE64_MAX_ROWS
 TEP8_WIDE64_1CTA_LIMIT = 2 * TEP8_WIDE64_MAX_ROWS
 TEP8_WIDE64_PREP_FOLD_MAX_ROWS = 2 * TEP8_WIDE64_MAX_ROWS
+#: The most rows of an o_proj call the direct publication may take (``_direct128``): 512
+#: (``post_attn_hop_wide.DIRECT512_MAX_ROWS``).
+_DIRECT_ROWS_LIMIT = 8 * TEP8_WIDE64_MAX_ROWS
 TEP8_WIDE64_WIDE_SITES: FrozenSet[str] = frozenset({"qkv"})
 #: WIDE_TILE's names -> (mma_m, mma_n); ``64x64`` is the served wide64 tile.
 TEP8_WIDE64_WIDE_TILES: Mapping[str, Tuple[int, int]] = {
@@ -1240,9 +1243,9 @@ class DenseGemmDispatcher:
             return None
         k = int(weight.shape[1])
         rows = input_tensor.numel() // k
-        if TEP8_WIDE64_MAX_ROWS < rows <= 4 * TEP8_WIDE64_MAX_ROWS and site.role == "o_proj":
-            # hop128 (``tep8_direct_hop``'s MAX_ROWS 128, or 256): only a step the direct
-            # publication armed; every other 65..256-row call keeps cuBLAS, as before.
+        if TEP8_WIDE64_MAX_ROWS < rows <= _DIRECT_ROWS_LIMIT and site.role == "o_proj":
+            # hop128 (``tep8_direct_hop``'s MAX_ROWS 128, 256 or 512): only a step the direct
+            # publication armed; every other 65..512-row call keeps cuBLAS.
             return self._direct128(input_tensor, weight, rows, k)
         if rows > TEP8_WIDE64_MAX_ROWS:
             if rows <= TEP8_WIDE64_WIDE_MAX_ROWS and site.role in TEP8_WIDE64_WIDE_SITES:
@@ -1291,6 +1294,47 @@ class DenseGemmDispatcher:
                         "[musespark_open] TEP8 direct hop: o_proj runs "
                         f"{TEP8_WIDE64_KERNELS[site.role]}, not a split_k 1 split-K kernel"
                     )
+                if rows <= 32:
+                    # The 64x32 tile: no out-of-bounds half of a 64x64 tile at these rows.
+                    tactic_sc = _wide.SplitKTactic(64, 32, 1, 9)
+                    logger.info_once(
+                        "[musespark_open] tep8_direct_hop: <=32-row o_proj "
+                        "scatters on splitk:64,32,1,9 (bitwise)",
+                        key="musespark_open.tep8_direct_hop_oproj_lowm_32",
+                    )
+                    _wide.run_splitk_scatter(
+                        input_tensor.view(-1, k),
+                        weight.t(),
+                        view,
+                        plan.enable_pdl,
+                        tactic_sc,
+                        peer_stride,
+                        fb_layout,
+                        publication.target_slots(),
+                    )
+                    return view.view(*input_tensor.shape[:-1], int(weight.shape[0]))
+                if 33 <= rows <= 64 and fb_layout:
+                    from ...ops.gemm import splitk_gemm_2cta as _two
+
+                    logger.info_once(
+                        "[musespark_open] tep8_direct_hop: 33..64-row o_proj "
+                        "scatters on 2-CTA 128x64 k_tile=128 (bitwise)",
+                        key="musespark_open.tep8_direct_hop_oproj_lowm_64",
+                    )
+                    _two.run_splitk_2cta_scatter(
+                        input_tensor.view(-1, k).contiguous(),
+                        weight,
+                        view,
+                        plan.enable_pdl,
+                        peer_stride,
+                        publication.target_slots(),
+                        True,
+                        True,
+                        64,
+                        128,
+                        False,
+                    )
+                    return view.view(*input_tensor.shape[:-1], int(weight.shape[0]))
                 _wide.run_splitk_scatter(
                     input_tensor.view(-1, k),
                     weight.t(),
@@ -1303,6 +1347,33 @@ class DenseGemmDispatcher:
                     publication.target_slots(),
                 )
                 return view.view(*input_tensor.shape[:-1], int(weight.shape[0]))
+        if site.role == "qkv" and 33 <= rows <= 64:
+            # The 2-CTA 128x64 kernel at k_tile 128, oversized SMEM and 128-bit vectorized stores: the same
+            # split_k 4 K-slice order (bitwise).
+            from ...ops.gemm import splitk_gemm_2cta as _two
+
+            logger.info_once(
+                "[musespark_open] tep8_wide64: 33..64-row QKV runs 2-CTA 128x64 "
+                "split_k=4 k_tile=128 oversized vec_store (bitwise)",
+                key="musespark_open.tep8_qkv_2cta64",
+            )
+            out = torch.empty(
+                (rows, int(weight.shape[0])), dtype=input_tensor.dtype, device=input_tensor.device
+            )
+            _two.run_splitk_2cta(
+                input_tensor.view(-1, k).contiguous(),
+                weight,
+                out,
+                plan.enable_pdl,
+                split_k=4,
+                k_tile=128,
+                rs=False,
+                prestage=True,
+                tile_n=64,
+                oversized=True,
+                vec_store=True,
+            )
+            return out.view(*input_tensor.shape[:-1], int(weight.shape[0]))
         out = dense_gemm(
             input_tensor.view(-1, k), weight, TEP8_WIDE64_KERNELS[site.role], plan.enable_pdl
         )
@@ -1529,9 +1600,15 @@ class DenseGemmDispatcher:
         if mode == "2cta" and rows > 128:
             import os as _os
 
+            from ...ops.gemm import splitk_gemm_2cta as _two
+
             # B4 is banked at 65..128 rows only; above 128 rows the served one-launch producer (grid) unless
-            # MUSESPARK_OPEN_XCHG_2CTA_WIDE=1 (B4 at 129..256 rows too: same split_k-1 bits, unmeasured).
-            if _os.environ.get("MUSESPARK_OPEN_XCHG_2CTA_WIDE", "0") != "1":
+            # MUSESPARK_OPEN_XCHG_2CTA_WIDE=1 (B4 at 129..256 rows too: same split_k-1 bits). The 2-CTA kernel
+            # takes at most MAX_CALL_ROWS rows, so larger calls keep grid.
+            if (
+                _os.environ.get("MUSESPARK_OPEN_XCHG_2CTA_WIDE", "0") != "1"
+                or rows > _two.MAX_CALL_ROWS
+            ):
                 mode, stages = "grid", _wide.DIRECT128_PRODUCER_STAGES["grid"]
         if mode == "2cta":
             if not fb_layout:
@@ -1553,6 +1630,9 @@ class DenseGemmDispatcher:
                 slots,
                 pre,
                 pre,
+                128,
+                128,  # k_tile 128 with oversized SMEM: the same split_k-1 accumulation (bitwise)
+                True,
             )
             logger.info_once(
                 f"[musespark_open] hop128 producer: o_proj of {TEP8_WIDE64_MAX_ROWS + 1}.."

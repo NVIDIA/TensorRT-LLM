@@ -58,6 +58,8 @@ def _manager(scheduler):
         capacity_only=False,
         _scheduler_output=None,
         _bound_prefix_load_ids=set(),
+        _no_offer_request_ids=set(),
+        _reoffer_request_ids=set(),
         _allocation_fence=None,
         _execution_stream=None,
         _local_page_indices=None,

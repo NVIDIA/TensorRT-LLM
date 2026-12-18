@@ -29,9 +29,12 @@ from torch import nn
 
 from tensorrt_llm.logger import logger
 
+from ...ops.spec.dflash_window_attention import MAX_SPLITS
 from ...ops.spec.dflash_window_attention_wide import (
     dflash_window_attention_wide,
+    split_keys_for,
     wide_geometry_unsupported_reason,
+    wide_window_attention_launch,
 )
 
 #: Fewest rows (block rows x requests) a block decode sends to the wide op: five
@@ -43,12 +46,33 @@ MAX_ROWS = 1024
 ATTRIBUTE = "_wide_window_attention"
 
 
+#: ``tep8_drafter_wide_gemms__WIDE_WINDOW_*`` (``install_tep8``): the key-tile width of the TP8 geometry.
+TEP8_BLOCK_N = 64
+
+
 class WideWindowAttention:
-    """The wide window attention, for block decodes of ``MIN_ROWS``..``MAX_ROWS`` rows."""
+    """The wide window attention, for block decodes of ``min_rows``..``MAX_ROWS`` rows.
+
+    ``splits`` (0: ``wide_launch_config``'s TP4-tuned table): cut every request's window into at most
+    this many pipelined splits of ``TEP8_BLOCK_N``-key tiles, ``num_warps`` warps and ``stages`` loads
+    in flight per program (the TP8 geometry of ``install_tep8``; one KV head per rank, so the split
+    grid is half the TP4 one at the same request count).
+    """
+
+    def __init__(
+        self, min_rows: int = MIN_ROWS, splits: int = 0, num_warps: int = 8, stages: int = 2
+    ) -> None:
+        self.min_rows = int(min_rows)
+        self.splits = int(splits)
+        self.num_warps = int(num_warps)
+        self.stages = int(stages)
 
     def takes(self, rows: int) -> bool:
         """Whether a block decode of ``rows`` rows calls this instead of the one-request op."""
-        return MIN_ROWS <= rows <= MAX_ROWS
+        return self.min_rows <= rows <= MAX_ROWS
+
+    def settings(self) -> tuple:
+        return (self.min_rows, self.splits, self.num_warps, self.stages)
 
     def __call__(
         self,
@@ -64,6 +88,30 @@ class WideWindowAttention:
         page_table: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """``dflash_window_attention_wide`` with the block decode's arguments (default scale)."""
+        if self.splits:
+            span = window_size[0] + q.shape[1]
+            split_keys = max(
+                split_keys_for(span, TEP8_BLOCK_N, self.splits),
+                split_keys_for(span, TEP8_BLOCK_N, MAX_SPLITS),
+            )
+            return wide_window_attention_launch(
+                q,
+                k_cache,
+                v_cache,
+                cache_seqlens,
+                cache_batch_idx,
+                window_size,
+                None,
+                enable_pdl,
+                k_new,
+                v_new,
+                block_n=TEP8_BLOCK_N,
+                split_keys=split_keys,
+                num_warps=self.num_warps,
+                stages=self.stages,
+                merge_warps=4,
+                page_table=page_table,
+            )
         return dflash_window_attention_wide(
             q,
             k_cache,
@@ -117,5 +165,41 @@ def install(draft_model: Optional[nn.Module]) -> bool:
     logger.info(
         "[musespark_open] wide_drafter_window_attention: drafter window attention of "
         f"{MIN_ROWS}..{MAX_ROWS}-row block decodes on the multi-request split geometry"
+    )
+    return True
+
+
+def install_tep8(
+    draft_model: Optional[nn.Module], min_rows: int, splits: int, num_warps: int, stages: int
+) -> bool:
+    """Bind the wide window attention to a TP8 drafter's block decode for ``min_rows``..``MAX_ROWS``-row
+    calls on the TP8 split geometry (``WideWindowAttention``; ``tep8_drafter_wide_gemms__WIDE_WINDOW_*``).
+
+    Idempotent for the same settings. The split boundaries differ from the one-request op's, so the
+    drafter's attention output is not bitwise that op's (the same error gate; drafter numerics only).
+
+    Raises:
+        ValueError: when the drafter cannot take it (``unsupported_reason``), or a wide window
+            attention with other settings is already bound.
+    """
+    reason = unsupported_reason(draft_model)
+    if reason is not None:
+        raise ValueError(
+            f"[musespark_open] tep8_drafter_wide_gemms__WIDE_WINDOW_MIN_ROWS cannot run here: {reason}"
+        )
+    wanted = WideWindowAttention(min_rows, splits, num_warps, stages)
+    bound = draft_model.__dict__.get(ATTRIBUTE)
+    if isinstance(bound, WideWindowAttention):
+        if bound.settings() != wanted.settings():
+            raise ValueError(
+                "[musespark_open] tep8_drafter_wide_gemms__WIDE_WINDOW_*: a wide window attention with "
+                f"settings {bound.settings()} is already bound (asked {wanted.settings()})"
+            )
+        return False
+    setattr(draft_model, ATTRIBUTE, wanted)
+    logger.info(
+        "[musespark_open] tep8_drafter_wide_gemms__WIDE_WINDOW_MIN_ROWS: drafter window attention of "
+        f"{min_rows}..{MAX_ROWS}-row block decodes on the multi-request split geometry (splits "
+        f"{splits or 'table'}, {num_warps} warps, {stages} stages)"
     )
     return True

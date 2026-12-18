@@ -273,6 +273,17 @@ def _compiled_kernel(
     ablate_p_in_o: bool = False,
     ablate_rescale: bool = False,
     rescale_cols: int = 16,
+    p_smem: bool = False,
+    p_smem_late: bool = False,
+    dyn_issue: bool = False,
+    qk_split: bool = False,
+    alpha_skip: bool = False,
+    lean_sync: bool = False,
+    pv_split: bool = False,
+    pv_lag: int = 0,
+    pv_noearly: bool = False,
+    raw_mma: bool = False,
+    sm_peel: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -298,6 +309,17 @@ def _compiled_kernel(
         ablate_p_in_o=ablate_p_in_o,
         ablate_rescale=ablate_rescale,
         rescale_cols=rescale_cols,
+        p_smem=p_smem,
+        p_smem_late=p_smem_late,
+        dyn_issue=dyn_issue,
+        qk_split=qk_split,
+        alpha_skip=alpha_skip,
+        lean_sync=lean_sync,
+        pv_split=pv_split,
+        pv_lag=pv_lag,
+        pv_noearly=pv_noearly,
+        raw_mma=raw_mma,
+        sm_peel=sm_peel,
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -459,6 +481,17 @@ def paged_context_fmha_multi_instance(
     ablate_p_in_o: bool = False,
     ablate_rescale: bool = False,
     rescale_cols: int = 16,
+    p_smem: Optional[bool] = None,
+    p_smem_late: bool = False,
+    dyn_issue: Optional[bool] = None,
+    qk_split: Optional[bool] = None,
+    alpha_skip: Optional[bool] = None,
+    lean_sync: Optional[bool] = None,
+    pv_split: Optional[bool] = None,
+    pv_lag: int = 0,
+    pv_noearly: bool = False,
+    raw_mma: Optional[bool] = None,
+    sm_peel: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts.
 
@@ -472,14 +505,87 @@ def paged_context_fmha_multi_instance(
     TRACE_FIELDS + TRACE_STEP_WORDS`` words (``multi_instance_context_kernel``) selects the trace build.
     ``s_stages`` 2 (with ``plan.tile_n`` 32) double-buffers S per instance; ``p_sep``,
     ``rescale_tau``, ``ex2_emu_every``, ``rescale_cols`` and the ``ablate_*`` diagnostics select
-    the kernel build (``multi_instance_context_kernel.MultiInstancePagedContextFmha``). No host
+    the kernel build (``multi_instance_context_kernel.MultiInstancePagedContextFmha``); ``p_smem``
+    None follows ``PIPE_ENV`` (bitwise the same output either way). No host
     synchronisation: every input is read on the device, in stream order.
     """
     import cuda.bindings.driver as cuda
 
+    if (
+        stats is None
+        and trace is None
+        and kf_requested()
+        and plan.num_inst == 4
+        and plan.tile_n == 64
+    ):
+        # KF_ENV: the alternative kernel in multi_instance_context_kf (served interface, own workspace).
+        from . import multi_instance_context_kf as _kf
+
+        dev0 = q.device
+        mm = (
+            plan.merge_meta
+            if plan.merge_meta is not None
+            else torch.zeros((0, 4), device=dev0, dtype=torch.int32)
+        )
+        ms = (
+            plan.merge_slots
+            if plan.merge_slots is not None
+            else torch.zeros((0, 1), device=dev0, dtype=torch.int32)
+        )
+        return _kf.served_launch(
+            q,
+            kv_pool,
+            table,
+            cu_q,
+            kv_lens,
+            scale_log2,
+            scale_out,
+            plan.units,
+            plan.cta_off,
+            mm,
+            ms,
+            out,
+        )
+
     heads, kv_heads = q.shape[1], kv_pool.shape[1]
     dev = q.device
     assert stats is None or trace is None
+    if p_smem is None:
+        p_smem = pipe_requested() and plan.tile_n == 64 and int(s_stages) == 1 and not p_sep
+    if dyn_issue is None:
+        dyn_issue = (
+            dyn_requested()
+            and int(s_stages) == 1
+            and not (p_sep or p_smem or ablate_p_in_o)
+            and trace is None
+        )
+    if qk_split is None:
+        qk_split = (
+            qksplit_requested()
+            and plan.tile_n == 64
+            and int(s_stages) == 1
+            and not (p_sep or p_smem or ablate_p_in_o or dyn_issue)
+        )
+    if alpha_skip is None:
+        alpha_skip = askip_requested()
+    if lean_sync is None:
+        lean_sync = (
+            lean_requested()
+            and int(s_stages) == 1
+            and not (p_sep or p_smem or ablate_p_in_o or dyn_issue or qk_split)
+        )
+    if pv_split is None:
+        pv_split = pvsplit_requested() and lean_sync and plan.tile_n == 64
+    if raw_mma is None:
+        raw_mma = (
+            rawmma_requested()
+            and lean_sync
+            and not pv_split
+            and plan.tile_n == 64
+            and trace is None
+        )
+    if sm_peel is None:
+        sm_peel = smpeel_requested() and lean_sync and not pv_split and trace is None
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -497,6 +603,17 @@ def paged_context_fmha_multi_instance(
         bool(ablate_p_in_o),
         bool(ablate_rescale),
         int(rescale_cols),
+        bool(p_smem),
+        bool(p_smem_late),
+        bool(dyn_issue),
+        bool(qk_split),
+        bool(alpha_skip),
+        bool(lean_sync),
+        bool(pv_split),
+        int(pv_lag),
+        bool(pv_noearly),
+        bool(raw_mma),
+        bool(sm_peel),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)
@@ -580,6 +697,102 @@ def requested() -> bool:
     return _env_flag(ENV)
 
 
+#: ``1``: the served build keeps P in shared memory and issues QK_j(t + 1) under softmax j's work
+#: on S_j(t) (``MultiInstancePagedContextFmha(p_smem=True)``); bitwise the same output. Default off.
+PIPE_ENV = "MUSESPARK_OPEN_MI_FMHA_PIPE"
+
+
+@functools.lru_cache(maxsize=1)
+def pipe_requested() -> bool:
+    return _env_flag(PIPE_ENV)
+
+
+#: ``1``: the MMA warp issues each key tile's P.V / next QK per instance in P-arrival order instead of instance
+#: order (``MultiInstancePagedContextFmha(dyn_issue=True)``); bitwise the same output. Default off.
+DYN_ENV = "MUSESPARK_OPEN_MI_FMHA_DYN"
+
+
+@functools.lru_cache(maxsize=1)
+def dyn_requested() -> bool:
+    return _env_flag(DYN_ENV)
+
+
+#: ``1``: QK_j(t + 1) of the first 48 keys under softmax j's work on S_j(t), P_j over the last 16
+#: S columns (``MultiInstancePagedContextFmha(qk_split=True)``); bitwise the same output. Default off.
+QKSPLIT_ENV = "MUSESPARK_OPEN_MI_FMHA_QKSPLIT"
+#: ``1``: skip the per-step alpha exp2 when no row of the warp raised its max; bitwise. Default off.
+ASKIP_ENV = "MUSESPARK_OPEN_MI_FMHA_ASKIP"
+
+
+#: ``1``: one 64-column S load + max, no s_empty / p_empty
+#: barriers (ordering by tcgen05.commit; drain via q_empty), p_full with one arrival per warp. Bitwise. Default off.
+LEAN_ENV = "MUSESPARK_OPEN_MI_FMHA_LEAN"
+
+
+@functools.lru_cache(maxsize=1)
+def lean_requested() -> bool:
+    return _env_flag(LEAN_ENV)
+
+
+#: ``1`` (needs LEAN_ENV): P stored in two key halves, P.V k-step 0 issued after the first half
+#: (``MultiInstancePagedContextFmha(pv_split=True)``). Bitwise. Default off.
+PVSPLIT_ENV = "MUSESPARK_OPEN_MI_FMHA_PVSPLIT"
+
+
+@functools.lru_cache(maxsize=1)
+def pvsplit_requested() -> bool:
+    return _env_flag(PVSPLIT_ENV)
+
+
+#: ``1`` (needs LEAN_ENV): the MMA warp issues the
+#: same tcgen05.mma from pinned raw descriptors and spin-polls p_full. Bitwise. Default off.
+RAWMMA_ENV = "MUSESPARK_OPEN_MI_FMHA_RAWMMA"
+
+
+@functools.lru_cache(maxsize=1)
+def rawmma_requested() -> bool:
+    return _env_flag(RAWMMA_ENV)
+
+
+#: ``1``: no-stats calls run the alternative kernel in ``multi_instance_context_kf``
+#: (Q in TMEM, shared S pool, two QK-issue warps; NOT bitwise, fp32 reorder only). Default off.
+KF_ENV = "MUSESPARK_OPEN_MI_FMHA_KF"
+
+
+@functools.lru_cache(maxsize=1)
+def _swa_requested() -> bool:
+    """MUSESPARK_OPEN_MI_FMHA_SWA=1 (with KF): sliding-window context calls run the KF kernel with the window."""
+    if not kf_requested():
+        return False
+    from . import multi_instance_context_kf as _kf
+
+    return _kf.swa_requested()
+
+
+def kf_requested() -> bool:
+    return _env_flag(KF_ENV)
+
+
+#: ``1`` (needs LEAN_ENV): softmax first step of a unit peeled (compile-time "first"),
+#: step loops unrolled x2. Bitwise. Default off.
+SMPEEL_ENV = "MUSESPARK_OPEN_MI_FMHA_SMPEEL"
+
+
+@functools.lru_cache(maxsize=1)
+def smpeel_requested() -> bool:
+    return _env_flag(SMPEEL_ENV)
+
+
+@functools.lru_cache(maxsize=1)
+def qksplit_requested() -> bool:
+    return _env_flag(QKSPLIT_ENV)
+
+
+@functools.lru_cache(maxsize=1)
+def askip_requested() -> bool:
+    return _env_flag(ASKIP_ENV)
+
+
 @functools.lru_cache(maxsize=1)
 def _check_requested() -> bool:
     return _env_flag(CHECK_ENV)
@@ -657,7 +870,7 @@ def _decline_reason(
         return "a CUDA graph capture is in progress"
     if params.is_cross or not causal:
         return "a mask other than causal self-attention"
-    if window_left >= 0:
+    if window_left >= 0 and not _swa_requested():
         return "a sliding window shorter than the context"
     if attention_chunk_size != 0:
         return "chunked attention"
@@ -793,6 +1006,34 @@ def maybe_run_context(
     attn = params.attn
     q_lens, kv_lens = lengths
     device = q.device
+    if window_left >= 0:
+        # MUSESPARK_OPEN_MI_FMHA_SWA: the KF kernel with the window (whole units, no merge).
+        from . import multi_instance_context_kf as _kf
+
+        units, cta_off = _kf.plan_window(
+            q_lens, kv_lens, window_left, attn.num_heads, num_ctas, device
+        )
+        _kf.served_launch_window(
+            q,
+            kv_pool,
+            block_tables,
+            cu_q,
+            params.sequence_lengths[: params.batch_size],
+            bmm1_scale.reshape(-1)[1:2],
+            bmm2_scale.reshape(-1)[0:1],
+            units,
+            cta_off,
+            window_left,
+            params.output.view(params.num_tokens, attn.num_heads, HEAD_DIM),
+        )
+        calls["ran"] += 1
+        logger.info_once(
+            f"[{ENV}] MUSESPARK_OPEN_MI_FMHA_SWA: the multi-instance KF kernel ran a sliding-window context call "
+            f"(layer {getattr(attn, 'layer_idx', '?')}, window_left {window_left}, {params.batch_size} requests, "
+            f"{params.num_tokens} rows, {cta_off.shape[0] - 1} CTAs)",
+            key=f"{ENV}.ran_swa",
+        )
+        return True
     plan = _PLANS.get(q_lens, kv_lens, attn.num_heads, attn.num_kv_heads, num_ctas, device)
     workspace = _reserved_workspace(device, num_ctas)
     paged_context_fmha_multi_instance(

@@ -110,12 +110,14 @@ import torch
 from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenLogitsProcessor
 from tensorrt_llm._torch.modules import low_m_gemm as _low_m
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
+from tensorrt_llm._torch.modules.logit_soft_cap import soft_capped_logits
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm.logger import logger
 
 from ... import dispatch as _tp_agreement
 from ...dispatch import LAUNCH_PDL
 from ...ops.spec import head_sampler as _hs
+from ...ops.spec import vp_rejection as _vpr
 
 #: The feature ids this module installs.
 
@@ -125,6 +127,14 @@ from ...ops.spec import head_sampler as _hs
 #: gathered split-sampler path; otherwise that row is allocated and never written. A collective, and the
 #: env is the same on every rank. Unset: the image's behaviour.
 VP_FILL_LOGITS = os.environ.get("MUSESPARK_OPEN_VP_FILL_LOGITS", "0") == "1"
+#: MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP=1 (default off; read at import, the same on every rank): ``materialize`` -- the
+#: FP32 capped logits of the pending rows that rejection sampling reads -- runs the built-in fused kernel
+#: (``modules/logit_soft_cap.soft_capped_logits``: one read of the row, one FP32 write) instead of
+#: ``head_sampler.reference_capped``'s torch chain (the widening, ``* multiplier``, ``/ soft_cap``, ``tanh``, ``soft_cap
+#: *``: five passes over the row). Bit for bit: the kernel computes the chain's three FP32 products in its order with
+#: the host's FP32 reciprocal for the division and an accurate ``tanhf`` that keeps subnormals, as
+#: ``soft_capped_logits`` documents and the built-in processor relies on. ``install`` builds its Triton variants first.
+FUSED_SOFT_CAP = os.environ.get("MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP", "0") == "1"
 #: The installed head's ``(multiplier, soft_cap)``, for readers of the BF16 uncapped row these
 #: fast paths return as the step's logits (a drift check caps it with
 #: ``head_sampler.reference_capped``, the built-in processor's chain). None until ``install``.
@@ -132,9 +142,9 @@ CAP_CONSTANTS: Optional[tuple] = None
 
 #: Rows the inbox gather runs on: the K = 7 verify block of one request.
 GATHER_ROWS = _hs.INBOX_ROWS
-#: TP widths the inbox is validated on: one tray of 4 and two trays of 4. The layout
-#: (``HeadGatherWorkspace``) and the gather kernel take the rank count from the group.
-GATHER_WORLDS = (4, 8)
+#: TP widths the inbox is validated on: one tray of 4, two trays of 4 and four trays of 4. The
+#: layout (``HeadGatherWorkspace``) and the gather kernel take the rank count from the group.
+GATHER_WORLDS = (4, 8, 16)
 
 
 def lm_head_gemm_into(lm_head: Linear, x: torch.Tensor, out: torch.Tensor) -> None:
@@ -377,6 +387,18 @@ class TargetHead:
         if vocab_parallel:
             self.vp = _hs.VocabParallelWorkspace(
                 mapping, int(lm_head.weight.shape[0]), self.max_rows
+            )
+        # MUSESPARK_OPEN_TEP8_VP_DENSE=1 (default off; with vocab_parallel_head): rejection-sampled verify
+        # steps of unfiltered requests on the pending shards (ops/spec/vp_rejection), bit for bit the served verify.
+        self.vpr = None
+        if vocab_parallel and _vpr.ENABLED:
+            self.vpr = _vpr.VpRejectionWorkspace(
+                mapping, int(lm_head.weight.shape[0]), _vpr.ROW_CAP
+            )
+            _vpr.install_graph_guard(logger)
+            logger.info(
+                f"[musespark_open] vp_dense: rejection-sampled verify steps of {_hs.VP_MIN_ROWS}.."
+                f"{self.vpr.max_rows} rows of {_vpr.ROWS} requests run on the vocabulary shards (dense)"
             )
         # head_multimem_gather: the MULTIMEM logits gather of MULTIMEM_GATHER_ROWS-row steps,
         # when every rank can build it (collective). Its row band (8) is below
@@ -668,6 +690,10 @@ class TargetHead:
         gathered = self._gather_now(logits)
         if gathered is not None and VP_FILL_LOGITS:
             logits.copy_(gathered)  # VP_FILL_LOGITS: the step's returned row holds the real values
+        if FUSED_SOFT_CAP:
+            return soft_capped_logits(
+                logits if gathered is None else gathered, self.multiplier, self.soft_cap
+            )
         return _hs.reference_capped(
             logits if gathered is None else gathered, self.multiplier, self.soft_cap
         )
@@ -723,6 +749,10 @@ class TargetHeadDFlashWorker(DFlashWorker):
         # penalties are enabled (a penalized copy) or rejection sampling applies.
         head = self._split_sampler_head
         head.check_routed(logits, "_accept_draft_tokens")
+        if head.vpr is not None and self._vp_rejection_takes(
+            logits, draft_tokens, num_contexts, batch_size, spec_metadata
+        ):
+            return self._vp_rejection_accept(logits, draft_tokens, batch_size, spec_metadata)
         if head.owns(logits) and (
             spec_metadata is None
             or getattr(spec_metadata, "enable_penalty", False)
@@ -732,6 +762,240 @@ class TargetHeadDFlashWorker(DFlashWorker):
         return super()._accept_draft_tokens(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata
         )
+
+    def _vp_rejection_takes(
+        self, logits, draft_tokens, num_contexts, batch_size, spec_metadata
+    ) -> bool:
+        """Whether ``vp_rejection`` serves this verify step (``_vp_rejection_refusal`` is None); every decision
+        is counted and logged at 1, 10, 100, ... per reason."""
+        why = self._vp_rejection_refusal(
+            logits, draft_tokens, num_contexts, batch_size, spec_metadata
+        )
+        key = why or "taken"
+        n = _vpr.TAKE_COUNTS.get(key, 0) + 1
+        _vpr.TAKE_COUNTS[key] = n
+        if n in (1, 10, 100, 1000, 10000) or n % 100000 == 0:
+            logger.warning(
+                f"[musespark_open] vp_dense: "
+                f"{'took a verify step' if why is None else 'left a verify step to the built-in path: ' + why} "
+                f"({n} times)"
+            )
+        return why is None
+
+    def _vp_rejection_refusal(
+        self, logits, draft_tokens, num_contexts, batch_size, spec_metadata
+    ) -> Optional[str]:
+        """None when ``vp_rejection`` serves this verify step, else the reason: the built-in rejection branch's own
+        conditions (host-side facts only, rank-uniform) on a generation-only, non-ragged, fused-mode step of a pending
+        vocab-parallel row, the served draft length 7, a full-vocabulary draft distribution, and every request at
+        top-k off, top-p 1, min-p 0 -- an unfiltered row (the step's host-side sampling-parameter signature)."""
+        head = self._split_sampler_head
+        if spec_metadata is None:
+            return "no spec metadata"
+        if getattr(spec_metadata, "enable_penalty", False):
+            return "occurrence penalties"
+        if num_contexts != 0 or batch_size <= 0:
+            return "context rows in the step"
+        if not head.vocab_parallel(logits):
+            return "not a vocab-parallel head row"
+        if not self._can_use_rejection_sampling(spec_metadata):
+            return "rejection sampling off for this batch"
+        if spec_metadata.is_ragged_verify:
+            return "ragged verify"
+        if not spec_metadata.advanced_sampling_mode.is_fused:
+            return "sampling mode not fused"
+        if draft_tokens.dim() != 2:
+            return "draft tokens not 2-D"
+        draft_len = draft_tokens.shape[1]
+        rows = logits.shape[0]
+        if draft_len != 7:
+            return f"draft length {draft_len}"
+        if rows != batch_size * (draft_len + 1):
+            return f"{rows} rows for {batch_size} requests"
+        if rows > head.vpr.max_rows:
+            return f"above VP_DENSE_MAX_ROWS {head.vpr.max_rows}"
+        stored_vocab = (
+            spec_metadata.draft_probs_last_dim
+            if spec_metadata.draft_probs_last_dim > 0
+            else spec_metadata.draft_probs_vocab_size
+        )
+        if stored_vocab != logits.shape[-1]:
+            return f"draft vocabulary {stored_vocab}"
+        if getattr(self, "_d2t", None) is not None:
+            return "draft-to-target vocabulary map"
+        if getattr(spec_metadata, "compact_draft_probs", None) is not None:
+            return "compact draft probs"
+        if not self._rejection_buffers_valid(
+            draft_tokens, draft_len, stored_vocab, num_contexts, batch_size, logits, spec_metadata
+        ):
+            return "rejection buffers"
+        if getattr(spec_metadata, "is_cuda_graph", False):
+            # A CUDA-graph warm-up or capture step runs synthetic sampling parameters, and its replays read the
+            # served ones from the buffers: the captured verify serves unfiltered requests only (the CUDA-graph
+            # replay guard, vp_rejection.install_graph_guard, runs any other batch eagerly).
+            if not _vpr.GRAPH_NOTED[0]:
+                _vpr.GRAPH_NOTED[0] = True
+                logger.warning(
+                    f"[musespark_open] vp_dense: CUDA-graph verify steps take the vocabulary-parallel verify; "
+                    f"their replays serve {_vpr.ROWS} requests only (the replay guard runs any other batch eagerly)"
+                )
+            return None
+        return self._vp_rejection_sampling_refusal(spec_metadata, batch_size)
+
+    @staticmethod
+    def _vp_rejection_sampling_refusal(spec_metadata, batch_size) -> Optional[str]:
+        """None when every request of an eager step is an unfiltered row (top-k off, top-p 1, min-p 0; the
+        step's host-side sampling-parameter signature), else the reason."""
+        sig = getattr(spec_metadata, "_sampling_params_signature", None)
+        values = sig[0] if sig else None
+        if values is None or len(values) != batch_size:
+            return "no sampling-parameter signature for the batch"
+        if values != _vpr.OK_SIGNATURE[0]:
+            for _temp, top_k, top_p, min_p in values:
+                if not _vpr.row_conforms(top_k, top_p, min_p):
+                    return f"sampling parameters top_k {top_k} top_p {top_p} min_p {min_p}"
+            _vpr.OK_SIGNATURE[0] = values
+        return None
+
+    def _vp_rejection_accept(self, logits, draft_tokens, batch_size, spec_metadata):
+        """The built-in rejection branch's ``(accepted_tokens, num_accepted_tokens)`` for a generation-only step,
+        with the target distribution and chain on the vocabulary shards (``vp_rejection``); the forced-acceptance
+        fill, the RS guard, ``_apply_force_accepted_tokens`` and the occurrence commit as the built-in body."""
+        from tensorrt_llm._torch.speculative import rs_guard
+
+        head = self._split_sampler_head
+        local = head.pending_local
+        head.pending = None
+        head.pending_inbox = False
+        head.pending_local = None
+        draft_len = draft_tokens.shape[1]
+        rows = batch_size * (draft_len + 1)
+        seed, offset = self._rng_state_per_request(
+            spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot
+        )
+        slot_ids = spec_metadata.batch_slot_ids[:batch_size]
+        full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+        # CUDA-graph padding requests: the built-in body zeroes their rows first (the shards' rows here, the same
+        # zero logits); their outputs are discarded
+        self._zero_padding_rows(
+            local, spec_metadata, 0, batch_size, draft_len + 1, packed_verify=True, inplace=True
+        )
+        tokens, emitted = head.vpr.verify(
+            local,
+            spec_metadata.temperatures[:rows],
+            head.multiplier,
+            head.soft_cap,
+            full_draft_tokens,
+            spec_metadata.draft_probs,
+            slot_ids,
+            seed,
+            offset,
+        )
+        if (
+            _vpr.CHECK
+            and not torch.cuda.is_current_stream_capturing()
+            and self._vp_rejection_sampling_refusal(spec_metadata, batch_size) is None
+        ):
+            self._vp_rejection_check(
+                local, tokens, emitted, full_draft_tokens, batch_size, spec_metadata, seed, offset
+            )
+        head.fill_pending(logits, local)
+        num_accepted = emitted + 1
+        # Under MK rejection_fold (verify_fold), a step the fold admits takes its tail: rejection_verify_fold on these
+        # outputs, the forced acceptance and the step bookkeeping in one launch, as for the built-in verify.
+        mk_applies = getattr(self, "_mk_rejection_applies", None)
+        mk_step = (
+            mk_applies(logits, draft_tokens, 0, batch_size, spec_metadata)
+            if mk_applies is not None
+            else None
+        )
+        if mk_step is not None:
+            accepted = self._mk_rejection_tail(
+                mk_step,
+                logits,
+                tokens,
+                num_accepted,
+                full_draft_tokens,
+                0,
+                batch_size,
+                spec_metadata,
+            )
+            return self._commit_occurrence_counts(accepted, batch_size, spec_metadata)
+        forced = self.force_num_accepted_tokens != 0.0
+        if forced:
+            tokens[:, 1 : draft_len + 1].copy_(full_draft_tokens)
+        rs_guard.guard_emitted_ids(
+            tokens,
+            num_accepted,
+            full_draft_tokens,
+            None,
+            slot_ids,
+            getattr(spec_metadata, "dummy_slot_row", 0),
+            logits.shape[-1],
+            forced=forced,
+        )
+        num_accepted = self._apply_force_accepted_tokens(
+            num_accepted, 0, draft_len, spec_metadata=spec_metadata
+        )
+        return self._commit_occurrence_counts((tokens, num_accepted), batch_size, spec_metadata)
+
+    def _vp_rejection_check(
+        self, local, tokens, emitted, draft_tokens, batch_size, spec_metadata, seed, offset
+    ):
+        """``VP_DENSE_CHECK`` (eager steps of unfiltered requests only): the built-in stock verify on the gathered row
+        -- capped logits, ``_compute_probs_from_logits``, ``rejection_sampling_one_model`` -- against this step's shard
+        outputs; a mismatch is logged with its counts (the step keeps the shard outputs)."""
+        from tensorrt_llm._torch.distributed import allgather
+        from tensorrt_llm._torch.speculative.interface import rejection_sampling_one_model
+
+        head = self._split_sampler_head
+        draft_len = draft_tokens.shape[1]
+        rows = batch_size * (draft_len + 1)
+        gathered = allgather(local, head.lm_head.mapping, sizes=head.lm_head.gather_output_sizes)
+        capped = (
+            soft_capped_logits(gathered, head.multiplier, head.soft_cap)
+            if FUSED_SOFT_CAP
+            else _hs.reference_capped(gathered, head.multiplier, head.soft_cap)
+        )
+        target_probs = self._compute_probs_from_logits(
+            spec_metadata.advanced_sampling_mode,
+            capped,
+            spec_metadata.temperatures[:rows],
+            spec_metadata.top_ks[:rows],
+            spec_metadata.top_ps[:rows],
+            spec_metadata.min_ps[:rows],
+        )
+        vocab = capped.shape[-1]
+        slot_ids = spec_metadata.batch_slot_ids[:batch_size]
+        draft_probs = spec_metadata.draft_probs[slot_ids, :draft_len, :vocab]
+        ref_tokens, ref_num = rejection_sampling_one_model(
+            draft_probs=draft_probs,
+            draft_token_ids=draft_tokens,
+            target_probs=target_probs.reshape(batch_size, draft_len + 1, vocab),
+            deterministic=True,
+            seed=seed,
+            offset=offset,
+        )
+        # CUDA-graph padding requests (slot dummy_slot_row): the built-in body zeroes their rows first and their
+        # outputs are discarded; only the real requests are compared
+        dummy = getattr(spec_metadata, "dummy_slot_row", 0)
+        real = slot_ids != dummy if dummy > 0 else torch.ones_like(slot_ids, dtype=torch.bool)
+        n_pad = batch_size - int(real.sum())
+        same_tok = torch.equal(ref_tokens.to(torch.int32)[real], tokens[real])
+        same_num = torch.equal(ref_num.to(torch.int32)[real], (emitted + 1)[real])
+        _vpr.CHECK_COUNTS[0] += 1
+        if not (same_tok and same_num):
+            _vpr.CHECK_COUNTS[1] += 1
+            logger.warning(
+                f"[musespark_open] vp_dense CHECK: mismatch at {rows} rows, {n_pad} padding requests (tokens equal "
+                f"{same_tok}, counts equal {same_num}); {_vpr.CHECK_COUNTS[1]} of {_vpr.CHECK_COUNTS[0]} checked "
+                f"steps differ"
+            )
+        elif _vpr.CHECK_COUNTS[0] in (1, 10, 100, 1000) or _vpr.CHECK_COUNTS[0] % 5000 == 0:
+            logger.warning(
+                f"[musespark_open] vp_dense CHECK: {_vpr.CHECK_COUNTS[0]} eager verify steps checked, "
+                f"{_vpr.CHECK_COUNTS[1]} differ (last: {rows} rows, {n_pad} padding requests)"
+            )
 
     def _sample_tokens_for_batch(self, logits, spec_metadata, num_contexts, batch_size):
         head = self._split_sampler_head
@@ -919,6 +1183,17 @@ def widen(llm) -> bool:
     return True
 
 
+def warm_fused_soft_cap(device: torch.device, multiplier: float, soft_cap: float) -> None:
+    """Build ``soft_capped_logits``' Triton variants before any capture: BF16 and FP32 rows, and a column count that
+    is a multiple of 16 and one that is not (the kernel's integer specialization)."""
+    for dtype in (torch.bfloat16, torch.float32):
+        for cols in (32, 24):
+            soft_capped_logits(
+                torch.zeros(1, cols, dtype=dtype, device=device), multiplier, soft_cap
+            )
+    torch.cuda.synchronize(device)
+
+
 def install(
     llm,
     mapping,
@@ -970,6 +1245,8 @@ def install(
     )
     global CAP_CONSTANTS
     CAP_CONSTANTS = (head.multiplier, head.soft_cap)
+    if FUSED_SOFT_CAP:
+        warm_fused_soft_cap(head.device, head.multiplier, head.soft_cap)
     processor.__class__ = SplitSamplerLogitsProcessor
     processor._split_head = head
     composed = attach_worker(worker, head)
@@ -998,6 +1275,11 @@ def install(
             f"each rank's own shard (no logits all-gather), {head.vp.nbytes() / 2**20:.1f} MiB of "
             "fabric buffers on this rank"
             if head.vp is not None
+            else ""
+        )
+        + (
+            "; MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP: rejection sampling's capped rows on the fused soft-cap kernel"
+            if FUSED_SOFT_CAP
             else ""
         )
         + f"; library {head.library} (load {head.load_seconds:.2f} s); "

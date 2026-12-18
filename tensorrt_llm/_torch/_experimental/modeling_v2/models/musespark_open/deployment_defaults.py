@@ -989,7 +989,15 @@ def f11_point(max_batch_size: Optional[int]) -> Optional[int]:
 
 
 def profile(
-    sm: int, tp: int, role: Optional[str], max_batch_size: Optional[int], pp: int = 1
+    sm: int,
+    tp: int,
+    role: Optional[str],
+    max_batch_size: Optional[int],
+    pp: int = 1,
+    dwdp: int = 1,
+    adp: bool = False,
+    sep: bool = False,
+    tep8_gen: bool = False,
 ) -> Tuple[Dict[str, str], str]:
     """``(switches, name)`` of a deployment; empty outside the measured sm_107 points, and on
     sm_103 outside TP4 / TP8."""
@@ -999,6 +1007,10 @@ def profile(
             return {}, "none"
         stages = f"pp{pp}-" if pp > 1 else ""
         return dict(point), f"sm107-{stages}tep{tp}-{role or 'agg'}-b{max_batch_size}"
+    if sm == _SM103 and pp == 1:
+        gb300 = gb300_profile(tp, role, max_batch_size, dwdp, adp, sep, tep8_gen)
+        if gb300 is not None:
+            return gb300
     if sm != _SM103 or tp not in (4, 8):
         return {}, "none"
     large = max_batch_size is None or max_batch_size > 1
@@ -1032,6 +1044,10 @@ def apply(
         role,
         getattr(facts, "max_batch_size", None),
         int(getattr(mapping, "pp_size", 1) or 1),
+        dwdp=int(getattr(mapping, "dwdp_size", 1) or 1),
+        adp=bool(getattr(mapping, "enable_attention_dp", False)),
+        sep=shared_ep_domain(env),
+        tep8_gen=env.get(GB300_TEP8_GEN_ENV, "1").strip() == "1",
     )
     if not switches:
         return {}
@@ -1043,9 +1059,21 @@ def apply(
             if k == F11_ENV
             or not (k.startswith(("MUSESPARK_OPEN_SM103_TEP8_", "MUSESPARK_OPEN_TEP8_")))
         }
-    if source != "hint" and role in ("ctx", "gen"):
+    # The lever-table role hint (read by the TEP lever tables only; the DWDP and attention-DP targets have none).
+    if (
+        source != "hint"
+        and role in ("ctx", "gen")
+        and not name.startswith(("gb300-dwdp", "gb300-dep16"))
+    ):
         switches[ROLE_ENV] = role
     applied = {k: v for k, v in switches.items() if k not in env}
+    late = _import_order_violations(applied)
+    if late:
+        raise RuntimeError(
+            f"[musespark_open] deployment defaults {name}: {sorted(late)} are read at module import and their "
+            f"reader module(s) {sorted({m for v in late.values() for m in v})} are already imported; set them in the "
+            f"environment instead"
+        )
     for key, value in applied.items():
         env[key] = value
     kept = sorted(k for k in switches if k not in applied)
@@ -1058,3 +1086,1322 @@ def apply(
         f"{ENABLE_ENV}=0 turns this off"
     )
     return applied
+
+
+# =============================================================================================================
+# GB300 deployment profiles: the switches of the measured GB300 deployments.
+# They replace the TP8 F11 table above for sm_103 TP8 generation servers (that table's caps 2..31
+# hold other deployments' switches), and add the DWDP
+# context server, the attention-DP 16 generation server and the TP16 generation server. Each profile is the
+# representative deployment's exported switches classed as defaults, with the approved
+# precision fixes: no MUSESPARK_OPEN_MI_FMHA_EX2F16, the U1 exact / FAST sliding-window set at every TP8 cap,
+# and the precise global_verify_split_kv build on the attention-DP generation server. Switches read before routing
+# (at the import of a module loaded before the router, e.g. TRTLLM_LOW_M_GEMM_BACKEND, or at start-up, e.g.
+# TRTLLM_DFLASH_WINDOWED_CTX_ARENA in llm_args) are not in these profiles: they stay in the role environment.
+# The switches the recipes still set whose every reader runs after the model is built (the KV cache
+# manager's, the executor's, the transceiver's and the targets' own) moved here from the role environment;
+# test_deployment_defaults_read_order checks each one's readers.
+# =============================================================================================================
+
+#: Switches read at module import, with the modules that read them (directly or through a module-level call).
+#: ``apply`` refuses to set one whose reader is already imported: the default would be silently ignored.
+IMPORT_READERS: Mapping[str, Tuple[str, ...]] = {
+    "MUSESPARK_OPEN_CTX_PREP_FOLD": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.attention",
+    ),
+    "MUSESPARK_OPEN_DEP8_CTX_LEVERS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.ops.attention.context_fuse_fmha",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.ops.attention.fold_q8",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention.context_fuse_fmha",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention.fold_q8",
+    ),
+    "MUSESPARK_OPEN_DEP8_ROUTER_TAIL_CUDA": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.ops.moe.router_tail",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.moe.router_tail",
+    ),
+    "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.levers",
+    ),
+    "MUSESPARK_OPEN_DROP_PATHS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.modeling",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.levers",
+    ),
+    "MUSESPARK_OPEN_DWDP_FINALIZE_C14": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.ops.fusions.finalize",
+    ),
+    "MUSESPARK_OPEN_MCAST_GUARD": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.comm.mcast_guard",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP16": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.levers",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.modeling",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_F11": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.boundary_early_release.triggers",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.context_kv_fork.fork",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.context_sequence_parallel.forward",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.dense_gemms.dispatcher",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.full_attention_prep_fold.attention",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.mk_prefetch.knobs",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.next_qkv_prefetch.prefetch",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.projection_publish.publish",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.replicated_experts.ring_buddy",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.levers",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.modeling",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.allreduce.post_attn_hop",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.allreduce.post_attn_hop_wide",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.full_attention_split_kv_kernel",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.multi_request_split_kv",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.swa_block",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.comm.pool_direct_route",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.comm.projection_publish",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.gemm.dense_gemm",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.gemm.fixed_low_m_gemm",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.gemm.splitk_gemm",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.bf16x3_router_gemm",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.finalize_allreduce_transport",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.ring_buddy_assign",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.router_push",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.router_shard",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.runtime.step_commit",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.spec.head_sampler",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.runtime",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.spec_worker",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.modeling",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.allreduce.post_attn_hop_wide",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.dense_gemms.dispatcher",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.allreduce.post_attn_hop_wide",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.dense_gemms.dispatcher",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.allreduce.post_attn_hop_wide",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.next_qkv_prefetch.prefetch",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.projection_publish.publish",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.projection_publish.publish",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.projection_publish.publish",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.comm.projection_publish",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.modeling",
+    ),
+    "MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.runtime",
+    ),
+    "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.runtime",
+    ),
+    "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.gemm.fixed_low_m_gemm",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.spec_worker",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.levers",
+    ),
+    "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.finalize_allreduce_transport",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.levers",
+    ),
+    "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.split_sampler.target_head",
+    ),
+    "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.allreduce.post_attn_hop_wide",
+    ),
+    "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.mk_prefetch.knobs",
+    ),
+    "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.mk_prefetch.knobs",
+    ),
+    "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_router_wide",
+    ),
+    "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.mk_prefetch.knobs",
+    ),
+    "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.mk_prefetch.knobs",
+    ),
+    "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.spec.dflash_window_attention_wide",
+    ),
+    "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.boundary_early_release.triggers",
+    ),
+    "MUSESPARK_OPEN_TEP8_PERSISTENT_EXPERTS_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.levers",
+    ),
+    "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.comm.projection_publish",
+    ),
+    "MUSESPARK_OPEN_TEP8_POOL_QUANT_FAST": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.comm.pool_publish_fp4quant_fast",
+    ),
+    "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.replicated_experts.ring_buddy",
+    ),
+    "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.replicated_experts.ring_buddy",
+    ),
+    "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.replicated_experts.ring_buddy",
+    ),
+    "MUSESPARK_OPEN_TEP8_RB_CUTE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.ring_buddy_assign",
+    ),
+    "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.levers",
+    ),
+    "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.router_push",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.levers",
+    ),
+    "MUSESPARK_OPEN_TEP8_ROUTE_TAIL": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.projection_publish.publish",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.replicated_experts.ring_buddy",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.ring_buddy_assign",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.route_tail",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.router_push",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_assign",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_SLOTS16K": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_assign",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.shared_ep.eplb",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_finalize",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_LEAN": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_finalize",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_OTHERS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_finalize",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_finalize",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_finalize",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_finalize",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.shared_ep.install",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.shared_ep_router",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.shared_ep.install",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.shared_ep.install",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ONE_REQUEST": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.mk_swa_cl8f",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_TEP8_VP_DENSE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.spec.vp_rejection",
+    ),
+    "MUSESPARK_OPEN_TEP8_VP_DENSE_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.spec.vp_rejection",
+    ),
+    "MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.kernels.replicated_experts.ring_buddy",
+    ),
+    "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.spec.dflash_window_attention_wide",
+    ),
+    "MUSESPARK_OPEN_VP_MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.spec.head_sampler",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.levers",
+    ),
+    "TRTLLM_CUTEDSL_FC1_EARLY_ACC_RELEASE": ("tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops",),
+    "TRTLLM_DENSE_LT": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__dwdp.ops.gemm.dense_lt",
+    ),
+    "TRTLLM_DFLASH_FIXUP_FAST": ("tensorrt_llm._torch.models.modeling_dflash",),
+    "TRTLLM_ENABLE_PDL": (
+        "tensorrt_llm._torch.cute_dsl_kernels.blackwell.utils",
+        "tensorrt_llm._torch.cute_dsl_kernels.rubin.moe.utils",
+    ),
+    "TRTLLM_FP8_CTX_ZERO_V_TAIL": (
+        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen",
+    ),
+    "TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED": (
+        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen",
+    ),
+    "TRTLLM_FP8_GEN_SCRUB_HOIST": (
+        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen",
+        "tensorrt_llm._torch.attention.backends.fmha.gen_scrub_hoist",
+    ),
+    "TRTLLM_FP8_GEN_ZERO_V_TAIL": (
+        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen",
+    ),
+    "TRTLLM_KV_TRANSFER_NUM_THREADS": ("tensorrt_llm._torch.disaggregation.native.transfer",),
+    "TRTLLM_LOW_M_GEMM_BACKEND": ("tensorrt_llm._torch.modules.low_m_gemm",),
+    "TRTLLM_MUSESPARK_ROUTER_STAGED_GEMM": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.levers",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep8.ops.moe.router_gemm",
+    ),
+    "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_103__tep.levers",
+    ),
+    "TRTLLM_RS_NAN_GUARD": ("tensorrt_llm._torch.speculative.rs_guard",),
+    "TRTLLM_RT_POST_SAME_SLOT_PREP": ("tensorrt_llm._torch.pyexecutor.rt_post_budget",),
+    "TRTLLM_SPEC_PAD_ONEHOT_ASYNC": ("tensorrt_llm._torch.speculative.interface",),
+}
+
+#: sm_103 DWDP context server (tp 1, dwdp_size > 1): the context servers of every GB300 deployment.
+GB300_DWDP_CTX: Mapping[str, str] = {
+    "MUSESPARK_OPEN_CTX_PREP_FOLD": "1",
+    "MUSESPARK_OPEN_DEP8_CTX_LEVERS": "prep_vec,prep_gate_inplace,dwdp_kf_moe",
+    "MUSESPARK_OPEN_DWDP_FINALIZE_C14": "1",
+    "MUSESPARK_OPEN_MI_FMHA_KF": "1",
+    "MUSESPARK_OPEN_MI_FMHA_LEAN": "1",
+    "MUSESPARK_OPEN_MI_FMHA_SWA": "1",
+    "TLLM_FMHA_LIBS": "-fallback",
+    "TLLM_MUSESPARK_FINALIZE_WARMUP": "1",
+    "TRTLLM_DENSE_LT": "1",
+    "TRTLLM_DISAGG_RELEASE_DEPARTED_FAILED_SEND": "1",  # the GB300 branch's behavior
+    "TRTLLM_DWDP_JIT_FORM_LAYERS": "4",
+    "TRTLLM_DWDP_MIN_BATCH_IDLE_MS": "100",
+    "TRTLLM_DWDP_MIN_BATCH_POOL_VIEW": "1",
+    "TRTLLM_DWDP_MIN_BATCH_TOKENS": "6500",
+    "TRTLLM_DWDP_MIN_BATCH_WAIT": "1",
+    "TRTLLM_DWDP_MIN_BATCH_WAIT_MS": "500",
+    "TRTLLM_DWDP_PULL_CTYPES": "1",
+    "TRTLLM_DWDP_SPLIT_LARGE": "1",
+    "TRTLLM_EARLY_PREV_BATCH": "3",
+    "TRTLLM_EXECUTOR_THREAD_PIN": "1",
+    "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+    "TRTLLM_GPU_KEEPALIVE": "1",
+    "TRTLLM_GPU_KEEPALIVE_IDLE_S": "60",
+    "TRTLLM_KV_HOST_TIER_COLLAPSE": "1",
+    "TRTLLM_MULTI_INSTANCE_CONTEXT_FMHA": "1",
+    "TRTLLM_PY_SWITCH_INTERVAL_US": "1000",
+    "TRTLLM_SCHED_CTX_AGED_FIRST": "1",
+    "TRTLLM_SCHED_CTX_AGED_FIRST_PASSES": "3",
+    "TRTLLM_SCHED_CTX_PAGE_BACKOFF_PASSES": "8",
+    "TRTLLM_SCHED_CTX_PAGE_BUDGET": "1",
+    "TRTLLM_SCHED_MAX_STARTED_CTX": "6",
+    "TRTLLM_SCHED_PREFILL_DECODE_INTERVAL": "7",
+    "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST": "1",
+    "TRTLLM_SCHED_STARTED_CTX_SHARE": "0.25",
+    # From the role environment; every reader runs after the model is built
+    "MUSESPARK_OPEN_DEP8_SERVER_ROLE": "ctx",
+    "TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB": "512",
+    "TLLM_KV_CACHE_MANAGER_V2_KEY_CHAIN_MEMO": "1",
+    "TLLM_KV_CACHE_MANAGER_V2_LAZY_SLOT_SCRUB": "1",
+    "TLLM_KV_CACHE_MANAGER_V2_NATIVE_SWA_PRIORITY": "1",
+    "TLLM_KV_CACHE_MANAGER_V2_STREAM_ORDERED_EVENTS": "1",
+    "TRTLLM_KV_HOST_TIER_DROP_PAGE_CACHE": "1",
+    "TRTLLM_KV_TRANSFER_NUM_THREADS": "8",
+    "TRTLLM_RELEASE_COMPILE_WORKERS": "1",
+}
+
+#: sm_103 TP8 generation server: (max_batch_size, shared-EP domain present) -> switches of the measured deployment.
+GB300_TEP8_GEN: Mapping[Tuple[int, bool], Mapping[str, str]] = {
+    (48, True): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "off",
+        "MUSESPARK_OPEN_LEVER_VOCAB_PARALLEL_HEAD__MAX_BATCH": "48",
+        "MUSESPARK_OPEN_MCAST_GUARD": "1",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+            "wide_draft_topk,wide_drafter_window_attention,wide_moe_allreduce,finalize_two_shot,"
+            "wide_split_sampler"
+        ),
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "512",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": "1",
+        "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": "128",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": "33",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": "144",
+        "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RB_CUTE": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN": "cuda",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_SLOTS16K": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE": "128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE_CHAIN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE": "oneshot",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": "9-144",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": "96",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": "32",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_VALID_ROWS": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_VP_DENSE": "1",
+        "MUSESPARK_OPEN_TEP8_VP_DENSE_MAX_ROWS": "384",
+        "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": "1",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+        "TRTLLM_RT_POST_BUDGET_US": "4000",
+    },
+    (40, True): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "off",
+        "MUSESPARK_OPEN_MCAST_GUARD": "1",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+            "wide_draft_topk,wide_drafter_window_attention,wide_moe_allreduce,finalize_two_shot"
+        ),
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "384",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": "1",
+        "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": "128",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": "33",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": "144",
+        "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RB_CUTE": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN": "cuda",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_SLOTS16K": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE": "128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE_CHAIN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE": "oneshot",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": "9-144",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": "96",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": "32",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_VALID_ROWS": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": "1",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+        "TRTLLM_RT_POST_BUDGET_US": "4000",
+        "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS": "2048",
+        # From the role environment; every reader runs after the model is built
+        "MUSESPARK_OPEN_DROP_PATHS": "three_window_placement,replicated_experts",
+        "TLLM_KV_CACHE_MANAGER_V2_LAZY_SLOT_SCRUB": "1",
+        "TRTLLM_ALWAYS_STEP": "1",
+        "TRTLLM_RT_POST_SAME_SLOT_PREP": "1",
+    },
+    #: (+ the exact / FAST sliding-window set)
+    (31, True): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "off",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+            "wide_draft_topk,wide_drafter_window_attention,wide_moe_allreduce,finalize_two_shot"
+        ),
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": "1",
+        "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": "128",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": "33",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": "144",
+        "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RB_CUTE": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN": "cuda",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE": "128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE_CHAIN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE": "oneshot",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": "9-144",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": "96",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": "32",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_VALID_ROWS": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": "1",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+        "TRTLLM_RT_POST_BUDGET_US": "4000",
+        "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS": "2048",
+        # From the role environment; every reader runs after the model is built
+        "MUSESPARK_OPEN_DROP_PATHS": "three_window_placement,replicated_experts",
+        "TLLM_KV_CACHE_MANAGER_V2_LAZY_SLOT_SCRUB": "1",
+        "TRTLLM_ALWAYS_STEP": "1",
+        "TRTLLM_RT_POST_SAME_SLOT_PREP": "1",
+    },
+    #: (+ the exact / FAST sliding-window set)
+    (28, True): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "off",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+            "wide_draft_topk,wide_drafter_window_attention,wide_moe_allreduce,finalize_two_shot"
+        ),
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": "1",
+        "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": "128",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": "33",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": "144",
+        "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RB_CUTE": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN": "cuda",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE": "128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE_CHAIN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE": "oneshot",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": "9-144",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": "96",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": "32",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_VALID_ROWS": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": "1",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+        "TRTLLM_RT_POST_BUDGET_US": "4000",
+    },
+    (16, True): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "off",
+        "MUSESPARK_OPEN_LEVER_VOCAB_PARALLEL_HEAD__MAX_BATCH": "16",
+        "MUSESPARK_OPEN_MCAST_GUARD": "1",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+            "wide_draft_topk,wide_drafter_window_attention,wide_moe_allreduce,finalize_two_shot"
+        ),
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_SWA_KF_T5": "bddf",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": "1",
+        "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": "128",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": "33",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": "144",
+        "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RB_CUTE": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN": "cuda",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE": "128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE_CHAIN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE": "oneshot",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": "9-128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": "96",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": "32",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_VALID_ROWS": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_VP_DENSE": "1",
+        "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": "1",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+        "TRTLLM_RT_POST_BUDGET_US": "4000",
+        "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS": "2048",
+        # From the role environment; every reader runs after the model is built
+        "MUSESPARK_OPEN_DROP_PATHS": "three_window_placement,replicated_experts",
+        "TLLM_KV_CACHE_MANAGER_V2_LAZY_SLOT_SCRUB": "1",
+        "TRTLLM_ALWAYS_STEP": "1",
+        "TRTLLM_RT_POST_SAME_SLOT_PREP": "1",
+    },
+    (8, True): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "off",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+            "wide_draft_topk,wide_drafter_window_attention,wide_moe_allreduce,finalize_two_shot"
+        ),
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": "1",
+        "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": "128",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": "33",
+        "MUSESPARK_OPEN_TEP8_MK_CONV_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": "144",
+        "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RB_CUTE": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN": "cuda",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_MIN_ROWS": "64",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE": "128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE_CHAIN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE": "oneshot",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_LEAN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_OTHERS": "192",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": "9-128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": "96",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": "32",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_VALID_ROWS": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": "1",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+        "TRTLLM_RT_POST_BUDGET_US": "4000",
+        "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS": "2048",
+        # From the role environment; every reader runs after the model is built
+        "MUSESPARK_OPEN_DROP_PATHS": "three_window_placement,replicated_experts",
+        "TLLM_KV_CACHE_MANAGER_V2_LAZY_SLOT_SCRUB": "1",
+        "TRTLLM_ALWAYS_STEP": "1",
+        "TRTLLM_RT_POST_SAME_SLOT_PREP": "1",
+    },
+    (6, True): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "off",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": (
+            "wide_draft_topk,wide_drafter_window_attention,wide_moe_allreduce,finalize_two_shot"
+        ),
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_NATIVE": "1",
+        "MUSESPARK_OPEN_TEP8_FC_SHARD_WIDE": "128",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_HOP_DIRECT_WIDE_MIN_ROWS": "33",
+        "MUSESPARK_OPEN_TEP8_MK_CONV_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT": "1",
+        "MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT_ROWS": "144",
+        "MUSESPARK_OPEN_TEP8_MK_PUSH_WIDE": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RB_CUTE": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN": "cuda",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_ASSIGN_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_MIN_ROWS": "64",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE": "128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_READONCE_CHAIN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE": "oneshot",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_KEEP_POLLING": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_LEAN": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_OTHERS": "192",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_P2S": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_FRAC": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_FINALIZE_PREFETCH_ROWS": "9-128",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_AFTER_PUSH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PUBLISH": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_IDLE_EXIT": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_PUSH_P16": "1",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE32_ROWS": "96",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_TILE_MIN": "32",
+        "MUSESPARK_OPEN_TEP8_SHARED_EP_VALID_ROWS": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_VP_DENSE": "1",
+        "MUSESPARK_OPEN_TEP8_WIDE_WINDOW_GEOMETRY": "1",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_KV_DEFER_CLOSE": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+        "TRTLLM_RT_POST_BUDGET_US": "4000",
+    },
+    (2, False): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "on",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": "wide_moe_allreduce,finalize_two_shot",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+        "MUSESPARK_OPEN_SM103_TEP8_NEXT_QKV_PREFETCH_WIDE": "9-64",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,o_proj,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS": "1",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS": "0",
+        "MUSESPARK_OPEN_TEP8_PERSISTENT_EXPERTS_MAX_ROWS": "32",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_QUANT_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_ROUTE_TAIL": "wide_cuda,cta256",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ONE_REQUEST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_VP_DENSE": "1",
+        "MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS": "256",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_MUSESPARK_ROUTER_STAGED_GEMM": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+    },
+    (1, False): {
+        "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+        "MUSESPARK_OPEN_DRAFTER_FUSED_PREP": "1",
+        "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+        "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+        "MUSESPARK_OPEN_FUSED_FINALIZE_AR_MNNVL": "1",
+        "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+        "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+        "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+        "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+        "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "on",
+        "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": "wide_moe_allreduce,finalize_two_shot",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+        "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+        "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+        "MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS": "1",
+        "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+        "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+        "MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD": "1",
+        "MUSESPARK_OPEN_TEP8_MK_STEP_TAIL": "1",
+        "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+        "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS": "0",
+        "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+        "MUSESPARK_OPEN_TEP8_POOL_QUANT_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+        "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+        "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+        "MUSESPARK_OPEN_TEP8_ROUTE_TAIL": "wide_cuda,cta256",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ONE_REQUEST": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+        "MUSESPARK_OPEN_TEP8_VP_DENSE": "1",
+        "MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS": "256",
+        "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+        "TLLM_FMHA_LIBS": "-fallback",
+        "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+        "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+        "TRTLLM_MUSESPARK_ROUTER_STAGED_GEMM": "1",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+        "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+    },
+}
+
+#: sm_103 attention-DP 16 generation server, max_batch_size 32 (the DEP16 generation role).
+GB300_DEP16_GEN_B32: Mapping[str, str] = {
+    "MUSESPARK_OPEN_DEP8_GEN_LEVERS": (
+        "global_verify_split_kv,swa_tc_decode,a2a_verify_256,prep_rows,route_fused,"
+        "drafter_conv_fused,free_stale_attn_scales,drafter_topk_fused,router_pool_overlap_512,"
+        "vocab_parallel_embed,a2a_bf16_rows,router_fused_sum,dense_lt_algos,dense_lt_rows,"
+        "router_tail,router_staged,prep_append_fold,free_replaced_drafter_head,softcap_fused,"
+        "sm103_expert_stack,a2a_dispatch_tok,a2a_dispatch_lean,cute_fc1,cute_fc1_early_release,"
+        "bf16_expert_tactics_gen,drafter_logit_fold,drafter_ctx_hoist,step_staging,gen_pad_route"
+    ),
+    "MUSESPARK_OPEN_DEP8_PREP_GUARD_FUSED": "1",
+    "MUSESPARK_OPEN_DEP8_ROUTER_TAIL_CUDA": "1",
+    "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+    "TLLM_ADP_GEN_FIT_BIND": "1",
+    "TLLM_ADP_LIGHT_BROADCAST": "1",
+    "TLLM_ADP_ROUTE_BY_HELD_KV": "1",
+    "TLLM_KV_STEP_GUARD": "1",
+    "TLLM_MUSESPARK_FINALIZE_WARMUP": "1",
+    "TLLM_MUSESPARK_ROUTER_WARMUP": "1",
+    "TLLM_VETO_DRAIN_ITERS": "4",
+    "TRTLLM_ADP_PAD_RESERVE": "1",
+    "TRTLLM_DFLASH_PATH_SAMPLE_FUSED": "1",
+    "TRTLLM_DFLASH_PROPOSAL_STORE_FUSED": "1",
+    "TRTLLM_GPU_KEEPALIVE": "1",
+    "TRTLLM_GPU_KEEPALIVE_IDLE_S": "60",
+    "TRTLLM_KV_HOST_TIER_COLLAPSE": "1",
+    "TRTLLM_RS_CHAIN_SPLIT": "10",
+    "TRTLLM_RS_FUSED_PROBS": "1",
+    "TRTLLM_RS_SLOT_CHAIN": "1",
+    "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS": "2048",
+    # From the role environment; every reader runs after the model is built
+    "MUSESPARK_OPEN_DEP8_SERVER_ROLE": "gen",
+    "TLLM_ADP_ERROR_VOTE_GATE": "1",
+    "TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB": "512",
+    "TLLM_KV_CACHE_MANAGER_V2_LAZY_SLOT_SCRUB": "1",
+    "TLLM_KV_CACHE_MANAGER_V2_STREAM_ORDERED_EVENTS": "1",
+    "TRTLLM_DFLASH_FIXUP_FAST": "1",
+    "TRTLLM_KV_HOST_TIER_DROP_PAGE_CACHE": "1",
+    "TRTLLM_RELEASE_COMPILE_WORKERS": "1",
+}
+
+#: sm_103 TP16 generation server, max_batch_size 1: the TP16 set (routes TP16 to the F11 target), plus
+#: three switches equal to the code default there (VP_MIN_ROWS, LEVER_REPLICATED_EXPERTS, TEP8_ONLINE_REPLICAS).
+GB300_TEP16_GEN_B1: Mapping[str, str] = {
+    "MUSESPARK_OPEN_ALLREDUCE": "MNNVL",
+    "MUSESPARK_OPEN_FINALIZE_BF16_OUT": "1",
+    "MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES": "1",
+    "MUSESPARK_OPEN_FULL_ROUTING_TORCH_ORDER": "1",
+    "MUSESPARK_OPEN_FUSED_FINALIZE_AR_CHUNKED": "1",
+    "MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE": "1",
+    "MUSESPARK_OPEN_LARGE_NORM_GATE": "1",
+    "MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP": "1",
+    "MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED": "on",
+    "MUSESPARK_OPEN_LEVER_REPLICATED_EXPERTS": "on",
+    "MUSESPARK_OPEN_SHARDED_PROJECTIONS": "1",
+    "MUSESPARK_OPEN_SM103_TEP16": "1",
+    "MUSESPARK_OPEN_SM103_TEP16_PATHS": (
+        "dense_gemms,preattn_prep,swa_paged_decode,swa_block,full_attention_prep_append,"
+        "full_attention_split_kv,full_attention_prep_fold,drafter_block_conv,drafter_block_decode,"
+        "drafter_fixed_gemms,fused_accept,context_kv_fork,verify_fold,deferred_input_prep,"
+        "sampler_store,step_loop_on_execution_stream,post_attention_hop,attention_output_into_hop,"
+        "projection_gathers,boundary_early_release,unpool_into_boundary,capture_fold,"
+        "finalize_transport,drafter_hops,drafter_fc_shard,split_sampler,vocab_parallel_head,"
+        "draft_head,draft_head_sampled,head_sampler_coop_fold,path_walk_tail,replicated_embedding,"
+        "model_boundary,dense_gemm_prefetch,next_qkv_prefetch,graph_start_qkv_prefetch,"
+        "drafter_pdl_chain,moe_prologue,pool_into_route,replicated_experts,persistent_experts,"
+        "three_window_placement,early_expert_ids,bf16_routed_experts"
+    ),
+    "MUSESPARK_OPEN_SM103_TEP8_F11": "1",
+    "MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS": "wide_moe_allreduce,finalize_two_shot",
+    "MUSESPARK_OPEN_SM103_TEP8_HOP128_PRODUCER": "grid",
+    "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128": "1",
+    "MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS": "256",
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_SPLITK_ONLY": "1",
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE": "splitk",
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_MAX_ROWS": "248",
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_ONE": "1",
+    "MUSESPARK_OPEN_SM103_TEP8_PUBLISH_WIDE_TACTICS": "pool=64,32,4,8;pool@129=64,64,4,5;unpool=64,64,4,5",
+    "MUSESPARK_OPEN_SM103_TEP8_UNPOOL_DIRECT_WIDE": "1",
+    "MUSESPARK_OPEN_SM103_TEP8_WIDE_GEMMS": "qkv,pool,unpool",
+    "MUSESPARK_OPEN_STAGING_OP_POOL_BLOCKS": "1",
+    "MUSESPARK_OPEN_TEP8_FINALIZE_TRANSPORT_TOKENS": "128",
+    "MUSESPARK_OPEN_TEP8_FUSED_SOFT_CAP": "1",
+    "MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL": "1",
+    "MUSESPARK_OPEN_TEP8_ONLINE_REPLICAS": "0",
+    "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM": "1",
+    "MUSESPARK_OPEN_TEP8_POOL_QUANT_FAST": "1",
+    "MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS": "128",
+    "MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS": "1",
+    "MUSESPARK_OPEN_TEP8_RING_BUDDY_MAX_ROWS": "128",
+    "MUSESPARK_OPEN_TEP8_ROUTER_PUSH_MIN_ROWS": "9",
+    "MUSESPARK_OPEN_TEP8_ROUTE_TAIL": "wide_cuda,cta256",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_2CTA": "1",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_EXACT": "1",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST": "1",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_POSTSTAGE": "1",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_ROW_SPLIT_MAX_REQUESTS": "2",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_FAST_TWO_CTA": "1",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_LATE_MIN_REQUESTS": "16",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_MAX_REQUESTS": "16",
+    "MUSESPARK_OPEN_TEP8_SWA_CL8_MIN_REQUESTS": "2",
+    "MUSESPARK_OPEN_TEP8_VP_DENSE": "1",
+    "MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS": "256",
+    "MUSESPARK_OPEN_VP_MIN_ROWS": "8",
+    "TLLM_CUDA_GRAPH_CAPTURE_ERROR_MODE": "thread_local",
+    "TLLM_FMHA_LIBS": "-fallback",
+    "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS": "1",
+    "TRTLLM_FI_BF16_MOE_TACTIC": "2048:128:1",
+    "TRTLLM_MUSESPARK_ROUTER_STAGED_GEMM": "1",
+    "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS": "128",
+    "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS": "112",
+}
+
+
+#: The shared-EP domain (``MUSESPARK_OPEN_TEP8_SHARED_EP_GROUPS``, set by the launcher): 2, 4 or 8 groups share experts.
+SHARED_EP_GROUPS_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_GROUPS"
+#: The most rows a decode step of one shared-EP group carries (``shared_ep.install``; default there 128).
+SHARED_EP_GROUP_ROWS_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_GROUP_ROWS"
+#: Rows per request of a decode step of the measured deployments: the DFlash verify width (max_draft_len 7 + 1).
+SHARED_EP_VERIFY_ROWS = 8
+
+
+def shared_ep_domain(env: Mapping[str, str]) -> bool:
+    """Whether this server is in a shared-EP domain (two or more groups)."""
+    try:
+        return int(env.get(SHARED_EP_GROUPS_ENV, "0").strip() or 0) >= 2
+    except ValueError:
+        return False
+
+
+def _cap_at_or_above(caps, max_batch_size: Optional[int]) -> Optional[int]:
+    if max_batch_size is None:
+        return None
+    above = [c for c in sorted(caps) if c >= max_batch_size]
+    return above[0] if above else None
+
+
+#: A TP8 generation server without a shared-EP domain takes the GB300 profiles (batch caps 1 / 2) by default;
+#: ``0`` keeps the sm_103 TP8 table (F11_POINTS / ARIA), whose b1 / b2 keys hold other deployments' switches.
+GB300_TEP8_GEN_ENV = "MUSESPARK_OPEN_GB300_TEP8_GEN"
+
+
+def gb300_profile(
+    tp: int,
+    role: Optional[str],
+    max_batch_size: Optional[int],
+    dwdp: int,
+    adp: bool,
+    sep: bool,
+    tep8_gen: bool = False,
+) -> Optional[Tuple[Dict[str, str], str]]:
+    """``(switches, name)`` of a GB300 deployment profile on sm_103, or None (the table above decides)."""
+    if role == "ctx" and tp == 1 and dwdp > 1:
+        return dict(GB300_DWDP_CTX), "gb300-dwdp-ctx"
+    if role != "gen":
+        return None
+    if adp and tp == 16:
+        if max_batch_size is not None and max_batch_size <= 32:
+            return dict(GB300_DEP16_GEN_B32), "gb300-dep16-gen-b32"
+        return None
+    if tp == 16 and not adp and max_batch_size == 1:
+        return dict(GB300_TEP16_GEN_B1), "gb300-tep16-gen-b1"
+    if tp == 8 and not adp:
+        if not sep and not tep8_gen:
+            return None
+        cap = _cap_at_or_above([c for c, s in GB300_TEP8_GEN if s == sep], max_batch_size)
+        if cap is None:
+            # Above every GB300 cap: the sm_103 TP8 table above (F11_POINTS / ARIA) decides.
+            return None
+        switches = dict(GB300_TEP8_GEN[(cap, sep)])
+        if sep:
+            # The most rows a decode step of one group carries: the profile's batch cap times the verify width.
+            switches[SHARED_EP_GROUP_ROWS_ENV] = str(cap * SHARED_EP_VERIFY_ROWS)
+        return switches, f"gb300-tep8-gen-b{cap}{'-sep' if sep else ''}"
+    return None
+
+
+def _import_order_violations(applied: Mapping[str, str]) -> Dict[str, Tuple[str, ...]]:
+    import sys
+
+    late = {}
+    for key in applied:
+        loaded = tuple(m for m in IMPORT_READERS.get(key, ()) if m in sys.modules)
+        if loaded:
+            late[key] = loaded
+    return late

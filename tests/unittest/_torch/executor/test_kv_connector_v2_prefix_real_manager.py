@@ -69,18 +69,20 @@ class FakeConnectorManager:
         self.allocs = []
         self.allocs_by_group = []
         self.forgotten = []
+        self.offers = {}  # request id -> its own num_matched (default: num_matched)
 
     def reserve_prefix(self, request: LlmRequest, local_end: int) -> SimpleNamespace | None:
         if request.request_id in self.reservations:
             return self.reservations[request.request_id]
         self.queries.append((request.request_id, local_end))
-        if not self.num_matched:
+        num_matched = self.offers.get(request.request_id, self.num_matched)
+        if not num_matched:
             return None
         reservation = SimpleNamespace(
             reservation_id=self.next_reservation_id,
             request_id=request.request_id,
             start=local_end,
-            end=local_end + self.num_matched,
+            end=local_end + num_matched,
             is_async=self.load_async,
         )
         self.next_reservation_id += 1
@@ -152,6 +154,15 @@ class FakeConnectorManager:
 
     def build_scheduler_output(self, scheduled_batch, kv_cache_manager):
         pass
+
+    def num_async_prefix_loads(self):
+        return sum(1 for reservation, _ in self.accepted if reservation.is_async)
+
+    def park_early_prefix_load(self, request):
+        if not any(r.request_id == request.request_id and r.is_async for r, _ in self.accepted):
+            return False
+        request.state = tensorrt_llm.bindings.LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        return True
 
 
 def make_manager(connector, **overrides):
@@ -890,3 +901,339 @@ def test_real_kv_pressure_rejects_reserved_prefix_without_transmission() -> None
         if blocker is not None:
             blocker.close()
         manager.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# `get_page_indices_by_layer_group` masks the stale ordinals with one
+# slice assignment (`_mask_stale_ordinals`). On real pages, its output must be
+# the per-ordinal loop's, entry for entry and type for type, for the ranges the
+# window names and for any other range a life cycle could return.
+# ---------------------------------------------------------------------------
+
+
+def _page_indices_by_layer_group_loop(manager, request):
+    """The earlier `get_page_indices_by_layer_group`, verbatim: the reference."""
+    kv_cache = manager.kv_cache_map.get(request.py_request_id)
+    if kv_cache is None:
+        return [[] for _ in range(len(manager.impl.layer_grouping))]
+    history_length = kv_cache.history_length
+    by_group = []
+    for layer_group_id in range(len(manager.impl.layer_grouping)):
+        indices = list(kv_cache.get_aggregated_page_indices(layer_group_id, valid_only=False))
+        stale_start, stale_end = manager._stale_block_range(layer_group_id, history_length)
+        for ordinal in range(stale_start, min(stale_end, len(indices))):
+            indices[ordinal] = BAD_PAGE_INDEX
+        by_group.append(indices)
+    return by_group
+
+
+def _page_indices_outcome(read, manager, request):
+    try:
+        by_group = read(manager, request)
+    except Exception as error:  # noqa: BLE001 - the exception type is part of what must match
+        return ("raised", type(error))
+    return ("returned", by_group, [[type(i) for i in g] for g in by_group])
+
+
+def _assert_same_page_indices(manager, request):
+    want = _page_indices_outcome(_page_indices_by_layer_group_loop, manager, request)
+    got = _page_indices_outcome(type(manager).get_page_indices_by_layer_group, manager, request)
+    assert got == want
+    return got
+
+
+@pytest.mark.parametrize("num_matched", [0, 32, 64, 96, 128])
+def test_stale_mask_matches_the_per_ordinal_loop_on_real_pages(num_matched):
+    torch.cuda.init()
+    gc.collect()
+    mgr = make_vswa_manager(FakeConnectorManager(num_matched=num_matched))
+    try:
+        sliding, _full = _sliding_and_full(mgr)
+        request = make_request(prompt_len=VSWA_PROMPT_LEN)
+        assert schedule(mgr, request)
+        batch = run(mgr, request)
+        _assert_same_page_indices(mgr, request)
+
+        # The pass commits: history reaches the prompt end, and more ordinals fall out of the window.
+        request.move_to_next_context_chunk()
+        mgr.update_context_resources(batch)
+        history_length = mgr.kv_cache_map[request.py_request_id].history_length
+        _, by_group, types = _assert_same_page_indices(mgr, request)
+        stale_end = max(0, (history_length + 1 - VSWA_WINDOW) // mgr.tokens_per_block)
+        assert 0 < stale_end < len(by_group[sliding]), (
+            "the sizes no longer straddle the window edge"
+        )
+        assert all(i == BAD_PAGE_INDEX for i in by_group[sliding][:stale_end])
+        # Exact ints throughout: what lets the connector scheduler copy these lists instead of converting them.
+        assert all(t is int for g in types for t in g)
+
+        # Any range a life cycle could name (attention sinks start it above 0), on the same real pages.
+        num_blocks = len(by_group[sliding])
+        for start in range(-num_blocks - 1, num_blocks + 2):
+            for end in range(-2, num_blocks + 3):
+                mgr._stale_block_range = lambda _group, _history, s=start, e=end: (s, e)
+                _assert_same_page_indices(mgr, request)
+        del mgr._stale_block_range
+    finally:
+        mgr.shutdown()
+        del mgr
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_stale_mask_matches_the_per_ordinal_loop_with_sinks(vswa_manager):
+    """The sink-carrying life cycle of `test_attention_sinks_are_never_masked`, through both paths."""
+    sliding, _full = _sliding_and_full(vswa_manager)
+    life_cycles = list(vswa_manager._life_cycle_by_layer_group())
+    life_cycles[sliding] = AttnLifeCycle.make(
+        VSWA_WINDOW, vswa_manager.tokens_per_block, vswa_manager.tokens_per_block
+    )
+    vswa_manager._connector_life_cycle_by_group = life_cycles
+    request = make_request(prompt_len=VSWA_PROMPT_LEN)
+    assert schedule(vswa_manager, request)
+    batch = run(vswa_manager, request)
+    _, by_group, _ = _assert_same_page_indices(vswa_manager, request)
+    assert by_group[sliding][0] != BAD_PAGE_INDEX and BAD_PAGE_INDEX in by_group[sliding]
+    request.move_to_next_context_chunk()
+    vswa_manager.update_context_resources(batch)
+    _assert_same_page_indices(vswa_manager, request)
+
+
+def test_try_admit_accepts_and_parks_an_async_reserved_prefix(
+    manager: KVCacheManagerV2, connector: FakeConnectorManager
+) -> None:
+    """Right after the claim (as bind-time prefetch does), an asynchronous reservation is accepted against the
+    real allocation and the request parks; a later batch without it neither releases nor re-reports it."""
+    connector.prefix_reservations_enabled = True
+    connector.load_async = True
+    connector.num_matched = PROMPT_LEN
+    request = make_request()
+    assert schedule(manager, request)
+    pages = manager.get_page_indices_by_layer_group(request)
+    assert manager.try_admit_early_prefix_load(request, 4)
+    ((reservation, groups),) = connector.accepted
+    assert (reservation.start, reservation.end) == (0, 64)
+    assert groups == pages
+    assert request.py_connector_allocation_reported
+    assert request.py_connector_served_position == 64
+    assert (
+        request.state == tensorrt_llm.bindings.LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    )
+    assert len(connector.allocs) == 1
+    releases = list(connector.releases)
+    manager.report_batch_to_connector(run(manager))
+    assert connector.releases == releases
+    assert len(connector.accepted) == 1 and len(connector.allocs) == 1
+    assert manager.kv_cache_map[request.request_id].is_active
+    assert manager.get_page_indices_by_layer_group(request) == pages
+
+
+@pytest.mark.parametrize("case", ["sync", "no_offer", "no_slot"])
+def test_try_admit_refusal_changes_nothing(
+    manager: KVCacheManagerV2, connector: FakeConnectorManager, case: str
+) -> None:
+    """Refused (False): a synchronous load, no reservation, or the in-flight bound reached; the reservation stays
+    pending for the batch path and nothing is reported."""
+    connector.prefix_reservations_enabled = True
+    connector.load_async = case != "sync"
+    connector.num_matched = 0 if case == "no_offer" else PROMPT_LEN
+    request = make_request()
+    assert schedule(manager, request)
+    assert not manager.try_admit_early_prefix_load(request, 0 if case == "no_slot" else 4)
+    assert connector.accepted == [] and connector.allocs == []
+    assert not request.py_connector_allocation_reported
+    assert request.state == tensorrt_llm.bindings.LlmRequestState.CONTEXT_INIT
+    if case != "no_offer":
+        assert connector.get_prefix_reservation(request) is not None
+
+
+# ---------------------------------------------------------------------------
+# Bind-time pool prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH): the first pass that sees a first chunk starts its
+# asynchronous prefix load before the pass has a budget (claim, reserve, allocate the prefix and one chunk, accept and
+# park through try_admit_early_prefix_load), against the real allocator with the page budget on.
+# ---------------------------------------------------------------------------
+
+
+def _distinct(request_id, prompt_len):
+    """A prompt sharing no block with any other request of these tests."""
+    return LlmRequest(
+        request_id=request_id,
+        max_new_tokens=4,
+        input_tokens=[1000 * request_id + t for t in range(prompt_len)],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+
+
+def _prefetch_scheduler(manager, max_num_tokens, chunked=False, max_batch_size=4):
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
+
+    scheduler = KVCacheV2Scheduler(
+        max_batch_size=max_batch_size,
+        max_num_tokens=max_num_tokens,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK)
+        if chunked
+        else None,
+        enable_recompute_pause=False,
+    )
+    scheduler._lockstep_log_s = (
+        1e9  # keep the prefetch counters for inspection (no 60-s INFO window)
+    )
+    return scheduler
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_bind_prefetch_starts_the_load_before_the_pass(
+    manager: KVCacheManagerV2, connector: FakeConnectorManager, monkeypatch, prefetch: bool
+) -> None:
+    """A: a 96-token prompt with an asynchronous 64-token prefix; C: a 32-token prompt, no offer; budget 64 tokens.
+    Without the prefetch A is admitted and charged next to C (it would then park from the batch). With it, A's
+    reservation is accepted against its real allocation and A parks before the pass, so only C is scheduled; A holds
+    the reserved prefix and one chunk, and takes no started slot."""
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # bind prefetch needs it
+    if prefetch:
+        monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH", "1")
+    else:
+        monkeypatch.delenv("TRTLLM_SCHED_BIND_PREFETCH", raising=False)
+    connector.load_async = True
+    connector.num_matched = PROMPT_LEN
+    connector.offers = {3: 0}
+    a, c = _distinct(1, PROMPT_LEN), _distinct(3, 32)
+    scheduler = _prefetch_scheduler(manager, 64)
+    # As served: the executor enables the connector's prefix reservations after the scheduler is built.
+    connector.prefix_reservations_enabled = True
+    output = scheduler.schedule_request([a, c], set())
+    scheduled = [r.request_id for r in output.context_requests]
+    assert scheduler._bind_prefetch is prefetch
+    if not prefetch:
+        assert scheduled == [1, 3]
+        assert connector.accepted == []
+        return
+    assert scheduled == [3]
+    assert a.py_bind_prefetch is True
+    assert a.state == tensorrt_llm.bindings.LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    ((reservation, groups),) = connector.accepted
+    assert (reservation.request_id, reservation.start, reservation.end) == (1, 0, 64)
+    assert groups == manager.get_page_indices_by_layer_group(a)
+    assert a.py_connector_served_position == 64
+    kv_cache = manager.kv_cache_map[a.py_request_id]
+    assert kv_cache.is_active and kv_cache.capacity >= 64 + TOKENS_PER_BLOCK
+    assert scheduler._prefetch_stats["started"] == 1
+
+
+def test_bind_prefetch_burst_never_starves_a_running_chunk(monkeypatch) -> None:
+    """Liveness under a burst of binds, real pages (a ~1,024-token pool), page budget on, 32-token chunks, budget 32.
+    R (cold, 224 tokens) runs; every pass a burst of requests with an asynchronous 64-token prefix is bound, sized so
+    the burst asks for more than the whole pool, and their loads never land (slow), so every prefetch keeps its pages.
+    The in-flight bound is set out of the way (1,000), so only pages limit the prefetches. R computes a chunk every pass
+    until its prompt is done (its allocation is never refused); the page test (F1 plus the reserve) defers the burst
+    before the allocator has to refuse anything (allocator refusals are counted in deferred_reserve too, so at least
+    one deferral must have come from the page test itself)."""
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # bind prefetch needs it
+    monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH", "1")
+    monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH_MAX_INFLIGHT", "1000")
+    torch.cuda.init()
+    gc.collect()
+    torch.cuda.empty_cache()
+    connector = FakeConnectorManager(num_matched=PROMPT_LEN, load_async=True)
+    running = _distinct(1, 224)
+    connector.offers = {running.request_id: 0}
+    manager = make_manager(
+        connector,
+        kv_cache_config=KvCacheConfig(max_tokens=1024, enable_block_reuse=True),
+        max_batch_size=128,
+    )
+    try:
+        pool_tokens = manager.get_num_free_blocks() * TOKENS_PER_BLOCK
+        passes_needed = 224 // TOKENS_PER_BLOCK
+        # Each prefetch holds its 64-token prefix and one 32-token chunk: enough binds that the burst alone exceeds
+        # the pool (within the manager's 128 slots).
+        per_pass = -(-(pool_tokens + PROMPT_LEN) // (PROMPT_LEN * passes_needed)) + 1
+        assert 1 + per_pass * passes_needed <= 128, (
+            f"pool of {pool_tokens} tokens needs too many binds"
+        )
+        assert per_pass * passes_needed * PROMPT_LEN > pool_tokens
+
+        burst_ids = set()
+        refusals = []
+
+        def counting(method):
+            def wrapped(request, *args, **kwargs):
+                ok = method(request, *args, **kwargs)
+                if not ok and request.request_id in burst_ids:
+                    refusals.append(request.request_id)
+                return ok
+
+            return wrapped
+
+        manager.prepare_context = counting(manager.prepare_context)
+        manager.resize_context = counting(manager.resize_context)
+        scheduler = _prefetch_scheduler(manager, TOKENS_PER_BLOCK, chunked=True, max_batch_size=128)
+        connector.prefix_reservations_enabled = True
+        assert scheduler._bind_prefetch is True and scheduler._prefetch_max_inflight == 1000
+        burst = []
+        passes = 0
+        next_id = 100
+        while running.context_remaining_length > 0:
+            assert passes < passes_needed + 2, "the running request stalled"
+            for _ in range(per_pass):
+                burst.append(_distinct(next_id, PROMPT_LEN))
+                burst_ids.add(next_id)
+                next_id += 1
+            output = scheduler.schedule_request([running, *burst], set())
+            assert [r.request_id for r in output.context_requests] == [running.request_id], (
+                f"pass {passes}"
+            )
+            assert running.context_chunk_size == TOKENS_PER_BLOCK
+            batch = run(manager, running)
+            running.move_to_next_context_chunk()
+            manager.update_context_resources(batch)
+            passes += 1
+        assert passes == passes_needed
+        stats = scheduler._prefetch_stats
+        assert stats["started"] >= 1
+        assert stats["deferred_inflight"] == 0  # the in-flight bound never engaged
+        # The page test engaged: some deferral was not an allocator refusal.
+        assert stats["deferred_reserve"] > len(refusals), (dict(stats), refusals, pool_tokens)
+        parked = [r for r in burst if getattr(r, "py_bind_prefetch", False) is True]
+        assert len(parked) == stats["started"] == len(connector.accepted)
+        assert all(manager.kv_cache_map[r.py_request_id].is_active for r in parked)
+    finally:
+        manager.shutdown()
+        del manager
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_bind_prefetch_failed_load_falls_back_to_recompute(
+    manager: KVCacheManagerV2, connector: FakeConnectorManager, monkeypatch
+) -> None:
+    """A prefetched load fails: the connector returns the request (CONTEXT_INIT) and the executor's restart drops its
+    allocation, rewinds it and keeps it off the connector (PyExecutor._restart_failed_connector_loads). The rewind
+    clears the prefetch flag; the next pass schedules the whole prompt (recompute) and does not prefetch it again."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import rewind_context_after_cache_drop
+
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # bind prefetch needs it
+    monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH", "1")
+    connector.load_async = True
+    connector.num_matched = PROMPT_LEN
+    a = _distinct(1, PROMPT_LEN)
+    scheduler = _prefetch_scheduler(manager, 128)
+    connector.prefix_reservations_enabled = True
+    assert scheduler.schedule_request([a], set()).context_requests == []
+    assert a.py_bind_prefetch is True and len(connector.accepted) == 1
+    # The load failed: the connector retired it and returned the request; then the executor's restart.
+    connector.accepted = []
+    a.state = tensorrt_llm.bindings.LlmRequestState.CONTEXT_INIT
+    manager.free_resources(a)
+    rewind_context_after_cache_drop(a, TOKENS_PER_BLOCK)
+    connector.offers[a.request_id] = 0  # mark_no_offer
+    assert a.py_bind_prefetch is False
+    output = scheduler.schedule_request([a], set())
+    assert [r.request_id for r in output.context_requests] == [1]
+    assert a.context_current_position == 0 and a.context_chunk_size == PROMPT_LEN
+    assert connector.accepted == []
+    assert scheduler._prefetch_stats["failed"] == 1 and scheduler._prefetch_stats["started"] == 1

@@ -132,11 +132,14 @@ if _TEP8_FC_SHARD_WIDE not in ("", "0"):
 TEP8_FC_GATHER_PROGRAMS = int(_sm107_env("MUSESPARK_OPEN_TEP8_FC_GATHER_PROGRAMS", "0") or 0)
 
 #: The TP widths the sharded ``fc`` is written for: 8 gathers over the fabric
-#: projection-gather workspace, 4 with the built-in NCCL all-gather.
-FC_SHARD_WORLDS = (4, 8)
+#: projection-gather workspace, 16 over its 16-rank form (``ops/comm/sharded_projections``),
+#: 4 with the built-in NCCL all-gather.
+FC_SHARD_WORLDS = (4, 8, 16)
 
 #: Output rows of ``fc`` per rank that the TP8 projection gather takes.
 FC_SHARD_TP8_ROWS = 1024
+#: Output rows of ``fc`` per rank that the TP16 projection gather takes (8192 / 16).
+FC_SHARD_TP16_ROWS = 512
 
 
 def _gemm(
@@ -303,6 +306,11 @@ def sharded_fc_unsupported_reason(draft_model: nn.Module, mapping) -> Optional[s
             f"fc has {fc.weight.shape[0]} outputs; "
             f"the TP8 gather takes {FC_SHARD_TP8_ROWS} per rank"
         )
+    if world == 16 and fc.weight.shape[0] // world != FC_SHARD_TP16_ROWS:
+        return (
+            f"fc has {fc.weight.shape[0]} outputs; "
+            f"the TP16 gather takes {FC_SHARD_TP16_ROWS} per rank"
+        )
     return None
 
 
@@ -341,13 +349,17 @@ def install_sharded_fc(
         state.enable_pdl = enable_pdl
         return None
     world = mapping.tp_size
-    if gather is None and world == 8:
-        from tensorrt_llm._torch.models.musespark_open_projection_gather import (
-            ProjectionGatherWorkspace,
-        )
+    if gather is None and world in (8, 16):
+        if world == 8:
+            from tensorrt_llm._torch.models.musespark_open_projection_gather import (
+                ProjectionGatherWorkspace as fabric_gather,
+            )
+        else:
+            # The built-in gather at 16 ranks (its class refuses 16; nothing in it is 8-specific).
+            from .ops.comm.sharded_projections import tp16_gather_workspace as fabric_gather
 
         try:
-            gather = ProjectionGatherWorkspace(mapping)
+            gather = fabric_gather(mapping)
         except ValueError as exc:  # raised alike on every rank (it all-gathers the check)
             return f"projection gather unavailable: {exc}"
         if TEP8_FC_GATHER_PROGRAMS > 0 and TEP8_FC_GATHER_PROGRAMS != gather.programs:
@@ -364,7 +376,7 @@ def install_sharded_fc(
         gather=gather,
         enable_pdl=enable_pdl,
         world=world,
-        max_rows=FC_SHARD_MAX_ROWS if world == 8 else None,
+        max_rows=FC_SHARD_MAX_ROWS if world in (8, 16) else None,
     )
     draft_model.project_target_hidden = types.MethodType(sharded_project_target_hidden, draft_model)
     if _sm107_env(_PREWARM_ENV, "") == "1":
@@ -832,7 +844,7 @@ def install(
         if reason is not None:
             raise ValueError(f"[musespark_open] drafter_fc_shard cannot run here: {reason}")
         if not was_installed:
-            if draft_model._fc_shard.world == 8:
+            if draft_model._fc_shard.world in (8, 16):
                 gather = f"a fabric gather up to {draft_model._fc_shard.max_rows} rows"
                 if TEP8_FC_GATHER_PROGRAMS > 0:
                     gather += f" ({TEP8_FC_GATHER_PROGRAMS} programs)"

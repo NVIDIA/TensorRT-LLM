@@ -23,6 +23,7 @@
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/storageManager.h"
+#include "kv_cache_manager_v2/utils/hotCheck.h"
 #include "kv_cache_manager_v2/utils/math.h"
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
 
@@ -134,7 +135,7 @@ KvCache::~KvCache()
 
 CUstream KvCache::cudaStream() const
 {
-    TLLM_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "No CUDA stream attached");
+    KVCM2_HOT_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "No CUDA stream attached");
     return *mCudaStream;
 }
 
@@ -180,29 +181,30 @@ std::vector<KvCache::ActivePage> KvCache::_activePages() const
         BlockOrdinal staleEnd = staleRange.end;
         auto scratchRange = _getScratchRange(lc);
 
-        // Sink blocks: [0, staleBeg). Full prompt blocks intentionally keep
-        // only beam 0 after generation beam expansion.
+        // Sink blocks: [0, staleBeg) — skip pages releaseBlockPages() released. Full prompt blocks intentionally
+        // keep only beam 0 after generation beam expansion.
         for (BlockOrdinal ord{0}; ord < staleBeg; ++ord)
         {
             auto const& block = mBlocks[ord];
             for (BeamIndex bi{0}; bi < block.pages.size(); ++bi)
             {
                 bool const isNull = blockPageIsNull(block.pages[bi][lcId]);
-                TLLM_CHECK_DEBUG(!isNull);
+                TLLM_CHECK_DEBUG(!isNull || mReleasedPages > 0);
                 if (!isNull)
                     result.push_back({ord, bi, lcId});
             }
         }
 
-        // Window blocks: [staleEnd, numBlocks) — skip scratch blocks.
+        // Window blocks: [staleEnd, numBlocks) — skip scratch blocks and pages releaseBlockPages() released.
         for (BlockOrdinal ord{staleEnd}; ord < mBlocks.size(); ++ord)
         {
             auto& block = mBlocks[ord];
             for (BeamIndex bi{0}; bi < block.pages.size(); ++bi)
             {
                 bool isScratch = scratchRange.contains(ord);
-                TLLM_CHECK_DEBUG(isScratch == blockPageIsNull(block.pages[bi][lcId]));
-                if (!isScratch)
+                bool const isNull = blockPageIsNull(block.pages[bi][lcId]);
+                TLLM_CHECK_DEBUG(isScratch == isNull || (mReleasedPages > 0 && isNull));
+                if (!isScratch && !isNull)
                     result.push_back({ord, bi, lcId});
             }
         }
@@ -385,6 +387,8 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<bool> isDecod
 {
     KVCM2_API_GUARD();
     TLLM_CHECK(mStatus == Status::SUSPENDED);
+    if (mWindowReleased)
+        throw LogicError("resume: this cache's window pages were released (releaseBlockPages); it may only be closed");
 
     // Set stream first (mirrors Python: self.cuda_stream = cuda_stream).
     if (stream.has_value())
@@ -1276,6 +1280,8 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
     KVCM2_API_GUARD();
     auto const lock = mManager->lockExclusive();
     TLLM_CHECK_DEBUG(mStatus == Status::ACTIVE);
+    if (mWindowReleased)
+        throw LogicError("resize: this cache's window pages were released (releaseBlockPages); it may only be closed");
     TLLM_CHECK_DEBUG(mBlocks.size() == BlockOrdinal{divUp(mCapacity, mTokensPerBlock)});
 
     int newCap = capacity.value_or(mCapacity);
@@ -1604,6 +1610,45 @@ void KvCache::setCapacity(int cap)
     }
     if (!resize(cap, std::nullopt))
         throw OutOfPagesError("Not enough pages in GPU memory");
+}
+
+int KvCache::releaseBlockPages(LayerGroupId layerGroupId, int begin, int end)
+{
+    KVCM2_API_GUARD();
+    auto const lock = mManager->lockExclusive();
+    TLLM_CHECK_WITH_INFO(mStatus == Status::ACTIVE, "releaseBlockPages: the cache must be active");
+    TLLM_CHECK_WITH_INFO(layerGroupId < mManager->storage().numLifeCycles(), "releaseBlockPages: no such layer group");
+    auto const* attn = std::get_if<AttnLifeCycle>(&mManager->lifeCycles().getLifeCycle(layerGroupId));
+    TLLM_CHECK_WITH_INFO(attn != nullptr, "releaseBlockPages: attention layer groups only");
+    bool const window = attn->windowSize.has_value();
+    if (window)
+    {
+        // A commit after this would publish blocks without their window pages, and scratch slots are not per block.
+        TLLM_CHECK_WITH_INFO(mCommitState == CommitState::USER_STOP,
+            "releaseBlockPages: a window layer group needs stop_committing() first");
+        TLLM_CHECK_WITH_INFO(
+            mScratchSlots[layerGroupId].empty(), "releaseBlockPages: the window layer group has scratch slots in use");
+    }
+    BlockOrdinal const lo{std::max(begin, 0)};
+    BlockOrdinal const hi = std::min(BlockOrdinal{std::max(end, 0)}, mBlocks.size());
+    int released = 0;
+    auto scope = recordEventScope();
+    for (BlockOrdinal ord = lo; ord < hi; ++ord)
+    {
+        auto& sb = mBlocks[ord];
+        for (BeamIndex bi{0}; bi < sb.pages.size(); ++bi)
+        {
+            auto& bp = sb.pages[bi][layerGroupId];
+            if (blockPageIsNull(bp))
+                continue;
+            bp = BlockPage{std::monostate{}}; // the lock goes: the page returns to the pool as at close
+            updateBasePageIndex(bi, ord, layerGroupId, kBadPageIndex.value());
+            ++released;
+        }
+    }
+    mReleasedPages += released;
+    mWindowReleased = mWindowReleased || window;
+    return released;
 }
 
 void KvCache::setHistoryLength(int hist)
@@ -3175,9 +3220,10 @@ bool KvCache::_checkSanity() const
                 else
                 {
                     // The page must be present, and locked exactly when the cache is
-                    // active; a suspended cache holds it instead.
-                    TLLM_CHECK_DEBUG(!std::holds_alternative<std::monostate>(bp)
-                        && ((mStatus == Status::ACTIVE) == std::holds_alternative<SharedPageLock>(bp)));
+                    // active; a suspended cache holds it instead (or releaseBlockPages() released it).
+                    TLLM_CHECK_DEBUG((mReleasedPages > 0 && std::holds_alternative<std::monostate>(bp))
+                        || (!std::holds_alternative<std::monostate>(bp)
+                            && ((mStatus == Status::ACTIVE) == std::holds_alternative<SharedPageLock>(bp))));
                 }
 
                 if (!blockPageIsNull(bp))
@@ -3397,8 +3443,14 @@ void KvCache::_resizePageIndexBuffers(BlockOrdinal newNumBlocks)
                 {
                     throw std::invalid_argument("User-provided base page indices is too short");
                 }
-                for (int i = newLen; i < ext.len; ++i)
-                    TLLM_CHECK_DEBUG(ext[i] == kBadPageIndex.value());
+                // The check covers the whole caller buffer (max_blocks_per_seq entries, 32K for a 1M-token
+                // context), not only the blocks this resize touched. Without gFastPages the loop runs, with an
+                // out-of-line debug-flag call per entry, even when checks are off; with it only in debug mode.
+                if (!gFastPages || TLLM_UNLIKELY(gDebug))
+                {
+                    for (int i = newLen; i < ext.len; ++i)
+                        TLLM_CHECK_DEBUG(ext[i] == kBadPageIndex.value());
+                }
             }
         }
     }
@@ -3415,14 +3467,14 @@ int KvCache::updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc,
             using T = std::decay_t<decltype(b)>;
             if constexpr (std::is_same_v<T, std::vector<int>>)
             {
-                TLLM_CHECK_DEBUG(b.size() > toSizeT(ord));
+                KVCM2_HOT_CHECK_DEBUG(b.size() > toSizeT(ord));
                 int old = b[toSizeT(ord)];
                 b[toSizeT(ord)] = value;
                 return old;
             }
             else
             {
-                TLLM_CHECK_DEBUG(ord < b.len);
+                KVCM2_HOT_CHECK_DEBUG(ord < b.len);
                 int old = b[ord.value()];
                 b[ord.value()] = value;
                 return old;

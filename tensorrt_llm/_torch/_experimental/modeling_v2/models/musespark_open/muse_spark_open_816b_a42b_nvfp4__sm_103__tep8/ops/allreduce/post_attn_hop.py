@@ -19,12 +19,14 @@ thread-to-column map and cluster size, so its variance reductions happen in the
 same order.
 
 Transport (one-shot Lamport over the NVLink fabric). Each rank owns a receive
-area of ``2 buffers x 8 source ranks x 8 rows x 8192`` BF16, initialized to the
-sentinel word ``0x80000000``; a 32-bit word that still holds it has not arrived.
-A rank publishes its sanitized partial into slot ``rank`` of the current buffer
-on every peer, either with one store to the multicast address or with seven
-unicast stores, polls the seven peer slots of its own buffer until no word is
-the sentinel, and writes the sentinel back into each slot it consumed. The
+area of ``2 buffers x 8 source ranks x 8 rows x 8192`` BF16 (16 source ranks in a
+16-rank group, ``layout_ranks``; a 4-rank group keeps the 8-slot layout),
+initialized to the sentinel word ``0x80000000``; a 32-bit word that still holds it
+has not arrived. A rank publishes its sanitized partial into slot ``rank`` of the
+current buffer on every peer, either with one store to the multicast address or
+with seven unicast stores (multicast only in a 16-rank group), polls the peer
+slots of its own buffer until no word is the sentinel, and writes the sentinel
+back into each slot it consumed. The
 buffer index alternates per call: a peer can write call ``n + 2`` into a buffer
 only after it read this rank's call ``n + 1``, which this rank publishes only
 after its call ``n`` -- including those resets -- completed.
@@ -129,7 +131,12 @@ _ENTRY_TRIGGER = _sm107_env("MUSESPARK_OPEN_HOP_ENTRY_TRIGGER", "") == "1"
 HIDDEN = 8192
 #: Rows of a decode step the transport is sized for: one request's last token and 7 drafts.
 MAX_ROWS = 8
-#: Largest tensor-parallel group; slots are laid out for it whatever the group size.
+#: Tensor-parallel group sizes the hop serves: one tray (TP4), two (TP8), four (TP16).
+RANK_COUNTS = (4, 8, 16)
+#: Peer pointers the kernel takes (the unicast publication's), and the source slots per
+#: buffer of the 4- and 8-rank layouts: a TP4 group lays its slots out as TP8 does. A
+#: 16-rank group lays out 16 slots (``layout_ranks``) and publishes through the multicast
+#: address only, so it needs no peer pointer.
 MAX_RANKS = 8
 #: BF16 values per 16-byte access, one access per thread.
 VECTOR = 8
@@ -154,14 +161,20 @@ WIDE_GRID_SHIFT = 7
 assert WIDE_GRID_STEP == 1 << WIDE_GRID_SHIFT and WIDE_GRID_STEP >= WIDE_MAX_ROWS * 4
 
 
+def layout_ranks(ranks: int) -> int:
+    """Source slots per buffer of a group of ``ranks``: ``MAX_RANKS`` up to 8 ranks (the TP4 / TP8
+    layout), one per rank above."""
+    return max(int(ranks), MAX_RANKS)
+
+
 def slab_bytes(max_rows: int) -> int:
     """Bytes of one (buffer, source rank) slot of a transport sized for ``max_rows`` rows."""
     return max_rows * HIDDEN * 2
 
 
-def workspace_bytes(max_rows: int) -> int:
-    """Bytes of a transport sized for ``max_rows`` rows: two buffers of ``MAX_RANKS`` slots."""
-    return BUFFERS * MAX_RANKS * slab_bytes(max_rows)
+def workspace_bytes(max_rows: int, ranks: int = MAX_RANKS) -> int:
+    """Bytes of a transport of ``max_rows`` rows: two buffers of ``layout_ranks(ranks)`` slots."""
+    return BUFFERS * layout_ranks(ranks) * slab_bytes(max_rows)
 
 
 def grid_step(max_rows: int) -> Tuple[int, int]:
@@ -414,6 +427,8 @@ if HAS_CUTE_DSL:
             max_rows: int = MAX_ROWS,
         ):
             self.ranks = ranks
+            # Source slots per buffer: MAX_RANKS at 4 and 8 ranks (the same constant as before).
+            self.layout_ranks = layout_ranks(ranks)
             self.cluster = cluster
             # The transport's slot size and arrival step: the 8-row ones unless wide.
             self.slab_bytes = slab_bytes(max_rows)
@@ -597,7 +612,7 @@ if HAS_CUTE_DSL:
                     _sanitize_bf16x2(words[2]),
                     _sanitize_bf16x2(words[3]),
                 )
-                own_slab = (buffer * MAX_RANKS + Int64(rank)) * self.slab_bytes
+                own_slab = (buffer * self.layout_ranks + Int64(rank)) * self.slab_bytes
                 if cutlass.const_expr(self.multicast):
                     _store_multicast_x4(mcast.toint() + own_slab + slot, *own)
                 else:
@@ -620,7 +635,9 @@ if HAS_CUTE_DSL:
                     # issued before any of its words is tested.
                     for p in cutlass.range_constexpr(self.ranks):
                         address = (
-                            receive_address + (buffer * MAX_RANKS + p) * self.slab_bytes + slot
+                            receive_address
+                            + (buffer * self.layout_ranks + p) * self.slab_bytes
+                            + slot
                         )
                         v0, v1, v2, v3 = _poll_x4(
                             address, Uint32(rank != p), own[0], own[1], own[2], own[3]
@@ -638,7 +655,9 @@ if HAS_CUTE_DSL:
                         polled = stale
                         for p in cutlass.range_constexpr(self.ranks):
                             address = (
-                                receive_address + (buffer * MAX_RANKS + p) * self.slab_bytes + slot
+                                receive_address
+                                + (buffer * self.layout_ranks + p) * self.slab_bytes
+                                + slot
                             )
                             v0, v1, v2, v3 = _poll_x4(
                                 address,
@@ -667,7 +686,9 @@ if HAS_CUTE_DSL:
                         pending = Int32(0)
                         for p in cutlass.range_constexpr(self.ranks):
                             address = (
-                                receive_address + (buffer * MAX_RANKS + p) * self.slab_bytes + slot
+                                receive_address
+                                + (buffer * self.layout_ranks + p) * self.slab_bytes
+                                + slot
                             )
                             v0, v1, v2, v3 = _poll_x4(
                                 address, Uint32(rank != p), own[0], own[1], own[2], own[3]
@@ -686,7 +707,9 @@ if HAS_CUTE_DSL:
                                 pending = Int32(1)
                 # Retire every consumed slot before this grid can complete.
                 for p in cutlass.range_constexpr(self.ranks):
-                    address = receive_address + (buffer * MAX_RANKS + p) * self.slab_bytes + slot
+                    address = (
+                        receive_address + (buffer * self.layout_ranks + p) * self.slab_bytes + slot
+                    )
                     _reset_x4(address, Uint32(rank != p))
                 # Early trigger: past the last transport access. A dependent may
                 # start its prologue now; its griddepcontrol.wait still returns
@@ -888,8 +911,13 @@ class PostAttnHopWorkspace:
         self.early_trigger = bool(early_trigger)
         self.stale_poll = bool(stale_poll)
         self.stale_poll_min_rows = int(stale_poll_min_rows)
-        if self.ranks not in (4, MAX_RANKS):
-            raise ValueError(f"the fused hop serves 4 or 8 ranks, got {self.ranks}")
+        if self.ranks not in RANK_COUNTS:
+            raise ValueError(f"the fused hop serves {RANK_COUNTS} ranks, got {self.ranks}")
+        if self.ranks > MAX_RANKS and not self.multicast:
+            raise ValueError(
+                f"the fused hop publishes through the multicast address at {self.ranks} ranks "
+                f"(unicast peers: at most {MAX_RANKS})"
+            )
         if max_rows not in (MAX_ROWS, WIDE_MAX_ROWS) or (
             max_rows == WIDE_MAX_ROWS and self.ranks != 4
         ):
@@ -910,10 +938,9 @@ class PostAttnHopWorkspace:
             if torch.cuda.get_device_capability(self.device) not in ((10, 3), (10, 7)):
                 raise RuntimeError("the fused hop runs on SM103 or SM107 only")
             use_fabric = mapping.is_multi_node()
-            self._handle = _make_mnnvl_mcast_buffer(
-                self._comm, workspace_bytes(self.max_rows), mapping, use_fabric
-            )
-            words = workspace_bytes(self.max_rows) // 4
+            nbytes = workspace_bytes(self.max_rows, self.ranks)
+            self._handle = _make_mnnvl_mcast_buffer(self._comm, nbytes, mapping, use_fabric)
+            words = nbytes // 4
             self._uc = [
                 self._handle.get_uc_buffer(peer, (words,), torch.int32, 0)
                 for peer in range(self.ranks)
@@ -933,7 +960,11 @@ class PostAttnHopWorkspace:
                 f"{f' (this rank: {error!r})' if error is not None else ''}"
             ) from error
         receive = self._uc[self.rank].data_ptr()
-        peers = [t.data_ptr() for t in self._uc] + [receive] * (MAX_RANKS - self.ranks)
+        if self.ranks <= MAX_RANKS:
+            peers = [t.data_ptr() for t in self._uc] + [receive] * (MAX_RANKS - self.ranks)
+        else:
+            # Multicast publication (checked above): the kernel reads no peer pointer.
+            peers = [receive] * MAX_RANKS
         self._fixed = (self.control.data_ptr(), receive, self._mc.data_ptr(), *peers)
         self.build_variants(variants)
 
@@ -1480,7 +1511,9 @@ if HAS_CUTE_DSL:
                 receive_address = receive.toint()
                 values = cute.make_rmem_tensor(cute.make_layout((self.ranks, 4)), Uint32)
                 for p in cutlass.range_constexpr(self.ranks):
-                    address = receive_address + (buffer * MAX_RANKS + p) * self.slab_bytes + slot
+                    address = (
+                        receive_address + (buffer * self.layout_ranks + p) * self.slab_bytes + slot
+                    )
                     v0, v1, v2, v3 = _poll_x4(
                         address, Uint32(1), Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                     )
@@ -1500,7 +1533,9 @@ if HAS_CUTE_DSL:
                     polled = stale
                     for p in cutlass.range_constexpr(self.ranks):
                         address = (
-                            receive_address + (buffer * MAX_RANKS + p) * self.slab_bytes + slot
+                            receive_address
+                            + (buffer * self.layout_ranks + p) * self.slab_bytes
+                            + slot
                         )
                         v0, v1, v2, v3 = _poll_x4(
                             address,
@@ -1532,7 +1567,7 @@ if HAS_CUTE_DSL:
                 # Retire every slot of this call before this grid can complete.
                 for p in cutlass.range_constexpr(self.ranks):
                     _direct_reset_x4(
-                        receive_address + (buffer * MAX_RANKS + p) * self.slab_bytes + slot
+                        receive_address + (buffer * self.layout_ranks + p) * self.slab_bytes + slot
                     )
                 # Early trigger: past the last transport access (the hop's early-trigger placement).
                 if cutlass.const_expr(self.pdl and self.early_trigger and not _ENTRY_TRIGGER):
@@ -1726,8 +1761,8 @@ class PostAttnDirectWorkspace:
         self.early_trigger = bool(early_trigger)
         self.guard_ns = int(guard_ns)
         self.guard_break = bool(guard_break)
-        if self.ranks not in (4, MAX_RANKS):
-            raise ValueError(f"the direct hop serves 4 or 8 ranks, got {self.ranks}")
+        if self.ranks not in RANK_COUNTS:
+            raise ValueError(f"the direct hop serves {RANK_COUNTS} ranks, got {self.ranks}")
         if max_rows not in (MAX_ROWS, WIDE_MAX_ROWS) or (
             max_rows == WIDE_MAX_ROWS and self.ranks != 4
         ):
@@ -1751,13 +1786,13 @@ class PostAttnDirectWorkspace:
             if self.capability not in ((10, 3), (10, 7)):
                 raise RuntimeError("the direct hop runs on SM103 or SM107 only")
             use_fabric = mapping.is_multi_node()
-            nbytes = workspace_bytes(self.max_rows)
+            nbytes = workspace_bytes(self.max_rows, self.ranks)
             self._handle = _make_mnnvl_mcast_buffer(self._comm, nbytes, mapping, use_fabric)
             words = nbytes // 4
             self._receive = self._handle.get_uc_buffer(self.rank, (words,), torch.int32, 0)
             self._mc = self._handle.get_mc_buffer((words,), torch.int32, 0)
             self._slots = self._mc.view(torch.bfloat16).view(
-                BUFFERS, MAX_RANKS, self.max_rows, HIDDEN
+                BUFFERS, layout_ranks(self.ranks), self.max_rows, HIDDEN
             )
             with torch.cuda.device(self.device):
                 self._receive.fill_(_DIRECT_SENTINEL_I32)

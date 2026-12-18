@@ -279,6 +279,7 @@ def _manager(scheduler, worker, *, adp=False, shadow=False):
         enable_attention_dp=adp,
         _hostpath_shadow=shadow,
         _lookup_shadow_counts=[0, 0],
+        _no_offer_request_ids=set(),
     )
     manager._run_on_leader = (
         lambda f, follower=None, keep_root=False: kvc.KvCacheConnectorManager._run_on_leader(

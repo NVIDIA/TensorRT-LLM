@@ -36,6 +36,9 @@ class TestDWDPPrefetchPipeline:
             7: 0,
         }.__getitem__
         self.weight_buffer.weight_names.return_value = ["gate_up_proj", "down_proj"]
+        self.weight_buffer.split_units.return_value = (
+            None  # the per-layer ring (no RING-SPLIT plan)
+        )
 
         self.copy_stream = MagicMock(name="copy_stream")
         self.compute_stream = MagicMock(name="compute_stream")
@@ -109,6 +112,7 @@ class TestDWDPPrefetchPipeline:
     def test_copies_run_ahead_into_the_next_pass_and_restart_after_a_broken_pass(self):
         # Layer 3 is larger: its slot index (2) maps the pages of both ring slots.
         weight_buffer = MagicMock(device_id=0, local_start=0, local_end=2, num_slots=2)
+        weight_buffer.split_units.return_value = None
         weight_buffer.buffer_index_for_layer.side_effect = {3: 2, 5: 0, 7: 1, 9: 0}.__getitem__
         with patch(
             "tensorrt_llm._torch.modules.dwdp.weight_manager.torch.cuda.Event",

@@ -2916,6 +2916,22 @@ class StoreHostDonorConfig(StrictBaseModel):
         return self
 
 
+class KvHooksConfig(StrictBaseModel):
+    """An external KV pool driven by the PyTorch executor's KV pool hooks (``_torch/pyexecutor/kv_hooks.py``)."""
+    hooks: str = Field(
+        description=
+        "The implementation: a preset ('atrium') or '<module>:<factory>'. The environment variables "
+        "TRTLLM_KV_HOOKS / TRTLLM_ATRIUM=1, when set, take precedence.")
+    settings: Dict[str, Union[str, int, float, bool, List[Union[
+        str, int, float, bool]]]] = Field(
+            default_factory=dict,
+            description=
+            "The implementation's own settings, read by its factory. atrium: one key per variable it reads "
+            "(_torch/pyexecutor/kv_cache/experimental/atrium/adapters/trtllm/settings.py); a rank configured this way also "
+            "takes that module's GB300 scenario defaults unless the settings say role_defaults: none."
+        )
+
+
 class LayerwiseBenchmarksConfig(StrictBaseModel):
     """Configuration for layer-wise benchmarks calibration."""
     calibration_mode: Literal["NONE", "MARK", "COLLECT"] = Field(
@@ -5167,7 +5183,13 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
     @model_validator(mode='after')
     def validate_swa_endpoint_rewind(self) -> 'KvCacheConfig':
         if self.block_reuse_config.swa_endpoint_rewind_tokens > 0:
-            if not self.enable_block_reuse:
+            # TRTLLM_KV_POOL_CTX_NO_REUSE=1 (the unified KV pool's context
+            # servers with block reuse off, route B): the KV cache manager
+            # ignores the rewind with reuse off (its endpoint priorities need
+            # reuse), and the pool's connector reads it for its window rewind
+            # tail, so it may stay.
+            if not self.enable_block_reuse and os.environ.get(
+                    "TRTLLM_KV_POOL_CTX_NO_REUSE", "0").strip() != "1":
                 raise ValueError(
                     "block_reuse_config.swa_endpoint_rewind_tokens requires "
                     "kv_cache_config.enable_block_reuse=True.")
@@ -6795,6 +6817,13 @@ class TorchLlmArgs(BaseLlmArgs):
         default=None,
         description="Host memory this server lends to a Mooncake store pool, "
         "registered by the worker itself; needs no KV connector.",
+        status="prototype",
+    )
+
+    kv_hooks_config: Optional[KvHooksConfig] = Field(
+        default=None,
+        description=
+        "An external KV pool loaded through the PyTorch executor's KV pool hooks, and its settings.",
         status="prototype",
     )
 

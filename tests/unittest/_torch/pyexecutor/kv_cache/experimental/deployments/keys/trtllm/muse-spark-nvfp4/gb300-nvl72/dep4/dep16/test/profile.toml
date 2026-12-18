@@ -1,0 +1,24 @@
+# The reference deployment: ctx DEP4 + gen DEP16. It owns the simulator identity and the DEP message replay.
+key = "trtllm/muse-spark-nvfp4/gb300-nvl72/dep4/dep16/test"
+status = "maintained"
+
+# Host reserves per NUMA node ([NUMA 0, NUMA 1]), the reference recipe's. Which of the two a node takes is decided at
+# start (_WORKER on a node that runs only GPU workers; the plain one on the batch host, the frontend
+# head, the directory's node and the client's).
+[set.ctx.rank]
+TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB = [48, 48]
+TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB_WORKER = [48, 48]
+
+[set.gen.rank]
+TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB = [144, 152]
+TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB_WORKER = [40, 48]
+
+[baseline]
+# the simulator identity of Atrium's own gate for this key and its DEP message replay (a maintained key has one)
+sim = """\
+nctx=5 mult=1.0 model=fitted dflash_bytes=1310720 claim=1 gen_tax=1 host_gib=700 ctx_hard=1 landing_budget=A \
+green=watermark reclaim_order=d3 ladder=1 fork_snapshots=1 ctx_pool=1 gen_finish=stay \
+gen_read_via_nic=1 seed=1 hot_window_s=5 max_idle_s=100 idle_margin_s=10 cap_lead_s=20 cap_return_p=0.5 \
+dead_factor=0.05 cap_seen_frac=0.5 fork_prior=0.5,0.5,0.5,0.5 fork_prior_weight=1 fork_gap_median_s=60 \
+fork_gap_p90_s=3600"""
+replay = "tests/replay/replay_check.py"

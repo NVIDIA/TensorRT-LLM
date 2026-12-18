@@ -172,9 +172,9 @@ SPLITK_MIN_ROWS, SPLITK_MAX_ROWS = 33, 64
 #: census at 65..128 rows before a served run (``CERTIFIED_SPLITK_PRODUCERS_TP8`` keys the device
 #: code, which this does not change). Calls above the bound keep cuBLAS.
 SPLITK_WIDE_MAX_ROWS = 64
-#: (was 128) up to 256 rows (17..32 requests): the same one launch, 2..4 more token tiles on grid
-#: y; each row keeps its one-request bits (GB300 served this launch to 448 rows).
-SPLITK_WIDE_LIMIT = 256
+#: Up to 448 rows: the same one launch, extra token tiles on grid y; each row keeps its one-request
+#: bits.
+SPLITK_WIDE_LIMIT = 448
 #: ``configure``'s ``tep8_publish_splitk_wide_pool_tile`` (the ``tep8_publish_splitk`` lever's
 #: WIDE_POOL_TILE): the pool slice's tile in that one launch (65..``SPLITK_WIDE_MAX_ROWS`` rows).
 #: ``64x16`` (default) is the 33..64-row tactic (64, 16, 4, 10): 8 x ceil(R / 16) x 4 CTAs (192 at

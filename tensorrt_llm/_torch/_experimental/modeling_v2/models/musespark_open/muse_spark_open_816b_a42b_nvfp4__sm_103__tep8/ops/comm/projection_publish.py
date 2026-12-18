@@ -60,6 +60,7 @@ inboxes and every other collective use their own memory.
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import threading
 import time
@@ -932,7 +933,9 @@ class PublishTransport:
                         "transport past its guard without its slot arriving; aborting"
                     )
                     os.abort()
-                self.control[GUARD_WORD] = 0
+                # The guard words were allocated inside the executor's inference mode (inference tensors).
+                with torch.inference_mode():
+                    self.control[GUARD_WORD] = 0
                 now = time.monotonic()
                 if logged is not None and now - logged < relog_s:
                     continue
@@ -1194,15 +1197,51 @@ def _run_splitk_one(hidden: torch.Tensor, weight: torch.Tensor, slot: torch.Tens
         )
     sk.validate_tactic(tactic, SPLITK_MAX_ROWS, n, k)
     cute_tensors = sk._to_cute_swap(a, b, slot, None)
-    compiled = sk._get_compiled_splitk_kernel(
-        dtype=a.dtype,
-        tactic=tactic,
-        use_pdl=_SPLITK_PDL,
-        has_bias=False,
-        leading_dims=cute_tensors[4],
-        **sk._launch_options(SPLITK_MAX_ROWS, tactic.split_k),
-    )
+    options = sk._launch_options(SPLITK_MAX_ROWS, tactic.split_k)
+    if (
+        POOL_GEMM_EXACT_SMEM
+        and (k, n) == (UNPOOL_HIDDEN, POOL_HIDDEN // 8)
+        and m > 2 * SPLITK_MAX_ROWS
+    ):
+        compiled = _compiled_exact_smem(
+            a.dtype, tactic, cute_tensors[4], tuple(sorted(options.items()))
+        )
+    else:
+        compiled = sk._get_compiled_splitk_kernel(
+            dtype=a.dtype,
+            tactic=tactic,
+            use_pdl=_SPLITK_PDL,
+            has_bias=False,
+            leading_dims=cute_tensors[4],
+            **options,
+        )
     compiled(*cute_tensors[:3], sk._cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream))
+
+
+#: ``MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM=1`` (default off; read at import, rank-uniform): the one-launch pool
+#: slice GEMM of 129..448-row steps (``WIDE_ONE``) requests the shared memory its layout uses
+#: (``splitk_gemm._smem_bytes``: 213,128 B at the (64, 64, 4, 5) tile) instead of the full opt-in (232,448 B). The
+#: kernel is the same code (compiled from the same class with the same options); only the launch's dynamic shared
+#: memory changes. With the full opt-in no other CTA fits on a pool GEMM CTA's SM, so the route tail's CTAs (7.5 KB
+#: each) queue behind the pool GEMM on most SMs at 248 rows; with the exact request two fit beside it
+#: The 33..64-row split-K publications (the census-certified producer keys) are untouched.
+POOL_GEMM_EXACT_SMEM_ENV = "MUSESPARK_OPEN_TEP8_POOL_GEMM_EXACT_SMEM"
+POOL_GEMM_EXACT_SMEM = _sm107_env(POOL_GEMM_EXACT_SMEM_ENV, "0") == "1"
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_exact_smem(dtype, tactic, leading_dims, options):
+    """``splitk_gemm._get_compiled_splitk_kernel`` for a bias-free call with ``launch_smem`` set to the layout's
+    shared memory (``_smem_bytes``) before compilation."""
+    from ..gemm import splitk_gemm as sk
+
+    kernel = sk.SplitKDenseGemmKernel(
+        tactic=tactic, use_pdl=_SPLITK_PDL, has_bias=False, **dict(options)
+    )
+    kernel.launch_smem = sk._smem_bytes(tactic, tactic.ab_stages)
+    compile_tensors = sk._make_compile_repr_tensors(dtype, False, *leading_dims)
+    stream = sk._cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return sk.cute_ext.compile(sk._bmm_no_bias, kernel, *compile_tensors[:3], stream)
 
 
 #: SM counts where the split_k-1 producer passed the census (single store, every row 33..128 in 64-row launches, both

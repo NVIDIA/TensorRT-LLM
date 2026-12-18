@@ -31,7 +31,7 @@ def install(text_model, mapping, step: "_stage_moe.StageStep") -> int:
     Raises ``ValueError`` on every stage alike when some stage refuses (a layer whose MoE is
     not the built-in one).
     """
-    layers = _dispatch.owned_layers(text_model)
+    layers = _dispatch.ffn_layers(text_model)
     _dispatch.agreed_install(mapping, lambda: _stage_moe.check(layers), (ValueError,))
     _stage_moe.adopt(layers, step, finalize_bf16=True)
     sparse = all(getattr(layer.feed_forward, "_large_finalize_sparse", False) for layer in layers)

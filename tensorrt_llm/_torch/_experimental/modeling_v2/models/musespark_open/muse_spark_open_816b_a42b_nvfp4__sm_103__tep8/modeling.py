@@ -367,7 +367,10 @@ order:
   multi-request window attention;
 * ``draft_head`` on the DFlash worker and the drafter's logits processor, then
   ``wide_draft_topk`` (tep4 on sm_103 only) on the draft head's key all-reduce: draft
-  steps of 33 or more rows exchange each rank's own top-k keys;
+  steps of 33 or more rows exchange each rank's own top-k keys; then, where its knob
+  turns it on (sm_103 TEP8 under F11, ``_SM103_TEP8_F11_OPT_IN``), ``draft_head_sampled``
+  on the draft head's worker: sampled drafts walk the draft head's lattice in one
+  launch (it loads the head sampler library);
 * ``drafter_fc_shard``, ``fused_accept`` and ``drafter_fixed_gemms`` on the
   drafter's ``fc`` and GEMMs and on the worker's acceptance -- after
   ``draft_head``, because ``fused_accept`` derives its worker class from
@@ -438,9 +441,11 @@ from . import weights as _weights
 from .attention import DecodeAttentionPlan
 from .layers import _NO_ALLREDUCE, PostAttnHopCall
 from .ops.attention.preattn_prep import PreattnPrep, preattn_prep
+from .sm107_defaults import SM103_TEP16_PATHS_ENV as _SM103_TEP16_PATHS_ENV
 from .sm107_defaults import env as _sm107_env
 from .sm107_defaults import sm103_tep8_f11 as _sm103_tep8_f11
 from .sm107_defaults import sm103_tep8_wide_gemm_sites as _sm103_tep8_wide_gemm_sites
+from .sm107_defaults import sm103_tep16 as _sm103_tep16
 
 
 class MuseSparkOpenTepModelingV2(MuseSparkOpenModel):
@@ -1290,16 +1295,36 @@ _SM103_TEP8_F11_EXCLUDED_PATHS = (
 #: finalize transport's token cap to 152 rows (``TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS`` lowers the end) as
 #: one two-shot kernel over the trays' fabric, bitwise the built-in fused kernel up to 128 rows.
 _SM103_TEP8_F11_EXTRA_PATHS = _paths_from_env("MUSESPARK_OPEN_SM103_TEP8_F11_EXTRA_PATHS")
+#: The opt-in levers the sm_103 F11 TEP8 composition serves on top of the sm107 TEP8 set, each
+#: off unless its knob says ``on`` (``levers.LEVERS``): ``draft_head_sampled``
+#: (``MUSESPARK_OPEN_LEVER_DRAFT_HEAD_SAMPLED=on``), the sampled drafts of rejection sampling
+#: on the draft head's lattice, walked in one launch -- the sm_103 TEP target's sampled walk.
+#: Off, the sampled drafts take the built-in sharded path, as before: each rank's transformed
+#: FP32 shard, its own ``torch.topk``, an all-gather of the (id, value) pairs, the selector and
+#: the per-position sampling loop.
+_SM103_TEP8_F11_OPT_IN = frozenset({"draft_head_sampled"})
 _SM103_TEP8_F11_TARGET = _dispatch.TargetPaths(
-    served=(_SM107_TEP8_PATHS - _SM103_TEP8_F11_EXCLUDED_PATHS)
-    | _SM103_TEP8_F11_EXTRA_PATHS
-    | _PREFETCH_LEVERS
-    | _SM107_LEVERS
-    | _SM107_TEP8_LEVERS,
+    served=(
+        (_SM107_TEP8_PATHS - _SM103_TEP8_F11_EXCLUDED_PATHS)
+        | _SM103_TEP8_F11_EXTRA_PATHS
+        | _SM103_TEP8_F11_OPT_IN
+        | _PREFETCH_LEVERS
+        | _SM107_LEVERS
+        | _SM107_TEP8_LEVERS
+    )
+    - _DROP_PATHS,
     topology=_dispatch.TWO_TRAYS_OF_4,
 )
 if _sm103_tep8_f11():
     TARGET_PATHS[(103, 8)] = _SM103_TEP8_F11_TARGET
+#: sm_103 TEP16 under ``MUSESPARK_OPEN_SM103_TEP16=1`` (with the F11 switch): four trays of four GPUs,
+#: the fast paths ``MUSESPARK_OPEN_SM103_TEP16_PATHS`` names during bring-up (each path's installer checks its TP16
+#: rank shapes), less ``_DROP_PATHS``. Empty = the built-in forward through this target.
+if _sm103_tep16():
+    TARGET_PATHS[(103, 16)] = _dispatch.TargetPaths(
+        served=_paths_from_env(_SM103_TEP16_PATHS_ENV) - _DROP_PATHS,
+        topology=_dispatch.FOUR_TRAYS_OF_4,
+    )
 
 
 def _arena_check(spec_worker, planned):

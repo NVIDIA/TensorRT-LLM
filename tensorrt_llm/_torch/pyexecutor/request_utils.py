@@ -3,6 +3,7 @@
 
 """Utility functions for request processing."""
 
+import dataclasses
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
@@ -20,6 +21,71 @@ from .pp_req_send_queue import PPRequestSendQueue, pp_req_send_async_enabled
 
 # Type alias for request queue items (to avoid circular import)
 # The actual RequestQueueItem class is defined in executor_request_queue.py
+
+
+class LightDisaggregatedParams:
+    """The disaggregated parameter that admission reads on every rank (light broadcast)."""
+
+    __slots__ = ("schedule_style",)
+
+    def __init__(self, schedule_style):
+        self.schedule_style = schedule_style
+
+
+class LightExecutorRequest:
+    """The fields of a queued executor request that every attention-DP rank reads.
+
+    With the light broadcast (``TLLM_ADP_LIGHT_BROADCAST=1``), every rank but rank 0 holds this view of each
+    waiting request instead of the full executor request. Before placement, the ranks read only these fields
+    of a waiting request:
+
+    - ``priority``: the waiting-queue order;
+    - ``num_input_tokens`` and ``py_scheduling_params``: the per-rank admission check and the attention-DP
+      routers that place by token counts (``DefaultADPRouter``, ``ConversationAwareADPRouter``);
+    - ``py_conversation_params``: the conversation router;
+    - ``request_type`` and ``py_disaggregated_params.schedule_style``: the disaggregated request kind;
+    - ``client_id``: the error responses of a waiting queue drained on a fatal error.
+
+    ``__slots__`` makes any other read fail loudly instead of silently. The prompt token ids and every other
+    field reach only the rank the request is placed on (``RequestBroadcaster.deliver_placed_requests``),
+    before that rank builds its LlmRequest.
+    """
+
+    __slots__ = (
+        "client_id",
+        "priority",
+        "request_type",
+        "num_input_tokens",
+        "py_scheduling_params",
+        "py_conversation_params",
+        "py_disaggregated_params",
+    )
+
+    def __init__(self, request: ExecutorRequest):
+        self.client_id = request.client_id
+        self.priority = request.priority
+        self.request_type = request.request_type
+        self.num_input_tokens = request.num_input_tokens
+        self.py_scheduling_params = getattr(request, "py_scheduling_params", None)
+        # Every request carries the attribute; the full broadcast requires it too.
+        self.py_conversation_params = request.py_conversation_params
+        disaggregated_params = getattr(request, "py_disaggregated_params", None)
+        self.py_disaggregated_params = (
+            None
+            if disaggregated_params is None
+            else LightDisaggregatedParams(disaggregated_params.schedule_style)
+        )
+
+
+def light_request_queue_item(item):
+    """Copy of a RequestQueueItem whose executor request is a LightExecutorRequest.
+
+    Items without an executor request (cancel, control, shutdown, prefix-load completion items) are returned
+    unchanged.
+    """
+    if item.request is None:
+        return item
+    return dataclasses.replace(item, request=LightExecutorRequest(item.request))
 
 
 def get_num_child_requests(request: ExecutorRequest) -> int:
@@ -259,7 +325,7 @@ def partition_context_for_helix(
 
 
 def merge_requests_to_llm_requests(
-    new_requests: List, exclude_last_generation_logits: bool
+    new_requests: List, exclude_last_generation_logits: bool, fast_input_tokens: bool = False
 ) -> List[LlmRequest]:
     """Merge RequestQueueItems to LlmRequests (basic case without CP).
 
@@ -273,7 +339,11 @@ def merge_requests_to_llm_requests(
     req_with_children = []
     for req_item in new_requests:
         req = executor_request_to_llm_request(
-            req_item.id, req_item.request, req_item.child_req_ids, exclude_last_generation_logits
+            req_item.id,
+            req_item.request,
+            req_item.child_req_ids,
+            exclude_last_generation_logits,
+            fast_input_tokens=fast_input_tokens,
         )
         req_with_children.append(req)
         if req.child_requests:
@@ -334,6 +404,7 @@ def merge_requests(
     cp_rank: int,
     cp_size: int,
     exclude_last_generation_logits: bool,
+    fast_input_tokens: bool = False,
 ) -> List[LlmRequest]:
     """Merge RequestQueueItems to LlmRequests based on CP configuration.
 
@@ -367,18 +438,29 @@ def merge_requests(
         else:
             raise NotImplementedError(f"Unsupported cp type {cp_type.name}.")
 
-    return merge_requests_to_llm_requests(new_requests, exclude_last_generation_logits)
+    return merge_requests_to_llm_requests(
+        new_requests, exclude_last_generation_logits, fast_input_tokens=fast_input_tokens
+    )
 
 
 class RequestBroadcaster:
-    """Broadcasts requests across distributed ranks (TP, PP, CP)."""
+    """Broadcasts requests across distributed ranks (TP, PP, CP).
 
-    def __init__(self, dist: Distributed, hang_detector: HangDetector):
+    With ``light_broadcast`` (``TLLM_ADP_LIGHT_BROADCAST=1``: attention DP over MPI, without PP or CP, with a
+    router that places by token counts), rank 0 broadcasts a LightExecutorRequest view of each new request and
+    keeps the full requests; once the router has placed requests, ``deliver_placed_requests`` sends each full
+    request and its Python-only objects only to the rank it is placed on.
+    """
+
+    def __init__(
+        self, dist: Distributed, hang_detector: HangDetector, light_broadcast: bool = False
+    ):
         self.dist = dist
         self.hang_detector = hang_detector
         # Request-payload sends to the next PP rank not yet waited on; at most
         # TRTLLM_PP_REQ_SEND_DEPTH of them (default 1) are in flight.
         self.send_requests_queue = PPRequestSendQueue.from_env(rank=getattr(dist, "rank", None))
+        self.light_broadcast = light_broadcast
 
     def broadcast(self, new_requests: List) -> Tuple[List, Optional[Tuple]]:
         """Broadcast requests and Python objects across ranks."""
@@ -390,6 +472,17 @@ class RequestBroadcaster:
 
         if request_count == 0:
             return [], None
+
+        if self.light_broadcast:
+            # Rank 0 keeps the full requests; the other ranks get light views.
+            if self.dist.rank == 0:
+                self._broadcast_requests(
+                    [light_request_queue_item(item) for item in new_requests], None
+                )
+                return new_requests, None
+            with self.hang_detector.pause():
+                new_requests, _ = self._broadcast_requests(new_requests, None)
+            return new_requests, None
 
         if self.dist.rank == 0:
             py_request_objects = self._collect_py_objects(new_requests)
@@ -406,6 +499,49 @@ class RequestBroadcaster:
                 )
 
         return new_requests, py_request_objects
+
+    def deliver_placed_requests(self, all_ranks_new_requests: Dict[int, List]) -> None:
+        """Put the full executor request on each placed item of its owner rank (light broadcast only).
+
+        Every rank calls this with the same placement (TP rank -> RequestQueueItems, as the attention-DP router
+        returns it). When a request is placed on a rank other than 0, rank 0 scatters to each such rank the full
+        executor requests of its items and their Python-only objects, and that rank attaches them to its items
+        as the full payload broadcast does. A rank that owns no such request receives nothing; when every
+        request stays on rank 0, no rank enters the scatter.
+        """
+        placed = {
+            rank: [item for item in items if item.request is not None]
+            for rank, items in all_ranks_new_requests.items()
+            if rank != 0
+        }
+        if not any(placed.values()):
+            return
+
+        if self.dist.tp_rank == 0:
+            payloads = [None] * self.dist.tp_size
+            for rank, items in placed.items():
+                if items:
+                    payloads[rank] = (
+                        [item.id for item in items],
+                        [item.request for item in items],
+                        self._collect_py_objects(items),
+                    )
+            self.dist.tp_scatter(payloads, root=0)
+            return
+
+        with self.hang_detector.pause():
+            payload = self.dist.tp_scatter(None, root=0)
+        items = placed.get(self.dist.tp_rank, [])
+        request_ids, requests, py_request_objects = payload if payload is not None else ([], [], ())
+        if request_ids != [item.id for item in items]:
+            raise RuntimeError(
+                f"Rank {self.dist.tp_rank}: placed requests {[item.id for item in items]} "
+                f"do not match the delivered requests {request_ids}"
+            )
+        for item, request in zip(items, requests):
+            item.request = request
+        if py_request_objects:
+            attach_py_objects_to_requests(items, py_request_objects)
 
     def _broadcast_request_count(self, request_count: int) -> int:
         """Broadcast rank 0's request count using the same PP route as requests."""

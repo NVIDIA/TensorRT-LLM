@@ -41,6 +41,10 @@ placement and each ``(token, slot)`` pair runs on exactly one rank.
 An expert of block ``b`` that rank ``r`` runs has the local id
 ``((r - b) mod RANKS) * BLOCK + i`` in the stacked tensor; an expert another
 rank runs is given an id in ``[w * BLOCK, EXPERTS)``, outside the window.
+
+The ring size is a parameter (``ranks``, default ``RANKS`` = 8 of 32-expert blocks):
+TP16 / EP16 places 16 ranks of 16-expert blocks over four windows (a 64-expert stack),
+by the same rule.
 """
 
 from __future__ import annotations
@@ -53,9 +57,9 @@ BLOCK = EXPERTS // RANKS
 TOP_K = 8
 
 
-def window_experts(windows: int) -> int:
-    """Local experts of a rank's stacked tensor with ``windows`` ring windows."""
-    return windows * BLOCK
+def window_experts(windows: int, ranks: int = RANKS) -> int:
+    """Local experts of a rank's stacked tensor with ``windows`` ring windows on a ring of ``ranks``."""
+    return windows * (EXPERTS // ranks)
 
 
 def smallest_max(load: Sequence[int], windows: int) -> int:
@@ -130,33 +134,36 @@ def loads_after(load: Sequence[int], moved: Sequence[Sequence[int]]) -> List[int
     ]
 
 
-def place(selected: Sequence[int], rank: int, windows: int) -> Tuple[List[int], List[int]]:
-    """``(local ids, stats)`` of one step's flat selection for ``rank``.
+def place(
+    selected: Sequence[int], rank: int, windows: int, ranks: int = RANKS
+) -> Tuple[List[int], List[int]]:
+    """``(local ids, stats)`` of one step's flat selection for ``rank`` of a ring of ``ranks``.
 
     ``stats`` is the per-rank loads before then after placement, as the
     placement kernels report them.
     """
+    block_size = EXPERTS // ranks
     present = sorted(set(int(v) for v in selected))
-    load = [0] * RANKS
+    load = [0] * ranks
     for expert in present:
-        load[expert // BLOCK] += 1
+        load[expert // block_size] += 1
     _, moved = balance(load, windows)
     runs_on = {}
-    for block in range(RANKS):
-        in_block = sorted((e for e in present if e // BLOCK == block), reverse=True)
+    for block in range(ranks):
+        in_block = sorted((e for e in present if e // block_size == block), reverse=True)
         position = 0
         for d in range(windows - 1, 0, -1):
             for expert in in_block[position : position + moved[block][d]]:
-                runs_on[expert] = (block + d) % RANKS
+                runs_on[expert] = (block + d) % ranks
             position += moved[block][d]
         for expert in in_block[position:]:
             runs_on[expert] = block
-    span = window_experts(windows)
+    span = window_experts(windows, ranks)
     local = []
     for expert in (int(v) for v in selected):
-        block, index = divmod(expert, BLOCK)
+        block, index = divmod(expert, block_size)
         if runs_on[expert] == rank:
-            local.append(((rank - block) % RANKS) * BLOCK + index)
+            local.append(((rank - block) % ranks) * block_size + index)
         else:
             local.append(span + expert % (EXPERTS - span))
     return local, load + loads_after(load, moved)

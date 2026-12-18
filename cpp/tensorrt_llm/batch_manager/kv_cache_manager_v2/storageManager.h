@@ -96,6 +96,22 @@ struct StorageStatistics
 };
 
 // ---------------------------------------------------------------------------
+// GPU physical piece size
+// ---------------------------------------------------------------------------
+
+// Size of one physical piece of a GPU tier with the given quota: 2 MiB, doubled once for every doubling of the quota
+// past 1 GiB, at most 2 MiB << maxExponent. A piece is what another process imports and maps when it reads or writes
+// this memory directly over NVLink: one mapping per piece in every such process, kept while that process runs.
+[[nodiscard]] size_t gpuPhysMemSize(size_t quota, int maxExponent) noexcept;
+
+// The cap's exponent: TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB (read once; a power of two from 2 to 512 MiB, default
+// 32, i.e. exponent 4). A node accepts 2^19 live GPU memory mappings over all of its processes, and past that every new
+// mapping fails with "out of memory" although memory is free (GB300, measured). With 512, a GPU has 512 to 1023 pieces
+// for quotas of 1 GiB to 512 GiB, so every GPU of an 11-12 node rack can map every other GPU's pool. Throws on any
+// other value.
+[[nodiscard]] int gpuPhysMemMaxExponent();
+
+// ---------------------------------------------------------------------------
 // CacheLevelManager — one storage level (GPU/Host/Disk) + its eviction controller.
 // ---------------------------------------------------------------------------
 class CacheLevelManager
@@ -283,6 +299,47 @@ public:
     //! below is counted as a reserve failure and evicts nothing). Returns the slots evicted. Requires the exclusive
     //! API lock.
     SlotCount keepFreeBytes(CacheLevel level, size_t bytes);
+
+    // ---- External pages (DEP-KVCM context L1 store; ExternalPage in page.h) -------------
+    //
+    // GPU slots lent to an owner outside the radix tree and the KvCaches, named by tags this
+    // manager assigns. Callers hold the KvCacheManager's exclusive API lock (the page refcounts
+    // are not atomic). Only a single-level (GPU-only) storage lends slots.
+
+    // Lend `count` slots of the hot pool group of `lc`, HELD. Pages queued below `floor` (and
+    // free slots) are the only room it takes: it lends nothing (empty result) unless all `count`
+    // fit that way, so it never evicts an external page at or above `floor`. `stream` (0: none)
+    // is made to wait for the slots' previous users, so the owner may write them on it.
+    std::vector<uint64_t> borrowExternal(
+        LifeCycleId lc, SlotCount count, Priority priority, Priority floor, CudaStream stream);
+    // DROPPABLE -> HELD (out of the eviction queue). Per tag: still lent (false: revoked or unknown).
+    std::vector<bool> holdExternal(std::vector<uint64_t> const& tags);
+    // HELD -> DROPPABLE at `priority` (in the eviction queue; an allocation may now revoke it).
+    // `stream` (0: none) carries the owner's last use of the slots. Returns how many were HELD.
+    SlotCount unholdExternal(std::vector<uint64_t> const& tags, Priority priority, CudaStream stream);
+    // The slots back to the pool; `stream` (0: none) carries the owner's last use. Returns how
+    // many tags still held a slot.
+    SlotCount releaseExternal(std::vector<uint64_t> const& tags, CudaStream stream);
+    // Tags revoked (evicted to meet an allocation) since the last call; their slots are back.
+    std::vector<uint64_t> takeRevokedExternal();
+    // Slot id per tag; -1 for a tag no longer lent.
+    std::vector<int64_t> externalSlotIds(std::vector<uint64_t> const& tags) const;
+    // Lent slots (HELD or queued).
+    SlotCount numExternalPages() const noexcept;
+    // Pages of the hot pool group of `lc` queued for eviction below `bound`: what borrowExternal with floor
+    // `bound` may evict besides the free slots (its room check), so a lender can say how much it can lend.
+    SlotCount numEvictableBelow(LifeCycleId lc, Priority bound) const;
+    // Every lent slot back (shutdown).
+    void releaseAllExternal();
+    // ~ExternalPage: the eviction list destroyed a lent page (revocation); bumps the slot's generation.
+    void recordRevokedExternal(uint64_t tag, LifeCycleId lc, SlotId slot);
+    // The generation words of the hot pool group of `lc`: one uint64 per slot, in slot-id order, in host memory
+    // this manager owns until destroy(). A word grows whenever its slot stops holding what it held -- a lent slot
+    // revoked or given back, and (releaseSlot) any hot-level slot released: a tree page evicted or dropped, a
+    // request's page freed -- before the slot is handed out again, so a reader that copies a slot on its own
+    // reads the word before and after and keeps the copy only if both equal the value it was told. Created on the
+    // first call (words of a pool group exist from then on): (address, number of slots).
+    std::pair<uintptr_t, int64_t> externalGenerations(LifeCycleId lc);
 
     // Ensure the requested free slots exist at this level (evicting pages as needed).
     void prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& requirements,
@@ -605,6 +662,10 @@ private:
     // All GPU cache levels borrow this allocator. It must outlive mLevels.
     std::unique_ptr<PooledPhysMemAllocator> mGpuPhysMemAllocator;
     TypedVec<CacheLevel, CacheLevelManager> mLevels;
+
+    // External pages (borrowExternal and friends); created on first use.
+    struct ExternalTable;
+    std::unique_ptr<ExternalTable> mExternal;
 
     static constexpr size_t kDefaultPageStagingBytes = 64u << 20u;
     static constexpr size_t kPageStagingDepth = 3;

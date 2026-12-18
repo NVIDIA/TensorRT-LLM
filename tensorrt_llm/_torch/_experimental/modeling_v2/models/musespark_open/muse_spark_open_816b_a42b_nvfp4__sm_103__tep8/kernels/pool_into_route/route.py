@@ -173,7 +173,7 @@ class DirectPoolSite:
                     "(it bypassed the dense_gemms pool dispatcher); its peers poll for that slot"
                 )
             main.wait_stream(side)
-            place, static_from, state = _placement(moe)
+            place, static_from, state = _placement(moe, workspace.world)
             bias = routing.e_score_correction_bias
             _require_aligned(gain=gain, bias=bias)
             early = getattr(moe, "_early_ids_state", None)
@@ -192,7 +192,7 @@ class DirectPoolSite:
                 return_gathered=True,
                 early=early,
             )
-        moe._prologue_record_routing(out, place, state)
+        moe._prologue_record_routing(out, place, state, workspace.world)
         return out.logits, Fp4QuantizedTensor(out.fp4, out.scale, is_sf_swizzled=False)
 
     def _projected_into_slot(self, moe, hidden_states: torch.Tensor, slot: torch.Tensor) -> None:
@@ -306,7 +306,7 @@ class DirectPool:
         keys = set()
         for layer in layers:
             moe = layer.feed_forward
-            place, static_from, _ = _placement(moe)
+            place, static_from, _ = _placement(moe, self.workspace.world)
             enable_pdl = bool(moe._prologue_enable_pdl)
             keys.add(_pdr.variant(place, static_from, enable_pdl, True))
             early = getattr(moe, "_early_ids_state", None)

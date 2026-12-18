@@ -393,3 +393,26 @@ def test_apply_profile_stop_config_reports_cancel_vs_schedule(tmp_path):
     assert executor._apply_profile_stop_config() is False
     assert executor._runtime_profile_pending_stop_iter == 8
     assert 8 in executor.profile_stop_iters
+
+
+def test_the_iteration_line_counts_unstarted_and_parked_context_requests():
+    """The iteration log line's num_unstarted_ctx / num_parked_ctx: unstarted as the late-binding router counts them
+    (first chunks not run yet, and requests parked on a prefix load), parked on their own; a request without a state
+    counts as neither."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.profiling import _unstarted_and_parked
+
+    def req(state, first=True):
+        return SimpleNamespace(state=state, is_first_context_chunk=first)
+
+    active = [
+        req(LlmRequestState.CONTEXT_INIT),
+        req(LlmRequestState.CONTEXT_INIT, first=False),
+        req(LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS),
+        req(LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS),
+        req(LlmRequestState.GENERATION_IN_PROGRESS),
+        SimpleNamespace(),
+    ]
+    assert _unstarted_and_parked(active) == (3, 2)

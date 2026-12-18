@@ -3473,9 +3473,10 @@ if HAS_SCATTER_GEMM:
         m, n, k = _validate_runtime_tensors(a, b, None, out)
         if tactic.split_k != 1 or tactic.mma_m != 64 or tactic.mma_n not in (64, 128):
             raise ValueError(f"wide scatter: split_k 1, 64 x (64 | 128) tiles; got {tactic}")
-        if not 1 <= m <= 256 or n != 8192 or k <= 0 or k % _CTA_K or peer_stride_bytes % 16:
+        top = max(256, DIRECT128_MAX_ROWS)  # hop384: the direct workspace's rows
+        if not 1 <= m <= top or n != 8192 or k <= 0 or k % _CTA_K or peer_stride_bytes % 16:
             raise ValueError(
-                f"wide scatter: 1..256 rows, 8192 columns, K a multiple of {_CTA_K}; got {m} x {n} x {k}"
+                f"wide scatter: 1..{top} rows, 8192 columns, K a multiple of {_CTA_K}; got {m} x {n} x {k}"
             )
         if slots * 8 < m or slots % 8:
             raise ValueError(f"wide scatter: {slots} slots per source do not hold {m} rows")

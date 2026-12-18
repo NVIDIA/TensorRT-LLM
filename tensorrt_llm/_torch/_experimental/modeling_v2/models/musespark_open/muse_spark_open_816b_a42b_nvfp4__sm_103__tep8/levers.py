@@ -64,6 +64,7 @@ import types
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .sm107_defaults import sm103_tep8_f11 as _sm103_tep8_f11
+from .sm107_defaults import sm103_tep16 as _sm103_tep16
 
 #: The draft tokens per step of the one speculative-decoding mode the compositions serve.
 DRAFT_LEN = 7
@@ -527,7 +528,9 @@ def gated(rule: RuleFn) -> RuleFn:
 def f11_tep8(d: "Deployment") -> bool:
     """Whether ``d`` takes the sm107 rules of the F11 compositions: sm107, or sm103 TEP8 under
     ``MUSESPARK_OPEN_SM103_TEP8_F11=1`` (``modeling._SM103_TEP8_F11_TARGET``). Off by default on sm103."""
-    return d.sm == 107 or (d.sm == 103 and d.tp == 8 and _sm103_tep8_f11())
+    return d.sm == 107 or (
+        d.sm == 103 and ((d.tp == 8 and _sm103_tep8_f11()) or (d.tp == 16 and _sm103_tep16()))
+    )
 
 
 def _not_on_sm107(why_off: str, why_on: str) -> RuleFn:
@@ -679,6 +682,12 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             requires=("step_loop_on_execution_stream",),
             conflicts=("lm_head_inbox",),
         ),
+        # Served on sm103 TEP8 under F11 only (``modeling._SM103_TEP8_F11_OPT_IN``). Sampled
+        # drafts (rejection sampling) on the draft head's lattice in one launch, the sm_103__tep
+        # target's walk; against the built-in sharded sampled path they differ only where
+        # exactly tied logits order differently (the built-in tops each shard first), so the
+        # draws come from the same distributions. On only by its knob.
+        "draft_head_sampled": Lever(Kind.FLAGGED, _flagged),
         "half_window_experts": Lever(
             Kind.COMPOSITION,
             _at_most("MAX_BATCH"),

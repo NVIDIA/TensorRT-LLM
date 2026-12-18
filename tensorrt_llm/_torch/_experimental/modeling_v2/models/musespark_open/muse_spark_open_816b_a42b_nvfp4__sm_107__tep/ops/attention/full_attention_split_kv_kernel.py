@@ -1643,7 +1643,10 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
     not the op's build's: it is audited as a kernel that waits before it exits, which the op's
     build is not. ``app_wait=False`` (the loader does not wait for the append) is a negative
     control for the tests only; ``rescale_log2`` other than 4 (the base class's rescale
-    threshold) exists for the tests only too.
+    threshold) exists for the tests only too. ``prefetch`` (default off here; the op's
+    ``FOLD_PREFETCH``) is the base class's pre-wait ring fill: the loader
+    streams the pages below the step's first new page before the dependency wait and waits (then
+    on ``app``) at the first page at or past it; the values are the default build's.
     """
 
     def __init__(
@@ -1653,6 +1656,7 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
         q_scale: float,
         permuted: bool,
         evict_first: bool = True,
+        prefetch: bool = False,
         min_pages: int = 4,
         loader_wait: bool = True,
         app_wait: bool = True,
@@ -1668,7 +1672,7 @@ class FullAttnSplitKvFoldKernel(FullAttnSplitKvKernel):
         # threads' Q norm and the side warps' append read). ``stages``: as the base kernel's.
         super().__init__(
             enable_pdl=enable_pdl,
-            prefetch=False,
+            prefetch=prefetch,
             evict_first=evict_first,
             stages=stages,
             min_pages=min_pages,

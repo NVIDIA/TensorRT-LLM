@@ -274,6 +274,100 @@ rb_tables(const int* sel, const float* wts, int* local_ids, u16* wbf, int* stats
     }
   }
 }
+
+// Lightweight ids-only variant (no meta tables, no s_wc/s_cnt/s_off, early PDL dependent launch):
+// writes balanced local_ids, weights_bf16 and stats for persistent_experts (wide / compact16).
+extern "C" __global__ void __launch_bounds__(NT, 1)
+rb_ids(const int* sel, const float* wts, int* local_ids, u16* wbf, int* stats, int rank, int num_slots, int tile,
+       int tilew, int cost_a, int cost_b) {
+  __shared__ u32 s_word[RANKS];
+  __shared__ int s_load[RANKS];
+  __shared__ int s_x[RANKS];
+  __shared__ int s_tok[EXPERTS];
+  __shared__ int s_wload[RANKS];
+  __shared__ int s_wx[RANKS];
+  __shared__ u32 s_mt[RANKS], s_mc[RANKS];
+  __shared__ int s_sum[4][RANKS];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  if (t < RANKS) s_word[t] = 0u;
+  if (tilew && t < EXPERTS) s_tok[t] = 0;
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const bool v = t < num_slots;
+  const int g = v ? (int)ld_dep(sel + t) : 0;
+  const float w = v ? __uint_as_float(ld_dep(wts + t)) : 0.0f;
+  const int blk = g >> 5, i = g & 31;
+  __syncthreads();
+#pragma unroll
+  for (int b = 0; b < RANKS; ++b) {
+    const u32 m = __reduce_or_sync(FULL, (v && blk == b) ? (1u << i) : 0u);
+    if (lane == 0 && m) atomicOr(&s_word[b], m);
+  }
+  if (tilew && v) atomicAdd(&s_tok[g & (EXPERTS - 1)], 1);
+  __syncthreads();
+  if (t < RANKS) s_load[t] = __popc(s_word[t]);
+  const int tb = warp - 1;
+  int cost = 0;
+  if (tilew && tb >= 0 && tb < RANKS) {
+    const int c = s_tok[tb * BLOCK + lane];
+    cost = c > 0 ? cost_a + cost_b * ((c + tile - 1) / tile - 1) : 0;
+    const int sum = (int)__reduce_add_sync(FULL, (unsigned)cost);
+    if (lane == 0) s_wload[tb] = sum;
+  }
+  __syncthreads();
+  if (t < RANKS) s_x[t] = ring_x(s_load, t);
+  else if (tilew && t >= 32 && t < 32 + RANKS) s_wx[t - 32] = ring_x(s_wload, t - 32);
+  __syncthreads();
+  bool take_t = false;
+  if (tilew) {
+    if (tb >= 0 && tb < RANKS) {
+      int after = cost;
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        const int y = __shfl_down_sync(FULL, after, d);
+        if (lane + d < 32) after += y;
+      }
+      const int before = after - cost, wxb = s_wx[tb];
+      const bool move_t = cost > 0 && before < wxb && 2 * wxb >= before + after;
+      const u32 pres = __ballot_sync(FULL, cost > 0);
+      const bool move_c = cost > 0 && __popc((pres >> lane) >> 1) < s_x[tb];
+      const u32 mt = __ballot_sync(FULL, move_t), mc = __ballot_sync(FULL, move_c);
+      const int stay_t = (int)__reduce_add_sync(FULL, (unsigned)(move_t ? 0 : cost));
+      const int stay_c = (int)__reduce_add_sync(FULL, (unsigned)(move_c ? 0 : cost));
+      if (lane == 0) {
+        s_mt[tb] = mt;
+        s_mc[tb] = mc;
+        s_sum[0][tb] = stay_t;
+        s_sum[1][tb] = s_wload[tb] - stay_t;
+        s_sum[2][tb] = stay_c;
+        s_sum[3][tb] = s_wload[tb] - stay_c;
+      }
+    }
+    __syncthreads();
+    int max_t = 0, max_c = 0;
+#pragma unroll
+    for (int r = 0; r < RANKS; ++r) {
+      max_t = imax(max_t, s_sum[0][r] + s_sum[1][(r + RANKS - 1) % RANKS]);
+      max_c = imax(max_c, s_sum[2][r] + s_sum[3][(r + RANKS - 1) % RANKS]);
+    }
+    take_t = max_t < max_c;
+  }
+  const int bk = blk & (RANKS - 1);
+  const bool moved = tilew ? (((take_t ? s_mt[bk] : s_mc[bk]) >> i) & 1u) != 0u
+                           : __popc((s_word[bk] >> i) >> 1) < s_x[bk];
+  if (t < RANKS) {
+    const int p = (t + RANKS - 1) % RANKS;
+    const int xt = tilew ? __popc(take_t ? s_mt[t] : s_mc[t]) : s_x[t];
+    const int xp = tilew ? __popc(take_t ? s_mt[p] : s_mc[p]) : s_x[p];
+    stats[t] = s_load[t];
+    stats[RANKS + t] = s_load[t] - xt + xp;
+  }
+  const int er = (blk + (moved ? 1 : 0)) % RANKS;
+  const int local = er == rank ? (blk == rank ? i : BLOCK + i) : 2 * BLOCK + g % (EXPERTS - 2 * BLOCK);
+  if (v) {
+    local_ids[t] = local;
+    wbf[t] = bf16_rn(w);
+  }
+}
 """
 
 
@@ -425,6 +519,7 @@ class Kernel:
         with torch.cuda.device(device_index):
             self.module = _chk(cu.cuModuleLoadData(self.cubin))
             self.fn = _chk(cu.cuModuleGetFunction(self.module, b"rb_tables"))
+            self.fn_ids = _chk(cu.cuModuleGetFunction(self.module, b"rb_ids"))
             attr = cu.CUfunction_attribute
             self.regs = int(_chk(cu.cuFuncGetAttribute(attr.CU_FUNC_ATTRIBUTE_NUM_REGS, self.fn)))
             self.local_bytes = int(
@@ -453,6 +548,16 @@ class Kernel:
         vp, ii = ctypes.c_void_p, ctypes.c_int
         types_ = (vp, vp, vp, vp, vp, ii, ii, ii, vp, vp, vp, vp, vp, vp, ii, ii, ii)
         _chk((self.cu.cuLaunchKernelEx(self._config(stream), self.fn, (args, types_), 0)[0], None))
+
+    def launch_ids(self, args: Tuple[int, ...], stream: int) -> None:
+        vp, ii = ctypes.c_void_p, ctypes.c_int
+        types_ = (vp, vp, vp, vp, vp, ii, ii, ii, ii, ii, ii)
+        _chk(
+            (
+                self.cu.cuLaunchKernelEx(self._config(stream), self.fn_ids, (args, types_), 0)[0],
+                None,
+            )
+        )
 
 
 _KERNELS: Dict[int, Kernel] = {}
@@ -526,4 +631,56 @@ def launch(
         int(cost[1]),
     )
     k.launch(args, torch.cuda.current_stream(selected.device).cuda_stream)
+    return True
+
+
+def launch_ids(
+    selected,
+    weights,
+    rank: int,
+    local_ids,
+    weights_bf16,
+    stats,
+    tile: int = 16,
+    tilew: bool = False,
+    cost: Tuple[int, int] = (20, 11),
+) -> bool:
+    """Lightweight ids-only PDL CUDA CTA (``rb_ids``): writes ``local_ids``, ``weights_bf16``, ``stats``
+    and skips all ``meta`` table construction and writes."""
+    import torch
+
+    dev = selected.device.index
+    k = _KERNELS.get(dev)
+    if k is None:
+        if dev in _FAILED or torch.cuda.is_current_stream_capturing():
+            return False
+        try:
+            k = Kernel(dev)
+        except Exception as exc:  # noqa: BLE001 - a build failure keeps the Triton program
+            _FAILED[dev] = f"{type(exc).__name__}: {exc}"
+            return False
+        _KERNELS[dev] = k
+        try:
+            from tensorrt_llm.logger import logger as _logger
+
+            _logger.info(
+                f"[musespark_open] ring_buddy_assign: rb_ids / rb_tables active (one {THREADS}-thread "
+                f"CUDA CTA, PDL; {k.regs} regs, {k.local_bytes} B local)"
+            )
+        except Exception:  # noqa: BLE001 - logging only
+            pass
+    args = (
+        selected.data_ptr(),
+        weights.data_ptr(),
+        local_ids.data_ptr(),
+        weights_bf16.data_ptr(),
+        stats.data_ptr(),
+        int(rank),
+        int(selected.numel()),
+        int(tile),
+        int(bool(tilew)),
+        int(cost[0]),
+        int(cost[1]),
+    )
+    k.launch_ids(args, torch.cuda.current_stream(selected.device).cuda_stream)
     return True

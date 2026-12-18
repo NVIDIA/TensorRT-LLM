@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """The full-attention layer's split merge, folded into the attention norm-gate (PDL launch).
 
-``full_attention_split_kv`` leaves one partial per (row, split): the normalized attention output in FP16
-and its log2-sum-exp. This entry is ``norm_gate``'s ``_attention_norm_gate_pdl_kernel`` -- one
-Triton program per (row, head), the same norm and sigmoid gate statement for statement -- whose
-attention operand is the merge of those partials instead of a BF16 attention output read from
-memory: each program loads its row's log2-sum-exp and O of every keyed split at once, weights
-split ``s`` by ``2^(lse_s - max lse)`` (a split with ``-inf`` gets 0 and its O is not used),
-sums in a fixed reduction order (deterministic), divides, rounds to BF16 (the attention output's
-dtype on the built-in path), and then runs the unchanged norm-gate. ``combine_only`` stores that
-BF16 attention output instead (tests, and anything that wants the merged attention alone).
+``full_attention_split_kv`` leaves one partial per (row, split): the normalized attention output
+(fp32 in its default build; BF16 or FP16 in its test builds) and its log2-sum-exp. This entry is
+``norm_gate``'s ``_attention_norm_gate_pdl_kernel`` -- one Triton program per (row, head), the same
+norm and sigmoid gate statement for statement -- whose attention operand is the merge of those
+partials instead of a BF16 attention output read from memory: each program loads its row's
+log2-sum-exp and O of every keyed split at once (O in its stored dtype, widened to fp32), weights
+split ``s`` by ``2^(lse_s - max lse)`` (a split with ``-inf`` gets 0 and its O is not used), sums in
+a fixed reduction order (deterministic), divides, rounds to BF16 (the attention output's dtype on
+the built-in path), and then runs the unchanged norm-gate. ``combine_only`` stores that BF16
+attention output instead (tests, and anything that wants the merged attention alone).
 
 Which splits are read: given the step's ``seq_lens`` (the same tensor ``full_attention_split_kv`` read),
 the kernel derives the keyed split count ``min(splits, ceil(ceil(L / 32) / MIN_PAGES))`` as
@@ -40,14 +41,21 @@ from .full_attention_split_kv import MIN_PAGES, PAGE
 HEAD_DIM = 64
 #: Query heads of one tep8 rank (the default ``heads``).
 HEADS = 16
-#: Query heads of one rank per tensor-parallel size: what ``heads`` may be.
-RANK_HEADS = {8: HEADS, 4: 2 * HEADS}
+#: Query heads of one rank per tensor-parallel size: what ``heads`` may be (TP16: 8, whose
+#: partials are the halves build's, two splits per CTA).
+RANK_HEADS = {8: HEADS, 4: 2 * HEADS, 16: HEADS // 2}
 #: Rows of a decode step: one request's last token and 7 drafts.
 MAX_ROWS = 8
 #: Sequences one call merges (``requests``): ``full_attention_split_kv_multi``'s partials.
 MAX_REQUESTS = 4
 #: Largest number of splits the kernel reads.
 MAX_SPLITS = 512
+#: Partial O dtypes the kernel reads: ``full_attention_split_kv``'s fp32 (its default build) and
+#: the BF16 / FP16 of its test and bench builds; the merge is fp32 for all.
+PARTIAL_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+#: Warps per program: 8 for fp32 partials over more than 256 splits (the TP16 build's 304: its
+#: 512-wide fp32 tile takes 4.50 us per call at 4 warps, 3.24 at 8), else 4.
+WIDE_FP32_WARPS = 8
 
 EXIT, AFTER_WAIT, ENTRY = 0, 1, 2
 TRIGGERS = {"exit": EXIT, "after_wait": AFTER_WAIT, "entry": ENTRY}
@@ -178,7 +186,7 @@ def _launch(
         KEYED_BY_LENGTH=seq_lens is not None,
         PAGE=PAGE,
         MIN_PAGES=MIN_PAGES,
-        num_warps=4,
+        num_warps=WIDE_FP32_WARPS if part_o.dtype == torch.float32 and splits > 256 else 4,
         launch_pdl=True,
         # Passed only for several sequences: one sequence launches the kernel without them.
         **({"REQS": requests, "ROWS_PER_REQ": rows // requests} if requests > 1 else {}),
@@ -194,7 +202,7 @@ def _checks(part_o, part_lse, rows, gate, trigger, out, seq_lens=None, heads=HEA
         or not 1 <= requests <= MAX_REQUESTS
         or rows % max(requests, 1) != 0
         or (requests > 1 and (seq_lens is None or splits <= requests))
-        or part_o.dtype != torch.float16
+        or part_o.dtype not in PARTIAL_DTYPES
         or part_o.dim() != 3
         or part_o.shape[0] < (rows * heads if requests == 1 else requests * MAX_ROWS * heads)
         or part_o.shape[2] != HEAD_DIM
@@ -233,7 +241,7 @@ def _checks(part_o, part_lse, rows, gate, trigger, out, seq_lens=None, heads=HEA
             f"combine_norm_gate takes H query heads in {sorted(RANK_HEADS.values())}, 1.."
             f"{MAX_REQUESTS} requests (more than one: with seq_lens, more splits than requests, "
             f"partials of [requests * {MAX_ROWS} * H, ...]), contiguous "
-            f"partials FP16 [>= rows * H, splits, "
+            f"partials fp32 / BF16 / FP16 [>= rows * H, splits, "
             f"{HEAD_DIM}] and fp32 [same, splits] (1..{MAX_SPLITS} splits), 1..{MAX_ROWS} rows, "
             f"a BF16 gate [rows, H * {HEAD_DIM}] or [rows, H, {HEAD_DIM}] with unit "
             f"last stride, a trigger of {sorted(TRIGGERS)} and optional int32 seq_lens on the "
@@ -249,7 +257,8 @@ class CombineNormGate(OpWrapper):
     """``bf16(rmsnorm(merge(partials)))`` times ``bf16(sigmoid(gate))`` per (row, head), PDL.
 
     ``heads`` (H) is the rank's query heads: 16 at tep8 (the default), 32 at tep4.
-    ``part_o`` ``[>= rows * H, splits, 64]`` FP16 and ``part_lse`` ``[same, splits]`` fp32
+    ``part_o`` ``[>= rows * H, splits, 64]`` (fp32 from ``full_attention_split_kv``'s default
+    build, BF16 / FP16 from its test builds) and ``part_lse`` ``[same, splits]`` fp32
     are ``full_attention_split_kv``'s partials (row = token * H + query head); ``gate`` is the gate
     ``[rows, H * 64]`` or ``[rows, H, 64]`` BF16 with unit last stride. Returns a fresh
     contiguous ``[rows, H * 64]`` BF16 tensor. ``trigger`` names when the dependent may launch;

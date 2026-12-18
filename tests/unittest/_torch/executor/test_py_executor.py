@@ -1810,6 +1810,11 @@ def _make_adp_request(
 
 
 class _StubADPExecutor:
+    # The tests call PyExecutor's ADP methods unbound on this stub; the helpers those methods call on self are the
+    # real ones (split out of _finalize_adp_dummy_allocation and _revert_gen_alloc unchanged).
+    _roll_back_adp_dummy = PyExecutor._roll_back_adp_dummy
+    _revert_gen_alloc_of = PyExecutor._revert_gen_alloc_of
+
     def __init__(
         self,
         *,
@@ -1829,6 +1834,7 @@ class _StubADPExecutor:
         self.enable_attention_dp = enable_attention_dp
         self.kv_cache_transceiver = kv_cache_transceiver
         self.is_warmup = is_warmup
+        self._always_step = False
         self.benchmark_req_queues_size = benchmark_req_queues_size
         self._benchmark_fill_phase_active = False
         self.num_fetch_requests = 0

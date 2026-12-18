@@ -560,24 +560,40 @@ class CaptureCarry:
             else:
                 self._recv([hidden_states, precomputed_attn_input, *received])
         with staging.own_taps(spec_metadata, self.route, self.stage), self._taps(spec_metadata):
-            for index in range(first, end):
-                next_norm = (
-                    core.layers[index + 1].pre_qkv_proj_norm
-                    if index + 1 < len(core.layers)
-                    else None
-                )
-                result = core.layers[index](
-                    position_ids=position_ids,
-                    hidden_states=hidden_states,
-                    attn_metadata=attn_metadata,
-                    precomputed_attn_input=precomputed_attn_input,
-                    next_layer_norm=next_norm,
+            if getattr(core, "_pp_extra_ffn", ()) or getattr(core, "_pp_dropped_ffn", ()):
+                # An overlapped stage boundary (``layer_halves``): the same layer calls, with
+                # the boundary layer's feed-forward half on the next stage.
+                from ... import layer_halves as _layer_halves
+
+                hidden_states, precomputed_attn_input = _layer_halves.run_layers(
+                    core,
+                    first,
+                    end,
+                    hidden_states,
+                    precomputed_attn_input,
+                    position_ids,
+                    attn_metadata,
                     **kwargs,
                 )
-                if next_norm is None:
-                    hidden_states = result
-                else:
-                    hidden_states, precomputed_attn_input = result
+            else:
+                for index in range(first, end):
+                    next_norm = (
+                        core.layers[index + 1].pre_qkv_proj_norm
+                        if index + 1 < len(core.layers)
+                        else None
+                    )
+                    result = core.layers[index](
+                        position_ids=position_ids,
+                        hidden_states=hidden_states,
+                        attn_metadata=attn_metadata,
+                        precomputed_attn_input=precomputed_attn_input,
+                        next_layer_norm=next_norm,
+                        **kwargs,
+                    )
+                    if next_norm is None:
+                        hidden_states = result
+                    else:
+                        hidden_states, precomputed_attn_input = result
         if not self.last:
             own = [staging.group(self.stage.own)] if self.stage.taps else []
             if window:

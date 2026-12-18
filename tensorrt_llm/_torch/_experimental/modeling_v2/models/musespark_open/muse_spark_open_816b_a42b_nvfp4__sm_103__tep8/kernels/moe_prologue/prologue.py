@@ -28,7 +28,8 @@ experts' placement, which this module fills for the logits tensor the fused op r
 On a layer that ``three_window_placement`` gave three ring windows the placement is the
 three-window one (``PLACE_BALANCE3``) and is recorded with its 96-expert window; on a
 layer ``half_window_experts`` gave the half window (TP4) it is ``PLACE_HALF``, recorded
-with its 96-expert window likewise.
+with its 96-expert window likewise; at TP16, where ``three_window_placement`` stacks four
+ring windows, it is ``PLACE_BALANCE4``, recorded with its 64-expert window.
 
 Values. The logits, the selected ids, the routing weights, the placement and
 the quantized expert input are the built-in path's bit for bit (the ops' tests
@@ -111,6 +112,8 @@ def _placement(moe, world: Optional[int] = None):
         return _route.PLACE_NONE, local, None
     if state.balance and getattr(state, "windows", 2) == 3:
         return _route.PLACE_BALANCE3, local, state
+    if state.balance and getattr(state, "windows", 2) == 4:
+        return _route.PLACE_BALANCE4, local, state
     if getattr(state, "half", False):
         return _route.PLACE_HALF, local, state
     if state.balance:
@@ -324,16 +327,21 @@ class MuseSparkOpenTepPrologueMoE(MuseSparkOpenTepGatherMoE):
         self._prologue_record_routing(out, _route.PLACE_NONE, None, world)
         return out.logits, Fp4QuantizedTensor(out.fp4, out.scale, is_sf_swizzled=False)
 
-    def _prologue_record_routing(self, out, place: int, state, world: int = 8) -> None:
+    def _prologue_record_routing(self, out, place: int, state, world: Optional[int] = None) -> None:
         """What the experts and the finalize read, keyed on the logits object: the
-        routing memo, and the replicated experts' placement."""
+        routing memo, and the replicated experts' placement.
+
+        ``world`` is the TP size; by default the prologue inbox's (TP8 without one).
+        """
+        if world is None:
+            world = getattr(getattr(self, "_prologue_inbox", None), "world", 8)
         routing = self.experts.routing_method
         version = _version_or_none(out.logits)
         routing._routing_memo = (out.logits, version, out.selected, out.weights)
         if state is not None:
             state.placement = (out.logits, version, out.local_ids, out.weights_bf16, out.stats)
-            if place == _route.PLACE_BALANCE3:
-                state.placement += (3 * _route.local_experts(world),)
+            if place in (_route.PLACE_BALANCE3, _route.PLACE_BALANCE4):
+                state.placement += (_route.ring_windows_of(place) * _route.local_experts(world),)
             elif place == _route.PLACE_HALF:
                 state.placement += (_route.HALF_SPAN,)
             state.last_stats = out.stats
@@ -420,7 +428,7 @@ def install(model: MuseSparkOpenModel) -> int:
     """Re-class every layer's projection-gather MoE as the prologue MoE; build its inbox.
 
     The inbox rows carry the pool slice and the logit block: 512 words at TP8,
-    1024 at TP4 (``pool_gather_route.row_words``).
+    1024 at TP4, 256 at TP16 (``pool_gather_route.row_words``).
 
     Returns the number of layers installed: 0, on every rank alike, when the
     pool site is not fused (``projection_gathers.fusable_sites`` agrees on that

@@ -61,7 +61,7 @@ from tensorrt_llm.llmapi.llm import LLM, RequestOutput
 from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
-from tensorrt_llm.logger import logger
+from tensorrt_llm.logger import logger, nonblocking_logs, route_uvicorn_logs
 from tensorrt_llm.media.encoding import image_to_bytes
 from tensorrt_llm.media.tensor_payload import is_tensor_format
 from tensorrt_llm.metrics.collector import MetricsCollector
@@ -1026,7 +1026,21 @@ class OpenAIServer(_VideoRoutesMixin):
                                 subagent_affinity_id=validate_subagent_affinity(
                                     auth_key, request, server_role, headers),
                                 prefix_source=validate_prefix_source(
-                                    auth_key, request, server_role, headers))
+                                    auth_key, request, server_role, headers),
+                                kv_l1_hint=self._kv_l1_hint(request))
+
+    @staticmethod
+    def _kv_l1_hint(request) -> Optional[dict]:
+        """The orchestrator's cross-worker donor hint of a context-only request.
+
+        TRTLLM_KV_L1_GLOBAL; None for any other request. The executor validates
+        it again.
+        """
+        params = getattr(request, "disaggregated_params", None)
+        if params is None or params.request_type != "context_only":
+            return None
+        hint = getattr(params, "kv_l1_hint", None)
+        return hint if isinstance(hint, dict) else None
 
     def _has_cache_transceiver_config(self) -> bool:
         cache_transceiver_config = getattr(
@@ -2998,6 +3012,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 else:
                     tokens_prompt = prompt
 
+                kv_l1_hint = self._kv_l1_hint(request)
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,
                     sampling_params=sampling_params,
@@ -3006,6 +3021,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     lora_request=request.lora_request,
                     disaggregated_params=disaggregated_params,
                     conversation_params=conversation_params,
+                    scheduling_params=None if kv_l1_hint is None else
+                    SchedulingParams(kv_l1_hint=kv_l1_hint),
                     trace_headers=trace_headers,
                     priority=request.priority if request.priority is not None
                     else DEFAULT_REQUEST_PRIORITY)
@@ -3566,7 +3583,14 @@ class OpenAIServer(_VideoRoutesMixin):
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
-        content = {"disaggregated_params": self.generator.disaggregated_params}
+        # A copy: the generator caches the dict it returns.
+        disaggregated_params = dict(self.generator.disaggregated_params or {})
+        # TRTLLM_KV_L1_GLOBAL: every attention-DP rank's side-channel endpoint,
+        # for the orchestrator's donor hints; not a disaggregated param.
+        kv_l1_endpoints = disaggregated_params.pop("kv_l1_endpoints", None)
+        content = {"disaggregated_params": disaggregated_params}
+        if kv_l1_endpoints:
+            content["kv_l1_endpoints"] = kv_l1_endpoints
         args = getattr(self.generator, "args", None)
         if args is not None:
             if args.max_batch_size is not None:
@@ -3959,11 +3983,16 @@ class OpenAIServer(_VideoRoutesMixin):
         self.binding_addr = f"http://{host}:{port}"
         self.host = host
         self.port = port
+        # With non-blocking TRT-LLM logging, uvicorn's access line (one per request, on the event loop) goes through
+        # the TRT-LLM logger's handlers instead of a synchronous stdout write (route_uvicorn_logs).
+        log_kwargs = {"log_config": None} if nonblocking_logs() else {}
         config = uvicorn.Config(self.app,
                                 host=host,
                                 port=port,
                                 log_level="info",
-                                timeout_keep_alive=TIMEOUT_KEEP_ALIVE)
+                                timeout_keep_alive=TIMEOUT_KEEP_ALIVE,
+                                **log_kwargs)
+        route_uvicorn_logs()
         if os.getenv(_KEEP_ALIVE_ENV):
             logger.info(f"HTTP keep-alive timeout: {TIMEOUT_KEEP_ALIVE}s "
                         f"({_KEEP_ALIVE_ENV})")

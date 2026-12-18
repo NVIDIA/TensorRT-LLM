@@ -70,8 +70,18 @@ pre-routed call over the 96 local experts above it. Every call of the other laye
 keeps the owner-only window over the own block.
 
 Ring sizes (``ring_size``): tep8 (8 ranks, 32-expert blocks, the description
-above) and tep4 (4 ranks on one tray, 64-expert blocks, ``ring_buddy_assign``
-with ``ranks=4``). Any other mapping keeps the built-in path on every layer.
+above), tep4 (4 ranks on one tray, 64-expert blocks, ``ring_buddy_assign``
+with ``ranks=4``) and tep16 (16 ranks over four trays, 16-expert blocks,
+``ranks=16``). Any other mapping keeps the built-in path on every layer.
+
+tep16 (``windows=4``, the ``three_window_placement`` analogue there): every NVFP4 layer
+the persistent kernel serves stacks four ring windows ``[own | b-1 | b-2 | b-3]`` (64
+local experts, the persistent kernel's 64-expert build), placed by the prologue's
+routed pool kernel (``ring_windows.place`` with four windows, ``PLACE_BALANCE4``) on
+the decode steps of at most 8 rows; every other call places two windows over the
+stack's first 32 experts (``ring_buddy_assign`` with ``ranks=16``). The BF16 layers
+keep two windows. ``windows=3`` is the same at tep16 with a 48-expert stack, which no
+persistent build serves: refused there.
 
 ``windows=1`` is the owner-only window: no replication, the "stack" is the
 rank's own parameters themselves (nothing is allocated or gathered), and the
@@ -89,6 +99,7 @@ call stays TRTLLM-gen's.
 
 from __future__ import annotations
 
+import functools
 import types
 from typing import Dict, List, Optional
 
@@ -148,6 +159,14 @@ if _TEP8_PREROUTED_MAX_ROWS not in (64, 128):
         f"MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS={_TEP8_PREROUTED_MAX_ROWS}: 64 or 128"
     )
 _TEP8_PREROUTED_ROWS = range(9, _TEP8_PREROUTED_MAX_ROWS + 1)
+#: ``MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS=1``: a cached stock tactic at another tile than the tables' is treated as a
+#: cache miss (the default config at the tables' tile) instead of sending the call back to the stock call and its
+#: routing kernel, as the sm107 target does. GB300's autotuner cache holds 16- / 32-token tiles at 9..64 rows, so
+#: without it no call is prerouted. Unset: unchanged.
+_TEP8_PREROUTED_TILE_MISS = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS", "") == "1"
+#: Windows other than the two-window stack whose calls also run prerouted: ``online_replicas`` adds its
+#: ``32 + R`` window when it installs (opt-in); empty otherwise.
+_EXTRA_PREROUTED_WINDOWS: set = set()
 
 
 #: ``MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS=<129..256>`` (default unset = off; the wide balance
@@ -159,11 +178,43 @@ _TEP8_WIDE_BALANCE_ROWS = int(_sm107_env("MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS"
 if _TEP8_WIDE_BALANCE_ROWS and not 129 <= _TEP8_WIDE_BALANCE_ROWS <= 256:
     raise ValueError(f"MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS={_TEP8_WIDE_BALANCE_ROWS}: 129..256")
 
+#: ``MUSESPARK_OPEN_TEP8_ROUTE_TAIL`` (default unset = off; ``ops/moe/route_tail``, imported only when set): the
+#: NVFP4 layers' balanced two-window decode calls take a shorter chain from the router logits to FC1, bit for bit.
+#: ``wide`` (129..256 rows, with ``MUSESPARK_OPEN_TEP8_WIDE_BALANCE_ROWS``): the router GEMM hook
+#: (``kernels/router_gemm/router.py``) routes and places the call and writes its prerouted tables at the stock expert
+#: call's tile, so the expert call runs prerouted (no runner routing kernel). ``narrow`` (97..128 rows): a call the
+#: routing memo does not hold (no router-push step A) is routed by a PDL launch of ``_full_routing_kernel``'s body.
+#: ``push128`` is read by ``ops/moe/router_push``. ``1`` = narrow,wide, or a comma list.
+_ROUTE_TAIL_ENV = "MUSESPARK_OPEN_TEP8_ROUTE_TAIL"
+#: ``wide_cuda``: one control block per installed layer (``ops/moe/route_tail_cuda``)
+_ROUTE_TAIL_SLOTS: List[int] = []
+_route_tail = None
+if (_sm107_env(_ROUTE_TAIL_ENV, "") or "").strip().lower() not in ("", "0", "off"):
+    from ...ops.moe import route_tail as _route_tail
+
 
 def _prerouted_tile(rows: int) -> int:
     """The token tile of the prerouted tables of a ``rows``-row two-window call: 8 up to 64 rows, 16 above
     (the fallback tile of the 64-expert window at 65..128 rows)."""
     return _PREROUTED_TILE if rows <= 64 else 2 * _PREROUTED_TILE
+
+
+#: ``MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE=1``: the tables of a prerouted call are written for the token tile of the
+#: stock call's tactic (the autotuner's cached choice, learned at the row count's first eager call), so the call is
+#: prerouted at the stock tactic. GB300's caches hold 16- / 32-token tiles at 9..64 rows and 64 at 65..128, so the
+#: ``_prerouted_tile`` tables never match. Tile placement still costs ``_prerouted_tile`` tiles (``cost_tile``): the
+#: placement and every expert row are unchanged. Unset: unchanged. ``..._TILE_MISS=1`` takes precedence (its tactic is
+#: the 8-token default config).
+_STOCK_TILE = _sm107_env("MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE", "") == "1"
+#: ``(device index, rows) -> token tile`` of the stock call, learned by ``_tep8_prerouted_call``.
+_stock_tiles: Dict[tuple, int] = {}
+
+
+def _meta_tile(device_index: int, rows: int) -> int:
+    """The token tile of the tables ``ring_buddy_assign`` writes for a ``rows``-row two-window call."""
+    if _STOCK_TILE and rows in _TEP8_PREROUTED_ROWS:
+        return _stock_tiles.get((device_index, rows), _prerouted_tile(rows))
+    return _prerouted_tile(rows)
 
 
 def _stock_tactic(
@@ -177,10 +228,12 @@ def _stock_tactic(
     routing_method_type,
     act_type,
     tune_max_num_tokens,
+    any_tile: bool = False,
 ):
     """The ``(tile_n, config)`` the stock ``fp4_block_scale_moe_runner`` call runs on these inputs: the
     autotuner's cached choice, looked up as that op looks it up, else (cache miss) the op's fallback, the
-    runner's default config. None while tuning, or when that is not an 8-token tile."""
+    runner's default config. None while tuning, or when that fallback's tile is not ``_prerouted_tile``'s
+    (``any_tile``: whatever its tile, the route-tail tables are written for it)."""
     from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
         FP4BlockScaleMoERunner,
@@ -254,14 +307,20 @@ def _stock_tactic(
         ids,
     ]
     _, tactic = tuner.choose_one("trtllm::fp4_block_scale_moe_runner", [runner], config, inputs)
-    if tactic is None or isinstance(tactic, int) or -1 in tuple(tactic):
+    rows = x.fp4_tensor.shape[0]
+    missed = tactic is None or isinstance(tactic, int) or -1 in tuple(tactic)
+    cached_tile = None if missed else int(tactic[0])
+    if missed or (_TEP8_PREROUTED_TILE_MISS and cached_tile != _prerouted_tile(rows)):
         # No tuned entry (e.g. an engine whose autotuner never sees these stacked shapes): the op then
         # runs its fallback, the runner's default config at tile nextPowerOfTwo(rows * top_k / window),
         # clamped to its smallest tile (8).
-        rows = x.fp4_tensor.shape[0]
         avg = -(-rows * TOP_K // window)
         tile = max(8, 1 << max(avg - 1, 0).bit_length())
-        if tile != _prerouted_tile(rows):
+        if (
+            tile != _prerouted_tile(rows)
+            and not any_tile
+            and window not in _EXTRA_PREROUTED_WINDOWS
+        ):
             return None
         hidden = 2 * x.fp4_tensor.shape[1]
         ext = _prerouted_ext("moe3")
@@ -271,6 +330,13 @@ def _stock_tactic(
             tile,
             int(ext.default_config(tile, TOP_K, hidden, intermediate, window, rows, act_type)),
         )
+        if cached_tile is not None:
+            logger.info_once(
+                f"[musespark_open] tep8 prerouted experts: the {window}-expert stacked-window tactic cached at "
+                f"tile {cached_tile} is not used; FC1 / FC2 run the default config at tile {tile} "
+                "(MUSESPARK_OPEN_TEP8_PREROUTED_TILE_MISS=1)",
+                key=f"musespark_open.tep8_prerouted.cached_tile_{window}_{cached_tile}_{tile}",
+            )
     else:
         tactic = (int(tactic[0]), int(tactic[1]))
     _prerouted_state[("tactic", key)] = tactic
@@ -293,11 +359,17 @@ def _tep8_prerouted_call(
 ):
     """FC1 / FC2 of a two-window call on ``ring_buddy_assign``'s tables, or None (the stock call)."""
     rows = x.fp4_tensor.shape[0]
+    # route-tail wide calls (129..256 rows) carry tables at the stock tactic's tile (``_route_tail_tile``)
+    wide = _route_tail is not None and _route_tail.wide_takes(rows)
     if (
-        rows not in _TEP8_PREROUTED_ROWS
+        (rows not in _TEP8_PREROUTED_ROWS and not wide)
         or meta.get("rows") != rows
-        or window != 2 * BLOCK
-        or meta.get("tile") != _prerouted_tile(rows)
+        or (window != 2 * BLOCK and window not in _EXTRA_PREROUTED_WINDOWS)
+        or (
+            window == 2 * BLOCK
+            and meta.get("tile") != _meta_tile(x.fp4_tensor.device.index, rows)
+            and not wide
+        )
     ):
         return None
     if tactic is None:
@@ -312,8 +384,18 @@ def _tep8_prerouted_call(
             routing_method_type,
             act_type,
             tune_max_num_tokens,
+            any_tile=wide,
         )
     if tactic is None or tactic[0] != meta.get("tile"):
+        if _STOCK_TILE and tactic is not None and tactic[0] in (8, 16, 32, 64):
+            key = (x.fp4_tensor.device.index, rows)
+            if key not in _stock_tiles:
+                logger.info_once(
+                    f"[musespark_open] tep8 prerouted experts: {rows}-row calls write {tactic[0]}-token tables "
+                    "(the stock tactic's tile) from the next call (MUSESPARK_OPEN_TEP8_PREROUTED_STOCK_TILE=1)",
+                    key=f"musespark_open.prerouted_stock_tile_{rows}",
+                )
+            _stock_tiles[key] = tactic[0]
         return None
     ext = _prerouted_ext("moe3")
     if ext is None:
@@ -321,7 +403,10 @@ def _tep8_prerouted_call(
     device = x.fp4_tensor.device
     dummy = _prerouted_state.get(("tep8_indexes", device))
     if dummy is None:
-        dummy = torch.zeros(_TEP8_PREROUTED_ROWS[-1] * TOP_K, dtype=torch.int32, device=device)
+        most = _TEP8_PREROUTED_ROWS[-1]
+        if _route_tail is not None and _route_tail.wide_enabled():
+            most = max(most, _route_tail.WIDE_ROWS[-1])
+        dummy = torch.zeros(most * TOP_K, dtype=torch.int32, device=device)
         _prerouted_state[("tep8_indexes", device)] = dummy
     return ext.moe(
         x.fp4_tensor,
@@ -407,13 +492,28 @@ def expert_format(moe) -> Optional[str]:
 
 
 def ring_size(mapping) -> Optional[int]:
-    """The expert-parallel ring ``mapping`` gives this feature: 8 ranks (tep8), 4 (tep4), else None."""
+    """The expert-parallel ring ``mapping`` gives this feature: 8 ranks (tep8), 4 (tep4), 16 (tep16), else None."""
     tp = getattr(mapping, "tp_size", None)
     if tp == 8:
         return 8
     elif tp == 4:
         return 4
+    elif tp == 16:
+        return 16
     return None
+
+
+#: The ring windows ``three_window_placement`` stacks per ring size: three at tep8 (96 experts), four at
+#: tep16 (64 experts: the persistent kernel's 64-expert build). tep4 has none (it does not fit).
+MULTI_WINDOWS = {8: 3, 16: 4}
+
+
+_WINDOW_WORDS = {3: "three", 4: "four"}
+
+
+def multi_windows(mapping) -> Optional[int]:
+    """The windows ``three_window_placement`` installs on ``mapping``'s ring (``MULTI_WINDOWS``), or None."""
+    return MULTI_WINDOWS.get(ring_size(mapping))
 
 
 def eligible(moe, mapping: Mapping) -> Optional[str]:
@@ -426,7 +526,7 @@ def eligible(moe, mapping: Mapping) -> Optional[str]:
         return "the experts are neither the native NVFP4 nor the FlashInfer BF16 TRTLLM-gen leaf"
     ranks = ring_size(mapping)
     if ranks is None or mapping.moe_ep_size != ranks or mapping.moe_tp_size != 1:
-        return "the mapping is neither tp8/ep8 nor tp4/ep4"
+        return "the mapping is neither tp8/ep8, tp4/ep4 nor tp16/ep16"
     if mapping.moe_ep_rank != mapping.tp_rank:
         return "the expert-parallel rank differs from the tensor-parallel rank"
     block = block_of(ranks)
@@ -454,7 +554,7 @@ def _predecessor_block(local: torch.Tensor, mapping: Mapping) -> torch.Tensor:
 
 
 def _window_block(local: torch.Tensor, mapping: Mapping, back: int) -> torch.Tensor:
-    """The block of stack window ``back``: the predecessor's, or (three windows) the one before it."""
+    """The block of stack window ``back``: the predecessor's, or (three or four windows) one before it."""
     if back == 1:
         return _predecessor_block(local, mapping)
     return _ring_block(local, mapping, back)
@@ -495,10 +595,10 @@ class _State:
         # The ring (8 ranks of 32-expert blocks, or 4 of 64) and its block size.
         self.ranks = ranks
         self.block = block_of(ranks)
-        # Ring windows the stacks hold (1: the owner-only window, 2, or 3 with
-        # three_window_placement). The stacked call reads the stack prefix of the
-        # placement's window: one or two blocks (``default_window``), or the whole
-        # stack for the routed kernel's three-window placement.
+        # Ring windows the stacks hold (1: the owner-only window, 2, or 3 (tep8) / 4
+        # (tep16) with three_window_placement). The stacked call reads the stack prefix
+        # of the placement's window: one or two blocks (``default_window``), or the whole
+        # stack for the routed kernel's multi-window placement.
         self.windows = windows
         self.default_window = min(windows, 2) * self.block
         self.by_window = {
@@ -627,13 +727,177 @@ def _refresh(moe, state: _State, mapping: Mapping) -> None:
     state.placement = None
 
 
+def _route_tail_layer(state: _State) -> bool:
+    """Whether the layer's placement is the balanced tep8 two-window one the route-tail kernels reproduce."""
+    return (
+        state.active
+        and state.kind == "nvfp4"
+        and not state.half
+        and state.block == 32
+        and state.ranks == 8
+        and state.windows >= 2
+        and state.balance
+        and state.static_from == state.block
+        and _TEP8_PREROUTED
+        and _prerouted.available()
+    )
+
+
+def _route_tail_routing(routing, rows: int) -> bool:
+    """``route_tail.routing_eligible`` (the built-in routing method's own conditions)."""
+    return _route_tail.routing_eligible(routing, rows)
+
+
+def _route_tail_logged(kind: str, rows: int, state: _State) -> None:
+    key = ("route_tail_logged", kind, rows)
+    if key in _prerouted_state:
+        return
+    _prerouted_state[key] = True
+    logger.info(
+        f"[musespark_open] route tail ({_ROUTE_TAIL_ENV}): a {rows}-row decode call runs the {kind} kernel "
+        f"(rank {state.rank}; routing, placement and prerouted tables in one kernel; logged once per row count)"
+    )
+
+
+def _route_tail_route(routing, state: _State, router_logits: torch.Tensor):
+    """``narrow``: ``(selected, weights)`` of a 97..128-row call the routing memo does not hold, from
+    ``route_tail.route`` (``_full_routing_kernel``'s body as a PDL dependent of the logits' producer, releasing the
+    placement kernel at once), memoized as ``routing.apply`` memoizes it; None: the built-in ``apply``."""
+    rows = router_logits.shape[0] if router_logits.ndim == 2 else 0
+    if (
+        not _route_tail.narrow_takes(rows)
+        or rows > state.max_rows
+        or rows not in _TEP8_PREROUTED_ROWS
+        or not _route_tail_layer(state)
+        or state.current(router_logits) is not None
+        or not router_logits.is_cuda
+        or router_logits.dtype != torch.float32
+        or not router_logits.is_contiguous()
+        or router_logits.shape[1] != EXPERTS
+        or torch.compiler.is_compiling()
+        or not _route_tail_routing(routing, rows)
+    ):
+        return None
+    version = _version(router_logits)
+    memo = routing._routing_memo
+    if memo is not None and memo[0] is router_logits and memo[1] == version:
+        # the router push's step A routed this call
+        return None
+    selected, weights = _route_tail.route(
+        router_logits, routing.e_score_correction_bias, float(routing.renorm_eps), False, pdl=True
+    )
+    routing._routing_memo = (router_logits, version, selected, weights)
+    _route_tail_logged("narrow", rows, state)
+    return selected, weights
+
+
+def _route_tail_tile(moe, stacks, window: int, rows: int) -> Optional[int]:
+    """The tile of the stock expert call's tactic for a ``rows``-row call over ``window`` local experts
+    (``_stock_tactic`` on stand-in tensors of the call's shapes: only the shapes key the lookup), or None while
+    tuning. The same rule for every placement mode (``route_tail.Placement.tile``)."""
+    backend = _backend(moe)
+    w1 = stacks["w3_w1_weight"]
+    x = types.SimpleNamespace(
+        fp4_tensor=torch.empty((rows, w1.shape[-1]), dtype=torch.uint8, device=w1.device)
+    )
+    x_sf = torch.empty(rows * w1.shape[-1] * 2 // 16, dtype=torch.float8_e4m3fn, device=w1.device)
+    ids = torch.empty((rows, TOP_K), dtype=torch.int32, device=w1.device)
+    wbf = torch.empty((rows, TOP_K), dtype=torch.bfloat16, device=w1.device)
+    tactic = _stock_tactic(
+        x,
+        x_sf,
+        stacks,
+        ids,
+        wbf,
+        backend.w3_w1_weight.shape[-2] // 2,
+        window,
+        moe.experts.routing_method.routing_method_type,
+        _act_type(backend),
+        backend.max_num_tokens,
+        any_tile=True,
+    )
+    return None if tactic is None else int(tactic[0])
+
+
+class _RingPlacement:
+    """``route_tail.Placement`` of a ring-buddy layer: owner or successor, window 64 (``ring_buddy_assign``)."""
+
+    kind = "ring"
+
+    def __init__(self, moe, state: _State):
+        self.moe = moe
+        self.state = state
+        self.window = state.default_window
+        self.rank = state.rank
+        self._tiles: Dict[int, int] = {}
+
+    def tile(self, rows: int) -> Optional[int]:
+        if rows not in self._tiles:
+            tile = _route_tail_tile(self.moe, self.state.by_window[self.window], self.window, rows)
+            if tile is None:
+                return None
+            self._tiles[rows] = tile
+        return self._tiles[rows]
+
+    def place(self, selected: torch.Tensor, weights: torch.Tensor, tile: int):
+        return _route_tail.place_wide(selected, weights, self.rank, tile)
+
+    def cuda_args(self):
+        return 0, 0, ()
+
+    def commit(self, logits, version, local_ids, weights_bf16, stats, meta) -> None:
+        self.state.placement = (logits, version, local_ids, weights_bf16, stats, self.window, meta)
+        self.state.last_stats = stats
+        _route_tail_logged(
+            "wide_cuda" if _route_tail.wide_cuda() else "wide", logits.shape[0], self.state
+        )
+
+
+def _route_tail_wide(
+    placement: _RingPlacement, hidden_states: torch.Tensor, weight: torch.Tensor, scale: float
+):
+    """``wide``: the router GEMM hook's call (``kernels/router_gemm/router.py``) for a ring-buddy layer: the FP32 router
+    logits of a 129..256-row call from ``route_tail.wide_logits`` with this layer's ring placement, or None."""
+    state = placement.state
+    if hidden_states.shape[0] > state.max_rows or not _route_tail_layer(state):
+        return None
+    return _route_tail.wide_logits(
+        placement.moe.experts.routing_method,
+        placement,
+        hidden_states,
+        weight,
+        scale,
+        state.route_tail_slot,
+    )
+
+
 def _patch_routing(moe, state: _State) -> None:
     routing = moe.experts.routing_method
     builtin_apply = routing.apply
     builtin_clear = routing.clear_routing_memo
+    if _route_tail is not None:
+        state.route_tail_slot = len(_ROUTE_TAIL_SLOTS)
+        _ROUTE_TAIL_SLOTS.append(state.route_tail_slot)
+        if _route_tail.wide_cuda():
+            from ...ops.moe import route_tail_cuda as _route_tail_cuda
+
+            # the layer's control block, zero, created before any capture
+            _route_tail_cuda.control(state.stacks["w3_w1_weight"].device, state.route_tail_slot)
+        if _route_tail.wide_enabled() and _route_tail_layer(state):
+            # the router GEMM hook (kernels/router_gemm/router.py) finds the layer's wide route tail here; another
+            # placement mode (the online replicas) installs its own ``route_tail.Placement`` the same way
+            routing._route_tail_wide = functools.partial(
+                _route_tail_wide, _RingPlacement(moe, state)
+            )
 
     def apply(self, router_logits, input_ids=None):
-        selected, weights = builtin_apply(router_logits, input_ids)
+        routed = None
+        if _route_tail is not None and _route_tail.narrow_enabled():
+            routed = _route_tail_route(self, state, router_logits)
+        if routed is not None:
+            selected, weights = routed
+        else:
+            selected, weights = builtin_apply(router_logits, input_ids)
         if (
             state.active
             and state.current(router_logits) is None
@@ -662,7 +926,8 @@ def _patch_routing(moe, state: _State) -> None:
                     state.static_from,
                     ranks=state.ranks,
                     half=state.half,
-                    meta_tile=_prerouted_tile(router_logits.shape[0]),
+                    meta_tile=_meta_tile(router_logits.device.index, router_logits.shape[0]),
+                    cost_tile=_prerouted_tile(router_logits.shape[0]),
                 )
             else:
                 local_ids, weights_bf16, stats = ring_buddy_assign(
@@ -741,7 +1006,7 @@ def _nvfp4_call(
     intermediate = backend.w3_w1_weight.shape[-2] // 2
     tune_max_num_tokens = backend.max_num_tokens
     act_type = _act_type(backend)
-    # Past two blocks only the three-window stack, which only the persistent kernel serves.
+    # Past two blocks only the multi-window stack, which only the persistent kernel serves.
     two_windows = 2 * backend.expert_size_per_partition
     persistent_op = None
     persistent_windows = frozenset()
@@ -751,7 +1016,9 @@ def _nvfp4_call(
         if persistent_eligible(backend):
             persistent_op = _persistent
             persistent_windows = frozenset(
-                window for window in (stacks or {}) if window in _persistent.WINDOWS
+                window
+                for window in (stacks or {})
+                if window in _persistent.WINDOWS or window in _persistent.EXTRA_WINDOWS
             )
             # One compiled kernel per window the layer's placements address.
             for window in sorted(persistent_windows):
@@ -788,7 +1055,7 @@ def _nvfp4_call(
             if outputs is not None:
                 return outputs
         if window > two_windows and not served:
-            # The three-window placement runs only where the persistent kernel serves the
+            # The multi-window placement runs only where the persistent kernel serves the
             # call (the prologue's steps of at most 8 rows); every rank shares this shape.
             raise RuntimeError(
                 f"three_window_placement: a {window}-expert placement reached a call "
@@ -1290,7 +1557,7 @@ def install(
         kinds[kind] = kinds.get(kind, 0) + 1
         layer_windows = _layer_windows(moe, kind, windows, persistent)
         layer_half = _layer_half(moe, kind, half, persistent)
-        if layer_windows == 3:
+        if layer_windows >= 3:
             widened.append(index)
         if layer_half:
             halved.append(index)
@@ -1351,7 +1618,7 @@ def install(
         f"[musespark_open] replicated_experts: tep{ranks} {what} on {len(installed)} MoE layers "
         f"{'(persistent NVFP4 expert kernel) ' if persistent else ''}"
         f"{'(unpacked BF16 routing) ' if bf16_unpacked else ''}"
-        f"{f'(three ring windows on {len(widened)} layers) ' if windows == 3 else ''}"
+        f"{f'({_WINDOW_WORDS.get(windows)} ring windows on {len(widened)} layers) ' if windows >= 3 else ''}"
         f"({placement} placement, "
         f"{dict(sorted(kinds.items()))}), refreshed in place on {len(refreshed)}; "
         f"per rank: replicated experts +{added / 2**30:.2f} GiB, torch allocated "
@@ -1390,10 +1657,10 @@ def _install_refusal(
     half: bool = False,
 ) -> Optional[str]:
     """``install``'s refusals known before its first all-gather, or None."""
-    if windows not in (1, 2, 3):
+    if windows not in (1, 2, 3, 4):
         return (
-            "the ring-buddy stacks hold the owner-only window, two ring windows, or three with "
-            f"three_window_placement; got {windows}"
+            "the ring-buddy stacks hold the owner-only window, two ring windows, or three (tep8) / four "
+            f"(tep16) with three_window_placement; got {windows}"
         )
     if windows == 1 and (
         balance or (static_from is not None and ranks is not None and static_from < block_of(ranks))
@@ -1402,7 +1669,7 @@ def _install_refusal(
             "the owner-only window holds no copy of another rank's experts: it needs balance=False "
             "and no static move"
         )
-    if windows == 3 and not (persistent and balance):
+    if windows >= 3 and not (persistent and balance):
         return (
             "the third ring window is placed by the prologue's routed kernel for the persistent expert "
             "kernel: it needs persistent=True (persistent_experts) and the balanced placement"
@@ -1411,6 +1678,11 @@ def _install_refusal(
         return (
             "three_window_placement at tep4 would hold three 64-expert blocks per rank (about +226 GiB "
             "per rank over the own block), which does not fit next to the KV cache on a GB300"
+        )
+    if windows >= 3 and ranks is not None and MULTI_WINDOWS.get(ranks) != windows:
+        return (
+            f"three_window_placement stacks {MULTI_WINDOWS.get(ranks)} ring windows on a ring of {ranks} "
+            f"ranks (the windows the persistent expert kernel and the routed kernel serve there), not {windows}"
         )
     if half and not (windows == 1 and persistent and ranks == 4):
         return (

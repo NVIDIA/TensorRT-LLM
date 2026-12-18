@@ -303,6 +303,14 @@ class _FirstFitAlloc:
         self.in_use[sid] = (cursor, size)
         return sid, self.base + cursor
 
+    def can_fit(self, size):
+        cursor = 0
+        for s, n in self._occupied():
+            if s - cursor >= size:
+                return True
+            cursor = max(cursor, s + n)
+        return self.capacity - cursor >= size
+
     def release(self, slot_id):
         self.in_use.pop(slot_id, None)
 

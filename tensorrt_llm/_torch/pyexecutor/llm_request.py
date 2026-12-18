@@ -58,6 +58,27 @@ REQUEST_TYPE_MAPPING = {
 # Internal request id for the attention-DP padding dummy. Generated real
 # request ids do not use 0; disaggregated global ids use a separate high range.
 ATTENTION_DP_DUMMY_REQUEST_ID = 0
+# The request id of each attention-DP rank's padding reserve: the KV cache
+# of a generation dummy, held for the executor's lifetime, under which every
+# reserve use (``py_from_adp_pad_reserve``) pads an empty batch
+# (``PyExecutor._acquire_adp_pad_reserve``). Below the KV manager's guard page id
+# (``CUDA_GRAPH_DUMMY_REQUEST_ID - (1 << 20)``), outside the CUDA-graph dummy
+# window.
+ADP_PAD_RESERVE_REQUEST_ID = (1 << 64) - 1 - (1 << 21)
+
+
+def is_adp_pad_request_id(request_id: int) -> bool:
+    """Whether a batch row with this id is an attention-DP padding row.
+
+    The pad builds every such row under one of two ids: the empty-batch dummy
+    (``is_attention_dp_dummy``) under ``ATTENTION_DP_DUMMY_REQUEST_ID`` and each
+    use of the padding reserve (``py_from_adp_pad_reserve``) under
+    ``ADP_PAD_RESERVE_REQUEST_ID``; no real request is given either. For code
+    that sees request ids but not requests (speculative metadata). Warmup
+    context dummies also use id 0.
+    """
+    return request_id == ATTENTION_DP_DUMMY_REQUEST_ID or request_id == ADP_PAD_RESERVE_REQUEST_ID
+
 
 # TRTLLM_DISAGG_GEN_ADMIT_FAST=1 (default off): a generation-only request
 # (disaggregated GEN admission) hands its prompt to the LlmRequest constructor
@@ -320,6 +341,30 @@ class PerfTimingInfo:
     ctx_gpu_sample_time: Optional[float] = None
     # Flag: set after the last ctx chunk is saved (py_decoding_iter == 1)
     ctx_chunks_complete: bool = False
+    # The attention-DP rank that ran the request (PerfMetricsManager.dp_rank; None without attention DP): the final
+    # response's time_breakdown_metrics["dp_rank"], so a perf_metrics row says which rank decoded it.
+    dp_rank: Optional[int] = None
+
+
+def time_breakdown_metrics_of(
+        timing: Optional[PerfTimingInfo]) -> Optional[Dict]:
+    """A final response's time_breakdown_metrics from the request's PerfTimingInfo: its step and context-chunk
+    metrics (copies), its context GPU totals and, with attention DP, the rank that ran it (dp_rank); None without
+    timing or without any of them."""
+    if timing is None:
+        return None
+    out = {}
+    if timing.step_metrics:
+        out['step_metrics'] = timing.step_metrics.copy()
+    if timing.ctx_chunk_metrics:
+        out['ctx_chunk_metrics'] = timing.ctx_chunk_metrics.copy()
+    if timing.ctx_gpu_forward_time is not None:
+        out['ctx_gpu_forward_time'] = timing.ctx_gpu_forward_time
+    if timing.ctx_gpu_sample_time is not None:
+        out['ctx_gpu_sample_time'] = timing.ctx_gpu_sample_time
+    if getattr(timing, 'dp_rank', None) is not None:
+        out['dp_rank'] = int(timing.dp_rank)
+    return out or None
 
 
 class LogitsStorage:
@@ -1303,25 +1348,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
         # Only include time_breakdown_metrics in the final response to avoid O(N²) overhead
         # during streaming (copying all step_metrics for every token is very expensive)
-        time_breakdown_metrics = None
-        if is_final and self.py_perf_timing is not None:
-            time_breakdown_metrics = {}
-            if self.py_perf_timing.step_metrics:
-                time_breakdown_metrics[
-                    'step_metrics'] = self.py_perf_timing.step_metrics.copy()
-            if self.py_perf_timing.ctx_chunk_metrics:
-                time_breakdown_metrics[
-                    'ctx_chunk_metrics'] = self.py_perf_timing.ctx_chunk_metrics.copy(
-                    )
-            if self.py_perf_timing.ctx_gpu_forward_time is not None:
-                time_breakdown_metrics[
-                    'ctx_gpu_forward_time'] = self.py_perf_timing.ctx_gpu_forward_time
-            if self.py_perf_timing.ctx_gpu_sample_time is not None:
-                time_breakdown_metrics[
-                    'ctx_gpu_sample_time'] = self.py_perf_timing.ctx_gpu_sample_time
-            # Only set if there's actual data
-            if not time_breakdown_metrics:
-                time_breakdown_metrics = None
+        time_breakdown_metrics = time_breakdown_metrics_of(
+            self.py_perf_timing) if is_final else None
 
         response = LlmResponse(
             request_id=self.py_request_id
@@ -1595,21 +1623,54 @@ def _gen_only_input_tokens(executor_request: ExecutorRequest):
     return executor_request.input_token_ids
 
 
+def probe_fast_input_tokens() -> Optional[str]:
+    """Build a small LlmRequest from an int32 prompt array.
+
+    Returns None if the bindings' ``Request.input_token_ids_array`` and the LlmRequest constructor give the
+    prompt back, else a description of what failed (e.g. bindings without input_token_ids_array).
+    """
+    prompt = [3, 1, 4, 1, 5, 9, 2, 6]
+    try:
+        request = ExecutorRequest(prompt, 1)
+        tokens = request.input_token_ids_array
+        if str(tokens.dtype) != "int32" or tokens.tolist() != prompt:
+            return f"input_token_ids_array returned {tokens!r}"
+        llm_request = executor_request_to_llm_request(0,
+                                                      request,
+                                                      None,
+                                                      False,
+                                                      fast_input_tokens=True)
+        if llm_request.get_tokens(0) != prompt:
+            return "the LlmRequest built from the array holds other tokens"
+    except (AttributeError, RuntimeError, TypeError, ValueError) as e:
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
 def executor_request_to_llm_request(
         req_id: int,
         executor_request: ExecutorRequest,
         child_req_ids: List[int],
         exclude_last_generation_logits: bool,
         input_token_ids: Optional[List] = None,
-        position_ids: Optional[List] = None) -> LlmRequest:
+        position_ids: Optional[List] = None,
+        fast_input_tokens: bool = False) -> LlmRequest:
+    """Build the LlmRequest of an executor request.
+
+    With ``fast_input_tokens`` (and no ``input_token_ids``), the prompt reaches the LlmRequest
+    constructor as an int32 array (one copy each way) instead of a Python list (one Python int per token,
+    converted back in the constructor); the LlmRequest is the same.
+    """
     sampling_config = executor_request.sampling_config
 
     if input_token_ids is not None:
         input_tokens = input_token_ids
+    elif fast_input_tokens:
+        input_tokens = executor_request.input_token_ids_array
     elif (_DISAGG_GEN_ADMIT_FAST and executor_request.request_type
           == tllm_executor.RequestType.REQUEST_TYPE_GENERATION_ONLY
-          and hasattr(executor_request, "input_token_ids_array")):
-        input_tokens = executor_request.input_token_ids_array()
+          and hasattr(ExecutorRequest, "input_token_ids_array")):
+        input_tokens = executor_request.input_token_ids_array
     else:
         input_tokens = _gen_only_input_tokens(executor_request)
 
@@ -1815,6 +1876,10 @@ def executor_request_to_llm_request(
 def rewind_context_after_cache_drop(request: LlmRequest,
                                     tokens_per_block: int) -> None:
     """Reset context progress after callers release the request's KV caches."""
+    if getattr(request, "py_bind_prefetch", False) is True:
+        # A bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH) whose cache was dropped (failed-load restart,
+        # release) is a fresh first chunk that recomputes.
+        request.py_bind_prefetch = False
     request.set_prepopulated_prompt_len(0, tokens_per_block)
     # Clearing prepopulation does not rewind the native context cursor.
     request.context_current_position = 0

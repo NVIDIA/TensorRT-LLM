@@ -277,12 +277,28 @@ SM107_SPLITK_TACTICS_TP4: dict[tuple[int, int, int], tuple[int, int, int, int]] 
     (32, 8192, 14336): (64, 32, 2, 8),
 }
 
-#: The measured table of each ``(compute capability, drafter TP size)``.
+#: The measured table of each ``(compute capability, drafter TP size)``. The drafter shapes of a TP16
+#: drafter (four trays) on sm103 are chosen the same way (one GB300, 62-call chains of
+#: cold weights behind a predecessor that releases its dependents at entry): qkv_proj per rank (4 q heads + the
+#: replicated KV head), o_proj, down_proj and gate_up_proj per rank, and the replicated convolution coefficient
+#: projection and the fused context K/V projection (TP8's cells: the same shapes), and the DFlash fc's TP16 column shard
+#: (``drafter_fc_shard``; split-K 4 as TP8's fc shard: 11.9 us, cuBLAS 10.6).
+SPLITK_TACTICS_TP16: dict[tuple[int, int, int], tuple[int, int, int, int]] = {
+    (8, 8192, 2048): (64, 8, 4, 10),
+    (8, 8192, 1280): (64, 16, 4, 9),
+    (8, 40960, 512): (64, 8, 4, 12),
+    (8, 8192, 768): (64, 8, 4, 12),
+    (8, 512, 8192): (128, 8, 2, 6),
+    (8, 1792, 8192): (128, 8, 2, 6),
+    (8, 8192, 3584): (128, 8, 4, 6),
+}
+
 SPLITK_TACTICS_BY_SM_TP: dict[
     tuple[tuple[int, int], int], dict[tuple[int, int, int], tuple[int, int, int, int]]
 ] = {
     ((10, 3), 8): SPLITK_TACTICS,
     ((10, 3), 4): SPLITK_TACTICS_TP4,
+    ((10, 3), 16): SPLITK_TACTICS_TP16,
     ((10, 7), 8): SM107_SPLITK_TACTICS,
     ((10, 7), 4): SM107_SPLITK_TACTICS_TP4,
 }

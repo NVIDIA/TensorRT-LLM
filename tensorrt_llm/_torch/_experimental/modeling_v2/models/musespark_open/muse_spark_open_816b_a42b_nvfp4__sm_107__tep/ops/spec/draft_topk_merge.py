@@ -117,6 +117,7 @@ def _draft_topk_merge_kernel(
     gate_stride_k,
     pred_cb_stride,
     succ_cb_stride,
+    vocab,
     RANKS_PAD: tl.constexpr,
     KEYS_PAD: tl.constexpr,
     TOP_K: tl.constexpr,
@@ -142,9 +143,16 @@ def _draft_topk_merge_kernel(
     ).to(tl.float32)
     gate0 = tl.load(gate_row + rc, mask=in_rank & (t == 0), other=0.0).to(tl.float32)
     anchor = tl.load(anchor_ptr + b).to(tl.int64)
-    pred0 = tl.load(
-        pred_cb_ptr + anchor * pred_cb_stride + rc, mask=in_rank & (t == 0), other=0.0
-    ).to(tl.float32)
+    # An anchor id outside [0, vocab) reads no predecessor codebook row (its
+    # operand is zero). A generation step of only dummy requests
+    # (TRTLLM_ALWAYS_STEP) can carry such an anchor; its drafts are discarded.
+    # Valid anchors are unchanged bit for bit.
+    anchor_ok = (anchor >= 0) & (anchor < vocab)
+    first = in_rank & (t == 0) & anchor_ok
+    anchor = tl.where(anchor_ok, anchor, 0)
+    pred0 = tl.load(pred_cb_ptr + anchor * pred_cb_stride + rc, mask=first, other=0.0).to(
+        tl.float32
+    )
 
     # Candidates: every rank's keys for this row, as 64-bit (key16, -vocab id).
     rr = tl.arange(0, RANKS_PAD)[:, None]
@@ -400,6 +408,7 @@ class DraftTopKMerge(OpWrapper):
             gate.stride(1),
             predecessor_codebook.stride(0),
             successor_codebook.stride(0),
+            predecessor_codebook.shape[0],
             RANKS_PAD=triton.next_power_of_2(num_ranks),
             KEYS_PAD=triton.next_power_of_2(num_keys),
             TOP_K=top_k,

@@ -28,8 +28,11 @@ class PerfMetricsManager:
             (mirrors ``LlmArgs.return_perf_metrics``).
     """
 
-    def __init__(self, enabled: bool):
+    def __init__(self, enabled: bool, dp_rank: Optional[int] = None):
         self.enabled = enabled
+        #: This rank's attention-DP rank (None without attention DP): every request timed here carries it
+        #: (PerfTimingInfo.dp_rank, the final response's time_breakdown_metrics["dp_rank"]).
+        self.dp_rank = dp_rank
         self._perf_events = None
         self._perf_event_idx = 0
         self._forward_event_pool = []
@@ -135,8 +138,8 @@ class PerfMetricsManager:
             logger.warning("Failed to compute GPU event elapsed_time: %s", e)
             return None
 
-    @staticmethod
     def save_timing_to_requests(
+        self,
         requests,
         gpu_forward_start,
         gpu_forward_end,
@@ -150,7 +153,7 @@ class PerfMetricsManager:
         for req in requests:
             # Lazily create PerfTimingInfo only when perf metrics are enabled
             if req.py_perf_timing is None:
-                req.py_perf_timing = PerfTimingInfo()
+                req.py_perf_timing = PerfTimingInfo(dp_rank=self.dp_rank)
             req.py_perf_timing.gpu_forward_start_event = gpu_forward_start
             req.py_perf_timing.gpu_forward_end_event = gpu_forward_end
             req.py_perf_timing.gpu_sample_end_event = gpu_sample_end

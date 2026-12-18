@@ -131,9 +131,23 @@ def get_request_num_tokens(request: Optional[OpenAIRequest]) -> int:
         or request.disaggregated_params.request_type == "context_only"
     ):
         if isinstance(request, ChatCompletionRequest):
-            raise ValueError(
-                "LoadBalancing router with tokens doesn't support ChatCompletionRequest yet"
-            )
+            # Load proxy for chat requests: the prompt token ids when the request carries them, else the
+            # characters of the message text (the same unit string CompletionRequest prompts use below).
+            if getattr(request, "prompt_token_ids", None) is not None:
+                return len(request.prompt_token_ids)
+            num_chars = 0
+            for msg in request.messages:
+                m = msg if isinstance(msg, dict) else dict(msg)
+                content = m.get("content") or ""
+                if isinstance(content, str):
+                    num_chars += len(content)
+                else:
+                    for part in content:
+                        p = part if isinstance(part, dict) else dict(part)
+                        text = p.get("text")
+                        if isinstance(text, str):
+                            num_chars += len(text)
+            return num_chars
 
         if isinstance(request.prompt, str) or (
             isinstance(request.prompt, list)

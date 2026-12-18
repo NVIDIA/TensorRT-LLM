@@ -3406,10 +3406,13 @@ at::Tensor dsSample(at::Tensor const& local, at::Tensor const& pending, at::Tens
 std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::Tensor const& unary,
     at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
     at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
-    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots)
+    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots, int64_t block)
 {
     TORCH_CHECK(unary.is_cuda() && unary.dim() == 3 && unary.scalar_type() == at::kFloat && unary.is_contiguous(),
         "unary must be a contiguous FP32 [B, K, top_k] CUDA tensor");
+    TORCH_CHECK(block == 0 || block == 16 || block == 32 || block == 256 || block == fs::kNarrowBlock
+            || block == fs::kWideBlock,
+        "draft_path_sample: block must be 0 (the shipped launcher's), 16, 32, 256, 512 or 1024");
     int64_t const rows = unary.size(0);
     int64_t const steps = unary.size(1);
     int64_t const topK = unary.size(2);
@@ -3473,8 +3476,33 @@ std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::
     p.numRows = static_cast<int32_t>(rows);
     p.numSteps = static_cast<int32_t>(steps);
     p.topK = static_cast<int32_t>(topK);
-    // The shipped launcher's block: 1024 threads up to kWideBlockMaxRows rows, else 512.
-    if (rows <= fs::kWideBlockMaxRows)
+    // block 256: one CTA of 256 threads per request. A top_k-wide row (top_k <= 256) gives the body's
+    // pass-1 threads 0..top_k/4 - 1 (16-byte vectors) or 0..top_k - 1 (scalar) the same elements at any
+    // block of at least that many threads; the threads past them hold the reductions' identities
+    // ({-FLT_MAX, 0, 0}, 0.0f, {0, 0}), which every combine passes through unchanged, and warp 0 reduces
+    // and scans its lanes in the same shuffle order at every block; the radix threshold search needs
+    // tid < 256 for its 256 buckets, which 256 threads cover. So the same tokens, distributions and
+    // draft_probs writes as the shipped block, with an eighth of the warps at each block barrier.
+    // block 32: draftPathSampleWarpKernel, one warp per request on a neutral row (the 256-thread body otherwise);
+    // the same writes as the shipped block (draft_path_sample.cuh).
+    // block 16: draftPathSampleTableKernel, every (position, predecessor) row at once, then a one-thread walk
+    // (the 256-thread body on a row with a filter); the same writes as the shipped block.
+    if (block == 16)
+    {
+        TORCH_CHECK(topK <= 256, "draft_path_sample: block 16 serves top_k <= 256");
+        launch(fs::draftPathSampleTableKernel<256>, dim3(static_cast<unsigned>(rows)), dim3(256), false, p);
+    }
+    else if (block == 32)
+    {
+        TORCH_CHECK(topK <= 256, "draft_path_sample: block 32 serves top_k <= 256");
+        launch(fs::draftPathSampleWarpKernel<256>, dim3(static_cast<unsigned>(rows)), dim3(256), false, p);
+    }
+    else if (block == 256)
+    {
+        TORCH_CHECK(topK <= 256, "draft_path_sample: block 256 serves top_k <= 256");
+        launch(fs::draftPathSampleKernel<256>, dim3(static_cast<unsigned>(rows)), dim3(256), false, p);
+    }
+    else if (block == fs::kWideBlock || (block == 0 && rows <= fs::kWideBlockMaxRows))
     {
         launch(fs::draftPathSampleKernel<fs::kWideBlock>, dim3(static_cast<unsigned>(rows)), dim3(fs::kWideBlock),
             false, p);
@@ -3540,7 +3568,7 @@ TORCH_LIBRARY(musespark_open_sm107_head_sampler, m)
     m.def(
         "draft_path_sample(Tensor edges, Tensor unary, Tensor ids, Tensor temperatures, Tensor top_ks, "
         "Tensor top_ps, Tensor min_ps, Tensor seed, Tensor offset, int slot_base, int slot_span, "
-        "Tensor(a!)? draft_probs, Tensor? slots) -> (Tensor, Tensor)");
+        "Tensor(a!)? draft_probs, Tensor? slots, int block=0) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(musespark_open_sm107_head_sampler, CUDA, m)

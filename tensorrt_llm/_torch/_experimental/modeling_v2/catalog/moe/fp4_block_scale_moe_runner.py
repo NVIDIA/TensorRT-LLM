@@ -6,7 +6,7 @@ FC2 GEMM + routing-weighted combine, in one trtllm-gen call."""
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 
@@ -92,6 +92,142 @@ def dequantize_nvfp4(codes: torch.Tensor, block_scales: torch.Tensor) -> torch.T
     return table[codes.long()] * block_scales.float().repeat_interleave(SF_VEC_SIZE, dim=1)
 
 
+#: The runner's own choice of configuration: ``run_moe`` given ``[-1, -1]`` takes the tile of
+#: the rows' mean expert load and that tile's default listed configuration for the shape
+#: (``FP4BlockScaleMoeRunner::run`` in ``cpp/tensorrt_llm/thop/moe/trtllmGen/fp4BlockScaleMoe.cpp``),
+#: and raises when the tile has none. It is what the autotuned op runs on a cache miss.
+RUNNER_DEFAULT_TACTIC = (-1, -1)
+
+# Muse Spark Open's routed geometry under the dep8 target (attention DP + EP8 on sm_107):
+# hidden 4096, intermediate 4096, 256 experts, top-8, this rank's 32 experts at offset
+# 32 * rank, called with the dispatched rows (8 x the step's largest per-rank token count,
+# so always a multiple of 8) and ``do_finalize=False`` (the model normalizes each expert row
+# before the combine).
+_MUSE_DEP8 = dict(
+    hidden=4096,
+    intermediate=4096,
+    num_experts=256,
+    top_k=8,
+    local_num_experts=32,
+    do_finalize=False,
+    use_dp=True,
+    tune_max_num_tokens=8192,
+    geometry="muse_dep8",
+)
+# (tuning bucket, dispatched rows = 8 x bucket, the tactic the dep8 target names for it).
+_MUSE_DEP8_BUCKETS = (
+    (1, 8, (8, 284)),
+    (32, 256, (32, 236)),
+    (256, 2048, (128, 20)),
+    (1024, 8192, (128, 11)),
+    (4096, 32768, (256, 7)),
+    (8192, 65536, (256, 5)),
+)
+
+#: The Muse dep8 attention-DP rows where the runner's list leaves out the pair the dep8 target
+#: names. Under attention DP the call's tuning bucket ``b`` covers the dispatched row counts
+#: ``8b .. 16b - 8`` (multiples of 8), and the stock autotuner profiles ``b`` at ``b`` rows, so
+#: its cached pair -- the one the dep8 target names -- is a pair the runner lists at ``b`` rows.
+#: At the call's own row count the runner lists only the tiles its tile-selection heuristic
+#: offers there (``computeSelectedTileN`` in ``cpp/tensorrt_llm/kernels/moe/trtllmGen/runner.h``:
+#: the next power of two of the rows' mean expert load, the two tiles above it and the one
+#: below), a speed filter rather than a validity check. For these four buckets the named pair's
+#: tile drops out of that offer at the upper rows of the bucket. Rows:
+#: ``(tuning bucket, pair, first and last dispatched row count the runner does not list it at)``;
+#: the span is every multiple of 8 between the two, and the cells certify both ends.
+MUSE_DEP8_DP_UNLISTED = (
+    (8, (8, 317), 72, 120),
+    (16, (8, 145), 128, 248),
+    (32, (32, 236), 264, 504),
+    (64, (16, 136), 512, 1016),
+)
+
+
+def muse_dep8_dp_admits(
+    tactic: Sequence[int],
+    rows: int,
+    *,
+    hidden: int,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+    local_expert_offset: int,
+    local_num_experts: int,
+    do_finalize: bool,
+    act_type: int,
+    use_dp: bool,
+    pre_routed: bool,
+) -> bool:
+    """Whether a named pair the runner does not list for ``rows`` is inside the entry's certified
+    Muse dep8 attention-DP domain: the dep8 call's geometry (pre-routed, under attention DP,
+    unfinalized SwiGlu, hidden and intermediate 4096, a 32-expert window of 256 at a multiple of
+    32, top-8), a dispatched row count that is a multiple of the EP size 8, and exactly the pair
+    ``MUSE_DEP8_DP_UNLISTED`` names for the span the row count lies in."""
+    if not (pre_routed and use_dp and not do_finalize and act_type == ACT_TYPE_SWIGLU):
+        return False
+    if (hidden, intermediate_size, num_experts, top_k, local_num_experts) != (
+        4096,
+        4096,
+        256,
+        8,
+        32,
+    ):
+        return False
+    if local_expert_offset % local_num_experts or not 0 <= local_expert_offset < num_experts:
+        return False
+    if rows % (num_experts // local_num_experts):
+        return False
+    return any(
+        first <= rows <= last and tuple(tactic) == pair
+        for _, pair, first, last in MUSE_DEP8_DP_UNLISTED
+    )
+
+
+def _muse_dep8_cells() -> Tuple[Cell, ...]:
+    """The sm_107 cells: every tuning bucket's named tactic at both window ends; the four
+    attention-DP spans the runner does not list (``MUSE_DEP8_DP_UNLISTED``) at their first and
+    last row count, at both window ends; one autotuned (tactic None) call and one call with the
+    runner's own choice (``RUNNER_DEFAULT_TACTIC``)."""
+    cells = tuple(
+        Cell(
+            why=f"muse dep8 sm107: {tokens} dispatched rows (tuning bucket {bucket}), window at "
+            f"{offset}, unfinalized, named tactic {list(tactic)}",
+            spec=dict(tokens=tokens, local_expert_offset=offset, tactic=tactic, **_MUSE_DEP8),
+        )
+        for bucket, tokens, tactic in _MUSE_DEP8_BUCKETS
+        for offset in (0, 224)
+    )
+    unlisted = tuple(
+        Cell(
+            why=f"muse dep8 sm107: {tokens} dispatched rows (tuning bucket {bucket}), window at "
+            f"{offset}, unfinalized, named tactic {list(tactic)}, which the runner does not list "
+            "at this row count (the attention-DP span of MUSE_DEP8_DP_UNLISTED)",
+            spec=dict(tokens=tokens, local_expert_offset=offset, tactic=tactic, **_MUSE_DEP8),
+        )
+        for bucket, tactic, first, last in MUSE_DEP8_DP_UNLISTED
+        for tokens in (first, last)
+        for offset in (0, 224)
+    )
+    return (
+        cells
+        + unlisted
+        + (
+            Cell(
+                why="muse dep8 sm107: 256 dispatched rows, window at 0, unfinalized, tactic left to "
+                "the autotuner (tactic=None is the call the entry made before the argument existed)",
+                spec=dict(tokens=256, local_expert_offset=0, tactic=None, **_MUSE_DEP8),
+            ),
+            Cell(
+                why="muse dep8 sm107: 512 dispatched rows, window at 224, unfinalized, the runner's own "
+                "choice [-1, -1] (what the autotuner returns for a bucket it has no entry for)",
+                spec=dict(
+                    tokens=512, local_expert_offset=224, tactic=RUNNER_DEFAULT_TACTIC, **_MUSE_DEP8
+                ),
+            ),
+        )
+    )
+
+
 class Fp4BlockScaleMoeRunner(OpWrapper):
     """One NVFP4-weight MoE layer over NVFP4 (e2m1 + e4m3 block-scale)
     activations, entered pre-routed.
@@ -109,7 +245,7 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     unwritten scale buffer, and the expanded-index -> permuted-row map.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # DeepSeek-R1-0528's routed geometry. The dep4 target gathers four ranks'
     # tokens before the expert call and issues one call per 64-wide window, so
@@ -165,7 +301,7 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
             "of the certified column",
             spec=dict(tokens=8192, **_QWEN4_EXP),
         ),
-    )
+    ) + _muse_dep8_cells()
 
     note = """
     Certified pre-routed only: `routing_logits` is `None` at every cell, so the
@@ -181,6 +317,26 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     bitwise identical to 1 there. It picks its permutation kernel by row count
     instead: a static-block kernel up to 4 rows, a dynamic-block one up to 16
     rows only at <= 256 experts, a single-cluster one up to 8192 rows.
+
+    `tactic` names the kernel configuration instead of asking the autotuner:
+    `None` is the autotuned custom op, unchanged; a `[tile, config]` pair calls the
+    same C++ runner (`FP4BlockScaleMoERunner.run_moe`) with exactly that pair, which
+    is what the custom op does when the autotuner's cache holds it. The C++ runner
+    launches whatever pair it is given; `is_valid` admits three kinds: the runner's
+    own choice `[-1, -1]` (`RUNNER_DEFAULT_TACTIC`), a pair the runner lists for the
+    call's row count, and -- the one certified exception -- the Muse dep8 pairs of
+    `MUSE_DEP8_DP_UNLISTED` on their attention-DP spans (`muse_dep8_dp_admits`). The
+    exception exists because the runner's list at a row count is its tile-selection
+    heuristic's offer, while the autotuner profiles an attention-DP bucket b at b rows
+    and serves its pick at every dispatched row count of the bucket (8b .. 16b - 8);
+    the cells put each excepted pair at both ends of its span, and the entry's test
+    also measures each one bitwise equal to the runner's own choice at sampled row
+    counts of its span.
+    The sm_107 cells are the Muse dep8 geometry over the dispatched-row column
+    8..65,536 (8 x the tuning bucket under attention DP, multiples of 8),
+    unfinalized, with the tactics that target names; the 65,536-row cell is above
+    the 8192 of a stock single-rank call because the dispatched rows of eight ranks
+    arrive in one call.
 
     `act_type` 0 (SwiGlu) only. `gemm1_bias`, `gemm1_alpha`, `gemm1_beta`,
     `gemm1_clamp_limit` and `gemm2_bias` are `None`. `hidden_states_scale` is
@@ -238,7 +394,55 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        tactic: Optional[Sequence[int]] = None,
     ) -> list[torch.Tensor]:
+        if tactic is not None:
+            from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+            runner = FP4BlockScaleMoERunner(
+                num_experts,
+                top_k,
+                n_group,
+                topk_group,
+                intermediate_size,
+                local_expert_offset,
+                local_num_experts,
+                routed_scaling_factor,
+                routing_method_type,
+                do_finalize,
+                act_type,
+                tune_max_num_tokens=tune_max_num_tokens,
+                use_dp=use_dp,
+            )
+            result = runner(
+                [
+                    routing_logits,
+                    routing_bias,
+                    hidden_states,
+                    hidden_states_scale,
+                    gemm1_weights,
+                    gemm1_weights_scale,
+                    gemm1_bias,
+                    gemm1_alpha,
+                    gemm1_beta,
+                    gemm1_clamp_limit,
+                    gemm2_weights,
+                    gemm2_weights_scale,
+                    gemm2_bias,
+                    output1_scale_scalar,
+                    output1_scale_gate_scalar,
+                    output2_scale_scalar,
+                    topk_weights,
+                    topk_ids,
+                ],
+                tactic=list(tactic),
+                output=output,
+            )
+            # The custom op's return convention: a caller-supplied output of a finalized
+            # call is returned through `output`, not aliased in the result.
+            if output is not None and do_finalize:
+                return [torch.empty(0, device=output.device, dtype=output.dtype)]
+            return result
         return torch.ops.trtllm.fp4_block_scale_moe_runner(
             routing_logits,
             routing_bias,
@@ -360,8 +564,9 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        tactic: Optional[Sequence[int]] = None,
     ) -> None:
-        """The two ways this op takes an input and answers it wrongly.
+        """The ways this op takes an input and answers it wrongly.
 
         Everything else a caller can get wrong here the op rejects loudly: a
         mismatched `intermediate_size`, a `top_k` outside `(0, num_experts)`, a
@@ -408,6 +613,50 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
             "hidden size (gemm1_weights.shape[-1] * 2) must be a multiple of 256; "
             "the prepared block-scale layout is silently misread otherwise"
         )
+
+        # A named tactic must be the runner's own choice, a pair the runner lists for the
+        # call's row count, or a pair of the certified Muse dep8 attention-DP domain
+        # (`muse_dep8_dp_admits`). Nothing on the way to the kernel refuses any other pair,
+        # and nothing measured says another one computes the layer.
+        if tactic is not None and tuple(tactic) != RUNNER_DEFAULT_TACTIC:
+            from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+            runner = FP4BlockScaleMoERunner(
+                num_experts,
+                top_k,
+                n_group,
+                topk_group,
+                intermediate_size,
+                local_expert_offset,
+                local_num_experts,
+                routed_scaling_factor,
+                routing_method_type,
+                do_finalize,
+                act_type,
+                tune_max_num_tokens=tune_max_num_tokens,
+                use_dp=use_dp,
+            )
+            valid = runner.get_valid_tactics(
+                [None, None, hidden_states, hidden_states_scale] + [None] * 14, None
+            )
+            assert list(tactic) in [list(t) for t in valid] or muse_dep8_dp_admits(
+                tactic,
+                hidden_states.shape[0],
+                hidden=hidden_states.shape[1] * 2,
+                num_experts=num_experts,
+                top_k=top_k,
+                intermediate_size=intermediate_size,
+                local_expert_offset=local_expert_offset,
+                local_num_experts=local_num_experts,
+                do_finalize=do_finalize,
+                act_type=act_type,
+                use_dp=use_dp,
+                pre_routed=routing_logits is None and topk_ids is not None,
+            ), (
+                f"tactic {list(tactic)} is not a valid configuration of the runner for "
+                f"{hidden_states.shape[0]} rows, and not a pair of the certified Muse dep8 "
+                "attention-DP domain"
+            )
 
 
 fp4_block_scale_moe_runner = Fp4BlockScaleMoeRunner()

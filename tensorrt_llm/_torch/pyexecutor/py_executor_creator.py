@@ -24,8 +24,7 @@ from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.pyexecutor.graph_launch_reset import \
     maybe_reset_graph_launch_mode
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-from tensorrt_llm._utils import (get_sm_version, global_mpi_rank,
-                                 local_mpi_rank, local_mpi_size)
+from tensorrt_llm._utils import get_sm_version, local_mpi_rank, local_mpi_size
 from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
                                           ContextChunkingPolicy,
                                           ExecutorMemoryType,
@@ -50,6 +49,7 @@ from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
                            should_use_separate_draft_kv_cache)
 from ..virtual_memory import scope as virtual_memory_scope
+from . import compile_worker_release
 from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     compute_max_num_sequences, create_py_executor_instance,
                     instantiate_sampler, is_disagg_enabled, is_mla,
@@ -59,7 +59,7 @@ from .config_utils import (is_hybrid_linear, is_minimax_m3,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.registry import uses_connector
-from .dwdp import DwdpManager, get_global_dwdp_manager
+from .dwdp import DwdpManager, dwdp_global_rank, get_global_dwdp_manager
 from .engine.runners.decoder.runner import uses_full_generation_page_table
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .hang_diagnostics import monitor_executor_initialization
@@ -556,6 +556,40 @@ def log_memory_usage(stage: str):
     )
 
 
+def _apply_compute_stream_priority() -> None:
+    """Default priority of the torch CUDA streams this process creates (TLLM_COMPUTE_STREAM_PRIORITY=<p>, e.g. -1).
+
+    Default -1 (unset or empty); ``0`` keeps the CUDA default and changes nothing. Otherwise every ``torch.cuda.Stream()`` made afterwards at the
+    default priority 0 (passed or not) gets priority p: the execution, sample and model aux streams, and so the
+    CUDA graphs captured on them. Streams that wrap an existing handle (``stream_ptr`` / ``stream_id``: e.g.
+    ``torch.cuda.current_stream()``, ``ExternalStream``), streams created with an explicit nonzero priority and
+    streams created through cudart -- the disaggregation KV bounce gather/scatter streams -- keep theirs, so the
+    forward's thread blocks are dispatched ahead of a large KV copy grid instead of queueing behind it.
+    Numerics are unchanged: the same kernels run with the same arguments. Applied once per
+    process.
+    """
+    raw = os.environ.get("TLLM_COMPUTE_STREAM_PRIORITY", "").strip() or "-1"
+    if raw == "0" or getattr(torch.cuda.Stream, "_tllm_priority",
+                             None) is not None:
+        return
+    priority = int(raw)
+    stream_new = torch.cuda.Stream.__new__
+
+    def _new(cls, device=None, priority=0, **kwargs):
+        if (cls is torch.cuda.Stream and priority == 0
+                and "stream_ptr" not in kwargs and "stream_id" not in kwargs):
+            priority = torch.cuda.Stream._tllm_priority
+        return stream_new(cls, device=device, priority=priority, **kwargs)
+
+    torch.cuda.Stream._tllm_priority = priority
+    torch.cuda.Stream._tllm_original_new = stream_new
+    torch.cuda.Stream.__new__ = staticmethod(_new)
+    low, high = torch.cuda.Stream.priority_range()
+    logger.info(
+        f"TLLM_COMPUTE_STREAM_PRIORITY: new torch CUDA streams default to priority {priority} "
+        f"(device range {high} highest .. {low} lowest)")
+
+
 def _move_model_engine_metrics(
         py_executor: PyExecutor,
         model_engine: PyTorchModelEngine,
@@ -762,14 +796,15 @@ def _create_py_executor(
     # about dwdp_size/dwdp_rank, so inject them here (before anything reads
     # mapping.dwdp_enabled / moe_ep_rank).
     #
-    # dwdp_rank MUST be derived from the global MPI rank, not mapping.rank:
+    # dwdp_rank MUST be derived from the global MPI rank (or the launcher's
+    # TRTLLM_DWDP_RANK, see dwdp.dwdp_global_rank), not mapping.rank:
     # in disaggregated serving each context worker is its own TP=1 instance
     # with mapping.rank=0, so `mapping.rank % dwdp_size` would make every
     # worker think it is DWDP rank 0 (causing e.g. cuMemMap to self-import a
     # peer handle and fail with CUDA_ERROR_NOT_SUPPORTED).
     if llm_args.dwdp_config is not None and llm_args.dwdp_config.dwdp_size > 1:
         dwdp_size = llm_args.dwdp_config.dwdp_size
-        dwdp_rank = global_mpi_rank() % dwdp_size
+        dwdp_rank = dwdp_global_rank() % dwdp_size
         mapping = Mapping(**{
             **mapping.to_dict(), "dwdp_size": dwdp_size,
             "dwdp_rank": dwdp_rank
@@ -835,7 +870,7 @@ def _create_py_executor(
     # Initialize DWDP Manager.
     #
     # DWDP needs every global MPI rank to be a complete, unsharded model replica
-    # owning one expert slice -- `dwdp_rank = global_mpi_rank() % dwdp_size` is
+    # owning one expert slice -- `dwdp_rank = dwdp_global_rank() % dwdp_size` is
     # only meaningful under that bijection. Disaggregated context workers satisfy
     # this with TP=1, aggregated serving with full attention DP; everything that
     # shards a replica across ranks is rejected. Pipeline and context parallelism
@@ -1141,7 +1176,14 @@ def _create_py_executor(
             scheduler_cls = getattr(
                 module, kv_connector_config.connector_scheduler_class)
 
+            # Attention DP needs an owner-local connector: one scheduler per
+            # rank, KV keyed independently of the rank. Refused before anything
+            # is constructed for a connector that has not declared it.
             if mapping.enable_attention_dp:
+                if scheduler_cls is None:
+                    raise NotImplementedError(
+                        "KV connector under attention data parallelism needs a "
+                        "scheduler class on every rank.")
                 KvCacheConnectorManager.validate_attention_dp(
                     worker_cls,
                     scheduler_cls,
@@ -1263,7 +1305,7 @@ def _create_py_executor(
 
         # A context-only server's drafter only fills its context store; the
         # weights it drops go to the KV cache sized below.
-        if llm_args.context_only:
+        if getattr(llm_args, "context_only", False):
             from ..models.modeling_dflash import DFlashForCausalLM
             freed = sum(module.prune_for_context_only()
                         for module in model_engine.model.modules()
@@ -1450,6 +1492,10 @@ def _create_py_executor(
                 max_num_sequences=max_num_seq_slots,
             )
 
+    # Warmup (torch.compile, CUDA graph capture) ran in PyExecutor.__init__; its compile-worker pools are idle from
+    # here on and hold ~3 GiB of host memory per rank (TRTLLM_RELEASE_COMPILE_WORKERS=1, off by default).
+    compile_worker_release.release_compile_workers(rank=mapping.rank)
+
     _adjust_torch_mem_fraction()
 
     if mapping.rank == 0:
@@ -1589,6 +1635,7 @@ def create_py_executor(
     resource_governor_queue=None,
 ) -> PyExecutor:
     """Create a PyExecutor and roll back a partially initialized DWDP runtime."""
+    _apply_compute_stream_priority()
     previous_dwdp_manager = get_global_dwdp_manager()
     owned_donors = []
     outer_donors = getattr(_construction_donors, "donors", None)

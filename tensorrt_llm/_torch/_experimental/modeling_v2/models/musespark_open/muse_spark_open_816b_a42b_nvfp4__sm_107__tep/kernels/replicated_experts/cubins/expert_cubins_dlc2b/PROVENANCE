@@ -1,0 +1,8 @@
+dlc2b: the die-local FC1 + FC2 set that the generation servers run. Tile-8 FC1 (sm_100f): the base
+tile-8 FC1 with die-local claiming (each CTA claims its own die's 256 KiB weight tiles first; only the tile -> CTA mapping
+changes) and the reset-to-tag slot rule. Tile-8 FC2 (sm_107a): the base tile-8 FC2 with die-local claiming, the
+reset-to-tag slot rule with its stale-tag fix, and the work-id warpgroup's setmaxnreg raised from 24 to 48 registers for the
+claim (spill-free). Tile-16 FC1 / FC2 = base (unchanged). The two tile-8 cubins are other builds than those in
+expert_cubins_dlc1rx / expert_cubins_dlc2. Bitwise vs the stock cubins (op-level bit checks, real-input replay,
+multi-rank shadow comparison, graph-mode token identity). Meant for MUSESPARK_OPEN_DIE_LOCAL_EXPERTS=fc12
+(die-alternating FC1 and FC2 stacks) on generation servers.

@@ -25,6 +25,10 @@ class SchedulingParams:
             ``owner_ctx_endpoint`` (str), ``owner_dp_rank`` (Optional[int]),
             ``owner_ctx_request_id`` (Optional[int]) and ``num_tokens`` (int,
             estimated prefix length held by that server).
+        kv_l1_hint (dict): The disaggregated frontend's cross-worker donor hint
+            of a context-only request ({"ep", "t", "w", "r"}; TRTLLM_KV_L1_GLOBAL):
+            the side channel of the context rank of another worker that holds the
+            longest cached prefix, and its estimated tokens.
     """
 
     attention_dp_rank: Optional[int] = None
@@ -32,3 +36,4 @@ class SchedulingParams:
     agent_hierarchy: Optional[AgentHierarchy] = None
     subagent_affinity_id: Optional[str] = None
     prefix_source: Optional[Dict[str, Any]] = None
+    kv_l1_hint: Optional[Dict[str, Any]] = None

@@ -120,6 +120,16 @@ SlotCount PrioritizedEvictionPolicy::size() const noexcept
     return total;
 }
 
+SlotCount PrioritizedEvictionPolicy::sizeBelow(Priority bound) const noexcept
+{
+    SlotCount total = 0;
+    for (auto it = mPolicies.begin(); it != mPolicies.end() && it->first < bound; ++it)
+    {
+        total += slotCountValueFromSize(it->second.size());
+    }
+    return total;
+}
+
 // allPages() removed — use begin()/end() iterator instead.
 
 // ---------------------------------------------------------------------------
@@ -238,6 +248,11 @@ void PerLevelEvictionController::remove(NodeRef node)
 SlotCount PerLevelEvictionController::numEvictablePages(PoolGroupIndex pgIdx) const
 {
     return mPolicies.at(pgIdx).size();
+}
+
+SlotCount PerLevelEvictionController::numEvictablePagesBelow(PoolGroupIndex pgIdx, Priority bound) const
+{
+    return mPolicies.at(pgIdx).sizeBelow(bound);
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

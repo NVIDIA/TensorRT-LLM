@@ -105,6 +105,9 @@ public:
 
     SlotCount size() const noexcept;
 
+    // Pages queued at a priority below `bound` (they are evicted before any page at or above it).
+    SlotCount sizeBelow(Priority bound) const noexcept;
+
     bool empty() const noexcept
     {
         return size() == 0;
@@ -175,6 +178,9 @@ public:
     void remove(NodeRef node);
 
     [[nodiscard]] SlotCount numEvictablePages(PoolGroupIndex pgIdx) const;
+
+    // Evictable pages of the pool group queued at a priority below `bound`.
+    [[nodiscard]] SlotCount numEvictablePagesBelow(PoolGroupIndex pgIdx, Priority bound) const;
 
     [[nodiscard]] PoolGroupIndex numPoolGroups() const noexcept
     {

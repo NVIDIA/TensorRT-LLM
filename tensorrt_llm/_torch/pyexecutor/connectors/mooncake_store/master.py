@@ -890,5 +890,16 @@ def maybe_provision_pool(
     if pool is None:
         yield
         return
+    from ...kv_pool import pool_only
+
+    if pool_only():
+        # The unified KV pool on without its reference arm: no rank opens a store, so no pool is joined and no
+        # master is waited for (the ranks' config comes from MOONCAKE_CONFIG_PATH, or their connector says it needs it).
+        logger.warning(
+            "mooncake-store: the unified KV pool is on without its reference arm: the pool "
+            "kv_connector_config.mooncake_store names is not joined (no Mooncake master is needed)"
+        )
+        yield
+        return
     with provision_pool(pool):
         yield

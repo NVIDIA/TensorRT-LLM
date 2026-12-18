@@ -46,6 +46,9 @@ class PyExecutorEffects(ExecutorEffects):
     def revert_ctx_alloc(self, requests: List[LlmRequest]) -> None:
         self._executor._revert_ctx_alloc(requests)
 
+    def restart_for_bad_verdict(self, request: LlmRequest, reason: str) -> None:
+        self._executor.restart_for_bad_verdict(request, reason)
+
 
 class PyExecutorRequestRegistry(ActiveRequestRegistry):
     def __init__(self, executor: "PyExecutor") -> None:

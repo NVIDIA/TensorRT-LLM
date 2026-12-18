@@ -18,6 +18,9 @@ pid=$(ps -o pid= -p $$ | tr -d ' ')
 
 # Tell TRTLLM to spawn a additional process for the Proxy
 export TLLM_SPAWN_PROXY_PROCESS=1
+# This shell's pid: rank 0's server and the MPI leader are both its children, and the executor-thread pin
+# (TRTLLM_EXECUTOR_THREAD_PIN) keeps this whole tree off the executor's cores.
+export TLLM_LLMAPI_LAUNCH_PID=$$
 
 function mpi_world_size {
     if [ -n "$SLURM_NTASKS" ]; then

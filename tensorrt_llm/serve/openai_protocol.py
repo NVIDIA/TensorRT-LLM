@@ -328,6 +328,11 @@ class DisaggregatedParams(OpenAIBaseModel):
         description=("Server-private prefix-source hint for a request the "
                      "router moved to another context server; forwarded to "
                      "the context worker as a signed header."))
+    # Orchestrator -> context worker (TRTLLM_KV_L1_GLOBAL): the rank of another
+    # context worker that holds the longest cached prefix of this prompt, as
+    # {"ep": side-channel endpoint, "t": estimated tokens, "w": worker, "r":
+    # attention-DP rank}. Only a context_only request carries it.
+    kv_l1_hint: Optional[Dict[str, Any]] = None
 
 
 class ConversationParams(OpenAIBaseModel):

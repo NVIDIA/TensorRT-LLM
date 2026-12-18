@@ -161,13 +161,26 @@ extern "C" __global__ void spinUntilFlag(volatile uint32_t const* flag, uint64_t
         __nanosleep(1'000'000u);
     }
 }
+
+// Keep the stream busy for about `ns` nanoseconds of %globaltimer, with no host involvement: for setup
+// steps that need pending events but must not wait for the host.
+extern "C" __global__ void spinForNs(uint64_t ns)
+{
+    uint64_t t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    } while (t - t0 < ns);
+}
     """
     macros = [("MAX_TOKENS", str(max_tokens))]
     program_options = ProgramOptions(std="c++17", lineinfo=True, debug=debug, define_macro=macros)  # type: ignore[arg-type]
     if not debug:
         program_options.use_fast_math = True
     prog = Program(code, code_type="c++", options=program_options)
-    mod = prog.compile("cubin", name_expressions=("fillValues", "checkValues", "spinUntilFlag"))
+    mod = prog.compile(
+        "cubin", name_expressions=("fillValues", "checkValues", "spinUntilFlag", "spinForNs")
+    )
     return mod
 
 
@@ -176,7 +189,7 @@ def get_kernel(name: str, num_tokens: int) -> tuple[Kernel, int]:
 
     @lru_cache(maxsize=None)
     def impl(name: str, max_tokens: int) -> Kernel:
-        assert name in ("fillValues", "checkValues", "spinUntilFlag")
+        assert name in ("fillValues", "checkValues", "spinUntilFlag", "spinForNs")
         assert max_tokens != 0 and (max_tokens & (max_tokens - 1)) == 0, (
             "max_tokens must be a power of 2"
         )
@@ -373,6 +386,16 @@ def debug_dump_tokens(
         for j in range(1, values_per_token):
             assert token[j] == token[0]
         yield value
+
+
+def keep_stream_busy(stream: CudaStream, ns: int) -> None:
+    """Enqueue a kernel that keeps ``stream`` busy for about ``ns`` nanoseconds (no host involvement)."""
+    kernel, _ = get_kernel("spinForNs", 1)
+    _unwrap(
+        drv.cuLaunchKernel(
+            kernel._handle, 1, 1, 1, 1, 1, 1, 0, stream, ((ns,), (ctypes.c_uint64,)), 0
+        )
+    )
 
 
 class HostGate:

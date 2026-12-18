@@ -208,6 +208,17 @@ class RouterGemmMoE:
                         )
                         if out is not None:
                             return out
+                # Route tail (MUSESPARK_OPEN_TEP8_ROUTE_TAIL=wide; ring_buddy sets the hook only then): the split-K
+                # sum, routing, placement and prerouted tables of a 129..256-row call in one kernel; None -> the op.
+                route_tail = getattr(
+                    getattr(getattr(self, "experts", None), "routing_method", None),
+                    "_route_tail_wide",
+                    None,
+                )
+                if route_tail is not None:
+                    out = route_tail(hidden_states, weight, self.metap_multiplier)
+                    if out is not None:
+                        return out
                 return _op.router_gemm(hidden_states, weight, self.metap_multiplier)
         return super().router_logits(hidden_states)
 

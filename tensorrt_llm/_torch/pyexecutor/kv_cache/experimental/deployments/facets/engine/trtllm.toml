@@ -1,0 +1,12 @@
+# Engine: TensorRT-LLM, through atrium's adapter (atrium/adapters/trtllm). Owns the adapter's switch and its checksum
+# mode. The engine's own configuration is its launch recipe's, never a profile's; the part atrium relies on (the KV
+# cache manager v2, block reuse on the context servers, 512 MiB pool pieces) is checked when a rank starts, by the
+# adapter itself.
+
+[set.ctx.rank]
+TRTLLM_ATRIUM = 1
+TRTLLM_ATRIUM_CHECKSUM = 0                   # production runs; tests sample 1 FA block in N
+
+[set.gen.rank]
+TRTLLM_ATRIUM = 1
+TRTLLM_ATRIUM_CHECKSUM = 0

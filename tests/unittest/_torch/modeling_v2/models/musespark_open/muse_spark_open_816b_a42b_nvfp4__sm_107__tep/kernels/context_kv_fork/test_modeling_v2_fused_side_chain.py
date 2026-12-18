@@ -78,6 +78,8 @@ def _drafter(seed):
         _input_ln_eps=None,
         _rope_dummy_q=None,
         _cos_sin_cache_fp32=torch.randn(8192, HEAD_DIM, generator=g, device="cuda"),
+        _rope_initialized=True,
+        _runtime_position_ceiling=None,
         _is_neox=True,
         fc=types.SimpleNamespace(
             weight=randn(HIDDEN, TARGET_HIDDEN * CAPTURE, scale=0.05).contiguous(), bias=None
@@ -87,6 +89,7 @@ def _drafter(seed):
             rank=0, rows=HIDDEN, gather=_Identity(), enable_pdl=False, world=1, max_rows=None
         ),
     )
+    drafter.__dict__["_rotary_cos_sin"] = drafter._cos_sin_cache_fp32
     drafter.__dict__["project_target_hidden"] = types.MethodType(
         spec_worker.sharded_project_target_hidden, drafter
     )

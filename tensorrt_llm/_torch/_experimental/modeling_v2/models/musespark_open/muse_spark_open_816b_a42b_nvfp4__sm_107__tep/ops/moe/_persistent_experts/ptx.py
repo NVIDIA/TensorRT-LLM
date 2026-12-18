@@ -335,6 +335,27 @@ def ld_nc_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def ld_nc_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Read-only-path 32-bit load: for immutable lookup tables (e.g. smid -> die)."""
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.u32 $0, [$1];",
+            "=r,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def smid_u32(*, loc=None, ip=None) -> Uint32:
+    """Physical SM identifier of the executing CTA (``%smid``)."""
+    return Uint32(_asm(T.i32(), [], "mov.u32 $0, %smid;", "=r", loc=loc, ip=ip))
+
+
+@dsl_user_op
 def st_u32(addr: Int64, value: Uint32, *, loc=None, ip=None):
     _asm(
         None,
@@ -581,6 +602,20 @@ def sts_v4_u32(smem_addr: Int32, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, 
 
 
 @dsl_user_op
+def lds_u8(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u8 $0, [$1];",
+            "=r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def lds_u32(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         _asm(
@@ -605,6 +640,36 @@ def lds_v4_u32(smem_addr: Int32, *, loc=None, ip=None):
         ip=ip,
     )
     return [Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+@dsl_user_op
+def shfl_up_s32(val: Int32, delta: int, *, loc=None, ip=None) -> Int32:
+    """Warp shuffle up: lane ``l`` reads ``val`` from lane ``l - delta`` (unchanged if ``l < delta``)."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [Int32(val).ir_value(loc=loc, ip=ip)],
+            f"shfl.sync.up.b32 $0, $1, {int(delta)}, 0, 0xffffffff;",
+            "=r,r",
+            pure=True,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def atom_add_shared_u32(smem_addr: Int32, value: Uint32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        _asm(
+            T.i32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)],
+            "atom.shared.add.u32 $0, [$1], $2;",
+            "=r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op

@@ -29,7 +29,8 @@ row-major, one contiguous block, a GEMM output as it is -- followed by
 CTA routes every row, so each CTA reads a full copy and resets only its own).
 A thread of the quantizing warps polls its ``_VECTORS`` 16-byte pieces of a row
 where the tagged kernel would have them: vector ``v`` in sender ``owner(v)``'s slot
-(one sender per vector at TP8, two vectors per sender at TP4).
+(one sender per vector at TP8, two vectors per sender at TP4; at TP16 two senders
+per vector, ``2 v + lane // 32``, each holding a half at word ``4 (lane % 32)``).
 
 * Pool slot: float-to-BF16 rounding (``cvt.rn.bf16{x2}.f32``, the GEMM
   epilogues') turns every NaN into ``0x7FFF``, so no product holds the half
@@ -109,8 +110,8 @@ from . import unpool_direct_boundary as _direct
 from .pool_gather_fp4quant import _VECTOR_SPAN_WORDS, _VECTORS, BLOCK, HIDDEN, local_columns
 from .projection_inbox import MAX_ROWS, WIDE_MAX_ROWS
 
-#: The TP sizes this transport is laid out for: TP8 over two trays and TP4 on one.
-WORLDS = (4, 8)
+#: The TP sizes this transport is laid out for: TP8 over two trays, TP4 on one, TP16 over four.
+WORLDS = (4, 8, 16)
 #: The TP8 layout's values, which the TP8-only callers read; ``record_words(world)``
 #: and its siblings give every layout.
 WORLD = 8
@@ -123,6 +124,7 @@ PLACE_NONE = _route.PLACE_NONE
 PLACE_BALANCE = _route.PLACE_BALANCE
 PLACE_BALANCE3 = _route.PLACE_BALANCE3
 PLACE_HALF = _route.PLACE_HALF
+PLACE_BALANCE4 = _route.PLACE_BALANCE4
 #: Buffers: two that alternate call by call, a third for the last call of an odd count.
 BUFFERS = _direct.BUFFERS
 buffer_sequence = _direct.buffer_sequence
@@ -159,7 +161,7 @@ def pool_row_words(world: int) -> int:
 
 
 def check_layout(world: int, max_rows: int) -> None:
-    """Raise unless ``(world, max_rows)`` is a served layout: 8 rows at TP8 or TP4, 32 rows at TP4."""
+    """Raise unless ``(world, max_rows)`` is a served layout: 8 rows at TP16, TP8 or TP4, 32 rows at TP4."""
     if world not in WORLDS or max_rows not in (MAX_ROWS, WIDE_MAX_ROWS):
         raise ValueError(f"no direct pool layout for TP{world} and {max_rows} rows")
     if max_rows == WIDE_MAX_ROWS and world != 4:
@@ -242,11 +244,13 @@ if _AVAILABLE:
         _lt_u,
         _max_s32,
         _min_u32,
+        _place_id,
         _placed_expert,
         _PoolGatherRouteKernel,
         _popc,
         _red_shared_or,
         _redux_max_s32,
+        _ring_placement,
         _route_key,
         _row_sum,
         _sel,
@@ -634,7 +638,14 @@ if _AVAILABLE:
                     if actual_row_idx < M:
                         word = Int64(lane_in_row * 4)
                         row64 = Int64(actual_row_idx)
-                        piece = (row64 * self.pool_row_words + word) * 4
+                        if cutlass.const_expr(world > _VECTORS):
+                            # TP16: the row's second warp reads the second sender of each
+                            # vector's pair, at the same words of its slot row.
+                            piece = (
+                                row64 * self.pool_row_words + Int64((lane_in_row % 32) * 4)
+                            ) * 4 + Int64(lane_in_row // 32) * Int64(record_bytes)
+                        else:
+                            piece = (row64 * self.pool_row_words + word) * 4
                         received = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
                         start = Int64(0)
                         if cutlass.const_expr(self.guard_ns > 0):
@@ -1020,17 +1031,25 @@ if _AVAILABLE:
                         w0, w1, w2, w3 = _load_shared_words(sCensus.iterator)
                         w4, w5, w6, w7 = _load_shared_words(sCensus.iterator + 4)
                         words = [w0, w1, w2, w3, w4, w5, w6, w7]
-                        # Per block: its chunk (TP8) or its chunk pair (TP4).
+                        # Per block: its chunk (TP8) or its chunk pair (TP4); TP16: half a
+                        # chunk (``_ring_placement``).
                         per = CHUNKS // world
                         loads = []
-                        for b in cutlass.range_constexpr(world):
-                            load_b = _popc(words[per * b])
-                            for c in cutlass.range_constexpr(1, per):
-                                load_b = load_b + _popc(words[per * b + c])
-                            loads.append(load_b)
+                        if cutlass.const_expr(world <= CHUNKS):
+                            for b in cutlass.range_constexpr(world):
+                                load_b = _popc(words[per * b])
+                                for c in cutlass.range_constexpr(1, per):
+                                    load_b = load_b + _popc(words[per * b + c])
+                                loads.append(load_b)
                         lane_r = Uint32(lane) & Uint32(world - 1)
                         x2s = None
-                        if cutlass.const_expr(self.place == PLACE_BALANCE):
+                        # TP16: the blocks' presence words, the leaving levels and the window count.
+                        ring = None
+                        if cutlass.const_expr(world > CHUNKS):
+                            loads, xs, moved_r, ring = _ring_placement(
+                                self.place, words, lane_r, world, self.static_from
+                            )
+                        elif cutlass.const_expr(self.place == PLACE_BALANCE):
                             held = loads[0]
                             for b in cutlass.range_constexpr(1, world):
                                 held = _sel(_eq(lane_r, Uint32(b)), loads[b], held)
@@ -1211,8 +1230,8 @@ if _AVAILABLE:
                                 if pubs != Uint32(0):
                                     pslot = prow * TOP_K + lane
                                     pg = _ld_shared_b32(sSelected.iterator + pslot)
-                                    pplaced = _placed_expert(
-                                        pg, words, xs, self.peer_rank, x2s, world, place_half
+                                    pplaced = _place_id(
+                                        pg, words, xs, self.peer_rank, x2s, world, place_half, ring
                                     )
                                     pplaced = _sel(
                                         _lt_u(Uint32(prow), Uint32(M)),
@@ -1236,8 +1255,8 @@ if _AVAILABLE:
                             # Wide: the CTA's rows sit at their CTA-relative rows.
                             shared_index = rwarp * TOP_K + lane if self.wide else slot_index
                             g = _ld_shared_b32(sSelected.iterator + shared_index)
-                            placed = _placed_expert(
-                                g, words, xs, self.peer_rank, x2s, world, place_half
+                            placed = _place_id(
+                                g, words, xs, self.peer_rank, x2s, world, place_half, ring
                             )
                             _st_global_b32(local_ids + Int64(slot_index) * 4, placed)
                             w_bits = _ld_shared_b32(sWeights.iterator + shared_index)
@@ -1391,7 +1410,7 @@ def variant(
 
 
 class PoolDirectWorkspace:
-    """The direct transport of the routed pool kernel (``pool_into_route``) for one TP8 or TP4 group.
+    """The direct transport of the routed pool kernel (``pool_into_route``) for one TP16, TP8 or TP4 group.
 
     ``slot(buffer, rows)`` is this rank's ``[rows, local_columns(world)]`` BF16 pool
     slot of ``buffer`` (512 columns at TP8, 1024 at TP4) and ``boxes(buffer, rows)``
@@ -1426,7 +1445,7 @@ class PoolDirectWorkspace:
 
         if mapping.tp_size not in WORLDS or mapping.enable_attention_dp or mapping.cp_size != 1:
             raise ValueError(
-                "the direct pool transport needs TP8 or TP4 without attention DP or CP"
+                "the direct pool transport needs TP16, TP8 or TP4 without attention DP or CP"
             )
         check_layout(int(mapping.tp_size), int(max_rows))
         self.rank = mapping.tp_rank

@@ -1,0 +1,12 @@
+# Model: Muse Spark 816B-A42B, NVFP4 checkpoint. Owns the rewind tail of its window snapshots. Its layer groups, their
+# window, the block size and the bytes per block are what the ranks' hello reports (the engine's KV cache manager
+# layout), never values here.
+
+[set.service]
+rewind_tokens = 1024
+
+[set.ctx.rank]
+TRTLLM_ATRIUM_REWIND_TOKENS = 1024           # = the service's rewind_tokens
+
+[set.gen.rank]
+TRTLLM_ATRIUM_REWIND_TOKENS = 1024

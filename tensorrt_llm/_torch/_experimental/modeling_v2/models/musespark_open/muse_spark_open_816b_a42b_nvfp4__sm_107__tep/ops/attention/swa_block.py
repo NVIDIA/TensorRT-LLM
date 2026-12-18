@@ -1629,7 +1629,7 @@ _CL8W_SRC = _CL8_SRC.split('extern "C" __global__')[0] + _CL8W_KERNEL
 _CL8_TEP8_WIDE_MIN_REQUESTS = 0
 #: ``cl8_tep8_fast`` (``configure``; the ``swa_one_cluster_block`` lever's TEP8_FAST): the TEP8 one-CTA CL8 steps
 #: launch ``swa_cl8f``, swa_cl8's exact arithmetic restructured (BITWISE to swa_cl8: out and the appended cache bytes;
-#: chain re-time vs swa_cl8, 1 VR GPU, PDL pred / succ stubs: -0.9..-1.4 us per layer at 2..9 requests). Its source is
+#: a shorter chain than swa_cl8 at 2..9 requests). Its source is
 #: swa_cl8's helpers plus ``_CL8F_HELPERS`` and ``_CL8F_KERNEL`` (``-DRS``, ``-DEARLYDEP``; keyed).
 _CL8_TEP8_FAST = False
 #: ``cl8_tep8_row_split_max_requests``: up to this many requests swa_cl8f runs RS 2 (grid 8 x 2 HKV x requests: two
@@ -1639,7 +1639,7 @@ CL8_TEP8_ROW_SPLIT_LIMIT = 5
 #: ``cl8_tep8_early_dependents``: swa_cl8f releases its PDL dependents at entry (-DEARLYDEP=1).
 _CL8_TEP8_EARLY_DEPENDENTS = False
 #: ``cl8_tep8_fast_one_request``: TEP8 one-request steps launch swa_cl8f at RS CL8_TEP8_ONE_REQUEST_RS (order-only vs the
-#: split / combine kernels they replace; 1 VR GPU chain: 10.2 -> 3.6 us; in-server split + combine exposed 7.1 us).
+#: split / combine kernels they replace, whose launches it removes).
 _CL8_TEP8_FAST_ONE_REQUEST = False
 CL8_TEP8_ONE_REQUEST_RS = 2
 #: ``cl8_tep8_fast_max_requests``: swa_cl8f only up to this many requests (0: no limit); e.g. 6 keeps the 72-row (9-request)
@@ -1653,8 +1653,7 @@ _CL8_TEP8_FAST_POSTSTAGE = False
 #: POSTSTAGE 0 (no K/V held in registers across the wait), ``__launch_bounds__(NT, 2)`` (96 registers + an 88 B spill)
 #: and its partial staging (17,408 B) on the K region, which is dead after QK and P.V (the staging follows the key-half
 #: combine), so its layout ends at 99,712 B like the two-CTA swa_cl8's and it launches with ``_CL8_TWO_CTA_SMEM``.
-#: The same bits as the two-CTA swa_cl8 (R 12 / 14 / 16, out + pool); 1 VR GPU, 46-launch graphs at 150k:
-#: 8.59 / 8.67 / 8.70 -> 6.70 / 6.95 / 7.22 us per call at 12 / 14 / 16 requests.
+#: The same bits as the two-CTA swa_cl8 (R 12 / 14 / 16, out + pool); faster per call at 12 / 14 / 16 requests.
 _CL8_TEP8_FAST_TWO_CTA = False
 #: Debug, eager only (``MUSESPARK_OPEN_SWA_F2_SHADOW=1``, default off): every f2 launch outside a capture is followed by the
 #: two-CTA swa_cl8 on the same arguments (it rewrites the step's K/V with the same bytes); the outputs and the step rows'

@@ -88,6 +88,14 @@ reviews:
   path_filters:
     # Vendored/adapted FlashInfer kernels; excluded from review.
     - "!tensorrt_llm/_torch/attention/backends/prims_ts/**"
+    # Vendored Atrium (3rdparty/vendor_sources.lock.yaml); excluded from review.
+    - "!tensorrt_llm/_torch/pyexecutor/kv_cache/experimental/atrium/**"
+    - "!tensorrt_llm/_torch/pyexecutor/kv_cache/experimental/deployments/**"
+    - "!tests/unittest/_torch/pyexecutor/kv_cache/experimental/atrium/**"
+    - "!tests/unittest/_torch/pyexecutor/kv_cache/experimental/deployments/**"
+    # Byte-for-byte header copies of the musespark_open prerouted MoE (include/MANIFEST.sha256; the cutlass
+    # v4.4.2 part is in 3rdparty/vendor_sources.lock.yaml); excluded from review.
+    - "!tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/*/ops/moe/_prerouted/include/**"
 
   path_instructions:
     # Production-code coverage review. This is required because tests/** rules

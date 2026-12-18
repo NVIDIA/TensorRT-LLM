@@ -39,7 +39,7 @@ from tensorrt_llm.inputs.chat_template_guard import \
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
-from tensorrt_llm.logger import logger
+from tensorrt_llm.logger import logger, nonblocking_logs, route_uvicorn_logs
 from tensorrt_llm.serve._telemetry import create_uvicorn_server
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   AnthropicResponseError,
@@ -456,7 +456,7 @@ class OpenAIDisaggServer:
         200 whose body is cut off.
         """
         try:
-            first_chunk = await anext(generator)
+            first_chunk = await anext(generator)  # noqa: F821  (builtin since Python 3.10)
         except StopAsyncIteration:
             return generator
 
@@ -604,11 +604,15 @@ class OpenAIDisaggServer:
 
     async def __call__(self, host: str, port: int, sockets: list[socket.socket] | None = None):
         keep_alive_timeout = self._config.server_keep_alive_timeout
+        # Non-blocking TRT-LLM logging: uvicorn logs through its handlers, not synchronously on the event loop.
+        log_kwargs = {"log_config": None} if nonblocking_logs() else {}
         config = uvicorn.Config(self.app,
                                 host=host,
                                 port=port,
                                 log_level=logger.level,
-                                timeout_keep_alive=keep_alive_timeout)
+                                timeout_keep_alive=keep_alive_timeout,
+                                **log_kwargs)
+        route_uvicorn_logs()
         await create_uvicorn_server(config).serve(sockets=sockets)
 
     async def _sync_server_clock(self, server: str):

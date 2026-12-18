@@ -52,6 +52,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     RxSession,
     TransferWorker,
     TransferWorkerConfig,
+    _dflash_state,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.pp_lagged_consensus import (
     PP_DISAGG_LAGGED_CONSENSUS_ENV,
@@ -138,6 +139,143 @@ def _gen_status_pipeline_requested() -> bool:
         "on",
         "yes",
     )
+
+
+_KV_DIGEST_DIR_ENV = "TRTLLM_DISAGG_KV_DIGEST_DIR"
+
+
+class _KvDigest:
+    """Debug hook (TRTLLM_DISAGG_KV_DIGEST_DIR=<dir>, default off): per-block KV digests on both sides.
+
+    The context side digests a request's pages when its last slice is published, the generation
+    side when its receive completes (before any generation step writes into the last page). Each
+    rank appends one JSON line per request to ``<dir>/kv_digest_<instance>_<rank>.jsonl``:
+    ``{"side", "sid", "groups": [{"lg", "pool", "ords", "d"}], "dflash"}`` where ``ords`` are the
+    block ordinals this side holds (index into the positional table), ``d`` the 64-bit digest of
+    every buffer of that block in the view (all layers, K and V; ``buffer_entries`` ranges only),
+    and ``dflash`` the digest of the request's DFlash drafter-state staging slot when
+    TRTLLM_DFLASH_DISAGG_STATE=1. A comparison script pairs the two sides by session id and
+    compares the ordinals both hold. Every digest synchronizes the stream: smoke runs only.
+    """
+
+    _MUL = 0x9E3779B97F4A7C15 - (1 << 64)  # golden-ratio odd constant as signed int64
+
+    def __init__(self, out_dir: str, instance: str, rank: int) -> None:
+        os.makedirs(out_dir, exist_ok=True)
+        self._path = os.path.join(out_dir, f"kv_digest_{instance}_{rank}.jsonl")
+        self._weights = {}
+        logger.info(f"KV digest hook: writing {self._path}")
+
+    def _w(self, n: int, device) -> torch.Tensor:
+        w = self._weights.get(n)
+        if w is None:
+            w = torch.arange(1, n + 1, dtype=torch.int64, device=device) * self._MUL + 1
+            self._weights[n] = w
+        return w
+
+    def _digest_rows(self, view: torch.Tensor) -> torch.Tensor:
+        """[rows, n] int32/uint8 -> [rows] int64 wrap-around weighted sums."""
+        x = view.to(torch.int64)
+        return (x * self._w(x.shape[1], x.device)).sum(dim=1)
+
+    def blocks(self, page_table, block_ids_per_groups, tp: int = 1, tp_rank: int = 0) -> list:
+        """Per-block digests per (layer group, pool view). ``d`` as before (entry-order weights, this
+        rank's own byte positions). ``dl``: a second digest that is
+        additive over a tensor-parallel head split, so a generation rank holding all heads can be
+        checked against the SUM over the ``tp`` context ranks: every buffer entry is weighted by
+        its (local_layer_id, buffer index within the layer) key, and every word by its position in
+        the full-head buffer (rank ``tp_rank``'s heads start at ``tp_rank * entry size``; HND,
+        head-major buffers). With tp == 1 ``dl`` is the rank's own full-head digest."""
+        from tensorrt_llm._torch.disaggregation.resource.utils import get_physical_pool
+        from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+
+        out = []
+        for lg_idx, lg in enumerate(page_table.layer_groups):
+            if lg.kind != CacheKind.PAGED or lg_idx >= len(block_ids_per_groups):
+                continue
+            ids = np.asarray(block_ids_per_groups[lg_idx], dtype=np.int64)
+            ords = np.flatnonzero(ids >= 0)
+            if ords.size == 0:
+                continue
+            for pv in lg.pool_views:
+                pool = get_physical_pool(page_table, lg_idx, pv.pool_idx)
+                entries = pv.buffer_entries
+                stride = int(pool.slot_stride_bytes)
+                span = (int(pool.num_slots) - 1) * stride + max(
+                    int(e["offset"]) + int(e["size"]) for e in entries
+                )
+                # Word granularity when every range is 4-byte aligned, bytes otherwise.
+                g = (
+                    4
+                    if all(int(e["offset"]) % 4 == 0 and int(e["size"]) % 4 == 0 for e in entries)
+                    and stride % 4 == 0
+                    and int(pool.base_address) % 4 == 0
+                    else 1
+                )
+                raw = convert_to_torch_tensor(
+                    TensorWrapper(
+                        int(pool.base_address),
+                        torch.int32 if g == 4 else torch.uint8,
+                        [(span + g - 1) // g],
+                    )
+                )
+                slots = torch.as_tensor(ids[ords], dtype=torch.int64, device=raw.device)
+                acc = torch.zeros(ords.size, dtype=torch.int64, device=raw.device)
+                accl = torch.zeros(ords.size, dtype=torch.int64, device=raw.device)
+                seen = {}
+                for k, e in enumerate(entries):
+                    lid = int(e["local_layer_id"])
+                    bi = seen.get(lid, 0)
+                    seen[lid] = bi + 1
+                    keyw = lid * 8 + bi + 1
+                    off, size = int(e["offset"]), int(e["size"])
+                    v = raw.as_strided((int(pool.num_slots), size // g), (stride // g, 1), off // g)
+                    rows_per_chunk = max(1, (256 << 20) // (v.shape[1] * 8))
+                    for c in range(0, slots.numel(), rows_per_chunk):
+                        sel = slots[c : c + rows_per_chunk]
+                        acc[c : c + sel.numel()] += self._digest_rows(v[sel]) * (k + 1)
+                        n = v.shape[1]
+                        wl = (
+                            torch.arange(1, n + 1, dtype=torch.int64, device=raw.device)
+                            + tp_rank * n
+                        ) * self._MUL + 1
+                        accl[c : c + sel.numel()] += (v[sel].to(torch.int64) * wl).sum(dim=1) * keyw
+                out.append(
+                    {
+                        "lg": lg_idx,
+                        "pool": int(pv.pool_idx),
+                        "ords": ords.tolist(),
+                        "d": acc.tolist(),
+                        "dl": accl.tolist(),
+                        "tp": int(tp),
+                        "tp_rank": int(tp_rank),
+                    }
+                )
+        return out
+
+    def slot(self, tensor: Optional[torch.Tensor]) -> Optional[int]:
+        if tensor is None:
+            return None
+        return int(self._digest_rows(tensor.reshape(1, -1)).item())
+
+    def write(
+        self, side: str, sid: int, groups: list, dflash: Optional[int], rank: int = -1
+    ) -> None:
+        import json
+
+        with open(self._path, "a") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "side": side,
+                        "sid": int(sid),
+                        "rank": int(rank),
+                        "groups": groups,
+                        "dflash": dflash,
+                    }
+                )
+                + "\n"
+            )
 
 
 def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
@@ -324,6 +462,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self.kv_transfer_timeout_ms = cache_transceiver_config.kv_transfer_timeout_ms
         if self.kv_transfer_timeout_ms is None:
             raise ValueError("KvCacheTransceiverV2 requires a finite kv_transfer_timeout_ms")
+        # A DFlash drafter-state capture is not reclaimed by its unbound TTL while this request's send may still
+        # come: the TTL becomes max(300 s, timeout + 60 s).
+        # getattr: a dflash module without the drafter-state port has no TTL to set.
+        from ..speculative import dflash as _dflash
+
+        set_disagg_state_transfer_timeout = getattr(
+            _dflash, "set_disagg_state_transfer_timeout", None
+        )
+        if set_disagg_state_transfer_timeout is not None:
+            set_disagg_state_transfer_timeout(self.kv_transfer_timeout_ms)
         self.kv_transfer_poll_interval_ms = cache_transceiver_config.kv_transfer_poll_interval_ms
         self._sender_future_timeout_ms = (
             cache_transceiver_config.kv_transfer_sender_future_timeout_ms
@@ -1149,6 +1297,30 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             req.context_phase_params.first_gen_tokens = first_gen_tokens
             req.context_phase_params.draft_tokens = draft_tokens
 
+    def _write_kv_digest(self, side: str, req: LlmRequest, session_id: int) -> None:
+        """TRTLLM_DISAGG_KV_DIGEST_DIR debug hook (see _KvDigest); never fails the request."""
+        try:
+            digest = getattr(self, "_kv_digest", None)
+            if digest is None:
+                digest = _KvDigest(
+                    os.environ[_KV_DIGEST_DIR_ENV], str(self._instance_name), int(self._dist.rank)
+                )
+                self._kv_digest = digest
+            ri = self._transfer_worker._rank_info
+            page_table = ri.page_table
+            tp = int(ri.tp_size_per_dp_group)
+            groups = digest.blocks(
+                page_table,
+                self._describe_local(req).block_ids_per_layer_groups,
+                tp=tp,
+                tp_rank=int(ri.tp_rank) % max(1, tp),
+            )
+            st = _dflash_state()
+            staged = st.staged_view(session_id, side) if st is not None else None
+            digest.write(side, session_id, groups, digest.slot(staged), rank=int(self._dist.rank))
+        except Exception as e:  # debug only
+            logger.warning(f"KV digest hook failed for session {session_id} ({side}): {e}")
+
     def _get_or_create_send_session(self, req: LlmRequest) -> Optional[TxSessionBase]:
         self._ever_had_send_session = True
         rid = get_unique_rid(req)
@@ -1284,6 +1456,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             else:
                 extent = self._create_cache_extent(req)
             chunk = extent.local
+            if chunk.is_last:
+                st = _dflash_state()
+                if st is not None:
+                    # Before publication: the sender may build the last slice's write at once.
+                    st.bind(session.disagg_request_id, req.py_request_id)
+                if os.environ.get(_KV_DIGEST_DIR_ENV):
+                    self._write_kv_digest("ctx", req, session.disagg_request_id)
             # The handle that comes back is the contract's answer about this piece. What retires
             # the request is the sweep over the session tables, as it was before.
             PeerPublish(session, req).publish(extent)
@@ -1334,6 +1513,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 )
                 if self._need_aux_transfer(req):
                     self._apply_aux(session, req)
+                st = _dflash_state()
+                if st is not None:
+                    st.received(session.disagg_request_id, req.py_request_id)
                 self._assert_disagg_history_declared(req)
                 req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
             else:
@@ -2036,6 +2218,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             req.set_kv_cache_size(getattr(req, "py_kv_cache_xfer_bytes", 0))
             if self._need_aux_transfer(req):
                 self._apply_aux(session, req)
+            if os.environ.get(_KV_DIGEST_DIR_ENV):
+                self._write_kv_digest("gen", req, session.disagg_request_id)
+            st = _dflash_state()
+            if st is not None:
+                # The staging slot landed with the KV; the DFlash worker installs it.
+                st.received(session.disagg_request_id, req.py_request_id)
             self._assert_disagg_history_declared(req)
             self._close_session_or_raise(session, rid, "completed")
             req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
@@ -2168,6 +2356,31 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if has_transferring:
             return False
         return True
+
+    def abandon_unpublished_receive(self, req: LlmRequest) -> bool:
+        """Tell the context peer that ``req``'s receive, which never started, is abandoned.
+
+        ``cancel_request`` only reaches a peer through a recv session's recorded sender endpoints; a request that ends
+        before ``request_and_receive_async`` (the disagg coordinator holds publication until the admission readiness
+        event completes, ``defer_unready_gen_receives``) has none, so the context worker would keep the send session and
+        the DFlash staging slot until the transfer timeout.
+        Publishes nothing (the message carries only the request id). Returns True when a cancel was sent;
+        False when there is nothing to tell: a recv session exists (``cancel_request`` owns that case), no context peer
+        is known yet, or the ownership-enforced mode is on. Never raises: a failed notice is bounded by the timeout.
+        """
+        if getattr(self, "_fp4_mla_bridge_enabled", False):
+            return False
+        rid = get_unique_rid(req)
+        params = req.py_disaggregated_params
+        if rid is None or params is None or rid in self._recv_sessions:
+            return False
+        try:
+            return bool(self._transfer_worker.abandon_unpublished_receive(params, rid))
+        except Exception as error:
+            logger.warning(
+                f"abandon_unpublished_receive: could not notify the context peer for rid={rid}: {error!r}"
+            )
+            return False
 
     def get_disaggregated_params(self) -> Dict[str, Any]:
         # Keep this aligned with fields populated in respond_and_send_async().

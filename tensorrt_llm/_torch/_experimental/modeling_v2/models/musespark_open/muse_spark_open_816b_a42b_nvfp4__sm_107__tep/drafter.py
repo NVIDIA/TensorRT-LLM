@@ -52,6 +52,19 @@ def adopt_drafter(shell, plan: "_dispatch.Plan") -> None:
         from .kernels.wide_drafter_window_attention import attention as _wide_window
 
         _wide_window.install(shell.llm.draft_model)
+    elif plan.enabled("tep8_drafter_wide_gemms") and plan.param(
+        "tep8_drafter_wide_gemms", "WIDE_WINDOW_MIN_ROWS"
+    ):
+        # TP8: block decodes of WIDE_WINDOW_MIN_ROWS+ rows on the multi-request window op (opt-in).
+        from .kernels.wide_drafter_window_attention import attention as _wide_window
+
+        _wide_window.install_tep8(
+            shell.llm.draft_model,
+            plan.param("tep8_drafter_wide_gemms", "WIDE_WINDOW_MIN_ROWS"),
+            plan.param("tep8_drafter_wide_gemms", "WIDE_WINDOW_SPLITS"),
+            plan.param("tep8_drafter_wide_gemms", "WIDE_WINDOW_WARPS"),
+            plan.param("tep8_drafter_wide_gemms", "WIDE_WINDOW_STAGES"),
+        )
     if plan.enabled("draft_head"):
         from .kernels.draft_head import head as _draft_head
 
@@ -61,6 +74,15 @@ def adopt_drafter(shell, plan: "_dispatch.Plan") -> None:
         from .kernels.wide_draft_topk import exchange as _wide_topk
 
         _wide_topk.install(shell.llm)
+    elif (
+        plan.enabled("draft_head")
+        and plan.enabled("tep8_drafter_wide_gemms")
+        and plan.param("tep8_drafter_wide_gemms", "RANK_TOPK_MIN_ROWS")
+    ):
+        # TP8: draft heads of RANK_TOPK_MIN_ROWS+ draft rows exchange each rank's own top-k (opt-in; bitwise).
+        from .kernels.wide_draft_topk import exchange as _wide_topk
+
+        _wide_topk.install(shell.llm, plan.param("tep8_drafter_wide_gemms", "RANK_TOPK_MIN_ROWS"))
     if plan.enabled("draft_head_sampled"):
         # On the worker class draft_head just set, before fused_accept derives from it.
         from .kernels.draft_head import head as _draft_head

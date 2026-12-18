@@ -159,10 +159,11 @@ void KvCacheManager::shutdown()
         return;
     }
     _checkNoLivingKvCaches("shutdown()");
-    clearReusableBlocks();
     TLLM_CHECK_DEBUG(mStorage);
     // Store ops still in flight read or write host-tier slots and the staging buffer that destroy() frees.
     detachStoreLevelIo();
+    mStorage->releaseAllExternal();
+    clearReusableBlocks();
 
     // Post-condition: after clearing all reusable blocks and with no active KvCaches,
     // no evictable pages should remain.
@@ -184,6 +185,185 @@ void KvCacheManager::clearReusableBlocks()
     _checkNoLivingKvCaches("clear_reusable_blocks()");
     TLLM_CHECK_DEBUG(mRadixTree);
     mRadixTree->clear();
+}
+
+KvCacheManager::CommittedDropCounts KvCacheManager::dropCommittedBlocks(
+    ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    if (blockRanges.size() % 2 != 0)
+    {
+        throw std::invalid_argument("dropCommittedBlocks: block ranges come in (begin, end) pairs");
+    }
+    CommittedDropCounts counts{};
+    std::vector<Block*> const blocks = mRadixTree->walkFullBlocks(reuseScope, tokens, knownNoDigest);
+    counts.matchedBlocks = static_cast<int>(blocks.size());
+    // Strong references first: dropping one page can detach the rest of its subtree (whose blocks
+    // then release their pages), so no Block* is read after the first drop.
+    std::vector<SharedPtr<CommittedPage>> pages;
+    for (size_t r = 0; r < blockRanges.size(); r += 2)
+    {
+        int const lo = std::max(blockRanges[r], 0);
+        int const hi = std::min(blockRanges[r + 1], counts.matchedBlocks);
+        for (int b = lo; b < hi; ++b)
+        {
+            Block* const blk = blocks[static_cast<size_t>(b)];
+            for (LifeCycleId lc{0}; lc < mRadixTree->numLifeCycles(); ++lc)
+            {
+                CommittedPage* const page = blk->getPage(lc);
+                if (page != nullptr)
+                {
+                    pages.push_back(dynamicPointerCast<CommittedPage>(page->sharedFromThis()));
+                }
+            }
+        }
+    }
+    for (auto const& page : pages)
+    {
+        if (!page)
+        {
+            continue;
+        }
+        if (page->status() != PageStatus::DROPPABLE)
+        {
+            ++counts.held;
+        }
+        else if (!page->scheduledForEviction())
+        {
+            ++counts.unqueued;
+        }
+        else
+        {
+            page->manager->excludeFromEviction(*page);
+            ++counts.dropped;
+        }
+    }
+    pages.clear(); // the drops take effect here: pages unlink from the tree, slots go back to the pool
+    return counts;
+}
+
+KvCacheManager::CommittedPriorityCounts KvCacheManager::reprioritizeCommittedBlocks(ReuseScope const& reuseScope,
+    TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges, Priority priority)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    if (blockRanges.size() % 2 != 0)
+    {
+        throw std::invalid_argument("reprioritizeCommittedBlocks: block ranges come in (begin, end) pairs");
+    }
+    if (priority < kPriorityMin || priority > kPriorityMax)
+    {
+        throw std::invalid_argument("reprioritizeCommittedBlocks: priority out of range");
+    }
+    CommittedPriorityCounts counts{};
+    std::vector<Block*> const blocks = mRadixTree->walkFullBlocks(reuseScope, tokens, knownNoDigest);
+    counts.matchedBlocks = static_cast<int>(blocks.size());
+    for (size_t r = 0; r < blockRanges.size(); r += 2)
+    {
+        int const lo = std::max(blockRanges[r], 0);
+        int const hi = std::min(blockRanges[r + 1], counts.matchedBlocks);
+        for (int b = lo; b < hi; ++b)
+        {
+            Block* const blk = blocks[static_cast<size_t>(b)];
+            for (LifeCycleId lc{0}; lc < mRadixTree->numLifeCycles(); ++lc)
+            {
+                CommittedPage* const page = blk->getPage(lc);
+                if (page == nullptr)
+                {
+                    continue;
+                }
+                if (page->priority == priority)
+                {
+                    ++counts.unchanged;
+                }
+                else if (page->status() != PageStatus::DROPPABLE)
+                {
+                    page->priority = priority; // scheduled under it when the request releases it
+                    ++counts.held;
+                }
+                else if (!page->scheduledForEviction())
+                {
+                    page->priority = priority;
+                    ++counts.unqueued;
+                }
+                else
+                {
+                    // Out of the queue and back in under the new priority, a strong reference across: the queue's
+                    // is the page's only owner, and nothing may drop it in between.
+                    SharedPtr<Page> const keep = page->sharedFromThis();
+                    page->manager->excludeFromEviction(*page);
+                    page->priority = priority;
+                    page->manager->scheduleForEviction(*page);
+                    ++counts.requeued;
+                }
+            }
+        }
+    }
+    return counts;
+}
+
+std::vector<uint64_t> KvCacheManager::borrowExternalPages(
+    LifeCycleId lifeCycle, int count, Priority priority, Priority floor, CudaStream stream)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->borrowExternal(lifeCycle, static_cast<SlotCount>(count), priority, floor, stream);
+}
+
+std::vector<bool> KvCacheManager::holdExternalPages(std::vector<uint64_t> const& tags)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->holdExternal(tags);
+}
+
+int KvCacheManager::unholdExternalPages(std::vector<uint64_t> const& tags, Priority priority, CudaStream stream)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return static_cast<int>(mStorage->unholdExternal(tags, priority, stream));
+}
+
+int KvCacheManager::releaseExternalPages(std::vector<uint64_t> const& tags, CudaStream stream)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return static_cast<int>(mStorage->releaseExternal(tags, stream));
+}
+
+std::vector<uint64_t> KvCacheManager::takeRevokedExternalPages()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->takeRevokedExternal();
+}
+
+std::vector<int64_t> KvCacheManager::externalPageSlotIds(std::vector<uint64_t> const& tags)
+{
+    KVCM2_REJECT_IF_POISONED();
+    // Exclusive: reading a WeakPtr takes a (non-atomic) reference.
+    auto const apiLock = lockExclusive();
+    return mStorage->externalSlotIds(tags);
+}
+
+int KvCacheManager::numExternalPages() const
+{
+    auto const apiLock = lockShared();
+    return static_cast<int>(mStorage->numExternalPages());
+}
+
+int KvCacheManager::numEvictablePagesBelow(LifeCycleId lifeCycle, Priority bound) const
+{
+    auto const apiLock = lockShared();
+    return static_cast<int>(mStorage->numEvictableBelow(lifeCycle, bound));
+}
+
+std::pair<uintptr_t, int64_t> KvCacheManager::externalPageGenerations(LifeCycleId lifeCycle)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->externalGenerations(lifeCycle);
 }
 
 std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, TokenSpan inputTokens,
@@ -495,6 +675,10 @@ bool KvCacheManager::resize(CacheLevel level, size_t quota, bool bestEfforts)
         throw std::invalid_argument(
             "Cache level " + std::to_string(level.value()) + " is not resizable while the store level is attached");
     }
+    // Defragmentation relocates pages; slots lent outside the tree (external pages) must not move.
+    TLLM_CHECK_WITH_INFO(mStorage->numExternalPages() == 0,
+        "level adjustment with %lld external page(s) lent; release them first",
+        static_cast<long long>(mStorage->numExternalPages()));
     // Same precondition as adjust(): _adjustLevel may defragment, invalidating any page index an
     // ACTIVE cache holds.
     for (KvCache* kvc : mLivingKvCaches)
@@ -1202,6 +1386,10 @@ void KvCacheManager::adjust()
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
+    // Defragmentation relocates pages; slots lent outside the tree (external pages) must not move.
+    TLLM_CHECK_WITH_INFO(mStorage->numExternalPages() == 0,
+        "level adjustment with %lld external page(s) lent; release them first",
+        static_cast<long long>(mStorage->numExternalPages()));
     for (KvCache* kvc : mLivingKvCaches)
         TLLM_CHECK_WITH_INFO(kvc->status() == KvCache::Status::SUSPENDED,
             "level adjustment requires every KvCache to be SUSPENDED: _adjustLevel may "

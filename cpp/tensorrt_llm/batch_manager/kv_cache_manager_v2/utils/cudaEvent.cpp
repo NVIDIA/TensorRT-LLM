@@ -269,6 +269,35 @@ CudaEventPool& CudaEventPool::instance()
     return pool;
 }
 
+namespace
+{
+
+constexpr int kDefaultStreamPoolSize = 128;
+
+//! Initial size of the migration stream pool, from TLLM_KV_CACHE_MANAGER_V2_STREAM_POOL_SIZE (a positive integer;
+//! unset or invalid: 128). The pool hands out its streams in FIFO order, so a migration burst cycles through every
+//! pooled stream. Each migration waits on the ready events of its pages, which can belong to work still running, and
+//! a stream that shares a hardware work queue (CUDA_DEVICE_MAX_CONNECTIONS, at most 32) with a waiting migration
+//! stream cannot start its own work before that wait ends. A pool small enough for all streams of the process to fit
+//! into the work queues keeps other streams (e.g. KV transfer copies) out of those queues.
+int readStreamPoolSizeEnv() noexcept
+{
+    char const* value = std::getenv("TLLM_KV_CACHE_MANAGER_V2_STREAM_POOL_SIZE");
+    if (value == nullptr || value[0] == '\0')
+    {
+        return kDefaultStreamPoolSize;
+    }
+    char* end = nullptr;
+    long const parsed = std::strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < 1 || parsed > 4096)
+    {
+        return kDefaultStreamPoolSize;
+    }
+    return static_cast<int>(parsed);
+}
+
+} // namespace
+
 CudaStreamPool::CudaStreamPool()
     : SimplePool(
         []() -> CUstream
@@ -278,7 +307,7 @@ CudaStreamPool::CudaStreamPool()
             return s;
         },
         [](CUstream s) { cuStreamDestroy(s); },
-        /*initSize=*/128)
+        /*initSize=*/readStreamPoolSizeEnv())
 {
 }
 

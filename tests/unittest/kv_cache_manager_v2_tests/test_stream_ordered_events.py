@@ -19,6 +19,10 @@ or unset. Each case holds a producer stream open with a host gate and then check
 the ordering the wait / merge helpers establish (a consumer marker must not complete while the
 gate is held, and must complete after it is released), and, with the switch on, which waits and
 merges the helpers skipped (the process-wide counters).
+
+The worker first makes the KV cache manager create its pool of temporary streams (see
+_warm_temporary_stream_pool): creating it inside a case, while a HostGate holds a stream, would make the
+host wait there until the gate kernel gives up, and the case would then check a gate that no longer holds.
 """
 
 import json
@@ -45,6 +49,25 @@ def _counters_delta(intro, before):
     return {k: after[k] - before[k] for k in after}
 
 
+def _warm_temporary_stream_pool(intro, a: int, b: int) -> dict:
+    """Make the first merge that needs a temporary stream now, outside every gated case.
+
+    The KV cache manager creates its pool of temporary streams (128 of them) at that first merge, and on
+    GB300 creating a stream waits for the kernels already running on the device. Inside a case that would
+    be a HostGate's spin kernel, which only ends when the host releases it or its bail-out budget runs out:
+    the host thread waits in the merge until the budget is gone, and the case then sees a gate that no
+    longer holds (cases 3 with the switch off and 4 with it on failed that way, the merges being right).
+    The two events are pending, on two streams, so the merge needs a temporary stream in either mode.
+    """
+    from kernels import keep_stream_busy
+
+    before = intro.stream_ordered_event_counters()
+    keep_stream_busy(a, 200_000_000)
+    keep_stream_busy(b, 200_000_000)
+    intro.merge_events([intro.CachedCudaEvent(a), intro.CachedCudaEvent(b)]).synchronize()
+    return _counters_delta(intro, before)
+
+
 def _worker() -> dict:
     """Run every case in this process and return their observations."""
     sys.path.insert(0, _TEST_DIR)
@@ -61,6 +84,9 @@ def _worker() -> dict:
     def sync_all():
         for h in (a_holder, b_holder, c_holder):
             h.synchronize()
+
+    out["warm_pool"] = _warm_temporary_stream_pool(intro, a, b)
+    sync_all()
 
     # 1. A stream waiting for its own earlier event.
     before = intro.stream_ordered_event_counters()
@@ -171,6 +197,9 @@ def _run(enabled: bool) -> dict:
 def test_orderings_hold(enabled):
     r = _run(enabled)
     assert r["enabled"] is enabled
+    if enabled:
+        # The warm-up merge did create a temporary stream (with the switch off it is not counted).
+        assert r["warm_pool"]["merges_with_stream"] == 1, r["warm_pool"]
     assert r["latest_blocked"] and r["latest_done_after_release"]
     assert r["merge_same_blocked"]
     assert r["merge_cross_blocked_on_b"]

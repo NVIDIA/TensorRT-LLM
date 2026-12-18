@@ -210,6 +210,12 @@ class Distributed(ABC):
             obj = self.cp_broadcast(obj, root=root, **kwargs)
         return obj
 
+    def tp_scatter(self, objs, root=0):
+        """Scatter one object per TP rank from *root*: TP rank ``i`` receives ``objs[i]`` (``objs`` is ignored
+        on the other ranks). Only the MPI backend implements it (the light attention-DP request broadcast)."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement tp_scatter")
+
     @abstractmethod
     def tp_allgather(self, obj, *, small_payload: bool = False):
         pass
@@ -622,6 +628,123 @@ def safe_gather(
     return None
 
 
+#: safe_scatter's single-round limit on the total payload (MPI int32 counts and displacements). A module
+#: constant so that the chunked path can be exercised with small payloads in tests.
+_SCATTERV_MAX_TOTAL_BYTES = int(np.iinfo(np.int32).max)
+
+
+def safe_scatter(
+    comm: Any,
+    objs: Optional[List[Any]],
+    root: int = 0,
+    chunk_size: int = 4 * 1024 * 1024,
+) -> Any:
+    """Scatter one picklable object per rank from *root*: rank ``i`` receives ``objs[i]``.
+
+    *root* serializes each object once with ``pickle.dumps`` and broadcasts the per-rank payload lengths with a
+    buffer ``MPI_Bcast`` (1 MPI collective). The raw bytes then go out with one ``MPI_Scatterv`` when the total
+    fits in int32 counts and displacements, otherwise in rounds of at most ``chunk_size`` bytes per rank (1
+    ``MPI_Scatterv`` per round). Every rank receives every length, so every rank issues the same collectives. A
+    ``None`` entry travels as zero bytes and comes back as ``None`` without unpickling; *root* keeps its own entry
+    and does not send it to itself.
+
+    Args:
+        comm: MPI communicator (``MPI.Comm`` instance) to scatter over.
+        objs: On *root*, a list with one picklable object (or ``None``) per rank of *comm*. Ignored elsewhere.
+        root: Rank that holds the objects.
+        chunk_size: Per-round max bytes sent to one rank when the total exceeds the int32 limit (default 4 MB).
+
+    Returns:
+        This rank's object.
+    """
+    if not ENABLE_MULTI_DEVICE:
+        return objs[0]
+    if MPI is None:
+        raise RuntimeError(
+            "mpi4py is required when ENABLE_MULTI_DEVICE is True")
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be > 0")
+    rank = comm.Get_rank()
+    size = comm.Get_size()
+
+    # Lengths of every rank's payload; -1 everywhere signals a root failure.
+    lengths = np.zeros(size, dtype=np.int64)
+    payloads = None
+    if rank == root:
+        try:
+            if objs is None or len(objs) != size:
+                raise ValueError(
+                    f"expected {size} objects to scatter, got {None if objs is None else len(objs)}"
+                )
+            payloads = [
+                b"" if obj is None or i == root else pickle.dumps(
+                    obj, protocol=pickle.HIGHEST_PROTOCOL)
+                for i, obj in enumerate(objs)
+            ]
+            lengths[:] = [len(payload) for payload in payloads]
+        except Exception as e:
+            lengths[:] = -1
+            comm.Bcast([lengths, MPI.INT64_T], root=root)
+            raise RuntimeError(f"Serialization failed: {str(e)}") from e
+    comm.Bcast([lengths, MPI.INT64_T], root=root)
+    if (lengths < 0).any():
+        raise RuntimeError("Root rank failed during serialization")
+
+    total = int(lengths.sum())
+    displs = np.zeros(size, dtype=np.int64)
+    if size > 1:
+        displs[1:] = np.cumsum(lengths[:-1])
+    if rank == root:
+        sendbuf = np.frombuffer(b"".join(payloads), dtype=np.uint8)
+        recvbuf = None
+    else:
+        sendbuf = None
+        recvbuf = np.empty(int(lengths[rank]), dtype=np.uint8)
+
+    def _scatterv(send_part, recv_part, counts, part_displs):
+        if rank == root:
+            comm.Scatterv([send_part, counts, part_displs, MPI.BYTE],
+                          MPI.IN_PLACE,
+                          root=root)
+        else:
+            comm.Scatterv(None, [recv_part, MPI.BYTE], root=root)
+
+    if total < _SCATTERV_MAX_TOTAL_BYTES:
+        _scatterv(sendbuf, recvbuf, lengths.astype(np.int32),
+                  displs.astype(np.int32))
+    else:
+        # Rounds of at most chunk_size bytes per rank; root packs each round into a temporary buffer so counts
+        # and displacements stay in int32.
+        chunk_size = max(1, min(chunk_size, _SCATTERV_MAX_TOTAL_BYTES // size))
+        num_rounds = math.ceil(int(lengths.max()) / chunk_size)
+        for r in range(num_rounds):
+            round_offs = r * chunk_size
+            counts = np.minimum(np.maximum(lengths - round_offs, 0), chunk_size)
+            round_displs = np.zeros(size, dtype=np.int64)
+            if size > 1:
+                round_displs[1:] = np.cumsum(counts[:-1])
+            round_sendbuf = None
+            if rank == root:
+                round_sendbuf = np.concatenate([
+                    sendbuf[displs[i] + round_offs:displs[i] + round_offs +
+                            counts[i]] for i in range(size)
+                ])
+            recv_part = None
+            if rank != root:
+                recv_part = recvbuf[round_offs:round_offs + counts[rank]]
+            _scatterv(round_sendbuf, recv_part, counts.astype(np.int32),
+                      round_displs.astype(np.int32))
+
+    if rank == root:
+        return objs[root]
+    if lengths[rank] == 0:
+        return None
+    try:
+        return pickle.loads(recvbuf)  # nosec B301
+    except Exception as e:
+        raise RuntimeError(f"Deserialization failed: {str(e)}") from e
+
+
 def safe_allgather(
     comm: Any,
     obj: Any,
@@ -813,6 +936,10 @@ class MPIDist(Distributed):
     def tp_gather(self, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
         comm = self.tp_comm
         return safe_gather(comm, obj, root=root, chunk_size=chunk_size)
+
+    def tp_scatter(self, objs, root=0, chunk_size: int = 4 * 1024 * 1024):
+        comm = self.tp_comm
+        return safe_scatter(comm, objs, root=root, chunk_size=chunk_size)
 
     def tp_broadcast(self,
                      obj,

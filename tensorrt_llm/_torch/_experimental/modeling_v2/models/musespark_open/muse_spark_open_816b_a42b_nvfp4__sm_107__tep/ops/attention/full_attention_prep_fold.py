@@ -82,6 +82,17 @@ MAX_CTA_PAGES = _v4.MAX_CTA_PAGES
 #: The tep8 raw QKV projection row: 16 query heads and their gates, 2 K heads, 2 V heads.
 RAW_WIDTH = 2 * (Q_HEADS + KV_HEADS) * HEAD_DIM
 
+#: The fold builds (one sequence and 2..4 sequences) stream the pages below each sequence's first
+#: new page into the TMA ring before the dependency wait, as ``full_attention_split_kv``'s
+#: ``prefetch`` build and the multi-request KF651 kernel do. Those pages hold no key of the step's
+#: rows; no kernel of the step writes them, and the block table and lengths read to find them are
+#: pre-wait reads already. Pages at or past the first new page still wait for the predecessor and,
+#: in the CTA that appends them, for ``app``; every thread still waits before it exits. Only the
+#: time of the loads moves: the partials and the cache bytes are bit for bit those of the build
+#: without the prefetch. The fold's predecessor is the QKV projection, so the ring can fill while
+#: that GEMM runs on CTAs that are already resident.
+FOLD_PREFETCH = True
+
 
 def raw_width(kv_heads: int) -> int:
     """The raw QKV projection row of a rank with ``kv_heads`` KV heads: its query heads and
@@ -113,15 +124,17 @@ def compiled_key(
     rescale_cols: int = HEAD_DIM,
     kv_heads: int = KV_HEADS,
     reqs: int = 1,
+    prefetch: Optional[bool] = None,
 ) -> tuple:
     """The key ``full_attention_split_kv._compiled_keys`` holds once that fold build is compiled
     (``("rescale_cols", n)`` appended for a chunked-rescale build such as the spill-free one,
     ``("kv_heads", n)`` for the tep4 build, ``("reqs", n)`` for the fold of ``n`` sequences,
-    ``full_attention_prep_fold_multi``)."""
+    ``full_attention_prep_fold_multi``). ``prefetch`` (``None``: ``FOLD_PREFETCH``) is the
+    pre-wait ring fill; it only counts with ``enable_pdl``, as in the kernel."""
     key = (
         int(device_index),
         bool(enable_pdl),
-        False,
+        _fold_prefetch(prefetch, enable_pdl),
         bool(evict_first),
         fold_key(eps, q_scale, qkv_permuted),
     )
@@ -132,6 +145,12 @@ def compiled_key(
     if reqs != 1:
         key += (("reqs", int(reqs)),)
     return key
+
+
+def _fold_prefetch(prefetch: Optional[bool], enable_pdl: bool) -> bool:
+    """The pre-wait ring fill of a fold build: ``prefetch`` (``None``: ``FOLD_PREFETCH``), and
+    only with ``enable_pdl`` (without PDL nothing runs before the predecessor completed)."""
+    return bool(FOLD_PREFETCH if prefetch is None else prefetch) and bool(enable_pdl)
 
 
 def gate_view(qkv: torch.Tensor, qkv_permuted: bool) -> torch.Tensor:
@@ -205,6 +224,7 @@ class FullAttnSplitKvFold(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        prefetch: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         rows = qkv.shape[0] if qkv.dim() == 2 else 0
         kv_heads = kv_pool.shape[1] if kv_pool.dim() == 4 else 0
@@ -279,6 +299,7 @@ class FullAttnSplitKvFold(OpWrapper):
             qkv_permuted,
             rescale_cols,
             kv_heads,
+            prefetch=prefetch,
         )
         if torch.cuda.is_current_stream_capturing() and key not in _v4._compiled_keys:
             raise RuntimeError(
@@ -288,7 +309,7 @@ class FullAttnSplitKvFold(OpWrapper):
         compiled = _v4._compiled_kernel(
             device_index,
             bool(enable_pdl),
-            False,
+            key[2],
             bool(evict_first),
             fold=fold,
             stages=_v4._ring_stages(),
@@ -444,6 +465,7 @@ class FullAttnSplitKvFoldMulti(OpWrapper):
         part_o: Optional[torch.Tensor] = None,
         part_lse: Optional[torch.Tensor] = None,
         rescale_cols: int = HEAD_DIM,
+        prefetch: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         reqs = block_tables.shape[0] if block_tables.dim() == 3 else 0
         kv_heads = kv_pool.shape[1] if kv_pool.dim() == 4 else 0
@@ -521,6 +543,7 @@ class FullAttnSplitKvFoldMulti(OpWrapper):
             rescale_cols,
             kv_heads,
             reqs,
+            prefetch=prefetch,
         )
         if torch.cuda.is_current_stream_capturing() and key not in _v4._compiled_keys:
             raise RuntimeError(
@@ -530,7 +553,7 @@ class FullAttnSplitKvFoldMulti(OpWrapper):
         compiled = _v4._compiled_kernel(
             device_index,
             bool(enable_pdl),
-            False,
+            key[2],
             bool(evict_first),
             fold=fold,
             stages=_v4._ring_stages(),

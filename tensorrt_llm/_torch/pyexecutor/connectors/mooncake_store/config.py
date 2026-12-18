@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
+from tensorrt_llm.logger import logger
+
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig, TorchLlmArgs
 
@@ -277,6 +279,55 @@ def provisioned_config_path(run_dir: Optional[str]) -> Optional[str]:
     return path if os.path.exists(path) else None
 
 
+#: Seconds `MooncakeStoreConnectorConfig.from_file` waits for a ``file:`` master address to appear.
+MASTER_ADDRESS_WAIT_ENV = "TRTLLM_MOONCAKE_STORE_MASTER_ADDRESS_WAIT_S"
+_POOL_ONLY_LOGGED = (
+    False  # whether `from_file` said once that pool-only mode leaves the master address unread
+)
+
+
+def _resolve_indirect_address(value: str) -> str:
+    """``host:port`` from a literal, ``file:<path>`` (first line, waited for) or ``env:<NAME>``; every read of a file
+    or the environment is counted (kv_pool.MOONCAKE_USE: pool-only mode reads none)."""
+    value = value.strip()
+    if value.startswith(("env:", "file:")):
+        from ...kv_pool import MOONCAKE_USE
+
+        MOONCAKE_USE["master_address_reads"] += 1
+    if value.startswith("env:"):
+        name = value[len("env:") :]
+        resolved = os.environ.get(name, "").strip()
+        if not resolved:
+            raise ValueError(
+                f"master_server_address names environment variable {name}, which is unset"
+            )
+        return resolved
+    if not value.startswith("file:"):
+        return value
+    import time
+
+    address_path = value[len("file:") :]
+    deadline = time.monotonic() + float(os.environ.get(MASTER_ADDRESS_WAIT_ENV, "600"))
+    while True:
+        try:
+            with open(address_path) as handle:
+                fields = handle.readline().split()
+            # "host:port [slurm job id]": a file left by an earlier job of the
+            # same deployment is not this job's master, so it is waited past.
+            job = os.environ.get("SLURM_JOB_ID")
+            current = len(fields) < 2 or not job or fields[1] == job
+            if fields and current and split_address(fields[0]) is not None:
+                return fields[0]
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"master_server_address file {address_path} holds no host:port after waiting; the "
+                "Mooncake master's launcher records its address there when it starts"
+            )
+        time.sleep(1.0)
+
+
 @dataclass(frozen=True)
 class MooncakeStoreConnectorConfig:
     """Everything needed to open a store handle and name keys in it."""
@@ -358,9 +409,38 @@ class MooncakeStoreConnectorConfig:
 
     @staticmethod
     def from_file(path: str) -> "MooncakeStoreConnectorConfig":
-        """Read the topology from a vLLM-compatible Mooncake JSON config."""
+        """Read the topology from a vLLM-compatible Mooncake JSON config.
+
+        Two indirections let one static file serve a deployment whose master
+        is placed at job start (a launcher that records the master's
+        address once it runs): ``master_server_address`` may be
+        ``"file:<path>"`` -- the first line of that file, waited for up to
+        ``MASTER_ADDRESS_WAIT_ENV`` seconds -- or ``"env:<NAME>"``; and
+        ``device_name`` may be ``"auto"`` for this host's fastest active IB
+        HCAs, as a provisioned config would carry.
+        """
         with open(path) as handle:
             raw = json.load(handle)
+        raw = dict(raw)
+        address = str(raw.get("master_server_address", "") or "")
+        from ...kv_pool import pool_only
+
+        if pool_only():
+            # The pool on without the reference arm: no master runs and nothing opens a store, so a "file:" address
+            # would be waited for in vain (MASTER_ADDRESS_WAIT_ENV, then raise). Left as it is, unread.
+            global _POOL_ONLY_LOGGED
+            if not _POOL_ONLY_LOGGED:
+                _POOL_ONLY_LOGGED = True
+                logger.warning(
+                    f"mooncake-store: the unified KV pool is on without its reference arm: no Mooncake client is "
+                    f"made and master_server_address {address!r} is left unresolved (no master runs)"
+                )
+        else:
+            raw["master_server_address"] = _resolve_indirect_address(address)
+        if str(raw.get("device_name", "")).strip().lower() == "auto":
+            from .master import resolve_device_name
+
+            raw["device_name"] = resolve_device_name(str(raw.get("protocol", "rdma")), "")
         role = str(raw.get("role", StoreRole.BOTH.value)).strip().lower()
         try:
             parsed_role = StoreRole(role)

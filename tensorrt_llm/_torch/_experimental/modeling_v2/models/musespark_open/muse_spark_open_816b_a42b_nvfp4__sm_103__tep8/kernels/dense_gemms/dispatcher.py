@@ -327,6 +327,20 @@ def wide_kernels(tp_size: int = 4) -> Dict[str, Tuple[str, ...]]:
     return out
 
 
+#: sm103 at TP16 (four trays), per-rank shapes QKV ``[1152, 8192]``, o_proj ``[8192, 512]`` and the
+#: sharded pooler / unpooler slices ``[256, 8192]`` / ``[512, 4096]``. One kernel per site for rows 1..8 (a cap-1 decode
+#: step is 8 rows), chosen in 62-layer chains of cold weights behind a predecessor that releases its dependents at
+#: entry and runs 3 / 6 us: split-K 4 for QKV (4.4 us) and for the pooler and
+#: unpooler slices (3.8 / 2.9 us; the transports' producers must be flashinfer's split-K), cuBLAS for o_proj as at TP8:
+#: the direct hop's served producer (nvjet 64x8, the same kernel at the TP16 shape); split-K producers measured
+#: 10.7-19.4 us vs 8.8 in front of the 16-rank direct consumer.
+TP16_KERNELS: Mapping[str, Tuple[Tuple[int, str], ...]] = {
+    "qkv": ((MAX_ROWS, "splitk:64,8,4,12"),),
+    "o_proj": ((MAX_ROWS, CUBLAS),),
+    "pool": ((MAX_ROWS, "splitk:64,8,4,12"),),
+    "unpool": ((MAX_ROWS, "splitk:64,8,4,12"),),
+}
+
 #: The measured table of each ``(compute capability, TP size)``, with the pooler and
 #: unpooler on the rank's slices (``kernel_steps`` swaps in the replicated tep4 cells).
 KERNELS_BY_SM_TP: Mapping[
@@ -334,6 +348,7 @@ KERNELS_BY_SM_TP: Mapping[
 ] = {
     ((10, 3), 8): DEFAULT_KERNELS,
     ((10, 3), 4): TP4_KERNELS,
+    ((10, 3), 16): TP16_KERNELS,
     ((10, 7), 8): SM107_KERNELS,
     ((10, 7), 4): SM107_TP4_KERNELS,
 }
@@ -821,6 +836,14 @@ def _keeps_prefetch(site: "_Site", rows: int) -> bool:
 #: site -> kernel) replaces a site's tactic; it must keep that site's ``split_k``.
 TEP8_WIDE64_ENV = "MUSESPARK_OPEN_TEP8_WIDE64_SPLITK"
 TEP8_WIDE64_MIN_ROWS, TEP8_WIDE64_MAX_ROWS = WIDE_MAX_ROWS + 1, 64
+#: hop384 (``MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS=384``): o_proj calls up to the direct hop's last row count go
+#: to ``_direct128`` (256 otherwise, as before).
+from ...sm107_defaults import sm103_tep8_hop_direct128 as _hop_direct128  # noqa: E402
+from ...sm107_defaults import sm103_tep8_hop_direct_max_rows as _hop_direct_max_rows  # noqa: E402
+
+TEP8_DIRECT_HOP_MAX_ROWS = max(
+    4 * TEP8_WIDE64_MAX_ROWS, _hop_direct_max_rows() if _hop_direct128() else 0
+)
 #: Tactic per site for 33..64 rows (split_k of the 8-row cells); stages are what shared memory holds at 64-wide tiles.
 #: The fastest measured at 40 and 64 rows behind a predecessor that releases early (64-row tiles keep 144 CTAs and
 #: stream each weight slab once).
@@ -1050,7 +1073,7 @@ class DenseGemmDispatcher:
             return None
         k = int(weight.shape[1])
         rows = input_tensor.numel() // k
-        if TEP8_WIDE64_MAX_ROWS < rows <= 4 * TEP8_WIDE64_MAX_ROWS and site.role == "o_proj":
+        if TEP8_WIDE64_MAX_ROWS < rows <= TEP8_DIRECT_HOP_MAX_ROWS and site.role == "o_proj":
             # hop256: up to 256 rows when MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT_MAX_ROWS=256 sized the workspace (the
             # publication arms only steps it takes, so a 129..256-row call is cuBLAS otherwise).
             # hop128: only a step the direct publication armed (MUSESPARK_OPEN_SM103_TEP8_HOP_DIRECT128=1);

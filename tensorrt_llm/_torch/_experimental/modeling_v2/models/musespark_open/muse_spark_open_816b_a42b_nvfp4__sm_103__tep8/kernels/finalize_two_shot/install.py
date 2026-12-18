@@ -80,6 +80,15 @@ ROWS_BY_SM_TP = {
 #: keeps the band to the rows whose served kernel is the built-in fused finalize, where this
 #: kernel returns its bits, so no step's values change.
 TP8_MAX_ROWS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MAX_ROWS"
+#: At TP8, the first row count of the band when this fast path sits in front of a widened finalize
+#: transport (opt-in; unset: the band starts above the transport's last token count, as before). The
+#: transport's one-shot moves ``7 * rows * 8 KiB`` into every rank and is ingress-bound from a few
+#: requests on; measured on two GB300 trays (back-to-back calls in a CUDA
+#: graph, the slowest rank), transport -> this kernel per call: 8.0 -> 8.6 us at 40 rows,
+#: 10.1 -> 8.8 at 64, 13.2 -> 9.2 at 96, 16.2 -> 9.6 at 128, every output bitwise the built-in fused
+#: finalize's (the transport's flat build is too). So ``48`` hands the 48..128-row steps (6..16 requests)
+#: to this kernel. Must lie in the TP8 band; read at install, on every rank alike.
+TP8_MIN_ROWS_ENV = "TRTLLM_MUSESPARK_TEP8_FINALIZE_TWO_SHOT_MIN_ROWS"
 
 
 def band(sm: int, tp_size: int) -> Tuple[int, int]:
@@ -95,6 +104,17 @@ def band(sm: int, tp_size: int) -> Tuple[int, int]:
             )
         last = int(value)
     return first, last
+
+
+def tp8_min_rows(tp_size: int, first: int, last: int) -> Optional[int]:
+    """``TP8_MIN_ROWS_ENV`` at TP8 (None when unset or at another TP size). Raises ``ValueError`` on a value that
+    is not an integer in ``first..last``."""
+    value = os.environ.get(TP8_MIN_ROWS_ENV, "").strip() if tp_size == 8 else ""
+    if not value:
+        return None
+    if not value.isdigit() or not first <= int(value) <= last:
+        raise ValueError(f"{TP8_MIN_ROWS_ENV} must be an integer in {first}..{last}, got {value!r}")
+    return int(value)
 
 
 class FinalizeTwoShotSwitch:
@@ -153,7 +173,7 @@ def refusal(model: MuseSparkOpenModel) -> Optional[str]:
     if (10 * major + minor, mapping.tp_size) not in ROWS_BY_SM_TP:
         return f"it has no band for TP{mapping.tp_size} on sm_{major}{minor}"
     try:
-        band(10 * major + minor, mapping.tp_size)
+        tp8_min_rows(mapping.tp_size, *band(10 * major + minor, mapping.tp_size))
     except ValueError as error:
         return str(error)
     if mapping.enable_attention_dp or mapping.moe_tp_size != 1:
@@ -215,8 +235,13 @@ def install(model: MuseSparkOpenModel) -> FinalizeTwoShotSwitch:
     min_rows, max_rows = band(10 * major + minor, mapping.tp_size)
     # A finalize transport widened past 16 tokens (TP8:
     # ``finalize_allreduce_transport.WIDE_MAX_TOKENS_ENV``) is faster than this kernel up to
-    # its last token count, so the band starts above it.
-    min_rows = max(min_rows, int(getattr(wrapped, "max_tokens", 0)) + 1)
+    # its last token count, so the band starts above it -- unless ``TP8_MIN_ROWS_ENV`` names the
+    # first row count (the widened transport's one-shot loses from about six requests on).
+    first = tp8_min_rows(mapping.tp_size, min_rows, max_rows)
+    if first is not None:
+        min_rows = first
+    else:
+        min_rows = max(min_rows, int(getattr(wrapped, "max_tokens", 0)) + 1)
     max_rows = min(max_rows, workspace.max_rows)
     _two.log_once_enabled(len(model.layers), max_rows, min_rows)
     return FinalizeTwoShotSwitch(workspace, moes, min_rows, max_rows)

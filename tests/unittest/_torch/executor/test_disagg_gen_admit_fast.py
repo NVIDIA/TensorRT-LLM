@@ -63,7 +63,7 @@ def _signature(req):
 def test_array_is_an_owned_int32_copy():
     tokens = [(i * 7919) % 200003 for i in range(4099)]
     er = _executor_request(1, tokens, trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY)
-    arr = er.input_token_ids_array()
+    arr = er.input_token_ids_array
     assert arr.dtype == np.int32 and arr.ndim == 1 and arr.flags["C_CONTIGUOUS"]
     del er
     assert arr.tolist() == tokens
@@ -87,9 +87,9 @@ def test_knob_on_leaves_other_request_types_on_the_list_path(monkeypatch):
 
     def spy(self):
         calls.append(1)
-        return real(self)
+        return real.fget(self)
 
-    monkeypatch.setattr(trtllm.Request, "input_token_ids_array", spy, raising=True)
+    monkeypatch.setattr(trtllm.Request, "input_token_ids_array", property(spy), raising=True)
     req = _merge(monkeypatch, True, 9, er)
     assert calls == [] and list(req.get_tokens(0)) == tokens
 
@@ -120,7 +120,7 @@ def test_ctor_accepts_array_and_list_alike():
         er,
         child_req_ids=[],
         exclude_last_generation_logits=False,
-        input_token_ids=er.input_token_ids_array(),
+        input_token_ids=er.input_token_ids_array,
     )
     from_list = executor_request_to_llm_request(
         11, er, child_req_ids=[], exclude_last_generation_logits=False, input_token_ids=list(tokens)

@@ -1,0 +1,10 @@
+# DWDP context servers of TensorRT-LLM on GB300: what the combination needs beyond its dimensions' facets.
+match = "trtllm/*/gb300-nvl72/dwdp*/*/*"
+
+[facts]
+peer_source_contention = { value = "11-22x", source = "measured: a landing read from a ctx GPU's HBM over NVLink while that GPU's egress serves its peers' weight pulls; host (C2C) landings were not slowed" }
+
+[set.ctx.rank]
+# the engine's idle-keepalive self-test children take 17-26 GiB per NUMA node a while after ready: until its fix is
+# validated, a DWDP context node keeps 64 GiB per NUMA node (the code default is 24)
+TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB = 64

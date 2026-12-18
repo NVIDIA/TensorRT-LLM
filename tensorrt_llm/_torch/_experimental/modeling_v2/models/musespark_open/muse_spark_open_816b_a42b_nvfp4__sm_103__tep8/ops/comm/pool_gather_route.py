@@ -32,6 +32,18 @@ TP8 (two trays) or TP4 (one tray); ``L = 256 / TP`` experts per rank (32 or 64):
   ``PLACE_BALANCE3`` (``three_window_placement``) places over three ring windows instead,
   by the rule of ``ring_windows.py``.
 
+TP16 (four trays, ``L`` = 16): the pool slice is 256 columns, so a thread's
+vector ``v`` (columns ``512 v + 8 l .. + 7`` of its row, lane ``l`` of the row's 64)
+lies in rank ``2 v + l // 32``'s slice at word ``4 (l % 32)``: each of the row's two
+warps reads one rank of every pair. On the tagged path the senders (the warp of
+the rank's parity) also publish their vector to their own inbox segment, so every
+thread polls all eight vectors alike. A 16-expert block is half a census chunk.
+``PLACE_BALANCE4`` (``three_window_placement`` at TP16) places over four ring
+windows by ``ring_windows.place`` (64-expert ``[own | b-1 | b-2 | b-3]`` stack); the
+TP16 placements (owner, balanced two-window, static, four-window) share one
+id expression (``_placed_expert_ring``). Every TP8 / TP4 statement is unchanged:
+the TP16 statements are compile-time branches of their own.
+
 The two groups share no data and run concurrently: the kernel takes the
 longer of the two paths, not their sum. They meet at one named barrier only,
 by which the routing warps tell the quantizing warps that they have read the
@@ -104,7 +116,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWr
 from .pool_gather_fp4quant import _AVAILABLE as _POOL_AVAILABLE
 from .pool_gather_fp4quant import _VECTOR_SPAN_WORDS, _VECTORS, BLOCK, HIDDEN, local_columns
 from .pool_gather_fp4quant import pool_gather_rmsnorm_fp4quant as _pool_op
-from .projection_inbox import MAX_ROWS, WIDE_MAX_ROWS, WORLDS, ProjectionInbox
+from .projection_inbox import MAX_ROWS, WIDE_MAX_ROWS, ProjectionInbox
 
 #: The router's experts and the top-k.
 EXPERTS = 256
@@ -118,8 +130,13 @@ CHUNK = 32
 
 
 def local_experts(world: int) -> int:
-    """The experts each of ``world`` expert-parallel ranks owns: 32 at TP8, 64 at TP4."""
+    """The experts each of ``world`` expert-parallel ranks owns: 32 at TP8, 64 at TP4, 16 at TP16."""
     return EXPERTS // world
+
+
+#: The TP sizes the routed kernels are written for (the inbox's are ``projection_inbox.WORLDS``):
+#: TP4 on one tray, TP8 over two, TP16 over four.
+ROUTE_WORLDS = (4, 8, 16)
 
 
 def pool_words(world: int) -> int:
@@ -159,16 +176,40 @@ PLACE_BALANCE3 = 4
 #: block's upper half only (``ring_windows.place_half``), whose local ids address a
 #: 96-expert ``[own block | predecessor's experts 32..63]`` stack.
 PLACE_HALF = 5
+#: ``three_window_placement`` at TP16: the balanced flow over four ring windows
+#: (``ring_windows.place(..., windows=4, ranks=16)``), whose local ids address a 64-expert
+#: ``[own | b-1 | b-2 | b-3]`` stack of 16-expert blocks.
+PLACE_BALANCE4 = 6
 #: The placements whose ids ``early_expert_ids`` publishes: those ``_placed_expert``
-#: computes. A placement added later is refused with ``early=`` until the
-#: publication and the ``local_ids`` store compute it through that one helper.
-EARLY_PLACES = (PLACE_OWNER, PLACE_BALANCE, PLACE_STATIC, PLACE_BALANCE3, PLACE_HALF)
+#: (``_placed_expert_ring`` at TP16) computes. A placement added later is refused with
+#: ``early=`` until the publication and the ``local_ids`` store compute it through that
+#: one helper.
+EARLY_PLACES = (
+    PLACE_OWNER,
+    PLACE_BALANCE,
+    PLACE_STATIC,
+    PLACE_BALANCE3,
+    PLACE_HALF,
+    PLACE_BALANCE4,
+)
 #: The placements served at each TP size: three ring windows only at TP8 (at TP4 the
-#: 192-expert stack does not fit beside the KV cache), the half window only at TP4.
+#: 192-expert stack does not fit beside the KV cache), the half window only at TP4,
+#: four ring windows only at TP16 (the persistent kernel's 64-expert build).
 PLACES = {
     8: (PLACE_NONE, PLACE_OWNER, PLACE_BALANCE, PLACE_STATIC, PLACE_BALANCE3),
     4: (PLACE_NONE, PLACE_OWNER, PLACE_BALANCE, PLACE_STATIC, PLACE_HALF),
+    16: (PLACE_NONE, PLACE_OWNER, PLACE_BALANCE, PLACE_STATIC, PLACE_BALANCE4),
 }
+#: Ring windows of each balanced placement kind (the owner-only, static and two-window
+#: ids address the two-window id space).
+RING_WINDOWS = {PLACE_BALANCE3: 3, PLACE_BALANCE4: 4}
+
+
+def ring_windows_of(place: int) -> int:
+    """The ring windows ``place``'s local ids address: 3 or 4 for the multi-window kinds, else 2."""
+    return RING_WINDOWS.get(place, 2)
+
+
 #: The half window's stack: a TP4 block's upper half starts at this local index, and
 #: the stack holds this many local experts.
 HALF_FROM = 32
@@ -741,6 +782,117 @@ if _AVAILABLE:
         elsewhere = _sel(_ge_u(g, wrap), g - wrap, g) + Uint32(2 * local)
         return _sel(_eq(runs_on, rank_u), here, elsewhere)
 
+    # ---- TP16: 16-expert blocks (half a census chunk) and W ring windows -----
+
+    def _half_words(words):
+        """TP16: block ``b``'s 16-bit presence word, half ``b % 2`` of census chunk ``b // 2``."""
+        out = []
+        for b in range(2 * CHUNKS):
+            word = words[b >> 1]
+            out.append((word >> 16) if b & 1 else (word & Uint32(0xFFFF)))
+        return out
+
+    def _ring_levels(cs, loads, windows: int, world: int):
+        """``ring_windows.balance``'s leaving levels from the edge carries ``cs`` (per block).
+
+        ``levels[j][b]`` experts of block ``b`` cross the edge ``b + j -> b + j + 1``
+        (``j = 0 .. windows - 2``): at each rank the block with the latest deadline (its
+        own) crosses first, so level ``j`` is what crosses edge ``b + j`` beyond the
+        later-deadline blocks' share, capped by level ``j - 1``.
+        """
+        levels = [[_min_u32(cs[b], loads[b]) for b in range(world)]]
+        for j in range(1, windows - 1):
+            level = []
+            for b in range(world):
+                edge = (b + j) % world
+                later = levels[0][edge]
+                for i in range(1, j):
+                    later = later + levels[i][(edge - i) % world]
+                level.append(_min_u32(_max_s32(Uint32(0), cs[edge] - later), levels[j - 1][b]))
+            levels.append(level)
+        return levels
+
+    def _placed_expert_ring(g, hws, levels, peer_rank: int, windows: int, world: int):
+        """TP16: the local id of selected expert ``g`` on rank ``peer_rank`` over ``windows`` ring windows.
+
+        ``hws`` are the blocks' presence words (``_half_words``) and ``levels`` the
+        placement's leaving levels per block (``_ring_levels``; one level ``xs`` for the
+        owner-only, static and two-window placements). The ``levels[j][blk]`` highest
+        present experts of ``g``'s block move at least ``j + 1`` ranks on, so ``g`` moves
+        ``hops`` ranks, the number of levels its rank within the block (present experts
+        above it) is below; on its runner it has the local id ``hops * L + idx`` (window
+        ``hops`` of the ``[own | b-1 | ...]`` stack), elsewhere an id past the
+        ``windows * L`` window (``ring_windows.place``).
+        """
+        local = EXPERTS // world
+        shift = local.bit_length() - 1
+        blk = g >> shift
+        idx = g & Uint32(local - 1)
+        word_blk = hws[0]
+        lv = [level[0] for level in levels]
+        for b in range(1, world):
+            at = _eq(blk, Uint32(b))
+            word_blk = _sel(at, hws[b], word_blk)
+            lv = [_sel(at, level[b], held) for level, held in zip(levels, lv)]
+        above = _popc((word_blk >> idx) >> 1)
+        hops = _lt_u(above, lv[0])
+        for held in lv[1:]:
+            hops = hops + _lt_u(above, held)
+        runs_on = (blk + hops) & Uint32(world - 1)
+        here = idx + hops * Uint32(local)
+        wrap = Uint32(EXPERTS - windows * local)
+        elsewhere = _sel(_ge_u(g, wrap), g - wrap, g) + Uint32(windows * local)
+        return _sel(_eq(runs_on, Uint32(peer_rank)), here, elsewhere)
+
+    def _place_id(g, words, xs, peer_rank: int, x2s, world: int, half, ring):
+        """``_placed_expert``, or with ``ring`` = ``(hws, levels, windows)`` (TP16) ``_placed_expert_ring``."""
+        if ring is not None:
+            hws, levels, windows = ring
+            return _placed_expert_ring(g, hws, levels, peer_rank, windows, world)
+        return _placed_expert(g, words, xs, peer_rank, x2s, world, half)
+
+    def _ring_placement(place: int, words, lane_r, world: int, static_from: int):
+        """TP16's placement in the routing warps: ``(loads, xs, moved_r, ring)``.
+
+        The per-block loads from the half-chunk presence words; the leaving levels of
+        ``place`` (owner-only: none; static: the present experts at ``static_from`` and
+        above; balanced: ``ring_windows``' flow over ``ring_windows_of(place)`` windows,
+        the smallest maximum over arcs reaching ``n + windows - 1`` ranks and the
+        smallest edge carries, lane ``r`` holding rank ``r``'s); ``moved_r`` the carry
+        out of lane ``r``'s block (the stats' ``after``) and ``ring`` the
+        ``_placed_expert_ring`` arguments.
+        """
+        hws = _half_words(words)
+        loads = [_popc(hw) for hw in hws]
+        windows = ring_windows_of(place)
+        if place in (PLACE_BALANCE, PLACE_BALANCE4):
+            held = loads[0]
+            for b in range(1, world):
+                held = _sel(_eq(lane_r, Uint32(b)), loads[b], held)
+            arc = Uint32(0)
+            arcs = []
+            need = Uint32(0)
+            for k in range(world):
+                reach = min(k + windows, world)
+                arc = arc + _shfl_idx_b32(held, (lane_r - Uint32(k)) & Uint32(world - 1))
+                arcs.append(arc)
+                need = _max_s32(need, _div_u32(arc + Uint32(reach - 1), reach))
+            t = _redux_max_s32(need)
+            moved_r = Uint32(0)
+            for k in range(world):
+                moved_r = _max_s32(moved_r, arcs[k] - Uint32(k + 1) * t)
+            cs = [_shfl_idx_b32(moved_r, Uint32(b)) for b in range(world)]
+            levels = _ring_levels(cs, loads, windows, world)
+        elif place == PLACE_STATIC:
+            levels = [[_popc(hw >> static_from) for hw in hws]]
+            moved_r = levels[0][0]
+            for b in range(1, world):
+                moved_r = _sel(_eq(lane_r, Uint32(b)), levels[0][b], moved_r)
+        else:
+            levels = [[Uint32(0) for _ in range(world)]]
+            moved_r = Uint32(0)
+        return loads, levels[0], moved_r, (hws, levels, windows)
+
     # ---- the CTA's two warp groups --------------------------------------------
 
     def _bar_sync(barrier: int, threads: int):
@@ -811,12 +963,13 @@ if _AVAILABLE:
                     f"{self.rows_per_block} rows per CTA, {self.num_vec_blocks} vectors of "
                     f"{self.vec_size}, {self.num_threads} threads"
                 )
-            if world not in WORLDS or (route and place not in PLACES[world]):
+            if world not in ROUTE_WORLDS or (route and place not in PLACES[world]):
                 raise ValueError(f"placement kind {place} is not served at TP{world}")
             self.peer_rank = peer_rank
             self.world = world
             # The inbox row: the pool slice (vector v of a thread lies in rank
-            # owner(v)'s slice at word offset(v) + 4 * lane), then the logit block.
+            # owner(v)'s slice at word offset(v) + 4 * lane; at TP16 in rank
+            # owner(v) + lane // 32's at word 4 * (lane % 32)), then the logit block.
             self.per_rank = _VECTORS // world
             self.local_experts = local_experts(world)
             self.pool_words = pool_words(world)
@@ -852,16 +1005,22 @@ if _AVAILABLE:
             self.inbox_rows = inbox_rows
             self.wide = inbox_rows > MAX_ROWS
             if self.wide and (
-                self.place != PLACE_NONE or publish or not route or world not in WORLDS
+                self.place != PLACE_NONE or publish or not route or world not in (4, 8)
             ):
                 raise ValueError(
                     "a wide inbox serves routing only (no placement, no early ids) at TP4 or TP8"
                 )
 
         def owner(self, v: int) -> int:
+            if self.world > _VECTORS:
+                # TP16: the first of the two ranks vector v spans (the row's second warp
+                # reads the other).
+                return v * (self.world // _VECTORS)
             return v // self.per_rank
 
         def offset(self, v: int) -> int:
+            if self.world > _VECTORS:
+                return 0
             return (v % self.per_rank) * _VECTOR_SPAN_WORDS
 
         def _route_smem_bytes(self) -> int:
@@ -1038,60 +1197,128 @@ if _AVAILABLE:
                 state = counters + Int64(actual_row_idx) * 8
                 tag = Uint32(0)
                 slot = Uint32(0)
-                if actual_row_idx < M:
-                    last_tag, last_slot = load_state(state)
-                    tag = next_tag(last_tag)
-                    slot = (last_slot ^ Uint32(1)) & Uint32(1)
-                    word = Int64(lane_in_row * 4)
-                    row64 = Int64(actual_row_idx)
-                    received = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
-                    for v in cutlass.range_constexpr(_VECTORS):
-                        if cutlass.const_expr(self.owner(v) == self.peer_rank):
-                            l0, l1, l2, l3 = load_words(
-                                local + (row64 * pool_words_ + word + self.offset(v)) * 4
-                            )
-                            received[4 * v] = l0
-                            received[4 * v + 1] = l1
-                            received[4 * v + 2] = l2
-                            received[4 * v + 3] = l3
+                if cutlass.const_expr(world > _VECTORS):
+                    if actual_row_idx < M:
+                        # TP16: vector v lies in rank 2 v + h's slice (h: the row's warp), at
+                        # word 4 (lane % 32). The warp of this rank's parity sends its vector
+                        # to every inbox segment, its own included, so every thread polls
+                        # all eight vectors and clears them.
+                        last_tag, last_slot = load_state(state)
+                        tag = next_tag(last_tag)
+                        slot = (last_slot ^ Uint32(1)) & Uint32(1)
+                        h = lane_in_row // 32
+                        word16 = Int64((lane_in_row % 32) * 4)
+                        row64 = Int64(actual_row_idx)
+                        received = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
+                        if h == self.peer_rank % 2:
+                            l0, l1, l2, l3 = load_words(local + (row64 * pool_words_ + word16) * 4)
                             sent = (
                                 (Int64(slot) * world + self.peer_rank) * self.inbox_rows + row64
-                            ) * row_words_ + (word + self.offset(v))
+                            ) * row_words_ + word16
                             for b in cutlass.range_constexpr(world):
-                                if cutlass.const_expr(b != self.peer_rank):
-                                    publish_words(
-                                        inbox + Int64(b) * stride + sent * 8, l0, l1, l2, l3, tag
-                                    )
-                    own = inbox + Int64(self.peer_rank) * stride
-                    stale = Uint32(1)
-                    while stale != Uint32(0):
-                        stale = Uint32(0)
-                        for v in cutlass.range_constexpr(_VECTORS):
-                            if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                                publish_words(
+                                    inbox + Int64(b) * stride + sent * 8, l0, l1, l2, l3, tag
+                                )
+                        own = inbox + Int64(self.peer_rank) * stride
+                        stale = Uint32(1)
+                        while stale != Uint32(0):
+                            stale = Uint32(0)
+                            for v in cutlass.range_constexpr(_VECTORS):
                                 box = (
-                                    (Int64(slot) * world + self.owner(v)) * self.inbox_rows + row64
-                                ) * row_words_ + (word + self.offset(v))
+                                    (Int64(slot) * world + Int64(self.owner(v) + h))
+                                    * self.inbox_rows
+                                    + row64
+                                ) * row_words_ + word16
                                 p0, t0, p1, t1, p2, t2, p3, t3 = poll_words(own + box * 8)
                                 received[4 * v] = p0
                                 received[4 * v + 1] = p1
                                 received[4 * v + 2] = p2
                                 received[4 * v + 3] = p3
                                 stale = stale | any_stale(t0, t1, t2, t3, tag)
-                    gathered_row = mX.iterator.toint() + row64 * (H * 2)
-                    for v in cutlass.range_constexpr(_VECTORS):
-                        if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                        gathered_row = mX.iterator.toint() + row64 * (H * 2)
+                        for v in cutlass.range_constexpr(_VECTORS):
                             box = (
-                                (Int64(slot) * world + self.owner(v)) * self.inbox_rows + row64
-                            ) * row_words_ + (word + self.offset(v))
+                                (Int64(slot) * world + Int64(self.owner(v) + h)) * self.inbox_rows
+                                + row64
+                            ) * row_words_ + word16
                             clear_words(own + box * 8)
-                        w0 = received[4 * v]
-                        w1 = received[4 * v + 1]
-                        w2 = received[4 * v + 2]
-                        w3 = received[4 * v + 3]
-                        column = v * (2 * _VECTOR_SPAN_WORDS) + lane_in_row * 8
-                        _store_shared_words(sX.iterator + row_in_block * H + column, w0, w1, w2, w3)
-                        if cutlass.const_expr(store_gathered):
-                            _store_global_words(gathered_row + Int64(column) * 2, w0, w1, w2, w3)
+                            w0 = received[4 * v]
+                            w1 = received[4 * v + 1]
+                            w2 = received[4 * v + 2]
+                            w3 = received[4 * v + 3]
+                            column = v * (2 * _VECTOR_SPAN_WORDS) + lane_in_row * 8
+                            _store_shared_words(
+                                sX.iterator + row_in_block * H + column, w0, w1, w2, w3
+                            )
+                            if cutlass.const_expr(store_gathered):
+                                _store_global_words(
+                                    gathered_row + Int64(column) * 2, w0, w1, w2, w3
+                                )
+                else:
+                    if actual_row_idx < M:
+                        last_tag, last_slot = load_state(state)
+                        tag = next_tag(last_tag)
+                        slot = (last_slot ^ Uint32(1)) & Uint32(1)
+                        word = Int64(lane_in_row * 4)
+                        row64 = Int64(actual_row_idx)
+                        received = cute.make_rmem_tensor(cute.make_layout((4 * _VECTORS,)), Uint32)
+                        for v in cutlass.range_constexpr(_VECTORS):
+                            if cutlass.const_expr(self.owner(v) == self.peer_rank):
+                                l0, l1, l2, l3 = load_words(
+                                    local + (row64 * pool_words_ + word + self.offset(v)) * 4
+                                )
+                                received[4 * v] = l0
+                                received[4 * v + 1] = l1
+                                received[4 * v + 2] = l2
+                                received[4 * v + 3] = l3
+                                sent = (
+                                    (Int64(slot) * world + self.peer_rank) * self.inbox_rows + row64
+                                ) * row_words_ + (word + self.offset(v))
+                                for b in cutlass.range_constexpr(world):
+                                    if cutlass.const_expr(b != self.peer_rank):
+                                        publish_words(
+                                            inbox + Int64(b) * stride + sent * 8,
+                                            l0,
+                                            l1,
+                                            l2,
+                                            l3,
+                                            tag,
+                                        )
+                        own = inbox + Int64(self.peer_rank) * stride
+                        stale = Uint32(1)
+                        while stale != Uint32(0):
+                            stale = Uint32(0)
+                            for v in cutlass.range_constexpr(_VECTORS):
+                                if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                                    box = (
+                                        (Int64(slot) * world + self.owner(v)) * self.inbox_rows
+                                        + row64
+                                    ) * row_words_ + (word + self.offset(v))
+                                    p0, t0, p1, t1, p2, t2, p3, t3 = poll_words(own + box * 8)
+                                    received[4 * v] = p0
+                                    received[4 * v + 1] = p1
+                                    received[4 * v + 2] = p2
+                                    received[4 * v + 3] = p3
+                                    stale = stale | any_stale(t0, t1, t2, t3, tag)
+                        gathered_row = mX.iterator.toint() + row64 * (H * 2)
+                        for v in cutlass.range_constexpr(_VECTORS):
+                            if cutlass.const_expr(self.owner(v) != self.peer_rank):
+                                box = (
+                                    (Int64(slot) * world + self.owner(v)) * self.inbox_rows + row64
+                                ) * row_words_ + (word + self.offset(v))
+                                clear_words(own + box * 8)
+                            w0 = received[4 * v]
+                            w1 = received[4 * v + 1]
+                            w2 = received[4 * v + 2]
+                            w3 = received[4 * v + 3]
+                            column = v * (2 * _VECTOR_SPAN_WORDS) + lane_in_row * 8
+                            _store_shared_words(
+                                sX.iterator + row_in_block * H + column, w0, w1, w2, w3
+                            )
+                            if cutlass.const_expr(store_gathered):
+                                _store_global_words(
+                                    gathered_row + Int64(column) * 2, w0, w1, w2, w3
+                                )
 
                 # Phase 2: sum of squares (flashinfer's).
                 _bar_sync(QUANT_BARRIER, QUANT_THREADS)
@@ -1377,19 +1604,27 @@ if _AVAILABLE:
                     w0, w1, w2, w3 = _load_shared_words(sCensus.iterator)
                     w4, w5, w6, w7 = _load_shared_words(sCensus.iterator + 4)
                     words = [w0, w1, w2, w3, w4, w5, w6, w7]
-                    # Per block: its chunk (TP8) or its chunk pair (TP4).
+                    # Per block: its chunk (TP8) or its chunk pair (TP4); TP16: half a chunk
+                    # (``_ring_placement``).
                     per = CHUNKS // world
                     loads = []
-                    for b in cutlass.range_constexpr(world):
-                        load_b = _popc(words[per * b])
-                        for c in cutlass.range_constexpr(1, per):
-                            load_b = load_b + _popc(words[per * b + c])
-                        loads.append(load_b)
+                    if cutlass.const_expr(world <= CHUNKS):
+                        for b in cutlass.range_constexpr(world):
+                            load_b = _popc(words[per * b])
+                            for c in cutlass.range_constexpr(1, per):
+                                load_b = load_b + _popc(words[per * b + c])
+                            loads.append(load_b)
                     lane_r = Uint32(lane) & Uint32(world - 1)
                     # Per block, xs experts leave it (its highest present ones) and,
                     # with three windows, x2s of them go on two ranks.
                     x2s = None
-                    if cutlass.const_expr(self.place == PLACE_BALANCE):
+                    # TP16: the blocks' presence words, the leaving levels and the window count.
+                    ring = None
+                    if cutlass.const_expr(world > CHUNKS):
+                        loads, xs, moved_r, ring = _ring_placement(
+                            self.place, words, lane_r, world, self.static_from
+                        )
+                    elif cutlass.const_expr(self.place == PLACE_BALANCE):
                         # Lane r (mod world) takes the arcs ending at rank r.
                         held = loads[0]
                         for b in cutlass.range_constexpr(1, world):
@@ -1505,7 +1740,7 @@ if _AVAILABLE:
                             if pubs != Uint32(0):
                                 pslot = prow * TOP_K + lane
                                 pg = _ld_shared_b32(sSelected.iterator + pslot)
-                                pplaced = _placed_expert(
+                                pplaced = _place_id(
                                     pg,
                                     words,
                                     xs,
@@ -1513,6 +1748,7 @@ if _AVAILABLE:
                                     x2s,
                                     world,
                                     self.place == PLACE_HALF,
+                                    ring,
                                 )
                                 pplaced = _sel(
                                     _lt_u(Uint32(prow), Uint32(M)), pplaced, Uint32(0xFFFFFFFF)
@@ -1534,8 +1770,8 @@ if _AVAILABLE:
                     if writes != Uint32(0):
                         slot_index = own_row * TOP_K + lane
                         g = _ld_shared_b32(sSelected.iterator + slot_index)
-                        placed = _placed_expert(
-                            g, words, xs, self.peer_rank, x2s, world, self.place == PLACE_HALF
+                        placed = _place_id(
+                            g, words, xs, self.peer_rank, x2s, world, self.place == PLACE_HALF, ring
                         )
                         _st_global_b32(local_ids + Int64(slot_index) * 4, placed)
                         w_bits = _ld_shared_b32(sWeights.iterator + slot_index)
@@ -1839,13 +2075,15 @@ class PoolGatherRoute(OpWrapper):
         weights = (picked / (picked.sum(1, keepdim=True) + renorm_eps)).float()
         selected = ids.to(torch.int32)
         local_ids = weights_bf16 = stats = None
-        if place in (PLACE_BALANCE3, PLACE_HALF):
+        if place in (PLACE_BALANCE3, PLACE_HALF, PLACE_BALANCE4):
             from ...kernels.replicated_experts import windows as ring_windows
 
             if place == PLACE_HALF:
                 flat, placed_stats = ring_windows.place_half(selected.reshape(-1).tolist(), rank)
             else:
-                flat, placed_stats = ring_windows.place(selected.reshape(-1).tolist(), rank, 3)
+                flat, placed_stats = ring_windows.place(
+                    selected.reshape(-1).tolist(), rank, ring_windows_of(place), world
+                )
             local_ids = torch.tensor(flat, dtype=torch.int32, device=selected.device).reshape(
                 selected.shape
             )

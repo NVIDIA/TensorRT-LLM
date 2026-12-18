@@ -229,6 +229,9 @@ package_data += [
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/ops/spec/_head_sampler/*.cuh',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/ops/spec/_head_sampler/*.h',
+    # the die-local expert cubins of the sm107 TEP target (die_local.PACKAGED_CUBIN_DIR)
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/replicated_experts/cubins/expert_cubins_dlc2b/*',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/*.cu',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
@@ -255,6 +258,49 @@ package_data += [
     'muse_spark_open_816b_a42b_nvfp4__sm_107__dep/mk/front/*.cuh',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__dep/mk/glue/*.cu',
+    # The musespark_open DEP target (attention DP over 4 / 8 / 16 ranks): CUDA sources and vendored headers its ops
+    # compile at first use (ops/_jit.py), and its static expert placements.
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.cu',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.cuh',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.h',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.hpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.cpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.sha256',
+    # The Mooncake store connector's device-segment extension, compiled at first use (device_segment.py).
+    '_torch/pyexecutor/connectors/mooncake_store/csrc/*.cpp',
+    # The musespark_open sm103 targets (GB300 TEP8 / DWDP CTX / TEP16) compile CUDA sources and read vendored headers,
+    # manifests and placements at first use, like the sm107 DEP target above; the sm_103__tep head-sampler globs predate
+    # the tep -> tep8 rename. The two _prerouted/library.py loaders sit in directories without an __init__.py.
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.cu',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.cuh',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.h',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.hpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.cpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.json',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/*.sha256',
+    '_torch/_experimental/modeling_v2/models/musespark_open/**/_prerouted/library.py',
+    # The DFlash2 rejection-sampling kernels, compiled at first use when the deployment profile turns them on
+    # (TRTLLM_RS_SLOT_CHAIN: rs_slot_chain.py; TRTLLM_RS_CHAIN_SPLIT / TRTLLM_RS_FUSED_PROBS /
+    # TRTLLM_DFLASH_PATH_SAMPLE_FUSED: rs_fused/_jit.py). Without them the JIT build fails at executor init.
+    '_torch/speculative/rs_slot_chain.cu',
+    '_torch/speculative/rs_fused/*.cu',
+    '_torch/speculative/rs_fused/*.cuh',
+    '_torch/speculative/rs_fused/*.h',
+    # atrium (experimental external KV pool): the mover's C / C++ helpers, compiled at first use (mover/native.py,
+    # mover/nicloop.py), and the manifest its TensorRT-LLM adapter reads (adapters/trtllm/envreport.py).
+    '_torch/pyexecutor/kv_cache/experimental/atrium/manifest.json',
+    '_torch/pyexecutor/kv_cache/experimental/atrium/mover/*.c',
+    '_torch/pyexecutor/kv_cache/experimental/atrium/mover/*.cpp',
+    # atrium's deployment profiles (profiles/resolve.py: deployments/ beside the package): facets and rules, no workload
+    '_torch/pyexecutor/kv_cache/experimental/deployments/README.md',
+    '_torch/pyexecutor/kv_cache/experimental/deployments/facets/*/*.toml',
+    '_torch/pyexecutor/kv_cache/experimental/deployments/rules/*.toml',
 ]
 
 
@@ -757,7 +803,10 @@ setup(
             'trtllm-eval=tensorrt_llm.commands.eval:main'
         ],
     },
-    scripts=['tensorrt_llm/llmapi/trtllm-llmapi-launch'],
+    scripts=[
+        'tensorrt_llm/llmapi/trtllm-llmapi-launch',
+        'tensorrt_llm/_torch/pyexecutor/kv_cache/experimental/trtllm-atrium'
+    ],
     extras_require={
         "devel": devel_deps + grpc_smg_deps,
         "openengine": [],

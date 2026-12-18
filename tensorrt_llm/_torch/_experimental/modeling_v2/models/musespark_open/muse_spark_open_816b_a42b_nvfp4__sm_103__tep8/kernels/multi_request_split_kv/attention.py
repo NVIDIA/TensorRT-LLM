@@ -38,8 +38,9 @@ launches the real FMHA with the same arguments and is recorded with its reason
 (``MultiRequestCensus``, logged once per captured graph).
 
 Numerics: not bit-identical to the built-in FMHA (``multi_request_split_kv``'s module
-docstring: the same E4M3 Q, K and V as the built-in, with P rounded to E4M3 and FP16
-partials); deterministic; no cache byte changes.
+docstring: the same E4M3 Q, K and V as the built-in, with P rounded to E4M3 at the built-in's
+448 scale against the exact running maximum, fp32 partials and an fp32 combine); deterministic;
+no cache byte changes.
 """
 
 from __future__ import annotations

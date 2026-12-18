@@ -34,11 +34,13 @@ after the predecessor has completed.
 
 from __future__ import annotations
 
-from typing import List
+import os
+from typing import List, Optional, Tuple
 
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
+from tensorrt_llm.logger import logger
 
 #: Model geometry of the BF16 expert layers (after the pool projection).
 HIDDEN = 4096
@@ -51,6 +53,24 @@ TOP_K = 8
 WINDOW = 64
 #: BlockMajorK's K block: 128 bytes of BF16.
 BLOCK_K = 64
+
+
+def _parse_bf16_tactic_knob() -> Optional[Tuple[int, int, int, int]]:
+    """Parse ``MUSESPARK_OPEN_SM107_BF16_EXPERT_TACTIC`` (default off).
+
+    Format: ``"tile_n,cfg"`` or ``"tile_n,cfg:min_rows:max_rows"`` (e.g. ``"32,63:17:128"``).
+    """
+    raw = os.environ.get("MUSESPARK_OPEN_SM107_BF16_EXPERT_TACTIC", "").strip()
+    if not raw or raw in ("0", "off", "false"):
+        return None
+    parts = raw.split(":")
+    tile_n, cfg = (int(x.strip()) for x in parts[0].split(","))
+    min_rows = int(parts[1]) if len(parts) > 1 and parts[1].strip() else 1
+    max_rows = int(parts[2]) if len(parts) > 2 and parts[2].strip() else 4096
+    return (tile_n, cfg, min_rows, max_rows)
+
+
+_BF16_TACTIC = _parse_bf16_tactic_knob()
 
 
 class Bf16RoutedExperts(OpWrapper):
@@ -94,6 +114,51 @@ class Bf16RoutedExperts(OpWrapper):
         top_k: int = TOP_K,
     ) -> List[torch.Tensor]:
         from flashinfer.fused_moe import trtllm_bf16_routed_moe
+
+        knob = _BF16_TACTIC
+        rows = int(hidden_states.shape[0])
+        if knob is not None and knob[2] <= rows <= knob[3]:
+            from flashinfer.autotuner import AutoTuner as _FIAutoTuner
+
+            tuner = _FIAutoTuner.get()
+            if not getattr(tuner, "is_tuning_mode", False):
+                tactic = [knob[0], knob[1]]
+                orig_choose = tuner.choose_one
+
+                def _choose_bf16(custom_op, runners, *args, **kwargs):
+                    if custom_op == "flashinfer::trtllm_bf16_moe":
+                        return runners[0], tactic
+                    return orig_choose(custom_op, runners, *args, **kwargs)
+
+                logger.info_once(
+                    f"[musespark_open] bf16_routed_experts: SM107_BF16_EXPERT_TACTIC engaged "
+                    f"(tactic={tactic}, band={knob[2]}..{knob[3]}, rows={rows})",
+                    key=f"musespark_open.bf16_expert_tactic.{rows}",
+                )
+                tuner.choose_one = _choose_bf16
+                try:
+                    return trtllm_bf16_routed_moe(
+                        (topk_ids, topk_weights),
+                        hidden_states,
+                        gemm1_weights,
+                        gemm2_weights,
+                        num_experts,
+                        top_k,
+                        None,
+                        None,
+                        intermediate_size,
+                        local_expert_offset,
+                        local_num_experts,
+                        routed_scaling_factor=None,
+                        routing_method_type=routing_method_type,
+                        use_shuffled_weight=use_shuffled_weight,
+                        weight_layout=weight_layout,
+                        do_finalize=False,
+                        enable_pdl=None,
+                        activation_type=activation_type,
+                    )
+                finally:
+                    tuner.choose_one = orig_choose
 
         return trtllm_bf16_routed_moe(
             (topk_ids, topk_weights),

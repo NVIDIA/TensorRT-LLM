@@ -52,6 +52,8 @@ ALL_ENVS = (
     rht.EXPECT_GIB_ENV,
     rht.LENDER_INDEX_ENV,
     rht.NUM_LENDERS_ENV,
+    rht.LEND_PARTS_ENV,
+    rht.PART_ENV,
     rht.JOB_ENV,
 )
 MIB = 1 << 20
@@ -572,6 +574,115 @@ def test_lender_index_knob():
             rht.parse_lend_config(dict(base, **{rht.LENDER_INDEX_ENV: bad}))
     # The index alone lends nothing.
     assert rht.parse_lend_config({rht.LENDER_INDEX_ENV: "1", rht.DIR_ENV: "/d"}) is None
+
+
+def test_lender_index_auto_knob():
+    base = {rht.LEND_GIB_ENV: "2", rht.DIR_ENV: "/d"}
+    config = rht.parse_lend_config(dict(base, **{rht.LENDER_INDEX_ENV: "auto"}))
+    assert config.lender_index is None and config.lender_index_auto
+    assert config.wait_s == rht.DEFAULT_WAIT_S
+    assert not rht.parse_lend_config(dict(base, **{rht.LENDER_INDEX_ENV: "3"})).lender_index_auto
+    config = rht.parse_lend_config(
+        dict(base, **{rht.LENDER_INDEX_ENV: "auto", rht.WAIT_S_ENV: "5"})
+    )
+    assert config.wait_s == 5.0
+    # Split parts are indexed, and an auto index counts as one.
+    config = rht.parse_lend_config(
+        dict(base, **{rht.LENDER_INDEX_ENV: "auto", rht.LEND_PARTS_ENV: "2"})
+    )
+    assert config.lender_index_auto and config.num_parts == 2
+    with pytest.raises(ValueError, match="auto or a lender index"):
+        rht.parse_lend_config(dict(base, **{rht.LENDER_INDEX_ENV: "Auto"}))
+
+
+def test_auto_lender_index_one_per_node(tmp_path):
+    directory = str(tmp_path)
+    # Ranks of one node share its index; nodes take the lowest free indices in arrival order.
+    assert rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen-b"), 1.0) == 0
+    assert rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen-a"), 1.0) == 1
+    assert rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen-b"), 1.0) == 0
+    assert rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen-c"), 1.0) == 2
+    assert rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen-a"), 1.0) == 1
+    # Another job starts again at 0.
+    assert rht.claim_node_lender_index(directory, "77", _me("lender", host="gen-a"), 1.0) == 0
+    base = rht.lender_index_dir(directory, JOB)
+    assert sorted(f for f in os.listdir(base) if f.startswith("index.")) == [
+        "index.0",
+        "index.1",
+        "index.2",
+    ]
+
+
+def test_auto_lender_index_concurrent_nodes(tmp_path):
+    directory = str(tmp_path)
+    hosts = [f"gen-{n}" for n in range(6)]
+    results = queue.Queue()
+
+    def rank(host):
+        results.put(
+            (host, rht.claim_node_lender_index(directory, JOB, _me("lender", host=host), 10.0))
+        )
+
+    threads = [threading.Thread(target=rank, args=(host,)) for host in hosts for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    by_host = {}
+    while not results.empty():
+        host, index = results.get()
+        by_host.setdefault(host, set()).add(index)
+    assert all(len(indices) == 1 for indices in by_host.values())
+    assert sorted(next(iter(indices)) for indices in by_host.values()) == list(range(len(hosts)))
+
+
+def test_auto_lender_index_waits_for_the_node_claim(tmp_path):
+    directory = str(tmp_path)
+    me = _me("lender", host="gen-a")
+    base = rht.lender_index_dir(directory, JOB)
+    os.makedirs(base)
+    # Another rank of this node holds the claim but has not published the index yet.
+    with open(os.path.join(base, "node.gen-a.claim"), "w") as f:
+        f.write("{}")
+    clock = FakeClock()
+    with pytest.raises(TimeoutError, match="no lender index for node gen-a"):
+        rht.claim_node_lender_index(directory, JOB, me, 3.0, clock=clock, sleep=clock.sleep)
+
+    def publish_late(seconds):
+        clock.sleep(seconds)
+        if clock.now >= 2.0:
+            rht._write_atomic(
+                os.path.join(base, "node.gen-a.json"),
+                json.dumps({"host": "gen-a", "lender_index": 4}).encode(),
+            )
+
+    clock = FakeClock()
+    assert (
+        rht.claim_node_lender_index(directory, JOB, me, 30.0, clock=clock, sleep=publish_late) == 4
+    )
+
+
+def test_auto_lender_index_refusals(tmp_path):
+    directory = str(tmp_path)
+    for n in range(rht.MAX_LENDERS):
+        rht.claim_node_lender_index(directory, JOB, _me("lender", host=f"gen-{n}"), 1.0)
+    with pytest.raises(RuntimeError, match="no free lender index"):
+        rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen-x"), 1.0)
+    # The node's other ranks see the failed claim instead of waiting.
+    with pytest.raises(RuntimeError, match="claim of node gen-x failed"):
+        rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen-x"), 1.0)
+    with pytest.raises(ValueError, match="not usable in a file name"):
+        rht.claim_node_lender_index(directory, JOB, _me("lender", host="gen/1"), 1.0)
+
+
+def test_auto_indexed_lender_publishes_its_node_index(monkeypatch, fake_lender):
+    monkeypatch.setenv(rht.LENDER_INDEX_ENV, "auto")
+    # Another node of the job already holds index 0.
+    rht.claim_node_lender_index(fake_lender, JOB, _me("lender", host="other-gen"), 1.0)
+    rht.maybe_lend(local_rank=0, device_fn=lambda: 0, is_draft=False, global_rank=4)
+    payload = rht.wait_for_payload(fake_lender, 0, 1.0, JOB, lender_index=1)
+    assert payload["lender_index"] == 1
+    assert os.path.exists(rht.lender_lock_path(fake_lender, 0, JOB, 1))
 
 
 def test_tier_config_num_lenders_and_expect_list():

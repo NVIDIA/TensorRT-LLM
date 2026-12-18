@@ -63,12 +63,14 @@ ATTRIBUTE = "_draft_head_allreduce"
 class RankTopKExchange:
     """The draft head's MNNVL key all-reduce, carrying each rank's own top-k on wide steps."""
 
-    def __init__(self, allreduce: Optional[nn.Module]):
+    def __init__(self, allreduce: Optional[nn.Module], min_rows: int = MIN_ROWS):
         self.allreduce = allreduce
+        #: Fewest draft rows the exchange takes (``MIN_ROWS``; ``install_tep8``'s at TP8).
+        self.min_rows = int(min_rows)
 
     def takes(self, rows: int) -> bool:
         """Whether a draft step of ``rows`` rows exchanges the rank top-k (``keys``)."""
-        return rows >= MIN_ROWS
+        return rows >= self.min_rows
 
     def keys(
         self,
@@ -183,10 +185,12 @@ def unsupported_reason(llm: nn.Module) -> Optional[str]:
     return None
 
 
-def install(llm: nn.Module) -> bool:
+def install(llm: nn.Module, min_rows: int = MIN_ROWS) -> bool:
     """Wrap the draft head's key all-reduce in a ``RankTopKExchange``. Idempotent.
 
     Call after ``draft_head``'s install. Returns whether this call changed the worker.
+    ``min_rows``: the fewest draft rows a step must have to take the exchange (``MIN_ROWS``; a TP8
+    drafter passes ``tep8_drafter_wide_gemms__RANK_TOPK_MIN_ROWS``).
 
     Raises:
         ValueError: when the draft head cannot take it (``unsupported_reason``) or
@@ -205,9 +209,9 @@ def install(llm: nn.Module) -> bool:
         )
     if reason is not None:
         raise ValueError(f"[musespark_open] wide_draft_topk cannot run here: {reason}")
-    worker.__dict__[ATTRIBUTE] = RankTopKExchange(worker.__dict__[ATTRIBUTE])
+    worker.__dict__[ATTRIBUTE] = RankTopKExchange(worker.__dict__[ATTRIBUTE], min_rows)
     logger.info(
-        f"[musespark_open] wide_draft_topk: draft steps of at least {MIN_ROWS} rows exchange "
+        f"[musespark_open] wide_draft_topk: draft steps of at least {min_rows} rows exchange "
         f"each rank's own top-{llm.draft_model.candidate_selector.top_k} keys (per-chunk stage "
         f"{CHUNK_WARPS} warps, merge launch {MERGE_LAUNCH})"
     )

@@ -53,6 +53,9 @@ class DrafterHopCall:
         self.workspace = workspace
         #: The wide workspace (``wide_drafter_hops``), or None.
         self.wide: Optional["_hop.DrafterHopWorkspace"] = None
+        #: The two-shot wide workspace (``MUSESPARK_OPEN_TEP8_MK_DRAFTER_HOP_TWO_SHOT``) and its first row count.
+        self.two_shot = None
+        self.two_shot_from = 0
         #: The workspace of the forward ``takes`` admitted last.
         self.active = workspace
         #: Hops issued by this rank (a test counts them to see a forward took the fused path).
@@ -65,6 +68,9 @@ class DrafterHopCall:
             return False
         if rows <= _hop.MAX_ROWS:
             self.active = self.workspace
+            return True
+        if self.two_shot is not None and self.two_shot_from <= rows <= self.two_shot.max_rows:
+            self.active = self.two_shot
             return True
         if self.wide is not None and rows <= self.wide.max_rows:
             self.active = self.wide
@@ -160,11 +166,12 @@ def _all_reduce_reason(linear: nn.Module, where: str, tp_size: int) -> Optional[
             linear.mapping
         ):
             return f"{where} cannot all-reduce with the MNNVL one-shot on this TP group"
-    elif tp_size == _hop.MAX_RANKS:
+    elif tp_size in _hop.RANK_COUNTS:
+        # Two or four trays: the built-in AUTO strategy builds the MNNVL all-reduce.
         if getattr(all_reduce, "mnnvl_allreduce", None) is None:
             return f"{where} does not all-reduce with the MNNVL one-shot"
     else:
-        return f"{where} is on a TP group of {tp_size}, the hop serves 4 or 8"
+        return f"{where} is on a TP group of {tp_size}, the hop serves {_hop.RANK_COUNTS} ranks"
     # A LoRA layer (attention modules always build one for o_proj) applies only with
     # lora_params, which the block decode never passes, on either path.
     return None
@@ -395,6 +402,25 @@ def install_wide(draft_model: Optional[nn.Module], mapping=None) -> None:
     norms += [layer.input_layernorm for layer in layers[1:]] + [draft_model.model.norm]
     eps = sorted({float(norm.variance_epsilon) for norm in norms})
     rows = _hop.wide_served_rows()
+    from ..mk_prefetch import knobs as _mk
+
+    if _mk.DRAFTER_HOP_TWO_SHOT:
+        from ...ops.allreduce import drafter_hop_two_shot as _two
+
+        call.two_shot = _two.DrafterHopTwoShotWorkspace(
+            layers[0].self_attn.o_proj.mapping,
+            sites=narrow.sites,
+            eps=eps,
+            early_trigger=narrow.early_trigger,
+            pre_wait=[tensor for _, tensor in pre_wait_operands(draft_model)],
+            max_rows=_mk.DRAFTER_HOP_TWO_SHOT_ROWS or rows,
+        )
+        call.two_shot_from = max(_hop.MAX_ROWS + 1, _mk.DRAFTER_HOP_TWO_SHOT_FROM)
+        _two.log_enabled(call.two_shot, call.two_shot_from)
+        # The one-shot wide workspace keeps the rows below the two-shot's.
+        rows = min(rows, call.two_shot_from - 1)
+        if rows <= _hop.MAX_ROWS:
+            return
     call.wide = _hop.DrafterHopWorkspace(
         layers[0].self_attn.o_proj.mapping,
         sites=narrow.sites,

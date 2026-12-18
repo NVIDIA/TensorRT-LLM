@@ -58,6 +58,14 @@ Several lenders (opt-in; unset keeps the single-lender file names and behaviour 
 * lender ``TLLM_KV_REMOTE_HOST_LENDER_INDEX=k`` (0 <= k < 16): the lender's files gain ``.l{k}``
   (``rank{r}.job{J}.l{k}.lender``, ``.handles.json``, ``.ready``, ``.{nonce}.claim``), so lenders
   with distinct indices coexist; two lenders with one index are refused as before.
+  ``TLLM_KV_REMOTE_HOST_LENDER_INDEX=auto`` gives every node one index: the lender ranks of a
+  node share it, and the nodes of the job take the lowest free indices 0, 1, ... in the order
+  they arrive. The first rank of a node claims an index by exclusive file creation in
+  ``{TLLM_KV_REMOTE_HOST_DIR}/lender_index.job{J}`` and publishes it for the node's other ranks,
+  which wait for it up to ``TLLM_KV_REMOTE_HOST_WAIT_S``. With N lending nodes the indices are
+  therefore 0..N-1, matching an importer with ``TLLM_KV_REMOTE_HOST_NUM_LENDERS=N``, however the
+  nodes are grouped into generation instances. Ranks that share a node must share an index, as
+  the importer pairs a context rank of local rank r with the lenders' ranks of local rank r.
 * importer ``TLLM_KV_REMOTE_HOST_NUM_LENDERS=N``: waits for exactly the lenders 0..N-1 within one
   ``TLLM_KV_REMOTE_HOST_WAIT_S`` deadline (a missing lender fails the start; there is no discovery).
   ``TLLM_KV_REMOTE_HOST_EXPECT_GIB`` is then a comma list of the N per-lender sizes in index order.
@@ -123,6 +131,7 @@ JOB_ENV = "SLURM_JOB_ID"
 MAX_LENDERS = 16
 MAX_PARTS = 16
 PART_AUTO = "auto"
+LENDER_INDEX_AUTO = "auto"
 DEFAULT_CHUNK_GIB = 1.0
 DEFAULT_WAIT_S = 900.0
 LOG_PREFIX = "[kv_remote_host]"
@@ -144,6 +153,10 @@ class LendConfig:
     lender_index: Optional[int] = None
     # TLLM_KV_REMOTE_HOST_LEND_PARTS (2..16); None (unset, empty or 1) lends one unsplit set.
     num_parts: Optional[int] = None
+    # TLLM_KV_REMOTE_HOST_LENDER_INDEX=auto: the index is claimed per node at lend time.
+    lender_index_auto: bool = False
+    # TLLM_KV_REMOTE_HOST_WAIT_S: how long a rank waits for its node's auto index.
+    wait_s: float = DEFAULT_WAIT_S
 
     @property
     def num_chunks(self) -> int:
@@ -223,10 +236,34 @@ def _small_int(name: str, text: str, low: int, high: int) -> int:
     return value
 
 
-def _lender_index(env: Mapping[str, str]) -> Optional[int]:
-    """``TLLM_KV_REMOTE_HOST_LENDER_INDEX``, or None when unset or empty (0 is a valid index)."""
+def _lender_index(env: Mapping[str, str]) -> Union[None, int, str]:
+    """``TLLM_KV_REMOTE_HOST_LENDER_INDEX``: an index, LENDER_INDEX_AUTO, or None when unset or empty.
+
+    0 is a valid index.
+    """
     text = env.get(LENDER_INDEX_ENV, "").strip()
-    return _small_int(LENDER_INDEX_ENV, text, 0, MAX_LENDERS - 1) if text else None
+    if not text:
+        return None
+    if text == LENDER_INDEX_AUTO:
+        return LENDER_INDEX_AUTO
+    try:
+        return _small_int(LENDER_INDEX_ENV, text, 0, MAX_LENDERS - 1)
+    except ValueError as error:
+        raise ValueError(f"{error}; use {LENDER_INDEX_AUTO} or a lender index") from None
+
+
+def _wait_s(env: Mapping[str, str]) -> float:
+    """``TLLM_KV_REMOTE_HOST_WAIT_S`` in seconds (default 900)."""
+    wait_text = env.get(WAIT_S_ENV, "").strip()
+    if not wait_text:
+        return DEFAULT_WAIT_S
+    try:
+        wait_s = float(wait_text)
+    except ValueError as error:
+        raise ValueError(f"{WAIT_S_ENV}={wait_text!r} is not a number of seconds") from error
+    if not math.isfinite(wait_s) or wait_s <= 0:
+        raise ValueError(f"{WAIT_S_ENV}={wait_text!r} must be positive")
+    return wait_s
 
 
 def _directory(env: Mapping[str, str]) -> str:
@@ -251,9 +288,12 @@ def parse_lend_config(env: Mapping[str, str] = os.environ) -> Optional[LendConfi
     if lend_bytes < chunk_bytes:
         raise ValueError(f"{LEND_GIB_ENV}={text!r} is smaller than one chunk")
     lender_index = _lender_index(env)
+    index_auto = lender_index == LENDER_INDEX_AUTO
+    if index_auto:
+        lender_index = None
     num_parts = _lend_parts(env)
     if num_parts is not None:
-        if lender_index is None:
+        if lender_index is None and not index_auto:
             raise ValueError(f"{LEND_PARTS_ENV} needs {LENDER_INDEX_ENV} (split parts are indexed)")
         num_chunks = lend_bytes // chunk_bytes
         if num_chunks % num_parts != 0:
@@ -267,6 +307,8 @@ def parse_lend_config(env: Mapping[str, str] = os.environ) -> Optional[LendConfi
         directory=_directory(env),
         lender_index=lender_index,
         num_parts=num_parts,
+        lender_index_auto=index_auto,
+        wait_s=_wait_s(env),
     )
 
 
@@ -299,15 +341,7 @@ def parse_tier_config(env: Mapping[str, str] = os.environ) -> Optional[TierConfi
         return None
     if text != "1":
         raise ValueError(f"{TIER_ENV}={text!r}: use 1 to enable the remote host tier, or unset it")
-    wait_text = env.get(WAIT_S_ENV, "").strip()
-    wait_s = DEFAULT_WAIT_S
-    if wait_text:
-        try:
-            wait_s = float(wait_text)
-        except ValueError as error:
-            raise ValueError(f"{WAIT_S_ENV}={wait_text!r} is not a number of seconds") from error
-        if not math.isfinite(wait_s) or wait_s <= 0:
-            raise ValueError(f"{WAIT_S_ENV}={wait_text!r} must be positive")
+    wait_s = _wait_s(env)
     expect_text = env.get(EXPECT_GIB_ENV, "").strip()
     num_text = env.get(NUM_LENDERS_ENV, "").strip()
     part = _part_choice(env)
@@ -488,6 +522,79 @@ def _create_exclusive(path: str, content: Dict[str, Any], me: Identity, what: st
             os.fsync(f.fileno())
         return
     raise RuntimeError(f"{LOG_PREFIX} could not take the {what} {path}")
+
+
+def lender_index_dir(directory: str, job: str) -> str:
+    """The per-job directory where the nodes claim their auto lender indices."""
+    return os.path.join(directory, f"lender_index.job{job}")
+
+
+def _create_marker(path: str, content: Dict[str, Any]) -> bool:
+    """Create ``path`` with ``O_CREAT | O_EXCL``; False when it already exists."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "wb") as f:
+        f.write(json.dumps(content, sort_keys=True).encode())
+        f.flush()
+        os.fsync(f.fileno())
+    return True
+
+
+def claim_node_lender_index(
+    directory: str,
+    job: str,
+    me: Identity,
+    wait_s: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """The lender index of this node: the lowest free index, claimed once per node and job.
+
+    The first rank of the node to create ``node.{host}.claim`` takes the lowest ``index.{k}`` it
+    can create and publishes ``node.{host}.json``; the node's other ranks wait for that file.
+    A rank restarted inside the same job reads the index its node already holds.
+    """
+    if not _JOB_TAG.fullmatch(me.host):
+        raise ValueError(f"{LOG_PREFIX} host name {me.host!r} is not usable in a file name")
+    base = lender_index_dir(directory, job)
+    os.makedirs(base, exist_ok=True)
+    node_path = os.path.join(base, f"node.{me.host}.json")
+    owner = me.as_dict()
+    if _create_marker(os.path.join(base, f"node.{me.host}.claim"), {"owner": owner}):
+        for index in range(MAX_LENDERS):
+            if _create_marker(
+                os.path.join(base, f"index.{index}"), {"host": me.host, "owner": owner}
+            ):
+                _write_atomic(
+                    node_path,
+                    json.dumps({"host": me.host, "lender_index": index, "owner": owner}).encode(),
+                )
+                return index
+        _write_atomic(node_path, json.dumps({"host": me.host, "error": "no free index"}).encode())
+        raise RuntimeError(
+            f"{LOG_PREFIX} no free lender index in 0..{MAX_LENDERS - 1} under {base}: "
+            f"more lending nodes than lender indices"
+        )
+    deadline = clock() + wait_s
+    while True:
+        record = _read_json(node_path)
+        if isinstance(record, dict):
+            index = record.get("lender_index")
+            if record.get("host") != me.host or not isinstance(index, int):
+                raise RuntimeError(
+                    f"{LOG_PREFIX} the lender index claim of node {me.host} failed: {record}"
+                )
+            if not 0 <= index < MAX_LENDERS:
+                raise RuntimeError(f"{LOG_PREFIX} {node_path} names lender index {index}")
+            return index
+        if clock() >= deadline:
+            raise TimeoutError(
+                f"{LOG_PREFIX} no lender index for node {me.host} in {node_path} "
+                f"after {wait_s:g} s ({WAIT_S_ENV})"
+            )
+        sleep(_POLL_S)
 
 
 def acquire_lender_lock(
@@ -886,9 +993,11 @@ def maybe_lend(
     if os.environ.get(PART_ENV, "").strip():
         raise ValueError(f"{PART_ENV} is an importer knob; a lender sets {LEND_PARTS_ENV}")
     job = job_tag()
-    index = config.lender_index
     num_parts = config.num_parts
     me = Identity.of("lender", rank=global_rank, local_rank=local_rank)
+    index = config.lender_index
+    if config.lender_index_auto:
+        index = claim_node_lender_index(config.directory, job, me, config.wait_s)
     # Refuses a second lender of this rank, lender index and job before anything is allocated.
     acquire_lender_lock(config.directory, local_rank, job, me, index)
     try:

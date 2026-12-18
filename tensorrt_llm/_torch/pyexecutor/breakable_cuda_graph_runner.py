@@ -43,6 +43,10 @@ class BreakableCUDAGraphRunner:
         self._active_graph: Optional[BreakableCUDAGraph] = None
         self._active_num_tokens: Optional[int] = None
         self._metrics: dict[str, float] = {}
+        #: Called right before each replay is launched (eager, on the current stream), or None. A replay runs none of
+        #: the decoder layers' forward pre-hooks, so work that must precede the body on the stream goes here (in-pass
+        #: prefix loads: the KV connector's wait for the pass's loads).
+        self.pre_replay: Optional[Callable[[], None]] = None
 
     @property
     def metrics(self) -> dict[str, float]:
@@ -194,6 +198,8 @@ class BreakableCUDAGraphRunner:
     def replay(self, num_tokens: int) -> torch.Tensor:
         if num_tokens not in self._graphs:
             raise KeyError(f"No BCG captured for num_tokens={num_tokens}")
+        if self.pre_replay is not None:
+            self.pre_replay()
         self._graphs[num_tokens].replay()
         return self._outputs[num_tokens]
 

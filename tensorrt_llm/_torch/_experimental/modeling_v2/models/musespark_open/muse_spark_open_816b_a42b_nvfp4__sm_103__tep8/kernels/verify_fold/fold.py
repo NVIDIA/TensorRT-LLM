@@ -74,6 +74,7 @@ from typing import Callable, Optional
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.speculative import interface as _spec_interface
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm.logger import logger
@@ -88,6 +89,7 @@ from ...ops.spec.dflash_verify_fold import MAX_REQUESTS, VerifyFold, dflash_veri
 from ...ops.spec.draft_path_walk_tail import draft_path_walk_tail
 from ..draft_head import head as _draft_head
 from ..drafter_block_decode import block_decode as _block_decode
+from ..mk_prefetch import knobs as _mk
 from ..replicated_embedding import embedding as _replicated_embedding
 
 #: The drafter block width the fold writes positions for.
@@ -178,6 +180,8 @@ class _Step:
     tail: Optional[_Tail] = None
     #: The ``FOLD_CONSUMERS`` that have taken ``fold``.
     consumed: set = field(default_factory=set)
+    #: ``fold`` came from a rejection-sampled step (``rejection_verify_fold``).
+    mk_rejection: bool = False
 
 
 _FORWARD_ARGS = (
@@ -722,6 +726,13 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
             # pre-rewind kv_lens_cuda in this step.
             self._kv_rewind_pending = False
             return
+        if (
+            step is not None
+            and step.mk_rejection
+            and _mk.STEP_TAIL
+            and self._mk_kv_rewind(attn_metadata)
+        ):
+            return
         return super()._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
 
     # A tail that does not match the arguments falls back to the built-in, which
@@ -746,8 +757,280 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
             and batch_size == tail.tokens.shape[0]
         ):
             return tail.next_tokens
+        if step is not None and step.mk_rejection and _mk.STEP_TAIL:
+            tokens = self._mk_next_new_tokens(
+                accepted_tokens,
+                next_draft_tokens,
+                batch_indices_cuda,
+                batch_size,
+                num_accepted_tokens,
+            )
+            if tokens is not None:
+                return tokens
         return super()._prepare_next_new_tokens(
             accepted_tokens, next_draft_tokens, batch_indices_cuda, batch_size, num_accepted_tokens
+        )
+
+    # ------------------------------------------------------------------
+    # A rejection-sampled step's tail (MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD / _STEP_TAIL)
+    # ------------------------------------------------------------------
+    def _sample_and_accept_draft_tokens_rejection_mk(
+        self, logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata
+    ):
+        """Bound on the instance as ``_sample_and_accept_draft_tokens_rejection`` under the knob (``install``).
+
+        On a step ``verify_fold`` folds (generation-only, uniform, outside the warmup): the built-in
+        method's statements up to ``rejection_sampling_one_model``, then ``rejection_verify_fold`` in
+        place of its tail, ``_apply_force_accepted_tokens`` and the bookkeeping the fold's consumers
+        take. Any other step, or a worker class that overrides the method, runs the class's method.
+        """
+        builtin = type(self)._sample_and_accept_draft_tokens_rejection
+        step = self._fold_current()
+        rows = logits.unsqueeze(0) if logits.dim() == 1 else logits
+        num_gens = batch_size - num_contexts
+        if not (
+            builtin is SpecWorkerBase._sample_and_accept_draft_tokens_rejection
+            and self._verify_fold_applies(
+                step, rows, draft_tokens, num_contexts, batch_size, spec_metadata
+            )
+            and draft_probs.dim() == 3
+            and draft_probs.shape[0] == num_gens
+            and draft_probs.shape[1] == draft_tokens.shape[1]
+        ):
+            return builtin(
+                self, logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata
+            )
+
+        # The built-in body on a generation-only uniform block, up to the sampler call.
+        device = logits.device
+        vocab_size = logits.shape[-1]
+        runtime_draft_len = draft_tokens.shape[1]
+        logits = rows
+        num_gen_logits = num_gens * (runtime_draft_len + 1)
+        gen_logits = logits[num_contexts : num_contexts + num_gen_logits]
+        gen_start = num_contexts
+        gen_end = num_contexts + num_gen_logits
+        temperatures = spec_metadata.temperatures[gen_start:gen_end]
+        gen_logits = self._zero_padding_rows(
+            gen_logits,
+            spec_metadata,
+            num_contexts,
+            batch_size,
+            runtime_draft_len + 1,
+            packed_verify=True,
+            inplace=True,
+        )
+        target_probs_flat = self._compute_probs_from_logits(
+            spec_metadata.advanced_sampling_mode,
+            gen_logits,
+            temperatures,
+            spec_metadata.top_ks[gen_start:gen_end],
+            spec_metadata.top_ps[gen_start:gen_end],
+            spec_metadata.min_ps[gen_start:gen_end],
+        )
+        target_probs = target_probs_flat.reshape(num_gens, runtime_draft_len + 1, vocab_size)
+        draft_vocab_size = draft_probs.shape[-1]
+        d2t = self._d2t.data if self._d2t is not None else None
+        if draft_vocab_size != vocab_size:
+            if spec_metadata.full_draft_probs is not None:
+                full_draft_probs = spec_metadata.full_draft_probs[:num_gens, :runtime_draft_len]
+            else:
+                full_draft_probs = torch.zeros(
+                    (num_gens, runtime_draft_len, vocab_size), dtype=torch.float32, device=device
+                )
+            if d2t is not None:
+                assert d2t.numel() == draft_vocab_size, (
+                    f"d2t size mismatch: {d2t.numel()} != {draft_vocab_size}"
+                )
+                target_indices = spec_metadata.d2t_target_indices
+                if target_indices is None:
+                    source_indices = torch.arange(draft_vocab_size, device=device, dtype=torch.long)
+                    target_indices = (source_indices + d2t.to(device=device)) % vocab_size
+                    spec_metadata.d2t_target_indices = target_indices
+                full_draft_probs[:, :runtime_draft_len, target_indices] = draft_probs
+            else:
+                assert draft_vocab_size < vocab_size
+                full_draft_probs[:, :runtime_draft_len, :draft_vocab_size] = draft_probs
+        else:
+            full_draft_probs = draft_probs
+        full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+        seed, offset = self._rng_state_per_request(
+            spec_metadata, num_contexts, batch_size, slot=spec_metadata.rng_accept_slot
+        )
+        gen_accepted, gen_num_accepted = _spec_interface.rejection_sampling_one_model(
+            draft_probs=full_draft_probs,
+            draft_token_ids=full_draft_tokens,
+            target_probs=target_probs,
+            deterministic=True,
+            seed=seed,
+            offset=offset,
+        )
+        return self._mk_rejection_tail(
+            step,
+            logits,
+            gen_accepted,
+            gen_num_accepted,
+            full_draft_tokens,
+            num_contexts,
+            batch_size,
+            spec_metadata,
+        )
+
+    def _mk_rejection_applies(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata):
+        """The step ``_sample_and_accept_draft_tokens_rejection_mk`` would fold (its admission test, the slot-indexed
+        draft probs taken as ``[num_gens, draft_len, vocab]``), else None. ``vp_rejection`` asks this
+        to hand a vocabulary-parallel verify's outputs to the same tail."""
+        bound = vars(self).get("_sample_and_accept_draft_tokens_rejection")
+        if (
+            bound is None
+            or getattr(bound, "__func__", None)
+            is not SpecLoopFoldDFlashWorker._sample_and_accept_draft_tokens_rejection_mk
+        ):
+            return None
+        if (
+            type(self)._sample_and_accept_draft_tokens_rejection
+            is not SpecWorkerBase._sample_and_accept_draft_tokens_rejection
+        ):
+            return None
+        step = self._fold_current()
+        rows = logits.unsqueeze(0) if logits.dim() == 1 else logits
+        if not self._verify_fold_applies(
+            step, rows, draft_tokens, num_contexts, batch_size, spec_metadata
+        ):
+            return None
+        return step
+
+    def _mk_rejection_tail(
+        self,
+        step,
+        logits,
+        gen_accepted,
+        gen_num_accepted,
+        full_draft_tokens,
+        num_contexts,
+        batch_size,
+        spec_metadata,
+    ):
+        """The MK method after ``rejection_sampling_one_model``: ``rejection_verify_fold`` on its outputs (or the
+        built-in tail when they are not in the fold's layout), ``_apply_force_accepted_tokens`` and the bookkeeping."""
+        from ...ops.spec.rejection_verify_fold import rejection_verify_fold
+
+        device = logits.device
+        num_gens = batch_size - num_contexts
+        runtime_draft_len = full_draft_tokens.shape[1]
+        if not (
+            gen_accepted.dim() == 2
+            and tuple(gen_accepted.shape) == (num_gens, runtime_draft_len + 1)
+            and gen_accepted.stride(-1) == 1
+            and not gen_accepted.dtype.is_floating_point
+            and gen_num_accepted.dim() == 1
+            and gen_num_accepted.numel() == num_gens
+            and gen_num_accepted.is_contiguous()
+            and not gen_num_accepted.dtype.is_floating_point
+        ):
+            # The built-in tail, statement for statement; the consumers then run the built-in.
+            accepted_tokens = torch.empty(
+                (batch_size, runtime_draft_len + 1), dtype=torch.int, device=device
+            )
+            num_accepted_tokens = torch.ones(batch_size, dtype=torch.int, device=device)
+            if self.force_num_accepted_tokens != 0.0:
+                gen_accepted[:, 1 : runtime_draft_len + 1].copy_(full_draft_tokens)
+            accepted_tokens[num_contexts:] = gen_accepted
+            num_accepted_tokens[num_contexts:] = gen_num_accepted
+            num_accepted_tokens = self._apply_force_accepted_tokens(
+                num_accepted_tokens, num_contexts, runtime_draft_len, spec_metadata=spec_metadata
+            )
+            return accepted_tokens, num_accepted_tokens
+        mode, base_total, max_total, frac = self._force_plan(runtime_draft_len, spec_metadata)
+        pool = counter = None
+        if mode == FORCE_FRACTIONAL:
+            self._ensure_force_accept_rng_state(logits.device)
+            pool, counter = self._force_accept_rng_pool, self._force_accept_rng_counter
+        attn_metadata = step.attn_metadata
+        seq_lens = attn_metadata._seq_lens_cuda
+        bumps_kv_lens = hasattr(attn_metadata, "kv_lens_cuda")
+        fold = rejection_verify_fold(
+            gen_accepted,
+            gen_num_accepted,
+            full_draft_tokens,
+            self.force_num_accepted_tokens != 0.0,
+            mode,
+            base_total,
+            max_total,
+            frac,
+            pool,
+            counter,
+            self._batch_to_slot,
+            self._ctx_len,
+            self._max_ctx,
+            self._compute_block_size,
+            int(self._fold_mask_token_id(step.draft_model)),
+            attn_metadata.kv_lens_cuda if bumps_kv_lens else None,
+            seq_lens,
+        )
+        step.fold, step.seq_lens_source, step.mk_rejection = fold, seq_lens, True
+        if bumps_kv_lens:
+            # As _sample_and_accept_draft_tokens_base: the fold applied kv_lens_cuda += 1, the rewind is owed.
+            self._kv_rewind_amount = fold.rewind
+            self._kv_rewind_nc = num_contexts
+            self._kv_rewind_bs = batch_size
+            self._kv_rewind_pending = True
+        return fold.accepted, fold.num_accepted
+
+    def _mk_kv_rewind(self, attn_metadata) -> bool:
+        """The built-in ``_apply_kv_rewind_after_draft`` outside the warmup, in one launch; False to leave it."""
+        from ...ops.spec.rejection_verify_fold import kv_rewind_
+
+        amount = self._kv_rewind_amount
+        kv_lens = getattr(attn_metadata, "kv_lens_cuda", None)
+        nc, bs = self._kv_rewind_nc, self._kv_rewind_bs
+        if not (
+            isinstance(amount, torch.Tensor)
+            and isinstance(kv_lens, torch.Tensor)
+            and kv_lens.dtype == torch.int32
+            and kv_lens.is_contiguous()
+            and amount.dtype == torch.int32
+            and amount.is_contiguous()
+            and 0 <= nc < bs <= kv_lens.numel()
+            and amount.numel() == bs - nc <= MAX_REQUESTS
+        ):
+            return False
+        self._kv_rewind_pending = False
+        kv_rewind_(kv_lens[nc:bs], amount)
+        return True
+
+    def _mk_next_new_tokens(
+        self,
+        accepted_tokens,
+        next_draft_tokens,
+        batch_indices_cuda,
+        batch_size,
+        num_accepted_tokens,
+    ):
+        """The built-in ``_prepare_next_new_tokens`` in one launch, or None to leave it."""
+        from ...ops.spec.rejection_verify_fold import next_new_tokens
+
+        tensors = (accepted_tokens, next_draft_tokens, batch_indices_cuda, num_accepted_tokens)
+        if not (
+            all(
+                isinstance(t, torch.Tensor) and t.is_cuda and not t.dtype.is_floating_point
+                for t in tensors
+            )
+            and accepted_tokens.dim() == 2
+            and next_draft_tokens.dim() == 2
+            and next_draft_tokens.shape[0] == batch_size >= 1
+            and next_draft_tokens.stride(-1) == 1
+            and next_draft_tokens.shape[1] <= 64
+            and batch_indices_cuda.dim() == 1
+            and batch_indices_cuda.numel() >= batch_size
+            and batch_indices_cuda.is_contiguous()
+            and num_accepted_tokens.dim() == 1
+            and num_accepted_tokens.numel() == batch_size
+            and num_accepted_tokens.is_contiguous()
+        ):
+            return None
+        return next_new_tokens(
+            accepted_tokens, batch_indices_cuda, num_accepted_tokens, next_draft_tokens
         )
 
 
@@ -840,6 +1123,7 @@ def install(
         spec_worker._fold_path_walk_tail = path_walk_tail
         spec_worker._fold_preamble = preamble
         spec_worker._fold_declined = declined
+        _bind_mk(spec_worker, verify_fold)
         return changed
     cls = type(spec_worker)
     composed = _COMPOSED_WORKERS.get(cls)
@@ -870,4 +1154,31 @@ def install(
         f"[musespark_open] {','.join(selected)}: DFlash step bookkeeping folded into "
         f"{' and '.join(sites)} (worker class {type(spec_worker).__name__})"
     )
+    _bind_mk(spec_worker, verify_fold)
     return True
+
+
+def _bind_mk(spec_worker, verify_fold: bool) -> None:
+    """(``MUSESPARK_OPEN_TEP8_MK_REJECTION_FOLD``, with ``verify_fold``): the rejection-sampled step's
+    fold bound on the worker instance, so no class-level override competes with another feature's."""
+    import types
+
+    name = "_sample_and_accept_draft_tokens_rejection"
+    mine = SpecLoopFoldDFlashWorker._sample_and_accept_draft_tokens_rejection_mk
+    bound = vars(spec_worker).get(name)
+    if not (_mk.REJECTION_FOLD and verify_fold):
+        if bound is not None and getattr(bound, "__func__", None) is mine:
+            del spec_worker.__dict__[name]
+        return
+    if bound is not None and getattr(bound, "__func__", None) is mine:
+        return
+    if bound is not None:
+        logger.warning(
+            f"[musespark_open] MK rejection_fold not armed: {name} is already replaced on this worker"
+        )
+        return
+    spec_worker.__dict__[name] = types.MethodType(mine, spec_worker)
+    logger.info(
+        "[musespark_open] MK rejection_fold: a rejection-sampled step's tail and bookkeeping in one launch"
+        + (" (+ step tail)" if _mk.STEP_TAIL else "")
+    )

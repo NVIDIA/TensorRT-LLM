@@ -68,6 +68,7 @@ class CoordinatorServer:
         self.app.add_api_route("/select", self.select, methods=["POST"])
         self.app.add_api_route("/finish", self.finish, methods=["POST"])
         self.app.add_api_route("/renew", self.renew, methods=["POST"])
+        self.app.add_api_route("/kv_l1_note", self.kv_l1_note, methods=["POST"])
         self.app.add_api_route("/cluster_info", self.cluster_info, methods=["GET"])
         self.app.add_api_route("/health", self.health, methods=["GET"])
         self.app.add_api_route("/version", self.version, methods=["GET"])
@@ -160,6 +161,31 @@ class CoordinatorServer:
             return self._response({"error": str(e)}, status_code=503)
         except Exception as e:  # noqa: BLE001
             logger.error(f"CoordinatorServer.renew failed: {e}")
+            return self._response({"error": str(e)}, status_code=500)
+        return self._response({})
+
+    async def kv_l1_note(self, raw_req: Request) -> Response:
+        """A context response's attention-DP rank, for the context router's cross-worker KV L1 index."""
+        try:
+            body = msgpack.unpackb(await raw_req.body(), raw=False)
+        except Exception as e:
+            return self._response({"error": f"invalid MessagePack body: {e}"}, status_code=400)
+        if not isinstance(body, dict) or not isinstance(body.get("req_id"), int):
+            return self._response(
+                {"error": "body must include an integer 'req_id'"}, status_code=400
+            )
+        role = body.get("role")
+        if role not in ("context", "ctx"):
+            return self._response({"error": f"invalid role: {role}"}, status_code=400)
+        server, rank = body.get("server"), body.get("rank")
+        if not isinstance(server, str) or not (rank is None or isinstance(rank, int)):
+            return self._response(
+                {"error": "server must be a string and rank an integer"}, status_code=400
+            )
+        try:
+            await self._coordinator.note_ctx_placement(role, body["req_id"], server, rank)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"CoordinatorServer.kv_l1_note failed: {e}")
             return self._response({"error": str(e)}, status_code=500)
         return self._response({})
 

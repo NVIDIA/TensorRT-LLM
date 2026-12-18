@@ -15,8 +15,9 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
 class ExecutorEffects(Protocol):
     """Executor-owned side effects the coordinator may trigger.
 
-    These six are the complete set; adding one is a design decision, not
-    a convenience.
+    These seven are the complete set; adding one is a design decision, not
+    a convenience (the seventh, ``restart_for_bad_verdict``: the unified KV
+    pool's send gate).
     """
 
     def terminate_request(self, request: LlmRequest) -> None:
@@ -63,6 +64,12 @@ class ExecutorEffects(Protocol):
     def revert_ctx_alloc(self, requests: List[LlmRequest]) -> None:
         """Give back the KV that scheduler V2 grew for gen-init requests that
         were scheduled but not admitted this iteration."""
+        ...
+
+    def restart_for_bad_verdict(self, request: LlmRequest, reason: str) -> None:
+        """The unified KV pool's landed-after-H2D mode: a finished context
+        request the send gate held for its prefix load's read-back verdict,
+        now bad, recomputes from its prompt instead of failing."""
         ...
 
 

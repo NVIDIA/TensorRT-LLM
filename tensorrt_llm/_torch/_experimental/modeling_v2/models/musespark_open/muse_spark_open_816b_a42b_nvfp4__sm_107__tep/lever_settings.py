@@ -564,6 +564,11 @@ def apply(plan: "_dispatch.Plan") -> None:
                     else 8
                 ),
                 cuda_tables=(bool(plan.param("tep8_router_push", "RB_CUDA")) if push else False),
+                pad_spread=(
+                    bool(plan.param("tep8_ring_buddy_pdl", "PAD"))
+                    if on("tep8_ring_buddy_pdl")
+                    else False
+                ),
             ),
             dict(
                 rb_pdl=False,
@@ -576,6 +581,7 @@ def apply(plan: "_dispatch.Plan") -> None:
                 bf16_tile=8,
                 wide_warps=8,
                 cuda_tables=False,
+                pad_spread=False,
             ),
         ),
         (

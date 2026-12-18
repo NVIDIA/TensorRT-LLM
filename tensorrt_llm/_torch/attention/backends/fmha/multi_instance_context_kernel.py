@@ -173,6 +173,103 @@ TRACE_STEPS = 64
 TRACE_STEP_WORDS = 16 * TRACE_STEPS
 
 
+# ---------------------------------------------------------------- raw_mma
+#: Upper word of every shared-memory MMA descriptor of this kernel: SBO 512 B (8 rows of 64 B), version 1,
+#: 64B swizzle (K-major Q / K and MN-major V tiles of 64-byte rows).
+DESC_HI = 0x80004020
+DESC_HI64 = (DESC_HI << 32) - (1 << 64) if DESC_HI >= (1 << 31) else (DESC_HI << 32)
+#: Descriptor units (16 B) per Q slot (128 x 64 E4M3).
+Q_SLOT_DESC = M_TILE * D // 16
+
+
+@dsl_user_op
+def _mbar_spin_wait(mbar_ptr, parity, *, loc=None, ip=None):
+    """mbarrier wait for the phase of ``parity`` by non-suspending test_wait polling."""
+    llvm.inline_asm(
+        None,
+        [Int32(mbar_ptr.toint()).ir_value(loc=loc, ip=ip), Int32(parity).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\t"
+        "SPIN_${:uid}:\n\t"
+        "mbarrier.test_wait.parity.shared::cta.b64 p, [$0], $1;\n\t"
+        "@!p bra SPIN_${:uid};\n\t}\n",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _umma_qk64(d_tmem, a0, a1, b0, b1, idesc: int, *, loc=None, ip=None):
+    """S = Q K^T as two K = 32 E4M3 MMAs from 64-bit descriptors (k-blocks 0 / 1); D fresh."""
+    llvm.inline_asm(
+        None,
+        [Int32(d_tmem).ir_value(loc=loc, ip=ip)]
+        + [Int64(x).ir_value(loc=loc, ip=ip) for x in (a0, a1, b0, b1)],
+        "{\n\t.reg .pred p0, p1;\n\t"
+        "setp.ne.b32 p0, $0, $0;\n\tsetp.eq.b32 p1, $0, $0;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], $1, $3, {hex(idesc)}, p0;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], $2, $4, {hex(idesc)}, p1;\n\t"
+        "}\n",
+        "r,l,l,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _umma_pv64(d_tmem, a_tmem0, a_tmem1, b0, b1, acc, idesc: int, *, loc=None, ip=None):
+    """O (+)= P V as two MMAs of 32 keys (P k-blocks at TMEM a_tmem0 / a_tmem1, V descriptors b0 / b1);
+    the first accumulates iff ``acc`` != 0."""
+    llvm.inline_asm(
+        None,
+        [Int32(x).ir_value(loc=loc, ip=ip) for x in (d_tmem, a_tmem0, a_tmem1)]
+        + [Int64(x).ir_value(loc=loc, ip=ip) for x in (b0, b1)]
+        + [Int32(acc).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p0, p1;\n\t"
+        "setp.ne.b32 p0, $5, 0;\n\tsetp.eq.b32 p1, $5, $5;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], [$1], $3, {hex(idesc)}, p0;\n\t"
+        f"tcgen05.mma.cta_group::1.kind::f8f6f4 [$0], [$2], $4, {hex(idesc)}, p1;\n\t"
+        "}\n",
+        "r,r,r,l,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _pin64(x, *, loc=None, ip=None) -> Int64:
+    """``x`` through an opaque move: computed once and kept in a register, not re-derived per use."""
+    return Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int64(x).ir_value(loc=loc, ip=ip)],
+            "mov.b64 $0, $1;",
+            "=l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@dsl_user_op
+def _pin32(x, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(x).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
 @dsl_user_op
 def _cvt_f32x4_to_e4m3x4(a, b, c, d, *, loc=None, ip=None) -> Int32:
     """Four fp32 values rounded (satfinite) to E4M3 and packed into one 32-bit word, a lowest."""
@@ -239,6 +336,12 @@ class MultiInstancePagedContextFmha:
     :param p_sep: P gets its own TMEM columns after O (``tile_n + 64 + tile_n / 4`` columns per
         instance, rounded up to 32, times ``num_inst`` must fit 512), so QK_j(t + 1) is issued
         as soon as softmax ``j`` has read S_j(t), before P.V_j(t); one S buffer.
+    :param p_smem: P goes to shared memory (``num_inst`` x 128 x ``tile_n`` E4M3, the K-major
+        SW64 A-operand layout) instead of over its S buffer, and P.V reads its A operand from
+        there; S and O keep ``tile_n + 64`` TMEM columns per instance, so QK_j(t + 1) is issued as
+        soon as softmax ``j`` has read S_j(t), before P.V_j(t) (as ``p_sep``, at no TMEM cost). The
+        P values, every MMA and every softmax operation are those of the default build; only
+        where P lives and when QK_j(t + 1) is issued change. One S buffer.
     :param rescale_tau: the running maximum of a row is raised only when the tile's maximum
         exceeds it by more than ``rescale_tau`` (log2 units of the scaled score); P then stays
         below 2^(8 + tau) <= 448 (E4M3), so ``rescale_tau`` <= 0.8. 0 raises on every increase.
@@ -283,6 +386,17 @@ class MultiInstancePagedContextFmha:
         ablate_p_in_o: bool = False,
         ablate_rescale: bool = False,
         rescale_cols: int = 16,
+        p_smem: bool = False,
+        p_smem_late: bool = False,
+        dyn_issue: bool = False,
+        qk_split: bool = False,
+        alpha_skip: bool = False,
+        lean_sync: bool = False,
+        pv_split: bool = False,
+        pv_lag: int = 0,
+        pv_noearly: bool = False,
+        raw_mma: bool = False,
+        sm_peel: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
         assert (num_heads // num_kv_heads) % num_inst == 0, "instances must share one KV head"
@@ -292,6 +406,61 @@ class MultiInstancePagedContextFmha:
         assert s_stages == 1 or not (p_sep or ablate_p_in_o)
         assert 0.0 <= rescale_tau <= 0.8 and ex2_emu_every >= 0
         assert rescale_cols in (16, 32, 64)
+        assert not p_smem or (s_stages == 1 and not p_sep and not ablate_p_in_o and tile_n == 64)
+        self.p_smem = p_smem
+        #: dyn_issue: per key tile the MMA warp issues P.V_j / QK_j(t + 1) of whichever instance's P arrived first
+        #: (polls p_full of the pending instances) instead of instance order 0..ni-1; same MMAs, bitwise.
+        assert not dyn_issue or (
+            s_stages == 1 and not (p_sep or ablate_p_in_o or p_smem) and not trace
+        )
+        self.dyn_issue = dyn_issue
+        #: qk_split: P_j over the LAST tile_n / 4 columns of its S buffer; QK_j(t + 1) of key columns
+        #: [0, 3/4 tile_n) (N = 16 sub-MMAs) is issued as soon as softmax j has read S_j(t) (before P.V_j(t)), and
+        #: only the last N = 16 sub-MMA after P.V_j(t). Same S values (the N split does not change any element's
+        #: K reduction), so the output is bitwise the served one; it shortens the per-instance MMA round trip.
+        assert not qk_split or (
+            s_stages == 1 and tile_n == 64 and not (p_sep or ablate_p_in_o or p_smem or dyn_issue)
+        )
+        self.qk_split = qk_split
+        #: alpha_skip: the per-step alpha = exp2(scale * (old_max - new_max)) MUFU is skipped when no row
+        #: of the warp raised its maximum (alpha = exp2(0) = 1 exactly). Bitwise.
+        self.alpha_skip = alpha_skip
+        #: lean_sync: one 64-column S load + max, no s_empty
+        #: (QK_j(t + 1) follows the p_full_j(t) wait, which follows softmax j's S load), no p_empty (softmax j's
+        #: O rescale follows s_full_j(t + 1), committed after P.V_j(t); the drain waits q_empty, committed after
+        #: every P.V of the unit), p_full with one arrival per warp. Bitwise.
+        assert not lean_sync or (
+            s_stages == 1 and not (p_sep or ablate_p_in_o or p_smem or dyn_issue or qk_split)
+        )
+        self.lean_sync = lean_sync
+        #: pv_split (on top of lean_sync): softmax j stores P_j(t) in two key halves (keys 0-31 =
+        #: P columns 0-7, keys 32-63 = columns 8-15); after the first half it arrives on p_half[j] (the p_empty
+        #: barriers, unused by lean_sync, re-initialised with one arrival per warp) and the MMA warp issues
+        #: P.V_j(t) k-step 0 while the second half's exps run, k-step 1 after p_full[j]. The O rescale moves
+        #: before the exps (O is stable once s_full_j(t) completed: committed after QK_j(t), issued after
+        #: P.V_j(t - 1)). Same MMAs in the same order, same exps and sum order: bitwise.
+        assert not pv_split or (lean_sync and tile_n == 64)
+        self.pv_split = pv_split
+        #: pv_lag: the first half's tcgen05.wait::st + p_half arrival are deferred until pv_lag groups of
+        #: four exps of the second half are done (the store completes in their shadow). pv_noearly (diagnostic):
+        #: split stores, but P.V in one piece after p_full (measures the store-split cost alone). Both bitwise.
+        assert 0 <= pv_lag <= tile_n // 8 and (pv_split or (pv_lag == 0 and not pv_noearly))
+        self.pv_lag = pv_lag
+        self.pv_noearly = pv_noearly
+        #: raw_mma (on lean_sync): the MMA warp issues the same
+        #: tcgen05.mma instructions from descriptors computed once per unit / step and pinned in registers (raw PTX,
+        #: no per-step CuTe descriptor math), and spin-polls p_full (mbarrier.test_wait.parity, same parity). Bitwise.
+        assert not raw_mma or (lean_sync and not pv_split and tile_n == 64 and not trace)
+        self.raw_mma = raw_mma
+        #: sm_peel (on lean_sync): each instance's first step of a unit
+        #: is peeled (compile-time "first": no rescale branch in the steady state) and the step loops unroll x2.
+        #: Bitwise.
+        assert not sm_peel or (lean_sync and not pv_split and not trace)
+        self.sm_peel = sm_peel
+        # E4M3 x E4M3 -> F32, M = 128: N / 8 in bits 17-22, M / 16 in bits 24-28, B MN-major bit 16.
+        self.idesc_qk = 0x10 | ((tile_n >> 3) << 17) | ((M_TILE >> 4) << 24)
+        self.idesc_pv = 0x10 | (1 << 16) | ((D >> 3) << 17) | ((M_TILE >> 4) << 24)
+        self.kv_slot_desc = tile_n * D // 16
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.h_r = num_heads // num_kv_heads
@@ -315,7 +484,11 @@ class MultiInstancePagedContextFmha:
         self.pv_mma_tiler = (M_TILE, D, tile_n)
         # TMEM columns of an instance: S buffers from 0, O from o_off, P from p_off (P over the
         # start of its S buffer unless p_sep).
-        if p_sep:
+        if p_smem:
+            self.o_off = tile_n
+            self.p_off = 0
+            self.inst_cols = tile_n + D
+        elif p_sep:
             self.o_off = tile_n
             self.p_off = tile_n + D
             self.inst_cols = -(-(tile_n + D + tile_n // 4) // 32) * 32
@@ -323,12 +496,17 @@ class MultiInstancePagedContextFmha:
             self.o_off = tile_n
             self.p_off = tile_n
             self.inst_cols = tile_n + D
+        elif qk_split:
+            self.o_off = tile_n
+            self.p_off = tile_n - tile_n // 4
+            self.inst_cols = tile_n + D
         else:
             self.o_off = s_stages * tile_n
             self.p_off = 0
             self.inst_cols = s_stages * tile_n + D
         #: QK_j(t + 1) is issued before P.V_j(t).
-        self.p_early = p_sep or ablate_p_in_o
+        #: p_smem_late (diagnostic, same values): P in shared memory with the default issue order.
+        self.p_early = p_sep or ablate_p_in_o or (p_smem and not p_smem_late)
         assert num_inst * self.inst_cols <= 512, "TMEM columns"
 
         self.mma_warp_id = 4 * num_inst
@@ -341,8 +519,11 @@ class MultiInstancePagedContextFmha:
             128 * num_inst
         )
         self.num_regs_softmax = min(248, softmax_regs // 8 * 8)
+        # lean_sync: every warp of the CTA takes part in the TMEM-alloc rendezvous before the
+        # role dispatch (compute-sanitizer synccheck flags the 17-warp barrier inside divergent role branches).
         self.tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=1, num_threads=32 * (4 * num_inst + 1)
+            barrier_id=1,
+            num_threads=self.threads_per_cta if lean_sync else 32 * (4 * num_inst + 1),
         )
         self.tmem_dealloc_barrier = pipeline.NamedBarrier(
             barrier_id=2, num_threads=32 * (4 * num_inst + 1)
@@ -419,6 +600,10 @@ class MultiInstancePagedContextFmha:
         v_smem_layout_staged = sm100_utils.make_smem_layout_b(
             pv_tiled_mma, self.pv_mma_tiler, F8, self.kv_stage
         )
+        # p_smem: P_j as the shared-memory A operand of P.V, one stage per instance.
+        p_smem_layout_staged = sm100_utils.make_smem_layout_a(
+            self.fresh_pv_ss_mma(), self.pv_mma_tiler, F8, self.ni if self.p_smem else 1
+        )
         box_shape = cute.dice((M_TILE, PAGE, D), (None, 1, 1))
         box_shape = qk_box_mma.partition_shape_B(box_shape)
         box_atom = sm100_utils.make_smem_layout_atom(sm100_utils.SmemLayoutAtomKind.K_SW64, F8)
@@ -462,7 +647,32 @@ class MultiInstancePagedContextFmha:
                 self.buffer_align_bytes,
             ]
 
-        self.shared_storage = SharedStorage
+        @cute.struct
+        class SharedStorageP:
+            q_full: cute.struct.MemRange[Int64, self.q_stage]
+            q_empty: cute.struct.MemRange[Int64, self.q_stage]
+            kv_full: cute.struct.MemRange[Int64, self.kv_stage]
+            kv_empty: cute.struct.MemRange[Int64, self.kv_stage]
+            s_full: cute.struct.MemRange[Int64, ni * self.s_stages]
+            s_empty: cute.struct.MemRange[Int64, ni * self.s_stages]
+            p_full: cute.struct.MemRange[Int64, ni]
+            p_empty: cute.struct.MemRange[Int64, ni]
+            tmem_holding_buf: Int32
+            sQ: cute.struct.Align[
+                cute.struct.MemRange[F8, cute.cosize(q_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sK: cute.struct.Align[
+                cute.struct.MemRange[F8, cute.cosize(k_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+            sP: cute.struct.Align[
+                cute.struct.MemRange[F8, cute.cosize(p_smem_layout_staged)],
+                self.buffer_align_bytes,
+            ]
+
+        # (p_smem adds the P buffer after K / V; the default build's storage is unchanged)
+        self.shared_storage = (SharedStorageP, SharedStorage)[int(not self.p_smem)]
 
         self.kernel(
             qk_tiled_mma,
@@ -490,6 +700,7 @@ class MultiInstancePagedContextFmha:
             p_tmem_layout_staged,
             v_smem_layout_staged,
             box_smem_layout_staged,
+            p_smem_layout_staged,
         ).launch(
             grid=(num_ctas, 1, 1),
             block=[self.threads_per_cta, 1, 1],
@@ -527,6 +738,7 @@ class MultiInstancePagedContextFmha:
         p_tmem_layout_staged: cute.ComposedLayout,
         v_smem_layout_staged: cute.ComposedLayout,
         box_smem_layout_staged: cute.ComposedLayout,
+        p_smem_layout_staged: cute.ComposedLayout,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -559,8 +771,8 @@ class MultiInstancePagedContextFmha:
                     cute.arch.mbarrier_init(s_full + i, 1)
                     cute.arch.mbarrier_init(s_empty + i, 128)
                 for i in cutlass.range_constexpr(ni):
-                    cute.arch.mbarrier_init(p_full + i, 128)
-                    cute.arch.mbarrier_init(p_empty + i, 1)
+                    cute.arch.mbarrier_init(p_full + i, 4 if self.lean_sync else 128)
+                    cute.arch.mbarrier_init(p_empty + i, 4 if self.pv_split else 1)
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
@@ -580,11 +792,31 @@ class MultiInstancePagedContextFmha:
             cute.recast_ptr(storage.sK.data_ptr(), dtype=Int32),
             cute.make_layout(self.kv_stage * self.slot_words),
         )
+        sP = None
+        p_words = None
+        if cutlass.const_expr(self.p_smem):
+            sP = storage.sP.get_tensor(
+                p_smem_layout_staged.outer, swizzle=p_smem_layout_staged.inner
+            )
+            p_words = cute.recast_ptr(storage.sP.data_ptr(), dtype=Int32)
 
         qk_thr_mma = qk_tiled_mma.get_slice(0)
         pv_thr_mma = pv_tiled_mma.get_slice(0)
         tSrQ = qk_thr_mma.make_fragment_A(sQ)
         tSrK = qk_thr_mma.make_fragment_B(sK)
+        tSrK16 = None
+        if cutlass.const_expr(self.qk_split):
+            # 16-key sub-tiles of the K ring (sub-tile i of slot s = 4 s + i): same bytes, K_SW64 atoms of 8 rows.
+            qk16_thr = self.fresh_qk16_mma().get_slice(0)
+            sub_shape = qk16_thr.partition_shape_B(cute.dice((M_TILE, 16, D), (None, 1, 1)))
+            sub_atom = sm100_utils.make_smem_layout_atom(sm100_utils.SmemLayoutAtomKind.K_SW64, F8)
+            sub_layout = tcgen05.tile_to_mma_shape(
+                sub_atom,
+                cute.append(sub_shape, (self.tile_n // 16) * self.kv_stage),
+                order=(1, 2, 3),
+            )
+            sK16 = storage.sK.get_tensor(sub_layout.outer, swizzle=sub_layout.inner)
+            tSrK16 = qk16_thr.make_fragment_B(sK16)
         tOrV = pv_thr_mma.make_fragment_B(sV)
         gBox = cute.flat_divide(mKV, (PAGE, D))
         tBsB, tBgB = cpasync.tma_partition(
@@ -610,6 +842,12 @@ class MultiInstancePagedContextFmha:
                 cute.recast_ptr(stats_ptr, dtype=Int64),
                 cute.make_layout(step_base + TRACE_STEP_WORDS),
             )
+
+        if cutlass.const_expr(self.lean_sync):
+            # Full-CTA TMEM-alloc rendezvous (only the allocator warp executes the allocation).
+            tmem.allocate(512)
+            tmem.wait_for_alloc()
+            tmem_ptr_cta = tmem.retrieve_ptr(Float32)
 
         # //////////////////////////////////////////////////////////////// IDLE
         if warp_idx >= self.load_warp_id + 1:
@@ -687,13 +925,29 @@ class MultiInstancePagedContextFmha:
         # //////////////////////////////////////////////////////////////// MMA
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-            tmem.allocate(512)
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(Float32)
+            if cutlass.const_expr(self.lean_sync):
+                tmem_ptr = tmem_ptr_cta
+            else:
+                tmem.allocate(512)
+                tmem.wait_for_alloc()
+                tmem_ptr = tmem.retrieve_ptr(Float32)
             tStS, tOtO, tOrP = self.make_tmem_tensors(
                 qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
             )
+            if cutlass.const_expr(self.p_smem):
+                tOrPs = self.fresh_pv_ss_mma().get_slice(0).make_fragment_A(sP)
+                tOrP = [[tOrPs[None, None, None, j]] for j in range(ni)]
             lane = cute.arch.lane_idx()
+            if cutlass.const_expr(self.raw_mma):
+                # Per-instance TMEM addresses (S, O, P k-blocks) and descriptor start words of Q slot 0 and K / V
+                # slot 0 (bits 0-13 address >> 4, LBO 16 B; upper word DESC_HI), pinned in registers.
+                tmem_base = tmem_ptr.toint()
+                tm_s = [_pin32(tmem_base + j * self.inst_cols) for j in range(ni)]
+                tm_o = [_pin32(tmem_base + j * self.inst_cols + self.o_off) for j in range(ni)]
+                tm_p0 = [_pin32(tmem_base + j * self.inst_cols + self.p_off) for j in range(ni)]
+                tm_p1 = [_pin32(tmem_base + j * self.inst_cols + self.p_off + 8) for j in range(ni)]
+                q_desc0 = ((storage.sQ.data_ptr().toint() & 0x3FFFF) >> 4) | 0x10000
+                kv_desc0 = ((storage.sK.data_ptr().toint() & 0x3FFFF) >> 4) | 0x10000
             q_base = Int32(0)
             q_ph = Int32(0)
             kv_idx = Int32(0)
@@ -720,9 +974,22 @@ class MultiInstancePagedContextFmha:
                 cute.arch.mbarrier_wait(kv_full + kv_idx, kv_ph)
                 k_slot = kv_idx
                 kv_idx, kv_ph = self.ring_advance(kv_idx, kv_ph, self.kv_stage)
-                for j in cutlass.range_constexpr(ni):
-                    self.issue_qk(qk_tiled_mma, tStS[j], tSrQ[None, None, None, q_base + j],
-                                  tSrK[None, None, None, k_slot], s_full, s_empty, j, n0)  # fmt: skip
+                if cutlass.const_expr(self.raw_mma):
+                    q_lo = q_desc0 + q_base * Q_SLOT_DESC
+                    q_ds = [
+                        _pin64(Int64(q_lo + j * Q_SLOT_DESC) + Int64(DESC_HI64)) for j in range(ni)
+                    ]
+                    q_ds1 = [_pin64(q_ds[j] + Int64(2)) for j in range(ni)]
+                    k_d0 = _pin64(Int64(kv_desc0 + k_slot * self.kv_slot_desc) + Int64(DESC_HI64))
+                    k_d1 = _pin64(k_d0 + Int64(2))
+                    for j in cutlass.range_constexpr(ni):
+                        with cute.arch.elect_one():
+                            _umma_qk64(tm_s[j], q_ds[j], q_ds1[j], k_d0, k_d1, self.idesc_qk)
+                            tcgen05.commit(s_full + j)
+                else:
+                    for j in cutlass.range_constexpr(ni):
+                        self.issue_qk(qk_tiled_mma, tStS[j], tSrQ[None, None, None, q_base + j],
+                                      tSrK[None, None, None, k_slot], s_full, s_empty, j, n0)  # fmt: skip
                 self.commit(kv_empty + k_slot)
                 if cutlass.const_expr(self.trace):
                     if lane == 0:
@@ -764,33 +1031,109 @@ class MultiInstancePagedContextFmha:
                                               tSrQ[None, None, None, q_base + j],
                                               tSrK[None, None, None, k_slot],
                                               s_full, s_empty, j, n + 1)  # fmt: skip
-                    for j in cutlass.range_constexpr(ni):
-                        if cutlass.const_expr(self.s_stages == 2):
-                            if has_next:
-                                self.issue_qk(qk_tiled_mma, tStS[j],
-                                              tSrQ[None, None, None, q_base + j],
-                                              tSrK[None, None, None, k_slot],
-                                              s_full, s_empty, j, n + 1)  # fmt: skip
-                        cute.arch.mbarrier_wait(p_full + j, p_ph)
-                        if cutlass.const_expr(self.trace):
-                            if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
-                                trace[step_base + (8 + j) * TRACE_STEPS + t - t0] = (
-                                    cute.arch.clock64()
+                    if cutlass.const_expr(self.raw_mma):
+                        # Same MMAs as issue_pv / issue_qk below, from pinned descriptors (K / V k-blocks: +32 B /
+                        # +2 KiB = one page box; P k-block 1 at +8 TMEM columns).
+                        acc = cutlass.select_(t > t0, Int32(1), Int32(0))
+                        kd0 = _pin64(
+                            Int64(kv_desc0 + k_slot * self.kv_slot_desc) + Int64(DESC_HI64)
+                        )
+                        kd1 = _pin64(kd0 + Int64(2))
+                        vd0 = _pin64(
+                            Int64(kv_desc0 + v_slot * self.kv_slot_desc) + Int64(DESC_HI64)
+                        )
+                        vd1 = _pin64(vd0 + Int64(0x80))
+                        for j in cutlass.range_constexpr(ni):
+                            _mbar_spin_wait(p_full + j, p_ph)
+                            with cute.arch.elect_one():
+                                _umma_pv64(
+                                    tm_o[j], tm_p0[j], tm_p1[j], vd0, vd1, acc, self.idesc_pv
                                 )
-                        self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
-                                      tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
-                        self.commit(p_empty + j)
-                        if cutlass.const_expr(self.s_stages == 1 and not self.p_early):
                             if has_next:
-                                self.issue_qk(qk_tiled_mma, tStS[j],
-                                              tSrQ[None, None, None, q_base + j],
-                                              tSrK[None, None, None, k_slot],
-                                              s_full, s_empty, j, n + 1)  # fmt: skip
-                        if cutlass.const_expr(self.trace):
-                            if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
-                                trace[step_base + (12 + j) * TRACE_STEPS + t - t0] = (
-                                    cute.arch.clock64()
+                                with cute.arch.elect_one():
+                                    _umma_qk64(tm_s[j], q_ds[j], q_ds1[j], kd0, kd1, self.idesc_qk)
+                                    tcgen05.commit(s_full + j)
+                    elif cutlass.const_expr(self.dyn_issue):
+                        # Issue each instance as soon as its P arrived (warp-uniform: all lanes saw the phase).
+                        pending = Int32((1 << ni) - 1)
+                        while pending != 0:
+                            for j in cutlass.range_constexpr(ni):
+                                if (pending >> j) & 1 != 0:
+                                    ok = cute.arch.mbarrier_try_wait(p_full + j, p_ph)
+                                    if cute.arch.vote_ballot_sync(ok) == Int32(-1):
+                                        self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
+                                                      tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
+                                        self.commit(p_empty + j)
+                                        if has_next:
+                                            self.issue_qk(qk_tiled_mma, tStS[j],
+                                                          tSrQ[None, None, None, q_base + j],
+                                                          tSrK[None, None, None, k_slot],
+                                                          s_full, s_empty, j, n + 1)  # fmt: skip
+                                        pending = pending & Int32(~(1 << j))
+                    else:
+                        for j in cutlass.range_constexpr(ni):
+                            if cutlass.const_expr(self.s_stages == 2):
+                                if has_next:
+                                    self.issue_qk(qk_tiled_mma, tStS[j],
+                                                  tSrQ[None, None, None, q_base + j],
+                                                  tSrK[None, None, None, k_slot],
+                                                  s_full, s_empty, j, n + 1)  # fmt: skip
+                            if cutlass.const_expr(self.qk_split):
+                                # S_j(t + 1) keys [0, 48) into S columns [0, 48) once softmax j read S_j(t);
+                                # P_j(t) sits in columns [48, 64) until P.V_j(t).
+                                if has_next:
+                                    cute.arch.mbarrier_wait(s_empty + j, ((n + 1) & 1) ^ 1)
+                                    for sub in cutlass.range_constexpr(self.tile_n // 16 - 1):
+                                        self.gemm_qk16(tStS[j], tSrQ[None, None, None, q_base + j],
+                                                       tSrK16, k_slot, sub)  # fmt: skip
+                            if cutlass.const_expr(self.pv_split and not self.pv_noearly):
+                                # p_half[j] (= p_empty[j]): P_j(t) keys 0-31 stored -> P.V_j(t) k-step 0.
+                                cute.arch.mbarrier_wait(p_empty + j, p_ph)
+                                self.gemm_pv_k(
+                                    tOtO[j], tOrP[j][0], tOrV[None, None, None, v_slot], t > t0, 0
                                 )
+                            cute.arch.mbarrier_wait(p_full + j, p_ph)
+                            if cutlass.const_expr(self.trace):
+                                if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                                    trace[step_base + (8 + j) * TRACE_STEPS + t - t0] = (
+                                        cute.arch.clock64()
+                                    )
+                            if cutlass.const_expr(self.pv_split):
+                                if cutlass.const_expr(self.pv_noearly):
+                                    self.gemm_pv_k(
+                                        tOtO[j],
+                                        tOrP[j][0],
+                                        tOrV[None, None, None, v_slot],
+                                        t > t0,
+                                        0,
+                                    )
+                                self.gemm_pv_k(
+                                    tOtO[j], tOrP[j][0], tOrV[None, None, None, v_slot], t > t0, 1
+                                )
+                            else:
+                                self.issue_pv(pv_tiled_mma, tOtO[j], tOrP[j],
+                                              tOrV[None, None, None, v_slot], t > t0, n)  # fmt: skip
+                            if cutlass.const_expr(not self.lean_sync):
+                                self.commit(p_empty + j)
+                            if cutlass.const_expr(self.qk_split):
+                                # The last 16 keys over P_j(t)'s columns, after P.V_j(t) (issue order).
+                                if has_next:
+                                    self.gemm_qk16(tStS[j], tSrQ[None, None, None, q_base + j], tSrK16,
+                                                   k_slot, self.tile_n // 16 - 1)  # fmt: skip
+                                    self.commit(s_full + j)
+                            if cutlass.const_expr(
+                                self.s_stages == 1 and not self.p_early and not self.qk_split
+                            ):
+                                if has_next:
+                                    self.issue_qk(qk_tiled_mma, tStS[j],
+                                                  tSrQ[None, None, None, q_base + j],
+                                                  tSrK[None, None, None, k_slot],
+                                                  s_full, s_empty, j, n + 1)  # fmt: skip
+                            if cutlass.const_expr(self.trace):
+                                if rec & (lane == 0) & (t - t0 < TRACE_STEPS):
+                                    trace[step_base + (12 + j) * TRACE_STEPS + t - t0] = (
+                                        cute.arch.clock64()
+                                    )
                     p_ph ^= 1
                     self.commit(kv_empty + v_slot)
                     if has_next:
@@ -813,18 +1156,22 @@ class MultiInstancePagedContextFmha:
         # //////////////////////////////////////////////////////////////// SOFTMAX
         if warp_idx < self.mma_warp_id:
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(Float32)
+            if cutlass.const_expr(self.lean_sync):
+                tmem_ptr = tmem_ptr_cta
+            else:
+                tmem.wait_for_alloc()
+                tmem_ptr = tmem.retrieve_ptr(Float32)
             self.softmax(
                 warp_idx // 4,
                 tidx % 128,
                 tmem_ptr,
                 qk_thr_mma,
                 pv_thr_mma,
-                (s_full, s_empty, p_full, p_empty),
+                (s_full, s_empty, p_full, p_empty, q_empty),
                 (units, u_begin, u_end, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr, stats_ptr),
                 (scale_qk, scale_o),
                 (trace, step_base, bidx),
+                p_words,
             )
             self.tmem_dealloc_barrier.arrive()
         return
@@ -902,7 +1249,8 @@ class MultiInstancePagedContextFmha:
         has read that buffer's previous tile; commits ``s_full``."""
         sb = n % self.s_stages
         idx = j * self.s_stages + sb
-        cute.arch.mbarrier_wait(s_empty + idx, ((n // self.s_stages) & 1) ^ 1)
+        if cutlass.const_expr(not self.lean_sync):
+            cute.arch.mbarrier_wait(s_empty + idx, ((n // self.s_stages) & 1) ^ 1)
         tS = cute.make_tensor(tStS_j.iterator + sb * self.tile_n, tStS_j.layout)
         self.gemm_qk(tiled_mma, tS, tSrQ, tSrK)
         self.commit(s_full + idx)
@@ -959,12 +1307,37 @@ class MultiInstancePagedContextFmha:
             )
         return tStS, tOtO, tOrP
 
+    def fresh_qk16_mma(self):
+        """QK on 16 keys (qk_split sub-MMA)."""
+        return sm100_utils.make_trivial_tiled_mma(
+            F8, F8, OperandMajorMode.K, OperandMajorMode.K, Float32, tcgen05.CtaGroup.ONE, (M_TILE, 16),
+        )  # fmt: skip
+
+    @cute.jit
+    def gemm_qk16(self, tStS_j, tSrQ, tSrK16, k_slot, sub: cutlass.Constexpr):
+        """S_j columns [16 sub, 16 sub + 16) = Q K[16 sub .. 16 sub + 15]^T (keys of ring slot k_slot)."""
+        tiled_mma = self.fresh_qk16_mma()
+        thr = tiled_mma.get_slice(0)
+        c_fake = thr.make_fragment_C(thr.partition_shape_C((M_TILE, 16)))
+        tS = cute.make_tensor(tStS_j.iterator + 16 * sub, c_fake.layout)
+        tB = tSrK16[None, None, None, k_slot * (self.tile_n // 16) + sub]
+        for k in cutlass.range_constexpr(cute.size(tSrQ, mode=[2])):
+            tiled_mma.set(tcgen05.Field.ACCUMULATE, k != 0)
+            cute.gemm(tiled_mma, tS, tSrQ[None, None, k], tB[None, None, k], tS)
+
     def fresh_qk_mma(self):
         """A new QK tiled MMA: its runtime fields (accumulate) start from the atom's value in the
         region where it is built, so no update from another region is used."""
         return sm100_utils.make_trivial_tiled_mma(
             F8, F8, OperandMajorMode.K, OperandMajorMode.K, Float32, tcgen05.CtaGroup.ONE,
             self.qk_mma_tiler[:2],
+        )  # fmt: skip
+
+    def fresh_pv_ss_mma(self):
+        """P.V with P from shared memory (``p_smem``)."""
+        return sm100_utils.make_trivial_tiled_mma(
+            F8, F8, OperandMajorMode.K, OperandMajorMode.MN, Float32, tcgen05.CtaGroup.ONE,
+            self.pv_mma_tiler[:2],
         )  # fmt: skip
 
     def fresh_pv_mma(self):
@@ -983,9 +1356,19 @@ class MultiInstancePagedContextFmha:
     @cute.jit
     def gemm_pv(self, tiled_mma, tOtO, tOrP, tOrV, accumulate):
         tiled_mma = self.fresh_pv_mma()
+        if cutlass.const_expr(self.p_smem):
+            tiled_mma = self.fresh_pv_ss_mma()
         for k in cutlass.range_constexpr(cute.size(tOrP, mode=[2])):
             tiled_mma.set(tcgen05.Field.ACCUMULATE, accumulate if k == 0 else True)
             cute.gemm(tiled_mma, tOtO, tOrP[None, None, k], tOrV[None, None, k], tOtO)
+
+    @cute.jit
+    def gemm_pv_k(self, tOtO, tOrP, tOrV, accumulate, k: cutlass.Constexpr):
+        """K-step ``k`` (keys 32 k .. 32 k + 31) of ``gemm_pv``: the same MMA instruction it issues."""
+        assert cute.size(tOrP, mode=[2]) == 2
+        tiled_mma = self.fresh_pv_mma()
+        tiled_mma.set(tcgen05.Field.ACCUMULATE, accumulate if k == 0 else True)
+        cute.gemm(tiled_mma, tOtO, tOrP[None, None, k], tOrV[None, None, k], tOtO)
 
     @cute.jit
     def ex2(self, x):
@@ -995,10 +1378,10 @@ class MultiInstancePagedContextFmha:
 
     # ------------------------------------------------------------------ softmax
     @cute.jit
-    def softmax(self, inst, row, tmem_ptr, qk_thr_mma, pv_thr_mma, bars, work, scales, tr):
+    def softmax(self, inst, row, tmem_ptr, qk_thr_mma, pv_thr_mma, bars, work, scales, tr, p_words):
         """Softmax warpgroup of instance ``inst``; thread ``row`` owns TMEM lane / query row
         ``row`` of every unit."""
-        s_full, s_empty, p_full, p_empty = bars
+        s_full, s_empty, p_full, p_empty, q_empty = bars
         units, u_begin, u_end, cu_q, kv_lens, mO, part_o_ptr, part_ml_ptr, stats_ptr = work
         s_full_j = s_full + inst * self.s_stages
         s_empty_j = s_empty + inst * self.s_stages
@@ -1017,7 +1400,8 @@ class MultiInstancePagedContextFmha:
         # S loads with the per-32-column max (tcgen05.ld.red.max).
         tmem_load_atom = cute.make_copy_atom(
             tcgen05.copy.LdRed32x32bOp(
-                tcgen05.copy.Repetition(32), redOp=tcgen05.TmemLoadRedOp.MAX
+                tcgen05.copy.Repetition(n if self.lean_sync else 32),
+                redOp=tcgen05.TmemLoadRedOp.MAX,
             ),
             Float32,
         )
@@ -1043,6 +1427,22 @@ class MultiInstancePagedContextFmha:
             tScS.iterator, cute.composition(tScS.layout, cute.make_layout((M_TILE, p_cols)))
         )
         tTMEM_STOREcP = thr_tmem_store.partition_S(tScS_P)
+        # pv_split: P in two halves of p_cols / 2 columns (keys 0-31, 32-63).
+        ph_cols = p_cols // 2
+        tStS_Ph = cute.make_tensor(
+            tStS.iterator + self.p_off,
+            cute.composition(tStS.layout, cute.make_layout((M_TILE, ph_cols))),
+        )
+        tmem_store_atom_h = cute.make_copy_atom(
+            tcgen05.copy.St32x32bOp(tcgen05.copy.Repetition(ph_cols)), Float32
+        )
+        tiled_tmem_store_h = tcgen05.make_tmem_copy(tmem_store_atom_h, tStS_Ph)
+        thr_tmem_store_h = tiled_tmem_store_h.get_slice(row)
+        tTMEM_STOREtPh = thr_tmem_store_h.partition_D(tStS_Ph)
+        tScS_Ph = cute.make_tensor(
+            tScS.iterator, cute.composition(tScS.layout, cute.make_layout((M_TILE, ph_cols)))
+        )
+        tTMEM_STOREcPh = thr_tmem_store_h.partition_S(tScS_Ph)
         n_chunks = cute.size(tTMEM_LOADtS, mode=[1])
 
         scale = scales[0][0]
@@ -1052,6 +1452,8 @@ class MultiInstancePagedContextFmha:
         # waited so far (parity).
         n0 = Int32(0)
         pe_ph = Int32(0)
+        qe_base = Int32(0)
+        qe_ph = Int32(0)
         for u in cutlass.range(u_begin, u_end, 1, unroll=1):
             rec = (bidx == 0) & (u == u_begin) & (row == 0)
             if cutlass.const_expr(self.trace):
@@ -1075,31 +1477,87 @@ class MultiInstancePagedContextFmha:
             t_mid = cutlass.max(t0, cutlass.min(t1, first_masked))
             row_max = -Float32.inf
             row_sum = Float32(0.0)
-            for t in cutlass.range(t0, t_mid, 1, unroll=1):
-                row_max, row_sum, pe_ph = self.softmax_step(
-                    False, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
-                    (s_full_j, s_empty_j, p_full_j, p_empty_j),
-                    (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
-                     tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row),
-                    (trace, step_base, rec, t - t0, inst),
-                )  # fmt: skip
-            if cutlass.const_expr(self.trace):
-                if row == 0:
-                    trace[u * TRACE_FIELDS + 12 + inst] = cute.arch.globaltimer()
-            for t in cutlass.range(t_mid, t1, 1, unroll=1):
-                row_max, row_sum, pe_ph = self.softmax_step(
-                    True, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
-                    (s_full_j, s_empty_j, p_full_j, p_empty_j),
-                    (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
-                     tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row),
-                    (trace, step_base, rec, t - t0, inst),
-                )  # fmt: skip
+            if cutlass.const_expr(self.sm_peel):
+                masked_begin = t_mid
+                if t0 < t_mid:
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        False, True, t0, key_limit, row_max, row_sum, n0 + t0 - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, 0, inst),
+                        p_words, True,
+                    )  # fmt: skip
+                    for t in cutlass.range(t0 + 1, t_mid, 1, unroll=2):
+                        row_max, row_sum, pe_ph = self.softmax_step(
+                            False, False, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                            (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                            (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                             tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                             tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                            (trace, step_base, rec, t - t0, inst),
+                            p_words, False,
+                        )  # fmt: skip
+                else:
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        True, True, t0, key_limit, row_max, row_sum, n0 + t0 - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, 0, inst),
+                        p_words, True,
+                    )  # fmt: skip
+                    masked_begin = t0 + 1
+                for t in cutlass.range(masked_begin, t1, 1, unroll=2):
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        True, False, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, t - t0, inst),
+                        p_words, False,
+                    )  # fmt: skip
+            else:
+                for t in cutlass.range(t0, t_mid, 1, unroll=1):
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        False, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, t - t0, inst),
+                        p_words,
+                    )  # fmt: skip
+                if cutlass.const_expr(self.trace):
+                    if row == 0:
+                        trace[u * TRACE_FIELDS + 12 + inst] = cute.arch.globaltimer()
+                for t in cutlass.range(t_mid, t1, 1, unroll=1):
+                    row_max, row_sum, pe_ph = self.softmax_step(
+                        True, t == t0, t, key_limit, row_max, row_sum, n0 + t - t0, pe_ph, scale,
+                        (s_full_j, s_empty_j, p_full_j, p_empty_j),
+                        (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store,
+                         tTMEM_STOREtP, tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row,
+                         tiled_tmem_store_h, tTMEM_STOREtPh, tTMEM_STOREcPh),
+                        (trace, step_base, rec, t - t0, inst),
+                        p_words,
+                    )  # fmt: skip
             if cutlass.const_expr(self.trace):
                 if row == 0:
                     trace[u * TRACE_FIELDS + 16 + inst] = cute.arch.globaltimer()
             # Drain: the unit's last P.V of this instance has completed.
-            cute.arch.mbarrier_wait(p_empty_j, pe_ph)
-            pe_ph ^= 1
+            if cutlass.const_expr(self.lean_sync):
+                # q_empty[slot] is committed after every P.V of the unit (tracks all prior MMAs).
+                cute.arch.mbarrier_wait(q_empty + qe_base + inst, qe_ph)
+                qe_base += self.ni
+                if qe_base == self.q_stage:
+                    qe_base = Int32(0)
+                    qe_ph ^= 1
+            else:
+                cute.arch.mbarrier_wait(p_empty_j, pe_ph)
+                pe_ph ^= 1
             n0 += t1 - t0
             head = hg * self.ni + inst
             r_local = row
@@ -1143,11 +1601,14 @@ class MultiInstancePagedContextFmha:
         bars,
         atoms,
         tr,
+        p_words,
+        first_ce: cutlass.Constexpr = None,
     ):
         s_full_j, s_empty_j, p_full_j, p_empty_j = bars
         trace, step_base, rec, step, inst = tr
         (tiled_tmem_load, tTMEM_LOADtS, tTMEM_LOADcS, tiled_tmem_store, tTMEM_STOREtP,
-         tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row) = atoms  # fmt: skip
+         tTMEM_STOREcP, n_chunks, tOtO, pv_thr_mma, row, tiled_tmem_store_h, tTMEM_STOREtPh,
+         tTMEM_STOREcPh) = atoms  # fmt: skip
         n = self.tile_n
         sb = n_step % self.s_stages
         cute.arch.mbarrier_wait(s_full_j + sb, (n_step // self.s_stages) & 1)
@@ -1162,7 +1623,8 @@ class MultiInstancePagedContextFmha:
                 tiled_tmem_load, tS[None, c, 0, 0], (rS[None, c, 0, 0], rMax[None, c])
             )
         cute.arch.fence_view_async_tmem_load()
-        cute.arch.mbarrier_arrive(s_empty_j + sb)
+        if cutlass.const_expr(not self.lean_sync):
+            cute.arch.mbarrier_arrive(s_empty_j + sb)
         tile_max = -Float32.inf
         if cutlass.const_expr(masked):
             # Register i of a 32x32b TMEM load holds column i of this thread's row.
@@ -1182,36 +1644,127 @@ class MultiInstancePagedContextFmha:
                 new_max = old_max
         acc_log2 = scale * (old_max - new_max)
         neg = (Float32(0.0) - new_max) * scale + Float32(P_PRESCALE_LOG2)
-        half = cute.math.exp2(acc_log2, fastmath=True) * Float32(0.5)
+        half = Float32(0.5)
+        if cutlass.const_expr(self.alpha_skip):
+            # exp2(0) = 1: only a warp in which some row raised its maximum needs the MUFU.
+            if cute.arch.vote_ballot_sync(acc_log2 != Float32(0.0)) != 0:
+                half = cute.math.exp2(acc_log2, fastmath=True) * Float32(0.5)
+        else:
+            half = cute.math.exp2(acc_log2, fastmath=True) * Float32(0.5)
         sum2 = (row_sum * half, row_sum * half)
-        rP = cute.make_rmem_tensor(tTMEM_STOREcP.shape, Float32)
-        rP_i32 = cute.recast_tensor(rP, Int32)
-        for i in cutlass.range_constexpr(0, cute.size(rS), 4):
-            a0, a1 = cute.arch.fma_packed_f32x2((rS[i], rS[i + 1]), (scale, scale), (neg, neg))
-            a2, a3 = cute.arch.fma_packed_f32x2((rS[i + 2], rS[i + 3]), (scale, scale), (neg, neg))
-            k_emu = self.ex2_emu_every
-            if cutlass.const_expr(k_emu > 0 and (i // 4) % k_emu == k_emu - 1):
-                e0, e1 = _ex2_poly_f32x2(a0, a1)
-                e2, e3 = _ex2_poly_f32x2(a2, a3)
+        if cutlass.const_expr(self.pv_split):
+            # O rescale first (O holds P.V(t - 1), complete since s_full(t)); then P in two key halves.
+            if not is_first:
+                if cutlass.const_expr(not self.ablate_rescale):
+                    if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
+                        self.rescale_o(
+                            pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row
+                        )
+            nh = cute.size(rS) // 2
+            for hh in cutlass.range_constexpr(2):
+                rPh = cute.make_rmem_tensor(tTMEM_STOREcPh.shape, Float32)
+                rPh_i32 = cute.recast_tensor(rPh, Int32)
+                for i in cutlass.range_constexpr(hh * nh, hh * nh + nh, 4):
+                    a0, a1 = cute.arch.fma_packed_f32x2(
+                        (rS[i], rS[i + 1]), (scale, scale), (neg, neg)
+                    )
+                    a2, a3 = cute.arch.fma_packed_f32x2(
+                        (rS[i + 2], rS[i + 3]), (scale, scale), (neg, neg)
+                    )
+                    k_emu = self.ex2_emu_every
+                    if cutlass.const_expr(k_emu > 0 and (i // 4) % k_emu == k_emu - 1):
+                        e0, e1 = _ex2_poly_f32x2(a0, a1)
+                        e2, e3 = _ex2_poly_f32x2(a2, a3)
+                    else:
+                        e0 = self.ex2(a0)
+                        e1 = self.ex2(a1)
+                        e2 = self.ex2(a2)
+                        e3 = self.ex2(a3)
+                    sum2 = cute.arch.add_packed_f32x2(sum2, (e0, e1))
+                    sum2 = cute.arch.add_packed_f32x2(sum2, (e2, e3))
+                    rPh_i32[(i - hh * nh) // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)
+                    if cutlass.const_expr(
+                        hh == 1 and self.pv_lag > 0 and i == nh + 4 * (self.pv_lag - 1)
+                    ):
+                        # Deferred first-half release (pv_lag groups of the second half done).
+                        cute.arch.fence_view_async_tmem_store()
+                        if row % 32 == 0:
+                            if cutlass.const_expr(not self.pv_noearly):
+                                cute.arch.mbarrier_arrive(p_empty_j)  # p_half[j]
+                tPh = cute.make_tensor(
+                    tTMEM_STOREtPh.iterator + sb * n + hh * (n // 8), tTMEM_STOREtPh.layout
+                )
+                cute.copy(tiled_tmem_store_h, rPh, tPh)
+                if cutlass.const_expr(hh == 1 or self.pv_lag == 0):
+                    cute.arch.fence_view_async_tmem_store()
+                if row % 32 == 0:
+                    if cutlass.const_expr(hh == 0):
+                        if cutlass.const_expr(self.pv_lag == 0 and not self.pv_noearly):
+                            cute.arch.mbarrier_arrive(p_empty_j)  # p_half[j]
+                    else:
+                        cute.arch.mbarrier_arrive(p_full_j)
+        else:
+            rP = cute.make_rmem_tensor(tTMEM_STOREcP.shape, Float32)
+            rP_i32 = cute.recast_tensor(rP, Int32)
+            for i in cutlass.range_constexpr(0, cute.size(rS), 4):
+                a0, a1 = cute.arch.fma_packed_f32x2((rS[i], rS[i + 1]), (scale, scale), (neg, neg))
+                a2, a3 = cute.arch.fma_packed_f32x2(
+                    (rS[i + 2], rS[i + 3]), (scale, scale), (neg, neg)
+                )
+                k_emu = self.ex2_emu_every
+                if cutlass.const_expr(k_emu > 0 and (i // 4) % k_emu == k_emu - 1):
+                    e0, e1 = _ex2_poly_f32x2(a0, a1)
+                    e2, e3 = _ex2_poly_f32x2(a2, a3)
+                else:
+                    e0 = self.ex2(a0)
+                    e1 = self.ex2(a1)
+                    e2 = self.ex2(a2)
+                    e3 = self.ex2(a3)
+                sum2 = cute.arch.add_packed_f32x2(sum2, (e0, e1))
+                sum2 = cute.arch.add_packed_f32x2(sum2, (e2, e3))
+                rP_i32[i // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)
+            if cutlass.const_expr(first_ce is not None):
+                # sm_peel (lean_sync): "first" is known at compile time.
+                if cutlass.const_expr(not first_ce and not self.ablate_rescale):
+                    if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
+                        self.rescale_o(
+                            pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row
+                        )
+            elif not is_first:
+                # P.V of the previous step has completed: O is stable until this step's P arrives.
+                # (lean_sync: implied by this step's s_full, committed after QK(t), issued after P.V(t - 1).)
+                if cutlass.const_expr(not self.lean_sync):
+                    cute.arch.mbarrier_wait(p_empty_j, pe_ph)
+                    pe_ph ^= 1
+                if cutlass.const_expr(not self.ablate_rescale):
+                    if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
+                        self.rescale_o(
+                            pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row
+                        )
+            if cutlass.const_expr(self.p_smem):
+                # Row ``row`` of P_inst: 64 B = four 16 B chunks (words 4c .. 4c + 3), chunk c at
+                # c ^ ((row >> 1) & 3) (the SW64 swizzle of the A operand), rows 64 B apart, 8 KiB
+                # per instance; then make the generic-proxy stores visible to the tensor core.
+                w_row = inst * (M_TILE * n // 4) + row * (n // 4)
+                sw = (row >> 1) & 3
+                for c in cutlass.range_constexpr(n // 16):
+                    r4 = cute.make_rmem_tensor(cute.make_layout(4), Int32)
+                    for k in cutlass.range_constexpr(4):
+                        r4[k] = rP_i32[c * 4 + k]
+                    dst = cute.make_tensor(
+                        (p_words + w_row + (sw ^ c) * 4).align(16), cute.make_layout(4)
+                    )
+                    cute.autovec_copy(r4, dst)
+                cute.arch.fence_proxy("async.shared", space="cta")
             else:
-                e0 = self.ex2(a0)
-                e1 = self.ex2(a1)
-                e2 = self.ex2(a2)
-                e3 = self.ex2(a3)
-            sum2 = cute.arch.add_packed_f32x2(sum2, (e0, e1))
-            sum2 = cute.arch.add_packed_f32x2(sum2, (e2, e3))
-            rP_i32[i // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)
-        if not is_first:
-            # P.V of the previous step has completed: O is stable until this step's P arrives.
-            cute.arch.mbarrier_wait(p_empty_j, pe_ph)
-            pe_ph ^= 1
-            if cutlass.const_expr(not self.ablate_rescale):
-                if cute.arch.vote_ballot_sync(old_max != new_max) != 0:
-                    self.rescale_o(pv_thr_mma, tOtO, cute.math.exp2(acc_log2, fastmath=True), row)
-        tP = cute.make_tensor(tTMEM_STOREtP.iterator + sb * n, tTMEM_STOREtP.layout)
-        cute.copy(tiled_tmem_store, rP, tP)
-        cute.arch.fence_view_async_tmem_store()
-        cute.arch.mbarrier_arrive(p_full_j)
+                tP = cute.make_tensor(tTMEM_STOREtP.iterator + sb * n, tTMEM_STOREtP.layout)
+                cute.copy(tiled_tmem_store, rP, tP)
+                cute.arch.fence_view_async_tmem_store()
+            if cutlass.const_expr(self.lean_sync):
+                if row % 32 == 0:
+                    cute.arch.mbarrier_arrive(p_full_j)
+            else:
+                cute.arch.mbarrier_arrive(p_full_j)
         if cutlass.const_expr(self.trace):
             if rec & (step < TRACE_STEPS):
                 trace[step_base + (4 + inst) * TRACE_STEPS + step] = cute.arch.clock64()

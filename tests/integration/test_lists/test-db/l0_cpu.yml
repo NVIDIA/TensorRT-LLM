@@ -51,11 +51,16 @@ l0_cpu:
   # l0_h100 selects unittest/_torch/misc with -m "not cpu_only", so this entry is what runs it.
   - unittest/_torch/misc/test_grammar_matcher.py
   - unittest/_torch/modeling
+  # Muse Spark shared-EP group index claim (a directory and a mocked communicator, no device).
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep8/kernels/test_shared_ep_claim_group.py
   # modeling_v2 routing and routing-table claims: config shapes and a monkeypatched
   # compute capability, no device. The rest of unittest/_torch/modeling_v2 needs a GPU.
   - unittest/_torch/modeling_v2/test_modeling_v2_claims.py
   - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/test_modeling_v2_multi_request_split_kv_page64.py
   - unittest/_torch/modeling_v2/test_modeling_v2_routing.py
+  - unittest/_torch/modeling_v2/models/musespark_open/test_deployment_defaults_read_order.py
+  # The vendored Atrium suite (3rdparty/vendor_sources.lock.yaml); its conftest marks every test cpu_only.
+  - unittest/_torch/pyexecutor/kv_cache/experimental/atrium
   - unittest/_torch/models/test_minimax_m3.py::test_minimax_m3_fp8_indexer_rejects_different_qk_norm_epsilons
   - unittest/_torch/models/test_minimax_m3.py::test_minimax_m3_moe_reduces_only_local_terms
   - unittest/_torch/models/test_minimax_m3.py::test_minimax_m3_decoder_layer_sets_post_fusion_from_moe_scheduler
@@ -85,6 +90,8 @@ l0_cpu:
   - unittest/_torch/modules
   - unittest/_torch/moe
   - unittest/_torch/multimodal
+  # srt-slurm's launcher of the Atrium services (CPU only).
+  - unittest/_torch/pyexecutor/kv_cache/experimental/test_trtllm_atrium_launcher.py
   - unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py
   - unittest/_torch/speculative/hw_agnostic
   # l0_h100 selects with -m "not cpu_only", so this entry is what runs it.

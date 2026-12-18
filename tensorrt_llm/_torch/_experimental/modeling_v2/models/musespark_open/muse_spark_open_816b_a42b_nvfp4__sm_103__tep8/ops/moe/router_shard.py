@@ -47,13 +47,13 @@ from ...sm107_defaults import env as _sm107_env
 #: The checkpoint's router: 256 experts over the 8192-wide residual.
 EXPERTS = 256
 HIDDEN = 8192
-#: Expert-parallel rank counts (tep8 over two trays, tep4 on one); rank ``r`` of ``ranks``
-#: runs ``local_experts(ranks)`` experts.
-RANK_COUNTS = (4, 8)
+#: Expert-parallel rank counts (tep8 over two trays, tep4 on one, tep16 over four); rank ``r``
+#: of ``ranks`` runs ``local_experts(ranks)`` experts.
+RANK_COUNTS = (4, 8, 16)
 
 
 def local_experts(ranks: int) -> int:
-    """Experts each of ``ranks`` expert-parallel ranks runs: 32 at EP8, 64 at EP4."""
+    """Experts each of ``ranks`` expert-parallel ranks runs: 32 at EP8, 64 at EP4, 16 at EP16."""
     return EXPERTS // ranks
 
 
@@ -779,8 +779,8 @@ ROWS_PER_PROGRAM = {16: 1, 24: 4, 32: 2}
 
 #: Opt-in: ``MUSESPARK_OPEN_ROUTER_ROWS_TILING`` = ``rows:per:experts,...``
 #: (e.g. ``16:2:2,24:4:2,32:4:2``) sets ``router_shard_rows``' rows per program and experts per program at those
-#: row counts; unset (or a row count not listed) is the default: ``ROWS_PER_PROGRAM`` with one expert per program. In the
-#: engine the router runs beside the pool GEMM, whose CTAs hold 128 of the 212 SMs, so fewer, larger programs can
+#: row counts; unset (or a row count not listed) is the default: ``ROWS_PER_PROGRAM`` with one expert per program. In
+#: the engine the router runs beside the pool GEMM, whose CTAs hold most of the SMs, so fewer, larger programs can
 #: finish sooner there than the isolated launch the default table was chosen on. Neither count is part of a logit's
 #: summation order (the ``[experts, 8192]`` tile is a register repetition of the ``[1, 8192]`` row layout, which
 #: the warp count alone fixes), so every logit keeps its bits. Read at import.

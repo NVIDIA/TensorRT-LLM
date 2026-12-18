@@ -342,6 +342,19 @@ WIDE_GEOMETRY_TP8_152_SMS = (
 )
 TEP8_WIDE_WINDOW_GEOMETRY = os.environ.get(TEP8_WIDE_WINDOW_GEOMETRY_ENV, "0").strip() == "1"
 
+#: Opt-in (default off): ``MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY=1`` launches the merge with its entry trigger
+#: (``ENTRY_TRIGGER``): it releases its dependent (``o_proj``'s split-K GEMM, which streams its weight before its own
+#: wait) before its ``griddepcontrol.wait``, as ``drafter_pdl_chain``'s ``pdl_merge`` does for the one-request op. Same
+#: kernels and arithmetic. Read once at import.
+MK_WIDE_MERGE_ENTRY_ENV = "MUSESPARK_OPEN_TEP8_MK_WIDE_MERGE_ENTRY"
+MK_WIDE_MERGE_ENTRY = os.environ.get(MK_WIDE_MERGE_ENTRY_ENV, "0").strip() == "1"
+if MK_WIDE_MERGE_ENTRY:
+    from tensorrt_llm.logger import logger
+
+    logger.info(
+        "[musespark_open] MK wide_merge_entry: the wide window attention's merge releases o_proj at its entry"
+    )
+
 
 @functools.lru_cache(maxsize=None)
 def _device_sms(index: int) -> int:
@@ -508,7 +521,7 @@ def wide_window_attention_launch(
             SPLIT_KEYS=split_keys,
             WINDOW_LEFT=window_left,
             LAUNCH_WITH_PDL=enable_pdl,
-            ENTRY_TRIGGER=False,
+            ENTRY_TRIGGER=enable_pdl and MK_WIDE_MERGE_ENTRY,
             num_warps=merge_warps,
             launch_pdl=enable_pdl,
         )

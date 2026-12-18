@@ -338,7 +338,9 @@ class PersistentExpertsKernel:
         overlap: int = 0,
     ):
         assert num_ctas <= MAX_CTAS
-        assert num_local in (32, 64, 96)
+        # The ring windows (32, 64, 96), or online_replicas' 32 + R window (any multiple of 8 up to 64: the bit set
+        # and the slot table are sized for 64 experts either way).
+        assert num_local in (32, 64, 96) or (32 < num_local <= 64 and num_local % 8 == 0)
         # fastroute's warp-local bit set is two words wide
         assert num_local <= 64 or fastroute == 0, "fastroute supports windows up to 64"
         self.g = Geometry(ntok, overlap != 0)

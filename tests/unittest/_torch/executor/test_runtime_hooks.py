@@ -29,6 +29,7 @@ import torch
 import tensorrt_llm
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     DEFAULT_RUNTIME_HOOKS,
+    HeadSplitSink,
     OverlapOffsetsApplier,
     RuntimeHooks,
     SamplerStoreWriter,
@@ -134,6 +135,15 @@ def test_the_protocols_state_the_call_site_methods():
     }
     assert methods(SamplerStoreWriter) == {"store_and_copy_out"}
     assert methods(OverlapOffsetsApplier) == {"apply"}
+    # What RuntimeHooks.head_split declares: the plan inputs and the per-step hand-off.
+    assert methods(HeadSplitSink) == {
+        "fuse_takes",
+        "fuse_ratio",
+        "rx_bytes",
+        "share_kv_bytes",
+        "o_bytes",
+        "set_plan",
+    }
 
 
 def test_engine_classes_declare_the_hooks_off():

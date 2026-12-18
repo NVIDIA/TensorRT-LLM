@@ -702,6 +702,25 @@ def owned_layers(text_model) -> List[Any]:
     return [text_model.layers[index] for index in range(first, end)]
 
 
+def ffn_layers(text_model) -> List[Any]:
+    """The decoder layers whose feed-forward half this stage runs, in order: its own layers,
+    without one whose feed-forward half the next stage runs (``_pp_dropped_ffn``), with the
+    previous stage's last layer when this stage runs that layer's (``_pp_extra_ffn``); without
+    an overlapped boundary, ``owned_layers``.
+    """
+    owned = owned_layers(text_model)
+    dropped = set(getattr(text_model, "_pp_dropped_ffn", ()))
+    extra = [text_model.layers[index] for index in getattr(text_model, "_pp_extra_ffn", ())]
+    return extra + [layer for layer in owned if layer.layer_idx not in dropped]
+
+
+def join_layers(text_model) -> List[Any]:
+    """The owned layers whose attention-side join hands the router input to a MoE this stage
+    runs: ``owned_layers`` without the ones in ``_pp_dropped_ffn``."""
+    dropped = set(getattr(text_model, "_pp_dropped_ffn", ()))
+    return [layer for layer in owned_layers(text_model) if layer.layer_idx not in dropped]
+
+
 def _default_qkv_weight_layout(text_model, model_config) -> bool:
     """The built-in attention keeps the checkpoint's QKV weight layout on every stage layer."""
     return all(

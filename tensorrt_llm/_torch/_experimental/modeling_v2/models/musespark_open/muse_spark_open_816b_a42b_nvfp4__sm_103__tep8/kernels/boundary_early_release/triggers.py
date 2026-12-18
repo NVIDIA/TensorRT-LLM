@@ -120,6 +120,25 @@ if _PDL_MAX_ROWS > _norm_gate.MAX_ROWS:
     )
 
 
+#: MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL=1 (default off): on decode steps of more than 128 rows
+#: where ``batch_dense_gemms`` is not composed and the built-in ``apply_output_gate`` launches the CuTe ``rmsnorm_gate``
+#: (``MUSESPARK_OPEN_LARGE_NORM_GATE=1``: the TEP8 steps of 17..31 requests), run its PDL copy
+#: (``ops/attention/rmsnorm_gate_pdl``, certified bit for bit against it; the same copy ``batch_dense_gemms`` runs at
+#: TEP4) with this path's norm-gate trigger. The built-in is a plain launch, so the output projection after it
+#: (the split-K scatter producer, which loads its weight before its own wait) launches only once it has completed;
+#: behind the copy it launches right after the copy's wait and stages its weight while the copy runs. Memory order:
+#: the copy reads nothing before its wait and every thread waits, so it keeps "every kernel between two calls of a
+#: reused transport waits on its predecessor before it completes" (the post-attention hop's and the finalize's
+#: argument); it is the same property the 9..128-row Triton copy has carried since this path was composed.
+#: Unset or "0" = unchanged.
+_WIDE_PDL = _sm107_env("MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL", "0") == "1"
+if _WIDE_PDL:
+    logger.info(
+        "[musespark_open] boundary_early_release: the PDL copy of the CuTe norm-gate also takes decode steps of "
+        "more than 128 rows where batch_dense_gemms is not composed (MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL=1)"
+    )
+
+
 class _NormGatePdl:
     """The output gate of a decode step through ``ops/attention/norm_gate``.
 
@@ -159,8 +178,30 @@ class _NormGatePdl:
             # whichever kernel the built-in would launch, or declines.
             batch = getattr(self, "_batch_dense_gemms", None)
             out = None if batch is None else batch.norm_gate(self, attention_output, gate, trigger)
+            if out is None and batch is None and _WIDE_PDL:
+                out = self._wide_norm_gate_pdl(attention_output, gate, trigger)
             return super().apply_output_gate(attention_output, gate) if out is None else out
         return _norm_gate.attention_norm_gate(
+            attention_output, gate, self.o_head_norm.variance_epsilon, trigger
+        )
+
+    def _wide_norm_gate_pdl(self, attention_output, gate, trigger: str) -> Optional[torch.Tensor]:
+        """``MUSESPARK_OPEN_TEP8_NORM_GATE_WIDE_PDL``: the PDL copy of the CuTe ``rmsnorm_gate`` where the built-in
+        method would launch that kernel (above 128 rows with ``_large_norm_gate_enabled``), else ``None``."""
+        from ...ops.attention import rmsnorm_gate_pdl as _rmsnorm_gate_pdl
+
+        if (
+            not isinstance(attention_output, torch.Tensor)
+            or isinstance(attention_output, Fp4QuantizedTensor)
+            or attention_output.dim() != 2
+            or attention_output.shape[0] <= 128
+            or not getattr(self, "_large_norm_gate_enabled", False)
+            or self.head_dim != _norm_gate.HEAD_DIM
+            or torch.compiler.is_compiling()
+            or not _rmsnorm_gate_pdl.takes(attention_output, gate)
+        ):
+            return None
+        return _rmsnorm_gate_pdl.attention_rmsnorm_gate_pdl(
             attention_output, gate, self.o_head_norm.variance_epsilon, trigger
         )
 

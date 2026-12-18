@@ -486,6 +486,11 @@ public:
     AwayMatch matchAway(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest = false,
         bool enablePartialMatch = false, int backoff = 0) const;
 
+    // The full blocks along the token path of `tokens`, root first: no partial block, no page
+    // pruning (pages may be missing). For dropping a chain's committed pages
+    // (KvCacheManager::dropCommittedBlocks). Read-only; the pointers are valid until the tree changes.
+    std::vector<Block*> walkFullBlocks(ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest) const;
+
     // Detach all cached blocks. ~Block() releases pages when the last owner drops a block.
     void clear();
 

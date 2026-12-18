@@ -412,8 +412,9 @@ def test_prefetch_slots_take_only_generation_only_requests():
 class _FakeDFlashWorker:
     """The DFlash worker state ``DFlashSpecMetadata.prepare`` reads and writes.
 
-    ``_assign_slot`` is the real method; ``_write_ctx_len`` keeps the host
-    mirror (``ctx_len``) that the real one keeps next to the device tensor.
+    ``_assign_slot`` and ``_poll_alloc_refusals`` are the real methods;
+    ``_write_ctx_len`` keeps the host mirror (``ctx_len``) that the real one
+    keeps next to the device tensor.
     """
 
     def __init__(self, max_batch_size):
@@ -434,6 +435,11 @@ class _FakeDFlashWorker:
         self._max_ctx = 8192
         self._draft_window_counters = None
         self._draft_window_counters_get = MethodType(DFlashWorker._draft_window_counters_get, self)
+        # The real worker's defaults without a device block table: no allocation bound staged, no refusal
+        # counter (so the real _poll_alloc_refusals returns at once).
+        self._ctx_alloc_pages = None
+        self._ctx_refused_rows = None
+        self._poll_alloc_refusals = MethodType(DFlashWorker._poll_alloc_refusals, self)
 
     def _write_ctx_len(self, updates, base_updates=None):
         for slot, value in updates.items():

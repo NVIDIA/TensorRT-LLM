@@ -1,0 +1,1224 @@
+{
+ "declared": {
+  "adp_rank": "HELLO",
+  "arena_regions": "HELLO",
+  "carrying": "HELLO",
+  "export_epoch": "HELLO",
+  "gen_prefix_landing": "HELLO",
+  "host_addrs": "HELLO",
+  "host_mirror": "HELLO",
+  "hostd_shared": "HELLO",
+  "joined": "CLOCK",
+  "keep": "CLOCK",
+  "long_queues": "HELLO",
+  "maps_hostd_shared": "HELLO",
+  "moves_survive_degrade": "HELLO",
+  "no_gpus": "HELLO",
+  "own_arena_only": "HELLO",
+  "owner_boot": "HELLO",
+  "plan_id": "HELLO",
+  "plan_replace": "HELLO",
+  "plan_void": "HELLO",
+  "prefix_release": "HELLO",
+  "private_copies": "HELLO",
+  "read_epoch": "HELLO",
+  "ready_boot": "HELLO",
+  "retracts": "HELLO",
+  "server": "HELLO",
+  "slices": "HELLO",
+  "snap_offer": "HELLO",
+  "stage_ctx_push": "HELLO"
+ },
+ "engine_switches": [
+  {
+   "name": "ctx_private_host",
+   "needs": "a private context source with a host demotion domain"
+  },
+  {
+   "name": "ctx_finish_spill",
+   "needs": "a context request that ends without a generation hand-off; FA and window exports spill"
+  },
+  {
+   "name": "ctx_spill_retry",
+   "needs": "context exports with bounded retries, an idle-source age limit and ownership-aware drops"
+  },
+  {
+   "name": "gen_reads_rest_only",
+   "needs": "an engine that frees a running request's pages on its own"
+  },
+  {
+   "name": "load_moving_source",
+   "needs": "gen HBM that other ranks read over the NICs (PathConfig.gen_read_via_nic) and a reader that does not wait for a move to land"
+  },
+  {
+   "name": "move_leased",
+   "needs": "readers that can be pointed at a moved copy before they start reading (the service tells them; Directory.readers_of, lease_add, lease_remove)"
+  },
+  {
+   "name": "evict_hint",
+   "needs": "LRU (kind lru) and the workload's idle cap (max_idle_s, idle_margin_s, cap_seen_frac)"
+  },
+  {
+   "name": "evict_global",
+   "needs": "a location with several demotion targets (a decode rank that writes to several host arenas)"
+  },
+  {
+   "name": "flip_at_finish",
+   "needs": "secondary copies (copies) and gen_finish stay"
+  },
+  {
+   "name": "flip_anywhere",
+   "needs": "secondary copies (copies) on hosts that are not the gen's demotion targets"
+  },
+  {
+   "name": "flip_leased",
+   "needs": "secondary copies (copies) on hosts that queued plans read"
+  },
+  {
+   "name": "gen_demote_targets",
+   "needs": "the demotion targets of a layout other than the default's (host arenas on nodes without GPUs: host_nogpu; on ctx nodes: host_ctx)"
+  },
+  {
+   "name": "lost_main_handover",
+   "needs": "an engine that loses a running request's pages on its own (it retracts the request) while they are the main copy of a shared prefix (handoff_main gen)"
+  },
+  {
+   "name": "ctx_private_copies",
+   "needs": "a ctx engine that keeps the prompts it prefilled in a cache of its own and reports them (its service sets it from the ctx ranks' declaration, never by name) (note_copy), and a service that lets them go by name"
+  },
+  {
+   "name": "ctx_resident",
+   "needs": "ctx_private_copies, and a service that decides which sessions stay resident on a ctx (promote_copy, main_at, main_prefix) and lets them go"
+  }
+ ],
+ "env": [
+  "ATRIUM_DEPLOYMENTS",
+  "ATRIUM_DEPLOY_TOKEN",
+  "ATRIUM_METRICS",
+  "ATRIUM_METRICS_CANDS_EVERY",
+  "ATRIUM_METRICS_CENSUS_BUDGET",
+  "ATRIUM_METRICS_CENSUS_S",
+  "ATRIUM_METRICS_DIR",
+  "ATRIUM_METRICS_EVICT_EVERY",
+  "ATRIUM_METRICS_GHOSTS",
+  "ATRIUM_METRICS_INV_K",
+  "ATRIUM_METRICS_PROC",
+  "ATRIUM_METRICS_STRICT",
+  "ATRIUM_SVC_DIGESTS_MAX",
+  "ATRIUM_TOKENIZER",
+  "ATRIUM_TOOL_CALL_IDS",
+  "ATRIUM_TOOL_CALL_TEXT",
+  "ATRIUM_TRACE_KEYS",
+  "TRTLLM_ATRIUM",
+  "TRTLLM_ATRIUM_ABANDON_S",
+  "TRTLLM_ATRIUM_ADMIT_TIMEOUT_S",
+  "TRTLLM_ATRIUM_CACHE_SCAN_PATHS",
+  "TRTLLM_ATRIUM_CGROUP_MARGIN_GIB",
+  "TRTLLM_ATRIUM_CHECKSUM",
+  "TRTLLM_ATRIUM_CHUNK_TOKENS",
+  "TRTLLM_ATRIUM_CLIENT_NODE",
+  "TRTLLM_ATRIUM_CTX_CLAIM_RESERVE_TOKENS",
+  "TRTLLM_ATRIUM_CTX_DEFICIT_BIG_GIB",
+  "TRTLLM_ATRIUM_CTX_DEMAND_S",
+  "TRTLLM_ATRIUM_CTX_STARVE_S",
+  "TRTLLM_ATRIUM_CTX_WEDGE_S",
+  "TRTLLM_ATRIUM_DEBUG",
+  "TRTLLM_ATRIUM_DIGEST_STREAM",
+  "TRTLLM_ATRIUM_DROP_CACHE_PATHS",
+  "TRTLLM_ATRIUM_EXPORT_EPOCH",
+  "TRTLLM_ATRIUM_GC_TIMING",
+  "TRTLLM_ATRIUM_GEN_DROP_MIN_PAGES",
+  "TRTLLM_ATRIUM_GEN_EXEC_RECLAIM_PAGES",
+  "TRTLLM_ATRIUM_GEN_FREE_FLOOR_PAGES",
+  "TRTLLM_ATRIUM_GEN_HOST_PATH",
+  "TRTLLM_ATRIUM_GEN_INIT_STALL_S",
+  "TRTLLM_ATRIUM_GEN_INIT_TOKENS",
+  "TRTLLM_ATRIUM_GEN_LANDING",
+  "TRTLLM_ATRIUM_GEN_LAND_ETA_Q",
+  "TRTLLM_ATRIUM_GEN_LAND_GBPS",
+  "TRTLLM_ATRIUM_GEN_LAND_SLICE_MIB",
+  "TRTLLM_ATRIUM_GEN_RECLAIM_GRACE_POINTS",
+  "TRTLLM_ATRIUM_GEN_RECLAIM_GRACE_S",
+  "TRTLLM_ATRIUM_GPU_INDEX",
+  "TRTLLM_ATRIUM_HELLO_WAIT_S",
+  "TRTLLM_ATRIUM_HOLD_EPOCH_MS",
+  "TRTLLM_ATRIUM_HOLD_STREAMS",
+  "TRTLLM_ATRIUM_HOSTD_ALLOW_EMPTY",
+  "TRTLLM_ATRIUM_HOSTD_DROP_CACHE",
+  "TRTLLM_ATRIUM_HOSTD_NIC_TLS",
+  "TRTLLM_ATRIUM_HOSTD_SHARED",
+  "TRTLLM_ATRIUM_HOSTD_SHARED_DIR",
+  "TRTLLM_ATRIUM_HOST_COPY_SLICE_MIB",
+  "TRTLLM_ATRIUM_HOST_GIB",
+  "TRTLLM_ATRIUM_HOST_MAX_GIB",
+  "TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB",
+  "TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB_WORKER",
+  "TRTLLM_ATRIUM_HOST_UNBOOST",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_AT_END",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_CACHE_PATHS",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_GROW",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LATE",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LATE_ROOM_GIB",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LATE_S",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LOCK",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_RECHECKS",
+  "TRTLLM_ATRIUM_HOST_UNBOOST_SETTLE_S",
+  "TRTLLM_ATRIUM_HOST_UNIFIED",
+  "TRTLLM_ATRIUM_HOST_WIN_FRAC",
+  "TRTLLM_ATRIUM_KEEP_LOG_HANDLERS",
+  "TRTLLM_ATRIUM_LAND_AGED_S",
+  "TRTLLM_ATRIUM_LAND_BACKFILL",
+  "TRTLLM_ATRIUM_LAND_BACKFILL_BOUND_S",
+  "TRTLLM_ATRIUM_LAND_BALANCE",
+  "TRTLLM_ATRIUM_LAND_HW",
+  "TRTLLM_ATRIUM_LAND_MARGIN",
+  "TRTLLM_ATRIUM_LAND_OWED_HORIZON",
+  "TRTLLM_ATRIUM_LAND_QUEUE_S",
+  "TRTLLM_ATRIUM_LAND_RECLAIMABLE",
+  "TRTLLM_ATRIUM_LAND_RECLAIM_OFFERED",
+  "TRTLLM_ATRIUM_LAND_RESERVE",
+  "TRTLLM_ATRIUM_LAND_RESERVE_BURST_FA",
+  "TRTLLM_ATRIUM_LAND_RESERVE_BURST_WIN",
+  "TRTLLM_ATRIUM_LAND_RESERVE_GROUPS",
+  "TRTLLM_ATRIUM_LAND_RESERVE_MAX_FRAC",
+  "TRTLLM_ATRIUM_LAND_RESERVE_MIN_PAGES",
+  "TRTLLM_ATRIUM_LAND_RESERVE_SLICE",
+  "TRTLLM_ATRIUM_LAND_STREAMS",
+  "TRTLLM_ATRIUM_LAND_STREAM_PRIORITY",
+  "TRTLLM_ATRIUM_LAND_WALL_HORIZON",
+  "TRTLLM_ATRIUM_LOCKSTEP_CHUNK",
+  "TRTLLM_ATRIUM_LOCKSTEP_DIGEST",
+  "TRTLLM_ATRIUM_LOCKSTEP_IDLE_S",
+  "TRTLLM_ATRIUM_LOCKSTEP_PAYLOAD_BYTES",
+  "TRTLLM_ATRIUM_LOCKSTEP_POINT_BUDGET_ITEMS",
+  "TRTLLM_ATRIUM_LOCKSTEP_POINT_BUDGET_MS",
+  "TRTLLM_ATRIUM_LOCKSTEP_RELEASE_CALLS",
+  "TRTLLM_ATRIUM_LOCKSTEP_RELEASE_PAGES",
+  "TRTLLM_ATRIUM_LOCKSTEP_SLOW_MS",
+  "TRTLLM_ATRIUM_LOCKSTEP_STUCK_S",
+  "TRTLLM_ATRIUM_LOCKSTEP_UNITS",
+  "TRTLLM_ATRIUM_LOG_S",
+  "TRTLLM_ATRIUM_NATIVE_DIR",
+  "TRTLLM_ATRIUM_NIC",
+  "TRTLLM_ATRIUM_NIC_CONNECT_TIMEOUT_S",
+  "TRTLLM_ATRIUM_NIC_DEVICES",
+  "TRTLLM_ATRIUM_NIC_GID_INDEX",
+  "TRTLLM_ATRIUM_NIC_NATIVE",
+  "TRTLLM_ATRIUM_NIC_RAILS",
+  "TRTLLM_ATRIUM_NIC_STRIPE_MIB",
+  "TRTLLM_ATRIUM_NIC_TLS",
+  "TRTLLM_ATRIUM_NIC_WARM",
+  "TRTLLM_ATRIUM_NIXL_HOME",
+  "TRTLLM_ATRIUM_NODE_GROUP_DIR",
+  "TRTLLM_ATRIUM_NODE_GROUP_TIMEOUT_S",
+  "TRTLLM_ATRIUM_NODE_PROCS",
+  "TRTLLM_ATRIUM_NODE_REPORT_S",
+  "TRTLLM_ATRIUM_OWNER_BOOT",
+  "TRTLLM_ATRIUM_OWN_STREAMS",
+  "TRTLLM_ATRIUM_PACER_NATIVE",
+  "TRTLLM_ATRIUM_PACER_WAKE",
+  "TRTLLM_ATRIUM_PREFIX_CTX_PUSH",
+  "TRTLLM_ATRIUM_PREFIX_RELEASE",
+  "TRTLLM_ATRIUM_PREFREE_READY",
+  "TRTLLM_ATRIUM_PREFREE_SLICE",
+  "TRTLLM_ATRIUM_READMIT_S",
+  "TRTLLM_ATRIUM_RECLAIM",
+  "TRTLLM_ATRIUM_RECLAIM_DROP_CACHES",
+  "TRTLLM_ATRIUM_RECLAIM_FLOOR",
+  "TRTLLM_ATRIUM_RECLAIM_RETRY_GIB",
+  "TRTLLM_ATRIUM_RECLAIM_SLOW_LOG_MAX",
+  "TRTLLM_ATRIUM_RECLAIM_SLOW_LOG_MS",
+  "TRTLLM_ATRIUM_RECLAIM_SYNC_S",
+  "TRTLLM_ATRIUM_RELEASE_AT_LAST_USE",
+  "TRTLLM_ATRIUM_REWIND_TOKENS",
+  "TRTLLM_ATRIUM_ROLE",
+  "TRTLLM_ATRIUM_SERVICE",
+  "TRTLLM_ATRIUM_SERVICE_TIMEOUT_S",
+  "TRTLLM_ATRIUM_SNAP_RESERVE",
+  "TRTLLM_ATRIUM_STAGE_BACKOFF_S",
+  "TRTLLM_ATRIUM_STAGE_GIB",
+  "TRTLLM_ATRIUM_STAGE_MB",
+  "TRTLLM_ATRIUM_STAGE_TTL_S",
+  "TRTLLM_ATRIUM_SWITCH_INTERVAL_US",
+  "TRTLLM_ATRIUM_TP_CTX",
+  "TRTLLM_ATRIUM_TP_CTX_EARLY_MAX",
+  "TRTLLM_ATRIUM_TP_CTX_PACE",
+  "TRTLLM_ATRIUM_TP_CTX_RELEASE_CALLS",
+  "TRTLLM_ATRIUM_TP_CTX_RELEASE_PAGES",
+  "TRTLLM_ATRIUM_TP_CTX_UNITS",
+  "TRTLLM_ATRIUM_TP_CTX_WIN_CLAIM",
+  "TRTLLM_ATRIUM_TP_CTX_WIN_CLAIM_S",
+  "TRTLLM_ATRIUM_TRACE",
+  "TRTLLM_ATRIUM_TRACE_KEYS"
+ ],
+ "env_reads": {
+  "ATRIUM_DEPLOYMENTS": {
+   "atrium.profiles.resolve": null
+  },
+  "ATRIUM_DEPLOY_TOKEN": {
+   "atrium.service.client": "",
+   "atrium.service.main": ""
+  },
+  "ATRIUM_METRICS": {
+   "atrium.metrics": "0"
+  },
+  "ATRIUM_METRICS_CANDS_EVERY": {
+   "atrium.metrics.core_hooks": "8"
+  },
+  "ATRIUM_METRICS_CENSUS_BUDGET": {
+   "atrium.metrics.core_hooks": "0.02"
+  },
+  "ATRIUM_METRICS_CENSUS_S": {
+   "atrium.metrics.core_hooks": "1"
+  },
+  "ATRIUM_METRICS_DIR": {
+   "atrium.metrics.recorder": null
+  },
+  "ATRIUM_METRICS_EVICT_EVERY": {
+   "atrium.metrics.core_hooks": "1"
+  },
+  "ATRIUM_METRICS_GHOSTS": {
+   "atrium.metrics.core_hooks": "262144"
+  },
+  "ATRIUM_METRICS_INV_K": {
+   "atrium.metrics.core_hooks": "16"
+  },
+  "ATRIUM_METRICS_PROC": {
+   "atrium.metrics.recorder": null
+  },
+  "ATRIUM_METRICS_STRICT": {
+   "atrium.metrics.core_hooks": ""
+  },
+  "ATRIUM_SVC_DIGESTS_MAX": {
+   "atrium.service.service": "1000000"
+  },
+  "ATRIUM_TOKENIZER": {
+   "atrium.metrics.engine": "/model/tokenizer.json"
+  },
+  "ATRIUM_TOOL_CALL_IDS": {
+   "atrium.metrics.engine": ""
+  },
+  "ATRIUM_TOOL_CALL_TEXT": {
+   "atrium.metrics.engine": "<atem:function_calls>"
+  },
+  "ATRIUM_TRACE_KEYS": {
+   "atrium.service.service": "0"
+  },
+  "TRTLLM_ATRIUM_ABANDON_S": {
+   "atrium.adapters.trtllm.connector": "600"
+  },
+  "TRTLLM_ATRIUM_ADMIT_TIMEOUT_S": {
+   "atrium.adapters.trtllm.connector": "10"
+  },
+  "TRTLLM_ATRIUM_CACHE_SCAN_PATHS": {
+   "atrium.adapters.trtllm.connector": "/dflash2",
+   "atrium.platform.hostmem": "/dflash2"
+  },
+  "TRTLLM_ATRIUM_CGROUP_MARGIN_GIB": {
+   "atrium.platform.cgroup": ""
+  },
+  "TRTLLM_ATRIUM_CHECKSUM": {
+   "atrium.adapters.trtllm.connector": "0"
+  },
+  "TRTLLM_ATRIUM_CHUNK_TOKENS": {
+   "atrium.adapters.trtllm.rank": "8192"
+  },
+  "TRTLLM_ATRIUM_CLIENT_NODE": {
+   "atrium.platform.hostmem": "last_gen"
+  },
+  "TRTLLM_ATRIUM_CTX_CLAIM_RESERVE_TOKENS": {
+   "atrium.adapters.trtllm.rank": "16384"
+  },
+  "TRTLLM_ATRIUM_CTX_DEFICIT_BIG_GIB": {
+   "atrium.adapters.trtllm.rank": "1"
+  },
+  "TRTLLM_ATRIUM_CTX_DEMAND_S": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.rank": "0"
+  },
+  "TRTLLM_ATRIUM_CTX_STARVE_S": {
+   "atrium.adapters.trtllm.rank": "5"
+  },
+  "TRTLLM_ATRIUM_CTX_WEDGE_S": {
+   "atrium.adapters.trtllm.rank": "2"
+  },
+  "TRTLLM_ATRIUM_DEBUG": {
+   "atrium.adapters.trtllm.rank": null
+  },
+  "TRTLLM_ATRIUM_DIGEST_STREAM": {
+   "atrium.adapters.trtllm.backend": "1"
+  },
+  "TRTLLM_ATRIUM_DROP_CACHE_PATHS": {
+   "atrium.adapters.trtllm.connector": "",
+   "atrium.hostd.daemon": "",
+   "atrium.platform.hostmem": ""
+  },
+  "TRTLLM_ATRIUM_EXPORT_EPOCH": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.exportepoch": "0"
+  },
+  "TRTLLM_ATRIUM_GC_TIMING": {
+   "atrium.adapters.trtllm.rank": "1"
+  },
+  "TRTLLM_ATRIUM_GEN_DROP_MIN_PAGES": {
+   "atrium.adapters.trtllm.localreclaim": "256"
+  },
+  "TRTLLM_ATRIUM_GEN_EXEC_RECLAIM_PAGES": {
+   "atrium.adapters.trtllm.localreclaim": "1024"
+  },
+  "TRTLLM_ATRIUM_GEN_FREE_FLOOR_PAGES": {
+   "atrium.adapters.trtllm.localreclaim": "64"
+  },
+  "TRTLLM_ATRIUM_GEN_HOST_PATH": {
+   "atrium.adapters.trtllm.connector": "nic"
+  },
+  "TRTLLM_ATRIUM_GEN_INIT_STALL_S": {
+   "atrium.adapters.trtllm.rank": "0.5"
+  },
+  "TRTLLM_ATRIUM_GEN_INIT_TOKENS": {
+   "atrium.adapters.trtllm.connector": "0"
+  },
+  "TRTLLM_ATRIUM_GEN_LANDING": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.prefixstream": "0"
+  },
+  "TRTLLM_ATRIUM_GEN_LAND_ETA_Q": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.genlanding": null
+  },
+  "TRTLLM_ATRIUM_GEN_LAND_GBPS": {
+   "atrium.adapters.trtllm.genlanding": "0"
+  },
+  "TRTLLM_ATRIUM_GEN_LAND_SLICE_MIB": {
+   "atrium.adapters.trtllm.genlanding": "64"
+  },
+  "TRTLLM_ATRIUM_GEN_RECLAIM_GRACE_POINTS": {
+   "atrium.adapters.trtllm.localreclaim": "50"
+  },
+  "TRTLLM_ATRIUM_GEN_RECLAIM_GRACE_S": {
+   "atrium.adapters.trtllm.localreclaim": "0.25"
+  },
+  "TRTLLM_ATRIUM_GPU_INDEX": {
+   "atrium.adapters.trtllm.connector": ""
+  },
+  "TRTLLM_ATRIUM_HELLO_WAIT_S": {
+   "atrium.adapters.trtllm.connector": "60"
+  },
+  "TRTLLM_ATRIUM_HOLD_EPOCH_MS": {
+   "atrium.adapters.trtllm.backend": "250"
+  },
+  "TRTLLM_ATRIUM_HOLD_STREAMS": {
+   "atrium.adapters.trtllm.backend": "16"
+  },
+  "TRTLLM_ATRIUM_HOSTD_ALLOW_EMPTY": {
+   "atrium.hostd.daemon": "0"
+  },
+  "TRTLLM_ATRIUM_HOSTD_DROP_CACHE": {
+   "atrium.hostd.arena": "0"
+  },
+  "TRTLLM_ATRIUM_HOSTD_NIC_TLS": {
+   "atrium.hostd.daemon": "rc,self"
+  },
+  "TRTLLM_ATRIUM_HOSTD_SHARED": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.hostdshared": "0",
+   "atrium.hostd.daemon": "0"
+  },
+  "TRTLLM_ATRIUM_HOSTD_SHARED_DIR": {
+   "atrium.hostd.daemon": ""
+  },
+  "TRTLLM_ATRIUM_HOST_COPY_SLICE_MIB": {
+   "atrium.adapters.trtllm.backend": "64"
+  },
+  "TRTLLM_ATRIUM_HOST_GIB": {
+   "atrium.adapters.trtllm.connector": "",
+   "atrium.hostd.arena": "",
+   "atrium.hostd.daemon": "",
+   "atrium.platform.hostmem": ""
+  },
+  "TRTLLM_ATRIUM_HOST_MAX_GIB": {
+   "atrium.platform.hostmem": "400"
+  },
+  "TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB": {
+   "atrium.platform.hostmem": "24"
+  },
+  "TRTLLM_ATRIUM_HOST_NUMA_RESERVE_GIB_WORKER": {
+   "atrium.platform.hostmem": ""
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST": {
+   "atrium.platform.unboost": "0"
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_AT_END": {
+   "atrium.platform.unboost": "0"
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_CACHE_PATHS": {
+   "atrium.adapters.trtllm.connector": "",
+   "atrium.hostd.daemon": ""
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_GROW": {
+   "atrium.platform.unboost": "1"
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LATE": {
+   "atrium.platform.unboost": "0"
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LATE_ROOM_GIB": {
+   "atrium.platform.unboost": "16"
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LATE_S": {
+   "atrium.platform.unboost": "120,300"
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_LOCK": {
+   "atrium.platform.unboost": ""
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_RECHECKS": {
+   "atrium.platform.unboost": "2"
+  },
+  "TRTLLM_ATRIUM_HOST_UNBOOST_SETTLE_S": {
+   "atrium.platform.unboost": "5"
+  },
+  "TRTLLM_ATRIUM_HOST_UNIFIED": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.connector": "0"
+  },
+  "TRTLLM_ATRIUM_HOST_WIN_FRAC": {
+   "atrium.adapters.trtllm.connector": "0.25"
+  },
+  "TRTLLM_ATRIUM_KEEP_LOG_HANDLERS": {
+   "atrium.mover.nic": ""
+  },
+  "TRTLLM_ATRIUM_LAND_AGED_S": {
+   "atrium.adapters.trtllm.rank": "2.0"
+  },
+  "TRTLLM_ATRIUM_LAND_BACKFILL": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.landadmit": "0"
+  },
+  "TRTLLM_ATRIUM_LAND_BACKFILL_BOUND_S": {
+   "atrium.adapters.trtllm.landadmit": "6"
+  },
+  "TRTLLM_ATRIUM_LAND_BALANCE": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.landadmit": "0"
+  },
+  "TRTLLM_ATRIUM_LAND_HW": {
+   "atrium.adapters.trtllm.rank": "0.90"
+  },
+  "TRTLLM_ATRIUM_LAND_MARGIN": {
+   "atrium.adapters.trtllm.rank": "0.05"
+  },
+  "TRTLLM_ATRIUM_LAND_OWED_HORIZON": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.landadmit": "0"
+  },
+  "TRTLLM_ATRIUM_LAND_QUEUE_S": {
+   "atrium.adapters.trtllm.rank": "60"
+  },
+  "TRTLLM_ATRIUM_LAND_RECLAIMABLE": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.landadmit": "0"
+  },
+  "TRTLLM_ATRIUM_LAND_RECLAIM_OFFERED": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.landadmit": "0"
+  },
+  "TRTLLM_ATRIUM_LAND_RESERVE": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.landslots": null
+  },
+  "TRTLLM_ATRIUM_LAND_RESERVE_BURST_FA": {
+   "atrium.adapters.trtllm.landslots": "1"
+  },
+  "TRTLLM_ATRIUM_LAND_RESERVE_BURST_WIN": {
+   "atrium.adapters.trtllm.landslots": "4"
+  },
+  "TRTLLM_ATRIUM_LAND_RESERVE_GROUPS": {
+   "atrium.adapters.trtllm.landslots": "win"
+  },
+  "TRTLLM_ATRIUM_LAND_RESERVE_MAX_FRAC": {
+   "atrium.adapters.trtllm.landslots": "0.15"
+  },
+  "TRTLLM_ATRIUM_LAND_RESERVE_MIN_PAGES": {
+   "atrium.adapters.trtllm.landslots": "0"
+  },
+  "TRTLLM_ATRIUM_LAND_RESERVE_SLICE": {
+   "atrium.adapters.trtllm.landslots": "256"
+  },
+  "TRTLLM_ATRIUM_LAND_STREAMS": {
+   "atrium.adapters.trtllm.backend": "32"
+  },
+  "TRTLLM_ATRIUM_LAND_STREAM_PRIORITY": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.streams": "0"
+  },
+  "TRTLLM_ATRIUM_LAND_WALL_HORIZON": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.landadmit": "0"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_CHUNK": {
+   "atrium.adapters.trtllm.rankstate": "512"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_DIGEST": {
+   "atrium.adapters.trtllm.lockdigest": "1"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_IDLE_S": {
+   "atrium.adapters.trtllm.lockstep": "0.02"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_PAYLOAD_BYTES": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.lockstep": "0"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_POINT_BUDGET_ITEMS": {
+   "atrium.adapters.trtllm.lockstep": "256"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_POINT_BUDGET_MS": {
+   "atrium.adapters.trtllm.lockstep": "50"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_RELEASE_CALLS": {
+   "atrium.adapters.trtllm.lockstep": "4"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_RELEASE_PAGES": {
+   "atrium.adapters.trtllm.lockstep": "256"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_SLOW_MS": {
+   "atrium.adapters.trtllm.lockstep": "2"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_STUCK_S": {
+   "atrium.adapters.trtllm.lockstep": "30"
+  },
+  "TRTLLM_ATRIUM_LOCKSTEP_UNITS": {
+   "atrium.adapters.trtllm.lockstep": "2"
+  },
+  "TRTLLM_ATRIUM_LOG_S": {
+   "atrium.adapters.trtllm.connector": "30"
+  },
+  "TRTLLM_ATRIUM_NATIVE_DIR": {
+   "atrium.mover.native": null,
+   "atrium.mover.nicloop": null
+  },
+  "TRTLLM_ATRIUM_NIC": {
+   "atrium.adapters.trtllm.connector": "1"
+  },
+  "TRTLLM_ATRIUM_NIC_CONNECT_TIMEOUT_S": {
+   "atrium.mover.nic": "0"
+  },
+  "TRTLLM_ATRIUM_NIC_DEVICES": {
+   "atrium.platform.topology": ""
+  },
+  "TRTLLM_ATRIUM_NIC_GID_INDEX": {
+   "atrium.platform.topology": null
+  },
+  "TRTLLM_ATRIUM_NIC_NATIVE": {
+   "atrium.adapters.trtllm.backend": "0"
+  },
+  "TRTLLM_ATRIUM_NIC_RAILS": {
+   "atrium.adapters.trtllm.backend": "2"
+  },
+  "TRTLLM_ATRIUM_NIC_STRIPE_MIB": {
+   "atrium.adapters.trtllm.backend": "64"
+  },
+  "TRTLLM_ATRIUM_NIC_TLS": {
+   "atrium.mover.nic": "rc,cuda_copy,self",
+   "atrium.mover.nicloop": "rc,cuda_copy,self"
+  },
+  "TRTLLM_ATRIUM_NIC_WARM": {
+   "atrium.adapters.trtllm.rank": "1"
+  },
+  "TRTLLM_ATRIUM_NIXL_HOME": {
+   "atrium.mover.nicloop": "/opt/nvidia/nvda_nixl"
+  },
+  "TRTLLM_ATRIUM_NODE_GROUP_DIR": {
+   "atrium.adapters.trtllm.nodegroup": ""
+  },
+  "TRTLLM_ATRIUM_NODE_GROUP_TIMEOUT_S": {
+   "atrium.adapters.trtllm.nodegroup": "900"
+  },
+  "TRTLLM_ATRIUM_NODE_PROCS": {
+   "atrium.adapters.trtllm.nodegroup": "0"
+  },
+  "TRTLLM_ATRIUM_NODE_REPORT_S": {
+   "atrium.adapters.trtllm.connector": "60"
+  },
+  "TRTLLM_ATRIUM_OWNER_BOOT": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.stores": "0"
+  },
+  "TRTLLM_ATRIUM_OWN_STREAMS": {
+   "atrium.mover.streams": "0"
+  },
+  "TRTLLM_ATRIUM_PACER_NATIVE": {
+   "atrium.mover.pacer": "1"
+  },
+  "TRTLLM_ATRIUM_PACER_WAKE": {
+   "atrium.adapters.trtllm.rank": "1"
+  },
+  "TRTLLM_ATRIUM_PREFIX_CTX_PUSH": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.prefixstream": "0"
+  },
+  "TRTLLM_ATRIUM_PREFIX_RELEASE": {
+   "atrium.adapters.trtllm.caps": "off"
+  },
+  "TRTLLM_ATRIUM_PREFREE_READY": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.seam": "0"
+  },
+  "TRTLLM_ATRIUM_PREFREE_SLICE": {
+   "atrium.adapters.trtllm.backend": "256"
+  },
+  "TRTLLM_ATRIUM_READMIT_S": {
+   "atrium.adapters.trtllm.rank": "1.0"
+  },
+  "TRTLLM_ATRIUM_RECLAIM": {
+   "atrium.adapters.trtllm.connector": "1",
+   "atrium.hostd.arena": "1"
+  },
+  "TRTLLM_ATRIUM_RECLAIM_DROP_CACHES": {
+   "atrium.platform.hostmem": "1"
+  },
+  "TRTLLM_ATRIUM_RECLAIM_FLOOR": {
+   "atrium.platform.hostmem": "high"
+  },
+  "TRTLLM_ATRIUM_RECLAIM_RETRY_GIB": {
+   "atrium.platform.hostmem": "48"
+  },
+  "TRTLLM_ATRIUM_RECLAIM_SLOW_LOG_MAX": {
+   "atrium.adapters.trtllm.localreclaim": "2000"
+  },
+  "TRTLLM_ATRIUM_RECLAIM_SLOW_LOG_MS": {
+   "atrium.adapters.trtllm.localreclaim": "5"
+  },
+  "TRTLLM_ATRIUM_RECLAIM_SYNC_S": {
+   "atrium.platform.hostmem": "60"
+  },
+  "TRTLLM_ATRIUM_RELEASE_AT_LAST_USE": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.rank": "0"
+  },
+  "TRTLLM_ATRIUM_REWIND_TOKENS": {
+   "atrium.adapters.trtllm.connector": "1024"
+  },
+  "TRTLLM_ATRIUM_ROLE": {
+   "atrium.adapters.trtllm.connector": "",
+   "atrium.adapters.trtllm.settings": ""
+  },
+  "TRTLLM_ATRIUM_SERVICE": {
+   "atrium.adapters.trtllm.connector": "",
+   "atrium.hostd.daemon": "",
+   "atrium.platform.hostmem": ""
+  },
+  "TRTLLM_ATRIUM_SERVICE_TIMEOUT_S": {
+   "atrium.adapters.trtllm.rank": "60"
+  },
+  "TRTLLM_ATRIUM_SNAP_RESERVE": {
+   "atrium.adapters.trtllm.rank": "4"
+  },
+  "TRTLLM_ATRIUM_STAGE_BACKOFF_S": {
+   "atrium.adapters.trtllm.rank": "1"
+  },
+  "TRTLLM_ATRIUM_STAGE_GIB": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.rank": "0"
+  },
+  "TRTLLM_ATRIUM_STAGE_MB": {
+   "atrium.adapters.trtllm.gather": "512"
+  },
+  "TRTLLM_ATRIUM_STAGE_TTL_S": {
+   "atrium.adapters.trtllm.rank": "120"
+  },
+  "TRTLLM_ATRIUM_SWITCH_INTERVAL_US": {
+   "atrium.adapters.trtllm.connector": "0"
+  },
+  "TRTLLM_ATRIUM_TP_CTX": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.connector": "0"
+  },
+  "TRTLLM_ATRIUM_TP_CTX_EARLY_MAX": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.tpctx": "0"
+  },
+  "TRTLLM_ATRIUM_TP_CTX_PACE": {
+   "atrium.adapters.trtllm.tpctx": "1"
+  },
+  "TRTLLM_ATRIUM_TP_CTX_RELEASE_CALLS": {
+   "atrium.adapters.trtllm.tpctx": "64"
+  },
+  "TRTLLM_ATRIUM_TP_CTX_RELEASE_PAGES": {
+   "atrium.adapters.trtllm.tpctx": "4096"
+  },
+  "TRTLLM_ATRIUM_TP_CTX_UNITS": {
+   "atrium.adapters.trtllm.tpctx": "16"
+  },
+  "TRTLLM_ATRIUM_TP_CTX_WIN_CLAIM": {
+   "atrium.adapters.trtllm.caps": "0",
+   "atrium.adapters.trtllm.tpctx": "0"
+  },
+  "TRTLLM_ATRIUM_TP_CTX_WIN_CLAIM_S": {
+   "atrium.adapters.trtllm.tpctx": "0.5"
+  },
+  "TRTLLM_ATRIUM_TRACE": {
+   "atrium.adapters.trtllm.connector": "0"
+  },
+  "TRTLLM_ATRIUM_TRACE_KEYS": {
+   "atrium.adapters.trtllm.rank": "0"
+  }
+ },
+ "metrics": {
+  "schema": 7,
+  "stages": [
+   "arrive",
+   "lookup",
+   "place",
+   "load_start",
+   "landed",
+   "batched",
+   "first_chunk",
+   "prefill_done",
+   "handoff_start",
+   "handoff_done",
+   "gen_admit",
+   "first_token",
+   "decode_done",
+   "offload_done",
+   "released",
+   "gen_fetched",
+   "fetched",
+   "admit_sent",
+   "plan_recv",
+   "land_start",
+   "slots_ready",
+   "nic_done",
+   "ready",
+   "first_chunk_launched",
+   "prefill_launched",
+   "prefill_gpu_done",
+   "prefill_reported",
+   "lease_released",
+   "decode_reported",
+   "perf_arrival",
+   "perf_ctx_first_scheduled",
+   "perf_ctx_first_token",
+   "perf_ctx_kv_xfer_start",
+   "perf_gen_kv_xfer_start",
+   "perf_gen_kv_xfer_end",
+   "perf_first_token",
+   "perf_last_token"
+  ]
+ },
+ "profiles": {
+  "loader": true,
+  "workload_priors_in_profile": true
+ },
+ "schema": 1,
+ "service": {
+  "flags": [
+   "--address-file",
+   "--bind",
+   "--claim-timeout-s",
+   "--ctx-resident-gap-s",
+   "--ctx-resident-idle-s",
+   "--ctx-resident-tokens",
+   "--dedupe-max-per-rank",
+   "--dedupe-min-tokens",
+   "--dedupe-wait-s",
+   "--expect",
+   "--expect-timeout-s",
+   "--gc-freeze-s",
+   "--gc-mode",
+   "--gen",
+   "--gen-pool",
+   "--host-timeout-s",
+   "--instance-main",
+   "--lease-timeout-s",
+   "--log-s",
+   "--policy",
+   "--profile",
+   "--rank-timeout-s",
+   "--rewind-tokens",
+   "--set",
+   "--stats-detail",
+   "--stats-file",
+   "--tick-s",
+   "--token",
+   "--validate-export-epoch"
+  ],
+  "path": {
+   "c2c_in": 212000000000.0,
+   "c2c_out": 194000000000.0,
+   "fabric_host_read": 211000000000.0,
+   "fabric_host_write": 193000000000.0,
+   "gen_nvl_read_cap": 10000000000.0,
+   "gen_read_via_nic": false,
+   "graces_per_node": 2,
+   "host_read_via_nic": [
+    "gen"
+   ],
+   "host_write_via_nic": [],
+   "nic": 55000000000.0,
+   "nic_gpu_read": 43000000000.0,
+   "nics_per_node": 4,
+   "nvl_read": 815000000000.0,
+   "nvl_write": 770000000000.0,
+   "w_ctx_c2c": 0.05,
+   "w_ctx_nvl_out": 0.5,
+   "w_fabric_host": 1.0,
+   "w_gen_c2c": 0.1,
+   "w_gen_hbm": 0.1,
+   "w_gen_nvl_out": 12.0,
+   "w_nic": 1.0
+  },
+  "policy": {
+   "a_ms_per_ktok": 40.63,
+   "ablate": [],
+   "age_bins": [
+    0.0,
+    0.1,
+    0.11220184543019636,
+    0.12589254117941673,
+    0.14125375446227545,
+    0.15848931924611134,
+    0.1778279410038923,
+    0.19952623149688797,
+    0.22387211385683395,
+    0.251188643150958,
+    0.28183829312644537,
+    0.31622776601683794,
+    0.35481338923357547,
+    0.3981071705534972,
+    0.44668359215096315,
+    0.5011872336272722,
+    0.5623413251903491,
+    0.6309573444801932,
+    0.7079457843841379,
+    0.7943282347242815,
+    0.8912509381337456,
+    1.0,
+    1.1220184543019633,
+    1.2589254117941673,
+    1.4125375446227544,
+    1.5848931924611136,
+    1.7782794100389228,
+    1.9952623149688795,
+    2.2387211385683394,
+    2.51188643150958,
+    2.8183829312644537,
+    3.1622776601683795,
+    3.548133892335755,
+    3.9810717055349722,
+    4.466835921509632,
+    5.011872336272722,
+    5.623413251903491,
+    6.309573444801933,
+    7.079457843841379,
+    7.943282347242816,
+    8.912509381337454,
+    10.0,
+    11.220184543019636,
+    12.589254117941675,
+    14.12537544622754,
+    15.848931924611133,
+    17.78279410038923,
+    19.952623149688797,
+    22.3872113856834,
+    25.118864315095795,
+    28.183829312644534,
+    31.622776601683793,
+    35.48133892335755,
+    39.810717055349734,
+    44.6683592150963,
+    50.11872336272722,
+    56.23413251903491,
+    63.09573444801933,
+    70.79457843841381,
+    79.43282347242814,
+    89.12509381337455,
+    100.0,
+    112.2018454301963,
+    125.89254117941675,
+    141.2537544622754,
+    158.48931924611142,
+    177.82794100389228,
+    199.52623149688787,
+    223.872113856834,
+    251.18864315095797,
+    281.8382931264455,
+    316.22776601683796,
+    354.8133892335753,
+    398.1071705534973,
+    446.683592150963,
+    501.18723362727246,
+    562.341325190349,
+    630.957344480193,
+    707.945784384138,
+    794.3282347242813,
+    891.2509381337459,
+    1000.0,
+    1122.018454301963,
+    1258.9254117941675,
+    1412.537544622754,
+    1584.893192461114,
+    1778.2794100389228,
+    1995.2623149688789,
+    2238.72113856834,
+    2511.88643150958,
+    2818.382931264455,
+    3162.2776601683795,
+    3548.133892335753,
+    3981.0717055349733,
+    4466.835921509631,
+    5011.872336272725,
+    5623.413251903491,
+    6309.57344480193,
+    7079.457843841381,
+    7943.282347242814,
+    8912.509381337459,
+    10000.0,
+    11220.18454301963,
+    12589.254117941662,
+    14125.375446227554,
+    15848.93192461114,
+    17782.794100389227,
+    19952.62314968879,
+    22387.21138568338,
+    25118.864315095823,
+    28183.82931264455,
+    31622.776601683792,
+    35481.33892335753,
+    39810.71705534969,
+    44668.359215096345,
+    50118.72336272725,
+    56234.13251903491,
+    63095.7344480193,
+    70794.57843841374,
+    79432.82347242821,
+    89125.0938133746,
+    100000.0
+   ],
+   "b_ms_per_gpair": 313.4,
+   "cap_lead_s": null,
+   "cap_return_p": null,
+   "cap_seen_frac": null,
+   "cold_frac": 0.1,
+   "copies": false,
+   "copies_at": [
+    "ctx",
+    "gen",
+    "host"
+   ],
+   "ctx_finish_spill": false,
+   "ctx_hold": false,
+   "ctx_pool": false,
+   "ctx_pool_cap": 0.0,
+   "ctx_pool_reserve": 0.05,
+   "ctx_pool_room": false,
+   "ctx_private_copies": false,
+   "ctx_private_host": false,
+   "ctx_resident": false,
+   "ctx_spill_max_age_s": 30.0,
+   "ctx_spill_max_tries": 3,
+   "ctx_spill_retry": false,
+   "ctx_watermarks": [],
+   "dead_factor": null,
+   "dedupe": false,
+   "dedupe_reach": "own",
+   "demote_targets": {
+    "ctx": [
+     "host"
+    ],
+    "gen": [
+     "host_same_node"
+    ],
+    "none": [
+     "host"
+    ]
+   },
+   "evict_global": false,
+   "evict_hint": [],
+   "flip_anywhere": false,
+   "flip_at_finish": false,
+   "flip_leased": false,
+   "flip_targets": [],
+   "floor": null,
+   "fork_gap_median_s": null,
+   "fork_gap_p90_s": null,
+   "fork_min_blocks": 8,
+   "fork_prior": [],
+   "fork_prior_weight": null,
+   "fork_snapshots": false,
+   "gen_demote_targets": [],
+   "gen_finish": "spill",
+   "gen_land_deadline_s": 60.0,
+   "gen_offer": 0.0,
+   "gen_reads_rest_only": false,
+   "gen_rest_reserve": 0.0,
+   "gen_watermarks": [],
+   "green": "watermark",
+   "handoff_main": "gen",
+   "hot_window_s": null,
+   "idle_margin_s": null,
+   "kind": "value",
+   "ladder": false,
+   "lease_timeout_s": null,
+   "load_moving_source": false,
+   "lost_main_handover": false,
+   "max_context_tokens": 262144,
+   "max_idle_s": null,
+   "max_moves_per_call": 256,
+   "move_deadline_s": 0.0,
+   "move_leased": false,
+   "move_stale_s": 120.0,
+   "oracle_level": "full",
+   "planned_apart": false,
+   "predict_census_k": 64,
+   "predict_census_s": 10.0,
+   "predict_gamma": 1.0,
+   "predict_interactions": false,
+   "predict_label_s": 900.0,
+   "predict_min_resolved": 500,
+   "reclaim_order": "value",
+   "reuse_min_samples": 200,
+   "reuse_model": "survival",
+   "reuse_quantile": 0.99,
+   "strict_room": false,
+   "superseded_weight": null,
+   "victim_batch": 8,
+   "victim_sample": 0,
+   "victim_scan": 32,
+   "watermarks": {
+    "ctx": [
+     0.1,
+     0.15
+    ],
+    "gen": [
+     0.06,
+     0.1
+    ],
+    "none": [
+     0.02,
+     0.04
+    ]
+   }
+  }
+ },
+ "switches": [
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_STAGE_GIB",
+   "needs": "a context server whose request's GPU is known, or predicted by the engine, at enqueue"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_RELEASE_AT_LAST_USE",
+   "needs": "a context server whose pool thread may change its pages"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_CTX_DEMAND_S",
+   "needs": "a context server"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_HOST_UNIFIED",
+   "needs": "whole KV heads on each rank"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_PREFREE_READY",
+   "needs": "a context server whose KV cache manager counts its ready free slots"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_STREAM_PRIORITY",
+   "needs": "a context server"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_RESERVE",
+   "needs": "a context server whose pool thread may change its pages"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_OWNER_BOOT",
+   "needs": "nothing"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_OWED_HORIZON",
+   "needs": "a context server"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_TP_CTX",
+   "needs": "an attention-TP context server (its members join the pool as one instance; off: atrium stays off there)"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_TP_CTX_WIN_CLAIM",
+   "needs": "an attention-TP context server"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_TP_CTX_EARLY_MAX",
+   "needs": "an attention-TP context server"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_EXPORT_EPOCH",
+   "needs": "a server whose ranks are not members of an attention-TP instance"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_PREFIX_RELEASE",
+   "needs": "a context server whose engine streams prefixes (TRTLLM_PREFIX_STREAM=1), not an attention-TP member"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_PREFIX_CTX_PUSH",
+   "needs": "a context server whose engine streams prefixes and tells the pool each release (on_prefix_released), not an attention-TP member"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_GEN_LANDING",
+   "needs": "a generation server whose engine waits for a lander at admission (TRTLLM_PREFIX_STREAM=1), with whole KV heads on each rank"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_GEN_LAND_ETA_Q",
+   "needs": "a generation server whose engine waits for a lander at admission (TRTLLM_PREFIX_STREAM=1), with whole KV heads on each rank"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_BALANCE",
+   "needs": "a context server whose ranks schedule their own requests (not an attention-TP instance)"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_BACKFILL",
+   "needs": "a context server whose pool thread may change its pages (its reservation is each rank's own)"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_RECLAIMABLE",
+   "needs": "a context server whose pool thread may change its pages"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LOCKSTEP_PAYLOAD_BYTES",
+   "needs": "a member of an attention-TP instance (its lockstep channel)"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_RECLAIM_OFFERED",
+   "needs": "a context server whose pool thread may change its pages"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_LAND_WALL_HORIZON",
+   "needs": "a context server"
+  },
+  {
+   "engine": "trtllm",
+   "name": "TRTLLM_ATRIUM_HOSTD_SHARED",
+   "needs": "whole KV heads on each rank"
+  }
+ ]
+}

@@ -14,6 +14,7 @@
 
 import asyncio
 import math
+import os
 import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -65,6 +66,46 @@ PLACEMENT_EARLY_RELEASE_TTL_S = 600.0
 PLACEMENT_EARLY_RELEASE_MAX = 16384
 # Held placement: log the placement counters every this many placements.
 PLACEMENT_STATS_INTERVAL = 500
+
+# ``TRTLLM_GEN_ROUTER_KV_BALANCE=1`` (default off; frontend only, no numerics): with ``max_inflight_per_server`` set,
+# a generation placement goes to the server below the cap with the fewest in-flight KV tokens (each request weighs its
+# context's prompt tokens, ``disaggregated_params.ctx_usage.prompt_tokens``), then the fewest requests, then the one
+# whose oldest in-flight request started last. Shared-EP (EP32) generation groups step in lockstep, so the group with
+# the most KV sets every group's attention time; placing by KV whenever two or more groups have room evens it out.
+# Unset: today's ranking (requests first).
+GEN_KV_BALANCE = os.environ.get("TRTLLM_GEN_ROUTER_KV_BALANCE",
+                                "").strip() == "1"
+
+
+def _env_positive_float(name: str) -> Optional[float]:
+    try:
+        value = float(os.environ.get(name, "").strip() or 0)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+# ``TRTLLM_GEN_ROUTER_KV_FIT=<age_s>`` (default off; frontend only, scheduling only, no numerics): with
+# ``max_inflight_per_server`` set, when a generation server has room and two or more requests are held, the server takes
+# the held request whose context prompt tokens bring its in-flight tokens closest to the domain mean (mean in-flight
+# tokens per server plus the mean held request), instead of the oldest. A request held ``age_s`` or longer is placed
+# first, oldest first, so no request waits much past ``age_s`` for being a poor fit. Lockstep EP32 groups step at the
+# speed of the group with the most KV, so filling freed slots to even out KV shortens the shared step.
+GEN_KV_FIT_AGE_S = _env_positive_float("TRTLLM_GEN_ROUTER_KV_FIT")
+
+
+def _ctx_prompt_tokens(request) -> int:
+    """A generation request's KV weight: its context's prompt tokens, 0 when unknown."""
+    params = getattr(request, "disaggregated_params", None)
+    usage = getattr(params, "ctx_usage", None) if params is not None else None
+    tokens = getattr(usage, "prompt_tokens",
+                     None) if usage is not None else None
+    if tokens is None and isinstance(usage, dict):
+        tokens = usage.get("prompt_tokens")
+    try:
+        return max(int(tokens or 0), 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 class HeldPlacementCancelled(ValueError):
@@ -363,6 +404,9 @@ class LoadBalancingMixin:
 
 class Router(ABC):
 
+    # Whether note_ctx_placement feeds a cross-worker KV L1 index.
+    kv_l1_hints = False
+
     def __init__(
             self,
             server_role: ServerRole,
@@ -516,6 +560,15 @@ class Router(ABC):
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         """Select server by request and return some intermediate information"""
+
+    async def note_ctx_placement(self, key: int, server: str,
+                                 rank: Optional[int]) -> None:
+        """A context response from ``server`` names its attention-DP ``rank``.
+
+        ``key`` is the id the request was routed with. Only routers that keep a
+        cross-worker prefix index (``KvL1HintLoadBalancingRouter``) use it.
+        """
+        del key, server, rank
 
     @abstractmethod
     async def finish_request(self,
@@ -794,6 +847,11 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
     falls back to the least-loaded server. Without the cap, placement is
     immediate.
 
+    With ``hold_rank_tokens`` (and ``use_tokens``), a held placement goes to
+    the server with the fewest outstanding prompt tokens, then the one whose
+    oldest in-flight request started last, then the fewest requests, so a
+    server still prefilling a giant prompt is skipped while others have room.
+
     The held path never awaits while it changes routing state, so it does not
     take ``self._lock``: each of its state changes is atomic with respect to
     the event loop.
@@ -807,6 +865,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                  use_tokens: bool = False,
                  max_inflight_per_server: Optional[int] = None,
                  hold_timeout_s: float = PLACEMENT_HOLD_TIMEOUT_DEFAULT_S,
+                 hold_rank_tokens: bool = False,
                  **kwargs):
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
@@ -826,6 +885,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                 f"hold_timeout_s must be positive, got {hold_timeout_s}")
         self._max_inflight_per_server = max_inflight_per_server
         self._hold_timeout_s = hold_timeout_s
+        self._hold_rank_tokens = bool(hold_rank_tokens) and use_tokens
         # Held requests in arrival order, keyed like _req_routing_table.
         self._held: OrderedDict[int, _HeldPlacement] = OrderedDict()
         # Token weight and start time of each placement made under the cap.
@@ -836,6 +896,26 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         self._hold_placements = 0
         self._hold_held_placements = 0
         self._hold_wait_lat = None
+        # TRTLLM_GEN_ROUTER_KV_BALANCE: generation placements under the cap rank servers by in-flight KV tokens.
+        self._kv_balance = (GEN_KV_BALANCE
+                            and max_inflight_per_server is not None
+                            and server_role == ServerRole.GENERATION)
+        if self._kv_balance:
+            logger.info(
+                f"LoadBalancingRouter[{server_role}]: KV-balanced placement "
+                "(TRTLLM_GEN_ROUTER_KV_BALANCE=1: fewest in-flight context tokens among servers below the cap)"
+            )
+        # TRTLLM_GEN_ROUTER_KV_FIT: a freed generation server takes the held request that best evens out in-flight KV.
+        self._kv_fit_age_s = (
+            GEN_KV_FIT_AGE_S if max_inflight_per_server is not None
+            and server_role == ServerRole.GENERATION else None)
+        self._kv_fit_picks = 0
+        if self._kv_fit_age_s is not None:
+            logger.info(
+                f"LoadBalancingRouter[{server_role}]: KV-fit held placement "
+                f"(TRTLLM_GEN_ROUTER_KV_FIT={self._kv_fit_age_s}: a freed server takes the held request "
+                "closest to the mean in-flight tokens; held >= age_s goes first, oldest first)"
+            )
         if max_inflight_per_server is not None:
             from tensorrt_llm.serve.responses_utils import PeriodicLatencyLogger
             self._hold_wait_lat = PeriodicLatencyLogger(
@@ -843,7 +923,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             logger.info(
                 f"LoadBalancingRouter[{server_role}]: holding requests while "
                 f"every server has >= {max_inflight_per_server} in flight "
-                f"(hold_timeout_s={hold_timeout_s})")
+                f"(hold_timeout_s={hold_timeout_s}, "
+                f"hold_rank_tokens={self._hold_rank_tokens})")
 
     @property
     def placement_hold_timeout_s(self) -> Optional[float]:
@@ -886,12 +967,27 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             if server is not None and started < oldest_start.get(
                     server, math.inf):
                 oldest_start[server] = started
-        ranks = {
-            server:
-            (self._server_state[server]._num_active_requests,
-             -oldest_start.get(server, math.inf), self._get_server_load(server))
-            for server in eligible
-        }
+        if self._kv_balance:
+            ranks = {
+                server: (self._server_state[server]._num_active_tokens,
+                         self._server_state[server]._num_active_requests,
+                         -oldest_start.get(server, math.inf))
+                for server in eligible
+            }
+        elif self._hold_rank_tokens:
+            ranks = {
+                server: (self._get_server_load(server),
+                         -oldest_start.get(server, math.inf),
+                         self._server_state[server]._num_active_requests)
+                for server in eligible
+            }
+        else:
+            ranks = {
+                server: (self._server_state[server]._num_active_requests,
+                         -oldest_start.get(server, math.inf),
+                         self._get_server_load(server))
+                for server in eligible
+            }
         best = min(ranks.values())
         tied = [server for server in eligible if ranks[server] == best]
         server = tied[self._rr_counter % len(tied)]
@@ -919,8 +1015,51 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             self._dispatch_held()
         return True
 
+    def _dispatch_held_kv_fit(self) -> None:
+        """Dispatch the held requests under TRTLLM_GEN_ROUTER_KV_FIT.
+
+        While two or more requests are held, fill a free server with the held request that brings its in-flight
+        tokens closest to the domain mean; requests held for age_s or longer go first.
+        """
+        now = time.monotonic()
+        while len(self._held) >= 2:
+            live = [(key, waiter) for key, waiter in self._held.items()
+                    if not waiter.future.done()]
+            if len(live) < 2:
+                return
+            key, waiter = live[0]
+            if now - waiter.enqueued_at >= self._kv_fit_age_s:
+                server = self._hold_pick_server(waiter.exclude_server)
+            else:
+                server = self._hold_pick_server(None)
+                if server is None:
+                    return
+                states = [
+                    self._server_state[s] for s in self._servers
+                    if s in self._server_state
+                ]
+                target = (sum(state._num_active_tokens
+                              for state in states) / max(len(states), 1) +
+                          sum(w.num_tokens for _, w in live) / len(live))
+                current = self._server_state[server]._num_active_tokens
+                fits = [(k, w) for k, w in live if w.exclude_server != server]
+                if not fits:
+                    return
+                key, waiter = min(fits,
+                                  key=lambda kw:
+                                  (abs(current + kw[1].num_tokens - target), kw[
+                                      1].enqueued_at))
+            if server is None:
+                return
+            del self._held[key]
+            self._hold_commit(server, key, waiter.num_tokens)
+            self._kv_fit_picks += 1
+            waiter.future.set_result(server)
+
     def _dispatch_held(self) -> None:
         """Place held requests, oldest first, while servers have room."""
+        if self._kv_fit_age_s is not None:
+            self._dispatch_held_kv_fit()
         for key, waiter in list(self._held.items()):
             if waiter.future.done():
                 del self._held[key]
@@ -990,6 +1129,7 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                         f"below_cap={below_cap} "
                         f"held={self._hold_held_placements} "
                         f"timeout_fallbacks={self._hold_fallbacks} "
+                        f"kv_fit_picks={self._kv_fit_picks} "
                         f"held_now={len(self._held)} in_flight={in_flight}")
 
     def _place_after_hold_timeout(self, key: int,
@@ -1033,8 +1173,10 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
         if self._max_inflight_per_server is not None:
-            num_tokens = (get_request_num_tokens(request)
-                          if self._use_tokens else 0)
+            num_tokens = (
+                _ctx_prompt_tokens(request)
+                if self._kv_balance or self._kv_fit_age_s is not None else
+                get_request_num_tokens(request) if self._use_tokens else 0)
             server = await self._place_with_hold(id(request), exclude_server,
                                                  num_tokens)
             return server, {"server_info": self._server_info.get(server, {})}
@@ -1068,6 +1210,8 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
         """Return the request's load weight for coordinator-side placement."""
         return {
             "num_tokens":
+            _ctx_prompt_tokens(request)
+            if self._kv_balance or self._kv_fit_age_s is not None else
             get_request_num_tokens(request) if self._use_tokens else 0,
         }
 
@@ -1122,6 +1266,110 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             num_tokens = self._coord_request_tokens.pop(req_id, 0)
             if server is not None and server in self._server_state:
                 await self._server_state[server].decrement_load_by(num_tokens)
+
+
+class KvL1HintLoadBalancingRouter(LoadBalancingRouter):
+    """Load-balancing placement plus a cross-worker donor hint per request.
+
+    Router type ``load_balancing_kv_l1`` (context router only; the context
+    workers run TRTLLM_KV_L1_GLOBAL=1). Placement is exactly
+    ``LoadBalancingRouter``'s; for each placed request the router also names
+    the rank of another context worker that holds the longest cached prefix
+    (``kv_l1_index.KvL1Hinter``), returned in the route info as
+    ``kv_l1_hint``. The disaggregated service attaches it to the context
+    request and reports the rank its response names
+    (``note_ctx_placement``), which feeds the index.
+
+    Router ``args`` (besides ``LoadBalancingRouter``'s): kv_l1_capacity_tokens
+    (cached prefix tokens assumed per context rank, default 1.5M),
+    kv_l1_min_tokens (minimum gain over the chosen worker's own prefix,
+    default 2048), kv_l1_tokens_per_block (32), kv_l1_block_bytes (128),
+    kv_l1_bytes_per_token (4.0), kv_l1_pending (65536), kv_l1_report_s (30).
+    """
+
+    # Read by CoordinatorDelegatingRouter: this router's index wants the
+    # context ranks the fleet's responses report (/kv_l1_note).
+    kv_l1_hints = True
+
+    def __init__(self,
+                 server_role: ServerRole,
+                 servers: List[str] = None,
+                 metadata_server_cfg: MetadataServerConfig = None,
+                 metadata_server: JsonDictionary = None,
+                 kv_l1_capacity_tokens: int = 1_500_000,
+                 kv_l1_min_tokens: int = 2048,
+                 kv_l1_tokens_per_block: int = 32,
+                 kv_l1_block_bytes: int = 128,
+                 kv_l1_bytes_per_token: float = 4.0,
+                 kv_l1_pending: int = 65536,
+                 kv_l1_report_s: float = 30.0,
+                 **kwargs):
+        super().__init__(server_role, servers, metadata_server_cfg,
+                         metadata_server, **kwargs)
+        from tensorrt_llm.serve.kv_l1_index import KvL1Hinter
+        self._kv_l1 = KvL1Hinter(capacity_tokens=kv_l1_capacity_tokens,
+                                 min_tokens=kv_l1_min_tokens,
+                                 tokens_per_block=kv_l1_tokens_per_block,
+                                 block_bytes=kv_l1_block_bytes,
+                                 bytes_per_token=kv_l1_bytes_per_token,
+                                 pending=kv_l1_pending,
+                                 report_s=kv_l1_report_s)
+        logger.info(f"KvL1HintLoadBalancingRouter[{server_role}]: "
+                    f"{self._kv_l1.describe()}")
+
+    async def _prepare_server(self, server: str):
+        await super()._prepare_server(server)
+        endpoints = self._server_info.get(server, {}).get("kv_l1_endpoints")
+        self._kv_l1.set_endpoints(server, endpoints)
+        if not endpoints and server in self._prepared_ready_servers:
+            logger.info(f"KvL1HintLoadBalancingRouter: {server} publishes no "
+                        "kv_l1_endpoints; it is never a donor")
+
+    def _on_servers_updated(self, old_servers, new_servers):
+        super()._on_servers_updated(old_servers, new_servers)
+        for server in set(old_servers) - set(new_servers):
+            self._kv_l1.drop_worker(server)
+
+    def routing_key(self, request: OpenAIRequest) -> dict:
+        key = super().routing_key(request)
+        key["kv_l1"] = self._kv_l1.to_key(self._kv_l1.blocks(request))
+        return key
+
+    def _with_hint(self, info: dict, key: int, server: str, blocks) -> dict:
+        try:
+            hint = self._kv_l1.hint(key, server, blocks)
+        except Exception as e:  # noqa: BLE001 - a hint is only an optimization
+            logger.warning(f"KvL1HintLoadBalancingRouter: no hint: {e}")
+            hint = None
+        return info if hint is None else {**info, "kv_l1_hint": hint}
+
+    async def get_next_server(self,
+                              request: OpenAIRequest,
+                              exclude_server: Optional[str] = None,
+                              req_id: Optional[int] = None) -> tuple[str, dict]:
+        server, info = await super().get_next_server(request, exclude_server,
+                                                     req_id)
+        try:
+            # Hashing a long prompt is CPU work: keep it off the event loop.
+            blocks = await asyncio.to_thread(self._kv_l1.blocks, request)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"KvL1HintLoadBalancingRouter: no hint: {e}")
+            return server, info
+        key = id(request) if req_id is None else req_id
+        return server, self._with_hint(info, key, server, blocks)
+
+    async def get_next_server_by_key(self,
+                                     routing_key,
+                                     exclude_server=None,
+                                     req_id=None):
+        server, info, req_id = await super().get_next_server_by_key(
+            routing_key, exclude_server=exclude_server, req_id=req_id)
+        blocks = self._kv_l1.from_key((routing_key or {}).get("kv_l1"))
+        return server, self._with_hint(info, req_id, server, blocks), req_id
+
+    async def note_ctx_placement(self, key: int, server: str,
+                                 rank: Optional[int]) -> None:
+        self._kv_l1.note(key, server, rank)
 
 
 class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
@@ -1830,9 +2078,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         return self._server_content_load.get(server, 0)
 
     def _get_server_load(self, server: str) -> int:
-        """Use content weight so ``_select_least_loaded`` balances by
-        estimated tokens rather than request count.
-        """
+        """Use content weight so ``_select_least_loaded`` balances by estimated tokens rather than request count."""
         return self._get_content_load(server)
 
     def _on_servers_updated(self, old_servers, new_servers):
@@ -2486,6 +2732,11 @@ class CoordinatorDelegatingRouter(Router):
             maxsize=COORDINATOR_FINISH_QUEUE_SIZE)
         self._finish_workers: set[asyncio.Task] = set()
         self._dropped_finishes = 0
+        # Context ranks reported to the coordinator's KV L1 index
+        # (note_ctx_placement), and how many were dropped.
+        self._kv_l1_note_tasks: set[asyncio.Task] = set()
+        self._kv_l1_notes_in_flight = 0
+        self._kv_l1_notes_dropped = 0
         # Coordinator HTTP-client API latency (includes network round-trip to the
         # coordinator + its in-process handler). Compare against the owner-side
         # [coord_api] to isolate the fleet /select|/finish HTTP overhead.
@@ -2638,6 +2889,48 @@ class CoordinatorDelegatingRouter(Router):
         del session
         self._enqueue_finish(self._request_id(request, req_id), success)
 
+    async def note_ctx_placement(self, key: int, server: str,
+                                 rank: Optional[int]) -> None:
+        """Forward a context response's rank to the coordinator's index.
+
+        Fire-and-forget (``/kv_l1_note``), only for a router that keeps one;
+        at most COORDINATOR_FINISH_WORKERS notes are in flight, more are
+        dropped (the index misses a placement, nothing else).
+        """
+        if not getattr(self._local, "kv_l1_hints", False) or key is None:
+            return
+        if self._kv_l1_notes_in_flight >= COORDINATOR_FINISH_WORKERS:
+            self._kv_l1_notes_dropped += 1
+            return
+        self._kv_l1_notes_in_flight += 1
+        task = asyncio.create_task(
+            self._post_kv_l1_note({
+                "role": self._role,
+                "req_id": key,
+                "server": server,
+                "rank": rank
+            }))
+        self._kv_l1_note_tasks.add(task)
+        task.add_done_callback(self._kv_l1_note_tasks.discard)
+
+    async def _post_kv_l1_note(self, payload: dict) -> None:
+        try:
+            async with self.session.post(
+                    f"{self._coordinator_url}/kv_l1_note",
+                    data=msgpack.packb(payload, use_bin_type=True),
+                    headers=_MSGPACK_HEADERS,
+                    timeout=min(self._request_timeout_s,
+                                COORDINATOR_FINISH_TIMEOUT_S)) as resp:
+                await resp.read()
+        except Exception as e:  # noqa: BLE001 - the index misses one placement
+            self._kv_l1_notes_dropped += 1
+            if self._kv_l1_notes_dropped in (1, 10, 100, 1000):
+                logger.warning(
+                    f"CoordinatorDelegatingRouter kv_l1_note failed: {e} "
+                    f"({self._kv_l1_notes_dropped} dropped)")
+        finally:
+            self._kv_l1_notes_in_flight -= 1
+
     def _enqueue_finish(self, req_id: int, success: bool) -> None:
         self._ensure_finish_workers()
         try:
@@ -2735,6 +3028,9 @@ class CoordinatorDelegatingRouter(Router):
                 task.cancel()
             await asyncio.gather(*self._finish_workers, return_exceptions=True)
             self._finish_workers.clear()
+        for task in list(self._kv_l1_note_tasks):
+            task.cancel()
+        await asyncio.gather(*self._kv_l1_note_tasks, return_exceptions=True)
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -2755,6 +3051,7 @@ def create_router(
         router_type (str): Type of router to create. Supported values:
             - "round_robin": Creates a RoundRobinRouter (default)
             - "load_balancing": Creates a LoadBalancingRouter, which balances requests or tokens across instances
+            - "load_balancing_kv_l1": LoadBalancingRouter placement plus cross-worker KV L1 donor hints (context)
             - "kv_cache_aware": Creates a KvCacheAwareRouter, which balances requests across instances additionally based on KV cache hits
         servers: List of server URLs
 
@@ -2767,6 +3064,7 @@ def create_router(
     router_map = {
         "round_robin": RoundRobinRouter,
         "load_balancing": LoadBalancingRouter,
+        "load_balancing_kv_l1": KvL1HintLoadBalancingRouter,
         "kv_cache_aware": KvCacheAwareRouter,
         "conversation": ConversationRouter,
     }

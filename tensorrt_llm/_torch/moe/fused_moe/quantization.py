@@ -3740,8 +3740,20 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 module, shared[expert_idx])
 
     def process_weights_after_loading(self, module: torch.nn.Module):
+        # Only CuteDslFusedMoE's SM100/103 SwiGLU epilogue takes the up alpha.
+        # EPLB's shared expert copies carry one alpha, so they keep the max.
+        self.supports_split_gate_up_weight_scale_2 = (
+            getattr(module, 'takes_up_alpha', False)
+            and module.activation_type == ActivationType.Swiglu
+            and get_sm_version() != 107
+            and not hasattr(module, 'tmp_shared_weight_scale_2'))
+        if isinstance(getattr(module, 'fc31_up_alpha', None), nn.Parameter):
+            del module.fc31_up_alpha  # a weight reload derives it again
         # First let Cutlass parent do cat + pad + block_scale_interleave
         super().process_weights_after_loading(module)
+        if self.supports_split_gate_up_weight_scale_2:
+            module.fc31_up_alpha = nn.Parameter(module.fc31_up_alpha,
+                                                requires_grad=False)
 
         # Only interleave for gated activations (SwiGLU) where the fused
         # gather+GEMM+SwiGLU kernel expects interleaved gate/up weights.
