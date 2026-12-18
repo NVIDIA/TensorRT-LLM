@@ -1540,7 +1540,7 @@ class DeepseekV41Attention(nn.Module):
         return (
             self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX)
             and not self._fuse_index_q
-            and not self.mapping.enable_attention_dp  # Keep O-B tuning collectives matched.
+            and not self.mapping.enable_attention_dp
             and is_blackwell_datacenter()
             and not self.rotary_emb.is_neox
             and self.index_head_dim == 128
@@ -1683,7 +1683,7 @@ class DeepseekV41Attention(nn.Module):
             streamk_mhc is not None
             and out is None
             and self.mapping.tp_size == 1
-            and not self.mapping.enable_attention_dp
+            and not self.mapping.enable_attention_dp  # Keep O-B tuning collectives matched.
             and not linear.reduce_output
             and linear.quant_method.uses_mxfp8_backend_autotune
             and "cutedsl_sm103_ob"
