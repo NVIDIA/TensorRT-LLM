@@ -73,10 +73,9 @@ public:
     static constexpr std::chrono::milliseconds kStopTimeout{5000};
 
     //! Start the transport on device `deviceId`. Returns nullptr, after a WARNING that tells why, when it cannot run.
-    //! The agent then works as without direct peer copy. `kernelKind` replaces the SM kernel that the compute
-    //! capability selects; the tests use it to run both kernels on one device.
-    [[nodiscard]] static std::unique_ptr<DirectPeerCopy> create(DirectPeerCopyConfig const& config,
-        std::string agentName, int deviceId, std::optional<CopyKernelKind> kernelKind = std::nullopt);
+    //! The agent then works as without direct peer copy.
+    [[nodiscard]] static std::unique_ptr<DirectPeerCopy> create(
+        DirectPeerCopyConfig const& config, std::string agentName, int deviceId);
 
     //! Calls stop(). When stop() cannot prove that the copies are complete, the mappings, the streams and the context
     //! stay for the rest of the process: a copy can still use them.

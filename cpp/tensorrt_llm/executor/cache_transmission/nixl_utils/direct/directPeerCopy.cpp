@@ -268,7 +268,7 @@ private:
 } // namespace
 
 std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
-    DirectPeerCopyConfig const& config, std::string agentName, int deviceId, std::optional<CopyKernelKind> kernelKind)
+    DirectPeerCopyConfig const& config, std::string agentName, int deviceId)
 {
     if (!config.enable)
     {
@@ -304,7 +304,7 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     result = result == CUDA_SUCCESS ? createPlanPool(device, &planPool) : result;
     CopyKernel kernel;
     // Here and not at the first launch: the lookup can load the module, which a graph capture refuses.
-    std::string const kernelError = result == CUDA_SUCCESS ? getCopyKernel(device, kernelKind, &kernel) : std::string{};
+    std::string const kernelError = result == CUDA_SUCCESS ? getCopyKernel(device, &kernel) : std::string{};
     if (result == CUDA_SUCCESS && kernelError.empty())
     {
         char const* const methods[] = {"auto", "copy_engine", "sm_kernel"};
