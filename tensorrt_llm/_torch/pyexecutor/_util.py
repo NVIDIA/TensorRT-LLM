@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import math
 import os
+import sys
 import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
@@ -6639,12 +6640,21 @@ def create_py_executor_resources(
         # Transfer options the model opts into; both sides must apply them before
         # the transceiver exports its pools and creates its transfer agent.
         from ..disaggregation.native import fabric_writer
-        from ..disaggregation.native import transfer as native_transfer
         from ..disaggregation.nixl import bounce_knobs
         transfer_hooks = runtime_hooks_of(model_engine.model)
         fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
-        native_transfer.set_model_send_slice_deadline(
-            transfer_hooks.kv_send_slice_deadline_s)
+        # The native transfer module needs the NIXL bindings, so it is imported
+        # only for a model that sets the deadline. Without one, a module an
+        # earlier executor in this process loaded is reset.
+        if transfer_hooks.kv_send_slice_deadline_s is not None:
+            from ..disaggregation.native import transfer as native_transfer
+            native_transfer.set_model_send_slice_deadline(
+                transfer_hooks.kv_send_slice_deadline_s)
+        else:
+            native_transfer = sys.modules.get(
+                "tensorrt_llm._torch.disaggregation.native.transfer")
+            if native_transfer is not None:
+                native_transfer.set_model_send_slice_deadline(None)
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
     # Disaggregated serving's KV transfer buffers are allocated in C++ with
