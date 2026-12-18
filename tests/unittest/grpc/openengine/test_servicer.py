@@ -106,7 +106,7 @@ class _FakeLlm:
     _executor: SimpleNamespace
     input_processor: SimpleNamespace
     llm_id: str
-    _check_health: Callable[[], bool]
+    check_health: Callable[[], bool]
     get_stats: "_GetStats"
 
     def __init__(self, results: list[Any]) -> None:
@@ -114,6 +114,7 @@ class _FakeLlm:
         self.tokenizer = _FakeTokenizer()
         self.result_handle = _FakeResultHandle(results)
         self.generate_kwargs = None
+        self.engine_dead = False
 
     def generate_async(self, **kwargs: Any) -> _FakeResultHandle:
         self.generate_kwargs = kwargs

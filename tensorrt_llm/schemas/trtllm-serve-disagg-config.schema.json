@@ -3959,7 +3959,22 @@
               "gemma4",
               "kimi_k2",
               "kimi_k25",
-              "k-exaone"
+              "k-exaone",
+              "beam_harmony_text",
+              "deepseek_v4",
+              "deepseek_v41",
+              "glm",
+              "glm45",
+              "glm47",
+              "glm_moe_dsa",
+              "inkling",
+              "kimi_k3",
+              "kimi_k31",
+              "minimax_m3",
+              "mistral_large_4",
+              "musespark",
+              "nemotron-v3",
+              "qwen4"
             ]
           },
           "title": "Reasoning Parser"
@@ -4024,6 +4039,33 @@
           "allOf": [
             {
               "if": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "active_kv_ttl_s"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "active_kv_inflight_weight"
+                    ]
+                  }
+                ]
+              },
+              "then": {
+                "properties": {
+                  "type": {
+                    "pattern": "^[cC][oO][nN][vV][eE][rR][sS][aA][tT][iI][oO][nN]$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            },
+            {
+              "if": {
                 "properties": {
                   "max_queue_wait_s": {
                     "type": "number"
@@ -4079,6 +4121,19 @@
             }
           ],
           "properties": {
+            "active_kv_inflight_weight": {
+              "default": 0.5,
+              "description": "Weight of normalized in-flight requests in the active KV score.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "active_kv_ttl_s": {
+              "default": 0,
+              "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "args": false,
             "max_queue_wait_s": {
               "description": "Pooled generation dispatch: seconds after which a waiting request goes first (needs max_requests_per_server).",
               "exclusiveMinimum": 0,
@@ -13653,7 +13708,22 @@
           "gemma4",
           "kimi_k2",
           "kimi_k25",
-          "k-exaone"
+          "k-exaone",
+          "beam_harmony_text",
+          "deepseek_v4",
+          "deepseek_v41",
+          "glm",
+          "glm45",
+          "glm47",
+          "glm_moe_dsa",
+          "inkling",
+          "kimi_k3",
+          "kimi_k31",
+          "minimax_m3",
+          "mistral_large_4",
+          "musespark",
+          "nemotron-v3",
+          "qwen4"
         ]
       },
       "title": "Reasoning Parser"
