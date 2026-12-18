@@ -1265,6 +1265,21 @@ def test_mnnvl_missing_follows_the_fabric_check(monkeypatch, supported):
     assert routing._mnnvl_missing() is (not supported)
 
 
+def test_mnnvl_missing_when_the_probe_raises_on_a_gpu_host(monkeypatch):
+    """A GPU is visible but the fabric probe raises (an NVML error): routing cannot confirm multicast, so it keeps
+    the general target, which loads on any host."""
+    import torch
+
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    def _probe_fails():
+        raise RuntimeError("NVML: the fabric query failed")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(_probe_fails))
+    assert routing._mnnvl_missing() is True
+
+
 # --- the ModelOpt NVFP4 export on sm_107: the specialized targets ---
 
 _SPECIALIZED = {

@@ -1387,19 +1387,20 @@ def _specialized_engine_mismatch(
 
 
 def _mnnvl_missing() -> bool:
-    """Whether this process can tell that its GPUs have no MNNVL (NVLink fabric) multicast memory, which the Helix
-    perf target's MoE front and tail allocate at model load. False where it cannot tell (no CUDA device visible,
-    as on the CPU hosts that inspect routing): routing then keeps the perf target."""
-    try:
-        import torch
+    """Whether routing keeps the general target for want of MNNVL (NVLink fabric) multicast memory, which the Helix
+    perf target's MoE front and tail allocate at model load. False only where no CUDA device is visible (the CPU
+    hosts that inspect routing cannot tell). With a GPU visible, a probe that raises counts as "cannot confirm
+    multicast": the general target loads on any host, the perf target fails at model load without multicast."""
+    import torch
 
-        if not torch.cuda.is_available():
-            return False
+    if not torch.cuda.is_available():
+        return False
+    try:
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
         return not MnnvlMemory.supports_mnnvl()
     except Exception:
-        return False
+        return True
 
 
 def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:

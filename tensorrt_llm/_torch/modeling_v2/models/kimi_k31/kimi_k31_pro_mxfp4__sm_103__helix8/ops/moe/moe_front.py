@@ -336,10 +336,22 @@ def sort_reference(
 
 
 def _sort_cell(
-    rows: int, why: str, tile: int, offset: int, local: int, shared: bool = False
+    rows: int,
+    why: str,
+    tile: int,
+    offset: int,
+    local: int,
+    shared: bool = False,
+    hot: Optional[int] = None,
 ) -> Cell:
+    """A runner-sort cell. ``hot`` names an expert the test's routing bias makes every token pick, so that expert
+    gets one row per token: with more rows than ``tile`` it takes a second and a third tile, which the random
+    routing of a few rows never produces."""
     cell = _cell(4, rows, why, shared=shared)
-    return Cell(why=why, spec=dict(cell.spec, tile=tile, offset=offset, local=local))
+    spec = dict(cell.spec, tile=tile, offset=offset, local=local)
+    if hot is not None:
+        spec["hot"] = hot
+    return Cell(why=why, spec=spec)
 
 
 class MoeFrontRunnerSort(OpWrapper):
@@ -387,6 +399,14 @@ class MoeFrontRunnerSort(OpWrapper):
             tile=16,
             offset=784,
             local=112,
+        ),
+        _sort_cell(
+            24,
+            "tile 8, one local expert takes every row: three tiles, nonzero offset",
+            tile=8,
+            offset=784,
+            local=112,
+            hot=790,
         ),
     )
 

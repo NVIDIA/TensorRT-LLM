@@ -182,3 +182,40 @@ def test_unfused_forward_reduces_the_shared_expert_after_the_routed_latent(
                 ("join2_record", "aux"),
                 ("join2_wait", "main"),
             )
+
+
+class _StopAfterLoad(Exception):
+    """Raised by the stand-in loader: the test reads what the drafter's config call received."""
+
+
+@pytest.mark.parametrize(
+    "opt_in, expected", [(None, False), (False, False), (True, True)], ids=["unset", "off", "on"]
+)
+def test_drafter_config_loads_with_the_operators_trust_setting(
+    monkeypatch: pytest.MonkeyPatch, opt_in, expected: bool
+) -> None:
+    """The drafter's checkpoint config is loaded with ``trust_remote_code`` from the setting routing stored on the
+    spec config (off unless the operator opted in), never a fixed value."""
+    seen = {}
+
+    def from_pretrained(path, **kwargs):
+        seen["path"] = path
+        seen.update(kwargs)
+        raise _StopAfterLoad
+
+    monkeypatch.setattr(modeling.ModelConfig, "from_pretrained", staticmethod(from_pretrained))
+    model_config = SimpleNamespace(
+        attn_backend="TRTLLM",
+        moe_backend="CUTEDSL",
+        mapping=SimpleNamespace(mapping_for_full_rows=lambda: "full-rows-mapping"),
+        max_num_tokens=8192,
+        moe_max_num_tokens=8192,
+        max_seq_len=4096,
+    )
+    spec_config = SimpleNamespace(speculative_model="/drafter", moe_backend=None)
+    if opt_in is not None:
+        spec_config._k31_trust_remote_code = opt_in
+    with pytest.raises(_StopAfterLoad):
+        modeling.dflash2_draft_config(model_config, spec_config)
+    assert seen["path"] == "/drafter"
+    assert seen["trust_remote_code"] is expected
