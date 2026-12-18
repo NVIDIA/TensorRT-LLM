@@ -615,8 +615,8 @@ MhcCoefficientTcKernel.kernel.set_name_prefix(
 )
 
 _COMPILED = set()
-# Tokens one ``coefficient_counters`` buffer serves.
-MAX_TOKENS = 8192
+DEFAULT_MAX_TOKENS = 8192
+MAX_TOKENS = 32768
 
 
 @functools.cache
@@ -656,10 +656,21 @@ def compiled(
     return (kernel_cls, hidden, sinkhorn_iters) in _COMPILED
 
 
+def prewarm(hidden: int, sinkhorn_iters: int) -> int:
+    """Compile the variable-row TC kernel before graph capture."""
+    if compiled(hidden, sinkhorn_iters):
+        return 0
+    _compile(hidden, sinkhorn_iters, MhcCoefficientTcKernel)
+    return 1
+
+
 def coefficient_counters(device) -> torch.Tensor:
     """Zeroed arrival counters for ``mhc_coefficients_tc``; the kernel leaves them zeroed. Launches
     sharing a buffer must not overlap."""
-    return torch.zeros(ceil_div(MAX_TOKENS, GROUP), dtype=torch.int32, device=device)
+    limit = (
+        MAX_TOKENS if torch.cuda.get_device_capability(device) == (10, 3) else DEFAULT_MAX_TOKENS
+    )
+    return torch.zeros(ceil_div(limit, GROUP), dtype=torch.int32, device=device)
 
 
 def mhc_coefficients_tc(
@@ -681,7 +692,7 @@ def mhc_coefficients_tc(
     ``prepare_coefficient_weight``'s and ``counters`` ``coefficient_counters``'s.
     ``kernel_cls`` selects the pipeline. ``max_ctas`` limits its persistent grid size."""
     tokens, mult, hidden = residual.shape
-    assert 0 < tokens <= MAX_TOKENS
+    assert 0 < tokens <= counters.numel() * GROUP
     dev = residual.device
     items = ceil_div(tokens, TILE) * SLICES
     pre, post = torch.empty(2, tokens, mult, dtype=torch.float32, device=dev)

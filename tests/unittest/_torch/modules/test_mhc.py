@@ -2806,6 +2806,37 @@ def test_single_pass_boundary_weight_follows_weight_updates():
     assert_matches(loaded)
 
 
+@requires_cuda
+def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the last counter group and replay the prewarmed kernel."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The larger TC counter buffer requires SM103")
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
+    # Isolate the TC prewarm from the independent boundary tile variants.
+    monkeypatch.setattr(mhc_boundary, "prewarm", Mock(return_value=0))
+    module.prewarm_boundary(32768)
+    assert module.prewarm_boundary(32768) == 0
+    assert module._use_tc_v2(2048)
+    assert tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    assert module.tc_rows(32768) and module.coefficient_kernel_ready(32768)
+    assert not module.tc_rows(32769) and not module.coefficient_kernel_ready(32769)
+
+    residual = _residual(32768, V41_REAL_HIDDEN_SIZE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert module.coefficient_kernel_ready(32768)
+        actual = module.lagged_coefficients(residual)
+    graph.replay()
+    expected = module.lagged_coefficients(residual)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, atol=0, rtol=0)
+    assert module._tc_counters is not None
+    assert torch.count_nonzero(module._tc_counters).item() == 0
+
+
 @skip_pre_blackwell
 @requires_cuda
 def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatch) -> None:

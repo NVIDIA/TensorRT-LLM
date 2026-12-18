@@ -267,6 +267,7 @@ class mHC(nn.Module):
         # ``_tc_min_rows()`` rows), built on first use by ``coefficient_kernel_ready``.
         self._tc_weight: Optional[torch.Tensor] = None
         self._tc_counters: Optional[torch.Tensor] = None
+        self._tc_max_rows = 0
         # Mixer weight and arrival ticket of the CUDA-core coefficient kernel, built lazily.
         self._fma_weight: Optional[torch.Tensor] = None
         self._fma_counter: Optional[torch.Tensor] = None
@@ -320,6 +321,7 @@ class mHC(nn.Module):
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         self._tc_weight = kernel.prepare_coefficient_weight(self.fn)
         self._tc_counters = tc.coefficient_counters(self.fn.device)
+        self._tc_max_rows = self._tc_counters.numel() * tc.GROUP
         return True
 
     def post_load_weights(self) -> None:
@@ -339,7 +341,16 @@ class mHC(nn.Module):
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         if kernel is None:
             return 0
-        return kernel.prewarm(self.hidden_size, self.sinkhorn_iters, max_tokens)
+        count = kernel.prewarm(self.hidden_size, self.sinkhorn_iters, max_tokens)
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+
+        if (
+            max_tokens > tc.DEFAULT_MAX_TOKENS
+            and torch.cuda.get_device_capability(self.fn.device) == (10, 3)
+            and (self._tc_weight is not None or self._build_tc_state())
+        ):
+            count += tc.prewarm(self.hidden_size, self.sinkhorn_iters)
+        return count
 
     def _single_pass_boundary(
         self,
@@ -733,6 +744,8 @@ class mHC(nn.Module):
         if num_tokens >= _tc_min_rows():
             # Built in the warm-up that precedes capture at the same shape.
             if self._tc_weight is not None or (not capturing and self._build_tc_state()):
+                if num_tokens > self._tc_max_rows:
+                    return False
                 if not capturing:
                     return True
                 from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
@@ -770,7 +783,7 @@ class mHC(nn.Module):
 
     def tc_rows(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` of ``num_tokens`` rows runs the tcgen05 kernel."""
-        return num_tokens >= _tc_min_rows() and self._tc_weight is not None
+        return _tc_min_rows() <= num_tokens <= self._tc_max_rows and self._tc_weight is not None
 
     @torch.no_grad()
     def _fma_coefficients_ready(self, num_tokens: int) -> bool:
