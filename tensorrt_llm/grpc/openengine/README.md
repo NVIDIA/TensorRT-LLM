@@ -131,15 +131,27 @@ the commit hash. Discovery reads the effective tokenizer after input processor
 setup, rather than an earlier configured directory. The optional template is the
 effective default for standard Transformers prompt formatting.
 
+Discovery verifies standard Hugging Face fast tokenizers backed by the
+`tokenizers.Tokenizer` implementation. Slow tokenizers and other backends require
+explicit consumer metadata. For supported backends, discovery accepts only
+recorded file-based loads with unchanged tokenizer state.
+It verifies the vocabulary, tokenization rules, special tokens,
+and tokenizer settings after input processor setup and on each metadata request.
+Temporary padding and truncation configuration from individual encode calls does
+not invalidate the source. This validation does not run on generation requests.
+
 Consumers must be able to read these directories. This advertisement does not
 transfer files or model weights. When a directory cannot be determined, such
-as an in-memory tokenizer without a reproducible source, the object contains
+as a caller-supplied tokenizer object or a tokenizer changed after loading, the object contains
 `version` and `unavailable_reason` instead. Consumers should require an explicit
 metadata source rather than guessing a path from the public model name. Older
 servers omit the object entirely. Multiple named chat templates, a named template
 without a default, and custom Python prompt formatting also require an explicit
 consumer configuration. Discovery reports these cases as unavailable. A checkpoint
 template does not describe custom renderers such as the DeepSeek tokenizer wrappers.
+To use a modified tokenizer with a sidecar, save its effective state with
+`save_pretrained` and configure matching sidecar metadata explicitly. Caller-supplied
+objects require this configuration even when they retain an earlier file-load record.
 
 ### Media capability discovery
 

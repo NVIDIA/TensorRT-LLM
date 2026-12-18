@@ -20,6 +20,11 @@ def model_source(llm: Any) -> dict[str, str | int]:
     consumer override rather than a guessed Hugging Face repository.
     """
     result: dict[str, str | int] = {"version": 1}
+    if getattr(llm, "_caller_supplied_tokenizer", False):
+        result["unavailable_reason"] = (
+            "Caller-supplied tokenizer objects require an explicit consumer metadata source"
+        )
+        return result
     model_dir = getattr(llm, "_hf_model_dir", None)
     if model_dir is None:
         model_dir = getattr(llm.args, "model", None)
@@ -46,16 +51,14 @@ def model_source(llm: Any) -> dict[str, str | int]:
 
     # Input processors can replace the configured tokenizer. Read provenance
     # from the effective object, never from an earlier LLM configuration.
-    tokenizer_dir = getattr(tokenizer, "_trtllm_metadata_path", None)
-    if tokenizer_dir is None:
-        tokenizer_dir = getattr(tokenizer, "name_or_path", None)
+    tokenizer_dir = loaded._verified_metadata_path()
     if (
         not isinstance(tokenizer_dir, (str, Path))
         or not tokenizer_dir
         or not Path(tokenizer_dir).is_dir()
     ):
         result["unavailable_reason"] = (
-            "The loaded tokenizer has no resolved local metadata directory"
+            "The loaded tokenizer has no verified, unchanged file-based metadata source"
         )
         return result
 

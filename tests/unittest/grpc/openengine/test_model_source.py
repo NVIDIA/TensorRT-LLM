@@ -4,13 +4,14 @@
 """Metadata discovery must describe the loaded artifacts, not a served alias."""
 
 import pickle
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.grpc.openengine.model_source import model_source
-from tensorrt_llm.tokenizer import TransformersTokenizer
+from tensorrt_llm.tokenizer import TransformersTokenizer, tokenizer_factory
 
 pytestmark = pytest.mark.cpu_only
 
@@ -23,12 +24,13 @@ def test_model_source_preserves_effective_tokenizer_after_processor_replacement(
     effective = tmp_path / "effective-tokenizer"
     for path in (model, configured, effective):
         path.mkdir()
-    metadata_tokenizer.tokenizer.name_or_path = str(effective)
+    metadata_tokenizer.save_pretrained(str(effective))
+    loaded = TransformersTokenizer.from_pretrained(str(effective), local_files_only=True)
     llm = SimpleNamespace(
         args=SimpleNamespace(model="org/model", tokenizer_revision="revision-b"),
         _hf_model_dir=model,
         _tokenizer_dir=configured,
-        tokenizer=metadata_tokenizer,
+        tokenizer=loaded,
     )
     assert model_source(llm) == {
         "version": 1,
@@ -114,12 +116,13 @@ def test_tokenizer_load_captures_and_pins_snapshot(
 def test_model_source_never_substitutes_same_repo_model_snapshot(
     tmp_path, metadata_tokenizer, source, commit
 ):
-    metadata_tokenizer.tokenizer.name_or_path = source
-    metadata_tokenizer.tokenizer.init_kwargs["_commit_hash"] = commit
+    raw = PreTrainedTokenizerFast.from_pretrained(str(tmp_path), local_files_only=True)
+    raw.name_or_path = source
+    raw.init_kwargs["_commit_hash"] = commit
     llm = SimpleNamespace(
         args=SimpleNamespace(model="org/model", tokenizer_revision=None),
         _hf_model_dir=tmp_path,
-        tokenizer=metadata_tokenizer,
+        tokenizer=tokenizer_factory(raw),
     )
     metadata = model_source(llm)
     assert "unavailable_reason" in metadata
@@ -138,7 +141,10 @@ def test_model_source_requires_one_unconditional_default(
     tmp_path, metadata_tokenizer, templates, available
 ):
     metadata_tokenizer.tokenizer.chat_template = templates
-    llm = SimpleNamespace(args=SimpleNamespace(model=str(tmp_path)), tokenizer=metadata_tokenizer)
+    directory = tmp_path / "templates"
+    metadata_tokenizer.save_pretrained(str(directory))
+    loaded = TransformersTokenizer.from_pretrained(str(directory), local_files_only=True)
+    llm = SimpleNamespace(args=SimpleNamespace(model=str(tmp_path)), tokenizer=loaded)
     metadata = model_source(llm)
     if available:
         assert metadata["chat_template"] == "chat"
@@ -166,3 +172,85 @@ def test_model_source_refuses_python_prompt_renderers(tmp_path, metadata_tokeniz
     metadata = model_source(llm)
     assert "custom prompt formatting" in metadata["unavailable_reason"]
     assert "chat_template" not in metadata
+
+
+def test_model_source_refuses_modified_untracked_tokenizer(tmp_path, metadata_tokenizer):
+    raw = PreTrainedTokenizerFast.from_pretrained(str(tmp_path), local_files_only=True)
+    raw.add_tokens(["<custom>"])
+    loaded = tokenizer_factory(raw)
+    llm = SimpleNamespace(args=SimpleNamespace(model=str(tmp_path)), tokenizer=loaded)
+    metadata = model_source(llm)
+    assert raw.convert_tokens_to_ids("<custom>") != raw.unk_token_id
+    assert "unavailable_reason" in metadata
+    assert "tokenizer_path" not in metadata
+
+
+@pytest.mark.parametrize("argument", ["default", "string", "path", "raw", "wrapper"])
+def test_model_source_rejects_caller_objects_before_argument_normalization(
+    tmp_path, metadata_tokenizer, argument
+):
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    class StopBeforeModelLoad(Exception):
+        pass
+
+    class MetadataLLM(BaseLLM):
+        def _process_env_overrides(self, overrides):
+            raise StopBeforeModelLoad
+
+        def shutdown(self):
+            pass
+
+    supplied = {
+        "default": None,
+        "string": str(tmp_path),
+        "path": Path(tmp_path),
+        "raw": metadata_tokenizer.tokenizer,
+        "wrapper": metadata_tokenizer,
+    }[argument]
+    llm = MetadataLLM.__new__(MetadataLLM)
+    with pytest.raises(StopBeforeModelLoad):
+        llm.__init__(model=str(tmp_path), tokenizer=supplied)
+    llm.args = SimpleNamespace(model=str(tmp_path))
+    llm.tokenizer = metadata_tokenizer
+    metadata = model_source(llm)
+    if argument in ("raw", "wrapper"):
+        assert "Caller-supplied" in metadata["unavailable_reason"]
+        assert "tokenizer_path" not in metadata
+    else:
+        assert metadata["tokenizer_path"] == str(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["vocabulary", "special_tokens", "post_processor", "settings", "backend"]
+)
+def test_model_source_refuses_state_changed_after_file_load(tmp_path, metadata_tokenizer, mutation):
+    from tokenizers.processors import TemplateProcessing
+
+    loaded = pickle.loads(pickle.dumps(metadata_tokenizer))
+    llm = SimpleNamespace(args=SimpleNamespace(model=str(tmp_path)), tokenizer=loaded)
+    assert model_source(llm)["tokenizer_path"] == str(tmp_path)
+    tokenizer = loaded.tokenizer
+    if mutation == "vocabulary":
+        tokenizer.add_tokens(["<custom>"])
+    elif mutation == "special_tokens":
+        tokenizer.add_special_tokens({"eos_token": "hello"})
+    elif mutation == "post_processor":
+        tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+            single="$A hello", special_tokens=[("hello", 1)]
+        )
+    elif mutation == "settings":
+        tokenizer.model_max_length = 1
+    else:
+        tokenizer._tokenizer = None
+    metadata = model_source(llm)
+    assert "unavailable_reason" in metadata
+    assert "tokenizer_path" not in metadata
+
+
+def test_model_source_ignores_temporary_encode_configuration(tmp_path, metadata_tokenizer):
+    metadata_tokenizer.tokenizer(
+        ["hello", "hello hello hello"], padding="max_length", truncation=True, max_length=3
+    )
+    llm = SimpleNamespace(args=SimpleNamespace(model=str(tmp_path)), tokenizer=metadata_tokenizer)
+    assert model_source(llm)["tokenizer_path"] == str(tmp_path)

@@ -492,6 +492,8 @@ class BaseLLM:
                  tokenizer_revision: Optional[str] = None,
                  **kwargs: Any) -> None:
 
+        self._caller_supplied_tokenizer = (
+            tokenizer is not None and not isinstance(tokenizer, (str, Path)))
         self._executor_cls = kwargs.pop("executor_cls", GenerationExecutor)
         enable_routing_load = kwargs.pop("_enable_routing_load", False)
         openengine_discovery = kwargs.pop("_openengine_discovery", None)

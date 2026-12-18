@@ -14,7 +14,9 @@
 # limitations under the License.
 
 import contextlib
+import hashlib
 import importlib
+import json
 import os
 import pickle  # nosec B403
 from pathlib import Path
@@ -256,6 +258,34 @@ def _hf_remote_code_guard(trust_remote_code: bool):
     return hf_remote_code_lock()
 
 
+def _tokenizer_metadata_fingerprint(tokenizer) -> Optional[str]:
+    """Hash supported tokenizer state without temporary batch configuration."""
+    from tokenizers import Tokenizer
+
+    backend = getattr(tokenizer, 'backend_tokenizer', None)
+    if not isinstance(backend, Tokenizer):
+        return None
+    try:
+        state = json.loads(backend.to_str())
+        # HF encode calls update these for each batch. The persistent settings
+        # below describe the tokenizer defaults independently of that batch.
+        state.pop('padding', None)
+        state.pop('truncation', None)
+        settings = {
+            name: getattr(tokenizer, name, None)
+            for name in (
+                'special_tokens_map', 'chat_template', 'add_bos_token',
+                'add_eos_token', 'split_special_tokens',
+                'clean_up_tokenization_spaces', 'padding_side',
+                'truncation_side', 'model_max_length')
+        }
+        serialized = json.dumps({'backend': state, 'settings': settings},
+                                sort_keys=True)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return hashlib.sha256(serialized.encode()).hexdigest()
+
+
 class TransformersTokenizer(TokenizerBase):
     ''' A wrapper for the Transformers' tokenizer.
 
@@ -321,6 +351,14 @@ class TransformersTokenizer(TokenizerBase):
     @property
     def name_or_path(self) -> str:
         return self.tokenizer.name_or_path
+
+    def _verified_metadata_path(self) -> Optional[str]:
+        fingerprint = getattr(self.tokenizer,
+                              '_trtllm_metadata_fingerprint', None)
+        if (fingerprint is None
+                or fingerprint != _tokenizer_metadata_fingerprint(self.tokenizer)):
+            return None
+        return getattr(self.tokenizer, '_trtllm_metadata_path', None)
 
     def encode(self, text: str, *args, **kwargs) -> List[int]:
         return self.tokenizer.encode(text, *args, **kwargs)
@@ -419,6 +457,9 @@ class TransformersTokenizer(TokenizerBase):
         # Keep the source on the object preserved by wrapper serialization and
         # selected by the final input processor.
         tokenizer._trtllm_metadata_path = metadata_path
+        tokenizer._trtllm_metadata_fingerprint = (
+            _tokenizer_metadata_fingerprint(tokenizer)
+            if metadata_path is not None else None)
         return cls(tokenizer)
 
     def save_pretrained(self, pretrained_model_dir: str, **kwargs):
