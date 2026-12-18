@@ -312,11 +312,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
         srpt_aging: Optional[bool] = None,
-        srpt_max_wait_passes: Optional[int] = None,
         ctx_oop_retry_gate: Optional[bool] = None,
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
         native_generation_admission: bool = False,
+        srpt_max_wait_passes: Optional[int] = None,
         no_mix: bool = False,
         no_mix_decode_interval: int = 0,
     ) -> None:
