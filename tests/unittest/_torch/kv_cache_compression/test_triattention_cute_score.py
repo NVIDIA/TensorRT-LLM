@@ -9,6 +9,8 @@ pure-PyTorch oracle; the contract test pins the no-fallback loud raise.
 import pytest
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.token_eviction import manager as eviction
+
 from .conftest import encode_block_offsets as _encode_block_offsets
 from .conftest import launch_split_scores as _launch_split_scores
 from .conftest import make_cute_buffers as _make_cute_buffers
@@ -340,17 +342,21 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     assert scratch_sizes[1] * 20 < scratch_sizes[0]
     # Driver headroom must not reject an allocation the caching allocator can serve.
     with mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")):
-        for _ in range(2):
-            optional = tri._try_score_workspace(2)
-            assert optional is not None
-            del optional
+        optional = tri._try_score_workspace(2)
+        assert optional is not None and optional.data_ptr() != tri._score_scratch.data_ptr()
+        reused = tri._try_score_workspace(2)
+        assert reused is not None and reused.data_ptr() == optional.data_ptr()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            other = tri._try_score_workspace(2)
+            assert other is not None and other.data_ptr() != optional.data_ptr()
+        del optional
 
     with mock.patch.object(torch.cuda, "mem_get_info") as query:
         assert tri._try_score_workspace(1) is None
         with mock.patch.object(tri, "_union_tp_mapping", object()):
             assert tri._try_score_workspace(2) is None
         with pytest.raises(ValueError, match="batch capacity"):
-            tri._try_score_workspace(tri.round_buffers.capacity + 1)
+            tri._try_score_workspace(tri._request_capacity + 1)
         query.assert_not_called()
 
     # Exercise allocation failure through the scheduling entry point, including
@@ -406,11 +412,16 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             torch.cuda.synchronize()
             allocated = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
+            allocate = mock.Mock(side_effect=torch.OutOfMemoryError)
             with (
                 mock.patch.object(
                     torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")
                 ),
-                mock.patch.object(torch, "empty", side_effect=torch.OutOfMemoryError) as allocate,
+                mock.patch.object(
+                    eviction,
+                    "get_memory_buffers",
+                    return_value=SimpleNamespace(get_buffer=allocate),
+                ),
                 mock.patch.object(
                     tri, "_execute_eviction_round", wraps=tri._execute_eviction_round
                 ) as execute,
@@ -431,13 +442,13 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 )
             fallback_pools = [pool.clone() for pool in layout["layer_pools"]]
 
-            # The batch reference needs only a small explicit allocation; it
-            # must not depend on the shared GPU's free-memory admission check.
+            # Compare serial recovery with the pooled batch path.
             for request in requests:
                 request.py_num_compressed_tokens = 0
             for pool, original in zip(layout["layer_pools"], original_pools):
                 pool.copy_(original)
-            optional = torch.empty(tri._score_scratch.numel() * 2, device="cuda")
+            optional = tri._try_score_workspace(2)
+            assert optional is not None
             eviction_requests = [
                 make_eviction_request(request=request, source_length=int(lengths[i]))
                 for i, request in enumerate(requests)

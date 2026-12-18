@@ -13,8 +13,6 @@ from unittest import mock
 
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
-
 
 def encode_block_offsets(page_ids: torch.Tensor) -> torch.Tensor:
     """Native V2 [pool, request, K/V, block] layout: K = 2*page, V = K+1."""
@@ -531,7 +529,8 @@ def make_cute_buffers(
     manager._draft_protected_tail_capacity = 0
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
-    manager.round_buffers = CompressionBuffers(max_requests, layer_pools[0].device)
+    manager._request_capacity = max_requests
+    manager._device = layer_pools[0].device
     manager._selection_width_capacity = decode_width
     manager._phase_omega = omega
     manager.budget = keep_count

@@ -398,8 +398,9 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         torch.cuda.current_stream(self._score_scratch.device).synchronize()
 
     def _allocate_phase_buffers(self, num_freqs: int) -> None:
-        self._mean_cos = self.round_buffers.allocate(num_freqs, dtype=torch.float32)
-        self._mean_sin = self.round_buffers.allocate(num_freqs, dtype=torch.float32)
+        shape = (self._request_capacity, num_freqs)
+        self._mean_cos = torch.empty(shape, dtype=torch.float32, device=self._device)
+        self._mean_sin = torch.empty_like(self._mean_cos)
 
     def _allocate_selection_buffers(self, *, tp_size: int) -> None:
         if self.eviction_mode == "union":
@@ -408,12 +409,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             return
         layers = self._num_layers if self.eviction_mode == "per_layer_perhead" else 1
         self._bind_top_k(self._num_kv_heads * layers, 1)
-        self._decode_lengths_device = self.round_buffers.allocate(
-            dtype=torch.int32, fill=self._selection_width_capacity
+        self._decode_lengths_device = torch.full_like(
+            self._prompt_lengths_device, self._selection_width_capacity
         )
-        shape = (self._num_layers, self._num_q_heads, 1)
-        self._row_mean = self.round_buffers.allocate(*shape, dtype=torch.float32)
-        self._row_inv_std = self.round_buffers.allocate(*shape, dtype=torch.float32)
+        shape = (self._request_capacity, self._num_layers, self._num_q_heads, 1)
+        self._row_mean = torch.empty(shape, dtype=torch.float32, device=self._device)
+        self._row_inv_std = torch.empty_like(self._row_mean)
 
     def _build_score_runtime(
         self,

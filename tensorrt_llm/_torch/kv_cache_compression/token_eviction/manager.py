@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Sequence
-from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -38,9 +37,9 @@ from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
 from ...distributed.communicator import Distributed
+from ...memory_buffer_utils import get_memory_buffers
 from ...modules.top_k import TopK, TopKImplementation
 from ...pyexecutor.resource_manager import KVCacheCompressionManager
-from ..buffers import CompressionBuffers
 from .compaction import build_compaction_params, compact
 from .selection import fold_union_ranks, settle_ties
 
@@ -62,16 +61,16 @@ class _EvictionRequest(NamedTuple):
 
 
 def _allocate_block_offset_snapshot(
-    manager: KVCacheManagerV2, buffers: CompressionBuffers, tail: int
+    manager: KVCacheManagerV2, capacity: int, device: torch.device, tail: int
 ):
     """The native copy uses four-block alignment up to the manager's limit."""
     blocks = triton.cdiv(int(manager.max_seq_len) + tail, int(manager.tokens_per_block))
     width = min(triton.cdiv(blocks, 4) * 4, int(manager.max_blocks_per_seq))
-    shape = (int(manager.num_pools), buffers.capacity, 2, width)
+    shape = (int(manager.num_pools), capacity, 2, width)
     host = torch.empty(shape, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
     if not manager.uses_device_page_table:
         _check_page_table_is_gpu_addressable(host_rows=host)
-    return host, torch.empty(shape, dtype=torch.int32, device=buffers.device)
+    return host, torch.empty(shape, dtype=torch.int32, device=device)
 
 
 class TokenEvictionManager(KVCacheCompressionManager):
@@ -112,8 +111,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self._target_layout = layout = self._create_kv_layout()
         self._swa_window = layout["swa_window"]
         pool = layout["layer_pools"][layout["dense_layers"][0]]
-        capacity = int(self.kv_cache_manager.max_batch_size)
-        self.round_buffers = CompressionBuffers(capacity, pool.device)
+        self._request_capacity = int(self.kv_cache_manager.max_batch_size)
+        self._device = pool.device
         self._bind_selector(pool)
 
     def _bind_selector(self, anchor_pool: torch.Tensor) -> None:
@@ -122,7 +121,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
 
     def _allocate_round_metadata(self, *, host_indices: bool = False) -> None:
         """Stage three lengths and three cumulative move offsets in one upload."""
-        n, device = self.round_buffers.capacity, self.round_buffers.device
+        n, device = self._request_capacity, self._device
         extra = self.budget + int(self._swa_window is not None) if host_indices else 0
         shape = (6 + extra, n + 1)
         host = dict(dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
@@ -141,9 +140,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self._swa_destination_bases = None
         self._swa_rebase_delta = 0
         if self._swa_window is not None:
-            self._swa_destination_bases = (
-                rows[-1, :n] if host_indices else self.round_buffers.allocate(dtype=torch.int32)
-            )
+            self._swa_destination_bases = rows[-1, :n] if host_indices else rows.new_empty((n,))
             self._swa_rebase_delta = self.budget - self._swa_window
         self._staging_reuse_event = torch.cuda.current_stream(device).record_event()
         self._compaction_done_event = torch.cuda.Event()
@@ -160,7 +157,9 @@ class TokenEvictionManager(KVCacheCompressionManager):
         moves = self._request_metadata_device
 
         def bind(manager, layout, tail, *, draft=False):
-            host, device = _allocate_block_offset_snapshot(manager, self.round_buffers, tail)
+            host, device = _allocate_block_offset_snapshot(
+                manager, self._request_capacity, self._device, tail
+            )
             params.append(
                 build_compaction_params(
                     layout,
@@ -294,13 +293,23 @@ class TokenEvictionManager(KVCacheCompressionManager):
         # All TP peers must run the same number of score collectives.
         if request_count <= 1 or self._union_tp_mapping is not None or self._score_scratch is None:
             return None
-        # Only an allocation failure before scoring can use the serial fallback.
+        if request_count > self._request_capacity:
+            raise ValueError("Score workspace exceeds batch capacity")
+        resident = self._score_scratch
+        # Keep the compiled single-request fallback separate. Only the same stream can reuse scratch.
         try:
-            return self.round_buffers.batch_workspace(self._score_scratch, request_count)
+            with torch.cuda.device_of(resident):
+                stream = torch.cuda.current_stream()
+                return get_memory_buffers().get_buffer(
+                    [resident.numel() * request_count],
+                    resident.dtype,
+                    buffer_name=f"kvcc_batch_scores_{stream.cuda_stream}",
+                    reserve_buffer=False,
+                )
         except torch.OutOfMemoryError:
             logger.warning_once(
                 f"Use serial eviction for {request_count} requests after allocation failure "
-                f"(required bytes: {self._score_scratch.nbytes * request_count})",
+                f"(required bytes: {resident.nbytes * request_count})",
                 key="token_eviction_batch_workspace_oom",
             )
             return None
@@ -426,17 +435,23 @@ class TokenEvictionManager(KVCacheCompressionManager):
 
     def _bind_top_k(self, rows_per_request: int, tp_size: int) -> None:
         width = self._selection_width_capacity
-        if max(rows_per_request, tp_size) * self.round_buffers.capacity * width >= 2**31:
+        if max(rows_per_request, tp_size) * self._request_capacity * width >= 2**31:
             raise ValueError("Selection rectangle overflows 32-bit indexing")
         self._selection_rows_per_request = rows_per_request
         self._selection_top_k = TopK(
             self.budget, decode_implementation=TopKImplementation.CUTE_DSL_RADIX
         )
-        alloc = partial(self.round_buffers.allocate, rows_per_request=rows_per_request)
-        self._selection_scores_rows = alloc(width, dtype=torch.float32)
-        self._selection_row_lengths = alloc(dtype=torch.int32, fill=width)
-        self._provisional_rows = alloc(self.budget, dtype=torch.int32, fill=0)
-        self._kept_ordinal_rows = alloc(self.budget, dtype=torch.int32)
+        rows = self._request_capacity * rows_per_request
+        self._selection_scores_rows = torch.empty(
+            (rows, width), dtype=torch.float32, device=self._device
+        )
+        self._selection_row_lengths = torch.full(
+            (rows,), width, dtype=torch.int32, device=self._device
+        )
+        self._provisional_rows = torch.zeros(
+            (rows, self.budget), dtype=torch.int32, device=self._device
+        )
+        self._kept_ordinal_rows = torch.empty_like(self._provisional_rows)
 
     def _score_requests(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
         """Write local scores, row lengths and any SWA destination bases."""

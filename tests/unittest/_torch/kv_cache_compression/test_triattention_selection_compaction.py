@@ -5,7 +5,6 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
@@ -50,7 +49,8 @@ def _make_selection_buffers(
     """Allocate the production selection buffers without score or compaction."""
     tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     tri.eviction_mode = eviction_mode
-    tri.round_buffers = CompressionBuffers(max_requests, device)
+    tri._request_capacity = max_requests
+    tri._device = device
     tri._selection_width_capacity = width
     tri.budget = keep_count
     tri._num_layers = num_layers
@@ -79,7 +79,7 @@ def _select_per_head(tri, scores, *, normalize_scores):
         per_layer=tri.eviction_mode == "per_layer_perhead",
         normalize_scores=normalize_scores,
     )
-    tri._select_kept_ordinals(tri.round_buffers.capacity)
+    tri._select_kept_ordinals(request_count)
 
 
 def _stable_topk(row: torch.Tensor, width: int, keep_count: int) -> torch.Tensor:
@@ -205,7 +205,7 @@ def test_union_eager_cuda_resolves_heavy_ties_and_ragged_lengths(keep_count, wid
         torch.tensor([prompt_len] * request_count, dtype=torch.int32, device=device)
     )
     tri._selection_scores_rows.copy_(scores.amax(dim=1))
-    tri._select_kept_ordinals(tri.round_buffers.capacity)
+    tri._select_kept_ordinals(request_count)
     actual = tri._kept_ordinal_rows.cpu()
 
     combined = scores.amax(dim=1).cpu()

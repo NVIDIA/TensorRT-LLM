@@ -9,7 +9,6 @@ from unittest import mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
@@ -248,7 +247,6 @@ def test_block_offset_snapshot_width_is_aligned_and_capped():
         _allocate_block_offset_snapshot,
     )
 
-    buffers = CompressionBuffers(2, torch.device("cpu"))
     manager = SimpleNamespace(
         num_pools=1,
         tokens_per_block=32,
@@ -256,10 +254,10 @@ def test_block_offset_snapshot_width_is_aligned_and_capped():
         max_blocks_per_seq=4,
         uses_device_page_table=False,
     )
-    host, device_table = _allocate_block_offset_snapshot(manager, buffers, tail=1)
+    host, device_table = _allocate_block_offset_snapshot(manager, 2, torch.device("cpu"), tail=1)
     assert host.shape[-1] == 4 and device_table.shape[-1] == 4
     manager.max_blocks_per_seq = 64
-    host, device_table = _allocate_block_offset_snapshot(manager, buffers, tail=1)
+    host, device_table = _allocate_block_offset_snapshot(manager, 2, torch.device("cpu"), tail=1)
     assert host.shape[-1] == 8 and device_table.shape[-1] == 8
 
 
@@ -314,18 +312,24 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
 @pytest.mark.cpu_only
 def test_batch_workspace_reuses_allocator_and_reports_oom():
     """Cached allocations bypass driver queries; only allocation OOM is recovered."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import logger
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
+        get_memory_buffers,
+        logger,
+    )
 
     manager = _make_triattention()
-    manager.round_buffers = CompressionBuffers(2, torch.device("cpu"))
+    manager._request_capacity = 2
     manager._union_tp_mapping = None
     manager._score_scratch = torch.empty(16, dtype=torch.float32)
     workspace = torch.empty(32, dtype=torch.float32)
     with (
         mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")),
         mock.patch.object(
-            torch,
-            "empty",
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
+        ),
+        mock.patch.object(
+            get_memory_buffers(),
+            "get_buffer",
             side_effect=[
                 workspace,
                 workspace,
@@ -339,6 +343,9 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
         assert manager._try_score_workspace(2) is workspace
         assert manager._try_score_workspace(2) is None
         assert allocate.call_count == 3
+        allocate.assert_called_with(
+            [32], torch.float32, buffer_name="kvcc_batch_scores_42", reserve_buffer=False
+        )
         warning.assert_called_once()
         assert "2 requests" in warning.call_args.args[0]
         assert "required bytes: 128" in warning.call_args.args[0]
