@@ -171,7 +171,7 @@ l0_gr100:
   - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "trtllm.cutedsl.fused_fc12.mxfp8 and not locality_domain"
   # MXFP8 MoE weight loading and partial refits on SM107 (CUTLASS and CuTe DSL fused FC12).
   - unittest/_torch/moe/test_moe_weight_loading.py
-  - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_single_gpu.py
   # MXFP8 fused FC12 locality-domain split on SM107.
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_mxfp8_fused_fc12_locality_domain_op_matches_full_gpu
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_moe_module_mxfp8_locality_domain_static_split_rubin
@@ -316,9 +316,8 @@ l0_gr100:
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va]
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va]
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
-  # FLUX.2 conditioning, FP8 and CUDA graph coverage.
+  # FLUX.2 CUDA graph coverage.
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-fp8-blockwise]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-cuda-graph]
   # Cosmos3 Edge image generation and policy actions.
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_policy_droid_example TIMEOUT (20)

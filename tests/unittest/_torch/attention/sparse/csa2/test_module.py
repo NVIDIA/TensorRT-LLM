@@ -7,7 +7,7 @@ from __future__ import annotations
 import weakref
 from collections import Counter
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         AttentionForwardArgs,
         AttentionInputType,
     )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.module import DeepseekV41Attention
     from tensorrt_llm._torch.distributed import AllReduceStrategy
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -1210,6 +1211,63 @@ def test_grouped_mxfp8_output_o_b_cute_gemm(monkeypatch, offset):
     into = model._project_output_mxfp8(values, positions, out=out)
     assert (into.data_ptr() == out.data_ptr()) == (offset >= 0)
     assert torch.equal(into, projected)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_native_reload_preserves_pointers_and_rejects_non_pow2_oa_scale():
+    """Reloading native CSA2 MXFP8 weights preserves graph-captured buffer pointers and
+    rejects non-power-of-two O-A block-128 scales before mutating any parameter."""
+    torch.manual_seed(944)
+    model, weights = _native_model(grouped_block=128)
+    assert model._fused_qkv_weight is not None
+    assert model._fused_qkv_scale is not None
+    assert model._o_a_mxfp8_scale is not None
+    ptrs = (
+        model._fused_qkv_weight.data_ptr(),
+        model._fused_qkv_scale.data_ptr(),
+        model.o_a_proj_scale.data_ptr(),
+        model._o_a_mxfp8_scale.data_ptr(),
+    )
+
+    updated = {k: v.clone() for k, v in weights.items()}
+    for k, v in updated.items():
+        if k.endswith("weight_scale_inv"):
+            updated[k] = torch.full_like(v, 124)
+        elif v.dtype == torch.float8_e4m3fn:
+            updated[k] = torch.randn_like(v.float()).to(torch.float8_e4m3fn)
+    model.load_hf_weights(updated)
+    assert (
+        model._fused_qkv_weight.data_ptr(),
+        model._fused_qkv_scale.data_ptr(),
+        model.o_a_proj_scale.data_ptr(),
+        model._o_a_mxfp8_scale.data_ptr(),
+    ) == ptrs
+
+    ref, _ = _native_model(grouped_block=128)
+    ref.load_hf_weights(updated)
+    assert torch.equal(model._fused_qkv_weight, ref._fused_qkv_weight)
+    assert torch.equal(model._fused_qkv_scale, ref._fused_qkv_scale)
+    assert torch.equal(model.o_a_proj_scale, ref.o_a_proj_scale)
+    assert torch.equal(model._o_a_mxfp8_scale, ref._o_a_mxfp8_scale)
+
+    bad = {k: v.clone() for k, v in updated.items()}
+    bad["wo_a.weight_scale_inv"] = torch.full(
+        updated["wo_a.weight_scale_inv"].shape, 1.5, dtype=torch.float32, device="cuda"
+    )
+    bad["wo_a.weight"] = torch.zeros_like(updated["wo_a.weight"])
+    with pytest.raises(ValueError, match="non-power-of-two"):
+        model.load_hf_weights(bad)
+    assert (
+        model._fused_qkv_weight.data_ptr(),
+        model._fused_qkv_scale.data_ptr(),
+        model.o_a_proj_scale.data_ptr(),
+        model._o_a_mxfp8_scale.data_ptr(),
+    ) == ptrs
+    assert torch.equal(model.o_a_proj, ref.o_a_proj)
+    assert torch.equal(model.o_a_proj_scale, ref.o_a_proj_scale)
+    assert torch.equal(model._o_a_mxfp8_scale, ref._o_a_mxfp8_scale)
 
 
 @skip_pre_blackwell
@@ -4114,12 +4172,23 @@ def test_ratio2_compression_of_a_long_chunk(long_chunk_cache):
     assert not latent[length // 2 :].any()
 
 
-def _native_context_layers(layout, kv_cache_dtype="fp8_ds_mla", weights=None, sparse_options=None):
+def _native_context_layers(
+    layout: CSA2Layout,
+    kv_cache_dtype: str = "fp8_ds_mla",
+    weights: list[dict[str, torch.Tensor]] | None = None,
+    sparse_options: dict[str, bool | str] | None = None,
+    q_lora_rank: int = 128,
+) -> tuple[list[DeepseekV41Attention], list[dict[str, torch.Tensor]]]:
     """Native MXFP8 layers with 64 heads and grouped 128-block O-A, one per layout layer.
 
     Returns the layers and their checkpoint weights; ``weights`` loads given ones instead.
     ``sparse_options`` overrides CSA2 parameters, such as the compute backend.
+    Default prefill uses deterministic Top-K so output comparisons read the same KV rows.
     """
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+    from tensorrt_llm._torch.modules.top_k import TopK
+
     layers, checkpoints = [], []
     for layer_idx in range(len(layout.compress_ratios)):
         model, checkpoint = _native_model(
@@ -4132,10 +4201,36 @@ def _native_context_layers(layout, kv_cache_dtype="fp8_ds_mla", weights=None, sp
             max_positions=4096,
             hidden_size=256,
             sparse_options=sparse_options,
+            q_lora_rank=q_lora_rank,
         )
         if weights is not None:
             checkpoint = weights[layer_idx]
             model.load_hf_weights(checkpoint)
+        if model.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX):
+            backend = model.backend
+            assert isinstance(backend, CSA2TrtllmAttention)
+            indexer = CSA2Indexer(
+                layout,
+                layer_idx,
+                model.index_heads,
+                model.index_head_dim,
+                options=backend.sparse_params,
+            )
+            selector = indexer.top_k
+            indexer.top_k = TopK(
+                selector.top_k,
+                prefill_implementation=selector.prefill_implementation,
+                decode_implementation=selector.decode_implementation,
+                compress_ratio=selector.compress_ratio,
+                gvr_self_sampling=selector.gvr_self_sampling,
+                gvr_deterministic=True,
+                gvr_sorting=selector.gvr_sorting,
+                wide_fp32_rows=selector.wide_fp32_rows,
+                wide_cta_rows=selector.wide_cta_rows,
+                split_long_rows=selector.split_long_rows,
+            )
+            indexer.narrow_prefill_top_k = None
+            backend.indexer = indexer
         layers.append(model)
         checkpoints.append(checkpoint)
     return layers, checkpoints
@@ -4188,7 +4283,10 @@ def test_context_query_stays_unit_scale_fp8(monkeypatch, fused_context_cache, kv
     # BF16 staging of the same weights is the higher-precision reference.
     reference_layers, _ = _native_context_layers(manager.layout, "auto", weights)
     for model, reference in zip(layers, reference_layers, strict=True):
-        assert model.backend.fused_context and not reference.backend.native_fp8
+        assert (
+            cast("CSA2TrtllmAttention", model.backend).fused_context
+            and not cast("CSA2TrtllmAttention", reference.backend).native_fp8
+        )
         for norm in (model.kv_norm, reference.kv_norm):
             norm.weight.data.fill_(kv_magnitude)
     hidden = torch.randn(
@@ -4245,10 +4343,12 @@ def test_prims_ts_context_reads_projected_unit_scale_query(monkeypatch, fused_co
     layers, _ = _native_context_layers(
         manager.layout, sparse_options={"compute_backend": "prims_ts"}
     )
-    assert all(model.backend.compute_backend == "prims_ts" for model in layers)
+    assert all(
+        cast("CSA2TrtllmAttention", model.backend).compute_backend == "prims_ts" for model in layers
+    )
     # PrimTS takes the fused context kernel on the fp8 KV cache only, so it attends these
     # fp8_ds_mla context tiles itself.
-    assert not any(model.backend.fused_context for model in layers)
+    assert not any(cast("CSA2TrtllmAttention", model.backend).fused_context for model in layers)
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
@@ -4387,8 +4487,14 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
         manager.layout, kv_cache_dtype, weights, sparse_options={"compute_backend": "prims_ts"}
     )
     for model in layers:
-        assert model.backend.compute_backend == "prims_ts" and model.backend.fused_context
-        assert model.backend.kv_input_mode == "packed" and not model.backend.native_fp8
+        assert (
+            cast("CSA2TrtllmAttention", model.backend).compute_backend == "prims_ts"
+            and cast("CSA2TrtllmAttention", model.backend).fused_context
+        )
+        assert (
+            cast("CSA2TrtllmAttention", model.backend).kv_input_mode == "packed"
+            and not cast("CSA2TrtllmAttention", model.backend).native_fp8
+        )
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
@@ -4413,8 +4519,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     calls.clear()
     actual, prims_metadata = _prefill(layers, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(layers) and not attended
-    # The index Top-K may break an exact score tie for its last slot either way, in either
-    # prefill. Rows that select the same KV rows run the same kernel on the same inputs.
+    # Rows that select the same KV rows run the same kernel on the same inputs.
     assert native_metadata.csa2_indices.keys() == prims_metadata.csa2_indices.keys()
     tied = torch.zeros(hidden.shape[0], dtype=torch.bool, device=hidden.device)
     for layer, indices in native_metadata.csa2_indices.items():
@@ -4425,7 +4530,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
         torch.testing.assert_close(value[~tied], reference[~tied], atol=0, rtol=0)
     calls.clear()
     for model in layers:
-        model.backend.fused_context = False
+        cast("CSA2TrtllmAttention", model.backend).fused_context = False
     own, own_metadata = _prefill(layers, manager, requests, hidden)
     assert not calls and attended == [hidden.shape[0]] * len(layers)
     bf16, _ = _native_context_layers(
@@ -4470,7 +4575,7 @@ def test_prims_ts_reuse_layer_reads_its_owners_main_bank(monkeypatch, fused_cont
     )
     for model in layers:
         # PrimTS attends the context tiles itself, from the context MAIN bank.
-        model.backend.fused_context = False
+        cast("CSA2TrtllmAttention", model.backend).fused_context = False
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
@@ -4684,8 +4789,7 @@ def test_context_o_a_input_workspace_matches_fresh_buffers(monkeypatch, fused_co
 @torch.inference_mode()
 def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
     """The fused context Q projection hands the index-Q projection its MXFP8 latent instead of
-    the BF16 one; the index queries are unchanged, and so are the outputs up to the order in
-    which the top-k selection breaks ties between equal index scores."""
+    the BF16 one; the index queries are unchanged."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
 
     manager, requests = fused_context_cache
@@ -4727,7 +4831,6 @@ def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
             assert actual is None
         else:
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    # A tie broken the other way changes one query row's output (about 1e-3 relative).
     for actual, expected in zip(latent, normalized, strict=True):
         assert torch.isfinite(actual).all()
         error = (actual.float() - expected.float()).norm() / expected.float().norm()
@@ -4756,20 +4859,9 @@ def test_sm103_context_prefill_fused_swa_publication(
 
     manager, requests = fused_context_cache
     torch.manual_seed(91)
-    layers = []
-    for layer_idx in range(len(manager.layout.compress_ratios)):
-        model, _ = _native_model(
-            layout=manager.layout,
-            layer_idx=layer_idx,
-            attention_heads=64,
-            num_groups=8,
-            grouped_block=128,
-            kv_cache_dtype=kv_cache_dtype,
-            max_positions=4096,
-            hidden_size=256,
-            q_lora_rank=1280,
-        )
-        layers.append(model)
+    layers, _ = _native_context_layers(
+        manager.layout, kv_cache_dtype=kv_cache_dtype, q_lora_rank=1280
+    )
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )

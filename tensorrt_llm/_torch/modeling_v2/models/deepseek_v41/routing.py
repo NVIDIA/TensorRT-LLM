@@ -13,7 +13,7 @@ is ``DeepseekV41ForConditionalGeneration`` and whose text model is nested under
 ``text_config``; both names land here and the text model is what is routed on.
 With the image encoder on (``disable_mm_encoder`` off), ``dep2``, ``dep`` and
 ``tep8_moe_tp4_ep2`` route to their ``*Images`` classes (``vision/image_model.py``);
-``default`` and the sm120 target serve text only and decline vision checkpoints
+``cep2``, ``default`` and the sm120 target serve text only and decline vision checkpoints
 with the encoder on. With ``disable_mm_encoder`` on, every target routes to its
 text class, which refuses a context request that carries image input
 (``image_input.py``).
@@ -31,6 +31,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
 from .limits import (
+    cep2_refused,
     default_refused,
     dep2_refused,
     dep_refused,
@@ -226,6 +227,17 @@ def route(
     ):
         # tep8 with the experts split 4 (tensor) x 2 (expert): the generation role.
         name, refused = "tep8", tep8_refused(model_config, llm_args)
+    elif (
+        mapping.world_size == 2
+        and mapping.tp_size == 2
+        and not mapping.enable_attention_dp
+        and mapping.moe_ep_size == 2
+        and mapping.moe_tp_size == 1
+    ):
+        # cep2: the context role at 2 ranks, scheduled as tensor parallelism. Every rank holds the whole attention
+        # block and the whole KV cache, computes its own slice of each long prompt chunk and writes the other rank's
+        # rows into its cache; the experts are split two ways.
+        name, refused = "cep2", cep2_refused(model_config, llm_args)
     else:
         name, refused = "default", default_refused(model_config, llm_args)
     if refused:
@@ -246,6 +258,9 @@ def route(
         if images:
             return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2Images
         return ModelingV2DeepseekV41FlashNvfp4Sm103Dep2
+    if name == "cep2":
+        from .flash_nvfp4__sm_103__cep2.modeling import ModelingV2DeepseekV41FlashNvfp4Sm103Cep2
+        return ModelingV2DeepseekV41FlashNvfp4Sm103Cep2
     if name == "dep":
         from .flash_nvfp4__sm_103__dep.modeling import (
             ModelingV2DeepseekV41FlashNvfp4Sm103Dep,

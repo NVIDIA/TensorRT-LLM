@@ -16,6 +16,7 @@ from torch import nn
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends import AttentionMetadata
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
@@ -183,6 +184,23 @@ def _verify_single_node_tp8_mpi(world_size: int) -> bool:
             f"Single-node 8-rank TP requires {world_size} local MPI ranks; got {local_size}."
         )
     return True
+
+
+class _TokenEmbeddings(nn.Module):
+    """Use the decoder's vocabulary table, including after meta materialization."""
+
+    def __init__(self, weights: nn.ParameterDict) -> None:
+        super().__init__()
+        # Storing the ParameterDict here would register it as a second child module.
+        self._get_weight = partial(weights.__getitem__, "embed")
+        self.num_embeddings, self.embedding_dim = weights["embed"].shape
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._get_weight()
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return nn.functional.embedding(input_ids.long(), self.weight)
 
 
 class ShortcutDecoder(DecoderModel):
@@ -420,6 +438,7 @@ class ShortcutDecoder(DecoderModel):
                 self.adapters[str(i)] = group
 
         self.w = w
+        self.embed_tokens = _TokenEmbeddings(self.w)
         self._layers = None
         self._kv_layer = {}
         self.prefill_target = PrefillTarget(self)
@@ -1063,6 +1082,9 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
 
     def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config
+        if not isinstance(cfg, NemotronShortcutTextConfig) and hasattr(cfg, "text_config"):
+            cfg = cfg.text_config
+            model_config.pretrained_config = cfg
         super().__init__(
             self.decoder_cls(model_config),
             config=model_config,
@@ -1118,6 +1140,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         return_context_logits: bool = False,
         spec_metadata: Any = None,
         lora_params: Any = None,
+        raw_input_ids: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> Any:
         with self.model.eplb.forward_scope():
@@ -1145,7 +1168,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
             )
             return self.spec_worker(
-                input_ids=input_ids,
+                input_ids=input_ids if input_ids is not None else raw_input_ids,
                 position_ids=position_ids,
                 hidden_states=hidden,
                 logits=logits,

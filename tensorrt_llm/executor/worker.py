@@ -64,6 +64,9 @@ _MODELING_UTILS_MODULE = "tensorrt_llm._torch.models.modeling_utils"
 # real module path -- a mismatch silently degrades the release to a no-op.
 _MEGA_MOE_DEEPGEMM_MODULE = (
     "tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm")
+_MEGA_MOE_CUTEDSL_MODULE = (
+    "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op")
+_PY_EXECUTOR_MODULE = "tensorrt_llm._torch.pyexecutor.py_executor"
 
 
 class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
@@ -243,6 +246,17 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                     mega_moe.release_symm_buffer_cache()
                 except BaseException as error:
                     symm_release_error = error
+            cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
+            if (cutedsl_megamoe is not None
+                    and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
+                try:
+                    py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
+                    if not (py_executor_mod is not None
+                            and py_executor_mod.has_live_py_executors()):
+                        cutedsl_megamoe.release_megamoe_caches()
+                except BaseException as error:
+                    if symm_release_error is None:
+                        symm_release_error = error
             # No rank may destroy its process group while a peer still needs that
             # group to retry symmetric-buffer destruction.
             symm_release_failures = mpi_comm().allgather(
@@ -340,6 +354,18 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             except Exception as e:
                 logger.error(
                     f"Failed to release MegaMoE symm buffers on shutdown: {e}")
+        cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
+        if (cutedsl_megamoe is not None
+                and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
+            try:
+                py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
+                if not (py_executor_mod is not None
+                        and py_executor_mod.has_live_py_executors()):
+                    cutedsl_megamoe.release_megamoe_caches()
+            except Exception as e:
+                logger.error(
+                    f"Failed to release CuteDSL MegaMoE caches on shutdown: {e}"
+                )
 
         # Destroy torch distributed process groups so that NCCL communicators
         # are torn down cleanly before MPI session shutdown and process exit.
