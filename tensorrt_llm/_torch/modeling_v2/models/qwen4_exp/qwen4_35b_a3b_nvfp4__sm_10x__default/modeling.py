@@ -916,6 +916,9 @@ class Qwen435bA3bNvfp4Core(DecoderModel):
         assert vcfg is not None, "the composite config carries no vision_config"
         self.vision_config = vcfg
         self.disable_mm_encoder = bool(getattr(model_config, "disable_mm_encoder", False))
+        self.breakable_prefill_cuda_graph = bool(
+            model_config.extra_attrs.get("breakable_prefill_cuda_graph", False)
+        )
         self.image_token_id = int(composite_config.image_token_id)
         self.video_token_id = int(composite_config.video_token_id)
 
@@ -4989,10 +4992,17 @@ class PrefillTarget:
 
     def _pad_mask(self, physical_tokens: int, device) -> torch.Tensor | None:
         """`[T, 1]` bool, True at a graph bucket's padding rows (past `_live_rows`), which the MoE
-        blocks keep out of the expert window. Computed on device on every attention-TP step (all
-        False when eager) so warmup and captured buckets tune the same pre-routed MoE key; None
-        under attention DP (whose round trip drops padding itself)."""
+        blocks keep out of the expert window. Computed on device on every attention-TP step when
+        breakable prefill graphs are enabled (all False when eager) so warmup and captured buckets
+        tune the same pre-routed MoE key; None for all-live steps without prefill graphs and under
+        attention DP (whose round trip drops padding itself)."""
         if self.core.dp_size != 1:
+            return None
+        if (
+            not self.core.breakable_prefill_cuda_graph
+            and physical_tokens == self._step.num_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             return None
         rows = torch.arange(physical_tokens, dtype=torch.int32, device=device)
         return torch.unsqueeze(rows >= self._live_rows, 1)
@@ -6502,14 +6512,10 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
         text = cfg.text_config
         _check_nvfp4_quant_config(model_config, text)
         quant_config = model_config.quant_config
-        if (
-            llm_args.kv_cache_config.dtype == "auto"
-            and quant_config.kv_cache_quant_algo is not None
-        ):
+        if quant_config.kv_cache_quant_algo is not None:
             raise NoTarget(
                 f"the checkpoint declares a {quant_config.kv_cache_quant_algo} KV cache; the "
-                "ModelCore loads no KV cache scales from the checkpoint (set "
-                "kv_cache_config.dtype instead)"
+                "ModelCore loads no KV cache scales from the checkpoint"
             )
         spec = model_config.spec_config
         if spec is not None:
