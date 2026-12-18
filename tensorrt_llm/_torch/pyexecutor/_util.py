@@ -5486,8 +5486,8 @@ def _create_kv_cache_manager(
         from ..attention.backends.flashinfer import FlashInferAttention
         from ..attention.backends.utils import get_attention_backend
         if (not issubclass(kv_cache_manager_cls, KVCacheManagerV2)
-                or get_attention_backend(_model_config.attn_backend)
-                is not FlashInferAttention):
+                or get_attention_backend(
+                    _model_config.attn_backend) is not FlashInferAttention):
             raise ValueError(
                 "fp8_k_nvfp4_v requires FlashInfer attention and KV cache manager V2."
             )
