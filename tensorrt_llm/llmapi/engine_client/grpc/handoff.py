@@ -66,6 +66,7 @@ _STYLE_NAMES = {s.name.lower(): p for p, s in PROTO_SCHEDULE_STYLE_TO_NATIVE.ite
 _UNSUPPORTED_FIELDS: tuple[str, ...] = (
     "multimodal_embedding_handles",
     "multimodal_hashes",
+    "multimodal_input",
     "mrope_position_ids_handle",
     "mrope_position_deltas_handle",
     "multimodal_input_layout",

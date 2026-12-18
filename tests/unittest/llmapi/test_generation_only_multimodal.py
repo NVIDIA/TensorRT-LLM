@@ -733,13 +733,20 @@ def test_generation_only_preserves_multimodal_cache_identity(llm):
     identity = MultimodalInput.from_components(
         [[1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
     )
-    disagg = replace(params(4), multimodal_input=asdict(identity))
+    disagg = replace(
+        params(4), multimodal_input=asdict(identity), multimodal_hashes=identity.multimodal_hashes
+    )
     mm = submit(llm, {"prompt_token_ids": [1, 91, 2, 91], "multi_modal_data": None}, disagg)
     assert mm.multimodal_input == identity
     mm.to_tensor("multimodal_data")
     assert mm.multimodal_data["mrope_config"]["mrope_position_deltas"].item() == 0
     submitted = llm._executor.requests[-1]["disaggregated_params"]
-    for field in ("multimodal_input", "mrope_position_ids_handle", "mrope_position_deltas_handle"):
+    for field in (
+        "multimodal_input",
+        "multimodal_hashes",
+        "mrope_position_ids_handle",
+        "mrope_position_deltas_handle",
+    ):
         assert getattr(submitted, field) is None
         assert getattr(disagg, field) is not None
 

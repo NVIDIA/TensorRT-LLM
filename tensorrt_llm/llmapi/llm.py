@@ -1308,6 +1308,7 @@ class BaseLLM:
                     disaggregated_params = replace(
                         disaggregated_params,
                         multimodal_input=None,
+                        multimodal_hashes=None,
                         mrope_position_ids_handle=None,
                         mrope_position_deltas_handle=None,
                         multimodal_input_layout=None)

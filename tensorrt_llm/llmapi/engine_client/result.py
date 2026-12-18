@@ -932,10 +932,24 @@ class GenerationResultBase:
             #    were already computed in encode phase, but mrope still needs forwarding)
             if (getattr(response_result, "mrope_position_ids_handle", None)
                     is not None and self.disaggregated_params is not None):
-                self._disaggregated_params.mrope_position_ids_handle = (
-                    response_result.mrope_position_ids_handle)
-                self._disaggregated_params.mrope_position_deltas_handle = (
-                    response_result.mrope_position_deltas_handle)
+                from ..._torch.shared_tensor import (
+                    SharedTensorContainer, _SharedTensorRebuildMethodRegistry)
+
+                # Consume local wire exports before relaying the handoff to another host.
+                for name in ("mrope_position_ids_handle",
+                             "mrope_position_deltas_handle"):
+                    handle = getattr(response_result, name)
+                    if (isinstance(handle, dict) and handle.get("method_key")
+                            == _SharedTensorRebuildMethodRegistry.REBUILD_CPU):
+                        from ...executor.zmq_wire.tensor_handles import \
+                            VerifiedTensorHandle
+                        if isinstance(handle, VerifiedTensorHandle):
+                            container = SharedTensorContainer.from_dict(handle)
+                            # Import consumed the lease even if postprocessing fails.
+                            setattr(response_result, name, None)
+                            handle = SharedTensorContainer.from_tensor_bytes(
+                                container.get_local_view()).dump_to_dict()
+                    setattr(self._disaggregated_params, name, handle)
 
             # Processing background errors here ASAF during generation.
             if self._background_error_handler and (

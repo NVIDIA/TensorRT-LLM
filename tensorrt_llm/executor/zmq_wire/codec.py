@@ -62,6 +62,7 @@ from .tensor_handles import (
     is_local_tensor_handle,
     release_external_tensor_handle,
     request_tensor_handles,
+    share_tensor_bytes,
 )
 from .transport import StrictProtoWireError, UnsupportedCallableError
 
@@ -2392,6 +2393,9 @@ def _encode_requests_into(
                 return descriptor
             key = id(value)
             if key not in encoded_handles:
+                if (shared := share_tensor_bytes(value)) is not None:
+                    _record_encode_rollback(lambda: release_external_tensor_handle(shared))
+                    value = shared
                 descriptor = encode_external_tensor_handle(value)
                 if descriptor is value:
                     copied = pb.common_pb2.ExternalTensorHandle()
