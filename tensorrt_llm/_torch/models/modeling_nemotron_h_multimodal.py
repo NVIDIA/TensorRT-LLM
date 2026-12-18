@@ -68,7 +68,6 @@ from .modeling_multimodal_mixin import (
     encode_multimodal_by_groups,
 )
 from .modeling_multimodal_utils import (
-    _is_mm_disagg,
     filter_mm_token_from_input_ids,
     find_input_mm_embeds,
     fuse_input_embeds,
@@ -79,7 +78,11 @@ from .modeling_multimodal_utils import (
 from .modeling_nemotron_h import NemotronHForCausalLM
 from .modeling_parakeet import ParakeetExtractor, ProjectedParakeet
 from .modeling_radio import RADIOVisionModel, calc_seq_len, calc_seq_lens, radio_prefix_token_counts
-from .modeling_utils import register_auto_model, register_vision_encoder
+from .modeling_utils import (
+    register_auto_model,
+    register_vision_encoder,
+    resolve_text_recurrent_state_dtype,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
@@ -3019,8 +3022,8 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         # to be the LLM-only config and no longer has vision_config /
         # sound_config / force_image_size / etc.
         mm_pretrained = self._mm_model_config.pretrained_config
-        # Normal workers own encoders. MM E/P handoff uses attached embeddings.
-        is_multimodal_encoder_worker = not _is_mm_disagg()
+        # A worker without encoders uses attached embeddings.
+        is_multimodal_encoder_worker = not self._mm_model_config.disable_mm_encoder
         if self.vision_encoder is None and is_multimodal_encoder_worker:
             self.vision_encoder = NemotronHVisionEncoder(self._mm_model_config).eval().to("cuda")
         sound_config = getattr(mm_pretrained, "sound_config", None)
@@ -3108,6 +3111,10 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
     ) -> Literal["PYTHON"]:
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
+
+    get_recurrent_state_dtype = staticmethod(
+        partial(resolve_text_recurrent_state_dtype, text_field="llm_config")
+    )
 
     @staticmethod
     def get_recurrent_state_spec(

@@ -300,7 +300,11 @@ def test_worker_classifies_callable_drift_during_prepass(
     ("old", "new", "error"),
     [
         ("", "", ""),
-        ("topk_indices, metadata,", "unrelated_indices, metadata,", "remaps the predicted Top-K"),
+        (
+            "topk_indices,\n            metadata,",
+            "unrelated_indices,\n            metadata,",
+            "remaps the predicted Top-K",
+        ),
         (
             "return topk_indices_global",
             "topk_indices_global = unrelated_indices\n        return topk_indices_global",

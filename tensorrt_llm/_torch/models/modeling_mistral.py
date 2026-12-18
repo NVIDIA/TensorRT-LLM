@@ -831,7 +831,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> MistralTokenizer:
         return self._tokenizer
 
     @property

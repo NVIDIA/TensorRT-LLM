@@ -62,6 +62,7 @@ from ...accuracy_core import (
     assert_acceptance_length_for_llm,
 )
 from .._env import scoped_env_overrides
+from .._peer_memory import skip_unsupported_peer_placement
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
 skip_not_sm103 = pytest.mark.skipif(
@@ -85,7 +86,12 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
     SPARSE_ATTENTION_CONFIG = {"algorithm": "csa2", "enable_heuristic_topk": True}
 
     @contextlib.contextmanager
-    def _llm(self, **engine_kwargs):
+    def _llm(self, *, images=False, **engine_kwargs):
+        skip_unsupported_peer_placement(engine_kwargs["tensor_parallel_size"], "DeepSeek-V4.1")
+        if images:
+            engine_kwargs["custom_tokenizer"] = "deepseek_v41"
+        else:
+            engine_kwargs["disable_mm_encoder"] = True
         # The target checks its step contract on the first forward and only when asked; it travels
         # as ``env_overrides`` because the check runs where the metadata does, on the rank.
         with (
@@ -94,7 +100,6 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
                 self.MODEL_PATH,
                 modeling_v2="require",
                 trust_remote_code=True,
-                disable_mm_encoder=True,
                 enable_chunked_prefill=True,
                 sparse_attention_config=self.SPARSE_ATTENTION_CONFIG,
                 env_overrides=rank_env,
@@ -120,19 +125,7 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
 
     def _mmmu(self, **engine_kwargs):
         """MMMU with the image encoder on (``disable_mm_encoder`` left off): the target's image class."""
-        with (
-            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
-            LLM(
-                self.MODEL_PATH,
-                modeling_v2="require",
-                trust_remote_code=True,
-                custom_tokenizer="deepseek_v41",
-                enable_chunked_prefill=True,
-                sparse_attention_config={"algorithm": "csa2", "enable_heuristic_topk": True},
-                env_overrides=rank_env,
-                **engine_kwargs,
-            ) as llm,
-        ):
+        with self._llm(images=True, **engine_kwargs) as llm:
             task = MMMU(self.MODEL_NAME)
             task.evaluate(
                 llm,

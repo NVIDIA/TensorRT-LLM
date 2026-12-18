@@ -84,6 +84,128 @@ def test_manager_does_not_retain_attention() -> None:
     assert manager.fmha_libs == []
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "cache_update",
+        "fused_qkv",
+        "key_input",
+        "value_input",
+        "query_rank",
+        "query_width",
+        "query_dtype",
+        "attention_input_type",
+        "use_paged_context_fmha",
+        "kv_cache_block_offsets",
+        "host_kv_cache_pool_pointers",
+        "host_kv_cache_pool_mapping",
+    ],
+)
+def test_fmha_cache_separates_read_only_context_inputs(
+    monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    """A cached fill or read-only selection cannot admit a different input contract."""
+
+    class ReadOnlyFmha(FakeFmha):
+        def _is_supported(
+            self,
+            q: torch.Tensor,
+            k: torch.Tensor | None,
+            v: torch.Tensor | None,
+            metadata: object,
+            forward_args: AttentionForwardArgs,
+            *,
+            phase: FmhaPhase | None = None,
+        ) -> bool:
+            return (
+                k is None
+                and v is None
+                and super()._is_supported(q, k, v, metadata, forward_args, phase=phase)
+            )
+
+    attn, manager = _make_manager()
+    events: list[tuple] = []
+    writer = FakeFmha(
+        attn,
+        "writer",
+        events,
+        support_predicate=lambda args: args.is_fused_qkv and args.update_kv_cache,
+    )
+
+    def supports_read_only(q: torch.Tensor, metadata: object) -> bool:
+        meta = cast(SimpleNamespace, metadata)
+        return (
+            q.ndim == 2
+            and q.shape[-1] == 4
+            and q.dtype == torch.float32
+            and meta.use_paged_context_fmha
+            and meta.kv_cache_block_offsets is not None
+            and meta.host_kv_cache_pool_pointers is not None
+            and meta.host_kv_cache_pool_mapping is not None
+        )
+
+    reader = ReadOnlyFmha(
+        attn,
+        "reader",
+        events,
+        support_predicate=lambda args: not args.is_fused_qkv
+        and not args.update_kv_cache
+        and args.attention_input_type == AttentionInputType.context_only,
+        request_support_predicate=supports_read_only,
+    )
+    manager.fmha_libs = [writer, reader]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=2)
+    metadata.use_paged_context_fmha = True
+    table = torch.empty(1, dtype=torch.int32)
+    metadata.kv_cache_block_offsets = table
+    metadata.host_kv_cache_pool_pointers = table
+    metadata.host_kv_cache_pool_mapping = table
+    fill_args = AttentionForwardArgs(
+        is_fused_qkv=True,
+        update_kv_cache=True,
+        attention_input_type=AttentionInputType.context_only,
+    )
+    read_args = AttentionForwardArgs(
+        is_fused_qkv=False,
+        update_kv_cache=False,
+        attention_input_type=AttentionInputType.context_only,
+    )
+    q = torch.empty((2, 4))
+    monkeypatch.setattr(fmha_manager, "_is_fmha_cache_enabled", lambda: True)
+    assert manager.select(attn, torch.empty((2, 12)), None, None, metadata, fill_args) is writer
+    assert manager.select(attn, q, None, None, metadata, read_args) is reader
+
+    with monkeypatch.context() as change:
+        invalid_q = q
+        k: torch.Tensor | None = None
+        v: torch.Tensor | None = None
+        if invalid == "cache_update":
+            change.setattr(read_args, "update_kv_cache", True)
+        elif invalid == "fused_qkv":
+            change.setattr(read_args, "is_fused_qkv", True)
+        elif invalid == "key_input":
+            k = q
+        elif invalid == "value_input":
+            v = q
+        elif invalid == "query_rank":
+            invalid_q = q.flatten()
+        elif invalid == "query_width":
+            invalid_q = torch.empty((2, 5))
+        elif invalid == "query_dtype":
+            invalid_q = q.double()
+        elif invalid == "attention_input_type":
+            change.setattr(read_args, invalid, AttentionInputType.generation_only)
+        elif invalid == "use_paged_context_fmha":
+            change.setattr(metadata, invalid, False)
+        else:
+            change.setattr(metadata, invalid, None)
+        assert manager.select(attn, invalid_q, k, v, metadata, read_args) is None
+
+    calls = len(events)
+    assert manager.select(attn, q, None, None, metadata, read_args) is reader
+    assert len(events) == calls
+
+
 def test_select_non_mla_fmha_combines_supported_phases() -> None:
     events: list[tuple] = []
     attn, manager = _make_manager()
