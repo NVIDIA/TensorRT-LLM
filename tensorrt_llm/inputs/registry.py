@@ -2029,8 +2029,10 @@ def create_input_processor_with_hash(
         mm_data = inputs.get("multi_modal_data", {})
         for modality in ("image", "video"):
             items = mm_data.get(modality)
-            # One clip given as frames can mix them too.
-            if isinstance(items, (list, tuple)) and items:
+            # One clip given as frames can mix them too, also passed bare.
+            if items is not None and not isinstance(items, (list, tuple)):
+                items = [items]
+            if items:
                 validate_media_representations(modality, items)
         # Any subset of the supported modalities is eligible for hashing.
         # ``None`` and empty-container payloads are skipped so an empty bucket
