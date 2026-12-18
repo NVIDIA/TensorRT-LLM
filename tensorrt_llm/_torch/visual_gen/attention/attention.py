@@ -30,7 +30,7 @@ from ..modules.rms_norm import RMSNormTPAware
 from .backends.dense_fp8 import LOG2E, dense_fp8_serves
 from .backends.interface import AttentionBackend, AttentionTensorLayout
 from .backends.parallel import wrap_parallel_attention
-from .backends.utils import create_attention, is_quant_excluded
+from .backends.utils import create_attention, get_quant_algorithm, is_quant_excluded
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.args import AttentionConfig
