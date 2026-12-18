@@ -2089,7 +2089,7 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tp(
                     f"got tp_mode={lm_head.tp_mode!r}, gather_output={lm_head.gather_output}, "
                     f"padding_size={lm_head.padding_size}, dtype={lm_head.weight.dtype}"
                 )
-            lm_head_out_dtype = getattr(lm_head, "dtype", None) or lm_head.weight.dtype
+            lm_head_out_dtype = getattr(lm_head, "output_dtype", None) or lm_head.weight.dtype
             if mapping.tp_size <= 8 and lm_head_out_dtype == torch.bfloat16:
                 self._logits_gather = build_logits_gather(
                     _LOGITS_GATHER_ROWS,

@@ -1287,3 +1287,48 @@ def test_possible_blocker_hardening_guards() -> None:
     )
     assert bool(torch.isfinite(tp_ref).all())
     assert bool((tp_ref[1] == 0).all())
+
+
+def test_sm107_tp_logits_gather_checks_lm_head_output_dtype(monkeypatch) -> None:
+    """`ModelingV2MistralLarge4Nvfp4Sm107Tp.post_load_weights` builds the BF16 symmetric
+    logits gather when `lm_head.output_dtype` is None (auto) and skips it for float32."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
+
+    built_calls: list[tuple[int, int, int, int]] = []
+    monkeypatch.setattr(
+        tp_mod,
+        "build_logits_gather",
+        lambda rows, shard, rank, world: built_calls.append((rows, shard, rank, world))
+        or SimpleNamespace(rows=rows),
+    )
+    monkeypatch.setattr(tp_mod.DecoderModelForCausalLM, "post_load_weights", lambda self: None)
+
+    for output_dtype, expect_built in ((None, True), (torch.float32, False)):
+        built_calls.clear()
+        shell = object.__new__(tp_mod.ModelingV2MistralLarge4Nvfp4Sm107Tp)
+        shell.__dict__.update(
+            model=SimpleNamespace(post_load_weights=lambda: None),
+            draft_model=None,
+            spec_worker=SimpleNamespace(post_load_weights=lambda: None),
+            model_config=SimpleNamespace(
+                mapping=_mapping("tp", 4),
+                pretrained_config=SimpleNamespace(vision_config=None),
+            ),
+            lm_head=SimpleNamespace(
+                tp_mode="column",
+                gather_output=True,
+                padding_size=0,
+                dtype=torch.bfloat16,
+                output_dtype=output_dtype,
+                weight=torch.empty((51200, 6144), dtype=torch.bfloat16),
+            ),
+        )
+        shell.post_load_weights()
+        if expect_built:
+            assert shell._logits_gather is not None
+            assert len(built_calls) == 1
+        else:
+            assert shell._logits_gather is None
+            assert built_calls == []
