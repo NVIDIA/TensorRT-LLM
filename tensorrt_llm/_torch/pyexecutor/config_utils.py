@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import math
+import os
 from collections.abc import Mapping as AbcMapping
 from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
 
@@ -182,6 +184,50 @@ def dspark_layer_window_size(use_swa: bool, swa_window: int,
             and not _is_sliding_attention_layer(layer_types[layer_idx])):
         return (-1, -1)
     return (swa_window - 1, swa_window - 1)
+
+
+def allow_long_max_model_len(value: Optional[str] = None) -> bool:
+    """Whether ``TLLM_ALLOW_LONG_MAX_MODEL_LEN`` keeps a ``max_seq_len`` above
+    the model's context instead of clamping it.
+
+    Args:
+        value: The variable's value to check; None reads the environment.
+    """
+    if value is None:
+        value = os.getenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", "0")
+    return str(value).lower() in ("1", "true", "yes", "y")
+
+
+def infer_max_seq_len_from_config(pretrained_config) -> int:
+    """Return the context length a Hugging Face config declares.
+
+    This is ``max_position_embeddings``, read from ``text_config`` for a
+    composite config, times the RoPE scaling factor of RoPE types that do not
+    scale on their own. Without ``max_position_embeddings`` it is 2048.
+    """
+    rope_scaling = getattr(pretrained_config, "rope_scaling", None)
+    rope_factor = 1
+    if rope_scaling is not None:
+        rope_type = rope_scaling.get("type", rope_scaling.get("rope_type"))
+        if rope_type not in ("su", "longrope", "llama3", "yarn"):
+            rope_factor = rope_scaling.get("factor", 1.0)
+
+    inferred_max_seq_len = 2048
+    max_position_embeddings = getattr(pretrained_config,
+                                      "max_position_embeddings", None)
+    if max_position_embeddings is None and hasattr(pretrained_config,
+                                                   "text_config"):
+        max_position_embeddings = getattr(pretrained_config.text_config,
+                                          "max_position_embeddings", None)
+    if max_position_embeddings is not None:
+        inferred_max_seq_len = max_position_embeddings
+
+    if rope_factor != 1:
+        inferred_max_seq_len = int(math.ceil(inferred_max_seq_len *
+                                             rope_factor))
+        logger.warning(f"max_seq_len is scaled to {inferred_max_seq_len} by "
+                       f"rope scaling {rope_factor}")
+    return inferred_max_seq_len
 
 
 def is_hybrid_linear(config):
@@ -1424,7 +1470,9 @@ def load_pretrained_config(model_name_or_path: str,
     else:
         try:
             model_config = transformers.AutoConfig.from_pretrained(
-                model_name_or_path, trust_remote_code=trust_remote_code)
+                model_name_or_path,
+                trust_remote_code=trust_remote_code,
+                revision=kwargs.get("revision"))
         except Exception as exc:
             # Retried only on failure, so a transformers that parses the
             # checkpoint itself never reaches this. Broad by necessity: the

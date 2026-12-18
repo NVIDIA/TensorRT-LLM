@@ -50,13 +50,16 @@ it for these questions:
 | Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks the model class (`resolve_recurrent_kv_cache_manager_cls`) |
 | How a recurrent manager is constructed | `_create_kv_cache_manager`; see "Construction" below |
 
-The predicate `is_hybrid_linear` (`pyexecutor/config_utils.py`) is still read in three places:
+The predicate `is_hybrid_linear` (`pyexecutor/config_utils.py`) is still read in four places:
 
 - The entry of `get_kv_cache_manager_cls` and `_validate_and_adjust_mamba_snapshot_config` in
   `pyexecutor/model_loader.py`. Either can be given the composite config of Nemotron-H multimodal,
   Qwen3.5 VL or MiniCPM-V 4.6. The predicate does not recognise these configs while their wrappers
   declare state, so reading the declaration there changes the answer for these models.
 - `tools/layer_wise_benchmarks`, which constructs its cache managers on its own.
+- `_is_hybrid_recurrent_model` in `bench/benchmark/utils/general.py`, which decides whether
+  `trtllm-bench` sets a default `kv_cache_config.avg_seq_len`. Like `get_kv_cache_manager_cls`, it
+  asks the declaration first and falls back to the predicate for families without a built-in class.
 
 The per-family predicates remain elsewhere in shared code, for example where the arguments of a
 V1 hybrid manager are chosen ("Construction" below), and so do `isinstance` checks on the

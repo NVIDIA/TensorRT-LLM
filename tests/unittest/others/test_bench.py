@@ -25,6 +25,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.bench.benchmark import get_general_cli_options
 from tensorrt_llm.bench.benchmark.utils.general import get_settings
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
@@ -999,3 +1000,270 @@ def test_report_reads_config_json_in_the_hugging_face_format(tmp_path):
     engine = _engine_report(checkpoint, None)
     assert engine["dtype"] == "bfloat16"
     assert engine["quantization"] is None
+
+
+_QWEN3_5_CONFIG = SimpleNamespace(
+    model_type="qwen3_5_moe",
+    architectures=["Qwen3_5MoeForCausalLM"],
+    max_position_embeddings=262144,
+)
+# Released Qwen3.5 checkpoints load as this composite config, which `is_hybrid_linear` does not
+# recognise; the model class declares the hybrid cache manager.
+_QWEN3_5_VL_CONFIG = SimpleNamespace(
+    model_type="qwen3_5_moe",
+    architectures=["Qwen3_5MoeForConditionalGeneration"],
+    text_config=SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"]),
+)
+# A Modeling V2 family with no built-in class to declare its manager: only `is_hybrid_linear`
+# recognises it.
+_KIMI_K31_CONFIG = SimpleNamespace(
+    model_type="kimi_k31",
+    architectures=["KimiK31ForConditionalGeneration"],
+    text_config=SimpleNamespace(model_type="kimi_linear", linear_attn_config={"kda_layers": [1]}),
+)
+_LLAMA_CONFIG = SimpleNamespace(model_type="llama", architectures=["LlamaForCausalLM"])
+
+
+def _kv_cache_config(
+    tmp_path: Path,
+    pretrained_config: SimpleNamespace,
+    yaml_text: str | None = None,
+    metadata: SimpleNamespace | None = None,
+    **params: object,
+) -> dict:
+    """Run get_settings with explicit limits; return its kv_cache_config."""
+    params = {
+        "tp": 1,
+        "pp": 1,
+        "ep": 1,
+        "max_batch_size": 8,
+        "max_num_tokens": 2048,
+        "modality": None,
+        **params,
+    }
+    if yaml_text is not None:
+        options = tmp_path / "extra_llm_api_options.yaml"
+        options.write_text(yaml_text)
+        params["extra_llm_api_options"] = str(options)
+    if metadata is None:
+        metadata = SimpleNamespace(
+            max_isl=300, avg_isl=256, avg_osl=200, avg_sequence_length=456, max_sequence_length=600
+        )
+    with mock.patch(
+        "tensorrt_llm.bench.benchmark.utils.general.load_pretrained_config",
+        return_value=pretrained_config,
+    ):
+        settings = get_settings(params, metadata, "org/model", None)
+    return settings["performance_options"]["pytorch_config"]["kv_cache_config"]
+
+
+@pytest.mark.parametrize(
+    "pretrained_config",
+    [_QWEN3_5_CONFIG, _QWEN3_5_VL_CONFIG, _KIMI_K31_CONFIG],
+    ids=["qwen3_5_text", "qwen3_5_composite", "kimi_k31_composite"],
+)
+def test_hybrid_model_defaults_avg_seq_len_to_dataset_sequence_length(
+    tmp_path: Path, pretrained_config: SimpleNamespace
+) -> None:
+    assert _kv_cache_config(tmp_path, pretrained_config)["avg_seq_len"] == 456
+
+
+def test_hybrid_model_counts_every_turn_of_a_multi_turn_dataset(tmp_path: Path) -> None:
+    metadata = SimpleNamespace(
+        max_isl=300, avg_isl=200, avg_osl=512, avg_sequence_length=2248, max_sequence_length=2500
+    )
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, metadata=metadata)
+    assert kv_cache_config["avg_seq_len"] == 2248
+
+
+def test_multimodal_dataset_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, modality="image")
+    assert "avg_seq_len" not in kv_cache_config
+
+
+def test_non_hybrid_model_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
+    assert "avg_seq_len" not in _kv_cache_config(tmp_path, _LLAMA_CONFIG)
+
+
+@pytest.mark.parametrize(
+    "yaml_text,expected",
+    [
+        ("kv_cache_config:\n  avg_seq_len: 1024\n", 1024),
+        ("kv_cache_config:\n  avg_seq_len: null\n", None),
+    ],
+)
+def test_hybrid_model_keeps_avg_seq_len_from_yaml(
+    tmp_path: Path, yaml_text: str, expected: int | None
+) -> None:
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, yaml_text)
+    assert kv_cache_config["avg_seq_len"] == expected
+
+
+def test_mistral_native_checkpoint_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, "checkpoint_format: mistral\n")
+    assert "avg_seq_len" not in kv_cache_config
+
+
+def test_model_kwargs_leave_avg_seq_len_unset(tmp_path: Path) -> None:
+    kv_cache_config = _kv_cache_config(
+        tmp_path, _QWEN3_5_CONFIG, "model_kwargs:\n  max_position_embeddings: 400\n"
+    )
+    assert "avg_seq_len" not in kv_cache_config
+
+
+def _settings_reading_config(tmp_path: Path, yaml_text: str | None, load_config: mock.Mock) -> dict:
+    """Run get_settings with load_config as the model config reader."""
+    params = {"tp": 1, "pp": 1, "ep": 1, "max_batch_size": 8, "max_num_tokens": 2048}
+    params["modality"] = None
+    if yaml_text is not None:
+        options = tmp_path / "extra_llm_api_options.yaml"
+        options.write_text(yaml_text)
+        params["extra_llm_api_options"] = str(options)
+    metadata = SimpleNamespace(
+        max_isl=300, avg_isl=256, avg_osl=200, avg_sequence_length=456, max_sequence_length=600
+    )
+    with mock.patch(
+        "tensorrt_llm.bench.benchmark.utils.general.load_pretrained_config", load_config
+    ):
+        settings = get_settings(params, metadata, "org/model", None)
+    return settings["performance_options"]["pytorch_config"]["kv_cache_config"]
+
+
+@pytest.mark.parametrize(
+    "yaml_text,expected_revision,expected_trust",
+    [
+        (None, None, True),
+        ("revision: abc123\n", "abc123", True),
+        ("hf_revision: abc123\n", "abc123", True),
+        ("trust_remote_code: false\n", None, False),
+    ],
+    ids=["default", "revision", "hf_revision", "untrusted"],
+)
+def test_avg_seq_len_reads_the_config_as_the_llm_loads_it(
+    tmp_path: Path,
+    yaml_text: str | None,
+    expected_revision: str | None,
+    expected_trust: bool,
+) -> None:
+    load_config = mock.Mock(return_value=_QWEN3_5_CONFIG)
+    _settings_reading_config(tmp_path, yaml_text, load_config)
+    load_config.assert_called_once_with(
+        "org/model", trust_remote_code=expected_trust, revision=expected_revision
+    )
+
+
+def test_untrusted_remote_code_config_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
+    load_config = mock.Mock(side_effect=ValueError("requires trust_remote_code=True"))
+    kv_cache_config = _settings_reading_config(tmp_path, "trust_remote_code: false\n", load_config)
+    assert "avg_seq_len" not in kv_cache_config
+
+
+def test_trusted_config_read_failure_propagates(tmp_path: Path) -> None:
+    load_config = mock.Mock(side_effect=ValueError("malformed config"))
+    with pytest.raises(ValueError, match="malformed config"):
+        _settings_reading_config(tmp_path, None, load_config)
+
+
+def test_auto_config_fallback_reads_the_pinned_revision(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    with mock.patch(
+        "transformers.AutoConfig.from_pretrained",
+        return_value=SimpleNamespace(model_type="llama"),
+    ) as from_pretrained:
+        load_pretrained_config(str(tmp_path), trust_remote_code=False, revision="abc123")
+    from_pretrained.assert_called_once_with(
+        str(tmp_path), trust_remote_code=False, revision="abc123"
+    )
+
+
+def test_hybrid_model_with_pool_ratio_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
+    kv_cache_config = _kv_cache_config(
+        tmp_path, _QWEN3_5_CONFIG, "kv_cache_config:\n  pool_ratio: [1.0]\n"
+    )
+    assert "avg_seq_len" not in kv_cache_config
+    assert kv_cache_config["pool_ratio"] == [1.0]
+
+
+@pytest.mark.parametrize(
+    "yaml_text,params,expected",
+    [
+        (None, {"max_seq_len": 400}, 400),
+        ("max_seq_len: 300\n", {}, 300),
+        # The CLI value takes precedence over the YAML value.
+        ("max_seq_len: 300\n", {"max_seq_len": 350}, 350),
+        ("max_seq_len: 300\n", {"max_seq_len": 4096}, 456),
+        (None, {"max_seq_len": 4096}, 456),
+    ],
+)
+def test_hybrid_model_caps_avg_seq_len_at_max_seq_len(
+    tmp_path: Path, yaml_text: str | None, params: dict, expected: int
+) -> None:
+    kv_cache_config = _kv_cache_config(tmp_path, _QWEN3_5_CONFIG, yaml_text, **params)
+    assert kv_cache_config["avg_seq_len"] == expected
+
+
+@pytest.mark.parametrize(
+    "pretrained_config",
+    [
+        SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400}),
+        SimpleNamespace(
+            **{
+                **vars(_QWEN3_5_VL_CONFIG),
+                "text_config": SimpleNamespace(
+                    architectures=["Qwen3_5MoeForCausalLM"], max_position_embeddings=400
+                ),
+            }
+        ),
+    ],
+    ids=["top_level", "text_config"],
+)
+def test_hybrid_model_caps_avg_seq_len_at_model_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pretrained_config: SimpleNamespace
+) -> None:
+    monkeypatch.delenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+    assert _kv_cache_config(tmp_path, pretrained_config)["avg_seq_len"] == 400
+
+
+def test_allow_long_max_model_len_skips_the_model_context_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    pretrained_config = SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400})
+    assert _kv_cache_config(tmp_path, pretrained_config)["avg_seq_len"] == 456
+
+
+def test_allow_long_max_model_len_keeps_the_context_cap_without_a_max_seq_len(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With max_seq_len null in the YAML, the runtime uses the model's context length even when
+    # TLLM_ALLOW_LONG_MAX_MODEL_LEN is set.
+    monkeypatch.setenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    pretrained_config = SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400})
+    kv_cache_config = _kv_cache_config(tmp_path, pretrained_config, "max_seq_len: null\n")
+    assert kv_cache_config["avg_seq_len"] == 400
+
+
+@pytest.mark.parametrize(
+    "process_value,override_value,expected",
+    [
+        (None, "1", 456),
+        ("1", "0", 400),
+    ],
+    ids=["override_allows", "override_disallows"],
+)
+def test_env_overrides_decide_the_model_context_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_value: str | None,
+    override_value: str,
+    expected: int,
+) -> None:
+    # The runtime applies the YAML's env_overrides before it clamps max_seq_len.
+    if process_value is None:
+        monkeypatch.delenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", process_value)
+    pretrained_config = SimpleNamespace(**{**vars(_QWEN3_5_CONFIG), "max_position_embeddings": 400})
+    yaml_text = f"env_overrides:\n  TLLM_ALLOW_LONG_MAX_MODEL_LEN: '{override_value}'\n"
+    kv_cache_config = _kv_cache_config(tmp_path, pretrained_config, yaml_text, max_seq_len=4096)
+    assert kv_cache_config["avg_seq_len"] == expected

@@ -10,6 +10,11 @@ from typing import Dict, List, Union
 import yaml
 
 from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._torch.models.modeling_utils import \
+    resolve_recurrent_kv_cache_manager_cls
+from tensorrt_llm._torch.pyexecutor.config_utils import (
+    allow_long_max_model_len, infer_max_seq_len_from_config, is_hybrid_linear,
+    load_pretrained_config)
 from tensorrt_llm._torch.pyexecutor.model_loader import \
     validate_and_set_kv_cache_quant
 from tensorrt_llm.bench.dataclasses.general import (DatasetMetadata,
@@ -68,6 +73,116 @@ def _tuning_model_configs(model: str, model_path: Union[Path, None],
     return model_config, load_runtime_model_config(checkpoint)
 
 
+def _is_hybrid_recurrent_model(pretrained_config) -> bool:
+    """Whether the runtime builds a hybrid recurrent cache manager for a config.
+
+    Mirrors ``get_kv_cache_manager_cls``: the model class declares the
+    manager, which also covers VLM wrappers such as the composite Qwen3.5
+    config, and ``is_hybrid_linear`` covers families with no built-in class
+    to declare one.
+    """
+    return (resolve_recurrent_kv_cache_manager_cls(pretrained_config)
+            is not None or is_hybrid_linear(pretrained_config))
+
+
+def _effective_max_seq_len(llm_args_dict: dict, params: dict,
+                           dataset_metadata: DatasetMetadata,
+                           pretrained_config) -> int:
+    """Return the ``max_seq_len`` the runtime will use for this benchmark.
+
+    The bench passes the CLI value, else the dataset's longest sequence; a
+    YAML ``max_seq_len`` overrides the latter. The runtime then uses the
+    model's context length when the value is None, and clamps a larger value
+    to it unless ``TLLM_ALLOW_LONG_MAX_MODEL_LEN`` keeps it. The YAML's
+    ``env_overrides`` sets that variable for the run, so its value there
+    takes precedence over this process's environment.
+    """
+    if params.get("max_seq_len") is not None:
+        max_seq_len = params["max_seq_len"]
+    elif "max_seq_len" in llm_args_dict:
+        max_seq_len = llm_args_dict["max_seq_len"]
+    else:
+        max_seq_len = dataset_metadata.max_sequence_length
+    context_len = infer_max_seq_len_from_config(pretrained_config)
+    if max_seq_len is None:
+        return context_len
+    max_seq_len = int(max_seq_len)
+    env_overrides = llm_args_dict.get("env_overrides") or {}
+    allow_long = allow_long_max_model_len(
+        env_overrides.get("TLLM_ALLOW_LONG_MAX_MODEL_LEN"))
+    if max_seq_len > context_len and not allow_long:
+        return context_len
+    return max_seq_len
+
+
+def _default_avg_seq_len(
+        kv_cache_config: dict, llm_args_dict: dict, params: dict,
+        dataset_metadata: DatasetMetadata, checkpoint: str,
+        checkpoint_format: Union[str, None]) -> Union[int, None]:
+    """Return the dataset's average sequence length for a hybrid model.
+
+    Hybrid Mamba and linear-attention models size their KV cache manager v2
+    pools from ``kv_cache_config.avg_seq_len``. The value is the dataset's
+    average sequence length, the ISL plus every turn's OSL, and it is taken
+    only when the user configures neither ``avg_seq_len`` nor
+    ``pool_ratio``. The model config is read at the revision and with the
+    ``trust_remote_code`` setting the LLM uses; a config that needs remote
+    code the LLM may not run gets no default. The value is capped at the
+    ``max_seq_len`` the runtime will use, since KV cache manager v2 rejects a
+    larger value. Mistral-native checkpoints hold no hybrid model, and
+    multimodal datasets have no known input lengths, so neither gets a
+    default. Nor does a YAML that sets ``model_kwargs``, which can change the
+    model's context length after the checkpoint config read here.
+
+    Returns:
+        The default ``avg_seq_len``, or None when no default applies.
+    """
+    if "avg_seq_len" in kv_cache_config or kv_cache_config.get(
+            "pool_ratio") is not None:
+        return None
+    if checkpoint_format in (CheckpointFormat.MISTRAL,
+                             CheckpointFormat.MISTRAL_LARGE_3):
+        return None
+    avg_seq_len = dataset_metadata.avg_sequence_length
+    if avg_seq_len < 1:
+        return None
+    # Read the config as the LLM loads it: at the revision the YAML pins
+    # (hf_revision is its alias), and running checkpoint code only when the
+    # LLM's trust_remote_code, which the bench sets unless the YAML does,
+    # allows it.
+    revision = llm_args_dict.get("revision", llm_args_dict.get("hf_revision"))
+    trust_remote_code = llm_args_dict.get("trust_remote_code", True)
+    try:
+        pretrained_config = load_pretrained_config(
+            checkpoint, trust_remote_code=trust_remote_code, revision=revision)
+    except ValueError as e:
+        if trust_remote_code:
+            raise
+        logger.info(
+            "Leaving kv_cache_config.avg_seq_len to the runtime: the model "
+            f"config cannot be read without trust_remote_code ({e}).")
+        return None
+    if not _is_hybrid_recurrent_model(pretrained_config):
+        return None
+    if params.get("modality") is not None:
+        logger.info(
+            "Leaving kv_cache_config.avg_seq_len to the runtime: the input "
+            "lengths of a multimodal dataset are not known before the run.")
+        return None
+    if llm_args_dict.get("model_kwargs"):
+        logger.info(
+            "Leaving kv_cache_config.avg_seq_len to the runtime: model_kwargs "
+            "can change the model's context length.")
+        return None
+    max_seq_len = _effective_max_seq_len(llm_args_dict, params,
+                                         dataset_metadata, pretrained_config)
+    if avg_seq_len > max_seq_len:
+        logger.info(f"Capping the default kv_cache_config.avg_seq_len from "
+                    f"{avg_seq_len} to max_seq_len, {max_seq_len}.")
+        avg_seq_len = max_seq_len
+    return avg_seq_len
+
+
 def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
                  model_path: Union[Path, None]) -> Dict[str, Union[str, int]]:
     """Retrieve basic runtime config for pytorch backend path
@@ -87,6 +202,7 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
     kv_cache_dtype = "auto"
     mamba_ssm_cache_dtype = params.get("mamba_ssm_cache_dtype", "auto")
     kv_cache_config = {}
+    llm_args_dict = {}
     if extra_llm_api_options:
         with open(extra_llm_api_options, 'r') as f:
             llm_args_dict = yaml.safe_load(f)
@@ -184,6 +300,15 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
 
     kv_cache_config["dtype"] = kv_cache_dtype
     kv_cache_config["mamba_ssm_cache_dtype"] = mamba_ssm_cache_dtype
+    checkpoint = str(model_path or model)
+    avg_seq_len = _default_avg_seq_len(kv_cache_config, llm_args_dict, params,
+                                       dataset_metadata, checkpoint,
+                                       checkpoint_format)
+    if avg_seq_len is not None:
+        kv_cache_config["avg_seq_len"] = avg_seq_len
+        logger.info(
+            f"Setting kv_cache_config.avg_seq_len to {avg_seq_len}, from the "
+            "dataset's average sequence length (ISL plus every turn's OSL).")
 
     pyt_options = {
         "cuda_graph_config": cuda_graph_config,

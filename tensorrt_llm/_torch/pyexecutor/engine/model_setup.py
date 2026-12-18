@@ -3,7 +3,6 @@
 
 """Model setup shared by every executor: process setup, loading, capacity and compilation."""
 
-import math
 import os
 import traceback
 from collections.abc import Iterator
@@ -29,6 +28,10 @@ from tensorrt_llm._torch.models.checkpoints.base_checkpoint_loader import BaseCh
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
 from tensorrt_llm._torch.nccl_window_tensor_scope import install_eager_nccl_window_tensor_scopes
+from tensorrt_llm._torch.pyexecutor.config_utils import (
+    allow_long_max_model_len,
+    infer_max_seq_len_from_config,
+)
 from tensorrt_llm._torch.pyexecutor.engine.cuda_graph import plan_cuda_graphs
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
@@ -56,32 +59,7 @@ from tensorrt_llm.mapping import Mapping
 
 def _infer_max_seq_len_from_config(model: torch.nn.Module) -> int:
     if hasattr(model, "model_config") and model.model_config:
-        model_config = model.model_config.pretrained_config
-        rope_scaling = getattr(model_config, "rope_scaling", None)
-        rope_factor = 1
-        if rope_scaling is not None:
-            rope_type = rope_scaling.get("type", rope_scaling.get("rope_type"))
-            if rope_type not in ("su", "longrope", "llama3", "yarn"):
-                rope_factor = rope_scaling.get("factor", 1.0)
-
-        # Step 1: Find the upper bound of max_seq_len
-        inferred_max_seq_len = 2048
-        max_position_embeddings = getattr(model_config, "max_position_embeddings", None)
-        if max_position_embeddings is None and hasattr(model_config, "text_config"):
-            max_position_embeddings = getattr(
-                model_config.text_config, "max_position_embeddings", None
-            )
-        if max_position_embeddings is not None:
-            inferred_max_seq_len = max_position_embeddings
-
-        # Step 2: Scale max_seq_len with rotary scaling
-        if rope_factor != 1:
-            inferred_max_seq_len = int(math.ceil(inferred_max_seq_len * rope_factor))
-            logger.warning(
-                f"max_seq_len is scaled to {inferred_max_seq_len} by rope scaling {rope_factor}"
-            )
-
-        return inferred_max_seq_len
+        return infer_max_seq_len_from_config(model.model_config.pretrained_config)
 
     default_max_seq_len = 8192
     logger.warning(
@@ -101,19 +79,13 @@ def infer_max_seq_len(model: torch.nn.Module) -> int:
 def resolve_max_seq_len(model: torch.nn.Module, max_seq_len: int | None) -> int:
     """Clamp the requested max_seq_len to what the loaded model supports."""
     # Allow user to override the inferred max_seq_len with a warning.
-    allow_long_max_model_len = os.getenv("TLLM_ALLOW_LONG_MAX_MODEL_LEN", "0").lower() in [
-        "1",
-        "true",
-        "yes",
-        "y",
-    ]
     inferred_max_seq_len = infer_max_seq_len(model)
 
     if max_seq_len is None:
         logger.info(f"max_seq_len is not specified, using inferred value {inferred_max_seq_len}")
         return inferred_max_seq_len
     if inferred_max_seq_len < max_seq_len:
-        if allow_long_max_model_len:
+        if allow_long_max_model_len():
             logger.warning(
                 f"User specified max_seq_len is larger than the config in the model config file "
                 f"({inferred_max_seq_len}). Setting max_seq_len to user's specified value {max_seq_len}. "
