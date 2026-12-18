@@ -209,7 +209,7 @@ def test_route_op_on_unroutable_tables():
                 assert slot == num_slots
 
 
-def _full_share_case(share_of_replica: float) -> tuple:
+def _full_share_case(share_of_replica: float) -> tuple[RouteTables, list[int]]:
     """Expert 250 of 256 with two copies (slots 250 and 256), the replica's share
     ``share_of_replica``; on EP rank 4 its 104 picks in split block 1 put ordinal 46 at the
     point 2^32 - 1. Block 0 holds 1024 picks of expert 0 (one copy). -> tables, ids."""
@@ -339,8 +339,8 @@ def test_the_reference_splits_the_live_picks_of_a_padded_bucket_by_their_shares(
     padding rows take -1."""
     tables, ids, word = _padded_split_case()
     out = torch.full_like(ids, 9)
-    cpu_tables = [torch.tensor(list(t), dtype=torch.int64) for t in tables]
-    reference.route_into(ids, *cpu_tables, 3, out, live_row_word=word)
+    counts, starts, slots, shares = (torch.tensor(t, dtype=torch.int64) for t in tables)
+    reference.route_into(ids, counts, starts, slots, shares, 3, out, live_row_word=word)
     live = out[:16, 0].tolist()
     assert sorted(set(live)) == [2, 16] and live.count(2) == 8
     assert (out[16:] == -1).all()

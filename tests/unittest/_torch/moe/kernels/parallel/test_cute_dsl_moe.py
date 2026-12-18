@@ -6587,13 +6587,14 @@ def _run_mxfp8_fused_fc12_moe_case(
     # Raw BF16 input: the op quantizes it (inside the workspace reset on
     # SM107, with a separate mxfp8_quantize launch on SM100/SM103). A
     # poisoned scale placeholder must stay unread and unmodified by the op.
-    raw_kwargs = dict(common_kwargs, input=a, input_scale=torch.full_like(a_sf, 255))
+    input_scale = torch.full_like(a_sf, 255)
+    raw_kwargs = dict(common_kwargs, input=a, input_scale=input_scale)
     raw_output = torch.empty_like(output)
     with torch.inference_mode():
         fused_op(output=raw_output, zero_output=True, **raw_kwargs)
     torch.cuda.synchronize()
     check(raw_output, "raw BF16 input, zero_output=True")
-    assert (raw_kwargs["input_scale"] == 255).all()
+    assert (input_scale == 255).all()
     torch.testing.assert_close(raw_output.float(), output.float(), rtol=2e-2, atol=2e-2)
 
     # Raw input without zero_output, as after a dispatch with ep > top_k: the
@@ -6603,7 +6604,7 @@ def _run_mxfp8_fused_fc12_moe_case(
         fused_op(output=raw_output_prezeroed, zero_output=False, **raw_kwargs)
     torch.cuda.synchronize()
     check(raw_output_prezeroed, "raw BF16 input, zero_output=False")
-    assert (raw_kwargs["input_scale"] == 255).all()
+    assert (input_scale == 255).all()
     torch.testing.assert_close(raw_output_prezeroed.float(), output.float(), rtol=2e-2, atol=2e-2)
 
     # The Blackwell tactic carries its gather variant; the Rubin runner picks
@@ -6664,7 +6665,7 @@ def _run_mxfp8_fused_fc12_moe_case(
         assert not torch.isnan(graph_output).any(), "graph replay left rows uncleared"
         check(graph_output, "graph replay, raw BF16 input")
         torch.testing.assert_close(graph_output.float(), output.float(), rtol=2e-2, atol=2e-2)
-        assert (raw_kwargs["input_scale"] == 255).all()
+        assert (input_scale == 255).all()
 
         # 1e. One tuner key for both input dtypes: tuning with E4M3 input
         #     (a warmup whose input is too large for the fused quantization)

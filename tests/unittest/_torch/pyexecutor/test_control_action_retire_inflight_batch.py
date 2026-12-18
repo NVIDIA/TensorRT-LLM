@@ -54,16 +54,12 @@ class _Rank:
         pp_size=1,
         overlap=True,
         early_first_token=False,
-        drafter=None,
-        use_spec_decode=False,
     ):
         self.dist = MagicMock(pp_size=pp_size, world_size=8)
         self.disable_overlap_scheduler = not overlap
         self.previous_batch = previous_batch
         self.speculation_gate = None
         self.enable_early_first_token_response = early_first_token
-        self.drafter = drafter
-        self.use_spec_decode = use_spec_decode
         self.has_previous_draft_tokens = True
         self.perf_manager = MagicMock()
         self.iter_counter = 7

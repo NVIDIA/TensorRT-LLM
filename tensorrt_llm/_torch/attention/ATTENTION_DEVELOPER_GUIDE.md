@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Attention Developer Guide
 
 ## Scope
@@ -217,13 +220,18 @@ registration alone.
 
 | Algorithm | Sparse backend | Metadata | Cache manager |
 |---|---|---|---|
-| `csa2` | `CSA2TrtllmAttention`, with hardware-selected Flash helpers | `CSA2TrtllmMetadata` | `CSA2CacheManager` (V2) |
+| `csa2` | `CSA2TrtllmAttention`, with hardware-selected PrimTS/Flash helpers | `CSA2TrtllmMetadata` | `CSA2CacheManager` (V2) |
 
 CSA2 implements DeepSeek-V4.1 compressed sparse MLA. Its module adapter owns
 compression and shared KV/index sources; per-phase query tiles feed selected
-rows to attention. See the [CSA2 implementation guide](backends/sparse/csa2/README.md)
+rows to attention. SM100, SM103 and SM107 default to PrimTS sparse MLA reading
+the persistent FP8 SWA / NVFP4 MAIN records directly;
+`TRTLLM_CSA2_COMPUTE_BACKEND=trtllm` selects native compute for A/B testing or
+rollback without changing the public backend configuration. PrimTS plans and
+their serialized scratch arenas belong to CSA2 metadata and must be warmed before
+CUDA Graph capture. See the [CSA2 implementation guide](backends/sparse/csa2/README.md)
 for SM90, SM100-family and SM120/121 routing (candidate-consumer layers need
-SM100-family GPUs), persistent cache formats, and replay.
+SM100-family GPUs), provider overrides, persistent cache formats, and replay.
 
 Block-sparse FMHA is a kernel-library contract rather than a sparse algorithm.
 Algorithms lower their live routing state to an algorithm-neutral
@@ -499,7 +507,7 @@ reuse is enabled (Encoder SWA is `PRIVATE` when reuse is disabled):
 | Storage | Ownership and format | Reuse policy |
 |---|---|---|
 | GLOBAL main/index | KV-source layers; 288-byte main and 68-byte index records sharing physical pages | `REQUIRED` |
-| Encoder SWA | Per layer; 528-byte E4M3 rows | `REQUIRED`, or `OPTIONAL` with Encoder replay |
+| Encoder SWA | Per layer; 512-byte unit-scale E4M3 for explicit `fp8`, otherwise legacy 528-byte MXFP8 (`fp8_ds_mla`, `auto`, `bfloat16`) | `REQUIRED`, or `OPTIONAL` with Encoder replay |
 | Decoder SWA | Per layer; same row format | `PRIVATE` for eligible bounded replay; ordinary lifecycle for full prefill |
 | Embedded DSpark draft KV | One BF16 key buffer per draft stage in the target manager | `PRIVATE` with decoder bounded replay, `REQUIRED` otherwise |
 | Ratio-two compressor state | Source owners; FP32 partial-group values/scores | Managed with the owner's page lifecycle |
@@ -635,11 +643,19 @@ accepts separate Q/K/V only for cross attention or SageAttention, and `MLA`
 declines custom masks. Both then call `TrtllmAttention::checkFeatureParams()`,
 which declines raw FP8 E4M3 query input and runs the static `checkParams()`
 every `AttentionFeature` declares: `CustomMaskFeature` declines custom masks,
-`PagedKVCacheFeature` requires self-attention to update the KV cache and declines
+`PagedKVCacheFeature` requires self-attention to update the KV cache unless it
+is a read-only Q-only context call, and declines
 a paged prefill on a page size the KV manager lists in
 `trtllm_gen_extra_tokens_per_block`, `SpecDecodingFeature` declines a helix
 verify group whose KV straddles CP ranks, and `SparseMlaFeature` declines DSA
 and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
+
+Native library selection and direct `FallbackFmha.attention` calls both support
+read-only Q-only MHA context calls. They supply a two-dimensional Q tensor of
+width `num_heads * head_dim`, no K/V inputs, a complete paged cache and
+paged-context FMHA, and disable fused-QKV input and cache updates. Generation
+and mixed context/generation batches do not use this mode. The remaining
+feature and kernel checks still apply.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
@@ -800,10 +816,10 @@ every tensor reference so cached parameters never pin a layer's activations.
 Streams are not part of the key so CUDA graph capture reuses runners
 initialized during warmup.
 
-`FallbackFmha._is_supported()` accepts separate Q/K/V only for MLA, cross
-attention, or SageAttention; self-attention requires KV-cache updates. It rejects
-raw FP8 E4M3 query input and custom masks. Keep this admission contract aligned
-with the native `AttentionOp` input requirements.
+`FallbackFmha._is_supported()` follows the native input checks described above,
+including read-only Q-only MHA context calls over an existing paged cache.
+Separate Q/K/V remain limited to MLA, cross attention, or SageAttention.
+Raw FP8 E4M3 query input and custom masks are rejected.
 
 ##### 3.2.2.6 Package layout
 

@@ -55,6 +55,7 @@ from .attention_adapters import (
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm
+from .rank_local_projections import can_unembed_local_rows, embed_local_rows, unembed_local_rows
 from .sequence_sharder import H3SequenceSharder, shard_dit_inputs, shard_refiner_inputs
 
 MINIMAX_H3_MODALITY_NUM = 3
@@ -1283,14 +1284,28 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         if static_context.text_embeds.shape[1] != text_indices.numel():
             raise ValueError("text_indices must contain one entry for every cached text embedding.")
 
-        video_embeds = self._project(self.proj_in, hidden_states)
-        audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
         text_embeds = static_context.text_embeds
-        if (
+        # A sharded rank embeds and unembeds only the rows it owns (rank_local_projections.py).
+        # Each half runs the full-sequence statements when its conditions do not hold.
+        rank_local = self.sharder.size > 1
+        local_rows = (
+            embed_local_rows(self, hidden_states, audio_hidden_states, text_embeds, layout_info)
+            if rank_local
+            else None
+        )
+        hidden_states_are_local = local_rows is not None
+        if not hidden_states_are_local:
+            video_embeds = self._project(self.proj_in, hidden_states)
+            audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
+        if hidden_states_are_local:
+            packed_hidden_states = local_rows
+        # Reached only when the rows are not local, so video_embeds and audio_embeds are bound
+        # from here on; the type checker cannot follow that across the two tests of the flag.
+        elif (
             layout_info is not None
             and layout_info.pack_kind == "t2va"
-            and video_embeds.shape[1] == layout_info.n_video
-            and audio_embeds.shape[1] == layout_info.n_audio
+            and video_embeds.shape[1] == layout_info.n_video  # pyrefly: ignore [unbound-name]
+            and audio_embeds.shape[1] == layout_info.n_audio  # pyrefly: ignore [unbound-name]
         ):
             packed_hidden_states = torch.cat(
                 (
@@ -1391,6 +1406,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             has_interior_padding=(
                 layout_info.has_interior_padding if layout_info is not None else None
             ),
+            hidden_states_are_local=hidden_states_are_local,
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
@@ -1453,12 +1469,23 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                 timestep_indices_for_norm,
                 precomputed_mod=norm_out_mod,
             )
-        packed_hidden_states = self.sharder.gather(
-            packed_hidden_states,
-            dim=1,
-            unpad_to=sequence_length,
-        )
-        if not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
+        unembed_local = rank_local and can_unembed_local_rows(self)
+        if not unembed_local:
+            packed_hidden_states = self.sharder.gather(
+                packed_hidden_states,
+                dim=1,
+                unpad_to=sequence_length,
+            )
+        if unembed_local:
+            video_output, audio_output = unembed_local_rows(
+                self,
+                packed_hidden_states,
+                layout_info,
+                sequence_length,
+                video_indices,
+                audio_indices,
+            )
+        elif not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
             if layout_info is not None and layout_info.pack_kind == "t2va":
                 a_start = layout_info.n_text
                 v_start = a_start + layout_info.n_audio

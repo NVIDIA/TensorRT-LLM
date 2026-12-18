@@ -184,18 +184,24 @@ finally:
         sys.path.remove(_TEST_DIR)
 
 if TYPE_CHECKING:
-    from kv_cache_manager_v2_tests.fake_engine import FakeEngine, Role, Step
-    from kv_cache_manager_v2_tests.kernels import (
+    from kv_cache_manager_v2_tests._kvcm2_test_kernels import (
         HostGate,
         Value,
         ValueBatch,
         debug_dump_tokens,
         enable_kernel_delay,
     )
+    from kv_cache_manager_v2_tests.fake_engine import FakeEngine, Role, Step
 else:
     with temporary_sys_path(_TEST_DIR):
+        from _kvcm2_test_kernels import (
+            HostGate,
+            Value,
+            ValueBatch,
+            debug_dump_tokens,
+            enable_kernel_delay,
+        )
         from fake_engine import FakeEngine, Role, Step
-        from kernels import HostGate, Value, ValueBatch, debug_dump_tokens, enable_kernel_delay
 
 
 # A Batch that is only inspected, never published, still has to name a stream. The null
@@ -234,6 +240,22 @@ print(f"seed: {seed}")
 random.seed(seed)
 DBG_PRINT = int(os.environ.get("DBG_PRINT", "0")) != 0
 PRINT_TIME = int(os.environ.get("PRINT_TIME", "0")) != 0
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_imported_gc_objects() -> Iterator[None]:
+    """Exclude pre-test imported module graphs from per-test cyclic GC scans.
+
+    Objects allocated during each test remain tracked by the cyclic GC so
+    ``ref_cycle_check_context`` and explicit ``gc.collect()`` checks behave
+    identically without re-scanning ~1M immortal imported objects on every call.
+    """
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 @contextmanager
@@ -5125,7 +5147,7 @@ class TestFakeEngineKernels(unittest.TestCase):
 
             sys.path.insert(0, sys.argv[1])
             from cuda_test_utils import _unwrap, init_cuda_once
-            from kernels import ValueBatch
+            from _kvcm2_test_kernels import ValueBatch
 
             init_cuda_once()
             stream = drv.CUstream(0)

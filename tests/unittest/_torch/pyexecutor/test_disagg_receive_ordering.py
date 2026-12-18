@@ -56,6 +56,8 @@ def _coordinator(manager: Mock, receive: Mock) -> DisaggTransferCoordinator:
 def _manager() -> Mock:
     """Run the real admission and resource hooks with mocked cache allocation."""
     manager = Mock(spec=KVCacheManagerV2)
+    # A spec'd mock answers class attributes with truthy mocks; this manager keeps no ledger.
+    manager._reserves_completion = False
     manager._sharing = None  # no lender: free_resources closes and removes the cache itself
     manager._host_history_reservations = None
     manager.impl = Mock()
@@ -64,7 +66,12 @@ def _manager() -> Mock:
     manager._on_allocation_stream = set()
     manager._allocation_ready = {}
     manager._pending_preemption = {}
-    # No completion reservation: the bound ledgers are empty.
+    # Completion reservation is explicitly disabled for receive-ordering tests.
+    manager._reserves_disagg_completion = False
+    manager.completion_admission_blocked = MethodType(
+        KVCacheManagerV2.completion_admission_blocked, manager
+    )
+    manager._completion_prompt_len = MethodType(KVCacheManagerV2._completion_prompt_len, manager)
     manager._disagg_completion_pool_counts = {}
     manager._disagg_completion_limits = {}
     manager.is_draft = False

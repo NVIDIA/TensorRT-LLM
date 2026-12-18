@@ -475,6 +475,10 @@ def test_decoder_capture_and_replay_named_capacity(
     monkeypatch.setattr(
         cuda_graph_runner, "make_weak_ref", lambda value: lambda: value, raising=False
     )
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda value: nullcontext())
     graph = SimpleNamespace(replay=lambda: None, pool=lambda: None, reset=lambda: None)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
     capturing: list[bool] = []
@@ -517,6 +521,7 @@ def test_decoder_capture_and_replay_named_capacity(
         config=SimpleNamespace(
             use_mrope=False, prioritize_decode_graphs=False, stage_decode_inputs=False
         ),
+        _capture_stream=None,
         sparse_config=None,
         max_beam_width=1,
         padding_enabled=True,
@@ -1225,7 +1230,7 @@ def test_overlap_sampling_uses_forward_replay_label(
     from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 
     replay = EncoderReplay(request_id=1, cache_identity=7, global_end=9, start=0)
-    batch = _batch(batch_no=1)
+    batch = _batch()
     batch.context_requests_chunking = [_request(context_chunk_size=3, py_ced_replay=replay)]
     owner = _loop_executor(monkeypatch, None, [batch], [])
     del owner._step_scope, owner._build_step_scope_label  # Use the real profiling hooks.

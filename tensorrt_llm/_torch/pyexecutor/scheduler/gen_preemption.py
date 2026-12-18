@@ -400,8 +400,7 @@ def _unsupported(ex) -> Optional[str]:
         if mgr is not None:
             name = type(mgr).__name__
             pools.append((f"{name} index pool", getattr(mgr, "max_admissible_sequences", None)))
-            if hasattr(mgr, "_max_resident_sequences"):
-                pools.append((f"{name} recurrent state pool", mgr._max_resident_sequences()))
+            pools.append((f"{name} recurrent state pool", mgr.recurrent_sequence_capacity))
     for name, size in pools:
         if isinstance(size, int) and size < need:
             return f"the {name} holds {size} requests, fewer than active + paused cap = {need}"

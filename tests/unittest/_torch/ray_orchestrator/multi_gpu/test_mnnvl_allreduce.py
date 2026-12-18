@@ -24,7 +24,7 @@ matching a NCCL reference.
 
 import os
 import platform
-from typing import Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 import pytest
 import torch
@@ -47,6 +47,10 @@ DTYPE = torch.bfloat16
 # Same tolerances as the MPI test: the fused kernel accumulates in bf16, so a handful of elements
 # land further from an fp32 reference than a plain allreduce would.
 RTOL, ATOL = 0.05, 0.15
+
+
+if TYPE_CHECKING:
+    from ray.actor import ActorClass
 
 
 @ray.remote(num_gpus=1)
@@ -189,7 +193,9 @@ def _spawn_workers(world_size: int):
     )
 
     workers = [
-        MnnvlAllReduceWorker.options(runtime_env=runtime_env).remote(rank, world_size)
+        cast("ActorClass", MnnvlAllReduceWorker)
+        .options(runtime_env=runtime_env)
+        .remote(rank, world_size)
         for rank in range(world_size)
     ]
     ray.get([w.__ray_ready__.remote() for w in workers])

@@ -9,6 +9,13 @@ SPDX-License-Identifier: Apache-2.0
 
 `LLM.generate` and `LLM.generate_async` accept precomputed input embeddings for some or all prompt positions, on the PyTorch backend. The rows replace the token embeddings at those positions; everything after the embedding layer is unchanged. Use this to feed embeddings produced outside the model (for example soft prompts or a separate encoder) without writing a custom model.
 
+If your rows come from the image or video encoder of a vision-language model that accepts attached embeddings (such as Qwen2.5-VL, Qwen3-VL or Qwen3.5), use `multi_modal_embeddings` instead (see [Precomputed image and video embeddings](#precomputed-image-and-video-embeddings)): the model then expands the placeholders and computes multimodal positions itself. Unlike `prompt_embeds`, attached embeddings work with `LLM.preprocess` and speculative decoding; the rows must still be in the range of the model's dtype.
+
+| Rows you have | LLM API input | `trtllm-serve` | Speculative decoding |
+|---|---|---|---|
+| Output of the input embedding layer (soft prompts, a custom encoder, a whole prompt) | `prompt_embeds` | `prompt_embeds` (see [trtllm-serve](../commands/trtllm-serve/trtllm-serve.rst)) | Rejected |
+| Output of the image or video encoder of Qwen2.5-VL, Qwen3-VL or Qwen3.5 | `multi_modal_embeddings` | `image_embeds`, `video_embeds` chat parts | Supported (checked with MTP on Qwen3.5) |
+
 ## Usage
 
 A prompt given entirely as embeddings:
@@ -36,7 +43,25 @@ out = llm.generate(
 )
 ```
 
-On Qwen2-VL, Qwen2.5-VL and Qwen3-VL the same keys combine with `multi_modal_data`. The mask then indexes the ids before the image or video placeholder expands, and must not select a placeholder.
+On Qwen2-VL, Qwen2.5-VL, Qwen3-VL and Qwen3.5 the same keys combine with `multi_modal_data`. The mask then indexes the ids before the image or video placeholder expands, and must not select a placeholder.
+
+## Precomputed image and video embeddings
+
+Qwen2.5-VL, Qwen3-VL and Qwen3.5 accept attached encoder output as `multi_modal_embeddings`, one item per placeholder in prompt order (LLaVA-NeXT also accepts image embeddings, as the same items or bare tensors; Llama 4 needs further item keys, which only the LLM API can carry). The prompt keeps one image or video placeholder per item, as the chat template renders it. Each item is a dict holding the encoder rows as `mm_embeddings` plus the grid and timing the encoder saw:
+
+```python
+item = {
+    "mm_embeddings": rows,              # [num_rows, width] from this checkpoint's vision encoder
+    "video_grid_thw": [t, h, w],        # from the model's video processor
+    "fps": 30.0,                        # Qwen3-VL / Qwen3.5: source frame rate of the indices
+    "frames_indices": [0, 7, 15, ...],  # Qwen3-VL / Qwen3.5: sampled source frames
+}
+out = llm.generate({"prompt": prompt, "multi_modal_embeddings": {"video": [item]}}, sampling_params)
+```
+
+Images take `{"image": [{"mm_embeddings": rows, "image_grid_thw": [1, h, w]}]}`. Qwen2.5-VL video items take `second_per_grid_ts` instead of `fps` and `frames_indices`; Qwen3-VL and Qwen3.5 accept `video_timestamps` (one per temporal patch) in place of both `fps` and `frames_indices`; an item may not carry both forms. The row width is the text model's `hidden_size` for Qwen2.5-VL and Qwen3.5, and `hidden_size * (1 + len(deepstack_visual_indexes))` for Qwen3-VL, with the deepstack levels concatenated after the main embedding along the last dimension, as TensorRT-LLM's vision encoder emits them.
+
+The rows must come from the vision encoder of the same checkpoint; only the shape is checked, not where the rows come from. With rows from TensorRT-LLM's encoder and the grid and timing of the raw-media request, the model sees the same inputs as for the raw-media request, and greedy output typically matches it; chunked prefill and KV cache reuse can still change a token where two candidates are nearly tied. Rows from another implementation of the same encoder are numerically close but not bit-identical. Attached embeddings work with `LLM.preprocess` and speculative decoding, and on Qwen2.5-VL and Qwen3-VL with chunked prefill and KV cache reuse (keyed on the rows and their metadata); Qwen3.5 keeps KV cache reuse off unless a Mamba state snapshot policy is configured. For these Qwen models, `trtllm-serve` takes the same metadata keys in `image_embeds` and `video_embeds` chat parts, with the rows sent as a base64-encoded `torch.save` tensor in `data` instead of `mm_embeddings` (see [trtllm-serve](../commands/trtllm-serve/trtllm-serve.rst)). The sections below describe `prompt_embeds` only.
 
 ## Supported models
 

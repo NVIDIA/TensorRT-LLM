@@ -19,7 +19,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock
 
@@ -32,6 +32,7 @@ from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
+from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVRecvTask,
@@ -131,6 +132,10 @@ class _TrackingLock:
 
 class _ReceiverProbe:
     """Minimal receiver that publishes one destination to two writers."""
+
+    _agent: SimpleNamespace
+    _registrar: Mock
+    _get_session: Callable[[int], RxSession]
 
     def __init__(self) -> None:
         self._enforce_physical_ownership = True
@@ -1616,7 +1621,8 @@ def test_concurrent_shutdown_is_serialized() -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
     transceiver._shutdown_complete = False
-    transceiver._shutdown_lock = _TrackingLock(lock_events)
+    shutdown_lock = _TrackingLock(lock_events)
+    transceiver._shutdown_lock = shutdown_lock
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._recv_sessions = {}
@@ -1629,7 +1635,7 @@ def test_concurrent_shutdown_is_serialized() -> None:
     assert entered.wait(timeout=10)
 
     def second_shutdown() -> None:
-        transceiver._shutdown_lock.tracked_thread_id = threading.get_ident()
+        shutdown_lock.tracked_thread_id = threading.get_ident()
         transceiver.shutdown()
 
     second = _start_checked_thread(second_shutdown, thread_results)
@@ -2811,6 +2817,7 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
     transceiver.respond_and_send_async(request)
 
     session = transceiver._send_sessions[rid]
+    assert isinstance(session, transfer_mod.TxSession)
     assert session.status == SessionStatus.CANCELLED
     outcome = session._logical_outcomes.terminal
     assert outcome.status is SessionStatus.CANCELLED
@@ -5411,7 +5418,8 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     sender._recover_agent = Mock()
     race = queue.Queue()
     receiver = object.__new__(Receiver)
-    receiver._sessions_lock = _TrackingLock(race)
+    sessions_lock = _TrackingLock(race)
+    receiver._sessions_lock = sessions_lock
     receiver._sessions = {0: object()}
     receiver._pre_cancelled_rids = {}
     receiver._shutdown = False
@@ -5424,7 +5432,7 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     admissions = queue.Queue()
 
     def admit_second_peer():
-        receiver._sessions_lock.tracked_thread_id = threading.get_ident()
+        sessions_lock.tracked_thread_id = threading.get_ident()
         try:
             receiver.setup_session(late_receive)
         except transfer_mod.ReceiveAdmissionFenced:
@@ -5440,8 +5448,10 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
         fence()
         admissions.put(thread)
 
-    sender._fence_unless_receiving = lambda fence: receiver.run_without_live_sessions(
-        lambda: admit_then_fence(fence)
+    setattr(
+        sender,
+        "_fence_unless_receiving",
+        lambda fence: receiver.run_without_live_sessions(lambda: admit_then_fence(fence)),
     )
     sender._agent = Mock()
     sender._agent.load_remote_agent.side_effect = RuntimeError("NIXL_ERR_INVALID_PARAM")
@@ -5469,7 +5479,10 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
 
 
 @pytest.mark.cpu_only
-def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monkeypatch):
+@pytest.mark.parametrize(
+    "recovery_at", ["send", "poll", "cancel", "idle", "last_reply", "deadline"]
+)
+def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> None:
     sender = SimpleNamespace(_agent_generation=0)
     rank_info = SimpleNamespace(transfer_engine_info=b"agent-0")
     rank_info.to_bytes = lambda: rank_info.transfer_engine_info
@@ -5478,6 +5491,7 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     receiver._registrar = Mock(self_rank_info=rank_info)
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
+    receiver._registrations = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0
     sender_info = SimpleNamespace(sender_endpoints=["ctx0", "ctx1"], page_table=None)
@@ -5497,26 +5511,84 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
 
         def send(message):
             registrations[endpoint].append(message[1])
-            if registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
+            if recovery_at == "send" and registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
                 recover()
 
         return SimpleNamespace(
+            endpoint=endpoint,
             send=send,
             receive=lambda timeout_ms=None: [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
             stop=lambda: None,
         )
 
     monkeypatch.setattr(transfer_mod, "ZMQMessenger", make_messenger)
+
+    def receive_replies(
+        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: Callable[[], bool]
+    ) -> Iterator[tuple[str, list[bytes]] | None]:
+        if sender._agent_generation == 0:
+            yield "ctx0", [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+            if recovery_at in ("poll", "cancel", "idle"):
+                yield None
+                yield None
+                yield "ctx1", [MessageType.REGISTER_RANK_INFO_ERROR]
+            else:
+                yield "ctx1", [MessageType.REGISTER_RANK_INFO_ACK]
+                recover()
+                if recovery_at == "deadline":
+                    monkeypatch.setattr(transfer_mod, "time", Mock(monotonic=lambda: deadline))
+            return
+        for dealer in dealers:
+            yield dealer.endpoint, dealer.receive()
+
+    monkeypatch.setattr(transfer_mod, "receive_ready_replies", receive_replies)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
     monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
 
-    assert receiver._get_sender_info(params) is sender_info
+    if recovery_at in ("poll", "cancel", "idle"):
+        registration = receiver.begin_rank_info(params)
+        assert registration is not None
+        assert not registration.poll()
+        assert registration.error is not None
+        if recovery_at != "poll":
+            registration.release()
+        recover()
+        if recovery_at == "idle":
+            receiver.drain_rank_info_replies()
+            receiver.drain_rank_info_replies()
+            assert not receiver._registrations
+            assert not receiver._sender_ep_instance_map
+            assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+            assert receiver._get_sender_info(params) is sender_info
+        else:
+            if recovery_at == "cancel":
+                registration = receiver.begin_rank_info(params)
+                assert registration is not None
+            try:
+                # CTX still owes one old reply. The replacement must not overtake it.
+                assert not registration.poll()
+                assert registration.error is None
+                assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+                assert not receiver._sender_ep_instance_map
+                assert registration.poll()
+                assert registration.error is None
+            finally:
+                registration.release()
+    elif recovery_at == "deadline":
+        with pytest.raises(transfer_mod.PeerRegistrationError, match="timed out"):
+            receiver._get_sender_info(params)
+        assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+        assert not receiver._sender_ep_instance_map
+        return
+    else:
+        assert receiver._get_sender_info(params) is sender_info
     # Both context ranks hold the recovered descriptor before any write is requested.
     assert registrations == {"ctx0": [b"agent-0", b"agent-1"], "ctx1": [b"agent-0", b"agent-1"]}
-    assert not receiver._should_register_peer(params)
+    assert receiver._sender_ep_instance_map["ctx-info"] is sender_info
+    assert not receiver._incompatible_peers
 
 
 @pytest.mark.cpu_only

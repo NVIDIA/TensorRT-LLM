@@ -52,6 +52,13 @@ from tensorrt_llm.serve.router import (CONVERSATION_CONTENT_STRIDE,
 pytestmark = pytest.mark.cpu_only
 
 
+def _kv_state(router: KvCacheAwareRouter,
+              server: str) -> KvCacheAwareServerState:
+    state = router._server_state[server]
+    assert isinstance(state, KvCacheAwareServerState)
+    return state
+
+
 def test_native_block_key_hasher_matches_python_v1():
     """Native C++ BlockKeyHasher must be bit-exact with hash_v1_block_key.
 
@@ -840,7 +847,7 @@ async def test_kv_cache_aware_router_routes_to_v2_server(servers):
     v2_block_hashes = router._compute_block_hashes(
         token_lists, hash_algo=KV_CACHE_HASH_ALGO_V2)
     v2_server = servers[1]
-    router._server_state[v2_server].update_with_events([{
+    _kv_state(router, v2_server).update_with_events([{
         "event_id": 0,
         "hash_algo": KV_CACHE_HASH_ALGO_V2,
         "data": {
@@ -894,7 +901,7 @@ async def test_kv_cache_aware_router_routes_with_cache_salt(servers):
     unsalted_block_hashes = router._compute_block_hashes(
         token_lists, hash_algo=KV_CACHE_HASH_ALGO_V2)
     salted_server = servers[1]
-    router._server_state[salted_server].update_with_events([{
+    _kv_state(router, salted_server).update_with_events([{
         "event_id": 0,
         "hash_algo": KV_CACHE_HASH_ALGO_V2,
         "data": {
@@ -930,7 +937,7 @@ async def test_kv_cache_aware_router_uses_server_info_hash_algo(servers):
     router._server_info[servers[0]] = {
         "kv_cache_hash_algo": KV_CACHE_HASH_ALGO_V2
     }
-    router._server_state[servers[0]].set_hash_algo(KV_CACHE_HASH_ALGO_V2)
+    _kv_state(router, servers[0]).set_hash_algo(KV_CACHE_HASH_ALGO_V2)
 
     request = CompletionRequest(model="TinyLlama",
                                 prompt=copy.deepcopy(token_lists))
@@ -939,7 +946,7 @@ async def test_kv_cache_aware_router_uses_server_info_hash_algo(servers):
 
     assert server == servers[0]
     assert info["hash_algo"] == KV_CACHE_HASH_ALGO_V2
-    assert router._server_state[servers[0]].hash_algo == KV_CACHE_HASH_ALGO_V2
+    assert _kv_state(router, servers[0]).hash_algo == KV_CACHE_HASH_ALGO_V2
 
 
 @pytest.mark.asyncio
@@ -998,10 +1005,10 @@ async def test_kv_cache_aware_router_finish_request_polls_events(servers):
     await router.get_next_server(request)
     await router.finish_request(request, session)
     # Poll runs in a background task; await it before asserting.
-    await router._server_state[servers[0]]._poll_task
+    await _kv_state(router, servers[0])._poll_task
 
     assert session.post_url == f"http://{servers[0]}/kv_cache_events"
-    assert await router._server_state[servers[0]].matched_tokens(
+    assert await _kv_state(router, servers[0]).matched_tokens(
         block_hashes, hash_algo=KV_CACHE_HASH_ALGO_V1) == 8
 
 
@@ -1025,11 +1032,11 @@ async def test_kv_cache_aware_router_finish_request_decrements_on_poll_error(
     request = CompletionRequest(model="TinyLlama",
                                 prompt=copy.deepcopy(token_lists))
     await router.get_next_server(request)
-    assert router._server_state[servers[0]].num_active_requests() == 1
+    assert _kv_state(router, servers[0]).num_active_requests() == 1
 
     await router.finish_request(request, FailingSession())
 
-    assert router._server_state[servers[0]].num_active_requests() == 0
+    assert _kv_state(router, servers[0]).num_active_requests() == 0
     assert id(request) not in router._req_routing_table
 
 
@@ -1166,15 +1173,17 @@ async def test_kv_cache_aware_router_applies_blocks_after_successful_finish(
     flat_expected = [h for hl in info["block_hashes"] for h in hl]
     hash_algo = info["hash_algo"]
 
-    assert await router._server_state[server].matched_tokens(
-        info["block_hashes"], hash_algo=hash_algo) == 0
+    assert await _kv_state(router,
+                           server).matched_tokens(info["block_hashes"],
+                                                  hash_algo=hash_algo) == 0
 
     await router.finish_request(request)
 
-    assert router._server_state[server]._block_table(hash_algo).issuperset(
-        flat_expected)
-    assert await router._server_state[server].matched_tokens(
-        info["block_hashes"], hash_algo=hash_algo) == 8
+    assert _kv_state(router,
+                     server)._block_table(hash_algo).issuperset(flat_expected)
+    assert await _kv_state(router,
+                           server).matched_tokens(info["block_hashes"],
+                                                  hash_algo=hash_algo) == 8
 
 
 @pytest.mark.asyncio
@@ -1195,7 +1204,7 @@ async def test_kv_cache_aware_router_routed_blocks_disabled_skips_pending(
 
     await router.finish_request(request)
 
-    assert await router._server_state[server].matched_tokens(
+    assert await _kv_state(router, server).matched_tokens(
         info["block_hashes"], hash_algo=info["hash_algo"]) == 0
 
 
@@ -1213,12 +1222,12 @@ async def test_kv_cache_aware_router_discards_routed_blocks_on_failure(servers):
     request = CompletionRequest(model="TinyLlama",
                                 prompt=copy.deepcopy(token_lists))
     server, info = await router.get_next_server(request)
-    assert await router._server_state[server].matched_tokens(
+    assert await _kv_state(router, server).matched_tokens(
         info["block_hashes"], hash_algo=info["hash_algo"]) == 0
 
     await router.finish_request(request, success=False)
 
-    assert await router._server_state[server].matched_tokens(
+    assert await _kv_state(router, server).matched_tokens(
         info["block_hashes"], hash_algo=info["hash_algo"]) == 0
 
 
@@ -1272,8 +1281,8 @@ async def test_kv_cache_aware_router_load_weight_scales_load_penalty(servers):
                                 load_weight=5.0,
                                 load_cap=1.0)
     block_hashes = router._compute_block_hashes(token_lists)
-    router._server_state[servers[0]].add_blocks(
-        [h for hl in block_hashes for h in hl])
+    _kv_state(router,
+              servers[0]).add_blocks([h for hl in block_hashes for h in hl])
     router._server_state[servers[0]]._num_active_requests = 7
     router._server_state[servers[1]]._num_active_requests = 1
     router._server_state[servers[2]]._num_active_requests = 1
@@ -1453,7 +1462,7 @@ async def test_kv_cache_aware_router_prepare_server_persists_algo_for_lock_free_
 
     # Per-request read is now sync; no lock/await on the hot path.
     assert router._get_server_hash_algo("server-a") == KV_CACHE_HASH_ALGO_V2
-    assert router._server_state["server-a"].hash_algo == KV_CACHE_HASH_ALGO_V2
+    assert _kv_state(router, "server-a").hash_algo == KV_CACHE_HASH_ALGO_V2
 
 
 @pytest.mark.asyncio
@@ -1493,7 +1502,7 @@ async def test_kv_cache_aware_router(servers, mock_aiohttp_session):
         assert "block_hashes" in info and isinstance(info["block_hashes"], list)
         assert len(info["block_hashes"]) == 1 and isinstance(
             info["block_hashes"][0], list)
-        router._server_state[server].add_blocks(info["block_hashes"][0])
+        _kv_state(router, server).add_blocks(info["block_hashes"][0])
     # req0 and req1 have a common prefix block: partial match
     assert infos[0]["block_hashes"][0][0] == infos[1]["block_hashes"][0][0]
 
@@ -1549,7 +1558,7 @@ async def test_kv_cache_aware_router(servers, mock_aiohttp_session):
     for server, info in results[1:]:
         assert server in [server_of[0], server_of[1]]
         events = [{"type": "removed", "block_hashes": info["block_hashes"][0]}]
-        router._server_state[server].update_with_events(events)
+        _kv_state(router, server).update_with_events(events)
 
     # Only server_of[2] still has cached blocks (req2)
     results = [await router.get_next_server(req) for req in reversed(requests)]
@@ -1655,8 +1664,8 @@ async def test_kv_cache_aware_router_multi_turn_conversation(
     # Now finish both and populate caches
     await router.finish_request(req_a0)
     await router.finish_request(req_b0)
-    router._server_state[server_a].add_blocks(info_a0["block_hashes"][0])
-    router._server_state[server_b].add_blocks(info_b0["block_hashes"][0])
+    _kv_state(router, server_a).add_blocks(info_a0["block_hashes"][0])
+    _kv_state(router, server_b).add_blocks(info_b0["block_hashes"][0])
 
     # Sanity: two sessions should land on different servers
     assert server_a != server_b, "Disjoint sessions should land on different servers"
@@ -1685,7 +1694,7 @@ async def test_kv_cache_aware_router_multi_turn_conversation(
         f"got {info_a1['matches'][server_a_idx]}")
 
     # Update server_a cache with new blocks from turn 1
-    router._server_state[server_a].add_blocks(info_a1["block_hashes"][0])
+    _kv_state(router, server_a).add_blocks(info_a1["block_hashes"][0])
 
     # -- Round 3: turn 2 of session A (prefix extends turn 1) ------------
     req_a2 = make_request(sess_a_turn2_tokens)
@@ -2455,7 +2464,7 @@ async def test_kv_cache_aware_router_polls_kv_cache_events(
                                                       "/kv_cache_events")
 
     # Returned events were applied to the server state
-    assert 99999 in router._server_state[server]._kv_cache_block_table
+    assert 99999 in _kv_state(router, server)._kv_cache_block_table
 
 
 def test_create_router_conversation():

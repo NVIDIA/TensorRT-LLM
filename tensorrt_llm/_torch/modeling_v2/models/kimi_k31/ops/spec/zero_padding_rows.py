@@ -8,6 +8,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...kernels.spec.copy_zero_padding_rows import copy_verify_logits
 from ...kernels.spec.zero_padding_rows import zero_padding_rows_
 
 #: Kimi K3.1 vocabulary (the LM head's out_features).
@@ -104,10 +105,15 @@ class K31ZeroPaddingRows(OpWrapper):
         rows_per_request: int,
     ) -> None:
         assert logits.dtype == torch.float32 and logits.dim() == 2, "FP32 [rows, vocab] logits"
+        assert logits.is_cuda, "CUDA logits tensor"
         assert logits.is_contiguous() and logits.data_ptr() % 16 == 0, (
             "contiguous, 16-byte aligned rows"
         )
         assert logits.shape[1] % 4 == 0, "rows of whole 16-byte vectors"
+        assert dummy_slot_row > 0, "positive dummy_slot_row"
+        assert slot_ids.dim() == 1 and slot_ids.device == logits.device, (
+            "1-D slot_ids on the same CUDA device as logits"
+        )
         assert logits.shape[0] == slot_ids.shape[0] * rows_per_request, (
             "rows_per_request rows a request"
         )
@@ -116,6 +122,42 @@ class K31ZeroPaddingRows(OpWrapper):
         )
 
 
+class K31CopyZeroPaddingRows(K31ZeroPaddingRows):
+    """Preserve the caller's logits and zero the graph-padding rows of a private copy."""
+
+    CELLS = (
+        Cell(why="short k5 verification with padding", spec=_spec(6, 6, "some", special=True)),
+        Cell(why="DEP24 uniform k5, all live", spec=_spec(20, 6, "none", ids=torch.int32)),
+        Cell(why="DEP24 uniform k5, padding slots", spec=_spec(32, 6, "some", special=True)),
+        Cell(why="smaller vocabulary, copy with padding", spec=_spec(19, 6, "last", vocab=1028)),
+    )
+    note = "Copy live rows and initialize padding rows in a single pass for SM103 K5 verification."
+
+    def __call__(self, logits, slot_ids, dummy_slot_row, rows_per_request):
+        batch = slot_ids.numel()
+        if (
+            (5 <= batch <= 16 or 20 <= batch <= 32)
+            and rows_per_request == 6
+            and logits.shape == (batch * 6, VOCAB)
+            and logits.is_cuda
+            and torch.cuda.get_device_capability(logits.device) == (10, 3)
+            and logits.dtype == torch.float32
+            and logits.device == slot_ids.device
+            and slot_ids.ndim == 1
+            and slot_ids.dtype in (torch.int32, torch.int64)
+            and logits.is_contiguous()
+            and slot_ids.is_contiguous()
+        ):
+            return copy_verify_logits(logits, slot_ids, dummy_slot_row)
+        return zero_padding_rows_(logits.clone(), slot_ids, dummy_slot_row, rows_per_request)
+
+
+k31_copy_zero_padding_rows = K31CopyZeroPaddingRows()
 k31_zero_padding_rows = K31ZeroPaddingRows()
 
-__all__ = ["K31ZeroPaddingRows", "k31_zero_padding_rows"]
+__all__ = [
+    "K31ZeroPaddingRows",
+    "k31_zero_padding_rows",
+    "K31CopyZeroPaddingRows",
+    "k31_copy_zero_padding_rows",
+]

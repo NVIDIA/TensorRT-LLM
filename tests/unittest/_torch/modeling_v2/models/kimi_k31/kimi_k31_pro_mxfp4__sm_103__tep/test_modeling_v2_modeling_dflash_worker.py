@@ -259,3 +259,86 @@ def test_draft_tail_warmup_for_one_tp_request() -> None:
     )
     assert result.tolist() == [[12, 21, 22, 23, 24]]
     assert kv_lens.tolist() == [7]
+
+
+@_ACCEPT_RECORD_SM
+@_ACCEPT_RECORD_DSL
+def test_k31_dspark_worker_fused_bookkeeping_parity() -> None:
+    """K31DSparkWorker post-verify accept_record and post-draft draft_tail match eager bitwise."""
+    kda, kda_dsa = _cache_managers()
+    cls, num_gens, K = kda_dsa.KimiK3DSAHybridCacheManager, 8, 7
+    spec = types.SimpleNamespace(
+        is_cuda_graph=False,
+        batch_indices_cuda=torch.arange(num_gens, dtype=torch.int32, device="cuda"),
+    )
+    num_accepted, slots, dummy, prev, kv_lens = _inputs(num_gens, seed=913)
+    accepted = torch.randint(1, 1000, (num_gens, K + 1), dtype=torch.int32, device="cuda")
+    next_drafts = torch.randint(1, 1000, (num_gens, K), dtype=torch.int32, device="cuda")
+
+    # Eager reference path.
+    manager_ref = _manager(cls, kda.K31KDAReplayState, _strided_copy(prev), dummy, num_gens)
+    meta_ref = _AttnMetadata(manager_ref, num_gens, kv_lens.clone(), slots)
+    worker_ref = modeling.K31DSparkWorker.__new__(modeling.K31DSparkWorker)
+    worker_ref.guided_decoder = None
+    worker_ref._k31_defer_post_draft = False
+    manager_ref.update_mamba_states(
+        attn_metadata=meta_ref,
+        num_accepted_tokens=num_accepted,
+        state_indices=meta_ref.mamba_metadata.state_indices,
+    )
+    worker_ref._prepare_attn_metadata_for_dflash(meta_ref, spec)
+    worker_ref._prepare_kv_for_draft_forward(meta_ref, num_accepted, 0, num_gens)
+    worker_ref._apply_kv_rewind_after_draft(meta_ref, spec)
+    out_ref = modeling._EngineDSparkWorker._prepare_next_new_tokens(
+        worker_ref, accepted, next_drafts, spec.batch_indices_cuda, num_gens, num_accepted
+    )
+
+    # Fused K31DSparkWorker path (same deferral sequence as _forward_impl).
+    manager_f = _manager(cls, kda.K31KDAReplayState, _strided_copy(prev), dummy, num_gens)
+    meta_f = _AttnMetadata(manager_f, num_gens, kv_lens.clone(), slots)
+    worker_f = modeling.K31DSparkWorker.__new__(modeling.K31DSparkWorker)
+    worker_f.guided_decoder = None
+    defer = worker_f._k31_can_defer_accept_record(meta_f, 0, num_gens)
+    assert defer is not None
+    mgr, replay, is_dummy = defer
+    worker_f._k31_deferred_accept_record = (
+        mgr,
+        meta_f,
+        num_accepted,
+        meta_f.mamba_metadata.state_indices,
+        is_dummy,
+        replay.prev_num_accepted_tokens,
+    )
+    worker_f._k31_defer_post_draft = True
+    worker_f._prepare_attn_metadata_for_dflash(meta_f, spec)
+    worker_f._prepare_kv_for_draft_forward(meta_f, num_accepted, 0, num_gens)
+    worker_f._apply_kv_rewind_after_draft(meta_f, spec)
+    assert worker_f._k31_deferred_rewind is not None and worker_f._k31_deferred_rewind[2] is True
+    out_f = worker_f._prepare_next_new_tokens(
+        accepted, next_drafts, spec.batch_indices_cuda, num_gens, num_accepted
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(
+        manager_f._speculative_state.prev_num_accepted_tokens,
+        manager_ref._speculative_state.prev_num_accepted_tokens,
+    )
+    assert torch.equal(meta_f.kv_lens_cuda, meta_ref.kv_lens_cuda)
+    assert torch.equal(worker_f._kv_rewind_amount, worker_ref._kv_rewind_amount)
+    assert torch.equal(out_f, out_ref)
+
+
+@_ACCEPT_RECORD_SM
+@_ACCEPT_RECORD_DSL
+@pytest.mark.parametrize("hidden", [7168, 136])
+@pytest.mark.parametrize("rows", [1, 8, 16, 64])
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_k31_bf16_embed_gather_bitwise_parity(hidden: int, rows: int, ids_dtype: torch.dtype):
+    """Vectorized 128-bit BF16 embedding gather matches nn.Embedding bitwise."""
+    emb = torch.nn.Embedding(4096, hidden, dtype=torch.bfloat16, device="cuda")
+    ids = torch.randint(0, 4096, (rows,), dtype=ids_dtype, device="cuda")
+    ref = emb(ids)
+    out = modeling._k31_embed_tokens(emb, ids)
+    torch.cuda.synchronize()
+    assert out.shape == ref.shape and out.dtype == ref.dtype
+    assert torch.equal(out, ref)

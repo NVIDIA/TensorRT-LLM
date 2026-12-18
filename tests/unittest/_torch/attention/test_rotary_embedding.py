@@ -361,6 +361,8 @@ class TestUnfusedRopeOwnership:
         from tensorrt_llm._torch.attention.attention import Attention
         from tensorrt_llm._torch.attention.backends.interface import \
             PositionalEmbeddingParams
+        from tensorrt_llm._torch.attention.backends.trtllm import \
+            TrtllmAttention
         from tensorrt_llm._torch.model_config import ModelConfig
         from tensorrt_llm.functional import PositionEmbeddingType
 
@@ -394,6 +396,7 @@ class TestUnfusedRopeOwnership:
 
         assert attn.rotary_emb is not None
         # 0 means the kernel side received no position embedding.
+        assert isinstance(attn.attn, TrtllmAttention)
         assert attn.attn.position_embedding_type == 0
 
     def test_unfused_yarn_rotation_matches_fused_kernel_convention(self):

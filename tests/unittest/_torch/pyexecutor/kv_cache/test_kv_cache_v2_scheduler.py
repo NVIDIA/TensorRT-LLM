@@ -19,7 +19,9 @@ No GPU required.
 """
 
 from collections import deque
+from collections.abc import Callable, Hashable
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock, PropertyMock, call, patch
 
 import pytest
@@ -30,6 +32,7 @@ from test_common.llm_request_stubs import make_llm_request_mock
 from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay, encoder_replay_tokens
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
+    CompletionCapacityError,
     KVCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -38,7 +41,11 @@ from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
     MIN_GAIN_BLOCKS,
 )
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import BudgetTracker, ScheduleAction
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+    BudgetTracker,
+    KVCacheV2Scheduler,
+    ScheduleAction,
+)
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
@@ -51,7 +58,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 pytestmark = pytest.mark.cpu_only
 
 
-def _manager_for_release(request_id: int, is_draft: bool = False) -> tuple[KVCacheManagerV2, Mock]:
+def _manager_for_release(request_id: int, is_draft: bool = False):
     """A manager whose `free_resources` runs for real on one mock KvCache."""
     manager = object.__new__(KVCacheManagerV2)
     cache = Mock(beam_width=1)
@@ -59,7 +66,6 @@ def _manager_for_release(request_id: int, is_draft: bool = False) -> tuple[KVCac
     manager.impl = Mock()
     manager.index_mapper = Mock()
     manager.num_pools = 1
-    manager.sparse_metadata_batch = None
     manager.is_draft = is_draft
     manager.kv_connector_manager = None
     manager.is_estimating_kv_cache = False
@@ -73,8 +79,8 @@ def _manager_for_release(request_id: int, is_draft: bool = False) -> tuple[KVCac
     manager._deferred_closes = deque()
     manager._pending_preemption = {}
     manager._allocated_draft_lens = {}
-    manager._inflight_draft_lens = {}
     manager._retained_generation_allocations = {}
+    manager._inflight_draft_lens = {}
     manager._request_stats_enabled_ids = set()
     manager._fresh_pages_filled = {}
     manager._disagg_receive_ready = {}
@@ -130,6 +136,7 @@ def test_deferred_close_that_raises_still_forgets_its_request() -> None:
     manager.enable_deferred_close(True)
     manager.free_resources(_finished_request(7))
     later = Mock()
+    assert isinstance(manager._deferred_closes, deque)
     manager._deferred_closes.append((8, later))
     cache.close.side_effect = RuntimeError("close failed")
 
@@ -339,6 +346,8 @@ def make_disagg_request(
     req.is_context_init_state = False
     req.is_generation_in_progress_state = False
     req.is_first_context_chunk = True
+    # A generation-init request has computed nothing locally yet.
+    req.context_current_position = 0
     req.lora_task_id = lora_task_id
     req.num_draft_tokens = num_draft_tokens
     req.has_draft_tokens = num_draft_tokens > 0
@@ -514,20 +523,20 @@ class _KVCacheMap(dict):
 
 
 def make_kv_cache_manager(
-    tokens_per_block=64,
-    prepare_context_fn=None,
-    resize_context_fn=None,
-    prepare_disagg_gen_init_fn=None,
-    try_allocate_generation_fn=None,
-    can_evict=False,
-    enable_joint_kv_cache_reuse=False,
-    enable_block_reuse=False,
-    block_reuse_policy=BlockReusePolicy.PER_REQUEST,
-    first_new_block_fn=None,
-    is_vswa=False,
-    has_cache_tier_below_gpu=True,
-    gpu_evictable=True,
-):
+    tokens_per_block: int = 64,
+    prepare_context_fn: Callable[..., bool] | None = None,
+    resize_context_fn: Callable[[Mock, int], bool] | None = None,
+    prepare_disagg_gen_init_fn: Callable[[Mock], bool] | None = None,
+    try_allocate_generation_fn: Callable[[Mock], bool] | None = None,
+    can_evict: bool = False,
+    enable_joint_kv_cache_reuse: bool = False,
+    enable_block_reuse: bool = False,
+    block_reuse_policy: BlockReusePolicy = BlockReusePolicy.PER_REQUEST,
+    first_new_block_fn: Callable[[Mock], Hashable | None] | None = None,
+    is_vswa: bool = False,
+    has_cache_tier_below_gpu: bool = True,
+    gpu_evictable: bool = True,
+) -> Mock:
     mgr = Mock()
     mgr.kv_connector_manager = None
     mgr.tokens_per_block = tokens_per_block
@@ -538,6 +547,8 @@ def make_kv_cache_manager(
     mgr.enable_joint_kv_cache_reuse = enable_joint_kv_cache_reuse
     mgr.enable_block_reuse = enable_block_reuse
     mgr.num_extra_kv_tokens = 0
+    mgr._kv_alloc_extra_tokens = 0
+    mgr._reserves_disagg_completion = False
     # Real scalars, not auto-created Mocks: tests bind the real
     # prepare_context/_prepare_connector_prefix_reservation onto this mock,
     # and both feed _spec_recompute_tail/is_draft into the reuse-claim cap.
@@ -607,6 +618,9 @@ def make_kv_cache_manager(
     mgr.has_pending_preemption.return_value = False
     # No deferred close is pending unless a test queues one.
     mgr.flush_deferred_closes.return_value = False
+    # Completion headroom is plentiful unless a test says otherwise.
+    mgr.reserve_context_completion.return_value = True
+    mgr.completion_admission_blocked.return_value = False
     return mgr
 
 
@@ -652,6 +666,7 @@ def make_scheduler(
     context_scheduling_policy: ContextSchedulingPolicy = ContextSchedulingPolicy.FCFS,
     context_starvation_iterations: int | None = None,
     recover_lost_kv_per_rank: bool = True,
+    scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
     **scheduler_kwargs,
 ) -> object:
     """Create KVCacheV2Scheduler, patching isinstance check for mock mgr."""
@@ -674,7 +689,7 @@ def make_scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
             kv_cache_manager=kv_cache_manager,
-            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            scheduler_policy=scheduler_policy,
             ctx_chunk_config=ctx_chunk_config,
             peft_cache_manager=peft_cache_manager,
             scheduler_capacity=scheduler_capacity,
@@ -759,6 +774,149 @@ class TestConstruction:
         mgr = make_kv_cache_manager()
         sched = make_scheduler(mgr, max_num_tokens=None)
         assert sched.max_num_tokens is None
+
+
+class TestGuaranteedNoEvict:
+    """The scheduler consults the manager's completion ledger only under GUARANTEED_NO_EVICT."""
+
+    @staticmethod
+    def make(
+        reserves: bool = True,
+        policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        ctx_chunk_config: tuple | None = None,
+        **manager_kwargs,
+    ) -> tuple[Mock, KVCacheV2Scheduler]:
+        mgr = make_kv_cache_manager(**manager_kwargs)
+        mgr.reserves_completion = reserves
+        mgr.completion_admission_blocked.return_value = False
+        mgr.reserve_context_completion.return_value = True
+        mgr.completion_shortfall.return_value = "bound=4 blocks"
+        sched = make_scheduler(
+            mgr, max_num_tokens=1000, scheduler_policy=policy, ctx_chunk_config=ctx_chunk_config
+        )
+        return mgr, cast(KVCacheV2Scheduler, sched)
+
+    @pytest.mark.parametrize("reserves", [True, False])
+    def test_policy_needs_a_manager_that_reserves(self, reserves):
+        _, sched = self.make(reserves=reserves)
+        expected = (
+            CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+            if reserves
+            else CapacitySchedulerPolicy.MAX_UTILIZATION
+        )
+        assert sched.policy == expected
+
+    @pytest.mark.parametrize("ctx_chunk_config", [None, (None, 64)], ids=["full", "chunked"])
+    def test_a_request_without_completion_headroom_waits(self, ctx_chunk_config):
+        mgr, sched = self.make(ctx_chunk_config=ctx_chunk_config)
+        mgr.reserve_context_completion.return_value = False
+        req = make_ctx_request(0, 64)
+
+        out = sched.schedule_request([req], set())
+
+        assert out.context_requests == []
+        mgr.resize_context.assert_not_called()
+        assert sched.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("ctx_chunk_config", [None, (None, 64)], ids=["full", "chunked"])
+    def test_a_request_that_can_never_fit_fails_alone(self, ctx_chunk_config):
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+            CompletionCapacityError,
+        )
+
+        mgr, sched = self.make(ctx_chunk_config=ctx_chunk_config)
+        doomed, fits = make_ctx_request(0, 64), make_ctx_request(1, 64)
+
+        def reserve(req):
+            if req is doomed:
+                raise CompletionCapacityError("too long")
+            return True
+
+        mgr.reserve_context_completion.side_effect = reserve
+
+        out = sched.schedule_request([doomed, fits], set())
+
+        assert ids(out.context_requests) == [1]
+        assert sched.take_lost_kv_requests() == [(doomed, "too long")]
+
+    def test_a_generation_init_request_that_can_never_fit_fails_alone(self):
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+            CompletionCapacityError,
+        )
+
+        doomed, fits = make_disagg_request(0), make_disagg_request(1)
+
+        def prepare(req):
+            if req is doomed:
+                raise CompletionCapacityError("too long")
+            return True
+
+        mgr = make_kv_cache_manager(prepare_disagg_gen_init_fn=prepare)
+        mgr.reserves_completion = True
+        sched = cast(
+            KVCacheV2Scheduler,
+            make_scheduler(
+                mgr,
+                max_num_tokens=1000,
+                enable_recompute_pause=False,
+                scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+            ),
+        )
+
+        out = sched.schedule_request([doomed, fits], set())
+
+        assert ids(out.fitting_disagg_gen_init_requests) == [1]
+        assert sched.take_lost_kv_requests() == [(doomed, "too long")]
+
+    @pytest.mark.parametrize(
+        "policy",
+        [CapacitySchedulerPolicy.MAX_UTILIZATION, CapacitySchedulerPolicy.GUARANTEED_NO_EVICT],
+    )
+    def test_a_failed_context_allocation_preempts_only_without_the_policy(self, policy):
+        mgr, sched = self.make(
+            policy=policy, resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
+        )
+        started = make_ctx_request(99, 100, is_first_context_chunk=False)
+
+        out = sched.schedule_request([make_ctx_request(0, 100), started], set())
+
+        if policy == CapacitySchedulerPolicy.MAX_UTILIZATION:
+            assert ids(out.recompute_paused_requests) == [99]
+        else:
+            mgr.preempt_request.assert_not_called()
+            assert out.recompute_paused_requests == []
+            assert ids(out.context_requests) == [99]
+
+    @pytest.mark.parametrize(
+        "policy",
+        [CapacitySchedulerPolicy.MAX_UTILIZATION, CapacitySchedulerPolicy.GUARANTEED_NO_EVICT],
+    )
+    def test_a_failed_generation_step_evicts_only_without_the_policy(self, policy):
+        mgr, sched = self.make(
+            policy=policy, try_allocate_generation_fn=lambda req: req.request_id != 1
+        )
+        started = make_gen_request(99)
+
+        out = sched.schedule_request([make_gen_request(0), make_gen_request(1), started], set())
+
+        if policy == CapacitySchedulerPolicy.MAX_UTILIZATION:
+            assert ids(out.paused_requests) != []
+        else:
+            mgr.suspend_request.assert_not_called()
+            assert out.paused_requests == []
+            assert out.recompute_paused_requests == []
+            assert ids(out.generation_requests) == [0, 99]
+
+    def test_max_utilization_leaves_the_ledger_to_the_manager(self):
+        """Under MAX_UTILIZATION only the manager's own ledger, the disaggregated
+        completion reservation, can hold a request back; the scheduler still asks it."""
+        mgr, sched = self.make(policy=CapacitySchedulerPolicy.MAX_UTILIZATION)
+
+        out = sched.schedule_request([make_ctx_request(0, 64)], set())
+
+        assert ids(out.context_requests) == [0]
+        assert mgr.reserve_context_completion.called
+        mgr.completion_shortfall.assert_not_called()
 
 
 # ===========================================================================
@@ -3065,6 +3223,159 @@ class TestPreemptionDefersToConnectorSaves:
 
         for _ in range(10):
             sched.schedule_request(reqs, set())
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_completion_reservation_deferral_preserves_started_context(chunked: bool) -> None:
+    """A new prompt waiting for completion headroom must let admitted prefill finish."""
+    manager = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+    # Only the new prompt is refused, whatever order the pass consults them in.
+    manager.reserve_context_completion.side_effect = lambda req: req.py_request_id != 0
+    scheduler = make_scheduler(
+        manager,
+        max_num_tokens=1000,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64) if chunked else None,
+    )
+    waiting = make_ctx_request(0, 500)
+    started = make_ctx_request(99, 100, is_first_context_chunk=False)
+
+    batch = scheduler.schedule_request([waiting, started], set())
+
+    assert ids(batch.context_requests) == [99]
+    assert batch.paused_requests == []
+    manager.preempt_request.assert_not_called()
+    manager.resize_context.assert_called_once_with(started, 100)
+    started.pause.assert_not_called()
+
+    # Once headroom returns, admission accepts the queued prompt.
+    manager.reserve_context_completion.side_effect = None
+    manager.reserve_context_completion.return_value = True
+    resumed = scheduler.schedule_request([waiting], set())
+    assert ids(resumed.context_requests) == [0]
+    manager.preempt_request.assert_not_called()
+
+
+def _too_large_for_the_cache(rejected_id: int) -> CompletionCapacityError:
+    return CompletionCapacityError(
+        f"Request {rejected_id} requires 9 completion blocks, but only 4 fit"
+    )
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_context_request_that_no_longer_fits_is_failed_alone(chunked: bool) -> None:
+    """Retained padding can shrink the idle capacity after arrival: that request fails, the others run."""
+    manager = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+
+    def reserve(req):
+        if req.py_request_id == 0:
+            raise _too_large_for_the_cache(0)
+        return True
+
+    manager.reserve_context_completion.side_effect = reserve
+    scheduler = make_scheduler(
+        manager,
+        max_num_tokens=1000,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64) if chunked else None,
+    )
+    rejected = make_ctx_request(0, 100)
+    healthy = make_ctx_request(1, 100)
+
+    batch = scheduler.schedule_request([rejected, healthy], set())
+
+    assert ids(batch.context_requests) == [1]
+    [(failed, message)] = scheduler.take_lost_kv_requests()
+    assert failed is rejected and "completion blocks" in message
+    assert scheduler.take_lost_kv_requests() == []
+
+
+def test_a_disagg_generation_init_request_that_no_longer_fits_is_failed_alone() -> None:
+    def prepare(req):
+        if req.py_request_id == 0:
+            raise _too_large_for_the_cache(0)
+        return True
+
+    manager = make_kv_cache_manager(prepare_disagg_gen_init_fn=prepare)
+    scheduler = make_scheduler(manager, max_num_tokens=1000, enable_recompute_pause=False)
+    rejected = make_disagg_request(0)
+    healthy = make_disagg_request(1)
+
+    batch = scheduler.schedule_request([rejected, healthy], set())
+
+    assert ids(batch.fitting_disagg_gen_init_requests) == [1]
+    [(failed, message)] = scheduler.take_lost_kv_requests()
+    assert failed is rejected and "completion blocks" in message
+    assert scheduler.take_lost_kv_requests() == []
+
+
+def test_a_capacity_rejection_on_the_last_stalled_pass_is_failed_alone() -> None:
+    """A pass that queues a rejection counts as progress, so the executor can drain it."""
+
+    def prepare(req):
+        raise _too_large_for_the_cache(req.py_request_id)
+
+    manager = make_kv_cache_manager(prepare_disagg_gen_init_fn=prepare)
+    scheduler = make_scheduler(manager, max_num_tokens=1000, enable_recompute_pause=False)
+    scheduler._stalled_schedules = scheduler._DEADLOCK_STALL_ITERS - 1
+    rejected = make_disagg_request(0)
+
+    batch = scheduler.schedule_request([rejected], set())
+
+    assert ids(batch.fitting_disagg_gen_init_requests) == []
+    [(failed, message)] = scheduler.take_lost_kv_requests()
+    assert failed is rejected and "completion blocks" in message
+    assert scheduler.take_lost_kv_requests() == []
+    assert scheduler._stalled_schedules == 0
+
+
+def test_an_error_that_is_not_a_capacity_rejection_still_stops_scheduling() -> None:
+    def prepare(req):
+        raise ValueError("a bug, not a request problem")
+
+    manager = make_kv_cache_manager(prepare_disagg_gen_init_fn=prepare)
+    scheduler = make_scheduler(manager, max_num_tokens=1000, enable_recompute_pause=False)
+
+    with pytest.raises(ValueError, match="a bug"):
+        scheduler.schedule_request([make_disagg_request(0)], set())
+    assert scheduler.take_lost_kv_requests() == []
+
+
+@pytest.mark.parametrize(
+    "chunked, max_num_tokens, align_to_nothing, reaches_prepare",
+    [
+        # Full path: the prompt does not fit the token budget once prepared.
+        (False, 100, False, True),
+        # Chunked path: the pass has no chunk budget left at all.
+        (True, 32, False, False),
+        # Chunked path: no multimodal-safe chunk boundary this pass.
+        (True, 1000, True, True),
+    ],
+    ids=["full_token_budget", "no_chunk_budget", "mm_alignment"],
+)
+def test_completion_reservation_not_consulted_before_budget_skips(
+    chunked: bool, max_num_tokens: int, align_to_nothing: bool, reaches_prepare: bool
+) -> None:
+    """Budget and alignment refusals come first, so they never record a completion bound."""
+    manager = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+    scheduler = make_scheduler(
+        manager,
+        max_num_tokens=max_num_tokens,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64) if chunked else None,
+    )
+    if align_to_nothing:
+        scheduler._align_chunk_to_mm_block = Mock(return_value=0)
+    request = make_ctx_request(0, 200)
+
+    batch = scheduler.schedule_request([request], set())
+
+    assert batch.context_requests == []
+    if reaches_prepare:
+        manager.prepare_context.assert_called_once_with(request)
+    else:
+        manager.prepare_context.assert_not_called()
+    if align_to_nothing:
+        scheduler._align_chunk_to_mm_block.assert_called_once()
+    manager.reserve_context_completion.assert_not_called()
+    manager.resize_context.assert_not_called()
 
 
 class TestDeadlockDetection:
@@ -6965,6 +7276,23 @@ class TestDisaggAdmitBeforeAlloc:
         base, gated = self._both(64, reqs)
         assert ids(base.out.generation_requests) == ids(gated.out.generation_requests) == [2, 4]
         assert gated.admitted == [0] and gated.allocated == [0, 1]
+
+
+def test_generation_init_deadlock_diagnostics_identify_blocked_request() -> None:
+    manager = make_kv_cache_manager(prepare_disagg_gen_init_fn=lambda req: False)
+    scheduler = make_scheduler(manager)
+    scheduler._DEADLOCK_STALL_ITERS = 2
+    request = make_disagg_request(17, prompt_len=100)
+    # The first stalled pass only counts; the second fails the request alone.
+    assert scheduler.schedule_request([request], set()).failed_requests == []
+    assert ids(scheduler.schedule_request([request], set()).failed_requests) == [17]
+    summary = scheduler._summarize_stall([request], [], set(), set())
+    assert "1 generation-init request(s) blocked" in summary
+    assert "DISAGG_GENERATION_INIT" in summary
+    assert "sample_ids=[17]" in summary
+    excluded = scheduler._summarize_stall([request], [], {17}, set())
+    assert "0 generation-init request(s) blocked" in excluded
+    assert "sample_ids=[]" in excluded
 
 
 class TestContextChunkCap:
