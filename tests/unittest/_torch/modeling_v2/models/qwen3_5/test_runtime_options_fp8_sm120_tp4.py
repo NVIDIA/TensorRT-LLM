@@ -394,7 +394,10 @@ def test_explicit_head_without_speculation_raises():
         _build(parse_options({"reduced_draft_head": True}))
 
 
-def test_a_default_host_allreduce_falls_back_on_a_non_tp4_mapping(warnings_seen):
+def test_a_default_host_allreduce_falls_back_on_a_non_tp4_mapping(monkeypatch, warnings_seen):
+    # Report an SM120 device so the mapping check is the one that refuses, also on a node with no GPU.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (12, 0))
     rt = _build(
         Sm120Tp4Options(),
         mapping=SimpleNamespace(tp_rank=0, tp_size=2, pp_size=1, cp_size=1, world_size=2),
