@@ -96,7 +96,8 @@ __device__ __forceinline__ void fp8x4ToBf16x4S2(uint32_t x, uint32_t s2, uint32_
 
 __device__ __forceinline__ uint32_t u8ToS2(uint32_t b)
 {
-    uint32_t const s = (b & 0xFFU) << 23;
+    uint32_t const code = b & 0xFFU;
+    uint32_t const s = code == 0U ? 0x00400000U : (code == 255U ? 0x7FC00000U : (code << 23));
     return s | (s >> 16);
 }
 
