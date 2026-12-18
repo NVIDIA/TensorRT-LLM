@@ -203,12 +203,18 @@ async def test_server_info_omits_kv_connector_without_a_transceiver():
 
 
 @pytest.mark.asyncio
-async def test_model_info_reports_the_context_window_and_capabilities():
-    info = await _servicer().GetModelInfo(
+async def test_model_info_reports_the_context_window_and_capabilities(tmp_path, metadata_tokenizer):
+    control = _servicer()
+    control._llm.args.model = str(tmp_path)
+    control._llm.tokenizer = metadata_tokenizer
+    info = await control.GetModelInfo(
         model_pb2.GetModelInfoRequest(model=MODEL), FakeServicerContext()
     )
 
     assert info.model_id == MODEL
+    assert info.served_model_name == MODEL
+    assert info.extra["trtllm_model_source"]["model_path"] == str(tmp_path)
+    assert info.extra["trtllm_model_source"]["tokenizer_path"] == str(tmp_path)
     # A client sizes its default max_tokens against this, so it must be the
     # engine's real input+output window.
     assert info.max_context_length == 4096

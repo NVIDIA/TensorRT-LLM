@@ -44,6 +44,7 @@ from .capabilities import (
 from .coordinator import CoordinationError, FrontendClient, InvalidRequestIdError
 from .errors import AbortFailedError
 from .kv_events import data_parallel_size, events_config
+from .model_source import model_source
 from .request_mapping import conversation_affinity_enabled, token_ids_input_supported
 
 __all__ = ["OpenEngineControlServicer"]
@@ -326,6 +327,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             reasoning_parser=str(self._llm.args.reasoning_parser or ""),
         )
         info.extra.update({"trtllm_supported_modalities": sorted(media_modalities)})
+        info.extra.update({"trtllm_model_source": model_source(self._llm)})
         if supports_image_routing(self._llm, media_modalities):
             info.extra.update({"trtllm_image_routing_version": 1})
 

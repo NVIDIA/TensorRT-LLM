@@ -124,6 +124,31 @@ Clients must continuously consume the response stream. If response delivery rema
 
 Features without a faithful TensorRT-LLM mapping return `UNIMPLEMENTED`: prefix-cache bypass, LoRA lifecycle selection, explicit-token or all-vocabulary log-probability selection, nonzero prompt-logprob offsets, per-request grammar-backend selection, and priority metadata. Attention-DP rank hints are validated and used for first-turn placement. With conversation affinity on, the first hint establishes the conversation's rank, and later turns retain that rank even if their hints differ; the request must carry a stable conversation ID. `ServerInfo.extra.trtllm_supports_dp_rank_targeting` advertises this support. The AutoDeploy backend is rejected at startup until it supports request cancellation. `Control` implements `GetServerInfo`, `GetModelInfo`, `GetLoad`, `GetKvEventSources`, `Health` and `Abort`; its LoRA lifecycle and `SubscribeKvEvents` RPCs return `UNIMPLEMENTED`.
 
+### Model metadata sources
+
+`Control.GetModelInfo` reports `extra.trtllm_model_source` independently of
+`model_id` and `served_model_name`, which retain their public-name semantics.
+An empty request selects the server's single loaded model.
+
+The version 1 object contains `version: 1`, `model_path`, `tokenizer_path`, and
+an optional `chat_template` string. The paths identify resolved local metadata
+directories, including the selected snapshot when revisions are pinned. The
+tokenizer directory can differ from the model directory. The tokenizer loader
+captures the resolved snapshot on the loaded object before Transformers discards
+the commit hash. Discovery reads the effective tokenizer after input processor
+setup, rather than an earlier configured directory. The optional template is the
+effective default for standard Transformers prompt formatting.
+
+Consumers must be able to read these directories. This advertisement does not
+transfer files or model weights. When a directory cannot be determined, such
+as an in-memory tokenizer without a reproducible source, the object contains
+`version` and `unavailable_reason` instead. Consumers should require an explicit
+metadata source rather than guessing a path from the public model name. Older
+servers omit the object entirely. Multiple named chat templates, a named template
+without a default, and custom Python prompt formatting also require an explicit
+consumer configuration. Discovery reports these cases as unavailable. A checkpoint
+template does not describe custom renderers such as the DeepSeek tokenizer wrappers.
+
 ### Media capability discovery
 
 `GetModelInfo.supports_multimodal` and `extra.trtllm_supported_modalities` reflect
