@@ -78,7 +78,7 @@ class ScheduleAction(enum.Enum):
     SCHEDULED = "scheduled"  # success — payload contains tokens etc.
     SKIP = "skip"  # skip this request, continue the loop
     STOP = "stop"  # stop the scheduling loop
-    TOKEN_LIMIT = "token_limit"  # only receive-only admissions can still run
+    INSUFFICIENT_TOKENS = "insufficient_tokens"  # receive-only admissions can still run
     DEFER = "defer"  # retry this request after the rest of this iteration's context order
 
 
@@ -1499,9 +1499,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     inflight_request_ids,
                     scheduled_beam_width,
                 )
-                if action in (ScheduleAction.STOP, ScheduleAction.TOKEN_LIMIT):
+                if action in (ScheduleAction.STOP, ScheduleAction.INSUFFICIENT_TOKENS):
                     if (
-                        action is ScheduleAction.TOKEN_LIMIT
+                        action is ScheduleAction.INSUFFICIENT_TOKENS
                         and self._gen_handoff_seat
                         and not evicted
                     ):
@@ -3896,7 +3896,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             req_tokens = beam_width + get_draft_token_length(req)
 
             if not budget.can_fit_tokens(req_tokens):
-                return ScheduleAction.TOKEN_LIMIT, 0, scheduled_beam_width, req_it_end
+                return ScheduleAction.INSUFFICIENT_TOKENS, 0, scheduled_beam_width, req_it_end
 
             if scheduled_beam_width == 0:
                 scheduled_beam_width = beam_width
