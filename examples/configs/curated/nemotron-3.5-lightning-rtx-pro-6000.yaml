@@ -1,0 +1,38 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Nemotron-3.5-Lightning-30B-A3B NVFP4 on one RTX PRO 6000 Blackwell (96 GB), agentic serving
+# with long shared prefixes (32k-token cached prefix, 2k new input and 256 output tokens per
+# request); sized for up to 256 concurrent requests. Built-in (modeling_v1) implementation.
+# The MoE experts are NVFP4 weights with BF16 activations (W4A16). AUTO picks the CUTLASS
+# backend for them, which dequantizes the active experts to BF16 on every step; CUTEDSL runs
+# FlashInfer's SM120 W4A16 kernels directly: 1,881 vs 440 output tok/s/GPU at 48 concurrent
+# requests (50.7 vs 9.7 tok/s/user).
+# The SSM state is FP16, rounded to nearest. SM120 has no stochastic-rounding instruction, and
+# FlashInfer's software path flushes state values below 2^-14 to zero, which cost 2-4 points
+# of GPQA and IFBench on long outputs. mamba_ssm_cache_dtype: float32 is about 6% slower.
+modeling_v2: "off"
+max_batch_size: 256
+max_seq_len: 40960
+max_num_tokens: 8192
+enable_chunked_prefill: true
+trust_remote_code: true
+stream_interval: 10
+num_postprocess_workers: 4
+moe_config:
+  backend: CUTEDSL
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 256
+kv_cache_config:
+  dtype: fp8
+  free_gpu_memory_fraction: 0.85
+  enable_block_reuse: true
+  use_kv_cache_manager_v2: true
+  avg_seq_len: 8192
+  mamba_ssm_cache_dtype: float16
+  mamba_ssm_stochastic_rounding: false
+  mamba_state_config:
+    periodic_snapshot_interval: 4096
+  block_reuse_config:
+    enable_branch_snapshot: true
