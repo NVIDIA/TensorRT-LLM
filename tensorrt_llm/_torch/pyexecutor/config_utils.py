@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import os
 from collections.abc import Mapping as AbcMapping
 from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
 
@@ -13,6 +14,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import (
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+                                          DirectPeerCopyConfig,
                                           SparseAttentionConfig,
                                           is_speculators_dspark_config,
                                           translate_speculators_dspark_config)
@@ -79,6 +81,55 @@ def resolve_cache_transceiver_config(
             "Please use transceiver_runtime='CPP' with "
             "kv_cache_config.use_kv_cache_manager_v2=False for MPI, UCX, "
             "or MOONCAKE backends, with a model that supports V1.")
+
+
+# Prefix of environment variables that have no effect. cache_transceiver_config.direct_peer_copy
+# holds these settings.
+_REMOVED_KV_FABRIC_WRITE_ENV_PREFIX = "TRTLLM_KV_FABRIC_WRITE"
+
+
+def resolve_direct_peer_copy(cache_transceiver_config: CacheTransceiverConfig,
+                             model_default: bool) -> None:
+    """Decide in place whether direct peer copy is on.
+
+    An unset ``enable`` takes ``model_default`` (``RuntimeHooks.kv_direct_peer_copy``)
+    with the Python transceiver. The C++ transceiver has no direct peer copy, so
+    there an unset ``enable`` is off. Afterwards, ``direct_peer_copy`` is None
+    when direct peer copy is off, and a config with ``enable=True`` when it is
+    on. Call it once for each executor.
+    A second call applies the model default to a block that the first call
+    removed. A set ``TRTLLM_KV_FABRIC_WRITE*`` variable has no effect and gets
+    one warning.
+
+    Args:
+        cache_transceiver_config: The transceiver configuration of a
+            disaggregated executor.
+        model_default: Whether the model turns direct peer copy on by default.
+    """
+    removed_env = sorted(
+        name for name in os.environ
+        if name.startswith(_REMOVED_KV_FABRIC_WRITE_ENV_PREFIX))
+    if removed_env:
+        logger.warning_once(
+            f"The environment variables {', '.join(removed_env)} have no effect. Use "
+            "cache_transceiver_config.direct_peer_copy instead. "
+            "TRTLLM_KV_FABRIC_WRITE=0 does not turn direct peer copy off; set "
+            "direct_peer_copy.enable: false.",
+            key="removed_kv_fabric_write_env")
+    config = cache_transceiver_config.direct_peer_copy
+    explicit = None if config is None else config.enable
+    if explicit is None:
+        enable = (model_default
+                  and cache_transceiver_config.transceiver_runtime == "PYTHON")
+    else:
+        enable = explicit
+    if not enable:
+        cache_transceiver_config.direct_peer_copy = None
+    elif config is None:
+        cache_transceiver_config.direct_peer_copy = DirectPeerCopyConfig(
+            enable=True)
+    else:
+        config.enable = True
 
 
 def uses_vswa_kv_cache_layout(

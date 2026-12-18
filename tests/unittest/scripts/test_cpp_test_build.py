@@ -49,6 +49,7 @@ def test_build_targets_match_collected_tests_for_one_architecture():
     items = [
         _item("test_unit_tests", test_group="batch_manager"),
         _item("test_unit_tests", test_group="executor_bounce"),
+        _item("test_unit_tests", test_group="executor_direct_peer_copy"),
         _item("test_unit_tests", "80", test_group="runtime"),
         _item("test_cache_transceiver", nprocs=2),
         _item("test_cache_transceiver", nprocs=8),
@@ -59,6 +60,7 @@ def test_build_targets_match_collected_tests_for_one_architecture():
         "cacheTransceiverTest",
         "cpp-tests-batch_manager",
         "cpp-tests-executor-bounce",
+        "cpp-tests-executor-directPeerCopy",
     ]
     assert _load("build_targets").selected_build_targets(items, "103") == [
         "reduceScatterPrefillTest",

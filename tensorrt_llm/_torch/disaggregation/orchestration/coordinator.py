@@ -46,6 +46,9 @@ _LEGACY_RETIRE_RETRY_INTERVAL = 2
 # batch for a while, but a peer that never asks must stay reclaimable.
 _CTX_PEER_WAIT_TIMEOUT_MULTIPLIER = 3
 
+# Errors of a context send that fail only its request, not the executor loop.
+_SEND_ERRORS = (IndexError, KeyError, RuntimeError, ValueError)
+
 # A started receive stays tracked until its request leaves these states.
 _RECEIVE_STATES = (
     LlmRequestState.DISAGG_GENERATION_INIT,
@@ -1166,20 +1169,8 @@ class DisaggTransferCoordinator:
                                 is not None,
                             )
                     self._transceiver.respond_and_send_async(req)
-                except (IndexError, KeyError, RuntimeError, ValueError) as e:
-                    # Fail the request, not the executor loop of this rank. Do
-                    # not report it from here: under attention-DP only the
-                    # owning rank reaches this branch and the response path
-                    # gathers. Mark the error and let the rank-synchronized
-                    # error path (handle_errors_synced) report it.
-                    logger.error(
-                        f"KV cache send failed for context request "
-                        f"{req.py_request_id}: {e!r}; failing the request"
-                    )
-                    req.state = LlmRequestState.DISAGG_TRANS_ERROR
-                    if req.py_request_id in self._transfers.requests_in_transfer():
-                        # Undo start_transfer(): untrack and unpin.
-                        self._transfers.end_transfer(req)
+                except _SEND_ERRORS as e:
+                    self._fail_context_send(req, e)
                     continue
                 # Bridge validation can reject before a transfer session exists.
                 # Release the claim right away: there is no physical accessor
@@ -1222,7 +1213,26 @@ class DisaggTransferCoordinator:
                 # Intermediate chunk of a pipelined transfer. GENERATION_COMPLETE
                 # means an error path already failed and freed this request, so
                 # its chunk bounds are unset.
-                self._transceiver.respond_and_send_async(req)
+                try:
+                    self._transceiver.respond_and_send_async(req)
+                except _SEND_ERRORS as e:
+                    self._fail_context_send(req, e)
+
+    def _fail_context_send(self, req: LlmRequest, error: Exception) -> None:
+        """Fail a context request whose KV send raised, and keep the executor loop running.
+
+        Under attention DP only the owning rank fails the send, while the response path
+        gathers. Thus the request is only marked here, and the rank-synchronized error path
+        (handle_errors_synced) reports it.
+        """
+        logger.error(
+            f"KV cache send failed for context request {req.py_request_id}: {error!r}; "
+            "failing the request"
+        )
+        req.state = LlmRequestState.DISAGG_TRANS_ERROR
+        if req.py_request_id in self._transfers.requests_in_transfer():
+            # Undo start_transfer(): untrack and unpin.
+            self._transfers.end_transfer(req)
 
     @nvtx_range("reap_context_sends")
     def reap_context_sends(self, at_least: int = 0) -> None:

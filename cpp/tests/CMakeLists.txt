@@ -79,7 +79,7 @@ function(tllm_assert_test_is_component_local target)
 endfunction()
 
 function(add_tllm_gtest test_name)
-  set(options FULL_STACK NO_GTEST_MAIN)
+  set(options FULL_STACK NO_GTEST_MAIN RUN_SERIAL)
   set(one_value_args TIMEOUT OWNER TEST_PREFIX)
   set(multi_value_args SOURCES LINK_LIBRARIES LABELS)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "${options}" "${one_value_args}"
@@ -129,6 +129,11 @@ function(add_tllm_gtest test_name)
   set(test_properties ENVIRONMENT "CUDA_MODULE_LOADING=LAZY")
   if(ARG_TIMEOUT)
     list(APPEND test_properties TIMEOUT "${ARG_TIMEOUT}")
+  endif()
+  # A test that reads state of the whole device, such as its free memory, runs
+  # alone even under `ctest -j`.
+  if(ARG_RUN_SERIAL)
+    list(APPEND test_properties RUN_SERIAL TRUE)
   endif()
   set(discovery_args)
   if(NOT "${ARG_TEST_PREFIX}" STREQUAL "")

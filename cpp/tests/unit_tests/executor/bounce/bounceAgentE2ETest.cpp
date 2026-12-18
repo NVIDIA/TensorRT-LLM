@@ -24,6 +24,7 @@
 // a SUCCESS here proves the bounce fast path was taken. dst is registered with the receiver
 // (registerDst) because a bounce scatter writes only VRAM registered there.
 
+#include "../directPeerCopy/vmmPool.h"
 #include "bounceTestNixlNode.h"
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/transferAgent.h"
@@ -47,6 +48,7 @@ using bounce_test::makeXferBufs;
 using bounce_test::registerDst;
 using bounce_test::verifyXferBufs;
 using bounce_test::XferBufs;
+using tensorrt_llm::executor::kv_cache::direct::test::VmmPool;
 
 namespace
 {
@@ -483,6 +485,100 @@ TEST(BounceAgentE2E, BounceNeedsTheReceiversCurrentAgentDesc)
     staleSender->shutdown();
     currentSender->shutdown();
     receiver->shutdown();
+}
+
+// Bounce and direct peer copy on one sender. A receiver that exports its KV pool gets direct writes; a receiver with
+// bounce only gets bounce writes.
+TEST(BounceAgentE2E, DirectPeerCopyGoesFirstAndBounceServesTheOtherPeers)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    auto const withDirectPeerCopy = [](std::string name)
+    {
+        auto cfg = makeBounceConfig(std::move(name));
+        cfg.directPeerCopy.enable = true;
+        return cfg;
+    };
+    std::string skipMsg;
+    auto sender = tryMakeAgent(withDirectPeerCopy("dpcSender"), skipMsg);
+    auto exporter = sender ? tryMakeAgent(withDirectPeerCopy("dpcExporter"), skipMsg) : nullptr;
+    auto bounceOnly = exporter ? tryMakeAgent(makeBounceConfig("dpcBounceOnly"), skipMsg) : nullptr;
+    if (!sender || !exporter || !bounceOnly)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+    if (!sender->isDirectPeerCopyEnabled() || !exporter->isDirectPeerCopyEnabled())
+    {
+        GTEST_SKIP() << "direct peer copy is not available on this device";
+    }
+
+    // The exporter receives into a VMM pool like a KV pool. makeXferBufs gives cudaMalloc memory, which no peer maps.
+    VmmPool pool(1);
+    auto toExporter = makeXferBufs(/*nDescs=*/24, /*descBytes=*/600, /*seed=*/11);
+    ASSERT_LE(toExporter.total, pool.bytes());
+    ASSERT_EQ(cudaFree(toExporter.dst), cudaSuccess);
+    toExporter.dst = pool.data();
+    ASSERT_EQ(cudaMemset(toExporter.dst, 0, toExporter.total), cudaSuccess);
+    std::vector<kvc::MemoryDesc> poolDescs;
+    for (std::uint32_t i = 0; i < toExporter.nDescs; ++i)
+    {
+        poolDescs.emplace_back(
+            reinterpret_cast<std::uintptr_t>(pool.data() + toExporter.off[i]), toExporter.descBytes, 0);
+    }
+    toExporter.dstDescs = kvc::TransferDescs{kvc::MemoryType::kVRAM, std::move(poolDescs)};
+    auto const poolRegion = bounce_test::vramRegion(pool.data(), pool.bytes());
+    exporter->registerMemory(poolRegion);
+    auto toBounceOnly = makeXferBufs(/*nDescs=*/24, /*descBytes=*/600, /*seed=*/12);
+    registerDst(*bounceOnly, toBounceOnly);
+    // Direct peer copy reads only memory registered with the sender.
+    auto const exporterSources = bounce_test::vramRegion(toExporter.src, toExporter.total);
+    auto const bounceOnlySources = bounce_test::vramRegion(toBounceOnly.src, toBounceOnly.total);
+    sender->registerMemory(exporterSources);
+    sender->registerMemory(bounceOnlySources);
+
+    sender->loadRemoteAgent("dpcExporter", exporter->getLocalAgentDesc());
+    sender->loadRemoteAgent("dpcBounceOnly", bounceOnly->getLocalAgentDesc());
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (sender->getDirectPeerCopyStats().mappedPeers < 1 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(sender->getDirectPeerCopyStats().mappedPeers, 1U);
+
+    auto const directRequest = makeReq(toExporter, "dpcExporter");
+    auto direct = sender->submitTransferRequests(directRequest);
+    ASSERT_NE(direct, nullptr);
+    EXPECT_EQ(waitTerminal(direct, 30), kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(verifyXferBufs(toExporter));
+    // The failure path of the sender waits for a bounce scatter drain: a direct status has none to wait for.
+    EXPECT_TRUE(direct->waitForBounceScatterDrain(0));
+    auto stats = sender->getDirectPeerCopyStats();
+    EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 1U);
+    EXPECT_EQ(sender->getBounceSubmitCount(), 0U);
+
+    auto const bounceRequest = makeReq(toBounceOnly, "dpcBounceOnly");
+    auto bounced = sender->submitTransferRequests(bounceRequest);
+    ASSERT_NE(bounced, nullptr);
+    EXPECT_EQ(waitTerminal(bounced, 30), kvc::TransferState::kSUCCESS);
+    EXPECT_TRUE(verifyXferBufs(toBounceOnly));
+    stats = sender->getDirectPeerCopyStats();
+    EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 1U);
+    EXPECT_EQ(stats.fallbacks, 1U);
+    EXPECT_EQ(sender->getBounceSubmitCount(), 1U);
+
+    direct.reset();
+    bounced.reset();
+    sender->deregisterMemory(exporterSources);
+    sender->deregisterMemory(bounceOnlySources);
+    exporter->deregisterMemory(poolRegion);
+    toExporter.dst = nullptr; // The pool owns it.
+    freeXferBufs(toExporter);
+    freeXferBufs(toBounceOnly);
+    sender->shutdown();
+    exporter->shutdown();
+    bounceOnly->shutdown();
 }
 
 // setScatterOrderStream racing shutdown(): it holds the agent's lifecycle lock across its bounce-state check and

@@ -18,6 +18,7 @@
 #pragma once
 
 #include "nixl.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/directPeerCopy.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/registeredVram.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 #include <array>
@@ -43,12 +44,11 @@ namespace bounce
 struct NixlBounceState;
 
 /// Why NixlTransferAgent::shouldUseBounce declined a request (bounce enabled + built). `!mBounce`
-/// is "disabled", not a rejection, and is not counted. Order is the evaluation order of the gate.
+/// is "disabled", not a rejection, and is not counted. A request that is not a VRAM-to-VRAM write
+/// without a sync message is not a fast-path candidate: it never reaches the gate and is not
+/// counted either. Order is the evaluation order of the gate.
 enum class BounceRejectReason : std::uint8_t
 {
-    kNotWrite,
-    kNotVram,
-    kSyncMessage,
     kNoPeerHandshake,
     kDescriptorCount,
     kSourceDevice,
@@ -251,6 +251,20 @@ public:
         return mLastSubmittedDescCount.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] bool isDirectPeerCopyEnabled() const noexcept
+    {
+        return mDirectPeerCopy != nullptr;
+    }
+
+    /// Stop direct peer copy for good: later requests use bounce or NIXL, and the POSIX_FD handle server stops. Then
+    /// wait up to DirectPeerCopy::kStopTimeout for the copies in flight. When they are proven complete, unmap every
+    /// peer and return true. Also true when direct peer copy is off. Call it at shutdown, before the local KV memory is
+    /// freed.
+    [[nodiscard]] bool stopDirectPeerCopy();
+
+    /// Direct peer copy counters (all zero when it is off).
+    [[nodiscard]] direct::DirectPeerCopyStats getDirectPeerCopyStats() const;
+
 private:
     /// Counts requests admitted by shouldUseBounce (see getBounceSubmitCount).
     std::atomic<std::uint64_t> mBounceSubmitCount{0};
@@ -308,6 +322,10 @@ private:
     /// unless enabled & built; when null the agent behaves exactly as before. See the design overview
     /// at the top of bounce/BounceTransport.h.
     std::unique_ptr<bounce::NixlBounceState> mBounce;
+
+    /// Direct peer copy (opt-in via BaseAgentConfig::directPeerCopy). Null when off or unavailable; the agent then
+    /// behaves exactly as without it. Requests try it before bounce and NIXL.
+    std::unique_ptr<direct::DirectPeerCopy> mDirectPeerCopy;
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.
     /// @param agentBufferSizeMb bounce buffer size in MiB from BaseAgentConfig; 0 keeps bounce disabled.

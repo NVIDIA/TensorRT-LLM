@@ -34,6 +34,7 @@ set_target_properties(tllm_executor_registered_vram
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_subdirectory(bounce)
+add_subdirectory(direct)
 
 # ============================================================================
 # NIXL Wrapper Library
@@ -56,6 +57,7 @@ if(NIXL_ROOT)
     ${NIXL_WRAPPER_TARGET}
     PRIVATE NIXL::nixl
             tllm::common_environment
+            tllm::executor_direct_peer_copy
             tllm::executor_registered_vram
             tllm::executor_transfer_agent
             tllm::kv_cache_legacy

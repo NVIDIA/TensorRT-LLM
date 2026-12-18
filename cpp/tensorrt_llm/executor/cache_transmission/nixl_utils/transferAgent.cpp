@@ -293,18 +293,6 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
 {
     using bounce::BounceRejectReason;
     auto const& cfg = mBounce->cfg;
-    if (request.getOp() != TransferOp::kWRITE)
-    {
-        return BounceRejectReason::kNotWrite;
-    }
-    if (request.getSrcDescs().getType() != MemoryType::kVRAM || request.getDstDescs().getType() != MemoryType::kVRAM)
-    {
-        return BounceRejectReason::kNotVram;
-    }
-    if (request.getSyncMessage().has_value())
-    {
-        return BounceRejectReason::kSyncMessage; // sync message rides the standard notif path
-    }
     if (!mBounce->transport->hasPeerHandshake(request.getRemoteName()))
     {
         // The peer did not advertise a compatible bounce handshake (bounce disabled, missing or
@@ -364,14 +352,11 @@ bool NixlTransferAgent::shouldUseBounce(TransferRequest const& request) const
     auto const idx = static_cast<std::size_t>(*reason);
     mBounceRejectCounts[idx].fetch_add(1, std::memory_order_relaxed);
     auto const& srcs = request.getSrcDescs().getDescs();
-    // Structural reasons (not a VRAM write, sync message) or ones already warned about at
-    // loadRemoteAgent (no peer handshake) never deserve a WARNING here — DEBUG only. Likewise every
-    // rejection while the operator has disabled the gate (max_average_descriptor_size = 0, the kill
-    // switch), whichever reason happened to fire first.
+    // A reason already warned about at loadRemoteAgent (no peer handshake) never deserves a WARNING
+    // here — DEBUG only. Likewise every rejection while the operator has disabled the gate
+    // (max_average_descriptor_size = 0, the kill switch), whichever reason happened to fire first.
     bool const killSwitch = mBounce->cfg.maxAverageDescriptorSizeBytes == 0;
-    bool const quiet = killSwitch || *reason == bounce::BounceRejectReason::kNotWrite
-        || *reason == bounce::BounceRejectReason::kNotVram || *reason == bounce::BounceRejectReason::kSyncMessage
-        || *reason == bounce::BounceRejectReason::kNoPeerHandshake;
+    bool const quiet = killSwitch || *reason == bounce::BounceRejectReason::kNoPeerHandshake;
     // First occurrence per reason is a WARNING (a silently-bypassed bounce is the most common
     // deployment surprise); later ones are DEBUG. Programmatic view: getBounceRejectCounts().
     // Rejection is the steady state for many layouts, so only the one-shot WARNING pays for the
@@ -484,9 +469,6 @@ char const* NixlTransferAgent::bounceRejectReasonName(bounce::BounceRejectReason
     using bounce::BounceRejectReason;
     switch (reason)
     {
-    case BounceRejectReason::kNotWrite: return "not_write";
-    case BounceRejectReason::kNotVram: return "not_vram";
-    case BounceRejectReason::kSyncMessage: return "sync_message";
     case BounceRejectReason::kNoPeerHandshake: return "no_peer_handshake";
     case BounceRejectReason::kDescriptorCount: return "descriptor_count";
     case BounceRejectReason::kSourceDevice: return "source_device";
@@ -1333,6 +1315,12 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     // Bring up bounce v2 now, if enabled, so its shared arena is registered before any peer fetches
     // our metadata. This is a no-op when bounce is disabled or not built.
     maybeInitBounce(config.agentBufferSizeMb, config.bounceParams);
+    int device = 0;
+    if (config.directPeerCopy.enable && cudaGetDevice(&device) == cudaSuccess)
+    {
+        // create() logs why when it returns nullptr; the agent then works as without direct peer copy.
+        mDirectPeerCopy = direct::DirectPeerCopy::create(config.directPeerCopy, mName, device);
+    }
 }
 
 std::string NixlTransferAgent::normalizeBackend(std::string const& backend)
@@ -1465,12 +1453,20 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     TLLM_CHECK(status == NIXL_SUCCESS);
     lock.unlock();
     mRegisteredVram.add(descs);
+    if (mDirectPeerCopy)
+    {
+        mDirectPeerCopy->onRegisterMemory(descs);
+    }
 }
 
 void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
 {
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     std::lock_guard<std::mutex> registration(mRegistrationMutex);
+    if (mDirectPeerCopy)
+    {
+        mDirectPeerCopy->onDeregisterMemory(descs);
+    }
     mRegisteredVram.remove(descs);
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
@@ -1509,6 +1505,12 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
     TLLM_CHECK(status == NIXL_SUCCESS);
     TLLM_CHECK_WITH_INFO(
         name == remoteName, "loadRemoteAgent gets error agent name: %s != %s", name.c_str(), remoteName.c_str());
+    if (mDirectPeerCopy)
+    {
+        // Right after NIXL accepted the new metadata, so a later failure in this call cannot leave direct peer copy
+        // on the previous export. A changed export retires the old mapping before this returns.
+        mDirectPeerCopy->onLoadRemoteAgent(name, agentDesc.getDirectPeerCopyExport());
+    }
 #ifdef TLLM_BOUNCE_V2
     // Validate the peer's bounce capability handshake from AgentDesc and register its control
     // channel. Only peers with the same wire version, control kind, effective maxChunkSizeBytes and
@@ -1585,7 +1587,9 @@ AgentDesc NixlTransferAgent::getLocalAgentDesc()
         bounceHandshake = mBounce->transport->localHandshakeBlob();
     }
 #endif
-    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
+    std::string directPeerCopyExport = mDirectPeerCopy ? mDirectPeerCopy->localExport() : std::string{};
+    return AgentDesc{nixlBlob, std::move(regions), std::move(bounceHandshake), std::move(dramRegions),
+        std::move(directPeerCopyExport)};
 }
 
 void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
@@ -1595,6 +1599,10 @@ void NixlTransferAgent::invalidateRemoteAgent(std::string const& name)
     {
         // shutdown() already cleaned everything; treat as no-op for late callers.
         return;
+    }
+    if (mDirectPeerCopy)
+    {
+        mDirectPeerCopy->onInvalidateRemoteAgent(name);
     }
     // Clean up remote region info before invalidating the remote agent.
     mRemoteVramRegionInfo.erase(name);
@@ -1631,6 +1639,19 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
     std::shared_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::submitTransferRequests called after shutdown");
 
+    // Direct peer copy first, then bounce, then NIXL. Only a VRAM-to-VRAM write without a sync message (the sync
+    // message rides the standard notification path) is a candidate for the two fast paths. A non-null status owns the
+    // request: it never also goes elsewhere, also when its copy fails.
+    bool const candidate = request.getOp() == TransferOp::kWRITE && request.getSrcDescs().getType() == MemoryType::kVRAM
+        && request.getDstDescs().getType() == MemoryType::kVRAM && !request.getSyncMessage().has_value();
+    if (candidate && mDirectPeerCopy)
+    {
+        if (auto status = mDirectPeerCopy->trySubmit(request))
+        {
+            return status;
+        }
+    }
+
 #ifdef TLLM_BOUNCE_V2
     // Bounce fast path for many-small-desc VRAM writes (opt-in). Falls through to the standard
     // NIXL path for everything else. The returned future resolves once every chunk is
@@ -1639,7 +1660,7 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
     // fallback to the standard path — the dominant failure causes (dead peer, partition) would fail
     // there too, and silent fallback would mask bounce-layer faults. Fallbacks happen only at
     // admission time (this gate, unhandshaked peer, disabled/failed arena setup).
-    if (shouldUseBounce(request))
+    if (candidate && shouldUseBounce(request))
     {
         mBounceSubmitCount.fetch_add(1, std::memory_order_relaxed);
         // Debug-level so it's silent by default but lets ops confirm the bounce fast path actually
@@ -1864,6 +1885,15 @@ void NixlTransferAgent::shutdown() noexcept
     }
     TLLM_LOG_DEBUG("NixlTransferAgent::shutdown");
 
+    // Direct copies read the local KV memory and write mapped peer memory, so stop them before any of it goes. stop()
+    // waits at most DirectPeerCopy::kStopTimeout for the copies in flight. When it cannot prove them complete,
+    // ~DirectPeerCopy keeps the mappings, the streams and the context. A late copy can still read local memory that the
+    // caller frees.
+    if (mDirectPeerCopy)
+    {
+        (void) mDirectPeerCopy->stop();
+    }
+
 #ifdef TLLM_BOUNCE_V2
     // Stop the bounce transport first: its IO/scatter threads poll mRawAgent (getXferStatus),
     // so they must be joined before the agent is torn down. Failing pending futures here means
@@ -1930,6 +1960,16 @@ NixlTransferAgent::~NixlTransferAgent()
 {
     TLLM_LOG_DEBUG("NixlTransferAgent::~NixlTransferAgent");
     shutdown();
+}
+
+bool NixlTransferAgent::stopDirectPeerCopy()
+{
+    return !mDirectPeerCopy || mDirectPeerCopy->stop();
+}
+
+direct::DirectPeerCopyStats NixlTransferAgent::getDirectPeerCopyStats() const
+{
+    return mDirectPeerCopy ? mDirectPeerCopy->stats() : direct::DirectPeerCopyStats{};
 }
 
 NixlLoopbackAgent::NixlLoopbackAgent(BaseAgentConfig const& config)

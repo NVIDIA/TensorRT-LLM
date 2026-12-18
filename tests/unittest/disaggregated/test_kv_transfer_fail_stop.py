@@ -361,6 +361,9 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
     sender = object.__new__(transfer_mod.Sender)
     sender._shutdown = True  # No worker threads or transport were created by this fixture.
     sender._sessions_lock = threading.Lock()
+    sender._loaded_remote_agents_lock = threading.Lock()
+    sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = watchdog.lock
@@ -410,6 +413,79 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
     assert operation.status is status
     assert not task.resources_drained
     assert not owner.close()
+
+
+class _FailStop(BaseException):
+    """Raised in place of the endless wait after the process kill.
+
+    Like that wait, it passes through the handlers of ordinary errors.
+    """
+
+
+@pytest.fixture
+def fail_stop(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Replace the kill with a recorder, and the endless wait after it with _FailStop."""
+    hook = Mock()
+    monkeypatch.setattr(transfer_mod, "_fail_stop_hook", hook)
+    monkeypatch.setattr(transfer_mod, "_fail_stop_wait", Mock(side_effect=_FailStop))
+    return hook
+
+
+@pytest.mark.parametrize("bounce_enabled", [False, True], ids=["nixl", "bounce"])
+@pytest.mark.parametrize("unquiesced", [False, True], ids=["quiesced", "unquiesced"])
+def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
+    fail_stop: Mock, unquiesced: bool, bounce_enabled: bool
+) -> None:
+    """Without physical ownership, a failed result lets both sides release the request's pages.
+
+    A failed direct peer copy without proof that it stopped must not return that result, also
+    when the bounce drain of the destination is unproven.
+    """
+    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=12))
+    status = Mock(wait=Mock(return_value=False), is_unquiesced=Mock(return_value=unquiesced))
+    status.last_status_str.return_value = "copy fault"
+    status.wait_for_bounce_scatter_drain.return_value = False
+    sender = object.__new__(transfer_mod.Sender)
+    sender.shutdown = Mock()  # No sockets or worker threads were created by this fixture.
+    sender._loaded_remote_agents_lock = threading.Lock()
+    sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
+    sender._enforce_physical_ownership = False
+    sender._fail_stop_mpi_comm = communicator = Mock()
+    sender._agent = Mock(
+        bounce_enabled=bounce_enabled,
+        submit_transfer_requests=Mock(return_value=status),
+        check_remote_descs=Mock(return_value=True),
+    )
+    request = Mock(op=transfer_mod.TransferOp.WRITE, remote_name="peer")
+
+    if unquiesced:
+        with pytest.raises(_FailStop):
+            sender._submit_transfer(task, 7, request)
+        (reason, used_communicator) = fail_stop.call_args.args
+        assert "request 12" in reason and "copy fault" in reason
+        assert used_communicator is communicator
+        return
+    if bounce_enabled:
+        with pytest.raises(transfer_mod._DestinationDrainUnproven):
+            sender._submit_transfer(task, 7, request)
+    else:
+        assert sender._submit_transfer(task, 7, request) == (False, "copy fault")
+    fail_stop.assert_not_called()
+
+
+def test_fail_stop_waits_also_when_the_kill_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A kill that raises must not unwind into the release of the request."""
+    hook = Mock(side_effect=OSError("kill failed"))
+    wait = Mock(side_effect=_FailStop)
+    monkeypatch.setattr(transfer_mod, "_fail_stop_hook", hook)
+    monkeypatch.setattr(transfer_mod, "_fail_stop_wait", wait)
+    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=12))
+
+    with pytest.raises(_FailStop):
+        transfer_mod._fail_stop_unquiesced(task, "copy fault", None)
+    hook.assert_called_once()
+    wait.assert_called_once_with()
 
 
 @pytest.mark.parametrize("kill_raises", [False, True])
@@ -561,6 +637,8 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
     receiver._dealers = {}
+    receiver._sender_ep_instance_map = {}
+    receiver._registration_endpoints = set()
     receiver._registrations = {}
     receiver._messenger = Mock()
     receiver.send_cancel_to_senders = Mock(return_value=None)

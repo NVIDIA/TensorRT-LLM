@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -216,6 +217,36 @@ def _crashed_workers(workers):
     ]
 
 
+# How long a test waits for a worker log line that a background setup prints.
+_WORKER_LOG_WAIT_TIMEOUT_S = 120
+
+
+def _log_contains(log: str, marker: str | re.Pattern) -> bool:
+    """Whether ``log`` contains the substring or matches the pattern ``marker``."""
+    if isinstance(marker, re.Pattern):
+        return marker.search(log) is not None
+    return marker in log
+
+
+def _wait_for_worker_log(workers, marker: str | re.Pattern) -> None:
+    """Wait until the log of one of ``workers`` contains ``marker``."""
+    deadline = time.monotonic() + _WORKER_LOG_WAIT_TIMEOUT_S
+    while True:
+        # Read the logs after the exit check, so that the last line of a worker
+        # that just exited is read.
+        crashed = _crashed_workers(workers)
+        for w in workers:
+            if w.log_path and os.path.exists(w.log_path):
+                with open(w.log_path, 'r', errors='replace') as f:
+                    if _log_contains(f.read(), marker):
+                        return
+        assert not crashed, f"workers exited while waiting for {marker!r}"
+        assert time.monotonic() < deadline, (
+            f"no worker log contained {marker!r} within "
+            f"{_WORKER_LOG_WAIT_TIMEOUT_S} s")
+        time.sleep(1)
+
+
 def build_worker_diag(workers, disagg_server):
     """Check worker processes and logs for crashes/fatal errors.
 
@@ -353,6 +384,8 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python.yaml",
         "overlap_transceiver_runtime_python_bounce":
         f"{test_configs_root}/disagg_config_overlap_transceiver_runtime_python_bounce.yaml",
+        "python_direct_peer_copy_auto":
+        f"{test_configs_root}/disagg_config_python_direct_peer_copy_auto.yaml",
         "tool_calls":
         f"{test_configs_root}/disagg_config_overlap.yaml",
         "perf_metrics":
@@ -1196,13 +1229,23 @@ def run_disaggregated_test(example_dir,
                            server_start_timeout=None,
                            assert_ctx_log_contains=None,
                            config_overrides=None,
-                           share_jit_builds=False):
+                           share_jit_builds=False,
+                           wait_ctx_log_contains=None,
+                           wait_ctx_shutdown_log_contains=None):
     """Run disaggregated test using service discovery instead of MPI.
 
-    If assert_ctx_log_contains or assert_gen_log_contains is set (a substring or a tuple of them),
+    If assert_ctx_log_contains or assert_gen_log_contains is set (a marker or a tuple of them),
     worker logs are captured and, after the client tests, at least one worker of each specified
-    role must log each substring (used to prove an intended code path actually engaged instead of
-    silently falling back).
+    role must log each marker (used to prove an intended code path actually engaged instead of
+    silently falling back). A marker is a substring or a compiled regular expression.
+
+    If wait_ctx_log_contains is set, the first client iteration runs alone. Then the test waits
+    until a context-worker log contains that substring, and the other iterations run after it.
+    Use it for a setup that the first request starts and that later requests need.
+
+    If wait_ctx_shutdown_log_contains is set, the context workers get SIGINT after the client
+    tests. Then the test waits until a context-worker log contains that substring, before it
+    checks the markers. Use it for a line that a context worker logs while it shuts down.
     """
     if mpi_disabled():
         pytest.skip(
@@ -1220,7 +1263,9 @@ def run_disaggregated_test(example_dir,
     config_file = get_test_config(test_desc, example_dir,
                                   os.path.dirname(__file__))
     assert_worker_logs = (assert_ctx_log_contains is not None
-                          or assert_gen_log_contains is not None)
+                          or assert_gen_log_contains is not None
+                          or wait_ctx_log_contains is not None
+                          or wait_ctx_shutdown_log_contains is not None)
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
         setup_disagg_cluster(config_file, model_name=model_path, env=run_env, cwd=cwd,
                              server_start_timeout=server_start_timeout,
@@ -1255,23 +1300,34 @@ def run_disaggregated_test(example_dir,
         all_worker_procs = [w.process for w in ctx_workers
                             ] + [w.process for w in gen_workers]
 
-        # run client tests
-        run_client_tests(
-            example_dir,
-            client_config_file,
-            test_desc,
-            num_iters,
-            run_env,
-            server_start_timeout,  # timeout
-            prompt_file,
-            extra_endpoints_test,
-            server_url,
-            all_worker_procs,
-            disagg_server.process,
-            client_output_dir=work_dir,
-            use_ray=True)
+        def run_clients(iterations: int) -> None:
+            run_client_tests(
+                example_dir,
+                client_config_file,
+                test_desc,
+                iterations,
+                run_env,
+                server_start_timeout,  # timeout
+                prompt_file,
+                extra_endpoints_test,
+                server_url,
+                all_worker_procs,
+                disagg_server.process,
+                client_output_dir=work_dir,
+                use_ray=True)
+
+        if wait_ctx_log_contains is None:
+            run_clients(num_iters)
+        else:
+            run_clients(1)
+            _wait_for_worker_log(ctx_workers, wait_ctx_log_contains)
+            run_clients(num_iters - 1)
         if post_client_test is not None:
             post_client_test(server_url)
+        if wait_ctx_shutdown_log_contains is not None:
+            for w in ctx_workers:
+                w.process.send_signal(signal.SIGINT)
+            _wait_for_worker_log(ctx_workers, wait_ctx_shutdown_log_contains)
         for role, workers, markers in (
             ("context", ctx_workers, assert_ctx_log_contains),
             ("generation", gen_workers, assert_gen_log_contains),
@@ -1285,9 +1341,9 @@ def run_disaggregated_test(example_dir,
                 if w.log_path and os.path.exists(w.log_path):
                     with open(w.log_path, 'r', errors='replace') as f:
                         logs.append(f.read())
-            for marker in ((markers, )
-                           if isinstance(markers, str) else markers):
-                assert any(marker in log for log in logs), (
+            for marker in ((markers, ) if isinstance(markers, (str, re.Pattern))
+                           else markers):
+                assert any(_log_contains(log, marker) for log in logs), (
                     f"expected marker {marker!r} in a {role}-worker log, "
                     f"but none of {len(logs)} log(s) contained it "
                     f"(the intended code path did not engage)")
@@ -1690,6 +1746,45 @@ def test_disaggregated_overlap_transceiver_runtime_python_bounce(
         cwd=llm_venv.get_working_directory(),
         ctx_env={"TLLM_LOG_LEVEL_BY_MODULE": "debug:executor"},
         assert_ctx_log_contains="bounce path engaged for write")
+
+
+# A direct_peer_copy_stats line (a dict) in which a copy method submitted at least one write.
+_DIRECT_PEER_COPY_SUBMITTED = re.compile(
+    r"direct_peer_copy_stats=\{[^}]*'(?:sm_kernel|copy_engine)_submits': [1-9]")
+
+
+@pytest.mark.skip_device_not_contain(["GB200", "GB300"])
+@pytest.mark.parametrize("copy_method", ["auto"])
+def test_disaggregated_python_direct_peer_copy(disaggregated_test_root,
+                                               llm_venv,
+                                               disaggregated_example_root,
+                                               copy_method):
+    """Verify output correctness and that the context worker copies KV directly.
+
+    The context worker maps the generation KV pool through FABRIC handles.
+    """
+    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
+    assert os.path.exists(
+        qwen_model_root
+    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
+    setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
+
+    env = llm_venv._new_env.copy()
+    env["TRTLLM_USE_PY_NIXL_KVCACHE"] = "0"
+    run_disaggregated_test(
+        disaggregated_example_root,
+        f"python_direct_peer_copy_{copy_method}",
+        env=env,
+        model_path=qwen_model_root,
+        cwd=llm_venv.get_working_directory(),
+        # The first request starts the mapping of the generation KV pool, and its writes can
+        # fall back to NIXL. The other requests run after the per-peer INFO line says that
+        # every region of the pool is mapped.
+        wait_ctx_log_contains="mapped via FABRIC:",
+        # The context worker logs its direct peer copy counters when it shuts down.
+        wait_ctx_shutdown_log_contains="direct_peer_copy_stats=",
+        assert_ctx_log_contains=("mapped via FABRIC",
+                                 _DIRECT_PEER_COPY_SUBMITTED))
 
 
 def test_disaggregated_perf_metrics(disaggregated_test_root, llm_venv,

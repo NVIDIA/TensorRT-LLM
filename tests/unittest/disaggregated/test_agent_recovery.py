@@ -38,6 +38,7 @@ def worker(monkeypatch):
         _remote_agent_descriptors={"decode11": b"peer"},
         _deferred_remote_agents={},
         _peer_transfer_counts={},
+        _departed_peers={},
         _device_id=0,
         _registrar=Mock(),
         _unreleased_statuses=[],
@@ -61,6 +62,7 @@ def worker(monkeypatch):
             agent_progress_thread_delay_us=2000,
             agent_num_workers=2,
             agent_enable_numa_affinity=True,
+            direct_peer_copy=None,
             kv_cache_manager=SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1)),
         ),
         _rank_info=SimpleNamespace(
@@ -127,6 +129,7 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
             progress_thread_delay_us=2000,
             num_workers=2,
             enable_numa_affinity=True,
+            direct_peer_copy=None,
         )
         assert replacement.register_memory.call_args_list == [
             call(desc) for desc in worker._registered_mem
@@ -166,9 +169,12 @@ def test_new_agent_gates_nixl_numa_on_worker_affinity_policy(
     warnings: list[str] = []
     monkeypatch.setattr(transfer.logger, "warning_once", lambda msg, *a, **kw: warnings.append(msg))
 
+    worker._config.direct_peer_copy = direct_peer_copy = object()
     worker._new_agent()
     assert create_agent.call_args.kwargs["enable_numa_affinity"] is expected_enable_numa
     assert bool(warnings) is expect_warn
+    # An agent built by recovery keeps the direct peer copy settings.
+    assert create_agent.call_args.kwargs["direct_peer_copy"] is direct_peer_copy
 
 
 @pytest.mark.parametrize("owner", ["receive", "write"])
@@ -191,6 +197,83 @@ def test_recovery_retains_owners_until_they_are_physically_retired(worker, task,
     assert task._native_inflight == 0 and not sender._agent_failed
     if owner == "write":
         assert retired.is_set()
+
+
+class _FailStop(BaseException):
+    """Raised in place of the endless wait after the process kill.
+
+    Like that wait, it passes through the handlers of ordinary errors.
+    """
+
+
+@pytest.fixture
+def fail_stop(monkeypatch) -> Mock:
+    """Replace the kill with a recorder, and the endless wait after it with _FailStop."""
+    hook = Mock()
+    monkeypatch.setattr(transfer, "_fail_stop_hook", hook)
+    monkeypatch.setattr(transfer, "_fail_stop_wait", Mock(side_effect=_FailStop))
+    return hook
+
+
+def _unquiesced_status() -> Mock:
+    """A failed direct peer copy without proof that it stopped. Such a handle never releases."""
+    status = Mock(in_progress=False)
+    status.wait.return_value = False
+    status.release.return_value = False
+    status.is_unquiesced.return_value = True
+    status.last_status_str.return_value = "copy fault"
+    return status
+
+
+def _assert_request_kept(fail_stop: Mock, task, retired: threading.Event) -> None:
+    (reason, communicator) = fail_stop.call_args.args
+    assert "request 73" in reason and "copy fault" in reason
+    assert communicator is None
+    # No new agent comes up, and the reservation stays, so no page of the request is released.
+    transfer._create_nixl_agent.assert_not_called()
+    assert task._native_inflight == 1 and not retired.is_set()
+
+
+def test_recovery_fail_stops_on_a_failed_copy_without_proof_that_it_stopped(
+    worker, task, fail_stop
+):
+    """A terminal handle that cannot be released is no proof: recovery stops the process."""
+    sender = worker._sender
+    retired = threading.Event()
+    task._native_inflight = 1
+    sender._unreleased_statuses = [(_unquiesced_status(), task, retired)]
+
+    with pytest.raises(_FailStop):
+        worker._recover_transfer_agent(0)
+    _assert_request_kept(fail_stop, task, retired)
+
+
+def test_direct_write_fail_stops_on_a_failed_copy_without_proof_that_it_stopped(
+    worker, task, fail_stop
+):
+    """The failed copy goes from the direct submission through agent recovery to the fail-stop."""
+    sender, old = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._recover_agent.side_effect = worker._recover_transfer_agent
+    old.submit_transfer_requests.return_value = _unquiesced_status()
+
+    with pytest.raises(_FailStop):
+        submit(sender, task, 0)
+    ((_status, retained_task, retired),) = sender._unreleased_statuses
+    assert retained_task is task
+    _assert_request_kept(fail_stop, task, retired)
+
+
+def test_shutdown_fail_stops_on_a_failed_copy_that_recovery_did_not_see(worker, task, fail_stop):
+    """Shutdown can follow the failure before the recovery thread runs."""
+    sender = worker._sender
+    retired = threading.Event()
+    task._native_inflight = 1
+    sender._unreleased_statuses = [(_unquiesced_status(), task, retired)]
+
+    with pytest.raises(_FailStop):
+        worker.prepare_shutdown()
+    _assert_request_kept(fail_stop, task, retired)
 
 
 @pytest.mark.parametrize("stage", ["cuda", "construct", "register", "late", "receive", "write"])

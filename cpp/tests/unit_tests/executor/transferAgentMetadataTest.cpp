@@ -23,8 +23,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
+
+#include <unistd.h>
 
 using namespace tensorrt_llm::executor::kv_cache;
 using tensorrt_llm::common::TllmException;
@@ -294,6 +297,121 @@ TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
     AgentDesc const laterBadDram{
         nixlBlob, vramRegions, "bounce_hs", {{0x550000000000UL, 65536, 0}, {0x550010000000UL, 65536, 4096}}};
     expectLenientEmptyDram(laterBadDram.serialize());
+}
+
+TEST(AgentDescTest, DirectPeerCopyExportFollowsTheDramTable)
+{
+    std::string const nixlBlob = "nixl_blob_direct";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{{0x550000000000UL, 1073741824, 0}};
+    std::string const exported("direct\0export", 13);
+
+    for (auto const& dram : {std::vector<VramRegionMeta>{}, dramRegions})
+    {
+        AgentDesc const withExport{nixlBlob, vramRegions, "bounce_hs", dram, exported};
+        auto const decoded = AgentDesc::deserialize(withExport.serialize());
+        EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+        EXPECT_EQ(decoded.getBounceHandshake(), "bounce_hs");
+        EXPECT_EQ(decoded.getDramRegions().size(), dram.size());
+        EXPECT_EQ(decoded.getDirectPeerCopyExport(), exported);
+
+        // The section is appended after everything an older reader parses, so those bytes do not change.
+        AgentDesc const withoutExport{nixlBlob, vramRegions, "bounce_hs", dram};
+        auto const legacy = withoutExport.serialize();
+        auto const extended = withExport.serialize();
+        ASSERT_GT(extended.size(), legacy.size());
+        EXPECT_EQ(extended.substr(0, legacy.size()), legacy);
+        EXPECT_TRUE(AgentDesc::deserialize(legacy).getDirectPeerCopyExport().empty());
+    }
+    // An empty export writes nothing.
+    EXPECT_EQ(
+        (AgentDesc{nixlBlob, vramRegions, "", {}, ""}.serialize()), (AgentDesc{nixlBlob, vramRegions}.serialize()));
+}
+
+TEST(AgentDescTest, OptionalTailParsingStopsAtUnknownOrBrokenSections)
+{
+    std::string const nixlBlob = "nixl_blob_tail";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{{0x550000000000UL, 65536, 0}};
+    std::string const exported = "export-bytes";
+    constexpr std::uint64_t kDirectTag = 0x4450434F50593031ULL;
+    auto const appendU64 = [](std::string& wire, std::uint64_t value)
+    { wire.append(reinterpret_cast<char const*>(&value), sizeof(value)); };
+
+    // An unknown tag after the export: the export is kept, the rest is ignored.
+    std::string unknownAfter = AgentDesc{nixlBlob, vramRegions, "", dramRegions, exported}.serialize();
+    appendU64(unknownAfter, 0x4655545552453939ULL);
+    appendU64(unknownAfter, 4);
+    auto decoded = AgentDesc::deserialize(unknownAfter);
+    EXPECT_EQ(decoded.getDirectPeerCopyExport(), exported);
+    EXPECT_EQ(decoded.getDramRegions().size(), 1U);
+
+    // An unknown tag before the export: parsing stops there, as nothing after an unknown tag can be skipped.
+    std::string unknownBefore = AgentDesc{nixlBlob, vramRegions, "", dramRegions}.serialize();
+    appendU64(unknownBefore, 0x4655545552453939ULL);
+    appendU64(unknownBefore, kDirectTag);
+    appendU64(unknownBefore, exported.size());
+    unknownBefore += exported;
+    decoded = AgentDesc::deserialize(unknownBefore);
+    EXPECT_TRUE(decoded.getDirectPeerCopyExport().empty());
+    EXPECT_EQ(decoded.getDramRegions().size(), 1U);
+
+    // A length one byte beyond the record or far beyond it, or a zero length: no export, every other field intact.
+    for (std::uint64_t const length : {std::uint64_t{3}, std::uint64_t{1} << 40, std::uint64_t{0}})
+    {
+        std::string broken = AgentDesc{nixlBlob, vramRegions, "bounce_hs", dramRegions}.serialize();
+        appendU64(broken, kDirectTag);
+        appendU64(broken, length);
+        broken += "xy";
+        decoded = AgentDesc::deserialize(broken);
+        EXPECT_TRUE(decoded.getDirectPeerCopyExport().empty()) << "length " << length;
+        EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+        EXPECT_EQ(decoded.getBounceHandshake(), "bounce_hs");
+        EXPECT_EQ(decoded.getVramRegions().size(), 1U);
+        EXPECT_EQ(decoded.getDramRegions().size(), 1U);
+    }
+
+    // A truncated length.
+    std::string truncated = AgentDesc{nixlBlob, vramRegions, "bounce_hs", dramRegions}.serialize();
+    appendU64(truncated, kDirectTag);
+    truncated += "abc";
+    decoded = AgentDesc::deserialize(truncated);
+    EXPECT_TRUE(decoded.getDirectPeerCopyExport().empty());
+    EXPECT_EQ(decoded.getDramRegions().size(), 1U);
+}
+
+// A peer of another build can write its export under another tag. The section is ignored with a warning. Each case
+// runs in a new process, because the warning is logged once per process.
+TEST(AgentDescTest, AnUnknownTailSectionLogsAWarning)
+{
+    std::string const nixlBlob = "nixl_blob_other_build";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{{0x550000000000UL, 65536, 0}};
+    auto const appendU64 = [](std::string& wire, std::uint64_t value)
+    { wire.append(reinterpret_cast<char const*>(&value), sizeof(value)); };
+    std::string const payload = "export-bytes";
+    std::string otherExport = AgentDesc{nixlBlob, vramRegions, "", dramRegions}.serialize();
+    appendU64(otherExport, 0x4450434F50593032ULL); // "DPCOPY02"
+    appendU64(otherExport, payload.size());
+    otherExport += payload;
+    std::string otherFirstSection = AgentDesc{nixlBlob, vramRegions}.serialize();
+    appendU64(otherFirstSection, 0x4655545552453939ULL);
+    std::string const withoutTail = AgentDesc{nixlBlob, vramRegions, "bounce_hs"}.serialize();
+
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    auto const parse = [](std::string const& wire, std::size_t dramRegionCount)
+    {
+        // The death test reads stderr only, and the logger can write to stdout.
+        ::dup2(STDERR_FILENO, STDOUT_FILENO);
+        auto const decoded = AgentDesc::deserialize(wire);
+        std::exit(decoded.getBackendAgentDesc() == "nixl_blob_other_build" && decoded.getDirectPeerCopyExport().empty()
+                    && decoded.getDramRegions().size() == dramRegionCount
+                ? 0
+                : 1);
+    };
+    EXPECT_EXIT(parse(otherExport, 1), ::testing::ExitedWithCode(0), "unknown tag 0x4450434f50593032");
+    EXPECT_EXIT(parse(otherFirstSection, 0), ::testing::ExitedWithCode(0), "unknown tag 0x4655545552453939");
+    EXPECT_EXIT(parse(withoutTail, 0), ::testing::ExitedWithCode(0), ::testing::Not(HasSubstr("unknown tag")));
 }
 
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──

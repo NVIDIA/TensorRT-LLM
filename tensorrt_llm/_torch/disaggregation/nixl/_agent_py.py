@@ -16,6 +16,7 @@
 import importlib
 import time
 from enum import Enum
+from typing import TYPE_CHECKING
 
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.logger import logger
@@ -28,6 +29,9 @@ from ..base.agent import (
     TransferRequest,
     TransferStatus,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
 
 # The PyPI ``nixl`` meta-package provides a top-level ``nixl`` shim that
 # redirects to ``nixl_cu13`` or ``nixl_cu12``. When only ``nixl-cu13`` (or
@@ -86,6 +90,10 @@ class NixlTransferStatus(TransferStatus):
             sleep_time = min(sleep_time * 2, max_sleep_time)
         return status == TransferState.DONE
 
+    def is_unquiesced(self) -> bool:
+        """This agent has no direct peer copy, so no transfer is unquiesced."""
+        return False
+
 
 class NixlTransferAgent(BaseTransferAgent):
     """NixlTransferAgent using Python nixl library."""
@@ -103,6 +111,7 @@ class NixlTransferAgent(BaseTransferAgent):
         num_workers: int | None = None,
         enable_numa_affinity: bool = False,
         numa_node: int | None = None,
+        direct_peer_copy: "DirectPeerCopyConfig | None" = None,
         **kwargs,
     ):
         """Initialize NixlTransferAgent.
@@ -122,12 +131,20 @@ class NixlTransferAgent(BaseTransferAgent):
         :param enable_numa_affinity: Accepted for interface consistency; ignored by the
             pure-Python agent.
         :param numa_node: Accepted for interface consistency; ignored by the pure-Python agent.
+        :param direct_peer_copy: Accepted for interface consistency; this agent has no direct
+            peer copy, so a config is ignored with a warning.
         """
         if agent_buffer_size_mb > 0:
             logger.warning(
                 "kv_cache_bounce_size_mb > 0 requests the transfer-agent bounce buffer, which "
                 "the pure-Python NIXL agent does not implement; ignoring it and any "
                 "agent_bounce_params (standard NIXL transfers are used)"
+            )
+        if direct_peer_copy is not None:
+            logger.warning_once(
+                "direct_peer_copy is only supported by the C++ NIXL agent binding; the "
+                "pure-Python NIXL agent ignores it (standard NIXL transfers are used)",
+                key="direct_peer_copy_pure_python_agent",
             )
         if num_workers is not None or numa_node is not None:
             logger.warning(
@@ -199,6 +216,15 @@ class NixlTransferAgent(BaseTransferAgent):
     def set_scatter_order_stream(self, stream_handle: int) -> bool:
         """No transfer-agent bounce here, so there are no receive scatters to order."""
         return False
+
+    @property
+    def direct_peer_copy_enabled(self) -> bool:
+        """This agent has no direct peer copy."""
+        return False
+
+    def direct_peer_copy_stop(self) -> bool:
+        """This agent has no direct peer copy, so no copy is in flight."""
+        return True
 
     def notify_sync_message(self, name: str, sync_message: str):
         raise NotImplementedError

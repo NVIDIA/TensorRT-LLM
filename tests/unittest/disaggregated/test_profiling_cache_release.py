@@ -142,3 +142,39 @@ def test_receiver_refusal_retries_after_real_sender_shutdown(worker: TransferWor
     assert worker._shutdown_prepared
     sender._messenger.stop.assert_called_once_with()
     agent.deregister_memory.assert_not_called()
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_worker_drain_stops_direct_peer_copy_before_pool_release(
+    worker: TransferWorker, monkeypatch: pytest.MonkeyPatch, stopped: bool
+) -> None:
+    from tensorrt_llm._torch.disaggregation.native import transfer
+
+    agent = worker._agent
+    agent.direct_peer_copy_enabled = True
+    agent.direct_peer_copy_stats.return_value = {"copy_engine_submits": 2}
+    calls: list[str] = []
+    worker._sender.shutdown.side_effect = lambda: calls.append("sender")
+    worker._receiver.shutdown.side_effect = lambda: calls.append("receiver")
+
+    def stop() -> bool:
+        calls.append("stop")
+        return stopped
+
+    agent.direct_peer_copy_stop.side_effect = stop
+    errors: list[str] = []
+    infos: list[str] = []
+    monkeypatch.setattr(transfer.logger, "error", lambda *msg: errors.append(" ".join(msg)))
+    monkeypatch.setattr(transfer.logger, "info", lambda *msg: infos.append(" ".join(msg)))
+
+    worker.prepare_shutdown()
+    # Copies end (or the wait times out) after the sender stops submitting and before the
+    # caller releases the KV pool; registrations stay until shutdown.
+    assert calls == ["sender", "receiver", "stop"]
+    agent.direct_peer_copy_stop.assert_called_once_with()
+    assert len(errors) == (0 if stopped else 1)
+    agent.deregister_memory.assert_not_called()
+
+    worker.shutdown()
+    assert any("direct_peer_copy_stats" in msg and "copy_engine_submits" in msg for msg in infos)
+    agent.direct_peer_copy_stop.assert_called_once()

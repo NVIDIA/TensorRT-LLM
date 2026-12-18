@@ -168,6 +168,36 @@
       "path": "cache_transceiver_config.backend"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "cache_transceiver_config.direct_peer_copy.copy_engine_min_bytes"
+    },
+    {
+      "allowed_values": [
+        "auto",
+        "copy_engine",
+        "sm_kernel"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "cache_transceiver_config.direct_peer_copy.copy_method"
+    },
+    {
+      "capture_policy": "bool|none",
+      "kind": "value",
+      "path": "cache_transceiver_config.direct_peer_copy.enable"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "cache_transceiver_config.direct_peer_copy.idle_unmap_timeout_s"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "cache_transceiver_config.direct_peer_copy.sm_kernel_max_ctas"
+    },
+    {
       "capture_policy": "bool",
       "kind": "value",
       "path": "cache_transceiver_config.enable_nixl_numa_affinity"

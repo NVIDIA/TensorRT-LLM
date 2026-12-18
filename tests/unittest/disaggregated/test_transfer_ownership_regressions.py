@@ -1665,6 +1665,8 @@ def _make_owned_sender() -> transfer_mod.Sender:
     sender._ownership_poisoned, sender._ownership_poison_lock = None, threading.Lock()
     sender._loaded_remote_agents_lock, sender._loaded_remote_agents = threading.Lock(), set()
     sender._deferred_remote_agents = {}
+    sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._instance_rank = 0
     sender._num_threads = 1
     sender._pending_settlements = [{}]
@@ -5249,6 +5251,7 @@ def test_unchanged_failing_descriptor_rebuilds_the_agent_once(monkeypatch):
     sender._agent_failed = False
     sender._agent_generation = 0
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._remote_agent_descriptors = {}
     recoveries = []
 
@@ -5415,6 +5418,7 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     sender._agent_failed = False
     sender._agent_generation = 0
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._recover_agent = Mock()
     race = queue.Queue()
     receiver = object.__new__(Receiver)
@@ -5491,6 +5495,7 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
     receiver._registrar = Mock(self_rank_info=rank_info)
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
+    receiver._registration_endpoints = set()
     receiver._registrations = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0
@@ -5598,7 +5603,6 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
     sender._registrar = Mock()
     sender._messenger = Mock()
     sender._agent = Mock(bounce_enabled=True)
-    sender._fabric = Mock()
     sender._agent.peer_supports_bounce.return_value = True
     sender._loaded_remote_agents.add("gen2")
     sender._remote_agent_descriptors = {"gen2": b"descriptor"}
@@ -5606,7 +5610,6 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
         instance_name="gen",
         instance_rank=2,
         transfer_engine_info=b"descriptor",
-        fabric_export=b"fabric-export",
     )
     monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
     monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
@@ -5615,7 +5618,6 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
 
     sender._register_peer_rank(b"route-1", [transfer_mod.MessageType.REGISTER_RANK_INFO, b"rank"])
 
-    sender._fabric.add_peer.assert_called_once_with("gen2", b"fabric-export")
     sender._agent.load_remote_agent.assert_not_called()
     sender._messenger.send.assert_called_once_with(
         [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_ACK]

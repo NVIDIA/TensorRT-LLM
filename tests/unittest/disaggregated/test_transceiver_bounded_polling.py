@@ -963,6 +963,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         nixl_num_workers=None,
         enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
+        direct_peer_copy=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -1192,6 +1193,18 @@ def test_transceiver_routes_nixl_tuning_to_worker_config(
     assert worker_config.agent_progress_thread_delay_us == delay_us
     assert worker_config.agent_num_workers == num_workers
     assert worker_config.agent_enable_numa_affinity is enable_numa
+
+
+def test_transceiver_routes_direct_peer_copy_to_worker_config(monkeypatch) -> None:
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+
+    assert _construct_worker_config(monkeypatch, _make_cache_config()).direct_peer_copy is None
+    # The config layer decided on or off before; the transceiver passes that result on.
+    direct_peer_copy = DirectPeerCopyConfig(enable=True, copy_method="sm_kernel")
+    worker_config = _construct_worker_config(
+        monkeypatch, _make_cache_config(direct_peer_copy=direct_peer_copy)
+    )
+    assert worker_config.direct_peer_copy is direct_peer_copy
 
 
 def test_transceiver_warns_when_pure_python_agent_ignores_explicit_nixl_tuning(

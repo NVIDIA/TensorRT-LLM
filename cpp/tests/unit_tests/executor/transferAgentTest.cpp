@@ -21,6 +21,12 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#ifdef TEST_NIXL_BACKEND
+#include "directPeerCopy/vmmPool.h"
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/transferAgent.h"
+#include <cuda.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -567,6 +573,244 @@ TEST_P(TransferAgentTest, ConcurrentSubmit)
 
 INSTANTIATE_TEST_SUITE_P(AvailableBackends, TransferAgentTest, ::testing::ValuesIn(getAvailableBackends()),
     [](::testing::TestParamInfo<TransferAgentTest::ParamType> const& info) { return info.param; });
+
+#ifdef TEST_NIXL_BACKEND
+
+using tensorrt_llm::executor::kv_cache::direct::test::VmmPool;
+
+namespace
+{
+
+bool hasGpu()
+{
+    int devices = 0;
+    return cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+}
+
+} // namespace
+
+// With the default configuration, direct peer copy is off: no export, no submission, nothing to stop.
+TEST(NixlDirectPeerCopyTest, IsOffByDefault)
+{
+    if (!hasGpu())
+    {
+        GTEST_SKIP() << "no GPU";
+    }
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    auto agent = std::make_unique<NixlTransferAgent>(BaseAgentConfig{"dpc-default", true});
+    EXPECT_FALSE(agent->isDirectPeerCopyEnabled());
+    VmmPool pool(1);
+    MemoryDescs const poolDescs{MemoryType::kVRAM, {MemoryDesc{pool.data(), pool.bytes(), 0}}};
+    agent->registerMemory(poolDescs);
+    EXPECT_TRUE(agent->getLocalAgentDesc().getDirectPeerCopyExport().empty());
+    EXPECT_TRUE(agent->stopDirectPeerCopy());
+    auto const stats = agent->getDirectPeerCopyStats();
+    EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 0U);
+    EXPECT_EQ(stats.mappedPeers, 0U);
+    EXPECT_EQ(stats.fallbacks, 0U);
+    agent->deregisterMemory(poolDescs);
+    agent->shutdown();
+}
+
+// Only the sender enables direct peer copy: the receiver exports nothing, so the write goes through NIXL.
+TEST(NixlDirectPeerCopyTest, AReceiverWithoutDirectPeerCopyGetsNixlWrites)
+{
+    if (!hasGpu())
+    {
+        GTEST_SKIP() << "no GPU";
+    }
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    BaseAgentConfig senderConfig{"dpc-mixed-sender", true};
+    senderConfig.directPeerCopy.enable = true;
+    auto sender = std::make_unique<NixlTransferAgent>(senderConfig);
+    auto receiver = std::make_unique<NixlTransferAgent>(BaseAgentConfig{"dpc-mixed-receiver", true});
+    if (!sender->isDirectPeerCopyEnabled())
+    {
+        GTEST_SKIP() << "direct peer copy is not available on this device";
+    }
+    std::size_t const bytes = 1 << 20;
+    char* source = nullptr;
+    char* destination = nullptr;
+    TLLM_CUDA_CHECK(cudaMalloc(&source, bytes));
+    TLLM_CUDA_CHECK(cudaMalloc(&destination, bytes));
+    std::vector<char> expected(bytes);
+    for (std::size_t i = 0; i < bytes; ++i)
+    {
+        expected[i] = static_cast<char>((i * 7) % 253);
+    }
+    TLLM_CUDA_CHECK(cudaMemcpy(source, expected.data(), bytes, cudaMemcpyHostToDevice));
+    TLLM_CUDA_CHECK(cudaMemset(destination, 0, bytes));
+    MemoryDescs const sourceDescs{MemoryType::kVRAM, {MemoryDesc{source, bytes, 0}}};
+    MemoryDescs const destinationDescs{MemoryType::kVRAM, {MemoryDesc{destination, bytes, 0}}};
+    sender->registerMemory(sourceDescs);
+    receiver->registerMemory(destinationDescs);
+    auto const receiverDesc = receiver->getLocalAgentDesc();
+    EXPECT_TRUE(receiverDesc.getDirectPeerCopyExport().empty());
+    sender->loadRemoteAgent("dpc-mixed-receiver", AgentDesc::deserialize(receiverDesc.serialize()));
+
+    TransferRequest const request{TransferOp::kWRITE, sourceDescs, destinationDescs, "dpc-mixed-receiver"};
+    auto status = sender->submitTransferRequests(request);
+    ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS);
+    std::vector<char> written(bytes);
+    TLLM_CUDA_CHECK(cudaMemcpy(written.data(), destination, bytes, cudaMemcpyDeviceToHost));
+    EXPECT_TRUE(written == expected);
+    auto const stats = sender->getDirectPeerCopyStats();
+    EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 0U);
+    EXPECT_EQ(stats.fallbacks, 1U);
+
+    sender->invalidateRemoteAgent("dpc-mixed-receiver");
+    sender->deregisterMemory(sourceDescs);
+    receiver->deregisterMemory(destinationDescs);
+    sender->shutdown();
+    receiver->shutdown();
+    TLLM_CUDA_CHECK(cudaFree(source));
+    TLLM_CUDA_CHECK(cudaFree(destination));
+}
+
+// Both agents enable direct peer copy: the receiver exports its VMM memory in its AgentDesc, the sender maps it in
+// the background and then writes it without NIXL. Both agents live in this process on GPU 0.
+TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
+{
+    if (!hasGpu())
+    {
+        GTEST_SKIP() << "no GPU";
+    }
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    BaseAgentConfig config0{"dpc-sender", true};
+    BaseAgentConfig config1{"dpc-receiver", true};
+    config0.directPeerCopy.enable = true;
+    config1.directPeerCopy.enable = true;
+    auto sender = std::make_unique<NixlTransferAgent>(config0);
+    auto receiver = std::make_unique<NixlTransferAgent>(config1);
+    if (!sender->isDirectPeerCopyEnabled() || !receiver->isDirectPeerCopyEnabled())
+    {
+        GTEST_SKIP() << "direct peer copy is not available on this device";
+    }
+
+    std::size_t const bytes = 1 << 20;
+    VmmPool pool(1);
+    char* source = nullptr;
+    TLLM_CUDA_CHECK(cudaMalloc(&source, bytes));
+    std::vector<char> expected(bytes);
+    for (std::size_t i = 0; i < bytes; ++i)
+    {
+        expected[i] = static_cast<char>((i * 131) % 251);
+    }
+    TLLM_CUDA_CHECK(cudaMemcpy(source, expected.data(), bytes, cudaMemcpyHostToDevice));
+    TLLM_CUDA_CHECK(cudaMemset(pool.data(), 0, pool.bytes()));
+    MemoryDescs const sourceDescs{MemoryType::kVRAM, {MemoryDesc{source, bytes, 0}}};
+    MemoryDescs const poolDescs{MemoryType::kVRAM, {MemoryDesc{pool.data(), pool.bytes(), 0}}};
+    sender->registerMemory(sourceDescs);
+    receiver->registerMemory(poolDescs);
+
+    auto const receiverDesc = receiver->getLocalAgentDesc();
+    ASSERT_FALSE(receiverDesc.getDirectPeerCopyExport().empty());
+    sender->loadRemoteAgent("dpc-receiver", AgentDesc::deserialize(receiverDesc.serialize()));
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (sender->getDirectPeerCopyStats().mappedPeers < 1 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(sender->getDirectPeerCopyStats().mappedPeers, 1U);
+
+    // 64 slices of 8 KiB to every other 8 KiB of the pool (they cannot merge): the SM kernel copies them.
+    std::vector<MemoryDesc> srcs;
+    std::vector<MemoryDesc> dsts;
+    std::vector<char> poolExpected(pool.bytes(), 0);
+    for (std::size_t i = 0; i < 64; ++i)
+    {
+        srcs.emplace_back(source + i * 8192, 8192, 0);
+        dsts.emplace_back(pool.data() + i * 16384, 8192, 0);
+        std::copy_n(expected.begin() + i * 8192, 8192, poolExpected.begin() + i * 16384);
+    }
+    TransferRequest const request{
+        TransferOp::kWRITE, MemoryDescs{MemoryType::kVRAM, srcs}, MemoryDescs{MemoryType::kVRAM, dsts}, "dpc-receiver"};
+    auto status = sender->submitTransferRequests(request);
+    ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS);
+    EXPECT_TRUE(status->release());
+    auto const stats = sender->getDirectPeerCopyStats();
+    EXPECT_EQ(stats.smKernelSubmits, 1U);
+    EXPECT_EQ(stats.smKernelBytes, 64U * 8192U);
+    EXPECT_EQ(stats.mappedPeers, 1U);
+    std::vector<char> written(pool.bytes());
+    TLLM_CUDA_CHECK(cudaMemcpy(written.data(), pool.data(), pool.bytes(), cudaMemcpyDeviceToHost));
+    EXPECT_TRUE(written == poolExpected);
+
+    // After stop, writes take NIXL again.
+    EXPECT_TRUE(sender->stopDirectPeerCopy());
+    status = sender->submitTransferRequests(request);
+    ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS);
+    EXPECT_EQ(sender->getDirectPeerCopyStats().fallbacks, 1U);
+    EXPECT_EQ(sender->getDirectPeerCopyStats().mappedPeers, 0U);
+
+    sender->invalidateRemoteAgent("dpc-receiver");
+    sender->deregisterMemory(sourceDescs);
+    receiver->deregisterMemory(poolDescs);
+    sender->shutdown();
+    receiver->shutdown();
+    TLLM_CUDA_CHECK(cudaFree(source));
+}
+
+// Only a VRAM-to-VRAM write without a sync message is a candidate for direct peer copy or bounce. Other requests go to
+// NIXL, and bounce does not count them as rejects.
+TEST(NixlDirectPeerCopyTest, RequestsThatNoFastPathTakesAreNotBounceRejects)
+{
+    if (!hasGpu())
+    {
+        GTEST_SKIP() << "no GPU";
+    }
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    BaseAgentConfig senderConfig{"fast-path-sender", true, false, true};
+    senderConfig.agentBufferSizeMb = 2;
+    auto sender = std::make_unique<NixlTransferAgent>(senderConfig);
+    if (!sender->isBounceEnabled())
+    {
+        GTEST_SKIP() << "bounce is not built or not available";
+    }
+    auto receiver = std::make_unique<NixlTransferAgent>(BaseAgentConfig{"fast-path-receiver", true, false, true});
+    std::size_t const bytes = 4096;
+    char* deviceSource = nullptr;
+    char* deviceDestination = nullptr;
+    TLLM_CUDA_CHECK(cudaMalloc(&deviceSource, bytes));
+    TLLM_CUDA_CHECK(cudaMalloc(&deviceDestination, bytes));
+    std::vector<char> hostSource(bytes, 1);
+    std::vector<char> hostDestination(bytes, 2);
+    MemoryDescs const vramSource{MemoryType::kVRAM, {MemoryDesc{deviceSource, bytes, 0}}};
+    MemoryDescs const vramDestination{MemoryType::kVRAM, {MemoryDesc{deviceDestination, bytes, 0}}};
+    MemoryDescs const dramSource{MemoryType::kDRAM, {MemoryDesc{hostSource}}};
+    MemoryDescs const dramDestination{MemoryType::kDRAM, {MemoryDesc{hostDestination}}};
+    sender->registerMemory(vramSource);
+    sender->registerMemory(dramSource);
+    receiver->registerMemory(vramDestination);
+    receiver->registerMemory(dramDestination);
+    std::string const peer = "fast-path-receiver";
+    sender->loadRemoteAgent(peer, AgentDesc::deserialize(receiver->getLocalAgentDesc().serialize()));
+
+    std::vector<TransferRequest> const requests{
+        TransferRequest{TransferOp::kREAD, vramSource, vramDestination, peer},
+        TransferRequest{TransferOp::kWRITE, dramSource, dramDestination, peer},
+        TransferRequest{TransferOp::kWRITE, vramSource, vramDestination, peer, SyncMessage{"written"}},
+    };
+    for (auto const& request : requests)
+    {
+        auto status = sender->submitTransferRequests(request);
+        EXPECT_EQ(status->wait(10000), TransferState::kSUCCESS);
+    }
+    EXPECT_EQ(sender->getBounceRejectCount(), 0U);
+    EXPECT_EQ(sender->getBounceSubmitCount(), 0U);
+
+    sender->invalidateRemoteAgent(peer);
+    sender->deregisterMemory(vramSource);
+    sender->deregisterMemory(dramSource);
+    receiver->deregisterMemory(vramDestination);
+    receiver->deregisterMemory(dramDestination);
+    sender->shutdown();
+    receiver->shutdown();
+    TLLM_CUDA_CHECK(cudaFree(deviceSource));
+    TLLM_CUDA_CHECK(cudaFree(deviceDestination));
+}
+
+#endif
 
 // Skip LoopbackAgentTest for mooncake backend for now
 #ifdef TEST_NIXL_BACKEND

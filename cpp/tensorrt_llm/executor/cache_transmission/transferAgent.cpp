@@ -104,6 +104,10 @@ constexpr size_t kMinRegionChunkBytes = 4096;
 // Omitted when mDramRegions is empty so legacy wire bytes stay identical; any future optional tail
 // section should follow with its own distinct 8-byte tag.
 constexpr uint64_t kDramRegionsTag = 0x4452414D52454731ULL;
+// Magic tag ("DPCOPY01") of the optional direct peer copy export after the DRAM table: a uint64 length, then that many
+// bytes. An agent with an export always writes the DRAM table, also when it is empty, so the export is always the
+// second tail section. The tag is the version of the export format. Omitted when the export is empty.
+constexpr uint64_t kDirectPeerCopyTag = 0x4450434F50593031ULL;
 } // namespace
 
 std::string AgentDesc::serialize() const
@@ -120,7 +124,7 @@ std::string AgentDesc::serialize() const
         su::serialize(r.chunkSize, os);
     }
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
-    if (!mDramRegions.empty())
+    if (!mDramRegions.empty() || !mDirectPeerCopyExport.empty())
     {
         su::serialize(kDramRegionsTag, os);
         size_t const numDramRegions = mDramRegions.size();
@@ -131,6 +135,12 @@ std::string AgentDesc::serialize() const
             su::serialize(r.totalLen, os);
             su::serialize(r.chunkSize, os);
         }
+    }
+    if (!mDirectPeerCopyExport.empty())
+    {
+        su::serialize(kDirectPeerCopyTag, os);
+        su::serialize(static_cast<uint64_t>(mDirectPeerCopyExport.size()), os);
+        os.write(mDirectPeerCopyExport.data(), static_cast<std::streamsize>(mDirectPeerCopyExport.size()));
     }
     return os.str();
 }
@@ -197,6 +207,15 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     // optional DRAM suffix degrades gracefully to uncoalesced DRAM transfers instead of rejecting the
     // peer's valid backend blob, VRAM table, and bounce handshake.
     std::vector<VramRegionMeta> dramRegions;
+    bool dramTableRead = false;
+    // A section that this build does not know comes from another build. Nothing after it can be read.
+    auto const warnUnknownTail = [](uint64_t tag)
+    {
+        TLLM_LOG_WARNING_ONCE("agent_desc_unknown_tail_tag",
+            "AgentDesc::deserialize: ignoring an optional section with the unknown tag 0x%llx and the sections after "
+            "it; the peer runs another build. Run the same build on every worker.",
+            static_cast<unsigned long long>(tag));
+    };
     if (is.peek() != std::char_traits<char>::eof())
     {
         if (remainingBytes() < sizeof(kDramRegionsTag))
@@ -216,8 +235,7 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
             }
             else if (tailTag != kDramRegionsTag)
             {
-                TLLM_LOG_DEBUG("AgentDesc::deserialize: ignoring unrecognized optional tail tag 0x%llx",
-                    static_cast<unsigned long long>(tailTag));
+                warnUnknownTail(tailTag);
             }
             else if (remainingBytes() < sizeof(size_t))
             {
@@ -260,13 +278,34 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
                     if (dramValid)
                     {
                         dramRegions = std::move(parsedDram);
+                        dramTableRead = true;
                     }
                 }
             }
         }
     }
-    return AgentDesc{
-        std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
+    // The direct peer copy export is the section after the DRAM table. A malformed export leaves it empty: the peer
+    // then has no direct path.
+    std::string directPeerCopyExport;
+    if (dramTableRead && remainingBytes() >= sizeof(kDirectPeerCopyTag))
+    {
+        auto const tag = su::deserialize<uint64_t>(is);
+        if (tag != kDirectPeerCopyTag)
+        {
+            warnUnknownTail(tag);
+        }
+        else if (remainingBytes() >= sizeof(uint64_t))
+        {
+            auto const length = su::deserialize<uint64_t>(is);
+            if (length <= remainingBytes())
+            {
+                directPeerCopyExport.resize(length);
+                is.read(directPeerCopyExport.data(), static_cast<std::streamsize>(length));
+            }
+        }
+    }
+    return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake),
+        std::move(dramRegions), std::move(directPeerCopyExport)};
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──

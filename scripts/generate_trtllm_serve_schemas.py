@@ -404,6 +404,26 @@ def _stripped_whitespace() -> str:
     return "[" + "".join(f"\\u{ord(char):04x}" for char in spaces) + "]"
 
 
+def _byte_size_schema(minimum: int) -> dict:
+    """A byte count, or the digits and binary unit that ``_parse_binary_byte_string()`` reads."""
+    space = _stripped_whitespace()
+    unit = "[kKmMgGtT][iI]?[bB]|[bB]"
+    return {
+        "anyOf": [
+            {"type": "integer", "minimum": minimum},
+            {"type": "string", "pattern": rf"^{space}*[0-9]+{space}*({unit})?{space}*$"},
+        ]
+    }
+
+
+def _direct_peer_copy_schema(direct_peer_copy: dict) -> None:
+    """Accept the byte strings of ``parse_copy_engine_min_bytes()`` in the schema, in place."""
+    min_bytes = direct_peer_copy["properties"]["copy_engine_min_bytes"]
+    minimum = min_bytes.pop("minimum")
+    min_bytes.pop("type")
+    min_bytes.update(_byte_size_schema(minimum))
+
+
 def _moe_tactic_schema() -> dict:
     """The MoE tactics the runtime accepts, as far as patterns can tell.
 
@@ -717,6 +737,7 @@ def _serve_schema() -> dict:
             "else": unset(_TURBOQUANT_COLD_PAGE_OPTIONS),
         }
     )
+    _direct_peer_copy_schema(schema["$defs"]["DirectPeerCopyConfig"])
     # These object/Any annotations are Python API hooks, not arbitrary YAML mappings.
     # Update these restrictions when hooks are added or gain YAML construction support.
     for name in ("batched_logits_processor", "checkpoint_loader", "_mpi_session"):
