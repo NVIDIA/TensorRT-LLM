@@ -17,7 +17,13 @@ import torch
 from _torch.helpers import create_mock_cuda_graph_runner
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
 from _torch.pyexecutor.llm_request_factory import make_llm_request
-from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedModel,
+    Qwen3VLProcessor,
+)
 from typing_extensions import NotRequired, TypedDict
 from utils.llm_data import llm_models_root
 
@@ -616,8 +622,16 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         # validation. The Qwen3-VL input processor's ``__init__`` installs a
         # process-wide filter that drops those keys before the validator sees
         # them.
+        texts = [input["prompt"] for input in inputs]
+        if modality == "video" and isinstance(hf_processor, Qwen3VLProcessor):
+            # Transformers 5.15.1 Qwen3VLProcessor emits per-frame vision markers
+            # around `<|video_pad|>`; strip outer framing from TRT-LLM's placeholder
+            # prompt so the HF reference sees the same token sequence as
+            # Qwen3VLInputProcessorBase._preprocess.
+            framed_video = "<|vision_start|><|video_pad|><|vision_end|>"
+            texts = [text.replace(framed_video, "<|video_pad|>", 1) for text in texts]
         processor_inputs = hf_processor(
-            text=[input["prompt"] for input in inputs],
+            text=texts,
             images=images,
             videos=videos,
             padding=True,

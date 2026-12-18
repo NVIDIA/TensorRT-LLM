@@ -197,7 +197,7 @@ def test_rockylinux_git_lfs_gated_on_is_ngc_release(tmp_path, is_ngc_release: st
         f'dnf() {{ printf "%s\n" "$*" >> "{log_file}"; }}; '
         f"IS_NGC_RELEASE={is_ngc_release} install_gcctoolset_rockylinux"
     )
-    subprocess.run(["bash", "-c", driver], check=True)
+    subprocess.run(["bash", "-c", driver], check=True, timeout=60)
     dnf_calls = log_file.read_text()
     if is_ngc_release == "1":
         assert "git-lfs" not in dnf_calls
