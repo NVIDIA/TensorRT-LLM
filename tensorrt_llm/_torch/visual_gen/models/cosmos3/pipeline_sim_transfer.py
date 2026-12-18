@@ -77,7 +77,20 @@ SYSTEM_PROMPT = (
 def format_transfer_prompt(
     prompt: str, hint: str, num_frames: int, fps: float, height: int, width: int, emphasize: bool
 ) -> str:
-    """Apply the checkpoint prompt metadata and optional control directive."""
+    """Apply clip metadata and an optional control directive to the prompt.
+
+    Args:
+        prompt: Caption text or a JSON object containing caption metadata.
+        hint: Precomputed control type: depth, seg, edge, or blur.
+        num_frames: Requested output frame count.
+        fps: Output frame rate, rounded for the prompt template.
+        height: Output height in pixels.
+        width: Output width in pixels.
+        emphasize: Whether to append the control directive.
+
+    Returns:
+        Serialized prompt metadata followed by the optional directive.
+    """
     fps = round(fps)
     if fps <= 0:
         raise ValueError("Prompt FPS must round to a positive integer")
@@ -165,7 +178,19 @@ def resolve_control_size(
 def decode_control(
     data: bytes, hint: str, height: int, width: int, num_frames: int
 ) -> torch.Tensor:
-    """Reference direct-resize semantics, retaining only the requested frames."""
+    """Decode and resize the requested control frames without cropping.
+
+    Args:
+        data: Encoded control-video bytes.
+        hint: Control type. Segmentation uses nearest-neighbor resizing; other controls use bilinear resizing.
+        height: Output height in pixels.
+        width: Output width in pixels.
+        num_frames: Number of frames to decode.
+
+    Returns:
+        RGB controls shaped [3, T, H, W] with values in [0, 255].
+        Depth uses float32 to preserve fractional resized values. Other controls use uint8.
+    """
     try:
         import av
     except ImportError as exc:

@@ -153,6 +153,14 @@ class Cosmos3SimTransferTransformer(Cosmos3VFMTransformer):
         self.time_embedder = TimestepEmbedder(self.hidden_size, target_dtype=torch.float32)
 
     def encode_text(self, text_ids: torch.Tensor) -> LayerKV:
+        """Encode the prompt into per-layer text keys and values.
+
+        Args:
+            text_ids: Integer token IDs shaped [1, sequence_length] on the model device.
+
+        Returns:
+            BF16 key/value pairs shaped [1, sequence_length, kv_heads, head_dim] for each generation layer.
+        """
         positions, _ = compute_mrope_position_ids_text(text_ids.shape[1], 0)
         dummy = self.vae2llm.weight
         cos, sin = self.language_model.rotary_emb(dummy, positions[:, None].to(text_ids.device))
