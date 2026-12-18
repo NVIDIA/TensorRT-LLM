@@ -724,6 +724,12 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
                     )
         return super()._build_pool_mapping_tensors()
 
+    @staticmethod
+    @override
+    def uses_recurrent_layout(model_config: ModelConfig) -> bool:
+        # QSA also routes other GDN models to this manager.
+        return is_qwen4_exp(getattr(model_config, "pretrained_config", None))
+
     def _init_qwen4_exp_ple_geometry(
         self,
         params: Optional["Qwen4ExpPLECacheParams"],
@@ -741,6 +747,19 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         self._ple_conv_states: dict[int, torch.Tensor] = {}
         self._ple_ngram_contexts: dict[int, torch.Tensor] = {}
         self._ple_speculative_records: dict[int, PLESpeculativeRecord] = {}
+        if self._recurrent_layout is not None:
+            for layer_id, planes in self._recurrent_layout.planes.items():
+                conv = planes.get(PLE_CONV_STATE)
+                ngram = planes.get(PLE_NGRAM_CONTEXT)
+                if conv is None and ngram is None:
+                    continue
+                if conv is None or ngram is None or ngram.dtype != torch.int64:
+                    raise ValueError("PLE requires convolution state and an int64 n-gram context")
+                self._ple_layer_ids.append(layer_id)
+                self._ple_conv_state_shape = list(conv.shape)
+                self._ple_conv_state_dtype = conv.dtype
+                self._ple_ngram_context_shape = list(ngram.shape)
+            return
         if params is None:
             return
         if len(params.ple_layer_mask) != total_layers:
@@ -932,7 +951,11 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         params = self._ple_params
         if self._is_ple_draft:
             params = None
-        elif params is None and getattr(self._pretrained_config, "ple_layer_ids", None):
+        elif (
+            self._recurrent_layout is None
+            and params is None
+            and getattr(self._pretrained_config, "ple_layer_ids", None)
+        ):
             params = get_qwen4_exp_ple_cache_params(
                 self._pretrained_config,
                 total_layers=len(self._mamba_layer_mask),
@@ -980,7 +1003,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         buffers = super()._get_recurrent_buffer_configs(global_layer_id)
         if self._replay_region is not None:
             buffers += self._replay_region.shared_buffers(global_layer_id)
-        if global_layer_id in self._ple_layer_ids:
+        if self._recurrent_layout is None and global_layer_id in self._ple_layer_ids:
             buffers.extend(self._ple_buffer_configs())
         return buffers
 
@@ -1149,24 +1172,8 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     @override
     def _extra_state_bytes_per_rank(cls, model_config, mapping, **kwargs) -> int:
         # FlashInfer rings share every recurrent-state slot.
-        ring_bytes = estimate_gdn_replay_bytes_per_slot(
+        return estimate_gdn_replay_bytes_per_slot(
             model_config, mapping, flashinfer_ring=True, **kwargs
-        )
-        if kwargs.get("is_draft", False):
-            return ring_bytes
-        params, _, _ = _get_local_mamba_cache_layout(
-            model_config,
-            mapping,
-            spec_config=kwargs.get("spec_config"),
-            is_draft=False,
-            use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
-        )
-        return ring_bytes + _qwen4_exp_ple_state_bytes_per_rank(
-            model_config,
-            params,
-            mapping,
-            spec_config=kwargs.get("spec_config"),
-            use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
         )
 
     @override

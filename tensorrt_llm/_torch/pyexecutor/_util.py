@@ -113,6 +113,8 @@ from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            use_py_mamba_cache_manager)
 from .kv_cache.mamba_cache_manager.common import (resolve_mamba_layer_masks,
                                                   resolve_mamba_state_layout)
+from .kv_cache.mamba_cache_manager.recurrent_layout import \
+    resolve_recurrent_layout
 from .llm_request import ExecutorResponse, LlmRequestState
 from .model_engine import ModelEngine
 from .py_executor import PyExecutor, PyExecutorResources
@@ -5580,6 +5582,8 @@ def _create_kv_cache_manager(
             num_appended_attention_layers = (
                 len(layer_specs) if layer_specs
                 and kv_cache_manager_cls.accepts_appended_draft_layers() else 0)
+            reserved_slots = manager_extra_kwargs.get(
+                "num_reserved_index_slots", 0)
             state_layout = resolve_mamba_state_layout(
                 recurrent_state_spec,
                 mapping,
@@ -5587,11 +5591,22 @@ def _create_kv_cache_manager(
                 full_attention_layer_mask=full_attention_layer_mask,
                 max_batch_size=max_batch_size,
                 spec_config=spec_config,
-                num_reserved_index_slots=manager_extra_kwargs.get(
-                    "num_reserved_index_slots", 0),
+                num_reserved_index_slots=reserved_slots,
                 is_disagg=is_disagg,
                 num_appended_attention_layers=num_appended_attention_layers,
             )
+            if kv_cache_manager_cls.uses_recurrent_layout(_model_config):
+                manager_extra_kwargs[
+                    "recurrent_layout"] = resolve_recurrent_layout(
+                        recurrent_state_spec,
+                        mapping,
+                        max_batch_size=max_batch_size,
+                        spec_config=spec_config,
+                        is_draft=is_draft,
+                        use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+                        num_reserved_index_slots=reserved_slots,
+                        is_disagg=is_disagg,
+                    )
             kv_cache_manager = construct_manager(
                 state_layout=state_layout,
                 kv_cache_config=kv_cache_config,

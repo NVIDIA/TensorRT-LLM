@@ -98,6 +98,8 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
+    from .recurrent_layout import RecurrentStateLayout
+
 GB = 1 << 30
 
 
@@ -194,6 +196,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # (`_get_recurrent_buffer_configs`) names one of them; every recurrent
     # layer declares it.
     _state_anchor_role: DataRole = MambaRole.SSM_STATE
+    _recurrent_layout: RecurrentStateLayout | None = None
 
     # Mixed-precision high layers are appended like any attention layer group.
     _supports_mixed_precision_kv = True
@@ -214,6 +217,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         *,
         mamba_params: MambaKVCacheParams | None = None,
         state_layout: MambaStateLayout | None = None,
+        recurrent_layout: RecurrentStateLayout | None = None,
         kv_cache_config: KvCacheConfig,
         kv_cache_type: CacheTypeCpp,
         num_kv_heads: int | list[int | None],
@@ -243,6 +247,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 :func:`resolve_mamba_state_layout`. Mutually exclusive with ``mamba_params``.
                 When ``layer_mask`` is omitted, defaults to ``state_layout.attention_layer_mask``
                 if present; otherwise ``layer_mask`` is required.
+            recurrent_layout: Per-layer base state for managers that allocate the declared planes.
             conv_state_layout: Convolution channel section order (``"x_b_c"`` or ``"q_k_v"``).
                 When ``None``, uses ``state_layout.conv_state_layout`` if set, else ``"x_b_c"``.
             conv_section_widths: Optional explicit global convolution section widths. Each section
@@ -384,6 +389,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             layer_idx for layer_idx in self.pp_layers if resolved_mamba_mask[layer_idx]
         ]
         self.local_num_mamba_layers = len(self.mamba_pp_layers)
+        self._recurrent_layout = recurrent_layout
+        if recurrent_layout is not None and list(recurrent_layout.planes) != self.mamba_pp_layers:
+            raise ValueError("Declared state does not match the local recurrent layers")
         self._bind_appended_layers()
 
         if self.local_num_mamba_layers == 0:
@@ -713,6 +721,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             tokens_per_block=tokens_per_block,
             max_seq_len=max_seq_len,
             num_reserved_dummy_slots=num_reserved_dummy_slots,
+            use_recurrent_layout=cls.uses_recurrent_layout(model_config),
             extra_state_bytes_per_rank=cls._extra_state_bytes_per_rank(
                 model_config, mapping, **kwargs
             ),
@@ -763,6 +772,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         # ``layer_specs`` lists at most layers appended after them; those keep
         # the base estimate (None for hybrids).
         return super()._get_per_request_layer_tokens(*args, layer_specs=None, **kwargs)
+
+    @staticmethod
+    def uses_recurrent_layout(model_config: ModelConfig) -> bool:
+        """Use declared planes for both base state estimation and allocation."""
+        return False
 
     @classmethod
     def _extra_state_bytes_per_rank(cls, model_config, mapping: Mapping, **kwargs) -> int:
@@ -937,6 +951,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
         """Declare all buffers sharing one recurrent layer's slot lifecycle."""
+        if self._recurrent_layout is not None:
+            return [
+                BufferConfig(role=role, size=plane.bytes_per_slot)
+                for role, plane in self._recurrent_layout.planes[global_layer_id].items()
+            ]
         return [
             BufferConfig(role=MambaRole.SSM_STATE, size=self.ssm_bytes),
             BufferConfig(role=MambaRole.CONV_STATE, size=self.conv_bytes),

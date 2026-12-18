@@ -1080,6 +1080,7 @@ def _estimate_mamba_hybrid_cache_cost(
     num_reserved_dummy_slots: int,
     include_explicit_snapshots: bool,
     cap_partial_attention_snapshots: bool,
+    use_recurrent_layout: bool = False,
     extra_state_bytes_per_rank: int = 0,
     is_draft: bool = False,
     use_separate_draft_kv_cache: bool = False,
@@ -1114,7 +1115,18 @@ def _estimate_mamba_hybrid_cache_cost(
             if local_attention_layers > 0
             else 0
         )
-    if local_mamba_layers > 0:
+    if use_recurrent_layout and isinstance(source, RecurrentStateSpec):
+        from .recurrent_layout import resolve_recurrent_layout
+
+        state_bytes_per_rank = resolve_recurrent_layout(
+            source,
+            mapping,
+            max_batch_size=max_batch_size,
+            spec_config=spec_config,
+            is_draft=is_draft,
+            use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+        ).bytes_per_slot
+    elif local_mamba_layers > 0:
         if isinstance(source, RecurrentStateSpec):
             bytes_per_layer = resolve_mamba_base_geometry(
                 source, mapping

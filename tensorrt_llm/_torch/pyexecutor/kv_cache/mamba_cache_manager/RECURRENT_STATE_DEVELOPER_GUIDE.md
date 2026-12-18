@@ -212,9 +212,10 @@ What a reader does then:
   `build_mamba_layer_masks` with `MambaKVCacheParams.get_layer_masks`).
 - `resolve_mamba_state_layout(spec, mapping, ...)` builds the pre-allocation `MambaStateLayout`
   for `MambaHybridCacheManagerV2`.
-- Additional model-specific base planes (such as Qwen4Exp's `PLE_CONV_STATE` and
-  `PLE_NGRAM_CONTEXT`, which live only on PLE layers and are unsharded) stay in their family
-  manager (`modules/qwen4_exp/cache_manager.py`) rather than in `MambaStateLayout`.
+- Qwen4Exp V2 uses `resolve_recurrent_layout` in `recurrent_layout.py` to estimate and allocate
+  the base state of each local layer. The declared planes include the replicated
+  `PLE_CONV_STATE` and `PLE_NGRAM_CONTEXT` only on the PLE layer. The manager adds replay
+  buffers separately. Other families keep the shared convolution and SSM geometry.
 
 For V1 hybrid managers and callers that still use `MambaKVCacheParams`,
 `mamba_params_from_recurrent_state_spec` (`recurrent_state_spec.py`) derives it from a declaration,
@@ -259,7 +260,9 @@ managers, the branch resolves `mamba_layer_mask` and `full_attention_layer_mask`
 `resolve_mamba_layer_masks`, builds `state_layout` (`MambaStateLayout`) with
 `resolve_mamba_state_layout`, and passes `state_layout`, `layer_mask=full_attention_layer_mask`,
 the shared KV-cache arguments, and `model_config`, `model`, and `sparse_attention_config` as
-keyword arguments. `MambaHybridCacheManagerV2.__init__` also accepts `mamba_params`
+keyword arguments. When `uses_recurrent_layout(model_config)` returns true, the factory also passes
+`recurrent_layout` for base state allocation. The estimator uses the same resolver and selection rule.
+`MambaHybridCacheManagerV2.__init__` also accepts `mamba_params`
 (`MambaKVCacheParams`, mutually exclusive with `state_layout`) for existing tests and external
 callers, routing it through the same plane-based layout resolver. `MambaHybridCacheManagerV2`
 and every V2 family manager subclass have keyword-only constructors; each subclass resolves its own

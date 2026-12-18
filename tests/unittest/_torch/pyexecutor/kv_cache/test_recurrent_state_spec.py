@@ -66,6 +66,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     resolve_mamba_layer_masks,
     resolve_mamba_state_layout,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.recurrent_layout import (
+    resolve_recurrent_layout,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
     ByHead,
     Replicated,
@@ -761,6 +764,14 @@ def _expected_role_layout_from_state_plane(plane: StatePlaneSpec, num_shards: in
     return ByHead(head_bytes=trailing_bytes, dtype=plane.dtype)
 
 
+class _Qwen4WithMovedPLE:
+    @staticmethod
+    def transform_recurrent_state_spec(spec, pretrained_config, *, quant_config=None):
+        # Move PLE from layer 0 to layer 2 without changing the checkpoint config.
+        first, attention, second, last = spec.layers
+        return RecurrentStateSpec((second, attention, first, last))
+
+
 @skip_no_cuda
 @pytest.mark.parametrize("family", sorted(_TEXT_MODELS))
 @pytest.mark.parametrize(
@@ -774,7 +785,10 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
     model_config = ModelConfig(
         pretrained_config=config, mapping=mapping, quant_config=QuantConfig()
     )
-    spec = resolve_recurrent_state_spec(config, quant_config=model_config.quant_config)
+    move_ple = family == "qwen4" and mapping.tp_size == 2
+    if move_ple:
+        model_config.modeling_v2_target = _Qwen4WithMovedPLE
+    spec = model_config.get_recurrent_state_spec()
     assert spec is not None
     num_shards = mamba_effective_tp_size(mapping)
 
@@ -815,8 +829,17 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
                 ) == _expected_role_layout_from_state_plane(plane, num_shards)
         if family == "qwen4":
             assert isinstance(manager, Qwen4ExpHybridCacheManager)
-            ple = {plane.role: plane for plane in spec.layers[0].planes[2:]}
-            ple_conv_state, ple_ngram_context = manager.ple_layer_cache(0)
+            layout = resolve_recurrent_layout(spec, mapping, max_batch_size=4)
+            assert manager._mamba_state_bytes_per_slot() == layout.bytes_per_slot
+            for layer_id, planes in layout.planes.items():
+                buffers = manager._get_recurrent_buffer_configs(layer_id)
+                assert len(buffers) == len(planes)
+                assert {buffer.role: buffer.size for buffer in buffers} == {
+                    role: plane.bytes_per_slot for role, plane in planes.items()
+                }
+            ple_layer = 2 if move_ple else 0
+            ple = {plane.role: plane for plane in spec.layers[ple_layer].planes[2:]}
+            ple_conv_state, ple_ngram_context = manager.ple_layer_cache(ple_layer)
             assert (tuple(ple_conv_state.shape[1:]), ple_conv_state.dtype) == (
                 ple[PLE_CONV_STATE].local_shape(num_shards),
                 ple[PLE_CONV_STATE].dtype,
@@ -1141,6 +1164,136 @@ def test_resolve_mamba_base_geometry_and_layout_match_params(family, mapping):
     expected_conv_layout = {"nemotron": "x_b_c", "gdn": "q_k_v", "qwen4": "q_k_v"}.get(family)
     assert layout.conv_state_layout == expected_conv_layout
 
+    local = resolve_recurrent_layout(spec, mapping, max_batch_size=4, is_disagg=True)
+    assert local.pp_layers == layout.pp_layers
+    assert tuple(local.planes) == layout.mamba_pp_layers == (0, 2)
+    assert local.state_index_capacity == layout.state_index_capacity
+    ple_bytes = _qwen4_exp_ple_state_bytes_per_rank(
+        SimpleNamespace(pretrained_config=config),
+        spec,
+        mapping,
+        spec_config=None,
+        use_separate_draft_kv_cache=False,
+    )
+    for layer_id, planes in local.planes.items():
+        expected = {
+            MambaRole.CONV_STATE: (
+                layout.conv_state_shape,
+                layout.conv_state_dtype,
+                PlaneShard(axis=0, sections=layout.conv_section_dims),
+                layout.conv_bytes,
+            ),
+            MambaRole.SSM_STATE: (
+                layout.ssm_state_shape,
+                layout.ssm_state_dtype,
+                PlaneShard(axis=0),
+                layout.ssm_bytes,
+            ),
+        }
+        if family == "qwen4" and layer_id == 0:
+            expected[PLE_CONV_STATE] = ((64, 3), torch.bfloat16, PlaneShard(), 384)
+            expected[PLE_NGRAM_CONTEXT] = ((2,), torch.int64, PlaneShard(), 16)
+        assert planes.keys() == expected.keys()
+        for role, plane in planes.items():
+            assert plane.local_layer_id == layout.pp_layers.index(layer_id)
+            assert (plane.shape, plane.dtype, plane.shard, plane.bytes_per_slot) == expected[role]
+            assert plane.logical_shape == plane.shape
+            assert plane.encoding is None
+        assert local.layer_bytes_per_slot(layer_id) == layout.base_state_bytes_per_layer + (
+            ple_bytes if layer_id == 0 else 0
+        )
+    assert (
+        local.bytes_per_slot
+        == len(layout.mamba_pp_layers) * layout.base_state_bytes_per_layer + ple_bytes
+    )
+
+
+@pytest.mark.cpu_only
+def test_recurrent_layout_preserves_gdp_sections_without_a_group_count() -> None:
+    spec = resolve_recurrent_state_spec(_text_config("shortcut"), quant_config=QuantConfig())
+    assert spec is not None
+    conv, ssm = _base_planes(spec.layers[0])
+    # The total width cannot encode an integer group count for this SSM plane.
+    widths = (16, 16, 16, 32, 32, 32, 34)
+    conv = replace(conv, shape=(sum(widths), 3), shard=PlaneShard(axis=0, sections=widths))
+    spec = RecurrentStateSpec((LayerStateSpec(LayerKind.RECURRENT, (conv, ssm)),))
+    mapping = Mapping(world_size=2, tp_size=2)
+    with pytest.raises(ValueError, match="multiple of state_size"):
+        resolve_mamba_base_geometry(spec, mapping)
+    local = resolve_recurrent_layout(spec, mapping, max_batch_size=1, is_disagg=True)
+    plane = local.planes[0][MambaRole.CONV_STATE]
+    assert plane.shard.sections == (8, 8, 8, 16, 16, 16, 17)
+    assert plane.bytes_per_slot == 89 * 3 * conv.dtype.itemsize
+
+
+@pytest.mark.cpu_only
+def test_recurrent_layout_shards_helix_attention_dp_across_cp_ranks() -> None:
+    spec = resolve_recurrent_state_spec(_text_config("kimi"), quant_config=QuantConfig())
+    assert spec is not None
+    mapping = Mapping(
+        world_size=2, cp_size=2, cp_config={"cp_type": "HELIX"}, enable_attention_dp=True
+    )
+    local = resolve_recurrent_layout(spec, mapping, max_batch_size=1)
+    geometry = resolve_mamba_base_geometry(spec, mapping)
+    assert local.planes[0][MambaRole.SSM_STATE].shape == geometry.ssm_state_shape == (2, 8, 8)
+    assert local.bytes_per_slot == 2 * geometry.base_state_bytes_per_layer
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("rank", "partition", "pp_layers", "recurrent_layers"),
+    [
+        (0, None, (0, 1, 2), (0, 2)),
+        (1, None, (3, 4), ()),
+        (1, [1, 2, 1], (1, 2), (2,)),
+        (2, [1, 2, 1], (3, 4), ()),
+    ],
+)
+def test_recurrent_layout_with_draft_attention(
+    rank: int,
+    partition: list[int] | None,
+    pp_layers: tuple[int, ...],
+    recurrent_layers: tuple[int, ...],
+) -> None:
+    spec = resolve_recurrent_state_spec(_text_config("kimi"), quant_config=QuantConfig())
+    assert spec is not None
+    pp_size = len(partition) if partition else 2
+    mapping = Mapping(world_size=pp_size, pp_size=pp_size, rank=rank, pp_partition=partition)
+    recurrent, attention = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=recurrent,
+        full_attention_layer_mask=attention,
+        max_batch_size=1,
+        num_appended_attention_layers=1,
+    )
+    local = resolve_recurrent_layout(spec, mapping, max_batch_size=1, num_draft_layers=1)
+    assert local.pp_layers == layout.pp_layers == pp_layers
+    assert tuple(local.planes) == layout.mamba_pp_layers == recurrent_layers
+    for layer_id in recurrent_layers:
+        assert local.planes[layer_id][MambaRole.SSM_STATE].local_layer_id == pp_layers.index(
+            layer_id
+        )
+    assert local.bytes_per_slot == len(recurrent_layers) * layout.base_state_bytes_per_layer
+
+
+@pytest.mark.cpu_only
+def test_recurrent_layout_without_target_state() -> None:
+    spec = resolve_recurrent_state_spec(_text_config("nemotron", recurrent=False))
+    assert spec is not None
+    local = resolve_recurrent_layout(spec, Mapping(), max_batch_size=1)
+    assert local.pp_layers == (0, 1, 2, 3)
+    assert not local.planes and local.bytes_per_slot == 0
+
+    spec = resolve_recurrent_state_spec(_text_config("gdn"))
+    assert spec is not None
+    draft = resolve_recurrent_layout(
+        spec, Mapping(), max_batch_size=1, num_draft_layers=1, is_draft=True
+    )
+    assert draft.pp_layers == (4,)
+    assert not draft.planes and draft.bytes_per_slot == 0
+
 
 @pytest.mark.cpu_only
 def test_v2_constructor_requires_exactly_one_of_state_layout_or_mamba_params():
@@ -1376,6 +1529,17 @@ def test_state_layout_keeps_explicit_reservation_apart_from_padding_dummies(expl
     )
     assert layout.state_index_capacity == 2 + max(2, explicit)
     assert layout.num_reserved_index_slots == explicit
+    local = resolve_recurrent_layout(
+        spec,
+        Mapping(),
+        max_batch_size=2,
+        spec_config=spec_config,
+        num_reserved_index_slots=explicit,
+        use_separate_draft_kv_cache=True,
+    )
+    assert local.pp_layers == layout.pp_layers
+    assert local.state_index_capacity == layout.state_index_capacity
+    assert local.num_reserved_index_slots == explicit
 
 
 @skip_no_cuda
@@ -1531,6 +1695,19 @@ def test_target_encoded_plane_flows_through_spec_geometry_and_estimation():
     assert layout.ssm_state_encoding == "q8_test"
     assert layout.ssm_state_shape == (config.linear_num_value_heads, 260, 128)
     assert layout.base_state_bytes_per_layer == params.get_states_bytes_per_layer(mapping)
+
+    tp = Mapping(world_size=2, tp_size=2)
+    local = resolve_recurrent_layout(spec, tp, max_batch_size=4)
+    geometry = resolve_mamba_base_geometry(spec, tp)
+    assert tuple(local.planes) == (0, 2)
+    for planes in local.planes.values():
+        ssm = planes[MambaRole.SSM_STATE]
+        assert ssm.shape == geometry.ssm_state_shape == (2, 260, 128)
+        assert ssm.logical_shape == geometry.ssm_logical_shape == (2, 8, 8)
+        assert ssm.encoding == geometry.ssm_state_encoding == "q8_test"
+        assert ssm.dtype == torch.int8
+        assert ssm.bytes_per_slot == geometry.ssm_bytes == 2 * 260 * 128
+    assert local.bytes_per_slot == 2 * params.get_states_bytes_per_layer(tp)
 
     # Round-trip through mamba_params preserves encoding, physical shape, and logical shape.
     round_tripped_spec = recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
@@ -1999,6 +2176,12 @@ def test_state_layout_disagg_rejects_indivisible_conv_sections():
         is_disagg=False,
     )
     assert sum(layout.conv_section_dims) != layout.conv_state_shape[0]
+    local = resolve_recurrent_layout(spec, mapping, max_batch_size=4)
+    conv = local.planes[0][MambaRole.CONV_STATE]
+    assert conv.shard.sections == layout.conv_section_dims
+    assert conv.bytes_per_slot == layout.conv_bytes
+    with pytest.raises(ValueError, match="divisible by 4"):
+        resolve_recurrent_layout(spec, mapping, max_batch_size=4, is_disagg=True)
     with pytest.raises(ValueError, match="divisible by tp_size"):
         MambaHybridCacheManagerV2(
             state_layout=layout,
@@ -2395,6 +2578,29 @@ def test_with_plane_storage_validation_and_unsharded_plane():
             dtype=torch.int8,
             encoding="q8",
         )
+
+
+@pytest.mark.cpu_only
+def test_qwen4_estimate_follows_declared_ple_layer():
+    config = _text_config("qwen4")
+
+    for rank in (0, 1):
+        mapping = Mapping(world_size=2, pp_size=2, rank=rank)
+        model_config = ModelConfig(
+            pretrained_config=config,
+            mapping=mapping,
+            quant_config=QuantConfig(),
+            modeling_v2_target=_Qwen4WithMovedPLE,
+        )
+        spec = model_config.get_recurrent_state_spec()
+        assert spec is not None
+        base_bytes = resolve_mamba_base_geometry(spec, mapping).base_state_bytes_per_layer
+        ple_bytes = 64 * 3 * 2 + 2 * 8 if rank == 1 else 0
+        _, fixed = Qwen4ExpHybridCacheManager.get_cache_size_per_token(
+            model_config, mapping, max_batch_size=1, kv_cache_config=_kv_cache_config()
+        )
+        # Each stage reserves two live slots and one padding slot.
+        assert fixed == 3 * (base_bytes + ple_bytes)
 
 
 @pytest.mark.cpu_only
