@@ -39,6 +39,7 @@ import bisect
 import contextlib
 import copy
 import os
+import re
 import threading
 from array import array
 from collections import OrderedDict
@@ -430,9 +431,8 @@ class _Entry:
     split_token: int
     split_char: int
     probe: str  # the PROBE_CHARS characters of ``text`` before ``split_char``
-    # Where a prompt that diverges from ``text`` can be re-tokenized from: the
-    # first token of the character holding every ``checkpoint_tokens``-th token
-    # (0, C, 2C, ...), and the start character of that token.
+    # Divergent prompts can resume at these paired token and character indices.
+    # The text cache uses regular intervals. The boundary cache uses isolated markers.
     checkpoint_token_indices: array  # int32
     checkpoint_chars: array  # int32
 
@@ -843,30 +843,60 @@ class PrefixTokenCache:
 
 
 class BoundaryPrefixTokenCache(PrefixTokenCache):
-    """Cache only complete prefixes that end at an isolated added token.
+    """Reuse prefixes that end at isolated added tokens.
 
-    The caller supplies the text through that token. The tokenizer extracts it
-    before normalization, so neither normalization nor merges can cross the cut.
-    Keep these entries separate from arbitrary splits and text-owner routing.
+    The caller supplies text through the last marker. The tokenizer extracts
+    each marker before normalization, so normalization and merges cannot cross it.
     """
+
+    def __init__(self, config: PrefixTokenCacheConfig, markers: tuple[str, ...]) -> None:
+        super().__init__(config)
+        self._markers = re.compile("|".join(map(re.escape, markers)))
+
+    def _divergent_match(self, eid: int, entry: _Entry, text: str) -> _Match | None:
+        common = _common_prefix_len(entry.text, text)
+        index = bisect.bisect_right(entry.checkpoint_chars, common) - 1
+        if index < 0:
+            return None
+        return _Match(
+            eid, entry, entry.checkpoint_token_indices[index], entry.checkpoint_chars[index], False
+        )
 
     def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
         match = self._lookup(text)
-        start = match.split_char if match else 0
-        ids = match.entry.ids.tolist() if match else []
-        if start < len(text):
-            tail = tokenizer(text[start:], add_special_tokens=False, return_offsets_mapping=False)
-            ids.extend(tail["input_ids"])
+        if match is None:
+            start, ids = 0, []
+            tokens, chars = array("i"), array("i")
+        else:
+            start = match.split_char
+            ids = match.entry.ids[: match.split_token].tolist()
+            kept = bisect.bisect_right(match.entry.checkpoint_chars, start)
+            tokens = match.entry.checkpoint_token_indices[:kept]
+            chars = match.entry.checkpoint_chars[:kept]
+        # Encode through each marker to count IDs without collecting per-token offsets.
+        cursor = start
+        for marker in self._markers.finditer(text, max(start, self._config.min_chars)):
+            end = marker.end()
+            part = tokenizer(
+                text[cursor:end], add_special_tokens=False, return_offsets_mapping=False
+            )
+            ids.extend(part["input_ids"])
+            tokens.append(len(ids))
+            chars.append(end)
+            cursor = end
+        if cursor != len(text):
+            raise ValueError("The cached prefix must end at an isolated marker")
         with self._lock:
             if match is None:
                 self.misses += 1
             else:
                 self.hits += 1
+                self.divergent_hits += not match.extends
                 if start == len(text):
                     return ids
-                self._remove(match.eid)
-            # No interior checkpoints. Only the complete prefix is reusable.
-            self._insert(text, ids, len(ids), len(text), array("i"), array("i"))
+                if match.extends:
+                    self._remove(match.eid)
+            self._insert(text, ids, len(ids), len(text), tokens, chars)
         return ids
 
 

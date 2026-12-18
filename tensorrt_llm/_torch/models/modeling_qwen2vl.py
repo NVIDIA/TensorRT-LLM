@@ -111,7 +111,8 @@ class _QwenMediaTokenizer:
         self._plain = copy.deepcopy(tokenizer)
         config = PrefixTokenCacheConfig.from_env()
         self._min_chars = config.min_chars
-        self._cache = BoundaryPrefixTokenCache(config)
+        self._cache = BoundaryPrefixTokenCache(config,
+                                               (self._MESSAGE, self._VISION))
 
     @classmethod
     def install(cls, processor: AutoProcessor) -> None:
@@ -165,20 +166,16 @@ class _QwenMediaTokenizer:
                     "padding", "return_token_type_ids", "return_tensors"
                 }):
             prompt = text[0]
-            vision = prompt.find(self._VISION)
-            if vision >= self._min_chars:
-                # A rolling screenshot can rewrite the last user/assistant
-                # exchange. Retokenize that pair and the current message.
-                end = vision + len(self._VISION)
-                stop = vision
-                for _ in range(3):
-                    stop = prompt.rfind(self._MESSAGE, self._min_chars, stop)
-                    if stop < 0:
-                        break
-                    end = stop + len(self._MESSAGE)
+            vision = prompt.rfind(self._VISION)
+            message = prompt.rfind(self._MESSAGE)
+            if vision >= 0 and max(vision, message) >= self._min_chars:
+                end = max(vision + len(self._VISION),
+                          message + len(self._MESSAGE))
                 ids = self._cache.encode(self._plain, prompt[:end])
-                ids.extend(
-                    self._plain.encode(prompt[end:], add_special_tokens=False))
+                if end < len(prompt):
+                    ids.extend(
+                        self._plain.encode(prompt[end:],
+                                           add_special_tokens=False))
                 # Padding to the longest sequence adds nothing to a singleton.
                 return {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
         return self._tokenizer(*args, **kwargs)

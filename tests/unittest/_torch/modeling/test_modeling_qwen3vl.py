@@ -1714,6 +1714,55 @@ def test_qwen_media_prefix_cache(model, monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_checkpoints(monkeypatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "1")
+    off = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    on = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    modeling_qwen2vl._QwenMediaTokenizer.install(on.processor)
+    cache = on.processor.tokenizer._cache
+    image = Image.new("RGB", (64, 64))
+    large = Image.new("RGB", (128, 64))
+    user = "<|im_start|>user\n"
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    shared = "system " * 12 + user
+    first = shared + "A" + frame + "<|im_start|>assistant\n"
+    two = first + "한글 e\u0301" + user + frame
+    three = two + user + frame
+
+    def check(text: str, *images: Image.Image) -> list[int]:
+        media = {"image": list(images)}
+        expected = off._preprocess(text, media, {})
+        actual = on._preprocess(text, media, {})
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+        return actual["input_ids"][0].tolist()
+
+    check(first, image)
+    pads = check(two, image, image).count(off.config.image_token_id) // 2
+    expanded = three.replace("<|image_pad|>", "<|image_pad|>" * pads)
+    match = cache._lookup(expanded)
+    assert match and match.split_char == expanded.index("<|image_pad|>", expanded.index("한글"))
+    ids = check(three, image, image, image)
+    check(shared + "B" + frame, image)
+    assert (cache.hits, cache.divergent_hits) == (3, 1)
+    check(three, image, image, image)
+    resized = check(three, image, large, image)
+    assert resized.count(off.config.image_token_id) > 3 * pads
+    check(three.replace(user + frame, user + "removed", 1), image, image)
+    check(three, image, image, image)
+    check(three.replace("한글", "edited"), image, image, image)
+    literal = three.replace(
+        user + frame, user + frame.replace("<|image_pad|>", "<|placeholder|>" * pads), 1
+    )
+    assert check(literal, image, image, image) == ids
+    early = frame + "reply " * 12 + user + frame
+    check(early, image, image)
+    hits = cache.hits
+    check(early, image, large)
+    assert cache.hits == hits + 1 and not cache.disabled
+
+
+@pytest.mark.cpu_only
 def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
     from tokenizers import AddedToken
     from tokenizers.processors import TemplateProcessing
