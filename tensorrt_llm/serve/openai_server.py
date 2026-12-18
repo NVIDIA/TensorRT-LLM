@@ -870,7 +870,8 @@ class OpenAIServer(_VideoRoutesMixin):
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
-            enable_prompt_embeds: bool = False) -> None:
+            enable_prompt_embeds: bool = False,
+            suppress_health_sigint: bool = False) -> None:
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -976,6 +977,7 @@ class OpenAIServer(_VideoRoutesMixin):
         # engine/launcher-loss callbacks cannot stack a second SIGINT on uvicorn.
         self._shutdown_signal_lock = threading.Lock()
         self._shutdown_signaled = False
+        self._suppress_health_sigint = suppress_health_sigint
         # The gather in flight for GET /memory_report, shared by concurrent requests.
         self._memory_report_task: Optional[asyncio.Future] = None
         self.server_role = server_role
@@ -1056,13 +1058,15 @@ class OpenAIServer(_VideoRoutesMixin):
         self._launcher_watchdog_task: Optional[asyncio.Task] = None
         if multi_frontend_serving is not None and multi_frontend_serving.is_attached:
             launcher_pid = multi_frontend_serving.launcher_pid
-            if launcher_pid is None:
+            if launcher_pid is None and not suppress_health_sigint:
                 raise ValueError(
                     "launcher_pid is required for an attached frontend")
             self._launcher_forwarder = LauncherForwarder(
                 multi_frontend_serving.launcher_uds)
-            self._launcher_watchdog = AttachedFrontendWatchdog(
-                self._launcher_forwarder, launcher_pid, self._on_launcher_lost)
+            if launcher_pid is not None:
+                self._launcher_watchdog = AttachedFrontendWatchdog(
+                    self._launcher_forwarder, launcher_pid,
+                    self._on_launcher_lost)
         self._tokenization_owners: Optional[
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,
@@ -1123,12 +1127,17 @@ class OpenAIServer(_VideoRoutesMixin):
                 # Start background iteration stats collector if metrics are enabled
                 # The PyTorch backend args include `enable_iter_perf_stats`.
                 # Attached frontends leave the engine queue to the launcher.
-                if self._launcher_watchdog is not None:
-                    self._launcher_watchdog_task = asyncio.create_task(
-                        self._launcher_watchdog.run())
-                    self._clock_offset_task = asyncio.create_task(
-                        follow_clock_offset(self._shared_clock_offset,
-                                            self._apply_shared_clock_offset))
+                is_attached_frontend = (self._multi_frontend is not None
+                                        and self._multi_frontend.is_attached)
+                if is_attached_frontend:
+                    if self._launcher_watchdog is not None:
+                        self._launcher_watchdog_task = asyncio.create_task(
+                            self._launcher_watchdog.run())
+                    if self._shared_clock_offset is not None:
+                        self._clock_offset_task = asyncio.create_task(
+                            follow_clock_offset(
+                                self._shared_clock_offset,
+                                self._apply_shared_clock_offset))
                     logger.info(
                         "Attached frontend: forwarding launcher-owned routes "
                         f"to {self._multi_frontend.launcher_uds}")
@@ -2400,6 +2409,8 @@ class OpenAIServer(_VideoRoutesMixin):
         if reason:
             logger.error(reason)
         _record_generator_termination(self.generator)
+        if getattr(self, "_suppress_health_sigint", False):
+            return False
         signal.raise_signal(signal.SIGINT)
         return True
 
