@@ -852,6 +852,7 @@ def test_msa_prefill_selector_strides_cuda_graph(
 
 
 @skip_not_sm100
+@pytest.mark.no_xdist
 @pytest.mark.skipif(
     os.environ.get("MSA_VALIDATE_LARGE_OFFSET") != "1", reason="8 GiB boundary validation is opt-in"
 )
