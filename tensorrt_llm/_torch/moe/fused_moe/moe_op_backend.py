@@ -567,8 +567,8 @@ class TRTLLMOpBackend(MoEOpBackend):
                 gemm1_weights_scale is not None
                 and gemm1_weights_scale.shape[-1] == hidden_size // 32
             ):
-                # mxfp4
-                if not do_finalize or routing_tables is not None:
+                # Keep the draft opt-in on finalized generation warmup too.
+                if not do_finalize or routing_tables is not None or sm103_draft_moe:
                     outputs = torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner_ext(
                         router_logits,
                         routing_bias,

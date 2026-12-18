@@ -141,8 +141,12 @@ decode, follow `MoEDecodeOptions` into the [runner](moe_op_backend.py).
 [DSpark V4.1](../../models/modeling_dspark_v41.py) also sets `sm103_draft_moe`
 directly on its MXFP4 draft leaf alongside `cute_fc2_rows`. The SM103 pair
 handles unfinalized calls with 8–40 rows, all 128 experts local, top-3
-routing and 576 live channels padded to 640. It only replaces the untuned
-fallback. A tactic measured during finalized warmup still takes precedence.
+routing and 576 live channels padded to 640. Generation warmup also profiles
+the unfinalized runner for CUDA graph capture. Its separate tactic space
+includes the native pair and the TRTLLM-Gen tactics. The tuner measures each
+candidate with the same synthetic top-k inputs. The winning tile can reuse
+a matching routing table at execution. A cache miss retains the native
+fallback on supported inputs. Finalized calls keep the standard tactic space.
 
 With `do_finalize=False`, a registered `unfinalized_combine_fn` consumes the
 unfinalized result before combine. It needs `supports_unfinalized_output()`,

@@ -206,6 +206,81 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
     check(replay)
 
 
+@torch.inference_mode()
+def test_draft_autotune(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finalized warmup must time both unfinalized candidates and isolate their winner."""
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    args = _draft_inputs(10, 128)
+    native = torch.ops.trtllm.dsv4_draft_moe_sm103
+    calls = []
+
+    def trace(*inputs: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        calls.append(tuner.is_tuning_mode)
+        return native(*inputs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "dsv4_draft_moe_sm103", trace)
+
+    def run(finalize: bool, opt_in: bool = True) -> list[torch.Tensor]:
+        return torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner_ext(
+            *args[:13],
+            128,
+            3,
+            1,
+            1,
+            640,
+            5120,
+            576,
+            0,
+            128,
+            2.5,
+            2,
+            0,
+            finalize,
+            topk_weights=args[-2],
+            topk_ids=args[-1],
+            sm103_draft_moe=opt_in,
+        )
+
+    # Use real enumeration, cache lookup and execution. Control only the timing
+    # so both possible winners are tested independently of GPU noise.
+    def profile(
+        *,
+        runner: MxE4m3MxE2m1BlockScaleMoERunner,
+        inputs: list[torch.Tensor],
+        tactic: list[int],
+        **kwargs: object,
+    ) -> float:
+        if tactic == runner.DRAFT_TACTIC:
+            assert not runner.do_finalize
+            runner.forward(inputs, tactic)
+            return 0.5 if prefer_native else 2.0
+        return 1.0
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    for prefer_native in (True, False):
+        tuner.clear_cache()
+        calls.clear()
+        with autotune(skip_dynamic_tuning_buckets=True):
+            run(True)
+        assert calls == [True]
+        calls.clear()
+        run(True)
+        ref = run(False, opt_in=False)
+        assert not calls
+        result = run(False)
+        assert calls == ([False] if prefer_native else [])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = run(False)
+        assert calls == ([False, False] if prefer_native else [])
+        graph.replay()
+        for out in (result, replay):
+            torch.testing.assert_close(out[0][out[2].long()], ref[0][ref[2].long()])
+
+
 @pytest.mark.parametrize("weight_index", [4, 10])
 @torch.inference_mode()
 def test_draft_alignment_fallback(weight_index: int) -> None:
@@ -248,13 +323,16 @@ def test_draft_alignment_fallback(weight_index: int) -> None:
             None,
         )
 
-    actual = runner.forward(args)
-    assert isinstance(actual, list) and isinstance(expected, list)
+    assert isinstance(expected, list)
     live = expected[2] >= 0
-    assert torch.equal(actual[2] >= 0, live)
-    torch.testing.assert_close(
-        actual[0][actual[2][live].long()], expected[0][expected[2][live].long()]
-    )
+    stock = runner.get_runner().get_valid_configs(3, 5120, 640, 128, 9, 5120, 576)[0]
+    for tactic in ([-1, -1], runner.DRAFT_TACTIC, stock):
+        actual = runner.forward(args, tactic)
+        assert isinstance(actual, list)
+        assert torch.equal(actual[2] >= 0, live)
+        torch.testing.assert_close(
+            actual[0][actual[2][live].long()], expected[0][expected[2][live].long()]
+        )
 
 
 @torch.inference_mode()
@@ -351,6 +429,7 @@ def test_draft_graph_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         weights = torch.empty((rows, 3), device="cuda", dtype=torch.bfloat16)
         inputs: list[torch.Tensor | None] = [None] * 15
         inputs[2], inputs[-1], inputs[-2] = x, ids, weights
+        inputs[4] = inputs[10] = torch.empty(32, dtype=torch.uint8, device="cuda")
         calls.clear()
         runner.forward(inputs)
         assert calls == ["fallback"]
