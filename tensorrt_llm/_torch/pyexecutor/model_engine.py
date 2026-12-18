@@ -352,12 +352,13 @@ class ModelEngine:
             gen_preemption_headroom=self.gen_preemption_headroom,
         )
         self.mrope_deltas = maybe_bind_mrope_delta_cache(self.model, self.max_num_seq_slots)
-        # Seats for the generation-only requests a disaggregated worker admits
-        # beyond max_batch_size to prefetch their KV (see disagg_gen_prefetch;
-        # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
-        # Every pool sized later reads the same value. A model with M-RoPE
-        # deltas gets none, so the pool bound above still covers every seat.
-        set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
+        # Only dedicated prefetch slots widen the sequence and KV pools.
+        # Models with M-RoPE deltas or overlap prefetch keep the original pool size.
+        hooks = runtime_hooks_of(self.model)
+        set_model_default(
+            hooks.disagg_gen_prefetch_requests,
+            use_overlap_headroom=hooks.disagg_gen_prefetch_in_headroom,
+        )
         self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
             enable_attention_dp=self.mapping.enable_attention_dp,

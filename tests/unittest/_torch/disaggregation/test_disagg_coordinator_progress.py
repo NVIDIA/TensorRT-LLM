@@ -264,3 +264,36 @@ def test_context_gate_is_entered_once_per_rank_whatever_arrived_locally() -> Non
         ["prepare_context_requests:[1]"],
     ]
     assert [h.dist.calls for h in ranks] == [[], []]
+
+
+def test_only_idle_polls_can_wait_for_127_iterations(monkeypatch) -> None:
+    h = CoordinatorHarness()
+    monkeypatch.setattr(h.transceiver, "gen_poll_idle", lambda: True)
+    for _ in range(127):
+        h.coordinator.poll_gen_transfers(batch_full=True)
+    assert "check_gen_transfer_status:0" not in h.transceiver.call_log
+    h.coordinator.poll_gen_transfers(batch_full=True)
+    assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1
+
+
+def test_full_batch_keeps_polling_both_ranks_until_idle(clock) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    ranks = _ranks(group, kv_transfer_timeout_ms=1000)
+    requests = [_receiving(h, 1, started_at=clock["t"]) for h in ranks]
+    for _ in range(3):
+        group.run(lambda rank: ranks[rank].coordinator.poll_gen_transfers(batch_full=True))
+    assert all(h.transceiver.call_log.count("check_gen_transfer_status:0") == 3 for h in ranks)
+    clock["t"] += 2.0
+    group.run(lambda rank: ranks[rank].coordinator.check_transfer_timeouts())
+    assert all(req.py_kv_transfer_timed_out for req in requests)
+
+
+def test_free_seat_and_attention_dp_force_poll(monkeypatch) -> None:
+    h = CoordinatorHarness()
+    monkeypatch.setattr(h.transceiver, "gen_poll_idle", lambda: True)
+    h.coordinator.poll_gen_transfers(batch_full=True)
+    h.coordinator.poll_gen_transfers(batch_full=False)
+    assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1
+    adp = CoordinatorHarness(enable_attention_dp=True)
+    adp.coordinator.poll_gen_transfers(batch_full=True)
+    assert adp.transceiver.call_log.count("check_gen_transfer_status:0") == 1

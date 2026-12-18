@@ -248,3 +248,61 @@ def test_prefetch_forward_batch_never_exceeds_max_batch_size():
         if all(k == 0 for k in combo):
             # Only decoding requests: the batch is full, not merely bounded.
             assert len(out.generation_requests) == mbs, combo
+
+
+def test_prefetch_reserves_pages_and_waits_for_more_free_blocks() -> None:
+    manager = make_kv_cache_manager()
+    sched = make_scheduler(manager, max_batch_size=3)
+    sched.set_prefetch_batch_size(2)
+    requests = [
+        make_gen_request(0),
+        make_gen_request(1),
+        _gen(2, DISAGG_GEN_TRANS_IN_PROGRESS),
+        make_disagg_request(3),
+        make_disagg_request(4),
+    ]
+    manager.num_free_gpu_blocks.side_effect = [5, 1, 5, 6, 2, 2, 0]
+    for _ in range(2):
+        out = sched.schedule_request(requests, set())
+        assert ids(out.generation_requests) == [0, 1]
+        assert not out.fitting_disagg_gen_init_requests
+    manager.prepare_disagg_gen_init.assert_called_once_with(requests[3])
+    manager.revert_allocate_context.assert_called_once_with(requests[3])
+    out = sched.schedule_request(requests, set())
+    assert ids(out.fitting_disagg_gen_init_requests) == [3]
+    assert manager.revert_allocate_context.call_count == 2
+
+
+def test_prefetch_keeps_running_decodes_before_received_requests() -> None:
+    sched = make_scheduler(make_kv_cache_manager(), max_batch_size=3)
+    sched.set_prefetch_batch_size(2)
+    received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+    out = sched.schedule_request([_gen(0, received), _gen(1, received), make_gen_request(2)], set())
+    assert ids(out.generation_requests) == [2, 0]
+
+
+def test_prefetch_clears_allocation_floor_when_blocker_leaves() -> None:
+    manager = make_kv_cache_manager(prepare_disagg_gen_init_fn=lambda req: req.py_request_id != 1)
+    sched = make_scheduler(manager, max_batch_size=1)
+    sched.set_prefetch_batch_size(1)
+    manager.num_free_gpu_blocks.return_value = 4
+    running = make_gen_request(0)
+    next_request = make_disagg_request(2)
+    first = sched.schedule_request([running, make_disagg_request(1), next_request], set())
+    assert not first.fitting_disagg_gen_init_requests
+    second = sched.schedule_request([running, next_request], set())
+    assert ids(second.fitting_disagg_gen_init_requests) == [2]
+
+
+def test_prefetch_reverts_when_one_free_page_cannot_finish_a_decode() -> None:
+    manager = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+    sched = make_scheduler(manager, max_batch_size=1, enable_recompute_pause=False)
+    sched.set_prefetch_batch_size(1)
+    manager.num_free_gpu_blocks.side_effect = [4, 1]
+    manager.prefetch_growth_fits.return_value = False
+    requests = [make_gen_request(0), make_disagg_request(1)]
+    out = sched.schedule_request(requests, set())
+    assert ids(out.generation_requests) == [0]
+    assert not out.fitting_disagg_gen_init_requests
+    manager.prefetch_growth_fits.assert_called_once_with(requests, 1)
+    manager.revert_allocate_context.assert_called_once_with(requests[1])
