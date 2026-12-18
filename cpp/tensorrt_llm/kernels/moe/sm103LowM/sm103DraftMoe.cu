@@ -517,6 +517,7 @@ struct alignas(1024) DraftFc1MxSmem
     uint64_t accEmpty[kNumAcc];
     uint64_t tmemBar;
     uint32_t tmemBase;
+    float warpAmax[kNumAcc][TileN][4];
 };
 
 template <int TileN, int Stages, int MinBlocks, bool UsePdl>
@@ -535,8 +536,6 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
 
     extern __shared__ __align__(1024) uint8_t smemRaw[];
     auto& sm = *reinterpret_cast<DraftFc1MxSmem<TileN, Stages>*>(smemRaw);
-
-    float* sAmax = reinterpret_cast<float*>(smemRaw + sizeof(DraftFc1MxSmem<TileN, Stages>));
 
     int const tid = threadIdx.x;
     int const warp = tid >> 5;
@@ -750,47 +749,14 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
         uint32_t const tmemBase = sm.tmemBase;
         uint32_t const tmemRowOff = static_cast<uint32_t>(wq * 32) << 16;
 
-        // Each pair of warps shares one block of 32 scales. Rotate the scratch slot across rows.
-        int rowSeq = 0;
-        auto emitRow = [&](float xv, float lim, int y, int j, int mt)
+        auto activate = [&](float xv, float lim)
         {
             float const gate = __shfl_xor_sync(0xFFFFFFFFU, xv, 8);
             float const gc = fmaxf(fminf(gate, lim), kNegFltMax);
             float const uc = fmaxf(fminf(xv, lim), -lim);
             float const sgm = detail::rcpApproxFtz(addRnF32(ex2Approx(-mulRnF32(gc, kLog2e)), 1.0F));
             float const gs = mulRnF32(gc, sgm);
-            float hv = isUp ? mulRnF32(uc, gs) : 0.0F;
-
-            float* sAmaxJ = sAmax + ((rowSeq++ & 7) << 2);
-            float const wAmax = reduxMaxAbsF32(hv);
-            if (lane == 0)
-            {
-                sAmaxJ[wq] = wAmax;
-            }
-            asm volatile("barrier.cta.sync 1, 128;" ::: "memory");
-            float const bAmax = fmaxf(sAmaxJ[wq], sAmaxJ[wq ^ 1]);
-            uint8_t const sfb = amaxToUe8m0(bAmax);
-            float const invSf = ue8m0InvF32(sfb);
-            uint32_t const qb = detail::f32ToE4m3Byte(mulRnF32(hv, invSf));
-
-            uint32_t const qbHi = __shfl_down_sync(0xFFFFFFFFU, qb, 16);
-            uint32_t const p16 = qb | (qbHi << 8);
-            uint32_t const p32 = p16 | (__shfl_down_sync(0xFFFFFFFFU, p16, 1) << 16);
-            // Lanes 0, 2, 4 and 6 each hold four consecutive bytes.
-            if (lane < 8 && (lane & 1) == 0)
-            {
-                int const rPerm = y * TileN + j;
-                int const colBase = mt * 64 + wq * 16;
-                uint32_t* dst = reinterpret_cast<uint32_t*>(hOut + static_cast<int64_t>(rPerm) * kIPad + colBase);
-                dst[lane / 2] = p32;
-                if (lane == 0 && (wq & 1) == 0)
-                {
-                    int const blk32 = mt * 2 + (wq >> 1);
-                    int const grp = blk32 >> 2;
-                    int const sub4 = blk32 & 3;
-                    hsfOut[(static_cast<int64_t>(y) * kISfGroups + grp) * (TileN * 4) + j * 4 + sub4] = sfb;
-                }
-            }
+            return isUp ? mulRnF32(uc, gs) : 0.0F;
         };
 
         int accStep = 0;
@@ -811,6 +777,22 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             detail::tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
             releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
+
+            // A pair of warps shares one scale per row. Publish all row maxima before the four warps synchronize.
+            // Alternate scratch slots so the next tile cannot overwrite a maximum that its peer still needs.
+            float warpAmax[TileN];
+#pragma unroll
+            for (int j = 0; j < TileN; ++j)
+            {
+                rAcc[j] = activate(rAcc[j], lim);
+                warpAmax[j] = reduxMaxAbsF32(rAcc[j]);
+                if (lane == 0)
+                {
+                    sm.warpAmax[aidx][j][wq] = warpAmax[j];
+                }
+            }
+            asm volatile("barrier.cta.sync 1, 128;" ::: "memory");
+
             // Keep the accumulator index constant for each live row.
 #pragma unroll
             for (int j = 0; j < TileN; ++j)
@@ -819,7 +801,29 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
                 {
                     break;
                 }
-                emitRow(rAcc[j], lim, y, j, mt);
+                float const bAmax = fmaxf(warpAmax[j], sm.warpAmax[aidx][j][wq ^ 1]);
+                uint8_t const sfb = amaxToUe8m0(bAmax);
+                float const invSf = ue8m0InvF32(sfb);
+                uint32_t const qb = detail::f32ToE4m3Byte(mulRnF32(rAcc[j], invSf));
+
+                uint32_t const qbHi = __shfl_down_sync(0xFFFFFFFFU, qb, 16);
+                uint32_t const p16 = qb | (qbHi << 8);
+                uint32_t const p32 = p16 | (__shfl_down_sync(0xFFFFFFFFU, p16, 1) << 16);
+                // Lanes 0, 2, 4 and 6 each hold four consecutive bytes.
+                if (lane < 8 && (lane & 1) == 0)
+                {
+                    int const rPerm = y * TileN + j;
+                    int const colBase = mt * 64 + wq * 16;
+                    uint32_t* dst = reinterpret_cast<uint32_t*>(hOut + static_cast<int64_t>(rPerm) * kIPad + colBase);
+                    dst[lane / 2] = p32;
+                    if (lane == 0 && (wq & 1) == 0)
+                    {
+                        int const blk32 = mt * 2 + (wq >> 1);
+                        int const grp = blk32 >> 2;
+                        int const sub4 = blk32 & 3;
+                        hsfOut[(static_cast<int64_t>(y) * kISfGroups + grp) * (TileN * 4) + j * 4 + sub4] = sfb;
+                    }
+                }
             }
         }
     }
@@ -971,7 +975,7 @@ cudaError_t launchDraftMoe(Draft const& p, cudaStream_t stream)
             break;
         }
     }
-    constexpr int kFirstBytes = sizeof(DraftFc1MxSmem<kTileRows, kFc1Stages>) + 128;
+    constexpr int kFirstBytes = sizeof(DraftFc1MxSmem<kTileRows, kFc1Stages>);
     constexpr int kSecondBytes = sizeof(DraftFc2MxSmem<kTileRows, kFc2Stages>);
     auto const first = draftFc1<kTileRows, kFc1Stages, kCtasPerSm, UsePdl>;
     auto const second = draftFc2<kTileRows, kFc2Stages, kCtasPerSm, UsePdl>;
