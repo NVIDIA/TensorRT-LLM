@@ -24,6 +24,7 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNVerifyMode,
     Qwen35HybridCacheManager,
     gdn_mtp_replay_layer_unsupported_reason,
+    uses_gdn_mtp_replay,
 )
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import (
@@ -3474,6 +3475,46 @@ def test_gdn_manager_rejects_biased_conv_for_mtp_replay(
         assert manager.gdn_mtp_replay is True
         assert isinstance(state, GDNMtpReplayState)
         assert manager.gdn_verify_mode is GDNVerifyMode.MTP_REPLAY
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("conv1d_state", ["created", "deferred_weights", "weights_removed"])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_gdn_mtp_replay_reads_linear_conv1d_bias_contract(monkeypatch, conv1d_state, with_bias):
+    """Check bias eligibility on Linear conv1d before weight creation and after remove_weights."""
+    from tensorrt_llm._torch.models.modeling_utils import remove_weights
+    from tensorrt_llm._torch.modules.linear import Linear
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", lambda self, **kwargs: None)
+
+    layer = object.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.fused_verify = False
+    layer.activation = "silu"
+    layer.norm = SimpleNamespace(fp8_scale=None)
+    layer.conv1d = Linear(
+        4,
+        16,
+        bias=with_bias,
+        dtype=torch.bfloat16,
+        skip_create_weights_in_init=(conv1d_state == "deferred_weights"),
+        use_cute_dsl_blockscaling_mm=False,
+    )
+    if conv1d_state == "weights_removed":
+        remove_weights(layer)
+
+    if conv1d_state == "created":
+        assert hasattr(layer.conv1d, "bias")
+    else:
+        assert not hasattr(layer.conv1d, "bias")
+
+    model = torch.nn.ModuleList([layer])
+    expected_reason = "requires a bias-free SiLU Conv4" if with_bias else None
+    assert gdn_mtp_replay_layer_unsupported_reason(layer) == expected_reason
+    assert uses_gdn_mtp_replay(model) is (not with_bias)
+    assert Qwen35HybridCacheManager(model=model).gdn_mtp_replay is (not with_bias)
+    assert Qwen4ExpHybridCacheManager(model=model).gdn_mtp_replay is (not with_bias)
 
 
 @pytest.mark.cpu_only
