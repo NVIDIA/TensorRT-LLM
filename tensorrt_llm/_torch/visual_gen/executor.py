@@ -1126,8 +1126,12 @@ class DiffusionExecutor:
                     # handoff fails after CE ran, this worker must exit; an earlier
                     # published CUDA IPC handle would then lose its producer.
                     for request_id, request_output in zip(request_ids, outputs, strict=True):
-                        # The handoff replaces tensors with handles; record their media shape first.
-                        media = _output_media_record(request_output)
+                        # Record media shape before the handoff replaces tensors with handles.
+                        media = (
+                            _output_media_record(request_output)
+                            if self._output_media is not None
+                            else {}
+                        )
                         try:
                             request_output.to_handle(local=self.in_client_process)
                         except Exception as e:
