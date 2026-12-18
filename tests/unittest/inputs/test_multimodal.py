@@ -1299,6 +1299,20 @@ def test_mm_processor_kwargs_hash_is_stable_for_canonical_values():
     )
 
 
+def test_null_processor_setting_keeps_image_identity() -> None:
+    process = create_input_processor_with_hash(
+        _KwargsHashFakeProcessor(), encoder_cache_enabled=True
+    )
+    inputs = {"prompt": "unused", "multi_modal_data": {"image": [torch.tensor([1])]}}
+    _, default = process(inputs, None)
+    _, explicit = process({**inputs, "mm_processor_kwargs": {"video_metadata": None}}, None)
+    assert explicit["multimodal_input"] == default["multimodal_input"]
+    assert (
+        explicit["multimodal_data"]["mm_processor_kwargs_hash"]
+        == default["multimodal_data"]["mm_processor_kwargs_hash"]
+    )
+
+
 def test_unserializable_mm_processor_kwargs_disable_persistent_cache_keying():
     input_processor = create_input_processor_with_hash(
         _KwargsHashFakeProcessor(),

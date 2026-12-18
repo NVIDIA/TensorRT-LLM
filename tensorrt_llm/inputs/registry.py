@@ -2026,6 +2026,15 @@ def _create_input_processor_with_hash(
         inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
         mm_data = inputs.get("multi_modal_data", {})
+        kwargs = inputs.get("mm_processor_kwargs")
+        # Video sampling gives some null options an explicit meaning.
+        if (mm_data and "video" not in mm_data and isinstance(kwargs, Mapping)
+                and any(value is None for value in kwargs.values())):
+            inputs = inputs.copy()
+            inputs["mm_processor_kwargs"] = {
+                key: value
+                for key, value in kwargs.items() if value is not None
+            }
         has_float_group = False
         for modality in ("image", "video"):
             items = mm_data.get(modality)
