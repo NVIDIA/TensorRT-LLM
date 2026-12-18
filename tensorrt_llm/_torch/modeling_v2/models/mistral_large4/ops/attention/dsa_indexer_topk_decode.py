@@ -69,7 +69,11 @@ def build_decode_topk_selector(
 ) -> CompiledDecodeTopkSelector:
     """Compile all reachable decode top-k launchers for ``max_ctx_len`` once before capture."""
     lo, hi = _TOPK_DECODE_COLUMNS
-    single = build_radix_topk_decode(device_id, next_n=1) if lo <= max_ctx_len <= hi else None
+    single = (
+        build_radix_topk_decode(device_id, next_n=1)
+        if lo <= max_ctx_len <= hi and top_k == TOP_K
+        else None
+    )
     verify = None
     v_cols = (0, 0)
     v_rows: tuple[int, ...] = ()
@@ -110,13 +114,16 @@ def _uses_cluster_verify(
 def _uses_single_radix(
     logits: torch.Tensor, next_n: int, selector: CompiledDecodeTopkSelector
 ) -> bool:
-    if next_n != 1 or selector.single_compiled is None:
+    if next_n != 1 or selector.single_compiled is None or selector.top_k != TOP_K:
         return False
     if not isinstance(logits, torch.Tensor):
         return True
+    lo, hi = _TOPK_DECODE_COLUMNS
     return (
         logits.dtype == torch.float32
         and logits.dim() == 2
+        and logits.shape[0] > 0
+        and lo <= logits.shape[1] <= hi
         and logits.stride(1) == 1
         and logits.shape[1] % 8 == 0
         and logits.stride(0) % 8 == 0

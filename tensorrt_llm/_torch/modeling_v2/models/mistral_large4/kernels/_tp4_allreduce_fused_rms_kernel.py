@@ -5153,7 +5153,7 @@ def compile_pure_for_rank(
     fake_signal_state = make_fake_compact_tensor(
         cutlass.Int32,
         (_SIGNAL_STATE_SIZE,),
-        assumed_align=_READY_FLAG_ALIGNMENT_BYTES,
+        assumed_align=_ALIGNMENT_BYTES,
     )
     peer_order = tuple(range(world_size))
     if pure_rotate_peer_order:
@@ -5351,7 +5351,7 @@ def compile_fused_for_rank(
     fake_signal_state = make_fake_compact_tensor(
         cutlass.Int32,
         (_SIGNAL_STATE_SIZE,),
-        assumed_align=_READY_FLAG_ALIGNMENT_BYTES,
+        assumed_align=_ALIGNMENT_BYTES,
     )
 
     if add_second_input:
@@ -5572,7 +5572,7 @@ def compile_fused_out_quant_for_rank(
     fake_signal_state = make_fake_compact_tensor(
         cutlass.Int32,
         (_SIGNAL_STATE_SIZE,),
-        assumed_align=_READY_FLAG_ALIGNMENT_BYTES,
+        assumed_align=_ALIGNMENT_BYTES,
     )
 
     peer_order = tuple(range(world_size))
@@ -5728,7 +5728,7 @@ def _compile_twoshot_common(
             )
         )
     fake_signal_state = make_fake_compact_tensor(
-        cutlass.Int32, (_SIGNAL_STATE_SIZE,), assumed_align=_READY_FLAG_ALIGNMENT_BYTES
+        cutlass.Int32, (_SIGNAL_STATE_SIZE,), assumed_align=_ALIGNMENT_BYTES
     )
     tail = (
         fake_buffers,

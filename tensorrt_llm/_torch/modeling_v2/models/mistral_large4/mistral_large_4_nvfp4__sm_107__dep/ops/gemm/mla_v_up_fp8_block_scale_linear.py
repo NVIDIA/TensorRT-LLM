@@ -151,6 +151,9 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
             f"lat must be 3-D bf16 with unit stride over the latent; got {lat.dtype}, "
             f"{tuple(lat.shape)}, strides {tuple(lat.stride())}"
         )
+        assert lat.shape[2] % 128 == 0, (
+            f"lat latent dimension {lat.shape[2]} must be a multiple of 128 for unmasked BLOCK_K loads"
+        )
         assert v_b_t.dtype == torch.bfloat16 and v_b_t.shape[:2] == lat.shape[1:], (
             f"v_b_t must be bf16 [heads, KV, V] matching lat; got {v_b_t.dtype}, "
             f"{tuple(v_b_t.shape)} against lat {tuple(lat.shape)}"

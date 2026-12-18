@@ -9,6 +9,7 @@ import math
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.gemm.ml4_ix_q_fused import (  # noqa: E501
     HEAD_DIM,
     HEADS,
@@ -70,7 +71,8 @@ def _make_inputs(m: int, seed: int, *, rope: bool = True, max_pos: int = 65536):
             dim=-1,
         ).contiguous()
     kw = torch.zeros((m, HEAD_DIM + HEADS), dtype=torch.bfloat16, device="cuda")
-    kw[:, HEAD_DIM:] = (x.float() @ wp.float().t()).to(torch.bfloat16)
+    with true_fp32_matmul():
+        kw[:, HEAD_DIM:] = (x.float() @ wp.float().t()).to(torch.bfloat16)
     return dict(
         x=x,
         ln_w=ln_w,

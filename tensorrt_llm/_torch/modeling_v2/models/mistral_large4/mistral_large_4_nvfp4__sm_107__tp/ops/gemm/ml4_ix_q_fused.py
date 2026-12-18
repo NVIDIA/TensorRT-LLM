@@ -484,7 +484,12 @@ def precompile(
     )
 
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper  # noqa: E402
+from tensorrt_llm._torch.modeling_v2.catalog._op import (  # noqa: E402
+    Arch,
+    Cell,
+    OpWrapper,
+    true_fp32_matmul,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E402, E501
     ssmax_indexer_q_side_fused as _ssmax_q_side,
 )
@@ -584,7 +589,11 @@ class Ml4IxQFused(OpWrapper):
         q = torch.reshape(_ml4_mx_gemv(qn, weight, weight_scale), [rows, HEADS, -1])
         if keys_ready is not None:
             keys_ready.wait()
-        wq = kw_w if kw_w is not None else (x.float() @ wp.float().t()).to(x.dtype)
+        if kw_w is not None:
+            wq = kw_w
+        else:
+            with true_fp32_matmul():
+                wq = (x.float() @ wp.float().t()).to(x.dtype)
         _ssmax_q_side(
             q,
             positions,
@@ -620,7 +629,11 @@ class Ml4IxQFused(OpWrapper):
     ) -> tuple["torch.Tensor", "torch.Tensor"]:
         qn = _layer_norm.reference(x, norm_weight, norm_bias, eps)
         q = _fp8_linear.reference(qn, weight, weight_scale).reshape(x.shape[0], HEADS, HEAD_DIM)
-        wq = (x.float() @ wp.float().t()).to(torch.bfloat16) if wp is not None else kw_w
+        if wp is not None:
+            with true_fp32_matmul():
+                wq = (x.float() @ wp.float().t()).to(torch.bfloat16)
+        else:
+            wq = kw_w
         assert wq is not None
         return _ssmax_q_side.reference(
             q,

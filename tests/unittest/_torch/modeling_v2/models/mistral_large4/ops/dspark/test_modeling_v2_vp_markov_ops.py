@@ -104,7 +104,7 @@ def test_local_sample_softcap_cells(cell, certifying) -> None:  # noqa: F811
             ZERO_WIDTH=ref_layout.zero_width,
             BLOCK_V=vp._LOCAL_BLOCK_V,
             num_warps=8,
-            enable_fp_fusion=False,
+            enable_fp_fusion=not bool(spec["softcap"]),
         )
         assert torch.equal(got, ref_layout.buffer)
 

@@ -1147,9 +1147,12 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
         block_size: int = 0,
         stride_factor: int = 0,
         layer_id: int = 0,
+        lat_out: torch.Tensor | None = None,
+        v_b_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """fp32 sparse MLA decode rounded once to bf16, projected by `v_b` (`[heads, 128, 512]`).
-        `compiled` is not read."""
+        `compiled`, `lat_out`, and `v_b_t` are not read."""
+        del compiled, lat_out, v_b_t
         res = _decode_latent_reference(
             q,
             kv_cache,

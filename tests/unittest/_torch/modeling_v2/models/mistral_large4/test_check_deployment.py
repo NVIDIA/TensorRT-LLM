@@ -1066,3 +1066,58 @@ def test_sm107_weight_manifests_tp_and_dep() -> None:
         assert d.draft_target_proj_k == (6144 * 3) // world
         assert d.draft_shard_markov_out is True
         assert d.draft_markov_out_vocab == 204800 // world
+
+
+def test_op_wrapper_contract_guards_and_signatures(monkeypatch) -> None:
+    """Verify OpWrapper bounds/signature contracts for decode top-k, V-up decode, and V-up linear."""
+    import inspect
+
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.gemm.mla_v_up_fp8_block_scale_linear import (  # noqa: E501
+        mla_v_up_fp8_block_scale_linear,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
+        cute_dsl_ds_mla_sparse_decode as mla_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
+        dsa_indexer_topk_decode as topk_mod,
+    )
+
+    # 1. DsaIndexerTopkDecode single-radix envelope: top_k == TOP_K, rows > 0, 4096 <= cols <= 65536.
+    built: list[int] = []
+    monkeypatch.setattr(
+        topk_mod,
+        "build_radix_topk_decode",
+        lambda dev, next_n=1: built.append(dev) or object(),
+    )
+    sel_wrong_k = topk_mod.build_decode_topk_selector(0, max_ctx_len=32768, top_k=1024)
+    assert sel_wrong_k.single_compiled is None and built == []
+    sel_ok = topk_mod.build_decode_topk_selector(0, max_ctx_len=32768, top_k=topk_mod.TOP_K)
+    assert sel_ok.single_compiled is not None and built == [0]
+
+    assert (
+        topk_mod._uses_single_radix(torch.empty((0, 8192), dtype=torch.float32), 1, sel_ok) is False
+    )
+    assert (
+        topk_mod._uses_single_radix(torch.empty((2, 2048), dtype=torch.float32), 1, sel_ok) is False
+    )
+    assert (
+        topk_mod._uses_single_radix(torch.empty((2, 65544), dtype=torch.float32), 1, sel_ok)
+        is False
+    )
+    sel_bad_k = topk_mod.CompiledDecodeTopkSelector(top_k=1024, single_compiled=object())
+    assert (
+        topk_mod._uses_single_radix(torch.empty((2, 8192), dtype=torch.float32), 1, sel_bad_k)
+        is False
+    )
+
+    # 2. CuteDslDsMlaSparseDecodeVUp.reference accepts lat_out and v_b_t kwargs like __call__.
+    ref_params = inspect.signature(mla_mod.cute_dsl_ds_mla_sparse_decode_vup.reference).parameters
+    assert "lat_out" in ref_params and "v_b_t" in ref_params
+
+    # 3. MlaVUpFp8BlockScaleLinear.is_valid rejects latent width not divisible by 128.
+    lat_bad = torch.empty((2, 4, 192), dtype=torch.bfloat16)
+    v_b_t_bad = torch.empty((4, 192, 128), dtype=torch.bfloat16)
+    weight = torch.empty((6144, 4 * 128), dtype=torch.float8_e4m3fn)
+    weight_scale = torch.empty((1,), dtype=torch.uint8)
+    with pytest.raises(AssertionError, match="multiple of 128"):
+        mla_v_up_fp8_block_scale_linear.is_valid(lat_bad, v_b_t_bad, weight, weight_scale)
