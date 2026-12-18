@@ -401,8 +401,7 @@ def _decode_inline_arrays(extra_params: dict | None, specs) -> None:
     if not extra_params:
         return
     for key, value in list(extra_params.items()):
-        spec = specs.get(key) if specs else None
-        if spec is None or "numpy.ndarray" not in getattr(spec, "type", ""):
+        if not _declares_array(specs.get(key) if specs else None):
             continue
         if isinstance(value, list):
             extra_params[key] = _numeric_array(value)
@@ -420,6 +419,42 @@ def _numeric_array(value: list) -> Any:
     except (TypeError, ValueError, OverflowError):  # ragged nesting, for one
         return value
     return array if array.dtype.kind in "iuf" else value
+
+
+def _declares_array(spec) -> bool:
+    """Whether an extra param's spec declares a numpy array."""
+    return spec is not None and "numpy.ndarray" in getattr(spec, "type", "")
+
+
+def loggable_params(params: VisualGenParams, specs) -> VisualGenParams:
+    """``params`` for a request's log line, with the extra params declared as arrays summarized.
+
+    Such params, an action policy's camera frames and robot state for one, are data the
+    client sent rather than settings: the log line gets each array's dtype and shape, not
+    its values. Returns ``params`` itself when nothing is summarized, and never changes it.
+    """
+    extra = params.extra_params
+    if not extra or not specs:
+        return params
+    summarized = {
+        key: _array_summary(value)
+        for key, value in extra.items()
+        if _declares_array(specs.get(key))
+    }
+    if not summarized:
+        return params
+    return params.model_copy(update={"extra_params": {**extra, **summarized}})
+
+
+def _array_summary(value: Any) -> Any:
+    """``value`` with each array or list in it replaced by its dtype and shape, or its length."""
+    if isinstance(value, Mapping):
+        return {name: _array_summary(item) for name, item in value.items()}
+    if hasattr(value, "shape") and hasattr(value, "dtype"):  # numpy arrays and torch tensors
+        return f"<{value.dtype} array {tuple(value.shape)}>"
+    if isinstance(value, (list, tuple)):
+        return f"<{type(value).__name__} of {len(value)} items>"
+    return value
 
 
 def _decode_base64_media(value: str) -> Optional[bytes]:

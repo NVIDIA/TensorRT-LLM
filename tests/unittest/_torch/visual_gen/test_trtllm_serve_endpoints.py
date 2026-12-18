@@ -646,6 +646,10 @@ def checkpoint_policy_video_client(tmp_path):
     os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
 
 
+# Distinct values per row and column, so a permuted or zeroed payload is caught.
+_ACTION_ROWS = torch.arange(21 * 13, dtype=torch.float32).reshape(1, 21, 13)
+
+
 def _action_policy_generator() -> MockVisualGen:
     """An action policy: a call returns action rows and no video.
 
@@ -666,19 +670,17 @@ def _action_policy_generator() -> MockVisualGen:
         predicted_video=True,
     )
     return MockVisualGen(
-        action_output=torch.zeros((1, 21, 13), dtype=torch.float32),
+        action_output=_ACTION_ROWS.clone(),
         extra_param_specs=action_observation_param_specs(spec),
         action_policy_spec=spec,
     )
 
 
 @pytest.fixture()
-def action_policy_client(tmp_path):
+def action_policy_client(tmp_path, monkeypatch):
     """Video client serving an action policy."""
-    os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
-    client = _create_server(_action_policy_generator())
-    yield client
-    os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    return _create_server(_action_policy_generator())
 
 
 @pytest.fixture()
@@ -5583,7 +5585,7 @@ class TestActionPolicyCalls:
 
         tensors = load_safetensors(resp.content)
         assert set(tensors) == {"action"}
-        assert tensors["action"].shape == (21, 13)
+        assert torch.equal(tensors["action"], _ACTION_ROWS[0])
         # The engine receives the JSON lists as numpy arrays.
         extra_params = action_policy_client.mock_gen.last_params.extra_params
         assert set(extra_params["images"]) == set(self.OBSERVATION["images"])
@@ -5609,7 +5611,23 @@ class TestActionPolicyCalls:
         assert content.status_code == 200
         from safetensors.torch import load as load_safetensors
 
-        assert load_safetensors(content.content)["action"].shape == (21, 13)
+        assert torch.equal(load_safetensors(content.content)["action"], _ACTION_ROWS[0])
+
+    def test_the_log_line_names_the_observation_shapes_not_its_values(self, action_policy_client):
+        observation = {**self.OBSERVATION, "state": [[0.123456] + [0.0] * 7]}
+        with patch("tensorrt_llm.serve.openai_video_routes.logger.info") as info:
+            resp = action_policy_client.post(
+                "/v1/videos/sync", json=self._body(extra_params=observation)
+            )
+        assert resp.status_code == 200, resp.text
+        [line] = [
+            str(call.args[0])
+            for call in info.call_args_list
+            if call.args and str(call.args[0]).startswith("Generating video")
+        ]
+        assert "<float64 array (1, 8)>" in line
+        assert "<int64 array (1, 4, 6, 3)>" in line
+        assert "0.123456" not in line
 
     def test_a_video_format_is_refused(self, action_policy_client):
         resp = action_policy_client.post("/v1/videos/sync", json=self._body(format="mp4"))

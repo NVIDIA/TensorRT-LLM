@@ -41,14 +41,14 @@ from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings,
     build_visual_gen_timing_headers,
 )
-from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
+from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE, loggable_params
 
 if TYPE_CHECKING:
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
     # whole visual_gen tree into every LLM serving process.
     from tensorrt_llm.visual_gen.output import VisualGenOutput
     from tensorrt_llm.visual_gen.params import VisualGenParams
-    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+    from tensorrt_llm.visual_gen.visual_gen import VisualGen, VisualGenResult
 
 
 def _video_content_type(suffix: str) -> str:
@@ -435,6 +435,9 @@ class _VideoRoutesMixin:
     ``self.create_error_response``.
     """
 
+    # Supplied by the concrete server; declared for type checkers.
+    generator: VisualGen
+
     async def openai_video_generation_sync(self, raw_request: Request) -> Response:
         """Synchronous video generation endpoint.
 
@@ -464,7 +467,9 @@ class _VideoRoutesMixin:
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
                 _check_request_x264(request, request_format, resolved_encoder_fmt)
                 logger.info(
-                    f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                    f"Generating video: {video_id} with params: "
+                    f"{loggable_params(params, self.generator.extra_param_specs)} "
+                    f"and prompt: {request.prompt}"
                 )
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
@@ -707,7 +712,9 @@ class _VideoRoutesMixin:
             )
             _check_request_x264(request, request_format, _preflight_encoder_format(request_format))
             logger.info(
-                f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                f"Generating video: {video_id} with params: "
+                f"{loggable_params(params, self.generator.extra_param_specs)} "
+                f"and prompt: {request.prompt}"
             )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
