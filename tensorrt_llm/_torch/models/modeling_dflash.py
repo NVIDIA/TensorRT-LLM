@@ -1614,6 +1614,16 @@ class DFlashForCausalLM(nn.Module):
             return
         lm_head = self.lm_head
         shape = (lm_head.num_embeddings, self.config.hidden_size)
+        # Keep a folded head that still fits. Captured CUDA graphs read its weight.
+        folded = self._folded_lm_head
+        if (
+            folded is not None
+            and tuple(folded.weight.shape) == shape
+            and folded.weight.device == lm_head.weight.device
+            and folded.use_custom_cublas_mm == lm_head.use_custom_cublas_mm
+            and folded.output_dtype == lm_head.output_dtype
+        ):
+            return
         with torch.device(lm_head.weight.device):
             folded = LMHead(
                 *shape,
