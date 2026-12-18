@@ -6402,6 +6402,7 @@ def create_py_executor_resources(
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
+            native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
                                if scheduler_config is not None else None),
             # Non-ADP disaggregated context servers probe prefix reuse directly.
