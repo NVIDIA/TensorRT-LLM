@@ -15,9 +15,10 @@
 # limitations under the License.
 
 # JIT kernel caches of CI stages, shared between their runs through a store by
-# tensorrt_llm/kernel_cache.py. slurm_install.sh calls kernel_cache_load, slurm_run.sh the other
-# functions. Nothing here runs unless the launch script sets TRTLLM_CI_KERNEL_CACHE_STORE (the
-# store, mounted in the container) together with TRTLLM_CI_KERNEL_CACHE_SCOPE (the stage).
+# tensorrt_llm/kernel_cache.py. slurm_install.sh calls kernel_cache_load, the last step of a
+# disaggregated run kernel_cache_store_node, and slurm_run.sh the other functions. Nothing here
+# runs unless the launch script sets TRTLLM_CI_KERNEL_CACHE_STORE (the store, mounted in the
+# container) together with TRTLLM_CI_KERNEL_CACHE_SCOPE (the stage).
 # TRTLLM_CI_KERNEL_CACHE_NAME names the run whose kernels the job adds; without it, the job only
 # loads, which a read-only store allows. L0_Test.groovy sets it in post-merge pipelines only. No
 # function here fails the job: a step that fails leaves the run cold, as it is without a store.
@@ -89,6 +90,11 @@ kernel_cache_init() {
     _kc_localid="${SLURM_LOCALID:-0}"
     _kc_nodeid="${SLURM_NODEID:-0}"
     _kc_nnodes="${SLURM_STEP_NUM_NODES:-${SLURM_JOB_NUM_NODES:-1}}"
+    if [ -n "${DISAGG_SERVING_TYPE:-}" ]; then
+        # The steps of a disaggregated run span some of the job's nodes; its install, which loads,
+        # spans all of them.
+        _kc_nnodes="${SLURM_JOB_NUM_NODES:-1}"
+    fi
     _kc_state_dir="$jobWorkspace/kernel_cache_job_${SLURM_JOB_ID:-local}"
     _kc_tasks_dir="$_kc_state_dir/tasks_step${SLURM_STEP_ID:-0}_node${_kc_nodeid}"
     if [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] && [ -z "${DISAGG_SERVING_TYPE:-}" ]; then
@@ -102,6 +108,20 @@ _kernel_cache_node_ended() {
     started=("$_kc_tasks_dir"/*.started)
     ended=("$_kc_tasks_dir"/*.ended)
     [ -e "${ended[0]}" ] && [ "${#ended[@]}" -ge "${#started[@]}" ]
+}
+
+# Adds the kernels of the kernel cache directory that the store lacks, as node $1 of the run, if
+# kernel_cache_load made the directory.
+_kernel_cache_store() {
+    local module
+    [ -f "$KERNEL_CACHE_DIR/$KERNEL_CACHE_MARKER" ] && module=$(_kernel_cache_module) || return 0
+    timeout 1500 python3 -I "$module" store \
+        --store "$TRTLLM_CI_KERNEL_CACHE_STORE" \
+        --dir "$KERNEL_CACHE_DIR" \
+        --name "$TRTLLM_CI_KERNEL_CACHE_NAME" \
+        --scope "${TRTLLM_CI_KERNEL_CACHE_SCOPE:-}" \
+        --node-index "$1" \
+        --commit "${gitlabCommit:-}" || true
 }
 
 # After the rank barrier, on every rank: let the tests use the kernel cache directory that
@@ -124,7 +144,8 @@ kernel_cache_export() {
 # written. The first task waits 15 minutes at most for both, and without them adds nothing. A
 # failed job adds nothing and quarantines nothing: a failure does not tell which kernels of the
 # store, if any, it came from.
-# The servers of a disaggregated run stop apart from the benchmark, so they store nothing.
+# The servers of a disaggregated run stop before its benchmark decides whether the run passed, so
+# its steps store nothing here: its last step does, with kernel_cache_store_node.
 kernel_cache_finish() {
     local exit_code="$1"
     [ -n "${_kc_state_dir:-}" ] && [ -z "${DISAGG_SERVING_TYPE:-}" ] || return 0
@@ -136,7 +157,7 @@ kernel_cache_finish() {
     : > "$_kc_tasks_dir/${_kc_localid}.ended" || true
     [ "${_kc_localid:-}" = "0" ] || return 0
 
-    local deadline=$((SECONDS + 900)) verdict="" start_ms module
+    local deadline=$((SECONDS + 900)) verdict="" start_ms
     while [ "$SECONDS" -lt "$deadline" ]; do
         verdict=$(cat "$_kc_state_dir/verdict" 2>/dev/null) || verdict=""
         if [ -n "$verdict" ] && { [ "$verdict" != "0" ] || _kernel_cache_node_ended; }; then
@@ -147,16 +168,21 @@ kernel_cache_finish() {
     start_ms=$(_kernel_cache_now_ms)
     if [ "$verdict" = "0" ] && ! _kernel_cache_node_ended; then
         echo "Not storing the kernels of node ${_kc_nodeid}: not every task of the node ended its tests"
-    elif [ "$verdict" = "0" ] && [ -f "$KERNEL_CACHE_DIR/$KERNEL_CACHE_MARKER" ] &&
-        module=$(_kernel_cache_module); then
-        timeout 1500 python3 -I "$module" store \
-            --store "$TRTLLM_CI_KERNEL_CACHE_STORE" \
-            --dir "$KERNEL_CACHE_DIR" \
-            --name "$TRTLLM_CI_KERNEL_CACHE_NAME" \
-            --scope "${TRTLLM_CI_KERNEL_CACHE_SCOPE:-}" \
-            --node-index "$_kc_nodeid" \
-            --commit "${gitlabCommit:-}" || true
+    elif [ "$verdict" = "0" ]; then
+        _kernel_cache_store "$_kc_nodeid"
     fi
     _kernel_cache_phase "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"kernel_cache_store\",\"start_ms\":${start_ms},\"end_ms\":$(_kernel_cache_now_ms),\"meta\":{\"verdict\":\"${verdict}\"}}"
     return 0
+}
+
+# The last step of a disaggregated run, which jenkins/scripts/perf/disaggregated/
+# slurm_launch_draft.sh starts on one task of each node once the benchmark passed and every server
+# has exited: in a named run, add the node's new kernels to the store.
+kernel_cache_store_node() {
+    [ -n "${TRTLLM_CI_KERNEL_CACHE_STORE:-}" ] && [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] &&
+        [ -n "${jobWorkspace:-}" ] || return 0
+    local start_ms
+    start_ms=$(_kernel_cache_now_ms)
+    _kernel_cache_store "${SLURM_NODEID:-0}"
+    _kernel_cache_phase "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"kernel_cache_store\",\"start_ms\":${start_ms},\"end_ms\":$(_kernel_cache_now_ms),\"meta\":{\"verdict\":\"0\"}}"
 }
