@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
 __all__ = [
+    "BoundaryPrefixTokenCache",
     "OffsetTokenizer",
     "PrefixTokenCache",
     "PrefixTokenCacheConfig",
@@ -778,6 +779,8 @@ class PrefixTokenCache:
         return tail_tokens > 2 * self._config.checkpoint_tokens
 
     def _divergent_match(self, eid: int, entry: _Entry, text: str) -> _Match | None:
+        if not entry.checkpoint_chars:
+            return None
         common = _common_prefix_len(entry.text, text)
         # The checkpoint after the split must start inside the common prefix.
         index = bisect.bisect_left(entry.checkpoint_chars, common) - 2
@@ -837,6 +840,34 @@ class PrefixTokenCache:
         bucket.pop(eid, None)
         if not bucket:
             del self._buckets[key]
+
+
+class BoundaryPrefixTokenCache(PrefixTokenCache):
+    """Cache only complete prefixes that end at an isolated added token.
+
+    The caller supplies the text through that token. The tokenizer extracts it
+    before normalization, so neither normalization nor merges can cross the cut.
+    Keep these entries separate from arbitrary splits and text-owner routing.
+    """
+
+    def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
+        match = self._lookup(text)
+        start = match.split_char if match else 0
+        ids = match.entry.ids.tolist() if match else []
+        if start < len(text):
+            tail = tokenizer(text[start:], add_special_tokens=False, return_offsets_mapping=False)
+            ids.extend(tail["input_ids"])
+        with self._lock:
+            if match is None:
+                self.misses += 1
+            else:
+                self.hits += 1
+                if start == len(text):
+                    return ids
+                self._remove(match.eid)
+            # No interior checkpoints. Only the complete prefix is reusable.
+            self._insert(text, ids, len(ids), len(text), array("i"), array("i"))
+        return ids
 
 
 def _common_prefix_len(a: str, b: str) -> int:

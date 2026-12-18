@@ -1,3 +1,6 @@
+<!-- Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Prefix-Tokenization Cache
 
 ## Overview
@@ -101,6 +104,18 @@ fails loudly rather than silently disabling a feature you turned on.
   prompts were routed to another frontend and how many were tokenized locally
   because routing failed (see below), and its occupancy, so a cache that is
   enabled but never hitting is visible in the server log.
+
+### Qwen-VL media requests
+
+The same switch enables prefix reuse for compatible Qwen2-VL, Qwen2.5-VL and Qwen3-VL processors.
+Hugging Face expands the media placeholders first. The processor can reuse the text before the first vision block.
+It splits at an isolated message or vision marker and tokenizes the remaining text on each request.
+The text before the vision block must meet the minimum character count.
+Unsupported tokenizers and custom text options, such as truncation, use the original tokenizer call.
+
+The media processor can use a different tokenizer from the text processor.
+Each frontend keeps a separate media cache and a copy of the checkpoint tokenizer for default calls.
+The size limits apply to each cache separately. Media requests always use the local cache, even with conversation routing enabled.
 
 ## Split encode
 

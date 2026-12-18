@@ -1587,26 +1587,32 @@ def _make_qwen_vl_embedding_processor(model: str, prompt_ids: List[int]):
     return processor, width
 
 
-def _make_qwen_media_processor(model):
+def _make_qwen_media_processor(model, tokenizer=None):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import (
         PreTrainedTokenizerFast,
         Qwen2_5_VLProcessor,
         Qwen2VLImageProcessor,
+        Qwen2VLProcessor,
         Qwen3VLProcessor,
         Qwen3VLVideoProcessor,
     )
     from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
 
-    image_token, video_token = "<|image_pad|>", "<|video_pad|>"
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
-        unk_token="[UNK]",
-        pad_token="[UNK]",
-        additional_special_tokens=[image_token, video_token, "<|vision_start|>", "<|vision_end|>"],
-    )
-    cls = Qwen3VLProcessor if model == "qwen3" else Qwen2_5_VLProcessor
+    if tokenizer is None:
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+            pad_token="[UNK]",
+            additional_special_tokens=[
+                "<|image_pad|>",
+                "<|video_pad|>",
+                "<|vision_start|>",
+                "<|vision_end|>",
+            ],
+        )
+    cls = {"qwen2": Qwen2VLProcessor, "qwen3": Qwen3VLProcessor}.get(model, Qwen2_5_VLProcessor)
     video_cls = Qwen3VLVideoProcessor if model == "qwen3" else Qwen2VLVideoProcessor
     hf = cls(
         image_processor=Qwen2VLImageProcessor(patch_size=16),
@@ -1620,6 +1626,109 @@ def _make_qwen_media_processor(model):
     processor.config.vision_start_token_id = tokenizer.convert_tokens_to_ids("<|vision_start|>")
     processor.config.vision_end_token_id = tokenizer.convert_tokens_to_ids("<|vision_end|>")
     return processor
+
+
+def _qwen_media_tokenizer():
+    from tokenizers import processors
+    from tokenizers.pre_tokenizers import ByteLevel
+    from transformers import Qwen2Tokenizer
+
+    tokenizer = Qwen2Tokenizer(
+        vocab={char: i for i, char in enumerate(sorted(ByteLevel.alphabet()))},
+        merges=[],
+        additional_special_tokens=[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+        ],
+    )
+    tokenizer.backend_tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)
+    return tokenizer
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3"])
+def test_qwen_media_prefix_cache(model, monkeypatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "1")
+    base = _make_qwen_media_processor(model, _qwen_media_tokenizer())
+    outer = copy.deepcopy(base.processor.tokenizer)
+    outer.add_tokens(["caller_only"])
+
+    def make(enabled):
+        hf = copy.deepcopy(base.processor)
+        with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=hf):
+            return type(base)("unused", base.config, outer, enable_tokenization_cache=enabled)
+
+    off, on = make(False), make(True)
+    assert type(off.processor.tokenizer) is type(outer)
+    assert off.get_prefix_token_cache() is None
+    cache = on.processor.tokenizer._cache
+    assert cache is not on.get_prefix_token_cache()[0]
+    media = {"image": [Image.new("RGB", (64, 64))]}
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    system = "caller_only " * 24
+    history = "<|im_start|>user\nOld<|im_start|>assistant\nOK<|im_start|>user\nPicture 1: "
+    prompt = system + history + frame + " tail"
+
+    def check(text, **options):
+        expected = off._preprocess(text, media, options)
+        actual = on._preprocess(text, media, options)
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+        return actual["input_ids"][0].tolist()
+
+    plain = {"prompt": prompt}
+    assert on(plain, SamplingParams()) == off(plain, SamplingParams())
+    check(frame)
+    assert cache.requests == 0
+    ids = check(prompt)
+    assert outer.convert_tokens_to_ids("caller_only") not in ids
+    check(prompt.replace("Old", "Edited"))
+    pads = ids.count(off.config.image_token_id)
+    assert pads > 1
+    assert check(prompt.replace("<|image_pad|>", "<|placeholder|>" * pads)) == ids
+    assert (cache.hits, cache.misses) == (2, 1)
+    assert check(prompt, truncation=True, max_length=len(ids) - 2) == ids[:-2]
+    assert cache.requests == 3
+    for processor in (off, on):
+        with pytest.raises(IndexError):
+            processor._preprocess(prompt + "<|image_pad|>", media, {})
+    request = {"prompt_token_ids": outer.encode(prompt), "multi_modal_data": media}
+    expected = off(request, SamplingParams())
+    actual = on(request, SamplingParams())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual[0] == ids and cache.hits == 3
+    # Change the prefix between the bucket key and the final 256-character probe.
+    check(prompt[:36] + "edit" + prompt[40:])
+    check(prompt)
+    assert cache.misses == 3
+    # NFC can compose a letter across more than a token overlap of combining marks.
+    tail = prompt + "A" + "\u0334" * 200
+    check(tail)
+    check(tail + "\u0301")
+    check(system + history + history + frame)
+    assert cache.hits == 6
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
+    from tokenizers import AddedToken
+    from tokenizers.processors import TemplateProcessing
+
+    overlap = _qwen_media_tokenizer()
+    overlap.add_tokens([AddedToken("<|im_start|>user", normalized=False)])
+    bos = _qwen_media_tokenizer()
+    bos.backend_tokenizer.post_processor = TemplateProcessing(
+        single="<|im_start|> $A",
+        special_tokens=[("<|im_start|>", bos.convert_tokens_to_ids("<|im_start|>"))],
+    )
+    for tokenizer in (overlap, bos):
+        hf = _make_qwen_media_processor("qwen3", tokenizer).processor
+        modeling_qwen2vl._QwenMediaTokenizer.install(hf)
+        assert hf.tokenizer is tokenizer
 
 
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):
