@@ -51,7 +51,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 from tensorrt_llm._torch.speculative.interface import should_use_separate_draft_kv_cache
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..common import deployment as _deployment
+from . import deployment as _deployment
 
 #: Coordinates per token in the QSA position plane (the mRoPE layout's three rows).
 QSA_POSITION_AXES = 3

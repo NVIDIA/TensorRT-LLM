@@ -301,6 +301,8 @@ def check_deployment(
     llm_args: TorchLlmArgs,
     layout: str,
     compute_capability: tuple[int, int],
+    *,
+    gpus: frozenset[tuple[int, int]] = frozenset({GPU}),
 ) -> None:
     """Raise `NoTarget` for a checkpoint field, GPU, layout or engine choice neither ModelCore
     runs.
@@ -309,10 +311,11 @@ def check_deployment(
     path (one-model MTP-Eagle or none); the ModelCore's own `check_deployment` adds the checks of
     its checkpoint format, so `auto` falls back to the built-in implementation instead of failing
     in the build."""
-    if tuple(compute_capability) != GPU:
+    if tuple(compute_capability) not in gpus:
         major, minor = compute_capability
+        served_gpus = ", ".join(f"sm_{m}{n}" for m, n in sorted(gpus))
         raise NoTarget(
-            f"sm_{major}{minor}: the Qwen4-35B-A3B ModelCores run on sm_{GPU[0]}{GPU[1]} only"
+            f"sm_{major}{minor}: this Qwen4-35B-A3B ModelCore runs on {served_gpus} only"
         )
     if layout not in LAYOUTS:
         raise NoTarget(
