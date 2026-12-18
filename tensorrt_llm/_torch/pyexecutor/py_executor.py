@@ -12607,6 +12607,14 @@ class PyExecutor:
         remaining = accepted_count + self._pending_drain_work(
             self.disagg.has_local_retiring_gen_receives,
             self._pending_standby_transfers, self._pending_standby_batches)
+        # Context retirement is normally counted by the transfer manager.
+        # Check residual ownership only once the ordinary counts reach zero.
+        if not remaining:
+            transceiver = getattr(self, "kv_cache_transceiver", None)
+            participant = getattr(transceiver, "sleep_participant", None)
+            remaining = int(self._has_pending_context_retirement()
+                            or (participant is not None
+                                and participant.has_pending_sleep_work()))
         if self.dist.world_size > 1:
             remaining = max(self.dist.allgather(remaining))
         if self.dist.rank == 0:

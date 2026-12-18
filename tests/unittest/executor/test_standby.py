@@ -195,7 +195,8 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
     engine.previous_batch = None
     transfers = {}
     engine.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: transfers)
-    engine.kv_cache_transceiver = Mock()
+    participant = SimpleNamespace(has_pending_sleep_work=Mock(return_value=False))
+    engine.kv_cache_transceiver = SimpleNamespace(sleep_participant=participant)
     engine.kv_connector_manager = None
     engine._disagg_coordinator = SimpleNamespace(
         has_local_retiring_gen_receives=False,
@@ -208,7 +209,7 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
     engine.shutdown_event = threading.Event()
     engine._standby_drain_condition = threading.Condition()
     engine.executor_request_queue = q
-    peer_counts = iter([2, 0, 0, 0, 0])
+    peer_counts = iter([2, 0, 0, 0, 0, 0])
     engine.dist.allgather.side_effect = lambda local: [local, next(peer_counts)]
     with ThreadPoolExecutor() as worker:
         vote = worker.submit(engine.wait_standby_drain, owner, 3)
@@ -236,6 +237,11 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
         poll = q.request_queue.get(timeout=2)
         remaining = owner.remaining
         transfers.clear()
+        participant.has_pending_sleep_work.return_value = True
+        engine._vote_standby_drain(poll.control_id, 0)
+        poll = q.request_queue.get(timeout=2)
+        assert owner.remaining == 1 and not vote.done()
+        participant.has_pending_sleep_work.return_value = False
         engine._vote_standby_drain(poll.control_id, 0)
         assert remaining == 1
         assert vote.result(timeout=2) is None
