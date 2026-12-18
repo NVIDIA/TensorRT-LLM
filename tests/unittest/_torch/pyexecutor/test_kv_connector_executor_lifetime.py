@@ -702,7 +702,7 @@ def test_a_victim_whose_saves_retired_goes_back_to_being_schedulable() -> None:
     executor._release_transfer.assert_not_called()
     assert executor.kv_cache_manager.released == [victim.py_request_id]
     assert not executor.kv_cache_manager.has_pending_preemption()
-    executor._free_request_resources.assert_called_once_with(victim)
+    executor._free_request_resources.assert_called_once_with(victim, for_recompute=True)
     victim.reset_for_recompute.assert_called_once()
     assert victim.py_num_connector_matched_tokens == 0
 

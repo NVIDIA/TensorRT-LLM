@@ -460,6 +460,16 @@ def _fill_stall_timeout_sec() -> float:
     return value
 
 
+# Track open PyExecutor instances so process-wide caches (e.g. MegaMoE) are
+# cleared on teardown only when no other open executor in the process remains.
+_LIVE_EXECUTORS: "weakref.WeakSet[PyExecutor]" = weakref.WeakSet()
+
+
+def has_live_py_executors() -> bool:
+    """Return whether this process has a PyExecutor that is not closed."""
+    return bool(_LIVE_EXECUTORS)
+
+
 # Environment variable to control which ranks print step logging.
 # Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
 # Default: "0" (only rank 0 prints, matching existing behavior).
@@ -1287,23 +1297,28 @@ class PyExecutor:
         self._resources_released = False
         self._kv_cache_managers_preserved = False
         self._closed = False
+        _LIVE_EXECUTORS.add(self)
         self._gen_preemption_settings = gen_preemption
-        self._initialize_execution(
-            PyExecutorResources(
-                resource_manager=resource_manager,
-                scheduler=scheduler,
-                kv_cache_transceiver=kv_cache_transceiver,
-                peft_cache_config=peft_cache_config,
-                virtual_memory_pools=virtual_memory_pools,
-                kv_connector_manager=kv_connector_manager,
-                dwdp_manager=dwdp_manager,
-                dense_dwdp_manager=dense_dwdp_manager,
-                max_seq_len=max_seq_len,
-                max_num_sequences=max_num_sequences,
-                waiting_queue_policy=waiting_queue_policy,
-            ))
-        if start_worker:
-            self.start_worker()
+        try:
+            self._initialize_execution(
+                PyExecutorResources(
+                    resource_manager=resource_manager,
+                    scheduler=scheduler,
+                    kv_cache_transceiver=kv_cache_transceiver,
+                    peft_cache_config=peft_cache_config,
+                    virtual_memory_pools=virtual_memory_pools,
+                    kv_connector_manager=kv_connector_manager,
+                    dwdp_manager=dwdp_manager,
+                    dense_dwdp_manager=dense_dwdp_manager,
+                    max_seq_len=max_seq_len,
+                    max_num_sequences=max_num_sequences,
+                    waiting_queue_policy=waiting_queue_policy,
+                ))
+            if start_worker:
+                self.start_worker()
+        except BaseException:
+            _LIVE_EXECUTORS.discard(self)
+            raise
 
     def _initialize_execution(self, resources: PyExecutorResources) -> None:
         """Initialize a stopped execution phase and warm its bound resources."""
@@ -3840,6 +3855,7 @@ class PyExecutor:
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
+        _LIVE_EXECUTORS.discard(self)
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
         del self.model_engine
@@ -4183,18 +4199,22 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release this executor stream's shared-FC12 runners, if any were built."""
+        """Release stream-scoped FC12 caches and process-wide MegaMoE scratch buffers."""
         shared_fc12 = sys.modules.get(
             "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
-        if shared_fc12 is None:
-            return
-
-        device = self.execution_stream.device
-        device_index = device.index if hasattr(device, "index") else int(device)
-        shared_fc12.release_shared_fc12_cache(
-            device_index,
-            stream_handle=int(self.execution_stream.cuda_stream),
-        )
+        if shared_fc12 is not None:
+            device = self.execution_stream.device
+            device_index = device.index if hasattr(device,
+                                                   "index") else int(device)
+            shared_fc12.release_shared_fc12_cache(
+                device_index,
+                stream_handle=int(self.execution_stream.cuda_stream),
+            )
+        if not has_live_py_executors():
+            shared_expert = sys.modules.get(
+                "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
+            if shared_expert is not None:
+                shared_expert.release_shared_activation_buffers()
 
     def can_enqueue_requests(self) -> bool:
         """
@@ -8378,7 +8398,7 @@ class PyExecutor:
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
-        self._free_request_resources(request)
+        self._free_request_resources(request, for_recompute=True)
         self._pause_recompute_request(request)
         return True
 
@@ -9018,7 +9038,8 @@ class PyExecutor:
                     self._pause_recompute_paused_requests(scheduled_batch)
                 else:
                     for request in scheduled_batch.paused_requests:
-                        self._free_request_resources(request)
+                        self._free_request_resources(request,
+                                                     for_recompute=True)
                     self._pause_requests(scheduled_batch.paused_requests)
 
                 finished_requests = []
@@ -10264,7 +10285,8 @@ class PyExecutor:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                 else:
                     for request in scheduled_batch.paused_requests:
-                        self._free_request_resources(request)
+                        self._free_request_resources(request,
+                                                     for_recompute=True)
 
                 gpu_forward_events_from_perf_pool = False
                 # Per-iteration scope labels for torch.profiler. The
@@ -15774,7 +15796,10 @@ class PyExecutor:
         return (self._can_release_allocation(request)
                 and not self._has_pending_response(request))
 
-    def _terminate_request(self, request: LlmRequest) -> None:
+    def _terminate_request(self,
+                           request: LlmRequest,
+                           *,
+                           for_recompute: bool = False) -> None:
         """Record terminal intent and release once all owners permit teardown.
 
         The coordinator retries retained receives, connector completion retries
@@ -15809,12 +15834,21 @@ class PyExecutor:
                 and not request.is_dummy_request
                 and not request.py_request_pp_termination_agreed):
             self._disagg_pp_termination_handler.terminate(request)
+        elif for_recompute:
+            self._do_terminate_request(request, for_recompute=True)
         else:
             self._do_terminate_request(request)
 
-    def _free_request_resources(self, request: LlmRequest) -> None:
+    def _free_request_resources(self,
+                                request: LlmRequest,
+                                *,
+                                for_recompute: bool = False) -> None:
         """Release execution resources without removing response routing."""
+        route_capture = getattr(getattr(self, "model_engine", None),
+                                "route_capture", None)
         if request.py_request_resources_released:
+            if not for_recompute and route_capture is not None:
+                route_capture.free(request.py_request_id)
             return
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
@@ -15844,9 +15878,17 @@ class PyExecutor:
                               "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
+        if route_capture is not None:
+            if for_recompute:
+                route_capture.prepare_recompute(request.py_request_id)
+            else:
+                route_capture.free(request.py_request_id)
         request.py_request_resources_released = True
 
-    def _do_terminate_request(self, request: LlmRequest) -> None:
+    def _do_terminate_request(self,
+                              request: LlmRequest,
+                              *,
+                              for_recompute: bool = False) -> None:
         if request.py_request_terminated:
             return
         if not self._can_release_request(request):
@@ -15854,10 +15896,16 @@ class PyExecutor:
                     and self._can_release_allocation(request)):
                 # PP peers release their allocations at consensus. Buffered
                 # responses retain routing until publication, but not KV slots.
-                self._free_request_resources(request)
+                if for_recompute:
+                    self._free_request_resources(request, for_recompute=True)
+                else:
+                    self._free_request_resources(request)
             self._terminate_request(request)
             return
-        self._free_request_resources(request)
+        if for_recompute:
+            self._free_request_resources(request, for_recompute=True)
+        else:
+            self._free_request_resources(request)
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
@@ -15941,7 +15989,7 @@ class PyExecutor:
                                 for active_request in self.active_requests)
                             and not request.is_finished)
         if should_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, for_recompute=True)
             self._pause_recompute_request(request)
         else:
             # Cancellation or failure made this request terminal while its
@@ -17058,12 +17106,17 @@ class PyExecutor:
         if error is self._event_loop_error:
             self._event_loop_error_delivered.set()
 
-    def _terminate_requests(
-            self, requests_to_terminate: Iterable[LlmRequest]) -> None:
+    def _terminate_requests(self,
+                            requests_to_terminate: Iterable[LlmRequest],
+                            *,
+                            for_recompute: bool = False) -> None:
         # todo: support work with self.inflight_req_ids.
         #       Currently, self.inflight_req_ids is not updated.
         for req in requests_to_terminate:
-            self._terminate_request(req)
+            if for_recompute:
+                self._terminate_request(req, for_recompute=True)
+            else:
+                self._terminate_request(req)
 
     def _pause_requests(self, requests_to_pause: Iterable[LlmRequest]) -> None:
         for req in requests_to_pause:
@@ -17086,7 +17139,7 @@ class PyExecutor:
                 self.inflight_req_ids.insert(request_id)
                 self._disagg_pp_termination_handler.terminate(req)
             else:
-                self._free_request_resources(req)
+                self._free_request_resources(req, for_recompute=True)
 
     def _pause_recompute_paused_requests(
             self, scheduled_batch: ScheduledRequests) -> None:
@@ -17228,8 +17281,10 @@ class PyExecutor:
         clear_routes_in_manager = (route_capture is not None and isinstance(
             self.kv_cache_manager, KVCacheManagerV2))
         if clear_routes_in_manager:
+            open_ids = list(getattr(self.kv_cache_manager, "kv_cache_map", ()))
             self.kv_cache_manager.reset_reuse_state(
-                on_cleared=route_capture.clear_shared)
+                on_cleared=lambda: route_capture.clear_shared(open_request_ids=
+                                                              open_ids))
         else:
             self.kv_cache_manager.reset_reuse_state()
         if self.enable_joint_kv_cache_reuse:
@@ -17409,7 +17464,7 @@ class PyExecutor:
         # the request's response routing (its Ray result wait queue) and release
         # its multimodal inputs, neither of which a continuing request can lose.
         for request in requests_to_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, for_recompute=True)
             self._pause_recompute_request(request)
 
         # free_resources() may register old-weight blocks for reuse. Clear the

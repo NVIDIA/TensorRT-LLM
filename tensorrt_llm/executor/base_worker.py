@@ -498,7 +498,11 @@ class BaseWorker(GenerationExecutor):
                                ", ".join(unsupported) + ".")
         from .._torch.models.modeling_utils import \
             prompt_embeds_unsupported_reason
-        model = self.engine.model_engine.model
+        model_engine = getattr(self.engine, "model_engine", None)
+        if model_engine is None:
+            raise RequestError(
+                "prompt_embeds requires a decoder-only generation model.")
+        model = model_engine.model
         reason = prompt_embeds_unsupported_reason(model)
         if reason is not None:
             raise RequestError(
