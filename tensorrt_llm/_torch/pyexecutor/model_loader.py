@@ -1203,11 +1203,13 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str],
         return False
     if lustre_only:
         files = filter_lustre_paths(files)
-        if not files:
-            return False
+    if not files:
+        return False
     start = time.monotonic()
     cached_before = page_cache_bytes()
     advised_bytes = release_file_page_cache(files)
+    if advised_bytes == 0:
+        return False
     cached_after = page_cache_bytes()
     release_seconds = time.monotonic() - start
     if advised_bytes >= _MIN_ADVISED_BYTES_TO_SETTLE:
@@ -1314,7 +1316,7 @@ def _release_checkpoint_page_cache(
                         logger.info(
                             f"{_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=auto skipped: "
                             f"lustre lru_max_age={max_age_ms} ms, but no Lustre-backed "
-                            f"checkpoint files were found in {checkpoint_dirs}."
+                            f"checkpoint files were advised in {checkpoint_dirs}."
                         )
                 else:
                     logger.info(

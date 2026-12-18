@@ -342,6 +342,58 @@ def test_is_lustre_path_prefers_later_overmount_entry(
     assert is_lustre_path(str(model_dir)) is True
 
 
+def test_is_lustre_path_drops_child_mount_shadowed_by_later_parent_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolved_tmp = tmp_path.resolve()
+    parent_dir = resolved_tmp / "data"
+    sibling_dir = resolved_tmp / "data2"
+    child_dir = parent_dir / "models"
+    ckpt_dir = child_dir / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    sibling_dir.mkdir(parents=True)
+
+    mounts = tmp_path / "mounts_shadowed"
+    mounts.write_text(
+        f"dev / ext4 rw 0 0\n"
+        f"lustre-src {child_dir} lustre rw 0 0\n"
+        f"/dev/nvme0n1 {sibling_dir} ext4 rw 0 0\n"
+    )
+    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+    assert is_lustre_path(str(ckpt_dir)) is True
+
+    mounts.write_text(
+        f"dev / ext4 rw 0 0\n"
+        f"lustre-src {child_dir} lustre rw 0 0\n"
+        f"/dev/nvme0n1 {sibling_dir} ext4 rw 0 0\n"
+        f"/dev/nvme0n2 {parent_dir} ext4 rw 0 0\n"
+    )
+    assert is_lustre_path(str(ckpt_dir)) is False
+
+    # A subsequent child mount on top of the parent overmount takes effect again.
+    mounts.write_text(
+        f"dev / ext4 rw 0 0\n"
+        f"lustre-src {child_dir} lustre rw 0 0\n"
+        f"/dev/nvme0n2 {parent_dir} ext4 rw 0 0\n"
+        f"lustre-src {child_dir} lustre rw 0 0\n"
+    )
+    assert is_lustre_path(str(ckpt_dir)) is True
+
+
+def test_is_lustre_path_preserves_non_ascii_whitespace_in_mount_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nbsp_root = tmp_path.resolve() / "lus\u00a0tre"
+    ckpt_dir = nbsp_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+
+    mounts = tmp_path / "mounts_nbsp"
+    mounts.write_text(f"dev / ext4 rw 0 0\nlustre-src {nbsp_root} lustre rw 0 0\n")
+    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+
+    assert is_lustre_path(str(ckpt_dir)) is True
+
+
 def test_is_lustre_path_handles_non_utf8_mount_entries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

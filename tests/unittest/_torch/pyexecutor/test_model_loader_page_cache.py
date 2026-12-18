@@ -503,6 +503,31 @@ def test_auto_mode_returns_none_when_drop_skips_on_os_error(
     assert calls == ["allgather", "barrier", "bcast"]
 
 
+def test_auto_mode_returns_none_when_no_file_bytes_are_advised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(model_loader, "mpi_world_size", lambda: 1)
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "model.safetensors").write_bytes(b"weights")
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    released["advised"] = 0
+    _page_cache(monkeypatch, 5 << 30, 5 << 30)
+    recorded: list[str] = []
+    comm = _FakeNodeComm(0, [], recorded)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
+    assert recorded == ["allgather", "barrier", "bcast"]
+    assert released["files"] == [str((ckpt_dir / "model.safetensors").resolve())]
+    assert not released["waited"]
+
+
 def test_release_normalizes_mixed_str_and_path_checkpoint_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
 ) -> None:

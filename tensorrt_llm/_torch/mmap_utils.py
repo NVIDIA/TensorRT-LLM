@@ -410,6 +410,12 @@ def _unescape_mount_field(field: str) -> str:
     )
 
 
+def _is_under_mount(path: str, mount_point: str) -> bool:
+    if mount_point == "/":
+        return path.startswith("/")
+    return path == mount_point or path.startswith(mount_point + "/")
+
+
 def _read_mounts() -> list[tuple[str, str]]:
     """Return ``(mount_point, fstype)`` entries in mount order from ``/proc/mounts``."""
     try:
@@ -422,12 +428,15 @@ def _read_mounts() -> list[tuple[str, str]]:
 
     mounts: list[tuple[str, str]] = []
     for line in mount_lines:
-        parts = line.split()
+        parts = line.rstrip("\n").split(" ")
         if len(parts) < 3:
             continue
         mount_point = _unescape_mount_field(parts[1])
         if mount_point != "/":
             mount_point = mount_point.rstrip("/")
+        # A later mount on the same path or an ancestor shadows earlier
+        # mounts underneath it in the Linux VFS mount tree.
+        mounts = [entry for entry in mounts if not _is_under_mount(entry[0], mount_point)]
         mounts.append((mount_point, parts[2]))
     return mounts
 
@@ -436,11 +445,7 @@ def _is_resolved_lustre_path(resolved: str, mounts: list[tuple[str, str]]) -> bo
     best_len = -1
     best_fstype = ""
     for mount_point, fstype in mounts:
-        if mount_point == "/":
-            matches = resolved.startswith("/")
-        else:
-            matches = resolved == mount_point or resolved.startswith(mount_point + "/")
-        if matches and len(mount_point) >= best_len:
+        if _is_under_mount(resolved, mount_point) and len(mount_point) >= best_len:
             best_len = len(mount_point)
             best_fstype = fstype
     return best_fstype == "lustre"
