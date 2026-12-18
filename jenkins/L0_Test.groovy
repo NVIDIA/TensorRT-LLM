@@ -8068,6 +8068,14 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_39_aarch64',
         ],
+        "PY314-UB2604": [
+            "GH200",
+            AARCH64_TRIPLE,
+            false,
+            UBUNTU_26_04_IMAGE,
+            true, // Extra PyTorch CUDA 13 install
+            'manylinux_2_43_aarch64',
+        ],
         "PY312-DLFW": [
             "GH200",
             AARCH64_TRIPLE,
