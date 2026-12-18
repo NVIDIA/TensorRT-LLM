@@ -34,8 +34,8 @@ FETCH_TRANSFER_FAILED=4
 
 # ARTIFACTORY_NETRC holds the token of the credential that publishes build artifacts to
 # artifactory.nvidia.com and pushes CI's container images, and package downloads are its only
-# readers, so it is deleted once every node has downloaded the main and optional C++ test
-# archives, before any rank starts the tests; on one node, before the package is extracted. The nodes of a multi-node step
+# readers, so it is deleted once every node has downloaded the main, optional C++ test, and
+# optional sanity wheel archives, before any rank starts the tests; on one node, before the package is extracted. The nodes of a multi-node step
 # share the one file in the job workspace: each marks its download finished beside it and goes on to
 # install the package, and the node that finds every node of this run of the step finished deletes
 # it. No later step of the job downloads the package again. A run that Slurm requeues after the
@@ -213,7 +213,9 @@ _install_sanity_environment() {
             retry_command --timeout 2700 bash -c "pip3 install --retries 10 ${SANITY_EXTRA_TORCH_ARGS}"
         fi
     fi
-    _sync_hf_cache
+    if [[ "${SANITY_MODE}" == "image" ]]; then
+        _sync_hf_cache
+    fi
     if [[ "${SANITY_MODE}" == "package" ]]; then
         retry_command 2 10 --timeout 1800 bash -c '
             set -euo pipefail

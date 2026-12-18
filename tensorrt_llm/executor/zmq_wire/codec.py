@@ -44,7 +44,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Collection
-from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Protocol, Sequence, TypeVar, cast
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -54,7 +54,18 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.logger import logger
 
+from .tensor_handles import (
+    _collect_external_tensor_handles,
+    decode_external_tensor_handle,
+    encode_external_tensor_handle,
+    is_external_tensor_handle,
+    is_local_tensor_handle,
+    release_external_tensor_handle,
+    request_tensor_handles,
+)
 from .transport import StrictProtoWireError, UnsupportedCallableError
+
+_TMessage = TypeVar("_TMessage", bound=ProtoMessage)
 
 _IS_LITTLE_ENDIAN = sys.byteorder == "little"
 
@@ -331,12 +342,21 @@ class _EncodeRollbackJournal:
                 store.remove_cuda_ipc(sid, keepalive, handle=h)
             elif hasattr(store, "untrack_cuda_ipc"):
                 store.untrack_cuda_ipc(sid, keepalive, handle=h)
-        for callback in reversed(self.on_rollback):
-            callback()
-        self.shm.clear()
-        self.blobs.clear()
-        self.cuda_ipc.clear()
-        self.on_rollback.clear()
+        first_exc: BaseException | None = None
+        try:
+            for callback in reversed(self.on_rollback):
+                try:
+                    callback()
+                except Exception as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        finally:
+            self.shm.clear()
+            self.blobs.clear()
+            self.cuda_ipc.clear()
+            self.on_rollback.clear()
+        if first_exc is not None:
+            raise first_exc
 
     def extend(self, other: _EncodeRollbackJournal) -> None:
         self.shm.extend(other.shm)
@@ -430,12 +450,21 @@ def unlink_untracked_shm(locations: Sequence[pb.common_pb2.ShmLocation]) -> None
 
 def shm_locations_in(message: ProtoMessage) -> list[pb.common_pb2.ShmLocation]:
     """Return every common_pb2.ShmLocation inside a protobuf message."""
-    found: list[pb.common_pb2.ShmLocation] = []
+    return list(_messages_in(message, pb.common_pb2.ShmLocation))
+
+
+def external_tensor_handles_in(
+    message: ProtoMessage,
+) -> Iterator[pb.common_pb2.ExternalTensorHandle]:
+    return _messages_in(message, pb.common_pb2.ExternalTensorHandle)
+
+
+def _messages_in(message: ProtoMessage, message_type: type[_TMessage]) -> Iterator[_TMessage]:
     stack: list[ProtoMessage] = [message]
     while stack:
         msg = stack.pop()
-        if isinstance(msg, pb.common_pb2.ShmLocation):
-            found.append(msg)
+        if isinstance(msg, message_type):
+            yield msg
             continue
         for field, value in msg.ListFields():
             if field.message_type is None:
@@ -447,7 +476,6 @@ def shm_locations_in(message: ProtoMessage) -> list[pb.common_pb2.ShmLocation]:
                     stack.extend(value)
             else:
                 stack.append(value)
-    return found
 
 
 def decode_tensor_ref(
@@ -1359,6 +1387,454 @@ def _encode_trace(headers: object) -> pb.request_pb2.TraceContext | None:
     return pb.request_pb2.TraceContext(traceparent=str(tp), tracestate=str(ts))
 
 
+_MM_ITEM_METADATA = "multimodal_encoder_item_metadata"
+_MM_EMBEDDINGS = "multimodal_embedding"
+_MAX_MODEL_INPUT_DEPTH = 24
+
+
+def _is_multimodal_tensor(value: object) -> bool:
+    if isinstance(value, (RawTensor, pb.common_pb2.TensorRef)):
+        return True
+    torch_tensor = getattr(sys.modules.get("torch"), "Tensor", ())
+    return isinstance(value, torch_tensor)
+
+
+def _materialize_local_tensor_handle(
+    value: object,
+    local_handles: dict[tuple[int, int], object] | None = None,
+) -> tuple[tuple[int, int], object]:
+    """Resolve a REBUILD_LOCAL handle (dict or protobuf) once per request with rollback."""
+    local_dict = decode_external_tensor_handle(encode_external_tensor_handle(value))
+    key = (int(local_dict["producer_pid"]), int(local_dict["local_token"]))
+    if local_handles is not None and key in local_handles:
+        return key, local_handles[key]
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+    token = key[1]
+    try:
+        tensor = SharedTensorContainer.from_dict(local_dict).get_local_view()
+    except RuntimeError as exc:
+        raise StrictProtoWireError(
+            f"Cannot resolve local tensor handle on serve_engine.v1 wire: {exc}"
+        ) from exc
+
+    def _restore_local(tok: int = token, t: object = tensor) -> None:
+        with _LocalTensorStore._lock:
+            if tok not in _LocalTensorStore._store:
+                _LocalTensorStore._store[tok] = t
+
+    _record_encode_rollback(_restore_local)
+    if local_handles is not None:
+        local_handles[key] = tensor
+    return key, tensor
+
+
+def _encode_model_input(
+    dst: pb.request_pb2.ModelInput,
+    value: object,
+    tensor_ref: Callable[[object], ProtoMessage],
+    *,
+    encode_handle: Callable[[object], pb.common_pb2.ExternalTensorHandle],
+    add_embedding: Callable[[object], int] | None = None,
+    local_handles: dict[tuple[int, int], object] | None = None,
+    depth: int = 0,
+) -> None:
+    if depth > _MAX_MODEL_INPUT_DEPTH:
+        raise TypeError("Multimodal model_input nesting is too deep")
+    if _is_multimodal_tensor(value) or is_external_tensor_handle(value):
+        if add_embedding is not None:
+            dst.embedding_index = add_embedding(value)
+        elif is_local_tensor_handle(value):
+            _, tensor = _materialize_local_tensor_handle(value, local_handles)
+            dst.tensor.CopyFrom(tensor_ref(tensor))
+        elif is_external_tensor_handle(value):
+            dst.external_tensor.CopyFrom(encode_handle(value))
+        else:
+            dst.tensor.CopyFrom(tensor_ref(value))
+    elif value is None:
+        dst.null_value.SetInParent()
+    elif isinstance(value, bool):
+        dst.bool_value = value
+    elif isinstance(value, int):
+        dst.i64_value = value
+    elif isinstance(value, float):
+        dst.f64_value = value
+    elif isinstance(value, str):
+        dst.string_value = value
+    elif isinstance(value, bytes):
+        dst.bytes_value = value
+    elif isinstance(value, Mapping):
+        dst.mapping.SetInParent()
+        # An embedding item dict can also contain model-specific metadata tensors.
+        item = "mm_embeddings" in value
+        for key, val in value.items():
+            if not isinstance(key, str):
+                raise TypeError(f"Unsupported model_input mapping key: {key!r}")
+            _encode_model_input(
+                dst.mapping.entries.add(path=key),
+                val,
+                tensor_ref,
+                encode_handle=encode_handle,
+                add_embedding=add_embedding if not item or key == "mm_embeddings" else None,
+                local_handles=local_handles,
+                depth=depth + 1,
+            )
+    elif isinstance(value, (list, tuple)):
+        if isinstance(value, list) and all(type(v) is int for v in value):
+            dst.i64_list.values.extend(value)
+        elif isinstance(value, list) and all(type(v) is float for v in value):
+            dst.f64_list.values.extend(value)
+        else:
+            dst.sequence.is_tuple = isinstance(value, tuple)
+            for v in value:
+                _encode_model_input(
+                    dst.sequence.values.add(),
+                    v,
+                    tensor_ref,
+                    encode_handle=encode_handle,
+                    add_embedding=add_embedding,
+                    local_handles=local_handles,
+                    depth=depth + 1,
+                )
+    else:
+        raise TypeError(f"Unsupported model_input value at {dst.path!r}: {type(value).__name__}")
+
+
+def _decode_model_input(
+    msg: pb.request_pb2.ModelInput,
+    tensor_ref: Callable[[ProtoMessage], object],
+    decode_handle: Callable[[pb.common_pb2.ExternalTensorHandle], object],
+    embeddings: Sequence[object] = (),
+    referenced_embeddings: Optional[set[int]] = None,
+) -> object:
+    kind = msg.WhichOneof("value")
+    if kind == "tensor":
+        return tensor_ref(msg.tensor)
+    if kind == "external_tensor":
+        return decode_handle(msg.external_tensor)
+    if kind == "embedding_index":
+        if msg.embedding_index >= len(embeddings):
+            raise ValueError("Multimodal embedding index is out of range")
+        if referenced_embeddings is not None:
+            referenced_embeddings.add(msg.embedding_index)
+        return embeddings[msg.embedding_index]
+    if kind == "sequence":
+        values = [
+            _decode_model_input(v, tensor_ref, decode_handle, embeddings, referenced_embeddings)
+            for v in msg.sequence.values
+        ]
+        return tuple(values) if msg.sequence.is_tuple else values
+    if kind == "mapping":
+        return _decode_model_input_mapping(
+            msg.mapping.entries, tensor_ref, decode_handle, embeddings, referenced_embeddings
+        )
+    if kind in ("i64_list", "f64_list"):
+        return list(getattr(msg, kind).values)
+    if kind == "null_value":
+        return None
+    if kind is None:
+        raise ValueError(f"Model input {msg.path!r} has no value")
+    return getattr(msg, kind)
+
+
+def _decode_model_input_mapping(
+    entries: Sequence[pb.request_pb2.ModelInput],
+    tensor_ref: Callable[[ProtoMessage], object],
+    decode_handle: Callable[[pb.common_pb2.ExternalTensorHandle], object],
+    embeddings: Sequence[object] = (),
+    referenced_embeddings: Optional[set[int]] = None,
+) -> dict[str, object]:
+    out = {}
+    for entry in entries:
+        if entry.path in out:
+            raise ValueError(f"Duplicate multimodal model_input path {entry.path!r}")
+        out[entry.path] = _decode_model_input(
+            entry, tensor_ref, decode_handle, embeddings, referenced_embeddings
+        )
+    return out
+
+
+def _encode_item_metadata(meta: object, dst: pb.request_pb2.MultimodalItemMetadata) -> None:
+    refs = getattr(meta, "item_refs", None)
+    if refs is None:
+        raise TypeError("Multimodal item metadata must supply item_refs")
+    dst.SetInParent()
+    for mod, idx in refs:
+        dst.item_refs.add(modality=mod, index=idx)
+    for field in ("encoder_token_lengths", "output_embedding_lengths"):
+        lengths = getattr(meta, field, None)
+        if lengths is not None:
+            getattr(dst, field).values.extend(lengths)
+    for mod, fields in (getattr(meta, "input_partitions", None) or {}).items():
+        if not fields:
+            dst.empty_partition_modalities.append(mod)
+        for name, part in fields.items():
+            pmsg = dst.partitions.add(modality=mod, field=name)
+            axis = part.item_axis
+            if axis is not None:
+                if axis < 0:
+                    pmsg.negative_item_axis = axis
+                else:
+                    pmsg.item_axis = axis
+            if part.item_lengths is not None:
+                pmsg.item_lengths.extend(part.item_lengths)
+                pmsg.has_item_lengths = not part.item_lengths
+
+
+def _set_embedding_item_metadata(msg: pb.request_pb2.MultimodalInput) -> None:
+    """Associate embedding tensors with prompt items when the layout is one-to-one."""
+    refs = msg.item_metadata.item_refs
+    if not msg.embedding_items or (refs and len(refs) != len(msg.embedding_items)):
+        return
+    indices = {(ref.modality, ref.index): i for i, ref in enumerate(refs)}
+    order = list(range(len(msg.embedding_items)))
+    if msg.embedding_structure.WhichOneof("value") == "mapping":
+        # Modality groups can be stored in a different order from prompt items.
+        groups = msg.embedding_structure.mapping.entries
+        if groups and all((group.path, 0) in indices for group in groups):
+            order = [
+                indices[ref.modality, ref.index]
+                for group in groups
+                for ref in sorted(refs, key=lambda ref: ref.index)
+                if ref.modality == group.path
+            ]
+    if len(order) != len(msg.embedding_items):
+        return
+    for emb, i in zip(msg.embedding_items, order):
+        if refs:
+            emb.modality = refs[i].modality
+        if len(msg.items) == len(msg.embedding_items):
+            emb.item_hash = msg.items[i].hash
+            emb.prompt_offset = msg.items[i].position
+            emb.token_length = msg.items[i].length
+
+
+def _encode_legacy_multimodal_inputs(
+    mm_data: Mapping,
+    msg: pb.request_pb2.MultimodalInput,
+    tensor_ref: Callable[[object], ProtoMessage],
+    encode_handle: Callable[[object], pb.common_pb2.ExternalTensorHandle],
+    *,
+    local_handles: dict[tuple[int, int], object] | None = None,
+) -> None:
+    # v1.2 peers cannot receive typed exports. Resolve CPU and local leases by
+    # value, leaving them restorable until the containing request has been sent.
+    if local_handles is None:
+        local_handles = {}
+
+    def _is_shared_tensor_dict(obj: object) -> bool:
+        return is_local_tensor_handle(obj) or (
+            isinstance(obj, Mapping)
+            and "method_key" in obj
+            and ("tensor_size" in obj and ("storage_handle" in obj or "local_token" in obj))
+        )
+
+    def _restore_cpu_handles(handles: list[tuple[dict[str, object], object]]) -> None:
+        if not handles:
+            return
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        failed_exc: Exception | None = None
+        for orig_dict, tensor in reversed(handles):
+            try:
+                rebuilt_dict = SharedTensorContainer.from_tensor(tensor).dump_to_dict()
+            except Exception as exc:
+                if failed_exc is None:
+                    failed_exc = exc
+                continue
+            orig_dict.clear()
+            orig_dict.update(rebuilt_dict)
+        handles.clear()
+        if failed_exc is not None:
+            err = StrictProtoWireError(
+                f"Failed to restore shared tensor handle on serve_engine.v1 rollback: {failed_exc}"
+            )
+            err._unrecoverable_export = True
+            raise err from failed_exc
+
+    restorable_cpu_handles: list[tuple[dict[str, object], object]] = []
+    resolved_handles: dict[int, object] = {}
+
+    def _resolve_shared_tensor_dict(obj: object) -> object:
+        if is_local_tensor_handle(obj):
+            _, tensor = _materialize_local_tensor_handle(obj, local_handles)
+            return tensor
+        obj_id = id(obj)
+        if obj_id in resolved_handles:
+            return resolved_handles[obj_id]
+        assert isinstance(obj, Mapping)
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+        from tensorrt_llm._torch.shared_tensor.shared_tensor import (
+            _SharedTensorRebuildMethodRegistry,
+        )
+
+        method_key = obj.get("method_key")
+        is_cpu = method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU and isinstance(
+            obj, dict
+        )
+        consumed_cpu = False
+        try:
+            container = SharedTensorContainer.from_dict(dict(obj))
+            if is_cpu:
+                # from_dict() has consumed the one-shot CPU handle; clear in place so error
+                # cleanup cannot double-release it if get_local_view() fails.
+                consumed_cpu = True
+                obj.clear()
+            tensor = container.get_local_view()
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            err = StrictProtoWireError(
+                f"Cannot resolve shared tensor handle on serve_engine.v1 wire: {exc}"
+            )
+            if consumed_cpu:
+                err._unrecoverable_export = True
+            raise err from exc
+        resolved_handles[obj_id] = tensor
+        if is_cpu:
+            restorable_cpu_handles.append((obj, tensor))
+        return tensor
+
+    def _validate_shared_tensor_dict(path: str, obj: object) -> None:
+        if is_local_tensor_handle(obj):
+            encode_external_tensor_handle(obj)
+            return
+        if not isinstance(obj, Mapping):
+            return
+        from tensorrt_llm._torch.shared_tensor.shared_tensor import (
+            _SharedTensorRebuildMethodRegistry,
+        )
+
+        # CUDA IPC handles exported by this process cannot be reopened via get_local_view() in
+        # the exporting process (cuIpcOpenEventHandle returns CUDA_ERROR_INVALID_CONTEXT). Reject
+        # REBUILD_CUDA up front during read-only pre-validation before any sibling REBUILD_CPU
+        # shared-memory handle in the same multimodal_data is consumed.
+        if obj.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+            raise StrictProtoWireError(
+                f"model_input {path!r} holds a REBUILD_CUDA SharedTensorContainer handle that "
+                "cannot be resolved in the exporting process on serve_engine.v1 wire"
+            )
+
+    def _validate_model_inputs(prefix: str, obj: object, depth: int = 0) -> None:
+        if depth > _MAX_MODEL_INPUT_DEPTH:
+            raise TypeError("Multimodal model_input nesting is too deep")
+        if isinstance(obj, Mapping):
+            if prefix and not obj:
+                raise TypeError(f"model_input {prefix!r} is an empty mapping")
+            for k, v in obj.items():
+                if k == "multimodal_encoder_item_metadata":
+                    continue
+                if (
+                    not isinstance(k, str)
+                    or "." in k
+                    or k == "__list__"
+                    or k.startswith("__str__:")
+                ):
+                    raise TypeError(f"model_input key {k!r} under {prefix!r} has no path form")
+                path = f"{prefix}.{k}" if prefix else str(k)
+                if _is_shared_tensor_dict(v):
+                    _validate_shared_tensor_dict(path, v)
+                    continue
+                if isinstance(v, Mapping):
+                    _validate_model_inputs(path, v, depth + 1)
+                else:
+                    _validate_model_input_value(path, v)
+
+    def _is_numpy_value(val: object) -> bool:
+        np_mod = sys.modules.get("numpy")
+        return np_mod is not None and isinstance(val, (np_mod.generic, np_mod.ndarray))
+
+    def _validate_model_input_value(path: str, val: object) -> None:
+        if val is None:
+            return  # Encode its presence so the v1.3 feature check can reject it.
+        if isinstance(val, tuple):
+            raise TypeError(
+                f"model_input {path!r} holds tuple, which would decode as list on serve_engine.v1 wire"
+            )
+        if _is_numpy_value(val):
+            raise TypeError(
+                f"model_input {path!r} holds numpy value ({type(val).__name__}), which cannot "
+                "round-trip losslessly on serve_engine.v1 wire"
+            )
+        if isinstance(val, (bool, int, float, str)):
+            return
+        if _is_shared_tensor_dict(val):
+            _validate_shared_tensor_dict(path, val)
+            return
+        if isinstance(val, (RawTensor, pb.common_pb2.TensorRef)) or hasattr(val, "shape"):
+            return
+        if isinstance(val, list):
+            if len(val) == 0:
+                return
+            if any(isinstance(x, tuple) or _is_numpy_value(x) for x in val):
+                raise TypeError(f"Unsupported model_input list element type at {path!r}: {val!r}")
+            if all(isinstance(x, int) and not isinstance(x, bool) for x in val):
+                return
+            if all(isinstance(x, float) for x in val):
+                return
+            if all(
+                isinstance(x, (RawTensor, pb.common_pb2.TensorRef, bool, int, float, str))
+                or hasattr(x, "shape")
+                or _is_shared_tensor_dict(x)
+                for x in val
+            ):
+                for idx_i, elem in enumerate(val):
+                    _validate_model_input_value(f"{path}.__list__.{idx_i}", elem)
+                return
+            raise TypeError(f"Unsupported model_input list at {path!r}: {val!r}")
+        raise TypeError(f"Unsupported model_input value at {path!r}: {type(val).__name__}")
+
+    def _flatten_model_inputs(prefix: str, obj: object) -> None:
+        # Paths join nested keys with '.', and the decoder rebuilds the nesting from them, so a
+        # structure the paths cannot express raises TypeError (auto mode then pickles).
+        if isinstance(obj, Mapping):
+            if prefix and not obj:
+                raise TypeError(f"model_input {prefix!r} is an empty mapping")
+            for k, v in obj.items():
+                if k == "multimodal_encoder_item_metadata":
+                    _encode_item_metadata(v, msg.item_metadata)
+                    continue
+                if (
+                    not isinstance(k, str)
+                    or "." in k
+                    or k == "__list__"
+                    or k.startswith("__str__:")
+                ):
+                    raise TypeError(f"model_input key {k!r} under {prefix!r} has no path form")
+                path = f"{prefix}.{k}" if prefix else str(k)
+                if id(v) in resolved_handles or _is_shared_tensor_dict(v):
+                    _append_model_input(path, _resolve_shared_tensor_dict(v))
+                elif isinstance(v, Mapping):
+                    _flatten_model_inputs(path, v)
+                else:
+                    _append_model_input(path, v)
+
+    def _append_model_input(path: str, value: object) -> None:
+        if id(value) in resolved_handles or _is_shared_tensor_dict(value):
+            value = _resolve_shared_tensor_dict(value)
+        if (
+            isinstance(value, list)
+            and value
+            and not (
+                all(type(item) is int for item in value)
+                or all(type(item) is float for item in value)
+            )
+        ):
+            for index, item in enumerate(value):
+                _append_model_input(f"{path}.__list__.{index}", item)
+        else:
+            _encode_model_input(
+                msg.model_inputs.add(path=path),
+                value,
+                tensor_ref,
+                encode_handle=encode_handle,
+                local_handles=local_handles,
+            )
+
+    _validate_model_inputs("", mm_data)
+    _record_encode_rollback(lambda: _restore_cpu_handles(restorable_cpu_handles))
+    _flatten_model_inputs("", mm_data)
+
+
 def _encode_multimodal(
     mm_params: object,
     *,
@@ -1367,6 +1843,10 @@ def _encode_multimodal(
     blob_store: Optional[_BlobStoreProtocol],
     session_id: int,
     handle: int,
+    legacy_multimodal: bool = False,
+    encode_handle: Callable[
+        [object], pb.common_pb2.ExternalTensorHandle
+    ] = encode_external_tensor_handle,
 ) -> pb.request_pb2.MultimodalInput | None:
     """Encode MultimodalInput (MEDIA or PREPROCESSED + CAP-20 extensions + large tensors)."""
     if mm_params is None:
@@ -1421,7 +1901,10 @@ def _encode_multimodal(
             elif data is not None:
                 raw_data = bytes(data)
                 if len(raw_data) > max_inline_bytes and blob_store is not None:
-                    loc = blob_store.put_blob(raw_data, session_id=session_id, handle=handle)
+                    loc = cast(
+                        pb.common_pb2.BlobLocation,
+                        blob_store.put_blob(raw_data, session_id=session_id, handle=handle),
+                    )
                     _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
                     mi.blob.CopyFrom(loc)
                 else:
@@ -1479,6 +1962,8 @@ def _encode_multimodal(
         positions = getattr(mm_input, "multimodal_positions", ()) or ()
         lengths = getattr(mm_input, "multimodal_lengths", ()) or ()
         uuids = getattr(mm_input, "multimodal_uuids", None)
+        if not legacy_multimodal:
+            msg.has_null_uuids = uuids is not None and all(uuid is None for uuid in uuids)
         offsets = getattr(mm_input, "multimodal_item_run_cu_offsets", None)
         run_pos = getattr(mm_input, "multimodal_run_positions", None) or ()
         run_len = getattr(mm_input, "multimodal_run_lengths", None) or ()
@@ -1505,324 +1990,162 @@ def _encode_multimodal(
                 item_msg.run_lengths.extend(int(x) for x in run_len[r0:r1])
             msg.items.append(item_msg)
 
-    # Precomputed embeddings
+    def tensor_ref(value: object) -> ProtoMessage:
+        return encode_tensor_ref(
+            value,
+            delivery_pref=delivery_pref,
+            max_inline_bytes=max_inline_bytes,
+            blob_store=blob_store,
+            session_id=session_id,
+            handle=handle,
+        )
+
+    embedding_indices: dict[object, int] = {}
+    local_handles: dict[tuple[int, int], object] = {}
+
+    def add_embedding(value: object) -> int:
+        if is_local_tensor_handle(value):
+            local_key, tensor = _materialize_local_tensor_handle(value, local_handles)
+            key: object = ("local", *local_key)
+            if key in embedding_indices:
+                return embedding_indices[key]
+            index = len(msg.embedding_items)
+            embedding_indices[key] = index
+            emb = msg.embedding_items.add()
+            emb.tensor.CopyFrom(tensor_ref(tensor))
+            return index
+        key = id(value)
+        if key in embedding_indices:
+            return embedding_indices[key]
+        index = len(msg.embedding_items)
+        embedding_indices[key] = index
+        emb = msg.embedding_items.add()
+        if is_external_tensor_handle(value):
+            emb.handle.CopyFrom(encode_handle(value))
+        else:
+            emb.tensor.CopyFrom(tensor_ref(value))
+        return index
+
+    def flatten_model_inputs(prefix: str, values: Mapping, depth: int = 0) -> None:
+        # Keep qualified paths for ordinary model inputs. New typed value branches
+        # describe tuples, nested sequence entries, nulls and empty mappings.
+        if depth > _MAX_MODEL_INPUT_DEPTH:
+            raise TypeError("Multimodal model_input nesting is too deep")
+        for key, value in values.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or "." in key
+                or key == "__list__"
+                or key.startswith("__str__:")
+            ):
+                raise TypeError(f"model_input key {key!r} under {prefix!r} has no path form")
+            if not prefix and key == _MM_ITEM_METADATA and value is not None:
+                _encode_item_metadata(value, msg.item_metadata)
+                continue
+            if not prefix and key == _MM_EMBEDDINGS and value is not None:
+                continue
+            path = f"{prefix}.{key}" if prefix else key
+            if isinstance(value, Mapping) and value and not is_external_tensor_handle(value):
+                flatten_model_inputs(path, value, depth + 1)
+            else:
+                _encode_model_input(
+                    msg.model_inputs.add(path=path),
+                    value,
+                    tensor_ref,
+                    encode_handle=encode_handle,
+                    local_handles=local_handles,
+                )
+
     embeddings = (
         mm_params.get("embeddings")
         if isinstance(mm_params, Mapping)
         else getattr(mm_params, "embeddings", None)
     )
-    if embeddings:
-        for idx, emb in enumerate(embeddings):
-            if isinstance(emb, tuple) and len(emb) == 2:
-                e_idx, e_tensor = emb
-            elif isinstance(emb, Mapping):
-                e_idx, e_tensor = int(emb["item_index"]), emb["tensor"]
-            else:
-                e_idx, e_tensor = idx, emb
-            msg.embeddings.append(
-                pb.request_pb2.PrecomputedEmbedding(
-                    item_index=int(e_idx),
-                    tensor=encode_tensor_ref(
-                        e_tensor,
-                        delivery_pref=delivery_pref,
-                        max_inline_bytes=max_inline_bytes,
-                        blob_store=blob_store,
-                        session_id=session_id,
-                        handle=handle,
-                    ),
-                )
-            )
-
-    # Model inputs & ItemMetadata
-    def _is_shared_tensor_dict(obj: object) -> bool:
-        if not isinstance(obj, Mapping) or "method_key" not in obj:
-            return False
-        return ("tensor_size" in obj and ("storage_handle" in obj or "local_token" in obj)) or (
-            "local_token" in obj and "producer_pid" in obj
+    # Older mapping-based callers supply indexed embedding pairs for field 7.
+    if (
+        isinstance(mm_params, Mapping)
+        and isinstance(embeddings, (list, tuple))
+        and embeddings
+        and all(
+            (isinstance(entry, tuple) and len(entry) == 2 and type(entry[0]) is int)
+            or (isinstance(entry, Mapping) and {"item_index", "tensor"} <= entry.keys())
+            for entry in embeddings
         )
-
-    restorable_local_handles: list[tuple[int, object]] = []
-
-    def _restore_local_handles(handles: list[tuple[int, object]]) -> None:
-        if not handles:
-            return
-        from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
-
-        with _LocalTensorStore._lock:
-            for token, tensor in reversed(handles):
-                if token not in _LocalTensorStore._store:
-                    _LocalTensorStore._store[token] = tensor
-        handles.clear()
-
-    def _restore_cpu_handles(handles: list[tuple[dict[str, object], object]]) -> None:
-        if not handles:
-            return
-        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-
-        for orig_dict, tensor in reversed(handles):
-            try:
-                rebuilt_dict = SharedTensorContainer.from_tensor(tensor).dump_to_dict()
-            except (RuntimeError, ValueError, TypeError, OSError):
-                continue
-            orig_dict.clear()
-            orig_dict.update(rebuilt_dict)
-        handles.clear()
-
-    restorable_cpu_handles: list[tuple[dict[str, object], object]] = []
-
-    def _resolve_shared_tensor_dict(obj: Mapping[str, object]) -> object:
-        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-        from tensorrt_llm._torch.shared_tensor.shared_tensor import (
-            _SharedTensorRebuildMethodRegistry,
-        )
-
-        method_key = obj.get("method_key")
-        is_local = (
-            method_key == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL and "local_token" in obj
-        )
-        is_cpu = method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU and isinstance(
-            obj, dict
-        )
-        try:
-            container = SharedTensorContainer.from_dict(dict(obj))
-            tensor = container.get_local_view()
-        except RuntimeError as exc:
-            raise StrictProtoWireError(
-                f"Cannot resolve shared tensor handle on serve_engine.v1 wire: {exc}"
-            ) from exc
-        if is_local:
-            restorable_local_handles.append((int(obj["local_token"]), tensor))
-        elif is_cpu:
-            restorable_cpu_handles.append((obj, tensor))
-        return tensor
-
-    def _validate_shared_tensor_dict(path: str, obj: Mapping[str, object]) -> None:
-        from tensorrt_llm._torch.shared_tensor.shared_tensor import (
-            _SharedTensorRebuildMethodRegistry,
-        )
-
-        # CUDA IPC handles exported by this process cannot be reopened via get_local_view() in
-        # the exporting process (cuIpcOpenEventHandle returns CUDA_ERROR_INVALID_CONTEXT). Reject
-        # REBUILD_CUDA up front during read-only pre-validation before any sibling REBUILD_CPU
-        # shared-memory handle in the same multimodal_data is consumed.
-        if obj.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
-            raise StrictProtoWireError(
-                f"model_input {path!r} holds a REBUILD_CUDA SharedTensorContainer handle that "
-                "cannot be resolved in the exporting process on serve_engine.v1 wire"
+    ):
+        for entry in embeddings:
+            index, tensor = (
+                (entry["item_index"], entry["tensor"]) if isinstance(entry, Mapping) else entry
             )
-
-    def _validate_model_inputs(prefix: str, obj: object) -> None:
-        if isinstance(obj, Mapping):
-            if prefix and not obj:
-                raise TypeError(f"model_input {prefix!r} is an empty mapping")
-            for k, v in obj.items():
-                if k == "multimodal_encoder_item_metadata":
-                    continue
-                if (
-                    not isinstance(k, str)
-                    or "." in k
-                    or k == "__list__"
-                    or k.startswith("__str__:")
-                ):
-                    raise TypeError(f"model_input key {k!r} under {prefix!r} has no path form")
-                path = f"{prefix}.{k}" if prefix else str(k)
-                if _is_shared_tensor_dict(v):
-                    _validate_shared_tensor_dict(path, v)
-                    continue
-                if isinstance(v, Mapping):
-                    _validate_model_inputs(path, v)
-                else:
-                    _validate_model_input_value(path, v)
-
-    def _is_numpy_value(val: object) -> bool:
-        np_mod = sys.modules.get("numpy")
-        return np_mod is not None and isinstance(val, (np_mod.generic, np_mod.ndarray))
-
-    def _validate_model_input_value(path: str, val: object) -> None:
-        if val is None:
-            raise TypeError(f"model_input {path!r} holds NoneType, which the contract cannot carry")
-        if isinstance(val, tuple):
-            raise TypeError(
-                f"model_input {path!r} holds tuple, which would decode as list on serve_engine.v1 wire"
+            msg.embeddings.add(item_index=index, tensor=tensor_ref(tensor))
+        embeddings = None
+    if mm_data is not None:
+        if not isinstance(mm_data, Mapping):
+            raise TypeError("Multimodal data must be a mapping")
+        if _MM_EMBEDDINGS in mm_data and mm_data[_MM_EMBEDDINGS] is not None:
+            embeddings = mm_data[_MM_EMBEDDINGS]
+        if legacy_multimodal:
+            _encode_legacy_multimodal_inputs(
+                mm_data, msg, tensor_ref, encode_handle, local_handles=local_handles
             )
-        if _is_numpy_value(val):
-            raise TypeError(
-                f"model_input {path!r} holds numpy value ({type(val).__name__}), which cannot "
-                "round-trip losslessly on serve_engine.v1 wire"
-            )
-        if isinstance(val, (bool, int, float, str)):
-            return
-        if _is_shared_tensor_dict(val):
-            _validate_shared_tensor_dict(path, val)
-            return
-        if isinstance(val, (RawTensor, pb.common_pb2.TensorRef)) or hasattr(val, "shape"):
-            return
-        if isinstance(val, list):
-            if len(val) == 0:
-                return
-            if any(isinstance(x, tuple) or _is_numpy_value(x) for x in val):
-                raise TypeError(f"Unsupported model_input list element type at {path!r}: {val!r}")
-            if all(isinstance(x, int) and not isinstance(x, bool) for x in val):
-                return
-            if all(isinstance(x, float) for x in val):
-                return
-            if all(
-                isinstance(x, (RawTensor, pb.common_pb2.TensorRef, bool, int, float, str))
-                or hasattr(x, "shape")
-                or _is_shared_tensor_dict(x)
-                for x in val
-            ):
-                for idx_i, elem in enumerate(val):
-                    _validate_model_input_value(f"{path}.__list__.{idx_i}", elem)
-                return
-            raise TypeError(f"Unsupported model_input list at {path!r}: {val!r}")
-        raise TypeError(f"Unsupported model_input value at {path!r}: {type(val).__name__}")
-
-    def _flatten_model_inputs(prefix: str, obj: object) -> None:
-        # Paths join nested keys with '.', and the decoder rebuilds the nesting from them, so a
-        # structure the paths cannot express raises TypeError (auto mode then pickles).
-        if isinstance(obj, Mapping):
-            if prefix and not obj:
-                raise TypeError(f"model_input {prefix!r} is an empty mapping")
-            for k, v in obj.items():
-                if k == "multimodal_encoder_item_metadata":
-                    _encode_item_metadata(v, msg.item_metadata)
-                    continue
-                if (
-                    not isinstance(k, str)
-                    or "." in k
-                    or k == "__list__"
-                    or k.startswith("__str__:")
-                ):
-                    raise TypeError(f"model_input key {k!r} under {prefix!r} has no path form")
-                path = f"{prefix}.{k}" if prefix else str(k)
-                if _is_shared_tensor_dict(v):
-                    _append_model_input(path, _resolve_shared_tensor_dict(v))
-                elif isinstance(v, Mapping):
-                    _flatten_model_inputs(path, v)
-                else:
-                    _append_model_input(path, v)
-
-    def _append_model_input(path: str, val: object) -> None:
-        if val is None:
-            raise TypeError(f"model_input {path!r} holds NoneType, which the contract cannot carry")
-        if isinstance(val, tuple):
-            raise TypeError(
-                f"model_input {path!r} holds tuple, which would decode as list on serve_engine.v1 wire"
-            )
-        if _is_numpy_value(val):
-            raise TypeError(
-                f"model_input {path!r} holds numpy value ({type(val).__name__}), which cannot "
-                "round-trip losslessly on serve_engine.v1 wire"
-            )
-        if isinstance(val, bool):
-            msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, bool_value=val))
-            return
-        if isinstance(val, int):
-            msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, i64_value=int(val)))
-            return
-        if isinstance(val, float):
-            msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, f64_value=float(val)))
-            return
-        if isinstance(val, str):
-            msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, string_value=val))
-            return
-        if _is_shared_tensor_dict(val):
-            val = _resolve_shared_tensor_dict(val)
-        if isinstance(val, (RawTensor, pb.common_pb2.TensorRef)) or hasattr(val, "shape"):
-            ref = encode_tensor_ref(
-                val,
-                delivery_pref=delivery_pref,
-                max_inline_bytes=max_inline_bytes,
-                blob_store=blob_store,
-                session_id=session_id,
-                handle=handle,
-            )
-            msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, tensor=ref))
-        elif isinstance(val, list):
-            if len(val) == 0:
-                msg.model_inputs.append(
-                    pb.request_pb2.ModelInput(path=path, i64_list=pb.common_pb2.I64List(values=[]))
-                )
-            elif any(isinstance(x, tuple) or _is_numpy_value(x) for x in val):
-                raise TypeError(f"Unsupported model_input list element type at {path!r}: {val!r}")
-            elif all(isinstance(x, int) and not isinstance(x, bool) for x in val):
-                msg.model_inputs.append(
-                    pb.request_pb2.ModelInput(
-                        path=path, i64_list=pb.common_pb2.I64List(values=[int(x) for x in val])
-                    )
-                )
-            elif all(isinstance(x, float) for x in val):
-                msg.model_inputs.append(
-                    pb.request_pb2.ModelInput(
-                        path=path, f64_list=pb.common_pb2.F64List(values=[float(x) for x in val])
-                    )
-                )
-            elif all(
-                isinstance(x, (RawTensor, pb.common_pb2.TensorRef, bool, int, float, str))
-                or hasattr(x, "shape")
-                or _is_shared_tensor_dict(x)
-                for x in val
-            ):
-                for idx_i, elem in enumerate(val):
-                    _append_model_input(f"{path}.__list__.{idx_i}", elem)
-            else:
-                raise TypeError(f"Unsupported model_input list at {path!r}: {val!r}")
+            if _MM_EMBEDDINGS in mm_data and embeddings is mm_data[_MM_EMBEDDINGS]:
+                embeddings = None
         else:
-            raise TypeError(f"Unsupported model_input value at {path!r}: {type(val).__name__}")
+            flatten_model_inputs("", mm_data)
 
-    def _encode_item_metadata(meta: object, dst: pb.request_pb2.MultimodalItemMetadata) -> None:
-        if meta is None:
-            return
-        for mod, idx in getattr(meta, "item_refs", ()):
-            dst.item_refs.append(
-                pb.request_pb2.MultimodalItemRef(modality=str(mod), index=int(idx))
-            )
-        enc_lens = getattr(meta, "encoder_token_lengths", None)
-        if enc_lens is not None:
-            dst.encoder_token_lengths.values.extend(int(x) for x in enc_lens)
-        out_lens = getattr(meta, "output_embedding_lengths", None)
-        if out_lens is not None:
-            dst.output_embedding_lengths.values.extend(int(x) for x in out_lens)
-        partitions = getattr(meta, "input_partitions", None) or {}
-        for mod, fields_map in partitions.items():
-            for fname, part in fields_map.items():
-                pmsg = pb.request_pb2.MultimodalPartition(modality=str(mod), field=str(fname))
-                iax = getattr(part, "item_axis", None)
-                if iax is not None:
-                    pmsg.item_axis = int(iax)
-                ilens = getattr(part, "item_lengths", None)
-                if ilens is not None:
-                    pmsg.item_lengths.extend(int(x) for x in ilens)
-                dst.partitions.append(pmsg)
-
-    if mm_data:
-        _validate_model_inputs("", mm_data)
-
-    try:
-        if mm_data:
-            _flatten_model_inputs("", mm_data)
-
-        explicit_meta = (
-            mm_params.get("item_metadata")
-            if isinstance(mm_params, Mapping)
-            else getattr(mm_params, "item_metadata", None)
+    explicit_meta = (
+        mm_params.get("item_metadata")
+        if isinstance(mm_params, Mapping)
+        else getattr(mm_params, "item_metadata", None)
+    )
+    if explicit_meta is not None and not msg.HasField("item_metadata"):
+        _encode_item_metadata(explicit_meta, msg.item_metadata)
+    if embeddings is not None:
+        if msg.embeddings:
+            raise TypeError("Multiple representations of multimodal embeddings")
+        msg.mode = pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS
+        _encode_model_input(
+            msg.embedding_structure,
+            embeddings,
+            tensor_ref,
+            encode_handle=encode_handle,
+            add_embedding=add_embedding,
+            local_handles=local_handles,
         )
-        if explicit_meta is not None and not msg.item_metadata.item_refs:
-            _encode_item_metadata(explicit_meta, msg.item_metadata)
-    except BaseException:
-        _restore_local_handles(restorable_local_handles)
-        _restore_cpu_handles(restorable_cpu_handles)
-        raise
+        _set_embedding_item_metadata(msg)
 
-    if restorable_local_handles:
-        captured_handles = list(restorable_local_handles)
-        _record_encode_rollback(lambda handles=captured_handles: _restore_local_handles(handles))
-    if restorable_cpu_handles:
-        captured_cpu_handles = list(restorable_cpu_handles)
-        _record_encode_rollback(lambda handles=captured_cpu_handles: _restore_cpu_handles(handles))
+    runtime = (
+        mm_params.get("multimodal_runtime")
+        if isinstance(mm_params, Mapping)
+        else getattr(mm_params, "multimodal_runtime", None)
+    )
+    if runtime is not None:
+        msg.runtime.past_seen_token_num = runtime.past_seen_token_num
+        msg.runtime.chunk_end_pos = runtime.chunk_end_pos
+        msg.runtime.embed_mask_cumsum.CopyFrom(tensor_ref(runtime.embed_mask_cumsum))
+    input_offset = (
+        mm_params.get("input_ids_start_offset")
+        if isinstance(mm_params, Mapping)
+        else getattr(mm_params, "input_ids_start_offset", None)
+    )
+    if input_offset:
+        msg.input_ids_start_offset = input_offset
 
     return msg
+
+
+def multimodal_requires_v1_3(mm: pb.request_pb2.MultimodalInput) -> bool:
+    """Whether a peer before v1.3 would drop any multimodal request data."""
+    return (
+        mm.mode == pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS
+        or any(field.number >= 9 for field, _ in mm.ListFields())
+        or any(any(field.number >= 9 for field, _ in mi.ListFields()) for mi in mm.model_inputs)
+        or bool(mm.item_metadata.empty_partition_modalities)
+        or any(
+            p.has_item_lengths or p.HasField("negative_item_axis")
+            for p in mm.item_metadata.partitions
+        )
+    )
 
 
 def uncarried_field_reason(req: object) -> Optional[str]:
@@ -1835,11 +2158,6 @@ def uncarried_field_reason(req: object) -> Optional[str]:
         return "its prompt_embeds has no serve_engine.v1 field"
     mm_params = getattr(req, "multimodal_params", None)
     if mm_params is not None and not isinstance(mm_params, Mapping):
-        if getattr(mm_params, "embeddings", None):
-            return (
-                "its multimodal_params.embeddings cannot be reconstructed into native "
-                "MultimodalParams on the worker"
-            )
         if getattr(mm_params, "media", None):
             return (
                 "its multimodal_params.media cannot be reconstructed into native "
@@ -1867,6 +2185,7 @@ def encode_generation_requests(
     ),
     max_inline_bytes: int = 256 * 1024,
     strict: bool = True,
+    legacy_multimodal: bool = False,
 ) -> pb.session_pb2.ClientMessage:
     """Encode GenerationRequest objects into session_pb2.ClientMessage(submit_batch=...).
 
@@ -1898,19 +2217,22 @@ def encode_generation_requests(
             delivery_pref=delivery_pref,
             max_inline_bytes=max_inline_bytes,
             strict=strict,
+            legacy_multimodal=legacy_multimodal,
         )
         encoded = True
     finally:
-        if not encoded:
-            unlink_untracked_shm(written_shm)
-            written_shm = []
-            rollback_journal.rollback()
-        _UNTRACKED_SHM.locations = outer_shm
-        if outer_shm is not None:
-            outer_shm.extend(written_shm)
-        _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
-        if encoded and outer_journal is not None:
-            outer_journal.extend(rollback_journal)
+        try:
+            if not encoded:
+                unlink_untracked_shm(written_shm)
+                written_shm = []
+                rollback_journal.rollback()
+        finally:
+            _UNTRACKED_SHM.locations = outer_shm
+            if outer_shm is not None:
+                outer_shm.extend(written_shm)
+            _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
+            if encoded and outer_journal is not None:
+                outer_journal.extend(rollback_journal)
     return cmsg
 
 
@@ -1924,6 +2246,7 @@ def _encode_requests_into(
     delivery_pref: Sequence[int],
     max_inline_bytes: int,
     strict: bool,
+    legacy_multimodal: bool,
 ) -> None:
     from . import disagg_codec
 
@@ -2041,17 +2364,68 @@ def _encode_requests_into(
         if trace_msg is not None:
             pb_req.trace.CopyFrom(trace_msg)
 
-        # Multimodal
+        # Same-process dictionaries can appear in both processor inputs and the E/P handoff.
+        encoded_handles: dict[int, pb.common_pb2.ExternalTensorHandle] = {}
+        mm_params = getattr(req, "multimodal_params", None)
+        pre_encoded_handles: list[object] = list(request_tensor_handles(req))
+        if isinstance(mm_params, pb.request_pb2.MultimodalInput):
+            pre_encoded_handles.extend(external_tensor_handles_in(mm_params))
+        elif mm_params is not None and not isinstance(mm_params, Mapping):
+            pre_encoded_handles.extend(
+                _collect_external_tensor_handles(getattr(mm_params, "embeddings", None))
+            )
+        used_indices: set[int] = {
+            int(existing.request_export_index)
+            for existing in pre_encoded_handles
+            if isinstance(existing, pb.common_pb2.ExternalTensorHandle)
+            and existing.HasField("request_export_index")
+        }
+        next_index = 0
+
+        def encode_handle(value: object) -> pb.common_pb2.ExternalTensorHandle:
+            nonlocal next_index
+            if isinstance(value, pb.common_pb2.ExternalTensorHandle) and value.HasField(
+                "request_export_index"
+            ):
+                descriptor = encode_external_tensor_handle(value)
+                used_indices.add(int(descriptor.request_export_index))
+                return descriptor
+            key = id(value)
+            if key not in encoded_handles:
+                descriptor = encode_external_tensor_handle(value)
+                if descriptor is value:
+                    copied = pb.common_pb2.ExternalTensorHandle()
+                    copied.CopyFrom(descriptor)
+                    descriptor = copied
+                while next_index in used_indices:
+                    next_index += 1
+                descriptor.request_export_index = next_index
+                used_indices.add(next_index)
+                next_index += 1
+                encoded_handles[key] = descriptor
+            return encoded_handles[key]
+
         mm_msg = _encode_multimodal(
-            getattr(req, "multimodal_params", None),
+            mm_params,
             delivery_pref=delivery_pref,
             max_inline_bytes=max_inline_bytes,
             blob_store=blob_store,
             session_id=session_id,
             handle=handle,
+            legacy_multimodal=legacy_multimodal,
+            encode_handle=encode_handle,
         )
         if mm_msg is not None:
             pb_req.mm.CopyFrom(mm_msg)
+        if dp is not None:
+            handoff = (
+                disagg_msg.handoff
+                if legacy_multimodal and disagg_msg is not None and disagg_msg.HasField("handoff")
+                else None
+            )
+            disagg_codec.encode_request_multimodal(
+                dp, pb_req.mm, legacy_handoff=handoff, encode_handle=encode_handle
+            )
 
 
 # ============================================================================
@@ -2150,11 +2524,34 @@ def _decode_multimodal(
     session_id: int,
     unlink_shm: bool,
     prefer_torch: bool,
+    decode_handle: Callable[[pb.common_pb2.ExternalTensorHandle], object],
 ) -> Optional[dict[str, object]]:
     if msg.mode == pb.request_pb2.MULTIMODAL_MODE_NONE:
+        if (
+            msg.media
+            or msg.HasField("io_options")
+            or msg.HasField("processor_options")
+            or msg.items
+            or msg.model_inputs
+            or msg.embeddings
+            or msg.HasField("item_metadata")
+            or msg.has_null_uuids
+            or msg.embedding_items
+            or msg.HasField("embedding_structure")
+            or msg.HasField("runtime")
+            or msg.HasField("input_ids_start_offset")
+        ):
+            raise ValueError("MULTIMODAL_MODE_NONE cannot carry multimodal payload fields")
         return None
+    mode_name = {
+        pb.request_pb2.MULTIMODAL_MODE_MEDIA: "media",
+        pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED: "preprocessed",
+        pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS: "embeddings",
+    }.get(msg.mode)
+    if mode_name is None:
+        raise ValueError(f"Unsupported multimodal mode: {msg.mode}")
     res: dict[str, object] = {
-        "mode": "media" if msg.mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA else "preprocessed",
+        "mode": mode_name,
         "io_options": wc.typed_extension_to_dict(msg.io_options)
         if msg.HasField("io_options")
         else {},
@@ -2165,6 +2562,8 @@ def _decode_multimodal(
         ),
     }
     if msg.mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA:
+        if msg.embeddings or msg.embedding_items or msg.HasField("embedding_structure"):
+            raise ValueError("MULTIMODAL_MODE_MEDIA cannot carry multimodal embeddings")
         media_list = []
         for item in msg.media:
             src_kind = item.WhichOneof("source")
@@ -2190,7 +2589,15 @@ def _decode_multimodal(
         res["media"] = media_list
         return res
 
-    # PREPROCESSED
+    def tensor_ref(ref: ProtoMessage) -> object:
+        return decode_tensor_ref(
+            ref,
+            blob_store=blob_store,
+            session_id=session_id,
+            unlink_shm=unlink_shm,
+            prefer_torch=prefer_torch,
+        )
+
     res["items"] = [
         {
             "hash": bytes(it.hash),
@@ -2205,49 +2612,86 @@ def _decode_multimodal(
         }
         for it in msg.items
     ]
-    model_inputs: dict[str, object] = {}
-    for mi in msg.model_inputs:
-        vkind = mi.WhichOneof("value")
-        if vkind == "tensor":
-            model_inputs[mi.path] = decode_tensor_ref(
-                mi.tensor,
-                blob_store=blob_store,
-                session_id=session_id,
-                unlink_shm=unlink_shm,
-                prefer_torch=prefer_torch,
+    res["has_null_uuids"] = msg.has_null_uuids
+    res["model_inputs"] = _decode_model_input_mapping(msg.model_inputs, tensor_ref, decode_handle)
+    has_v13_embeddings = bool(msg.embedding_items or msg.HasField("embedding_structure"))
+    if msg.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED and has_v13_embeddings:
+        raise ValueError(
+            "MULTIMODAL_MODE_PREPROCESSED cannot carry embedding_items or embedding_structure"
+        )
+    if msg.mode == pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS and (
+        not (msg.embeddings or has_v13_embeddings)
+        or (
+            msg.HasField("embedding_structure")
+            and msg.embedding_structure.WhichOneof("value") == "null_value"
+        )
+    ):
+        raise ValueError("MULTIMODAL_MODE_EMBEDDINGS requires an embeddings payload")
+    if msg.embeddings and has_v13_embeddings:
+        raise ValueError("Multiple representations of multimodal embeddings")
+    if msg.embeddings:
+        ordered = sorted(msg.embeddings, key=lambda emb: emb.item_index)
+        if len({emb.item_index for emb in ordered}) != len(ordered):
+            raise ValueError("Duplicate legacy multimodal embedding index")
+        res["legacy_embeddings"] = True
+        res["embeddings"] = [
+            {"item_index": emb.item_index, "tensor": tensor_ref(emb.tensor)} for emb in ordered
+        ]
+    elif msg.embedding_items or msg.HasField("embedding_structure"):
+        embeddings = []
+        for emb in msg.embedding_items:
+            payload = emb.WhichOneof("payload")
+            if payload == "tensor":
+                embeddings.append(tensor_ref(emb.tensor))
+            elif payload == "handle":
+                embeddings.append(decode_handle(emb.handle))
+            else:
+                raise ValueError("Multimodal embedding item has no tensor or handle")
+        if msg.HasField("embedding_structure"):
+            referenced_embeddings: set[int] = set()
+            res["embeddings"] = _decode_model_input(
+                msg.embedding_structure,
+                tensor_ref,
+                decode_handle,
+                embeddings,
+                referenced_embeddings,
             )
-        elif vkind == "i64_list":
-            model_inputs[mi.path] = list(mi.i64_list.values)
-        elif vkind == "f64_list":
-            model_inputs[mi.path] = list(mi.f64_list.values)
-        elif vkind == "bool_value":
-            model_inputs[mi.path] = bool(mi.bool_value)
-        elif vkind == "i64_value":
-            model_inputs[mi.path] = int(mi.i64_value)
-        elif vkind == "f64_value":
-            model_inputs[mi.path] = float(mi.f64_value)
-        elif vkind == "string_value":
-            model_inputs[mi.path] = str(mi.string_value)
-    res["model_inputs"] = model_inputs
+            if len(referenced_embeddings) != len(embeddings):
+                raise ValueError("Unreferenced multimodal embedding_items in embedding_structure")
+        else:
+            res["embeddings"] = embeddings
+        if (
+            not msg.items
+            and msg.embedding_items
+            and all(
+                emb.item_hash and emb.HasField("prompt_offset") and emb.HasField("token_length")
+                for emb in msg.embedding_items
+            )
+        ):
+            if any(len(emb.item_hash) != 32 for emb in msg.embedding_items):
+                raise ValueError("Multimodal embedding hash must contain 32 bytes")
+            res["items"] = [
+                {
+                    "hash_i32": list(struct.unpack("<8i", emb.item_hash)),
+                    "position": emb.prompt_offset,
+                    "length": emb.token_length,
+                }
+                for emb in msg.embedding_items
+            ]
 
-    res["embeddings"] = [
-        {
-            "item_index": int(emb.item_index),
-            "tensor": decode_tensor_ref(
-                emb.tensor,
-                blob_store=blob_store,
-                session_id=session_id,
-                unlink_shm=unlink_shm,
-                prefer_torch=prefer_torch,
-            ),
+    if msg.HasField("runtime"):
+        res["runtime"] = {
+            "past_seen_token_num": msg.runtime.past_seen_token_num,
+            "chunk_end_pos": msg.runtime.chunk_end_pos,
+            "embed_mask_cumsum": tensor_ref(msg.runtime.embed_mask_cumsum),
         }
-        for emb in msg.embeddings
-    ]
+    res["input_ids_start_offset"] = msg.input_ids_start_offset
 
     if msg.HasField("item_metadata"):
         im = msg.item_metadata
         res["item_metadata"] = {
             "item_refs": [(r.modality, int(r.index)) for r in im.item_refs],
+            "empty_partition_modalities": list(im.empty_partition_modalities),
             "encoder_token_lengths": (
                 list(im.encoder_token_lengths.values)
                 if im.HasField("encoder_token_lengths")
@@ -2262,8 +2706,16 @@ def _decode_multimodal(
                 {
                     "modality": p.modality,
                     "field": p.field,
-                    "item_axis": int(p.item_axis) if p.HasField("item_axis") else None,
-                    "item_lengths": list(p.item_lengths) if p.item_lengths else None,
+                    "item_axis": (
+                        p.negative_item_axis
+                        if p.HasField("negative_item_axis")
+                        else p.item_axis
+                        if p.HasField("item_axis")
+                        else None
+                    ),
+                    "item_lengths": (
+                        list(p.item_lengths) if p.item_lengths or p.has_item_lengths else None
+                    ),
                 }
                 for p in im.partitions
             ],
@@ -2287,7 +2739,22 @@ def decode_request_proto(
     if not req.HasField("handle"):
         raise ValueError("Request missing required handle")
 
-    disagg = disagg_codec.decode_request_disagg(req, prefer_torch=prefer_torch)
+    decoded_handles: dict[int, tuple[pb.common_pb2.ExternalTensorHandle, dict]] = {}
+
+    def decode_handle(value: pb.common_pb2.ExternalTensorHandle) -> dict:
+        if not value.HasField("request_export_index"):
+            return decode_external_tensor_handle(value)
+        index = value.request_export_index
+        if index not in decoded_handles:
+            decoded_handles[index] = (value, decode_external_tensor_handle(value))
+        original, descriptor = decoded_handles[index]
+        if value != original:
+            raise ValueError("Conflicting descriptors for the same request export index")
+        return descriptor
+
+    disagg = disagg_codec.decode_request_disagg(
+        req, prefer_torch=prefer_torch, decode_handle=decode_handle
+    )
     sampling = _decode_sampling_params(req.sampling)
     stop = _decode_stop_params(req.stop)
     output = _decode_output_options(req.output)
@@ -2395,6 +2862,7 @@ def decode_request_proto(
             session_id=session_id,
             unlink_shm=unlink_shm,
             prefer_torch=prefer_torch,
+            decode_handle=decode_handle,
         )
         if req.HasField("mm")
         else None
@@ -3715,6 +4183,7 @@ def _build_frame_rows(
         # (NOT_FINISHED), causing GenerationResult._handle_sequence to crash when is_final=True.
         if hasattr(res, "_result") and isinstance(getattr(res, "_result", None), bytes):
             res.deserialize()
+        encoder_extra = disagg_codec.encode_result_multimodal(res)
         reason = disagg_codec.unsupported_result_reason(res)
         if reason is not None:
             raise disagg_codec.DisaggNotSupportedError(
@@ -3797,7 +4266,7 @@ def _build_frame_rows(
                     flags |= wc.ROW_FLAG_OMIT_FIRST_LOGPROB
 
             # Lazily allocate RowExtra only when at least one cold field is emitted.
-            extra: pb.output_pb2.RowExtra | None = None
+            extra: pb.output_pb2.RowExtra | None = encoder_extra if s_idx == 0 else None
 
             def _ensure_extra() -> pb.output_pb2.RowExtra:
                 nonlocal extra
@@ -4466,15 +4935,17 @@ def encode_step_responses_bytes(
         encoded = True
         return out
     finally:
-        _UNTRACKED_SHM.locations = outer_shm
-        if encoded and outer_shm is not None:
-            outer_shm.extend(written_shm)
-        elif not encoded:
-            unlink_untracked_shm(written_shm)
-            rollback_journal.rollback()
-        _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
-        if encoded and outer_journal is not None:
-            outer_journal.extend(rollback_journal)
+        try:
+            if not encoded:
+                unlink_untracked_shm(written_shm)
+                rollback_journal.rollback()
+        finally:
+            _UNTRACKED_SHM.locations = outer_shm
+            if encoded and outer_shm is not None:
+                outer_shm.extend(written_shm)
+            _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
+            if encoded and outer_journal is not None:
+                outer_journal.extend(rollback_journal)
 
 
 def encode_step_responses(
@@ -4505,8 +4976,8 @@ def encode_step_responses(
 ) -> pb.session_pb2.ServerMessage:
     """Encode step responses (LlmResponse / ZmqStepResponse / dict) into ServerMessage(frame=...).
 
-    Raises DisaggNotSupportedError for a result whose disaggregated-serving state has no
-    serve_engine.v1 field (see disagg_codec.unsupported_result_reason).
+    Raises TypeError or ValueError for malformed external tensor descriptors and
+    DisaggNotSupportedError for disaggregated state the ZeroMQ wire cannot represent.
     """
     written_shm: list[pb.common_pb2.ShmLocation] = []
     outer_shm = getattr(_UNTRACKED_SHM, "locations", None)
@@ -4546,15 +5017,17 @@ def encode_step_responses(
         encoded = True
         return out
     finally:
-        _UNTRACKED_SHM.locations = outer_shm
-        if encoded and outer_shm is not None:
-            outer_shm.extend(written_shm)
-        elif not encoded:
-            unlink_untracked_shm(written_shm)
-            rollback_journal.rollback()
-        _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
-        if encoded and outer_journal is not None:
-            outer_journal.extend(rollback_journal)
+        try:
+            if not encoded:
+                unlink_untracked_shm(written_shm)
+                rollback_journal.rollback()
+        finally:
+            _UNTRACKED_SHM.locations = outer_shm
+            if encoded and outer_shm is not None:
+                outer_shm.extend(written_shm)
+            _TRACKED_ENCODE_ROLLBACK.journal = outer_journal
+            if encoded and outer_journal is not None:
+                outer_journal.extend(rollback_journal)
 
 
 # ============================================================================
@@ -4867,6 +5340,21 @@ def _decode_single_non_error_row(
                         res.additional_generation_outputs = {}
                     res.additional_generation_outputs[out_tensor.name] = t
 
+    if extra is not None:
+        try:
+            disagg_codec.apply_result_multimodal(res, extra)
+        except (TypeError, ValueError) as exc:
+            for handle in external_tensor_handles_in(extra):
+                release_external_tensor_handle(handle)
+            if unlink_shm:
+                unlink_untracked_shm(shm_locations_in(extra))
+            return ZmqStepResponse(
+                client_id=row.handle,
+                request_id=req_id,
+                error_msg=f"Invalid multimodal result: {exc}",
+                frame_seq=fseq,
+            )
+
     return ZmqStepResponse(
         client_id=row.handle,
         request_id=req_id,
@@ -4950,6 +5438,8 @@ def _decode_frame_rows(
             ) as row_exc:
                 if extra is not None:
                     unlink_untracked_shm(shm_locations_in(extra))
+                    for handle in external_tensor_handles_in(extra):
+                        release_external_tensor_handle(handle)
                 if failed_handles_out is not None:
                     failed_handles_out.append((row.handle, row_exc))
                 generic_msg = "Failed to decode response payload"

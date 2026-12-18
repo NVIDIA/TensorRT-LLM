@@ -21,7 +21,7 @@ import os
 import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
-from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal,
                     Optional, Sequence, Union)
 
 import numpy as np
@@ -1629,12 +1629,19 @@ class KvCacheCreator:
             draft_specs = self._get_embedded_draft_layer_specs()
             if draft_specs:
                 extra_kwargs["layer_specs"] = draft_specs
-            elif self._should_unify_dflash_kv_cache():
-                extra_kwargs[
-                    "layer_specs"] = self._build_unified_dflash_layer_specs(
-                        kv_cache_config)
-                extra_kwargs["shared_draft_block_width"] = (
-                    self._unified_drafter_block_width())
+            else:
+                placement = self._standalone_draft_placement()
+                if placement == "managed":
+                    extra_kwargs = {
+                        **self._unified_draft_cache_kwargs,
+                        **extra_kwargs
+                    }
+                elif placement == "appended":
+                    extra_kwargs[
+                        "layer_specs"] = self._build_unified_dflash_layer_specs(
+                            kv_cache_config)
+                    extra_kwargs["shared_draft_block_width"] = (
+                        self._unified_drafter_block_width())
             derived_windows = _derive_v2_layer_type_attention_windows(
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
             if derived_windows is not None:
@@ -2862,9 +2869,13 @@ class KvCacheCreator:
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
         unified_layer_specs = None
         shared_draft_block_width = None
+        managed_kwargs = {}
         if not draft_specs:
+            placement = self._standalone_draft_placement()
             self._check_shared_draft_kv_request()
-            if self._should_unify_dflash_kv_cache():
+            if placement == "managed":
+                managed_kwargs = self._unified_draft_cache_kwargs
+            elif placement == "appended":
                 unified_layer_specs = self._build_unified_dflash_layer_specs(
                     kv_cache_config)
                 shared_draft_block_width = self._unified_drafter_block_width()
@@ -2917,7 +2928,7 @@ class KvCacheCreator:
                                             KVCacheManagerV2)
                                  and not estimating_kv_cache
                                  and self._target_guarantees_no_evict()),
-            **self._unified_draft_cache_kwargs,
+            **managed_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
 
@@ -2979,6 +2990,19 @@ class KvCacheCreator:
             "KV cache manager v2 schedules with MAX_UTILIZATION instead.")
         return False
 
+    def _standalone_draft_placement(
+            self) -> Optional[Literal["managed", "appended"]]:
+        """How the target stores standalone draft layers, or None if it does not.
+
+        Model-declared draft pages take precedence over generic appended layers
+        for both sizing and allocation.
+        """
+        if self._unified_draft_cache_kwargs:
+            return "managed"
+        if self._should_unify_dflash_kv_cache():
+            return "appended"
+        return None
+
     def _should_create_separate_draft_kv_cache(self) -> bool:
         """
         Check if we need a separate draft KV cache manager for one-model mode.
@@ -2992,9 +3016,7 @@ class KvCacheCreator:
             # No drafter at all, so there is nothing to give a manager to.
             return False
         spec_dec_mode = self._speculative_config.spec_dec_mode
-        if spec_dec_mode.is_dspark() and self._unified_draft_cache_kwargs:
-            return False
-        if self._should_unify_dflash_kv_cache():
+        if self._standalone_draft_placement() is not None:
             return False
         # Narrower than is_external_drafter(): PARD and DRAFT_TARGET_ONE_MODEL
         # never reach the arena this carve-out exists for.
@@ -3481,7 +3503,7 @@ class KvCacheCreator:
         A target manager that describes its own target layers gets only the
         drafter's.
         """
-        if not self._should_unify_dflash_kv_cache():
+        if self._standalone_draft_placement() != "appended":
             return ()
         draft_specs = self._build_unified_draft_layer_specs(kv_cache_config)
         if self._kv_cache_manager_describes_target_layers():
@@ -3564,8 +3586,10 @@ class KvCacheCreator:
         classmethod ``unified_draft_cache_kwargs``, which also rejects the
         drafter settings it cannot serve.
         """
-        declare = getattr(getattr(self, "_kv_cache_manager_cls", None),
-                          "unified_draft_cache_kwargs", None)
+        manager_cls = getattr(self, "_kv_cache_manager_cls", None)
+        if not isinstance(manager_cls, type):
+            return {}
+        declare = getattr(manager_cls, "unified_draft_cache_kwargs", None)
         if declare is None:
             return {}
         return dict(
@@ -6703,6 +6727,7 @@ def instantiate_sampler(
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
+        sampler.fail_nonfinite_logits = llm_args.load_format != LoadFormat.DUMMY
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
             # Answered once, here: a closure over the engine would keep the model's weights reachable from

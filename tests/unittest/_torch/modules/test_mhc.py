@@ -470,12 +470,11 @@ def test_mhc_pre_mapping_dg_splitk_matches_reference(
         data["hc_scale"],
         data["hc_base"],
     ]
-    kwargs = {}
-    if fuse_norm:
-        kwargs = {
-            "norm_weight": (1.0 + 0.1 * torch.randn((hidden_size,), device="cuda")).bfloat16(),
-            "norm_eps": 1e-6,
-        }
+    norm_weight = (
+        (1.0 + 0.1 * torch.randn((hidden_size,), device="cuda")).bfloat16() if fuse_norm else None
+    )
+    norm_eps = 1e-6
+    kwargs = {"norm_weight": norm_weight, "norm_eps": norm_eps} if norm_weight is not None else {}
     post_mix, comb_mix, layer_input = runner(
         inputs=inputs, tactic=("dg_splitk", 0, 0, bigfuse_bs), **kwargs
     )
@@ -498,10 +497,10 @@ def test_mhc_pre_mapping_dg_splitk_matches_reference(
         data["hc_post_mult_value"],
         data["sinkhorn_repeat"],
     )
-    if fuse_norm:
+    if norm_weight is not None:
         li = layer_input_ref.float()
-        inv_rms = torch.rsqrt(li.square().mean(-1, keepdim=True) + kwargs["norm_eps"])
-        layer_input_ref = (li * inv_rms * kwargs["norm_weight"].float()).bfloat16()
+        inv_rms = torch.rsqrt(li.square().mean(-1, keepdim=True) + norm_eps)
+        layer_input_ref = (li * inv_rms * norm_weight.float()).bfloat16()
     torch.testing.assert_close(post_mix.view_as(post_ref), post_ref, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(comb_mix.view_as(comb_ref), comb_ref, rtol=1e-3, atol=5e-3)
     torch.testing.assert_close(layer_input, layer_input_ref, rtol=1e-2, atol=1e-2)

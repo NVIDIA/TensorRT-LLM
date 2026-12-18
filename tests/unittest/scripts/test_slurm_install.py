@@ -798,7 +798,7 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     assert 'stage("Initialize Test") {' in openers
     within_stage = openers[: openers.index('stage("Initialize Test") {')]
     assert [opener for opener in within_stage if opener.startswith("if")] == [
-        "if (!isSanityJob || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+        "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
     ]
     assert (
         'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
@@ -910,7 +910,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert not [line for line in stage_lines[uploads[1] :] if "jobFiles +=" in line]
     assert _enclosing_blocks(stage_lines, uploads[0])[:2] == [
         "try {",
-        "if (enableFatSqsh) {",
+        "if (useFatBuilder) {",
     ]
 
     entries = _upload_entries(stage)
@@ -981,7 +981,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         'if (!(fatEarlySubmit.result in ["submitted", "own"])) {'
     )
     assert _enclosing_blocks(stage_lines, fat_netrc_writes[1])[0] == (
-        'if (enableFatSqsh && fatEarlySubmit.result in ["waiting", "failed"]) {'
+        'if (useFatBuilder && fatEarlySubmit.result in ["waiting", "failed"]) {'
     )
 
     # The local copies exist only for the upload.
@@ -1326,11 +1326,14 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
     code = "\n".join(lines)
 
     # The step names its attempt before it starts the sanity tests, and no other step does.
-    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)"
+    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)"
     assert code.count("CHECKPOINT_NETRC_WITHHELD <<") == 1
-    code.index(
+    run_call_start = code.index(
         'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"', code.index(withheld)
     )
+    run_call = code[run_call_start : code.index("\n", run_call_start)]
+    assert "toStageName(values[0], key)" in run_call
+    assert "sanityPostTag" in run_call
 
     # For such an attempt, the watcher gets no netrc and no target, so it uploads no checkpoint.
     prepare = _groovy_function_body(lines, "prepareCheckpointWatcher")
@@ -2040,9 +2043,13 @@ def _run_slurm_sanity_install(
     proc = subprocess.run(
         ["bash", str(install)], env=env, capture_output=True, text=True, timeout=60
     )
+    output = proc.stdout + proc.stderr
+    assert any(line.startswith("+") for line in proc.stderr.splitlines())
+    assert NETRC_PASSWORD not in output
+    assert list(resource_dir.rglob("*.tmp.*")) == []
     return {
         "returncode": proc.returncode,
-        "output": proc.stdout + proc.stderr,
+        "output": output,
         "fetch_calls": [json.loads(line) for line in fetch_log.read_text().splitlines()]
         if fetch_log.exists()
         else [],
@@ -2158,6 +2165,7 @@ def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(tmp_path:
             "pipefail",
             "-c",
             f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            "&& slurm_setup_runtime_env >/dev/null "
             '&& printf "LD_LIBRARY_PATH=%s\\nUCX_TLS=%s\\n" "$LD_LIBRARY_PATH" "${UCX_TLS:-}"',
         ],
         env=env,
@@ -2168,8 +2176,8 @@ def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(tmp_path:
     assert proc.returncode == 0, proc.stderr
     values = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
     parts = values["LD_LIBRARY_PATH"].split(":")
-    assert str(ucx_dir) in parts
-    assert str(site_dir / "tensorrt_llm" / "libs") in parts
+    assert parts.count(str(ucx_dir)) == 1
+    assert parts.count(str(site_dir / "tensorrt_llm" / "libs")) == 1
     assert values["UCX_TLS"] == ""
 
 
@@ -2184,18 +2192,23 @@ def test_l0_gh200_stages_migrated_to_aihub_gb200() -> None:
     assert "toEnrootImageUri(targetDockerImage)" in sbatch_body
     assert "'PIP_INDEX_URL'" in sbatch_body
     assert "def extraExportMap = sbatchOverrides?.extraEnv ?: [:]" in sbatch_body
-    assert re.search(
-        r'if \(isSanityJob && sbatchOverrides\.extraEnv\.SANITY_MODE == "package" &&\s*'
-        r'sbatchOverrides\.extraEnv\.SANITY_IS_DLFW != "true" &&\s*'
-        r'cluster\.containerRuntime\.toString\(\) == "ENROOT"\) \{\s*'
-        r'mounts \+= ",umount:/etc/localtime"',
-        sbatch_body,
-    )
     assert (
-        "if (!isSanityJob || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+        "boolean allowFatSqsh = (sbatchOverrides?.useFatSqsh != false) && !useCustomImage"
         in sbatch_body
     )
-    assert "STOPPED|COMPLETED" in sbatch_body
+    assert (
+        "boolean withholdNetrcOnFailover = (sbatchOverrides?.withholdNetrcOnFailover == true)"
+        in sbatch_body
+    )
+    assert "sbatchOverrides?.enrootExtraMounts" in sbatch_body
+    assert (
+        "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+        in sbatch_body
+    )
+    assert (
+        "STOPPED|COMPLETED|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE"
+        in sbatch_body
+    )
     assert "unknownStateGuard" in sbatch_body
     assert "missingNetrcGuard" in sbatch_body
     netrc_helper = _groovy_function_body(lines, "shouldCopySanityNetrc")
@@ -2206,32 +2219,66 @@ def test_l0_gh200_stages_migrated_to_aihub_gb200() -> None:
         "runKubernetesPodWithInfraRetry([singleAttempt: true, slurmDispatcher: true]"
         in sanity_helper
     )
-    assert '"LLM_SBSA_WHEEL_DOCKER_IMAGE": null' in code
+    assert "useFatSqsh: false," in sanity_helper
+    assert "withholdNetrcOnFailover: true," in sanity_helper
+    assert "publishedWheelName(" in sanity_helper
+    assert "checkPublishedWheelBolt(" in sanity_helper
+    pkg_sanity_body = _groovy_function_body(lines, "runPackageSanityTest")
+    assert 'enrootExtraMounts: isDlfwImage ? [] : ["umount:/etc/localtime"]' in pkg_sanity_body
+    assert "wheelSpec:" in pkg_sanity_body
     launch_body = _groovy_function_body(lines, "launchTestJobs")
-    assert (
-        'LLM_WHEEL_DOCKER_IMAGE = env.wheelDockerImage ?: globalVars["LLM_SBSA_WHEEL_DOCKER_IMAGE"]'
-        in launch_body
-    )
     block = re.search(r"aarch64SanityCheckConfigs = \[(.*?)\n    \]", launch_body, re.S)
     assert block
     entries = re.findall(r'"(PY312-[^"]+)": \[(.*?)\n        \]', block[1], re.S)
     assert {name for name, _ in entries} == {"PY312-UB2404", "PY312-DLFW"}
     for _, entry in entries:
-        assert re.search(r'"auto:gb200-x4",\s*4,\s*$', entry)
+        assert re.search(r'"auto:gb200-x4",\s*$', entry)
     assert launch_body.index("parallelJobs += sanityCheckJobs") < launch_body.index(
         "multiGpuJobs = parallelJobs.findAll"
     )
-    assert 'slurmPlatform: "auto:gb200-x4"' in code
+    assert (
+        "stageInfraScope[key] = (stageOpts.slurmDispatcher || key in slurmSanityStages)"
+        " ? InfraFailure.SLURM : InfraFailure.K8S" in launch_body
+    )
+    assert re.search(
+        r"def slurmSanityStages = sanityCheckConfigs\.findAll \{ _, values ->\s*"
+        r"values\.size\(\) > 6 && values\[6\]\s*"
+        r"\}\.collectEntries \{ key, values -> \[toStageName\(values\[0\], key\), null\] \}\.keySet\(\)",
+        launch_body,
+    )
+    image_sanity_body = _groovy_function_body(lines, "launchTestJobsForImagesSanityCheck")
+    assert 'slurmPlatform: "auto:gb200-x4"' in image_sanity_body
+    assert re.search(
+        r"stageInfraScope = testConfigs\.collectEntries \{ _, values ->\s*"
+        r"\[values\.name, \(values\.wheelInstalled && values\.slurmPlatform\) \? "
+        r"InfraFailure\.SLURM : InfraFailure\.K8S\]\s*"
+        r"\}",
+        image_sanity_body,
+    )
 
 
 @pytest.mark.parametrize(
-    ("state", "expected"),
-    [(None, "copy"), ("RUNNING", "skip"), ("COMPLETED", "skip"), ("FAILED", "copy"), ("", "skip")],
+    ("sacct_state", "scontrol_state", "expected"),
+    [
+        (None, None, "copy"),
+        ("CANCELLED by 123", "", "copy"),
+        ("RUNNING", "", "skip"),
+        ("COMPLETED", "", "skip"),
+        ("FAILED", "", "skip"),
+        ("TIMEOUT", "", "skip"),
+        ("OUT_OF_MEMORY", "", "skip"),
+        ("NODE_FAIL", "", "skip"),
+        ("PREEMPTED", "", "skip"),
+        ("BOOT_FAIL", "", "skip"),
+        ("DEADLINE", "", "skip"),
+        ("", "", "skip"),
+        ("", "CANCELLED", "copy"),
+        ("", "FAILED", "skip"),
+    ],
 )
-def test_sanity_netrc_check_through_tcsh(tmp_path: Path, state: str | None, expected: str) -> None:
-    tcsh = shutil.which("tcsh")
-    if not tcsh:
-        pytest.skip("tcsh is required to check the Slurm login shell")
+def test_sanity_netrc_check(
+    tmp_path: Path, sacct_state: str | None, scontrol_state: str | None, expected: str
+) -> None:
     helper = _groovy_function_body(_l0_test_code_lines(), "shouldCopySanityNetrc")
     script_match = re.search(r'netrcCheckScript = """(.*?)"""\.stripIndent\(\)', helper, re.S)
     assert script_match
@@ -2243,15 +2290,18 @@ def test_sanity_netrc_check_through_tcsh(tmp_path: Path, state: str | None, expe
     command = command_match[1].replace(
         "${netrcCheckScript.bytes.encodeBase64().toString()}", encoded
     )
-    if state is not None:
+    # tcsh rejects literal newlines and history-expansion bangs in single-quoted remote commands.
+    assert not (set("\n\r!") & set(command))
+    if sacct_state is not None:
         (tmp_path / "slurm_job_id.txt").write_text("123\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _write_executable(bin_dir / "sacct", f"#!/bin/bash\nprintf '%s\\n' '{state or ''}'\n")
-    _write_executable(bin_dir / "scontrol", "#!/bin/bash\nexit 0\n")
+    _write_executable(bin_dir / "sacct", f"#!/bin/bash\nprintf '%s\\n' '{sacct_state or ''}'\n")
+    scontrol_out = f"JobId=123 JobState={scontrol_state}" if scontrol_state else ""
+    _write_executable(bin_dir / "scontrol", f"#!/bin/bash\nprintf '%s\\n' '{scontrol_out}'\n")
     env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}")
     proc = subprocess.run(
-        [tcsh, "-f", "-c", f"bash -c {shlex.quote(command)}"],
+        ["bash", "-c", command],
         env=env,
         capture_output=True,
         text=True,
@@ -2259,3 +2309,86 @@ def test_sanity_netrc_check_through_tcsh(tmp_path: Path, state: str | None, expe
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == expected
+
+
+@pytest.mark.parametrize(
+    ("state", "has_netrc", "expected_rc", "expected_action"),
+    [
+        ("RUNNING", False, 0, "reuse"),
+        ("COMPLETED", False, 0, "reuse"),
+        ("FAILED", False, 0, "reuse"),
+        ("TIMEOUT", False, 0, "reuse"),
+        ("OUT_OF_MEMORY", False, 0, "reuse"),
+        ("CANCELLED by 123", True, 0, "resubmit"),
+        ("CANCELLED", False, 1, "refuse_netrc"),
+        ("", False, 1, "refuse_unknown"),
+    ],
+)
+def test_sanity_submit_previous_job_routing(
+    tmp_path: Path, state: str, has_netrc: bool, expected_rc: int, expected_action: str
+) -> None:
+    sbatch_body = _groovy_function_body(_l0_test_code_lines(), "runLLMTestlistWithSbatch")
+    reuse_match = re.search(
+        r'def reusePreviousStates = withholdNetrcOnFailover\s*\?\s*"([^"]+)"', sbatch_body
+    )
+    unknown_match = re.search(
+        r'def unknownStateGuard = withholdNetrcOnFailover \? """(.*?)""" : ""', sbatch_body, re.S
+    )
+    missing_match = re.search(
+        r'def missingNetrcGuard = withholdNetrcOnFailover \? """(.*?)""" : ""', sbatch_body, re.S
+    )
+    block_match = re.search(
+        r'if \[ -f "\$\{jobWorkspace\}/slurm_job_id\.txt" \]; then(.*?esac\n\s*fi)',
+        sbatch_body,
+        re.S,
+    )
+    assert reuse_match and unknown_match and missing_match and block_match
+    netrc = tmp_path / "artifactory-netrc"
+    if has_netrc:
+        netrc.write_text("dummy\n")
+    (tmp_path / "slurm_job_id.txt").write_text("456\n")
+    snippet = (
+        f'if [ -f "{tmp_path}/slurm_job_id.txt" ]; then'
+        + block_match[1]
+        .replace("${jobWorkspace}", str(tmp_path))
+        .replace("${reusePreviousStates}", reuse_match[1])
+        .replace("${unknownStateGuard}", unknown_match[1])
+        .replace("${missingNetrcGuard}", missing_match[1])
+        .replace("${artifactoryNetrcPathNode}", str(netrc))
+        .replace("\\$", "$")
+        .replace("\\\\n", "\\n")
+        + "\necho PROCEED_RESUBMIT\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    scancel_log = tmp_path / "scancel.log"
+    _write_executable(bin_dir / "sacct", f"#!/bin/bash\nprintf '%s\\n' '{state}'\n")
+    _write_executable(bin_dir / "scontrol", "#!/bin/bash\nexit 0\n")
+    _write_executable(bin_dir / "scancel", f'#!/bin/bash\necho "$*" >> "{scancel_log}"\n')
+    _write_executable(bin_dir / "sleep", "#!/bin/bash\nexit 0\n")
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}")
+    env.pop("BASH_ENV", None)
+    proc = subprocess.run(
+        ["bash", "--norc", "-euo", "pipefail", "-c", snippet],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == expected_rc, output
+    if expected_action == "reuse":
+        assert "Reusing Slurm job 456" in output
+        assert "PROCEED_RESUBMIT" not in output
+        assert not scancel_log.exists()
+    elif expected_action == "resubmit":
+        assert "PROCEED_RESUBMIT" in output
+        assert scancel_log.read_text().strip() == "456"
+    elif expected_action == "refuse_netrc":
+        assert "Refusing to resubmit sanity Slurm job 456" in output
+        assert "PROCEED_RESUBMIT" not in output
+        assert not scancel_log.exists()
+    else:
+        assert "Unable to determine state of previous sanity Slurm job 456" in output
+        assert "PROCEED_RESUBMIT" not in output
+        assert not scancel_log.exists()
