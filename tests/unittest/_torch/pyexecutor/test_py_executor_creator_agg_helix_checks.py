@@ -62,6 +62,16 @@ def test_agg_helix_args_accepted(use_kv_cache_manager_v2: bool | str) -> None:
         _validate_agg_helix_args(_args(kv_cache_config=kv_cache_config))
 
 
+def test_agg_helix_args_reject_dsa_packed_fp8_kv_cache(monkeypatch) -> None:
+    monkeypatch.setenv("TLLM_HELIX_AGG_ENABLE_DSA", "1")
+    kv_cache_config = SimpleNamespace(use_kv_cache_manager_v2=True, dtype="fp8_ds_mla")
+    sparse = SimpleNamespace(algorithm="dsa")
+    args = _args(sparse_attention_config=sparse, kv_cache_config=kv_cache_config)
+    with patch.object(py_executor_creator, "get_sm_version", return_value=100):
+        with pytest.raises(NotImplementedError, match="fp8_ds_mla"):
+            _validate_agg_helix_args(args)
+
+
 def test_agg_helix_args_accept_dsa_with_opt_in(monkeypatch) -> None:
     monkeypatch.setenv("TLLM_HELIX_AGG_ENABLE_DSA", "1")
     sparse = SimpleNamespace(algorithm="dsa")
