@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a C
 
 
 @lru_cache(maxsize=1)
-def _buffers(device):
+def _buffers(device) -> tuple[torch.Tensor, torch.Tensor]:
     """Size for the largest test batch and reuse across graph capture and replay."""
     ops = get_dflash_trtllm_gen_ops()
     size = ops.get_workspace_size(
