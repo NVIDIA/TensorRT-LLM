@@ -135,7 +135,11 @@ polling; a send queue at its posting limit still polls before its post, as `niql
 ranks the ports for a caller (a GPU and a NUMA node). A port is a fabric card on positive evidence: InfiniBand, a RoCE
 network device in a VRF, a port the job lists (`NCCL_IB_HCA`, else `UCX_NET_DEVICES` when it names RDMA devices), or the
 GPU's nearest port behind a shared PCIe switch. A port is never used when one of its network devices carries a default
-route, reaches the server of a mounted network file system, or is LNet's. A job's list only narrows the choice; an
+route, reaches the server of a mounted network file system, or is LNet's. Every next hop of a multipath route counts:
+NIQL reads the kernel's route dump, since `/proc/net/route` names a route's first next hop only, and where that dump
+cannot be read whole, a network device the rules did not mark is unchecked. A job's list only narrows the choice; a
+list NIQL cannot hold whole (more than 64 names, or a name of 64 bytes or more) still applies: an exclusion list (`^`)
+then takes no port as allowed, so none is chosen, and an inclusion list admits only the names it holds. An
 operator's device list replaces the evidence, but not these rules. Its entries name a device, or one port as
 `mlx5_0:2`. The choice is the GPU's switch card (tier 1), else
 the first fabric card on its NUMA node by name; with no card, the reason is the nearest miss. A port whose state, or a
@@ -143,18 +147,20 @@ device whose ports, cannot be read stays as a card that is never chosen ("scan")
 "scan", only where it could have been that choice: a better tier, or the same tier earlier in the order above (as if it
 could be read), a pairing it would have taken from the choice when that pairing is the choice's only evidence, and for
 an endpoint's description, a card its affinity tie-break could have taken, or a readable card there whose only evidence
-is a pairing such a card would take. Other callers keep their cards; under the storage rule, such a card whose network
-devices cannot all be read, where storage use may be its, leaves the storage check incomplete, and every card it didn't
-mark unchecked. On a fleet whose RoCE ports show none of this evidence (no VRF, no job list, no switch-paired GPU), the
-line reads "chose none (not-fabric: no fabric evidence found)" and wakes go over TCP. To use those ports, list them in
-`NCCL_IB_HCA` or `UCX_NET_DEVICES`, which NCCL and UCX jobs usually set already; the never rules still apply to them.
+is a pairing such a card would take. Other callers keep their cards; under the storage rule, such a card, or a readable
+one whose network devices could not all be listed, where storage use may be its, leaves the storage check incomplete,
+and every card it didn't mark unchecked. On a fleet whose RoCE ports show none of this evidence (no VRF, no job list,
+no switch-paired GPU), the line reads "chose none (not-fabric: no fabric evidence found)" and wakes go over TCP. To use
+those ports, list them in `NCCL_IB_HCA` or `UCX_NET_DEVICES`, which NCCL and UCX jobs usually set already; the never
+rules still apply to them.
 `niql_remote_topology_describe` prints a caller's line with each card's evidence and exclusions. A receiving domain
 opened with `NIQL_REMOTE_F_FABRIC` and `gpu_pci`, and no device, takes this choice and reports its tier in
 `niql_remote_info`. Without the flag the pick is unchanged.
 
 `niql_remote_path_rules` and `niql_remote_egress_addr` apply the same never rules to a caller's
 own sockets, such as a TCP fallback or a control channel. `niql_remote_path_rules` names the network device an IPv4
-address's path takes (the device that holds it, else the main routing table's longest match) and the rules it meets.
+address's path takes (the device that holds it, else the main routing table's longest match, a multipath route's first
+next hop) and the rules it meets.
 That branch reads the main table only, so a caller judges a connection by the source address the kernel picks for it:
 `niql_remote_egress_addr` (a connected UDP socket's local address, which follows policy routing), or the address it
 binds inside a VRF. For a TCP connection, `niql_remote_egress_tcp` asks the kernel for the route with the protocol,
@@ -185,7 +191,10 @@ RoCE, instead of by positive evidence. Storage use excludes a card whatever a li
 Every other owner in the table is named infrastructure, the Slurm job's own process, or unclassified. An unclassified
 owner is shown on its card and excludes it only while an RDMA-capable file system (GPFS, BeeGFS, WekaFS, DAOS, Ceph) is
 mounted whose client shows on no card. A check that cannot run keeps the cards it concerns on TCP: an unreadable
-`cufile.json`, or such a file system mounted while the resource table cannot be read whole. A card with no storage use
+`cufile.json`, or such a file system mounted while the resource table cannot be read whole. So does a device whose type
+or target cannot be read for a reason other than its absence (an NVMe-oF controller's `transport` or `address`, an
+iSCSI connection's link, SCSI host `proc_name` or address, a SCSI host's `local_ib_device`): the scan is incomplete, and
+every card it didn't mark is unchecked. A card with no storage use
 qualifies with InfiniBand or a RoCE v2 IPv4 address; tiers, lists and the choice are the evidence rule's. Each card
 carries its reason and its unclassified owners, and `niql_remote_path_check` applies the same checks to a socket's
 path. The options struct is this build's: a smaller one is refused (-EINVAL).

@@ -683,8 +683,27 @@ niqlr_sys_pinned_cpu(void) {
     return -1;
 }
 
+#if NIQL_TEST_HOOKS
+/* rc8.34.4 (CodeRabbit on #21362, F10): this thread's niqlr_random fails once with err after skip
+ * more calls succeed (err 0: none). */
+static _Thread_local int g_random_fail, g_random_skip;
+
+NIQL_API void
+niql_test_set_random_fail(int err, int skip) {
+    g_random_fail = err > 0 ? err : 0;
+    g_random_skip = skip > 0 ? skip : 0;
+}
+#endif
+
 int
 niqlr_random(void *buf, size_t n) {
+#if NIQL_TEST_HOOKS
+    if (g_random_fail && g_random_skip-- == 0) {
+        const int e = g_random_fail;
+        g_random_fail = 0;
+        return -e;
+    }
+#endif
     uint8_t *p = buf;
     while (n > 0) {
         ssize_t r = getrandom(p, n, 0);
@@ -1206,6 +1225,9 @@ is_v4_mapped(const uint8_t g[16]) {
 
 typedef struct topo_nds {
     int n, full;
+    /* rc8.34.4 (CodeRabbit on #21362, F6): a card's: the errno of its netdevs listing that failed
+     * (full); 0 where its netdevs are only more than the list holds */
+    int full_err;
     /* rc8.34 (review entry 30), a card that could not be read (scan_card): the -errno of its port's
      * state or of its device's ports listing (0: read whole), whether its netdevs may be more than
      * these (unread: port 0, or GIDs not read whole), the GID it would use (port 0: one, unknown),
@@ -1640,6 +1662,11 @@ typedef struct topo_route {
     char ifname[32];
     uint32_t dest, mask; /* as /proc/net/route prints them: network order in memory */
     int metric;
+    /* rc8.34.4 (F1): the route it is a next hop of: its own /proc/net/route line's index, which a
+     * multipath route's other next hops (route4_more) share; a second route of the same
+     * destination, mask and metric (one appended, which the kernel takes only after the first) is
+     * a route of its own */
+    int group;
 } topo_route;
 
 /* The main table's text is read whole up to ROUTES_MAX bytes: its header and 8191 routes, in the
@@ -1649,12 +1676,96 @@ typedef struct topo_route {
 #define ROUTES_MAX (1u << 20)
 #define ROUTES_LONG "the route table is longer than 1 MiB"
 #define ROUTES_UNREAD "the route table could not be read"
+/* rc8.34.4 (CodeRabbit on #21362, F1): the kernel's route dump, which names every next hop of a
+ * multipath route (/proc/net/route prints its first only), could not be read whole. */
+#define ROUTES_HOPS "the route table's next hops could not all be read"
+
+/* A route of the kernel's dump (route4_dump): its destination and mask as /proc/net/route prints
+ * them, its metric, and its next hops' devices. */
+typedef void (
+    *route4_fn)(void *arg, uint32_t dest, uint32_t mask, int metric, const uint32_t *ifx, int nh);
+static int
+route4_dump_wanted(const char *root);
+static int
+route4_dump(route4_fn fn, void *arg);
+
+/* rc8.34.4 (F1): topo_routes' list, grown by a multipath route's other next hops, each an entry
+ * with the route's destination, mask and metric, in the group of the /proc/net/route line that
+ * printed the route (the one of its first next hop), or a group of its own past them (next_group)
+ * when /proc printed none; and a default route's, its defaults. err: the first failure, a next hop
+ * whose netdev is unknown or no memory (-errno). */
+typedef struct route4_more {
+    const char *root;
+    topo_route *r;
+    int n, cap;
+    topo_nds *defaults;
+    int next_group, err;
+} route4_more;
+
+static void
+route4_more_add(void *arg, uint32_t dest, uint32_t mask, int metric, const uint32_t *ifx, int nh) {
+    route4_more *m = arg;
+    int group = -1;
+    for (int h = 0; h < nh && !m->err; ++h) {
+        char name[IFNAMSIZ];
+        const int nr = niqlr_sys_netdev_by_index(m->root, (long)ifx[h], name, sizeof name);
+        if (nr < 0) {
+            m->err = nr;
+            return;
+        }
+        const size_t len = strlen(name);
+        if (h == 0) { /* the route /proc printed: the line of its first next hop */
+            for (int k = 0; k < m->n && group < 0; ++k) {
+                if (m->r[k].dest == dest && m->r[k].mask == mask && m->r[k].metric == metric &&
+                    !strcmp(m->r[k].ifname, name)) {
+                    group = m->r[k].group;
+                }
+            }
+            if (group < 0) {
+                group = m->next_group++;
+            }
+        }
+        if (dest == 0 && mask == 0) {
+            nds_add(m->defaults, name, len);
+        }
+        int have = 0;
+        for (int k = 0; k < m->n && !have; ++k) {
+            have = m->r[k].group == group && !strcmp(m->r[k].ifname, name);
+        }
+        if (have) {
+            continue;
+        }
+        if (m->n == m->cap) {
+            const int cap = m->cap ? 2 * m->cap : 16;
+            topo_route *g = realloc(m->r, (size_t)cap * sizeof *g);
+            if (!g) {
+                m->err = -ENOMEM;
+                return;
+            }
+            m->r = g;
+            m->cap = cap;
+        }
+        topo_route *t = &m->r[m->n++];
+        memset(t, 0, sizeof *t);
+        memcpy(t->ifname, name, len + 1); /* IFNAMSIZ fits ifname */
+        t->dest = dest;
+        t->mask = mask;
+        t->metric = metric;
+        t->group = group;
+    }
+}
 
 /* The main table's IPv4 routes (/proc/net/route) into *out, one entry per line of its text (free
  * it), and the netdevs of its default routes. The count, or -ENOMEM. *why: NULL when the whole
  * table was read, else why not: ROUTES_LONG (the table goes on past ROUTES_MAX: the routes after
  * it are unread) or ROUTES_UNREAD (the file could not be read, so no route is known, not even a
- * default). rc8.34's re-review (entry 91): w (NULL: not wanted) takes that cause. */
+ * default). rc8.34's re-review (entry 91): w (NULL: not wanted) takes that cause. rc8.34.4
+ * (CodeRabbit on #21362, F1): /proc/net/route prints a multipath route's first next hop only, so
+ * the kernel's route dump (route4_dump) adds the others, each an entry of its own with the route's
+ * destination, mask and metric, and a default route's to the defaults; a dump that cannot be read
+ * whole leaves *why ROUTES_HOPS (what a scan did not mark is unchecked, never clean). A route of
+ * one next hop keeps /proc's entry alone. A test tree reads /proc alone unless the dump's
+ * stand-in is set (niql_test_set_rtnl_dump). */
 static int
 topo_routes(const char *root, topo_route **out, topo_nds *defaults, const char **why, scan_why *w) {
     *out = NULL;
@@ -1718,10 +1829,26 @@ topo_routes(const char *root, topo_route **out, topo_nds *defaults, const char *
             r[n].dest = (uint32_t)dest;
             r[n].mask = (uint32_t)mask;
             r[n].metric = metric;
+            r[n].group = n;
             n++;
         }
     }
     free(text);
+    if (route4_dump_wanted(root)) { /* rc8.34.4 (F1): every next hop */
+        route4_more m = {root, r, n, (int)lines, defaults, (int)lines, 0};
+        const int dr = route4_dump(route4_more_add, &m);
+        r = m.r;
+        n = m.n;
+        const int err = dr < 0 ? dr : m.err;
+        if (err < 0) {
+            if (!*why) {
+                *why = ROUTES_HOPS;
+            }
+            if (w) {
+                why_add(w, ROUTES_HOPS, -err);
+            }
+        }
+    }
     *out = r;
     return n;
 }
@@ -1782,9 +1909,10 @@ topo_defaults6(const char *root, topo_nds *defaults, scan_why *w) {
     return why;
 }
 
-/* The netdev of the longest matching route to ip (network order); NULL none. */
-static const char *
-route_of(const topo_route *r, int n, uint32_t ip) {
+/* The entry of the longest matching route to ip (network order), the lowest metric, the first
+ * listed; -1 none. */
+static int
+route_best(const topo_route *r, int n, uint32_t ip) {
     int best = -1, bits = -1;
     for (int k = 0; k < n; ++k) {
         if ((ip & r[k].mask) != r[k].dest) {
@@ -1796,7 +1924,30 @@ route_of(const topo_route *r, int n, uint32_t ip) {
             bits = b;
         }
     }
+    return best;
+}
+
+/* The netdev of the longest matching route to ip (network order); NULL none. */
+static const char *
+route_of(const topo_route *r, int n, uint32_t ip) {
+    const int best = route_best(r, n, ip);
     return best >= 0 ? r[best].ifname : NULL;
+}
+
+/* rc8.34.4 (CodeRabbit on #21362, F1): every netdev of that route to fn: a multipath route's each
+ * next hop (topo_routes lists them in its group). */
+static void
+route_each(const topo_route *r,
+           int n,
+           uint32_t ip,
+           void (*fn)(void *arg, const char *ifn),
+           void *arg) {
+    const int best = route_best(r, n, ip);
+    for (int k = 0; best >= 0 && k < n; ++k) {
+        if (r[k].group == r[best].group) {
+            fn(arg, r[k].ifname);
+        }
+    }
 }
 
 /* The storage scan's room: distinct file-system server addresses, and the mount table it reads
@@ -1825,6 +1976,9 @@ route_of(const topo_route *r, int n, uint32_t ip) {
  * netdevs are not all known, and storage use that may be its: the storage networks the guard
  * compares may be more */
 #define STORAGE_SCAN_CARD "a card that could not be read may hold a storage network"
+/* rc8.34.4 (CodeRabbit on #21362, F6): a readable card whose netdevs are not all known */
+#define STORAGE_SCAN_CARD_NDS \
+    "a card whose netdevs could not all be listed may hold a storage network"
 /* rc8.34's review: a Ceph mount whose monitors could not be read, so the netdevs that reach them
  * are unknown. rc8.34's re-review (entry 38): a mount with any monitor NIQL cannot read (a host
  * name, say: none is looked up), or with none; rc8.34 gave it only when neither its source nor a
@@ -2238,6 +2392,12 @@ typedef struct nds_noted {
     const route6_note *note;
 } nds_noted;
 
+/* rc8.34.4 (F1): a netdev to the list arg, as route_each gives them. */
+static void
+nds_add_name(void *arg, const char *ifn) {
+    nds_add(arg, ifn, strlen(ifn));
+}
+
 static void
 nds_add_noted(void *arg, const char *ifn) {
     nds_noted *x = arg;
@@ -2301,10 +2461,7 @@ topo_storage(const char *root,
     }
     free(text);
     for (int k = 0; k < l->n; ++k) {
-        const char *ifn = route_of(r, nr, l->ips[k]);
-        if (ifn) {
-            nds_add(storage, ifn, strlen(ifn));
-        }
+        route_each(r, nr, l->ips[k], nds_add_name, storage); /* rc8.34.4 (F1): every next hop */
     }
     scan_why w6 = {0}; /* the IPv6 servers' causes */
     if (l->nomem) {
@@ -2787,6 +2944,8 @@ typedef struct topo_job {
     int exclude; /* NCCL's leading ^ */
     int exact; /* NCCL's leading =; UCX names are exact */
     int n;
+    /* rc8.34.4 (CodeRabbit on #21362, F2): a name it could not hold (past TOPO_JOB, or too long) */
+    int cut;
     char name[TOPO_JOB][64];
     int port[TOPO_JOB]; /* 0: any port */
 } topo_job;
@@ -2814,10 +2973,12 @@ job_parse(const char *v, int ucx, topo_job *j) {
         ++v;
     }
     j->exact |= ucx;
-    for (const char *p = v; *p && j->n < TOPO_JOB;) {
+    for (const char *p = v; *p;) {
         size_t len = strcspn(p, ","), nl = strcspn(p, ",:");
         nl = nl < len ? nl : len;
-        if (nl && nl < sizeof j->name[0]) {
+        if (nl && (nl >= sizeof j->name[0] || j->n == TOPO_JOB)) {
+            j->cut = 1; /* rc8.34.4 (F2): rc8.34.3 dropped it unsaid */
+        } else if (nl) {
             memcpy(j->name[j->n], p, nl);
             j->name[j->n][nl] = 0;
             j->port[j->n] = nl < len && p[nl] == ':' && isdigit((unsigned char)p[nl + 1]) ?
@@ -2828,11 +2989,17 @@ job_parse(const char *v, int ucx, topo_job *j) {
         p += len;
         p += *p == ',';
     }
-    j->set = j->n > 0;
+    j->set = j->n > 0 || j->cut; /* a list held in part still applies */
 }
 
+/* rc8.34.4 (CodeRabbit on #21362, F2): an exclusion list not held whole may exclude any card, so it
+ * lists none (selection declines, NOT_JOB_LISTED); rc8.34.3 took an excluded card past the 64th
+ * name, or one named too long, for allowed. A cut inclusion list only admits fewer cards. */
 static int
 job_listed(const topo_job *j, const char *dev, int port) {
+    if (j->exclude && j->cut) {
+        return 0;
+    }
     int hit = 0;
     for (int k = 0; k < j->n && !hit; ++k) {
         int name =
@@ -2847,6 +3014,9 @@ job_listed(const topo_job *j, const char *dev, int port) {
  * it whole. */
 static int
 job_could_list(const topo_job *j, const char *dev) {
+    if (j->exclude && j->cut) {
+        return 0; /* rc8.34.4 (F2), as job_listed */
+    }
     for (int k = 0; k < j->n; ++k) {
         int name =
             j->exact ? !strcmp(dev, j->name[k]) : !strncmp(dev, j->name[k], strlen(j->name[k]));
@@ -2926,6 +3096,7 @@ card_function_netdevs(const char *root, niql_remote_card *c, topo_nds *nds) {
         if (oe != ENOENT && oe != ENOTDIR) {
             /* rc8.32 (review): it may hold netdevs (EMFILE, EACCES, ...): not none */
             nds->full = 1;
+            nds->full_err = oe;
         }
         return oe == ENOMEM ? -ENOMEM : 0;
     }
@@ -2939,6 +3110,7 @@ card_function_netdevs(const char *root, niql_remote_card *c, topo_nds *nds) {
     dir_close(d);
     if (err) {
         nds->full = 1; /* rc8.32 (#21362 O4): a listing that failed is no complete list */
+        nds->full_err = err;
     }
     return err == ENOMEM ? -ENOMEM : 0;
 }
@@ -3141,14 +3313,6 @@ stor_holder(const stor_host *h, uint32_t ip) {
         }
     }
     return dev;
-}
-
-/* The netdev a storage target's address is reached through: its holder (a local address), else the
- * main table's longest matching route. */
-static const char *
-stor_reach(const stor_host *h, const topo_route *r, int nr, uint32_t ip) {
-    const char *dev = stor_holder(h, ip);
-    return dev ? dev : route_of(r, nr, ip);
 }
 
 /* An IPv4 address's netdev from the name getifaddrs gives it: a labelled address ("ib0:1", the
@@ -3966,10 +4130,7 @@ stor_mount_server(void *arg, const fs_server *s) {
     if (s->family == 4) {
         uint32_t v;
         memcpy(&v, s->addr, sizeof v);
-        const char *ifn = route_of(c->r, c->nr, v);
-        if (ifn) {
-            stor_mount_mark(c, ifn);
-        }
+        route_each(c->r, c->nr, v, stor_mount_mark, c); /* rc8.34.4 (F1): every next hop */
         return;
     }
     int fallback = 0;
@@ -4095,27 +4256,33 @@ stor_server_holder(const char *root,
     return addr_holders(root, 6, s->addr, held, 4, NULL) > 0 ? held[0] : NULL;
 }
 
+/* One netdev of a storage target, marked c->flag with c->detail. */
+static void
+stor_target_add(void *arg, const char *nd) {
+    stor_mount *c = arg;
+    stor_mark *m = stor_add(c->h, nd, NULL, 0, c->flag);
+    if (m) {
+        stor_cpy(m->detail, sizeof m->detail, c->detail, strlen(c->detail));
+    }
+}
+
 /* A storage target's netdevs, marked c->flag with c->detail: an IPv4 target's holder, else the main
- * table's longest route to it (stor_reach), as rc8.33; an IPv6 target's holder, else every route
- * that may reach it (route6_each, as for a file-system server; a target no route reaches leaves the
- * host inconclusive, STORAGE_SCAN_TARGET6). */
+ * table's longest route to it, as rc8.33 (rc8.34.4, CodeRabbit on #21362, F1: every next hop of a
+ * multipath one, route_each); an IPv6 target's holder, else every route that may reach it
+ * (route6_each, as for a file-system server; a target no route reaches leaves the host
+ * inconclusive, STORAGE_SCAN_TARGET6). */
 static void
 stor_target_mark(stor_mount *c, const fs_server *s) {
     char held[4][IFNAMSIZ];
-    const char *nd = s->family == 4 ? NULL : stor_server_holder(c->root, c->h, s, held);
-    if (s->family == 4) {
-        uint32_t v;
-        memcpy(&v, s->addr, sizeof v);
-        nd = stor_reach(c->h, c->r, c->nr, v);
-    }
+    const char *nd = stor_server_holder(c->root, c->h, s, held);
     if (nd) {
-        stor_mark *m = stor_add(c->h, nd, NULL, 0, c->flag);
-        if (m) {
-            stor_cpy(m->detail, sizeof m->detail, c->detail, strlen(c->detail));
-        }
+        stor_target_add(c, nd);
         return;
     }
     if (s->family == 4) {
+        uint32_t v;
+        memcpy(&v, s->addr, sizeof v);
+        route_each(c->r, c->nr, v, stor_target_add, c);
         return;
     }
     int fallback = 0;
@@ -4176,8 +4343,21 @@ stor_list_failed(stor_host *h, const char *path, int err) {
                                  niqlr_errno_name(err));
 }
 
+/* rc8.34.4 (CodeRabbit on #21362, F3): a storage probe's read of an attribute whose absence means
+ * another type (an NVMe transport, a SCSI host's proc_name or local_ib_device): r, its result, from
+ * niqlr_sys_read. ENOENT (or no error) skips the device; any other error makes the scan
+ * inconclusive, since the device may be the type the probe looks for (rc8.34.3 skipped it unsaid,
+ * so a storage card it would have marked looked clean). */
+static void
+stor_read_failed(stor_host *h, const char *path, int r) {
+    if (r < 0 && r != -ENOENT) {
+        stor_why(h, -r, "%.96s: %s", path, niqlr_errno_name(r));
+    }
+}
+
 /* NVMe over Fabrics controllers on RDMA: the netdev of their src_addr (or host_traddr), else the
- * route to their traddr (stor_target_mark; rc8.34's review: IPv6 too). */
+ * route to their traddr (stor_target_mark; rc8.34's review: IPv6 too). rc8.34.4 (F3): an RDMA
+ * controller whose address cannot be read makes the scan inconclusive. */
 static void
 stor_nvme(const char *root, const topo_route *r, int nr, stor_host *h) {
     char(*names)[64] = calloc(256, 64);
@@ -4193,11 +4373,15 @@ stor_nvme(const char *root, const topo_route *r, int nr, stor_host *h) {
     for (int i = 0; i < n; ++i) {
         char path[160], b[512];
         stor_fmt(path, sizeof path, "/sys/class/nvme/%s/transport", names[i]);
-        if (niqlr_sys_read(root, path, b, sizeof b) < 0 || strcmp(b, "rdma")) {
+        int rr = niqlr_sys_read(root, path, b, sizeof b);
+        if (rr < 0 || strcmp(b, "rdma")) {
+            stor_read_failed(h, path, rr);
             continue;
         }
         stor_fmt(path, sizeof path, "/sys/class/nvme/%s/address", names[i]);
-        if (niqlr_sys_read(root, path, b, sizeof b) < 0) {
+        rr = niqlr_sys_read(root, path, b, sizeof b);
+        if (rr < 0) {
+            stor_why(h, -rr, "%.96s: %s", path, niqlr_errno_name(rr)); /* an RDMA controller */
             continue;
         }
         fs_server src, dst;
@@ -4247,8 +4431,14 @@ stor_iser(const char *root, const topo_route *r, int nr, stor_host *h) {
                      sizeof path,
                      "%s/sys/class/iscsi_connection/%s",
                      root ? root : "",
-                     names[i]) >= (int)sizeof path ||
-            !realpath(path, real)) {
+                     names[i]) >= (int)sizeof path) {
+            continue;
+        }
+        if (!realpath(path, real)) {
+            const int e = errno; /* rc8.34.4 (F3): ENOENT, a connection gone; else unknown */
+            if (e != ENOENT) {
+                stor_why(h, e, "%.96s: %s", path + (root ? strlen(root) : 0), niqlr_errno_name(e));
+            }
             continue;
         }
         const char *host = NULL, *from = strstr(real, "/sys/devices/");
@@ -4266,16 +4456,28 @@ stor_iser(const char *root, const topo_route *r, int nr, stor_host *h) {
         stor_cpy(hostname, sizeof hostname, host, hl);
         char rel[128];
         stor_fmt(rel, sizeof rel, "/sys/class/scsi_host/%s/proc_name", hostname);
-        if (niqlr_sys_read(root, rel, b, sizeof b) < 0 || strcmp(b, "iser")) {
+        int rr = niqlr_sys_read(root, rel, b, sizeof b);
+        if (rr < 0 || strcmp(b, "iser")) {
+            stor_read_failed(h, rel, rr);
             continue;
         }
         fs_server tgt;
         stor_fmt(rel, sizeof rel, "/sys/class/iscsi_connection/%s/address", names[i]);
-        if (niqlr_sys_read(root, rel, b, sizeof b) < 0 || fs_server_of(b, strlen(b), &tgt) < 0) {
+        rr = niqlr_sys_read(root, rel, b, sizeof b);
+        if (rr < 0 || fs_server_of(b, strlen(b), &tgt) < 0) {
+            char prel[128];
             stor_fmt(
-                rel, sizeof rel, "/sys/class/iscsi_connection/%s/persistent_address", names[i]);
-            if (niqlr_sys_read(root, rel, b, sizeof b) < 0 ||
-                fs_server_of(b, strlen(b), &tgt) < 0) {
+                prel, sizeof prel, "/sys/class/iscsi_connection/%s/persistent_address", names[i]);
+            const int rp = niqlr_sys_read(root, prel, b, sizeof b);
+            if (rp < 0 || fs_server_of(b, strlen(b), &tgt) < 0) {
+                /* rc8.34.4 (CodeRabbit on #21362, F3): an iSER connection whose target neither
+                 * address gives cannot be placed: the scan is inconclusive (rc8.34.3 skipped it) */
+                const int e = rr < 0 ? rr : rp < 0 ? rp : -EINVAL;
+                stor_why(h,
+                         -e,
+                         "%.96s: %s",
+                         rr < 0 ? rel : prel,
+                         rr < 0 || rp < 0 ? niqlr_errno_name(e) : "unparsable");
                 continue;
             }
         }
@@ -4305,7 +4507,9 @@ stor_srp(const char *root, stor_host *h) {
     for (int i = 0; i < n; ++i) {
         char path[160], dev[64], b[32];
         stor_fmt(path, sizeof path, "/sys/class/scsi_host/%s/local_ib_device", names[i]);
-        if (niqlr_sys_read(root, path, dev, sizeof dev) <= 0) {
+        const int rr = niqlr_sys_read(root, path, dev, sizeof dev);
+        if (rr <= 0) {
+            stor_read_failed(h, path, rr); /* absent or empty: not an SRP host */
             continue;
         }
         stor_fmt(path, sizeof path, "/sys/class/scsi_host/%s/local_ib_port", names[i]);
@@ -4845,6 +5049,11 @@ res_fake(const char *root, stor_host *h, char *text) {
     for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char w[5][64];
         int nw = sscanf(line, "%63s %63s %63s %63s %63s", w[0], w[1], w[2], w[3], w[4]);
+        /* rc8.34.4 (CodeRabbit on #21362, F4): a blank line, or a fail record without its kind,
+         * holds nothing to read (rc8.34.3 compared w[0], or w[1], unset) */
+        if (nw < 1 || (nw < 2 && !strcmp(w[0], "fail"))) {
+            continue;
+        }
         if (nw >= 2 && !strcmp(w[0], "error")) {
             h->res = -atoi(w[1]) ? -atoi(w[1]) : -EIO;
             return;
@@ -4863,7 +5072,7 @@ res_fake(const char *root, stor_host *h, char *text) {
         }
         int kind = -1;
         for (int k = 0; k < RES_KINDS; ++k) {
-            if (!strcmp(w[nw >= 1 && !strcmp(w[0], "fail") ? 1 : 0], RES_KIND[k])) {
+            if (!strcmp(w[!strcmp(w[0], "fail") ? 1 : 0], RES_KIND[k])) {
                 kind = k;
             }
         }
@@ -5251,11 +5460,7 @@ niql_test_rdma_res(const char *root, char *buf, size_t cap) {
     }
     stor_res(root, h);
     size_t n = 0;
-#define D(...)                                                          \
-    do {                                                                \
-        int w_ = snprintf(buf + n, n < cap ? cap - n : 0, __VA_ARGS__); \
-        n += w_ > 0 ? (size_t)w_ : 0;                                   \
-    } while (0)
+#define D(...) niqlr_appendf(buf, cap, &n, __VA_ARGS__) /* rc8.34.4 (F5): never past buf */
     D("res %d\n", h->res);
     for (int k = 0; k < h->nres; ++k) {
         const stor_res_dev *d = &h->res_devs[k];
@@ -5636,11 +5841,7 @@ static void
 stor_reason(niql_remote_card *C, const stor_text *x) {
     char *r = C->reason;
     size_t cap = sizeof C->reason, n = 0;
-#define R(...)                                                        \
-    do {                                                              \
-        int w_ = snprintf(r + n, n < cap ? cap - n : 0, __VA_ARGS__); \
-        n += w_ > 0 ? (size_t)w_ : 0;                                 \
-    } while (0)
+#define R(...) niqlr_appendf(r, cap, &n, __VA_ARGS__) /* rc8.34.4 (F5): never past r */
     const char *sep = "";
     const uint32_t out = NIQL_REMOTE_CF_DEFAULT_ROUTE | CF_STORE | NIQL_REMOTE_CF_STORAGE_NET |
         NIQL_REMOTE_CF_UNCHECKED | NIQL_REMOTE_CF_NOT_RULED_OUT;
@@ -6255,6 +6456,13 @@ topo_run(const char *root,
         }
         job->set = job->set && any;
     }
+    if (job->exclude && job->cut) { /* rc8.34.4 (CodeRabbit on #21362, F2) */
+        niql__log(NIQL_LOG_WARN,
+                  "niql_remote: the job's exclusion list names more than %d devices, or one of %zu "
+                  "bytes or more: it cannot be held whole, so no card is taken as not excluded",
+                  TOPO_JOB,
+                  sizeof job->name[0]);
+    }
     free(names);
     /* Pairing: each GPU's nearest usable card or cards, if they share a switch with it. */
     for (int g = 0; g < t->ngpus; ++g) {
@@ -6366,7 +6574,11 @@ topo_run(const char *root,
          * unchecked, as for an incomplete scan. Without such a mark it holds no storage network,
          * and the other cards keep their verdicts, as rc8.33 kept them. */
         for (int c = 0; c < t->ncards; ++c) { /* entry 91: every such card's cause, read or not */
-            if (!cnds[c].scan || !cnds[c].scan_unread) {
+            /* rc8.34.4 (CodeRabbit on #21362, F6): a readable card whose netdevs are not all known
+             * (a listing that failed, or more than the list holds) hides a storage network as an
+             * unread one does; rc8.34.3 passed over it, NAMES_FULL refusing only that card */
+            const int unread = cnds[c].scan && cnds[c].scan_unread;
+            if (!unread && !cnds[c].full) {
                 continue;
             }
             const niql_remote_card *U = &t->cards[c];
@@ -6391,8 +6603,10 @@ topo_run(const char *root,
                 }
                 hazard = its || !any;
             }
-            if (hazard) {
+            if (hazard && unread) {
                 stor_why(h, -cnds[c].scan, "%s", STORAGE_SCAN_CARD);
+            } else if (hazard) {
+                stor_why(h, cnds[c].full_err, "%s", STORAGE_SCAN_CARD_NDS);
             }
         }
         stor_apply(h, t, cnds, tx, nets);
@@ -6936,12 +7150,8 @@ path_storage(const char *root, const char *dev, const char *why, niql_remote_pat
     } else {
         size_t n = 0;
         const char *sep = "";
-#define P(...)                                                                                  \
-    do {                                                                                        \
-        int w_ = snprintf(                                                                      \
-            out->reason + n, n < sizeof out->reason ? sizeof out->reason - n : 0, __VA_ARGS__); \
-        n += w_ > 0 ? (size_t)w_ : 0;                                                           \
-    } while (0)
+/* rc8.34.4 (F5): never past the reason */
+#define P(...) niqlr_appendf(out->reason, sizeof out->reason, &n, __VA_ARGS__)
         const char *uw = h->inconclusive[0] ? h->inconclusive :
             mine_full                       ? "its card's netdevs do not all fit" :
             unc[0]                          ? unc :
@@ -7613,6 +7823,253 @@ route6_nexthop(uint32_t id, int depth, uint32_t *ifx, int *nh, int *over) {
     return -EPROTO;
 }
 
+/* The devices of an RTA_MULTIPATH attribute's next hops (struct rtnexthop: rtnh_len, flags, hops,
+ * ifindex, each followed by its own attributes, at 4-byte steps), into ifx as route6_hop keeps
+ * them. 0, or -EPROTO for a next hop that runs past the attribute. */
+static int
+rtnl_hops(const uint8_t *q, size_t qr, uint32_t *ifx, int *nh, int *over) {
+    while (qr) {
+        uint16_t hl;
+        int32_t hi;
+        if (qr < 8) {
+            return -EPROTO;
+        }
+        memcpy(&hl, q, 2);
+        memcpy(&hi, q + 4, 4);
+        if (hl < 8 || hl > qr) {
+            return -EPROTO;
+        }
+        const size_t hs = ((size_t)hl + 3u) & ~(size_t)3u;
+        q += hs < qr ? hs : qr;
+        qr -= hs < qr ? hs : qr;
+        if (hi > 0) { /* a next hop that names no device: none */
+            route6_hop((uint32_t)hi, ifx, nh, over);
+        }
+    }
+    return 0;
+}
+
+/* ---------------------------------------------- the main table's IPv4 routes, every next hop
+ * rc8.34.4 (CodeRabbit on #21362, F1): /proc/net/route prints one line per route, with its first
+ * next hop, so a multipath route's other netdevs (a default route over two, a file server's route
+ * over two) were never seen. The kernel's route dump (RTM_GETROUTE, NLM_F_DUMP, AF_INET) names
+ * them all: RTA_OIF, RTA_MULTIPATH's next hops, or a nexthop object's devices (route6_nexthop). */
+#define RTNL_A_PRIORITY 6 /* RTA_PRIORITY */
+#define RTNL_A_TABLE 15 /* RTA_TABLE */
+#define RTNL_TABLE_MAIN 254 /* RT_TABLE_MAIN */
+#define RTNL_UNICAST 1 /* RTN_UNICAST */
+#define ROUTE4_BUF (64u << 10) /* one datagram of the dump: the kernel's are 32 KiB at most */
+#define ROUTE4_DUMP_MAX (16u << 20) /* a dump past it is not read whole (-EFBIG) */
+
+#if NIQL_TEST_HOOKS
+static int (*g_rtnl_dump_fn)(const void *req, size_t len, void *reply, size_t cap, void *arg);
+static void *g_rtnl_dump_arg;
+
+void
+niql_test_set_rtnl_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                        void *arg) {
+    g_rtnl_dump_fn = fn;
+    g_rtnl_dump_arg = arg;
+}
+#endif
+
+/* Whether topo_routes reads the dump: this host's (root NULL or ""), or a test tree's through its
+ * stand-in only. */
+static int
+route4_dump_wanted(const char *root) {
+#if NIQL_TEST_HOOKS
+    if (g_rtnl_dump_fn) {
+        return 1;
+    }
+#endif
+    return !root || !root[0];
+}
+
+/* One RTM_NEWROUTE of the dump: a unicast route of the main table whose next hops are more than
+ * one, or a nexthop object's, to fn (a single next hop is /proc's own line). 0, or -errno: -EPROTO
+ * an answer that cannot be read, -E2BIG more next hops than ROUTE6_HOPS, or a nexthop object's
+ * lookup's error (an object that names no device, a blackhole, has no netdev to add). */
+static int
+route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
+    if (h->nlmsg_len < NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)))) {
+        return -EPROTO;
+    }
+    rtnl_rtmsg rm;
+    memcpy(&rm, NLMSG_DATA(h), sizeof rm);
+    if (rm.family != AF_INET) {
+        return 0;
+    }
+    if (rm.dst_len > 32) {
+        return -EPROTO;
+    }
+    uint32_t table = rm.table, dst = 0, prio = 0, nhid = 0, ifx[ROUTE6_HOPS];
+    int nh = 0, over = 0;
+    const uint8_t *p = (const uint8_t *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(rtnl_rtmsg));
+    size_t rest = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)));
+    while (rest >= (size_t)NLA_HDRLEN) {
+        struct nlattr a;
+        memcpy(&a, p, sizeof a);
+        if (a.nla_len < NLA_HDRLEN || a.nla_len > rest) {
+            return -EPROTO;
+        }
+        const int type = a.nla_type & NLA_TYPE_MASK;
+        const uint8_t *q = p + NLA_HDRLEN;
+        const size_t qr = a.nla_len - NLA_HDRLEN;
+        if (qr == 4 && type == RTNL_A_TABLE) {
+            memcpy(&table, q, 4);
+        } else if (qr == 4 && type == RTNL_A_DST) {
+            memcpy(&dst, q, 4);
+        } else if (qr == 4 && type == RTNL_A_PRIORITY) {
+            memcpy(&prio, q, 4);
+        } else if (qr == 4 && type == RTNL_A_NH_ID) {
+            memcpy(&nhid, q, 4);
+        } else if (qr == 4 && type == RTNL_A_OIF) {
+            uint32_t x;
+            memcpy(&x, q, 4);
+            if (x) {
+                route6_hop(x, ifx, &nh, &over);
+            }
+        } else if (type == RTNL_A_MULTIPATH && rtnl_hops(q, qr, ifx, &nh, &over) < 0) {
+            return -EPROTO;
+        }
+        const size_t step = NLA_ALIGN(a.nla_len);
+        if (step >= rest) {
+            break;
+        }
+        p += step;
+        rest -= step;
+    }
+    if (table != RTNL_TABLE_MAIN || rm.type != RTNL_UNICAST) {
+        return 0;
+    }
+    if (nhid && !nh && !over) {
+        const int nr = route6_nexthop(nhid, 0, ifx, &nh, &over);
+        if (nr == -ENODEV) {
+            return 0;
+        }
+        if (nr < 0) {
+            return nr;
+        }
+    }
+    if (over) {
+        return -E2BIG;
+    }
+    if (nh > 1 || nhid) {
+        const uint32_t mask = rm.dst_len ? htonl(0xffffffffu << (32 - rm.dst_len)) : 0;
+        fn(arg, dst & mask, mask, (int)prio, ifx, nh);
+    }
+    return 0;
+}
+
+/* One datagram of the dump (n bytes at b), its routes to fn. 0 (more to come), 1 its end
+ * (NLMSG_DONE), or -errno: the dump's error (NLMSG_ERROR, or NLMSG_DONE's), -EAGAIN for a dump the
+ * kernel interrupted (NLM_F_DUMP_INTR: the table changed as it was read), or route4_msg's. */
+static int
+route4_batch(const uint8_t *b, size_t n, route4_fn fn, void *arg) {
+    int left = (int)n;
+    for (const struct nlmsghdr *h = (const struct nlmsghdr *)(const void *)b; NLMSG_OK(h, left);
+         h = NLMSG_NEXT(h, left)) {
+        if (h->nlmsg_seq != 1) {
+            continue;
+        }
+        if (h->nlmsg_flags & NLM_F_DUMP_INTR) {
+            return -EAGAIN;
+        }
+        if (h->nlmsg_type == NLMSG_DONE) {
+            int e = 0;
+            if (h->nlmsg_len >= NLMSG_LENGTH(sizeof e)) {
+                memcpy(&e, NLMSG_DATA(h), sizeof e);
+            }
+            return e < 0 ? e : 1;
+        }
+        if (h->nlmsg_type == NLMSG_ERROR) {
+            const struct nlmsgerr *e = NLMSG_DATA(h);
+            return h->nlmsg_len < NLMSG_LENGTH(sizeof *e) || e->error >= 0 ? -EPROTO : e->error;
+        }
+        if (h->nlmsg_type == RTNL_NEWROUTE) {
+            const int r = route4_msg(h, fn, arg);
+            if (r < 0) {
+                return r;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The main table's IPv4 routes as the kernel holds them (RTM_GETROUTE's dump), each of more than
+ * one next hop or on a nexthop object to fn (route4_msg). 0 when the dump was read whole, else
+ * -errno: it could not be asked or read (-ETIMEDOUT for a kernel silent for a second), -EFBIG past
+ * ROUTE4_DUMP_MAX, -ENOMEM, or route4_batch's. The test's stand-in (niql_test_set_rtnl_dump)
+ * answers in the kernel's place when it is set, the whole dump in one reply. */
+static int
+route4_dump(route4_fn fn, void *arg) {
+    struct {
+        struct nlmsghdr h;
+        rtnl_rtmsg r;
+    } req;
+
+    memset(&req, 0, sizeof req);
+    const size_t len = NLMSG_LENGTH(sizeof req.r);
+    req.h.nlmsg_len = (uint32_t)len;
+    req.h.nlmsg_type = RTNL_GETROUTE;
+    req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.h.nlmsg_seq = 1;
+    req.r.family = AF_INET;
+
+    union { /* h: the alignment of the messages in b */
+        struct nlmsghdr h;
+        uint8_t b[ROUTE4_BUF];
+    } *reply = malloc(sizeof *reply);
+
+    if (!reply) {
+        return -ENOMEM;
+    }
+    int r = 0;
+#if NIQL_TEST_HOOKS
+    if (g_rtnl_dump_fn) {
+        const int n = g_rtnl_dump_fn(&req, len, reply->b, sizeof reply->b, g_rtnl_dump_arg);
+        r = n < 0 ? n : route4_batch(reply->b, (size_t)n, fn, arg);
+        free(reply);
+        return r < 0 ? r : r == 1 ? 0 : -EPROTO; /* the reply holds the whole dump, its end too */
+    }
+#endif
+    const int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) {
+        r = -errno;
+        free(reply);
+        return r;
+    }
+    /* The kernel writes the dump as it is read: a bound, never a wait. */
+    const struct timeval tv = {.tv_sec = 1};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    struct sockaddr_nl to = {.nl_family = AF_NETLINK};
+    if (sendto(fd, &req, len, 0, (const struct sockaddr *)&to, sizeof to) < 0) {
+        r = -errno;
+    }
+    size_t total = 0;
+    while (r == 0) {
+        struct sockaddr_nl peer;
+        memset(&peer, 0, sizeof peer);
+        socklen_t fl = sizeof peer;
+        ssize_t n;
+        do {
+            n = recvfrom(fd, reply->b, sizeof reply->b, MSG_TRUNC, (struct sockaddr *)&peer, &fl);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            r = errno == EAGAIN || errno == EWOULDBLOCK ? -ETIMEDOUT : -errno;
+        } else if (peer.nl_pid != 0 || (size_t)n > sizeof reply->b) {
+            r = -EPROTO;
+        } else if ((total += (size_t)n) > ROUTE4_DUMP_MAX) {
+            r = -EFBIG;
+        } else {
+            r = route4_batch(reply->b, (size_t)n, fn, arg);
+        }
+    }
+    close(fd);
+    free(reply);
+    return r < 0 ? r : 0;
+}
+
 static int
 route6_query(const char *root,
              const uint8_t addr[16],
@@ -7757,27 +8214,8 @@ route6_query(const char *root,
                 }
             } else if (type == RTNL_A_NH_ID && qr == 4) {
                 memcpy(&nhid, q, 4);
-            } else if (type == RTNL_A_MULTIPATH) {
-                /* The next hops: struct rtnexthop (rtnh_len, flags, hops, ifindex), each followed
-                 * by its own attributes, at 4-byte steps. */
-                while (qr) {
-                    uint16_t hl;
-                    int32_t hi;
-                    if (qr < 8) {
-                        return -EPROTO;
-                    }
-                    memcpy(&hl, q, 2);
-                    memcpy(&hi, q + 4, 4);
-                    if (hl < 8 || hl > qr) {
-                        return -EPROTO;
-                    }
-                    const size_t hs = ((size_t)hl + 3u) & ~(size_t)3u;
-                    q += hs < qr ? hs : qr;
-                    qr -= hs < qr ? hs : qr;
-                    if (hi > 0) { /* a next hop that names no device: none */
-                        route6_hop((uint32_t)hi, ifx, &nh, &over);
-                    }
-                }
+            } else if (type == RTNL_A_MULTIPATH && rtnl_hops(q, qr, ifx, &nh, &over) < 0) {
+                return -EPROTO; /* rc8.34.4: the next hops' reader, shared with route4_msg */
             }
             const size_t step = NLA_ALIGN(a.nla_len);
             if (step >= rest) {
@@ -8113,6 +8551,12 @@ niql_test_set_rtnl_link(int (*fn)(const void *req, size_t len, void *reply, size
     (void)fn, (void)arg;
 }
 
+void
+niql_test_set_rtnl_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                        void *arg) {
+    (void)fn, (void)arg;
+}
+
 /* No sysfs listings here. */
 void
 niql_test_set_readdir_fail(const char *path_has, int after, int err) {
@@ -8338,8 +8782,26 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
     f->route_dev[0] = f->arp_dev[0] = 0;
 }
 
+#if NIQL_TEST_HOOKS
+/* rc8.34.4 (F10): as on Linux. */
+static _Thread_local int g_random_fail, g_random_skip;
+
+NIQL_API void
+niql_test_set_random_fail(int err, int skip) {
+    g_random_fail = err > 0 ? err : 0;
+    g_random_skip = skip > 0 ? skip : 0;
+}
+#endif
+
 int
 niqlr_random(void *buf, size_t n) {
+#if NIQL_TEST_HOOKS
+    if (g_random_fail && g_random_skip-- == 0) {
+        const int e = g_random_fail;
+        g_random_fail = 0;
+        return -e;
+    }
+#endif
     arc4random_buf(buf, n);
     return 0;
 }

@@ -510,11 +510,7 @@ topo_tags(const niql_remote_card *c, char *buf, size_t cap) {
     size_t n = 0;
     const char *sep = "";
     buf[0] = 0;
-#define TAG(...)                                                        \
-    do {                                                                \
-        int w_ = snprintf(buf + n, n < cap ? cap - n : 0, __VA_ARGS__); \
-        n += w_ > 0 ? (size_t)w_ : 0;                                   \
-    } while (0)
+#define TAG(...) niqlr_appendf(buf, cap, &n, __VA_ARGS__) /* rc8.34.4 (F5): never past buf */
 
     static const struct {
         uint32_t f;
@@ -580,11 +576,7 @@ topo_describe(const niql_remote_topo *t, char *buf, size_t cap) {
         return -ENOMEM;
     }
     size_t n = 0;
-#define TOPO_OUT(...)                                                      \
-    do {                                                                   \
-        int w_ = snprintf(line + n, n < lcap ? lcap - n : 0, __VA_ARGS__); \
-        n += w_ > 0 ? (size_t)w_ : 0;                                      \
-    } while (0)
+#define TOPO_OUT(...) niqlr_appendf(line, lcap, &n, __VA_ARGS__) /* rc8.34.4 (F5) */
     char a[160];
     if (t->choice >= 0) {
         const niql_remote_card *c = &t->cards[t->choice];
@@ -1457,12 +1449,6 @@ tcp_tune(int fd) {
 }
 
 static int
-set_cloexec(int fd) {
-    int fl = fcntl(fd, F_GETFD);
-    return fl < 0 || fcntl(fd, F_SETFD, fl | FD_CLOEXEC) < 0 ? -errno : 0;
-}
-
-static int
 set_nonblock(int fd, int on) {
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0) {
@@ -1470,6 +1456,47 @@ set_nonblock(int fd, int on) {
     }
     fl = on ? fl | O_NONBLOCK : fl & ~O_NONBLOCK;
     return fcntl(fd, F_SETFL, fl) < 0 ? -errno : 0;
+}
+
+#if !defined(__linux__)
+/* Darwin: fd made close-on-exec, or -1 with errno (fd closed). */
+static int
+cloexec_or_close(int fd) {
+    const int fl = fcntl(fd, F_GETFD);
+    if (fl < 0 || fcntl(fd, F_SETFD, fl | FD_CLOEXEC) < 0) {
+        const int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+#endif
+
+/* rc8.34.4 (CodeRabbit on #21362, F8): every socket the library makes of its own is close-on-exec
+ * from its making, so a thread that forks and execs meanwhile cannot hand it on (a child holding a
+ * stream keeps it open after the parent's close, and the peer sees no EOF). Linux: SOCK_CLOEXEC and
+ * accept4; Darwin, the test backend, has neither and sets it right after. As socket and accept:
+ * the fd, or -1 with errno. rc8.34.3 set it after socket and accept here, and niql_pair.c's pin
+ * check never did; niqlr_socket_cloexec serves both. */
+int
+niqlr_socket_cloexec(int domain, int type) {
+#if defined(__linux__)
+    return socket(domain, type | SOCK_CLOEXEC, 0);
+#else
+    const int fd = socket(domain, type, 0);
+    return fd < 0 ? fd : cloexec_or_close(fd);
+#endif
+}
+
+static int
+cloexec_accept(int lfd) {
+#if defined(__linux__)
+    return accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+#else
+    const int fd = accept(lfd, NULL, NULL);
+    return fd < 0 ? fd : cloexec_or_close(fd);
+#endif
 }
 
 #if NIQL_TEST_HOOKS
@@ -1482,8 +1509,8 @@ niqlr_test_accept_stream_fd(void) {
     if (real && atomic_compare_exchange_strong(&g_accept_real, &real, real - 1)) {
         return -1;
     }
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd >= 0 && (set_cloexec(fd) < 0 || set_nonblock(fd, 1) < 0)) {
+    const int fd = niqlr_socket_cloexec(AF_INET, SOCK_STREAM);
+    if (fd >= 0 && set_nonblock(fd, 1) < 0) {
         close(fd);
         return -1;
     }
@@ -1783,12 +1810,9 @@ niql_remote_egress_addr(const char *peer_ipv4, char *src, size_t cap) {
         return -ENOSPC;
     }
     /* Connecting a datagram socket picks the route and the source address; nothing is sent. */
-    NIQLR_SCOPED_FD int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    NIQLR_SCOPED_FD int fd = niqlr_socket_cloexec(AF_INET, SOCK_DGRAM);
     if (fd < 0) {
         return -errno;
-    }
-    if ((r = set_cloexec(fd)) < 0) {
-        return r;
     }
     if (connect(fd, (const struct sockaddr *)&peer, sizeof peer) < 0) {
         return -errno;
@@ -1939,14 +1963,13 @@ tcp_listen(niql_remote *ep, int pinned) {
     struct sockaddr_storage ss;
     socklen_t sl;
     make_addr(family, addr, 0, &ss, &sl);
-    NIQLR_SCOPED_FD int fd = socket(family == 4 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
+    NIQLR_SCOPED_FD int fd = niqlr_socket_cloexec(family == 4 ? AF_INET : AF_INET6, SOCK_STREAM);
     if (fd < 0) {
         return -errno;
     }
     /* The pinned listener binds to the pin's netdev before the address and listen. */
     char bound[sizeof ep->tcp_dev];
-    if ((r = set_cloexec(fd)) < 0 ||
-        (r = tcp_bind_local(ep->d,
+    if ((r = tcp_bind_local(ep->d,
                             fd,
                             family,
                             addr,
@@ -2091,7 +2114,7 @@ accept_pin(niql_remote *ep, int pinned) {
     }
 }
 
-/* accept, or in a test the hook's endless stream */
+/* accept (close-on-exec from its making: cloexec_accept), or in a test the hook's endless stream */
 static int
 tcp_accept_one(int lfd) {
 #if NIQL_TEST_HOOKS
@@ -2100,7 +2123,7 @@ tcp_accept_one(int lfd) {
         return fake;
     }
 #endif
-    return accept(lfd, NULL, NULL);
+    return cloexec_accept(lfd);
 }
 
 static int
@@ -2198,7 +2221,7 @@ tcp_accept(niql_remote *ep, uint64_t deadline) {
                     r = -errno;
                     goto out;
                 }
-                if (np == NIQLR_PENDING || set_cloexec(fd) < 0 || set_nonblock(fd, 1) < 0) {
+                if (np == NIQLR_PENDING || set_nonblock(fd, 1) < 0) {
                     close(fd);
                     ep->st.errors++;
                     continue;
@@ -2254,11 +2277,12 @@ tcp_dial_port(niql_remote *ep,
     if (r < 0) {
         return r;
     }
-    NIQLR_SCOPED_FD int fd = socket(peer->family == 4 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
+    NIQLR_SCOPED_FD int fd =
+        niqlr_socket_cloexec(peer->family == 4 ? AF_INET : AF_INET6, SOCK_STREAM);
     if (fd < 0) {
         return -errno;
     }
-    if ((r = set_cloexec(fd)) < 0 || (r = set_nonblock(fd, 1)) < 0) {
+    if ((r = set_nonblock(fd, 1)) < 0) {
         return r;
     }
     /* Bind the declared interface (if any) so the route matches it; with a pin, its netdev too. */
@@ -3034,6 +3058,19 @@ recv_wait(niql_remote *ep, void *buf, uint32_t cap, uint32_t *len, uint64_t dead
             continue; /* a liveness step, not the caller's deadline */
         }
         if (r == -ETIMEDOUT) {
+            NIQL_HOOK(NIQL_HOOK_REMOTE_AFTER_TIMEOUT);
+            /* rc8.34.4 (CodeRabbit on #21362, F9): TCP's check reads only the buffer, so first the
+             * socket's bytes, one read without waiting, as at NIQL_NO_WAIT: a frame that came after
+             * the poll timed out is returned, not a timeout. VERBS's check polls its queue. */
+            if (ep->transport == NIQL_REMOTE_TCP) {
+                const int d = be_drain(ep);
+                if (d < 0) {
+                    if (d == -ECONNRESET) {
+                        st->hangups++;
+                    }
+                    return recv_failed(ep, d);
+                }
+            }
             int f = be_poll(ep, buf, cap, len);
             if (f > 0) {
                 st->timeouts_with_work++;
@@ -3880,11 +3917,38 @@ mq_verdict(niql_remote_measure *m, mq_pair *p, uint32_t k) {
     mq_queue(p, MQ_VERDICT, NIQL_REMOTE_MEASURE_FD, p->leg.tcp);
 }
 
+/* The timing side's end without its verdicts: every open pair fails, at the deadline (r 0:
+ * -ETIMEDOUT) or on the poll's error (r < 0). A pair whose frame is pending fails as its send
+ * (mq_send_failed); at the deadline an endpoint's stream is failed too, as a frame of it may be
+ * torn. A waiting pair fails on the side it waits for. Completed pairs keep their verdicts. */
+static void
+mq_expire(niql_remote_measure *out, mq_pair *p, uint32_t n, int r) {
+    for (uint32_t i = 0; i < n; ++i) {
+        mq_pair *x = &p[i];
+        if (x->state == MQ_SEND) {
+            int e = r < 0 ? r : -ETIMEDOUT;
+            if (x->to && r == 0) { /* a frame it may hold torn: its stream is lost */
+                niqlr_fail(x->to, -ETIMEDOUT);
+                e = x->to->failure;
+            }
+            mq_send_failed(&out[i], x, e);
+        } else if (x->state != MQ_DONE) {
+            mq_fail(&out[i],
+                    x,
+                    r < 0 ? r : -ETIMEDOUT,
+                    x->step % 2 ? NIQL_REMOTE_MEASURE_FD : NIQL_REMOTE_MEASURE_EP);
+        }
+    }
+}
+
 /* The timing side of n pairs, each with its socket (fds) or its TCP endpoint (tcp_eps). rc8.34:
  * every frame goes without blocking (mq_push), one pending per pair, whose room the call's one
  * poll waits for beside the other pairs' replies; a pair whose frame is still pending at the
  * deadline fails alone (-ETIMEDOUT; an endpoint's stream is failed too, as a frame of it may be
- * torn), and the others keep their verdicts. */
+ * torn), and the others keep their verdicts. rc8.34.4 (CodeRabbit on #21362, F11): no work once
+ * the deadline has passed, even with a reply ready (mq_expire at the loop's top and after each
+ * poll). rc8.34.3 read a reply that was ready then and sent its pair's next frame, or its verdict,
+ * after the deadline. */
 static int32_t
 mq_time(niql_remote *const *eps,
         const int *fds,
@@ -3929,7 +3993,14 @@ mq_time(niql_remote *const *eps,
                     NIQL_REMOTE_MEASURE_EP);
             continue;
         }
-        niqlr_random(&p[i].nonce, sizeof p[i].nonce);
+        /* rc8.34.4 (CodeRabbit on #21362, F10): a nonce that could not be made fails its pair, with
+         * no start frame (failed 0: neither leg's probe or reply); the other pairs go on. rc8.34.3
+         * sent the start with a zero nonce. */
+        const int rr = niqlr_random(&p[i].nonce, sizeof p[i].nonce);
+        if (rr < 0) {
+            mq_fail(m, &p[i], rr, 0);
+            continue;
+        }
         mq_put(p[i].out, MQ_START, 0, k + 1, p[i].nonce, k, 0);
         mq_queue(&p[i], MQ_START, NIQL_REMOTE_MEASURE_FD, p[i].leg.tcp);
         p[i].due = start;
@@ -3938,6 +4009,10 @@ mq_time(niql_remote *const *eps,
      * its second leg's fd, then gap_ns before its next probe. The first round is the warm-up. */
     for (;;) {
         uint64_t now = niql_now_ns(), wake = deadline;
+        if (now >= deadline) {
+            mq_expire(out, p, n, 0);
+            break;
+        }
         uint32_t m = 0, open = 0;
         for (uint32_t i = 0; i < n; ++i) {
             mq_pair *x = &p[i];
@@ -3988,23 +4063,8 @@ mq_time(niql_remote *const *eps,
         if (r == -EINTR) {
             continue;
         }
-        if (r < 0 || (r == 0 && wake == deadline && niql_now_ns() >= deadline)) {
-            for (uint32_t i = 0; i < n; ++i) {
-                mq_pair *x = &p[i];
-                if (x->state == MQ_SEND) {
-                    int e = r < 0 ? r : -ETIMEDOUT;
-                    if (x->to && r == 0) { /* a frame it may hold torn: its stream is lost */
-                        niqlr_fail(x->to, -ETIMEDOUT);
-                        e = x->to->failure;
-                    }
-                    mq_send_failed(&out[i], x, e);
-                } else if (x->state != MQ_DONE) {
-                    mq_fail(&out[i],
-                            x,
-                            r < 0 ? r : -ETIMEDOUT,
-                            x->step % 2 ? NIQL_REMOTE_MEASURE_FD : NIQL_REMOTE_MEASURE_EP);
-                }
-            }
+        if (r < 0 || niql_now_ns() >= deadline) { /* the deadline, even with a pair ready */
+            mq_expire(out, p, n, r < 0 ? r : 0);
             break;
         }
         for (uint32_t q = 0; q < m && r > 0; ++q) {
@@ -4076,8 +4136,16 @@ niql_remote_measure_time2(niql_remote *const *eps,
     return r;
 }
 
+/* rc8.34.4 (CodeRabbit on #21362, F11's family): -ETIMEDOUT once the deadline has passed, else 0,
+ * before each frame mq_answer_recv reads or writes: no work past it, even with a frame waiting. */
+static int
+mq_late(uint64_t deadline_ns) {
+    return niql_now_ns() >= deadline_ns ? -ETIMEDOUT : 0;
+}
+
 /* One pair, waiting as a receiving thread does: each endpoint's frames in niql_remote_recv
- * (NIQL_REMOTE_MEASURE_WAIT_RECV), a socket's by reads. */
+ * (NIQL_REMOTE_MEASURE_WAIT_RECV), a socket's by reads. rc8.34.4 (F11's family): never past the
+ * deadline (mq_late), as mq_answer_poll; rc8.34.3 read a frame waiting there and answered it. */
 static int32_t
 mq_answer_recv(niql_remote *ep, const mq_leg *leg, uint64_t deadline_ns, niql_remote_measure *out) {
     memset(out, 0, sizeof *out);
@@ -4089,8 +4157,10 @@ mq_answer_recv(niql_remote *ep, const mq_leg *leg, uint64_t deadline_ns, niql_re
         cap = leg->tcp->max_msg;
     }
     uint8_t f[MQ_FRAME] = {0}, *buf = malloc(cap);
-    int r = buf ? mq_leg_read(leg, f, buf, cap, deadline_ns) : -ENOMEM,
-        side = NIQL_REMOTE_MEASURE_FD;
+    int r = buf ? mq_late(deadline_ns) : -ENOMEM, side = NIQL_REMOTE_MEASURE_FD;
+    if (r == 0) {
+        r = mq_leg_read(leg, f, buf, cap, deadline_ns);
+    }
     uint64_t nonce = get64(f + 8), k = get64(f + 16);
     if (r == 0 &&
         (!mq_is(f, MQ_START, nonce) || !k || k > NIQL_REMOTE_MEASURE_MAX_ROUNDS ||
@@ -4104,8 +4174,11 @@ mq_answer_recv(niql_remote *ep, const mq_leg *leg, uint64_t deadline_ns, niql_re
     for (uint32_t step = 0; r == 0 && step < 2 * (k + 1); ++step) {
         side = step % 2 ? NIQL_REMOTE_MEASURE_FD : NIQL_REMOTE_MEASURE_EP;
         /* Parked as in real use: the endpoint's own receive. */
-        r = side == NIQL_REMOTE_MEASURE_EP ? mq_recv_frame(ep, f, buf, cap, deadline_ns) :
-                                             mq_leg_read(leg, f, buf, cap, deadline_ns);
+        r = mq_late(deadline_ns);
+        if (r == 0) {
+            r = side == NIQL_REMOTE_MEASURE_EP ? mq_recv_frame(ep, f, buf, cap, deadline_ns) :
+                                                 mq_leg_read(leg, f, buf, cap, deadline_ns);
+        }
         if (r == 0 &&
             (!mq_is(f, MQ_PROBE, nonce) || f[5] != side || get16(f + 6) != (uint16_t)step)) {
             r = -EPROTO;
@@ -4120,12 +4193,18 @@ mq_answer_recv(niql_remote *ep, const mq_leg *leg, uint64_t deadline_ns, niql_re
 #endif
         f[4] = MQ_REPLY;
         side = NIQL_REMOTE_MEASURE_FD;
-        r = write_full(leg->fd, f, MQ_FRAME, deadline_ns);
-        r = r == -EPIPE ? -ECONNRESET : r; /* as mq_sock_push: a peer that closed */
+        r = mq_late(deadline_ns);
+        if (r == 0) {
+            r = write_full(leg->fd, f, MQ_FRAME, deadline_ns);
+            r = r == -EPIPE ? -ECONNRESET : r; /* as mq_sock_push: a peer that closed */
+        }
     }
     if (r == 0) {
         side = NIQL_REMOTE_MEASURE_FD;
-        r = mq_leg_read(leg, f, buf, cap, deadline_ns);
+        r = mq_late(deadline_ns);
+        if (r == 0) {
+            r = mq_leg_read(leg, f, buf, cap, deadline_ns);
+        }
         if (r == 0 &&
             (!mq_is(f, MQ_VERDICT, nonce) ||
              (f[5] != NIQL_REMOTE_MEASURE_EP && f[5] != NIQL_REMOTE_MEASURE_FD))) {
@@ -4267,11 +4346,29 @@ ma_frame(niql_remote_measure *m, mq_ans *a, const uint8_t *f, int fd) {
     return ma_reply(m, a, fd);
 }
 
+/* The poll-loop answer's end without its verdicts: every open pair fails, at the deadline (r 0:
+ * -ETIMEDOUT) or on the poll's error (r < 0), on the side it waits for: its endpoint's probe, or
+ * its socket (a frame, or its reply's room). Completed pairs keep their verdicts. */
+static void
+ma_expire(niql_remote_measure *out, mq_ans *a, uint32_t n, int r) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (a[i].stage != MA_DONE) {
+            int side = a[i].stage == MA_STEP && a[i].step % 2 == 0 && !a[i].sending ?
+                NIQL_REMOTE_MEASURE_EP :
+                NIQL_REMOTE_MEASURE_FD;
+            ma_fail(&out[i], &a[i], r < 0 ? r : -ETIMEDOUT, side);
+        }
+    }
+}
+
 /* n pairs from one thread, waiting as a caller's own poll loop does
  * (NIQL_REMOTE_MEASURE_WAIT_POLL): an endpoint's probe by niql_remote_arm, then poll on its wait
  * fd, then niql_remote_recv(NIQL_NO_WAIT); a socket's frames by poll and MSG_DONTWAIT reads; each
  * reply by MSG_DONTWAIT, its rest waiting for POLLOUT in the same poll (rc8.34, ma_reply), so a
- * pair whose socket has no room holds up no other pair. Never pinned. */
+ * pair whose socket has no room holds up no other pair. Never pinned. rc8.34.4 (CodeRabbit on
+ * #21362, F11): no work once the deadline has passed (ma_expire at the loop's top, and after each
+ * poll, or the poll it skips for an endpoint ready at arm). rc8.34.3 skipped the poll, and the
+ * deadline with it, while an endpoint was ready, and answered on past it. */
 static int32_t
 mq_answer_poll(niql_remote *const *eps,
                const int *fds,
@@ -4307,6 +4404,10 @@ mq_answer_poll(niql_remote *const *eps,
         }
     }
     for (;;) {
+        if (niql_now_ns() >= deadline) {
+            ma_expire(out, a, n, 0);
+            break;
+        }
         uint32_t m = 0, open = 0, ready = 0;
         for (uint32_t i = 0; i < n; ++i) {
             mq_ans *x = &a[i];
@@ -4346,15 +4447,8 @@ mq_answer_poll(niql_remote *const *eps,
         if (r == -EINTR) {
             continue;
         }
-        if (r < 0 || (!ready && r == 0)) {
-            for (uint32_t i = 0; i < n; ++i) {
-                if (a[i].stage != MA_DONE) {
-                    int side = a[i].stage == MA_STEP && a[i].step % 2 == 0 && !a[i].sending ?
-                        NIQL_REMOTE_MEASURE_EP :
-                        NIQL_REMOTE_MEASURE_FD;
-                    ma_fail(&out[i], &a[i], r < 0 ? r : -ETIMEDOUT, side);
-                }
-            }
+        if (r < 0 || (!ready && r == 0) || niql_now_ns() >= deadline) {
+            ma_expire(out, a, n, r < 0 ? r : 0);
             break;
         }
         for (uint32_t i = 0; i < n; ++i) { /* the endpoints ready at arm */
@@ -4448,7 +4542,10 @@ niql_remote_measure_describe(const niql_remote_measure *m, char *buf, size_t cap
     const int tcp = m->leg == NIQL_REMOTE_MEASURE_LEG_TCP;
     const char *two = tcp ? "tcp" : "socket";
     char line[256];
-    if (m->status < 0 || !m->choice) {
+    if (m->status < 0 && !m->failed) {
+        /* rc8.34.4 (F10): neither leg failed (a nonce that could not be made) */
+        snprintf(line, sizeof line, "no verdict (%s)", niqlr_errno_name(m->status));
+    } else if (m->status < 0 || !m->choice) {
         snprintf(line,
                  sizeof line,
                  "no verdict (%s on the %s side)",

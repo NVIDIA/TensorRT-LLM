@@ -778,7 +778,8 @@ describe_pin(const niql_remote_topo_opts *opts,
         return;
     }
     niqlr_sys_pin_facts(root, d->card.netdev, d->card.ipv4, p);
-    int fd = unsure ? -1 : socket(AF_INET, SOCK_STREAM, 0);
+    /* rc8.34.4 (F8's family): close-on-exec from its making, as every socket of the library's */
+    int fd = unsure ? -1 : niqlr_socket_cloexec(AF_INET, SOCK_STREAM);
     if (fd >= 0) {
         p->bind_ok = niql_remote_pin_socket(fd, d->card.netdev) == 0;
         close(fd);

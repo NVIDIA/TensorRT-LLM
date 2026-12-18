@@ -385,6 +385,13 @@ niql_test_set_rtnl(int (*fn)(const void *req, size_t len, void *reply, size_t ca
 NIQL_API void
 niql_test_set_rtnl_link(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
                         void *arg);
+/* rc8.34.4 (CodeRabbit on #21362, F1): the main table's IPv4 route dump (RTM_GETROUTE, NLM_F_DUMP),
+ * which names every next hop of a multipath route: fn answers the dump request in the kernel's
+ * place, the whole dump in one reply ending NLMSG_DONE (its length, or -errno), NULL the kernel;
+ * with it set, a test tree reads the dump too (tests, Linux). */
+NIQL_API void
+niql_test_set_rtnl_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                        void *arg);
 /* rc8.32 (#21362 O4): the first listing this thread opens whose path contains path_has fails, after
  * `after` entries that do not begin with '.', with errno err; after -1: its open fails instead
  * (once; NULL, after < -1 or err <= 0: none) (tests, Linux). */
@@ -413,6 +420,10 @@ niql_test_set_link_fail(const char *path_has, int err, int n);
  * with 0 (tests, Linux). */
 NIQL_API void
 niql_test_set_addr_lookup_fail(int err);
+/* rc8.34.4 (CodeRabbit on #21362, F10): this thread's niqlr_random fails once with errno err after
+ * skip more calls succeed (err 0: none) (tests). */
+NIQL_API void
+niql_test_set_random_fail(int err, int skip);
 /* rc8.32: the PCI listing's first capacity in the topology's GPU scan (0: its own, 1024), so a
  * test's few functions make the listing grow (tests, Linux). */
 NIQL_API void

@@ -74,7 +74,7 @@ extern "C" {
  * (niql_remote_netdev_rules) and the #21362 review's fixes; rc8.29: niql_load; rc8.28: the team's
  * TCP links; rc8.27: niql_remote_team */
 #define NIQL_ABI_MINOR 9
-#define NIQL_VERSION "1.0.0-rc8.34.3"
+#define NIQL_VERSION "1.0.0-rc8.34.4"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX

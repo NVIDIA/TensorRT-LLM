@@ -1763,7 +1763,8 @@ enum {
     /* remote readers: no link. Neither kind could carry (RDMA: no card, or a slot past the port's
      * largest message; TCP: no address), or the chosen kind's link failed at setup */
     NIQL_TEAM_R_REMOTE = 2,
-    NIQL_TEAM_R_SEGMENT = 3, /* shared memory: create, map or bind failed */
+    NIQL_TEAM_R_SEGMENT = 3, /* shared memory: create (rc8.34.4: its names' random bits too), map or
+                                bind failed */
     NIQL_TEAM_R_PEER = 4, /* a member declined, or sent an inconsistent blob */
     /* LB: no active InfiniBand card on the far socket; rc8.34: or one could not be read, lb_errno
      * set (the listing of the devices, a far device's ports, or a port's state failed) */

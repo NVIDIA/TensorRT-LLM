@@ -29,17 +29,22 @@
 #include "niql_remote.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifndef NIQL_REMOTE_HAVE_VERBS
 #define NIQL_REMOTE_HAVE_VERBS 0
 #endif
 
 /* Test-only hook points of the receive wait (niql_test.h has the same
- * values): after the first check, after the arm, right before the sleep. */
+ * values): after the first check, after the arm, right before the sleep;
+ * rc8.34.4: after a sleep that timed out at the caller's deadline, before the
+ * last check. */
 #define NIQL_HOOK_REMOTE_AFTER_CHECK 3
 #define NIQL_HOOK_REMOTE_AFTER_ARM 4
 #define NIQL_HOOK_REMOTE_BEFORE_SLEEP 5
+#define NIQL_HOOK_REMOTE_AFTER_TIMEOUT 6
 
 #define NIQLR_TOKEN_BYTES 32
 #define NIQLR_MAX_MSG_LIMIT 65536u
@@ -162,6 +167,20 @@ struct niql_remote {
 static inline int
 niqlr_sends(const niql_remote *ep) {
     return (ep->role & NIQL_REMOTE_ROLE_SEND) && (ep->peer_role & NIQL_REMOTE_ROLE_RECV);
+}
+
+/* rc8.34.4 (CodeRabbit on #21362, F5): one clause of a text built in buf (cap bytes) at *n, its
+ * logical length: *n grows by what the whole clause takes, as snprintf counts it, while the write
+ * stops at the buffer's end, NUL-terminated, and no pointer past buf + cap is formed (rc8.34.3's
+ * appends formed buf + n after a cut clause). A NULL buf (cap 0) only counts. */
+static inline void __attribute__((format(printf, 4, 5)))
+niqlr_appendf(char *buf, size_t cap, size_t *n, const char *fmt, ...) {
+    char *at = buf && *n < cap ? buf + *n : NULL;
+    va_list ap;
+    va_start(ap, fmt);
+    const int w = vsnprintf(at, at ? cap - *n : 0, fmt, ap);
+    va_end(ap);
+    *n += w > 0 ? (size_t)w : 0;
 }
 
 /* ------------------------------------------------------- sysfs and procfs */
@@ -402,6 +421,11 @@ NIQL_HIDDEN uint32_t
 niqlr_sys_memlock_kib(void);
 NIQL_HIDDEN int
 niqlr_random(void *buf, size_t n);
+/* rc8.34.4 (CodeRabbit on #21362, F8, and its family): a socket that is close-on-exec from its
+ * making (niql_remote.c): the library's every socket of its own, so a thread that forks and execs
+ * meanwhile cannot hand one on. As socket(domain, type, 0): the fd, or -1 with errno. */
+NIQL_HIDDEN int
+niqlr_socket_cloexec(int domain, int type);
 
 /* The CPU team's remote links (below): one end's facts for the other, carried in the team's
  * setup blobs, so defined in every build. */
