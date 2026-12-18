@@ -273,6 +273,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     # The target's prefill indexer proxy rule (MiniMaxM31MsaSparseAttention.with_prefill_proxy); None plans the plain
     # proxy pass.
     prefill_proxy_rule: ClassVar[Optional[PrefillProxyRule]] = None
+    # Whether prepare()'s slot mapping builds the device req_to_token / slot_ids tables, which this metadata never
+    # reads. None builds them only while no H2D cache is active; a target's subclass may fix the choice.
+    msa_slot_device_tables: ClassVar[Optional[bool]] = None
     # Short-sequence steps (MsaRuntimePolicy.short_sequence_identity): every query token has at most topk valid
     # blocks, so the selection is the identity table [kv_heads, tokens, topk] = (i < n_valid ? i : -1), staged here
     # by prepare(). _msa_short_ok says whether this step staged it.
@@ -1439,7 +1442,11 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
             qo_offset_cpu=qo_offset_cpu,
             device=cache_device,
             # Only out_cache_loc and the host block ids are read here; stage the slots straight from the host.
-            device_tables=not h2d_cache.enabled(),
+            device_tables=(
+                not h2d_cache.enabled()
+                if self.msa_slot_device_tables is None
+                else self.msa_slot_device_tables
+            ),
         )
         out_cache_loc = mapping.out_cache_loc
         # Only fmha_sm100 reads the flattened page table (the decode kernels

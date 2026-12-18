@@ -6,7 +6,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
-from partial_json_parser.core.exceptions import MalformedJSON
+from partial_json_parser.core.exceptions import MalformedJSON, PartialJSON
 from partial_json_parser.core.options import Allow
 from xgrammar.structural_tag import StructuralTag
 
@@ -14,7 +14,8 @@ from tensorrt_llm.logger import logger
 
 from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .core_types import StreamingParseResult, ToolCallItem, _GetInfoFunc
-from .utils import find_common_prefix, is_complete_json, partial_json_loads
+from .utils import (_NON_STRICT_JSON_DECODER, find_common_prefix,
+                    is_complete_json, partial_json_loads)
 
 # A tool name, optionally qualified by the groups it was declared under:
 # `apply_patch`, `functions.apply_patch`, `functions.collaboration.send_message`.
@@ -81,6 +82,7 @@ class BaseToolParser(ABC):
     # serving path may then take the streamed calls as final instead of
     # re-parsing the whole text at the end of the stream.
     streaming_matches_whole_parse: bool = False
+    _strict_json: bool = True
 
     def __init__(self):
         self.grammar_constrained: bool = False
@@ -97,6 +99,7 @@ class BaseToolParser(ABC):
         # Flag for whether current tool's name has been sent to client.
         # Tool names sent first with empty parameters, then arguments stream incrementally.
         self.current_tool_name_sent: bool = False
+        self._current_tool_name: Optional[str] = None
         # Tracks raw JSON string content streamed to client for each tool's arguments.
         # Critical for serving layer to calculate remaining content when streaming ends.
         # Each index corresponds to a tool_id. Example: ['{"location": "San Francisco"', '{"temp": 72']
@@ -171,7 +174,7 @@ class BaseToolParser(ABC):
         results = []
         for act in action:
             name = act.get("name")
-            if name:
+            if isinstance(name, str) and name:
                 if name not in tool_indices:
                     logger.warning(
                         f"Model attempted to call undefined function: {name}")
@@ -251,6 +254,26 @@ class BaseToolParser(ABC):
         return (self._buffer, self.current_tool_id, self.current_tool_name_sent,
                 tuple(self.streamed_args_for_tool))
 
+    def _consume_closed_frame(self, current_text: str, after_end: int) -> None:
+        if not self.eot_token:
+            return
+        eot_pos = current_text.find(self.eot_token, after_end)
+        if eot_pos == -1 or current_text[after_end:eot_pos].strip() != "":
+            return
+        if self.current_tool_id > 0:
+            self._buffer = current_text[eot_pos:]
+        else:
+            self._buffer = current_text[eot_pos + len(self.eot_token):]
+
+    def _finish_current_tool(self, remaining_buffer: str) -> None:
+        self._buffer = remaining_buffer
+        if self.current_tool_id < len(self.prev_tool_call_arr):
+            self.prev_tool_call_arr[self.current_tool_id].clear()
+        self.current_tool_name_sent = False
+        self._current_tool_name = None
+        self.streamed_args_for_tool[self.current_tool_id] = ""
+        self.current_tool_id += 1
+
     def parse_streaming_increment(self, new_text: str,
                                   tools: List[Tool]) -> StreamingParseResult:
         """
@@ -303,6 +326,8 @@ class BaseToolParser(ABC):
             self._tool_indices = self._get_tool_indices(tools)
 
         flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
+        if not self._strict_json:
+            flags &= ~Allow.NUM
 
         try:
             try:
@@ -315,14 +340,56 @@ class BaseToolParser(ABC):
                 else:
                     start_idx = 0
 
+                while start_idx < len(
+                        current_text) and current_text[start_idx].isspace():
+                    start_idx += 1
+
                 if start_idx >= len(current_text):
                     return StreamingParseResult()
 
-                (obj, end_idx) = partial_json_loads(current_text[start_idx:],
-                                                    flags)
+                used_raw_decode = False
+                try:
+                    (obj,
+                     end_idx) = partial_json_loads(current_text[start_idx:],
+                                                   flags)
+                    is_current_complete = is_complete_json(
+                        current_text[start_idx:start_idx + end_idx])
+                except json.JSONDecodeError:
+                    if self._strict_json:
+                        raise
+                    if (self.eot_token and current_text.find(
+                            self.eot_token, start_idx) == -1):
+                        return StreamingParseResult()
+                    try:
+                        obj, abs_end = _NON_STRICT_JSON_DECODER.raw_decode(
+                            current_text, start_idx)
+                    except json.JSONDecodeError:
+                        return StreamingParseResult()
+                    end_idx = abs_end - start_idx
+                    if self.eot_token:
+                        eot_pos = current_text.find(self.eot_token, abs_end)
+                        if (eot_pos == -1
+                                or current_text[abs_end:eot_pos].strip() != ""):
+                            return StreamingParseResult()
+                    is_current_complete = True
+                    used_raw_decode = True
 
-                is_current_complete = is_complete_json(
-                    current_text[start_idx:start_idx + end_idx])
+                if not isinstance(obj, dict):
+                    if not self._strict_json and self.eot_token:
+                        if used_raw_decode or is_current_complete:
+                            self._consume_closed_frame(current_text,
+                                                       start_idx + end_idx)
+                        elif current_text.find(self.eot_token, start_idx) != -1:
+                            try:
+                                _, abs_end = (
+                                    _NON_STRICT_JSON_DECODER.raw_decode(
+                                        current_text, start_idx))
+                            except json.JSONDecodeError:
+                                pass
+                            else:
+                                self._consume_closed_frame(
+                                    current_text, abs_end)
+                    return StreamingParseResult()
 
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
@@ -333,10 +400,13 @@ class BaseToolParser(ABC):
 
                 current_tool_call = obj
 
-            except MalformedJSON:
+            except (MalformedJSON, PartialJSON):
                 return StreamingParseResult()
 
             if not current_tool_call:
+                if is_current_complete and not self._strict_json:
+                    self._consume_closed_frame(current_text,
+                                               start_idx + end_idx)
                 return StreamingParseResult()
 
             # Case 1: Handle tool name streaming
@@ -344,7 +414,7 @@ class BaseToolParser(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name:
+                if isinstance(function_name, str) and function_name:
                     # If this is a new tool (current_tool_id was -1), initialize it
                     if self.current_tool_id == -1:
                         self.current_tool_id = 0
@@ -365,12 +435,26 @@ class BaseToolParser(ABC):
                         )
                     ], )
                     self.current_tool_name_sent = True
+                    self._current_tool_name = function_name
                 else:
+                    if is_current_complete and not self._strict_json:
+                        self._consume_closed_frame(current_text,
+                                                   start_idx + end_idx)
+                        return StreamingParseResult()
                     res = StreamingParseResult()
 
             # Case 2: Handle streaming arguments
             # This happens when we've already sent the tool name and now need to stream arguments incrementally
             else:
+                if (not self._strict_json
+                        and self._current_tool_name is not None
+                        and current_tool_call.get("name")
+                        != self._current_tool_name):
+                    if is_current_complete:
+                        self._finish_current_tool(current_text[start_idx +
+                                                               end_idx:])
+                    return StreamingParseResult()
+
                 cur_arguments = current_tool_call.get("arguments")
                 res = StreamingParseResult()
 
@@ -388,8 +472,9 @@ class BaseToolParser(ABC):
                 # text stays in the buffer forever.
                 if cur_arguments is not None:
                     # Calculate how much of the arguments we've already streamed
-                    sent = len(
-                        self.streamed_args_for_tool[self.current_tool_id])
+                    sent_args = self.streamed_args_for_tool[
+                        self.current_tool_id]
+                    sent = len(sent_args)
                     cur_args_json = json.dumps(cur_arguments)
                     prev_arguments = None
                     if self.current_tool_id < len(self.prev_tool_call_arr):
@@ -401,16 +486,12 @@ class BaseToolParser(ABC):
                     # If the current tool's JSON is complete, send all remaining arguments
                     tool_index_to_use = self.current_tool_id
                     if is_current_complete:
-                        argument_diff = cur_args_json[sent:]
+                        if self._strict_json or cur_args_json.startswith(
+                                sent_args):
+                            argument_diff = cur_args_json[sent:]
                         # Only remove the processed portion, keep unprocessed content
-                        self._buffer = current_text[start_idx + end_idx:]
-
-                        if self.current_tool_id < len(self.prev_tool_call_arr):
-                            self.prev_tool_call_arr[
-                                self.current_tool_id].clear()
-                        self.current_tool_name_sent = False
-                        self.streamed_args_for_tool[self.current_tool_id] = ""
-                        self.current_tool_id += 1
+                        self._finish_current_tool(current_text[start_idx +
+                                                               end_idx:])
 
                     # If the tool is still being parsed, send incremental changes
                     elif prev_arguments:
@@ -418,7 +499,9 @@ class BaseToolParser(ABC):
                         if cur_args_json != prev_args_json:
                             prefix = find_common_prefix(prev_args_json,
                                                         cur_args_json)
-                            argument_diff = prefix[sent:]
+                            if self._strict_json or prefix.startswith(
+                                    sent_args):
+                                argument_diff = prefix[sent:]
 
                     # Send the argument diff if there's something new
                     if argument_diff is not None:
@@ -471,14 +554,24 @@ class BaseToolParser(ABC):
         """Return True if this detector supports structural tag format."""
         return True
 
+    @classmethod
+    def applies_strict_tool_default(cls) -> bool:
+        """Whether this parser applies a server-side strict default when tools omit ``strict``."""
+        return False
+
     def build_strict_structural_tag_format(
-            self, tools: List[Tool]) -> Optional[Dict[str, Any]]:
+            self,
+            tools: List[Tool],
+            *,
+            allow_strict_default: bool = True) -> Optional[Dict[str, Any]]:
         """Build a complete structural-tag format for strict-tool decoding.
 
         Override on parsers whose wire format cannot be expressed through
         the `structure_info` begin/end/trigger triples (e.g. kimi_k3's
         XTML call tags). Returns the xgrammar structural-tag format dict,
-        or None to fall back to the `structure_info` path.
+        or None to fall back to the `structure_info` path (when at least one
+        tool has explicit ``strict=True``) or to skip constrained decoding
+        (when called solely for ``applies_strict_tool_default()`` on xgrammar).
         """
         return None
 

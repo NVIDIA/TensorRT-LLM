@@ -74,6 +74,7 @@ from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
     InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
@@ -250,10 +251,11 @@ class ConversationHistoryStore:
         self.conversations: OrderedDict[str, Union[
             list[Message], list[ChatCompletionMessageParam]]] = OrderedDict()
 
-        # Map from response id to conversation id. 1 to 1 mapping.
+        # Map from response id to conversation id. 1 to 1 mapping: every
+        # response owns its conversation, and no two responses share one.
         self.response_to_conversation: dict[str, str] = {}
 
-        # Map from conversation id to response id, which is the latest response in the conversation.
+        # Map from conversation id to the response that owns it.
         self.conversation_to_response: dict[str, str] = {}
 
     async def load_response(self, resp_id: str) -> ResponsesResponse | None:
@@ -274,8 +276,9 @@ class ConversationHistoryStore:
                              prev_resp_id: Optional[str] = None) -> None:
         """Store a response and its model-output messages.
 
-        If the previous response ID is provided, the messages are appended to
-        that conversation. Otherwise, a new conversation is created.
+        Every response owns its conversation. If the response has a
+        conversation, the messages extend it. Otherwise the store starts one
+        from a copy of the previous response's history, if given.
 
         Args:
             resp: ResponsesResponse
@@ -293,27 +296,23 @@ class ConversationHistoryStore:
             for msg in resp_msgs:
                 _responses_debug_log(f" -> {msg}")
 
-        async with self.responses_lock:
-            self.responses[resp_id] = resp
-            if len(self.responses) > self.response_capacity:
-                self._pop_response()
-
         async with self.conversations_lock:
             conversation_id: str
             if resp_id in self.response_to_conversation:
                 conversation_id = self.response_to_conversation[resp_id]
                 self.conversations[conversation_id].extend(resp_msgs)
-            elif prev_resp_id is not None:
-                if prev_resp_id not in self.response_to_conversation:
-                    logger.warning(
-                        f"Previous response id {prev_resp_id} not found in conversation store"
-                    )
-
-                conversation_id = self.response_to_conversation[prev_resp_id]
-                self.conversations[conversation_id].extend(resp_msgs)
             else:
+                history = []
+                if prev_resp_id is not None:
+                    if prev_resp_id in self.response_to_conversation:
+                        history = list(self.conversations[
+                            self.response_to_conversation[prev_resp_id]])
+                    else:
+                        logger.warning(
+                            f"Previous response id {prev_resp_id} not found in conversation store"
+                        )
                 conversation_id = _random_uuid()
-                self.conversations[conversation_id] = resp_msgs
+                self.conversations[conversation_id] = history + list(resp_msgs)
 
             _responses_debug_log(
                 f" * storing at conversation id: {conversation_id}")
@@ -322,6 +321,13 @@ class ConversationHistoryStore:
             self.conversation_to_response[conversation_id] = resp_id
             self._trim_conversation(conversation_id)
             self._update_visited_conversation(conversation_id)
+
+        # After the copy above: this may evict the previous response.
+        async with self.responses_lock:
+            self.responses[resp_id] = resp
+            self.responses.move_to_end(resp_id)
+            if len(self.responses) > self.response_capacity:
+                self._pop_response()
 
     async def pop_response(self, resp_id: Optional[str] = None) -> bool:
         async with self.responses_lock:
@@ -339,7 +345,7 @@ class ConversationHistoryStore:
         Args:
             resp_id: str
             msgs: Union[list[Message], list[ChatCompletionMessageParam]]: The messages to store.
-            prev_resp_id: Optional[str]: The previous response id. If not provided, a new conversation will be created.
+            prev_resp_id: Optional[str]: The previous response id. Unused for placement: `msgs` is the whole history, and every response owns its conversation.
 
         Returns:
             None
@@ -350,16 +356,16 @@ class ConversationHistoryStore:
                 _responses_debug_log(f" -> {msg}")
 
         async with self.conversations_lock:
-            conversation_id: str
-            if prev_resp_id is not None and prev_resp_id in self.response_to_conversation:
-                conversation_id = self.response_to_conversation[prev_resp_id]
-            else:
+            # A reused response id keeps its conversation id. The new history
+            # replaces the old one.
+            conversation_id = self.response_to_conversation.get(resp_id)
+            if conversation_id not in self.conversations:
                 conversation_id = _random_uuid()
 
             _responses_debug_log(
                 f" * storing at conversation: {conversation_id}")
-            # A copy: trimming the stored conversation must not shorten the
-            # caller's list, which is rendered next.
+            # A copy, so trimming the stored conversation never shortens the
+            # caller's list.
             self.conversations[conversation_id] = list(msgs)
 
             self.response_to_conversation[resp_id] = conversation_id
@@ -487,8 +493,12 @@ class ConversationHistoryStore:
         else:
             resp_id, _ = self.responses.popitem(last=False)
 
-        if resp_id in self.response_to_conversation:
-            self.response_to_conversation.pop(resp_id)
+        # The response owns its conversation, so the history goes with it
+        # and a later turn stored under the same id does not leave it behind.
+        conversation_id = self.response_to_conversation.pop(resp_id, None)
+        if conversation_id is not None:
+            self.conversations.pop(conversation_id, None)
+            self.conversation_to_response.pop(conversation_id, None)
 
         return True
 
@@ -1507,6 +1517,7 @@ async def _render_input_tokens(
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
     model_type = resolve_top_level_model_type(model_config)
@@ -1525,15 +1536,17 @@ async def _render_input_tokens(
     )
 
     if enable_store and request.store:
-        await conversation_store.store_messages(request.request_id, messages,
-                                                request.previous_response_id)
+        request._messages_to_store = messages
 
     flat_tool_dicts = [
         render_resources.extension.serialize_tool(tool)
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
-        messages, model_config, multimodal_server_config)
+        messages,
+        model_config,
+        multimodal_server_config,
+        processor=media_processor)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
     # the native-vs-flattened choice and the reasoning-kwargs injection.
@@ -1631,13 +1644,17 @@ async def _create_input_tokens_harmony(
                                            prev_msgs=prev_msgs)
 
     if enable_store and request.store:
-        # Remove reasoning messages to save token usage during multi-turn conversation
-        msgs_to_store = [msg for msg in messages if msg.channel != "analysis"]
-        await conversation_store.store_messages(request.request_id,
-                                                msgs_to_store,
-                                                request.previous_response_id)
+        request._messages_to_store = _harmony_messages_to_store(messages)
 
     return _render_for_completion(messages)
+
+
+def _harmony_messages_to_store(messages: list[Message]) -> list[Message]:
+    """Return the messages a stored Harmony turn keeps.
+
+    Reasoning messages are dropped to save tokens in later turns.
+    """
+    return [msg for msg in messages if msg.channel != "analysis"]
 
 
 def _strip_client_injected_chat_template_kwargs(
@@ -1672,6 +1689,7 @@ async def request_preprocess(
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, SamplingParams]:
     """Prepare prompt inputs and sampling parameters for a Responses request."""
     # Strip any client-supplied extra field so only server hooks can exempt keys.
@@ -1679,8 +1697,8 @@ async def request_preprocess(
     # The model's extension sees the request before anything reads it: the
     # sampling parameters built next and the prompt rendered below both read
     # the fields it may derive or pin.
-    _serving_extension_for(model_config,
-                           use_harmony).apply_responses_extensions(request)
+    extension = _serving_extension_for(model_config, use_harmony)
+    extension.apply_responses_extensions(request)
     model_type = (None if use_harmony else
                   resolve_top_level_model_type(model_config))
     sampling_params = request.to_sampling_params(
@@ -1715,6 +1733,17 @@ async def request_preprocess(
     rendered_prompt: Optional[str] = None
     if pretokenized is not None:
         input_tokens = pretokenized
+        if enable_store and request.store:
+            # The history is built as a rendered turn builds it; only the
+            # prompt tokens come from the context worker.
+            if use_harmony:
+                request._messages_to_store = _harmony_messages_to_store(
+                    _construct_harmony_messages(request,
+                                                prev_response,
+                                                prev_msgs=prev_msgs))
+            else:
+                request._messages_to_store = chat_messages_from_responses_input(
+                    request, prev_msgs, extension=extension)
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(
             request=request,
@@ -1734,6 +1763,7 @@ async def request_preprocess(
             tokenizer=tokenizer,
             model_config=model_config,
             processor=processor,
+            media_processor=media_processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
             input_processor=input_processor,
@@ -2527,7 +2557,6 @@ async def create_response(
     final_res: Optional[RequestOutput] = None
     response_creation_time = create_time if create_time is not None else int(
         time.time())
-    prev_response_id = request.previous_response_id
 
     if generation_result is not None:
         final_res = generation_result
@@ -2552,9 +2581,13 @@ async def create_response(
     )
 
     if enable_store and request.store:
+        # Store the turn only after generation returns, so a refused request
+        # stores nothing. The turn gets its own copy of the history. Only a
+        # request that reuses a response id replaces that id's history.
+        await conversation_store.store_messages(
+            request.request_id, request._messages_to_store or [], None)
         await conversation_store.store_response(resp=response,
-                                                resp_msgs=output_messages,
-                                                prev_resp_id=prev_response_id)
+                                                resp_msgs=output_messages)
 
     return response
 
@@ -3358,7 +3391,7 @@ class ResponsesStreamingProcessor:
             event_generator = _generate_streaming_event(
                 output=output,
                 request=self.request,
-                finished_generation=res._done,
+                finished_generation=res.finished,
                 streaming_events_helper=self.streaming_events_helper,
                 reasoning_parser_id=self.reasoning_parser,
                 tool_parser_id=self.tool_parser,
@@ -3456,7 +3489,7 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     name internal hosts.
     """
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
-        return f"{type(exc).__name__}: {exc}"
+        return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
     return type(exc).__name__
 
 
@@ -3517,13 +3550,15 @@ async def guard_responses_stream(
             raise
         cause = classify_stream_termination(exc)
         logger.error("Responses stream terminated before completion "
-                     f"({cause}): {type(exc).__name__}: {exc}")
+                     f"({cause}): {type(exc).__name__}: "
+                     f"{sanitize_opaque_state_text(str(exc))}")
         try:
             frames = terminal_events(cause,
                                      describe_stream_termination(exc, cause),
                                      events_sent)
         except Exception as report_error:  # noqa: BLE001 - keep the original error
-            logger.error(f"Failed to build the terminal event: {report_error}")
+            logger.error("Failed to build the terminal event: "
+                         f"{sanitize_opaque_state_text(str(report_error))}")
             frames = []
         if frames and tail:
             delimiter, _ = _sse_delimiter_and_markers(tail)

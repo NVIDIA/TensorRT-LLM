@@ -39,15 +39,29 @@ namespace kernels::csa2SparseContext
 //! so no separate quantization pass is needed.
 //!
 //! The kernel is persistent: one CTA per SM, each holding the whole tensor memory (512 columns) and most of the
-//! shared memory, so it cannot overlap another kernel on the same SMs and is launched without PDL. run() needs no
-//! workspace, allocates nothing and does not synchronize, so it can be captured in a CUDA graph.
+//! shared memory. The SM100-family kernel launches without PDL; the SM103 exact-softmax engine supports PDL when
+//! enablePdl is set. run() needs no workspace, allocates nothing and does not synchronize, so it can be captured in a
+//! CUDA graph. Invalid bank row indices and out-of-range RoPE positions clamp to row 0.
 
 constexpr int kNumHeads = 64;
 constexpr int kHeadDim = 512;
+constexpr int kMxfp8OutputGroups = 8;
+
+//! Output format written by the CSA2 sparse MLA attention kernel.
+enum class OutputMode
+{
+    kBf16,        //!< BF16 [numTokens, 64, 512].
+    kFp8Block128, //!< Inverse-RoPE + per-128-channel E4M3 with FP32 scales (context O-A).
+    kMxfp8,       //!< Inverse-RoPE + per-32-channel E4M3 with CUTLASS 128x4 UE8M0 scales (decode O-A).
+};
 
 struct Csa2SparseContextParams
 {
     int numTokens{0};             //!< Query tokens.
+    OutputMode outputMode{OutputMode::kBf16};
+    bool zeroOnEmpty{false};      //!< Write zeros when lens[t] <= 0 (decode); else clamp to [1, maxKeys] (context).
+    bool enablePdl{false};        //!< Launch SM103 engine with programmatic dependent launch.
+    int highBatchMinTokens{1536}; //!< Token threshold to switch SM103 decode half-ring from 10w to 12w.
 
     void const* q{nullptr};       //!< E4M3 or BF16 [numTokens, 64, 512], unit channel stride, 16-B aligned.
     bool qBf16{false};            //!< Q is BF16 and is quantized with qScale in the kernel.
@@ -64,14 +78,14 @@ struct Csa2SparseContextParams
     int32_t const* lens{nullptr};    //!< int32 [numTokens] keys per query.
 
     float const* bmm1Scale{nullptr}; //!< FP32 [2] (device): {logit scale, logit scale * log2(e)}.
-    float const* bmm2Scale{nullptr}; //!< FP32 [1] (device): output scale.
+    float const* bmm2Scale{nullptr}; //!< FP32 [1] (device): output scale (|bmm2Scale| >= 2^-31 for -100 <= gap < 0).
     float const* attnSinks{nullptr}; //!< FP32 [64] in natural-log units, or nullptr for no sink.
 
     void* out{nullptr};              //!< BF16 [numTokens, 64, 512], unit channel stride, 16-B aligned.
     int64_t outTokenStride{0};       //!< In elements; a multiple of 8.
     int64_t outHeadStride{0};        //!< In elements; a multiple of 8.
 
-    //! Instead of out, when set: the o_a projection's input, the bytes inverseRopeFp8Quant writes from out. Per head
+    //! OutputMode::kFp8Block128: the o_a projection's input, the bytes inverseRopeFp8Quant writes from out. Per head
     //! and 128-channel block an FP32 scale max(amax, 1e-12) / 448 and E4M3 values; the last 64 channels of a head are
     //! rotated back in GPT-J pairs at the token's position first. Head h is head h % headsPerGroup of group
     //! h / headsPerGroup.
@@ -85,11 +99,19 @@ struct Csa2SparseContextParams
     int headsPerGroup{0};
     void const* positions{nullptr};   //!< int32 or int64 [numTokens] RoPE positions.
     bool positions64{false};
-    float const* ropeCosSin{nullptr}; //!< FP32 [positions, 64]: 32 cos then 32 sin per position, 16-B aligned.
+    float const* ropeCosSin{nullptr}; //!< FP32 [ropeCosSinRows, 64]: 32 cos then 32 sin per position, 16-B aligned.
+    int64_t ropeCosSinRows{0};        //!< Number of rows in ropeCosSin; out-of-range positions clamp to row 0.
+
+    //! OutputMode::kMxfp8: grouped O-A MXFP8 input, bit-exact to projection.inverse_rope_mxfp8 of BF16 out.
+    void* mxfp8Out{nullptr};   //!< E4M3 [8, numTokens, 4096], contiguous, 32-B aligned.
+    void* mxfp8Scale{nullptr}; //!< UE8M0 [8 * pad128(numTokens) * 128], CUTLASS 128x4 swizzled, padding rows zeroed.
 };
 
 //! Whether this build carries the kernel for the current device (an SM100-family GPU with a matching image).
 bool isSupported();
+
+//! Whether the SM103 exact-softmax Sparse MLA engine is available on the current device.
+bool isSm103EngineSupported();
 
 //! Launches the kernel on stream (nothing for numTokens == 0).
 void run(Csa2SparseContextParams const& params, cudaStream_t stream);

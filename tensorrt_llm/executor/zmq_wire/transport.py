@@ -67,6 +67,8 @@ class ServeEngineZmqError(RuntimeError):
 class StrictProtoWireError(ServeEngineZmqError):
     """Raised when strict zero-pickle mode encounters a pickle fallback or unsupported payload."""
 
+    _unrecoverable_export: bool = False
+
 
 class FrameAuthError(ServeEngineZmqError):
     """Raised when HMAC-SHA256 verification fails on a raw proto frame."""

@@ -34,7 +34,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
-from tensorrt_llm.serve import serving_extensions
+from tensorrt_llm.serve import responses_utils, serving_extensions
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ResponsesRequest
 from tensorrt_llm.serve.render import RenderResources, UnsupportedRenderError
 from tensorrt_llm.serve.render.chat import _render_chat_without_request_hooks
@@ -43,6 +43,7 @@ from tensorrt_llm.serve.responses_utils import (
     _create_input_messages,
     _serving_extension_for,
     chat_messages_from_responses_input,
+    create_response,
     request_preprocess,
 )
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
@@ -307,6 +308,30 @@ def _preprocess(
     return asyncio.run(request_preprocess(**kwargs))
 
 
+def _commit_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    request: ResponsesRequest,
+    store: ConversationHistoryStore,
+) -> None:
+    """Persist a preprocessed turn through create_response with an empty model reply."""
+    monkeypatch.setattr(
+        responses_utils,
+        "_create_response",
+        lambda **kw: (SimpleNamespace(id=kw["request"].request_id), []),
+    )
+    asyncio.run(
+        create_response(
+            request=request,
+            sampling_params=None,
+            model_name=request.model,
+            conversation_store=store,
+            generation_result=object(),
+            enable_store=True,
+            use_harmony=False,
+        )
+    )
+
+
 class TestRequestPreprocess:
     def test_the_extension_runs_before_the_sampling_parameters_are_built(
         self, scratch_model
@@ -344,7 +369,7 @@ class TestRequestPreprocess:
             "<|system|>Be brief.<|user|>hi<|user|>note from the extension<probe:on><|assistant|>"
         )
 
-    def test_the_store_receives_the_prepared_conversation(self, scratch_model) -> None:
+    def test_the_store_receives_the_prepared_conversation(self, monkeypatch, scratch_model) -> None:
         """A previous_response_id follow-up replays what was rendered, notes included."""
         scratch_model.extension.history_note = "note from the extension"
         store = ConversationHistoryStore()
@@ -358,14 +383,65 @@ class TestRequestPreprocess:
             enable_store=True,
         )
 
-        stored = asyncio.run(store.get_conversation_history(request.request_id))
-        assert stored == [
+        expected = [
             *scratch_model.extension.prepared[0],
             {"role": "user", "content": "note from the extension"},
         ]
+        assert request._messages_to_store == expected
+        assert asyncio.run(store.get_conversation_history(request.request_id)) == []
+
+        _commit_turn(monkeypatch, request, store)
+        stored = asyncio.run(store.get_conversation_history(request.request_id))
+        assert stored == expected
+
+    def test_a_relayed_stored_turn_applies_extension_history_hooks(
+        self, monkeypatch, scratch_model
+    ) -> None:
+        """A generation-only worker stages the same extension-prepared history as a rendered turn."""
+        extension = scratch_model.extension
+        extension.history_note = "note from the extension"
+        store = ConversationHistoryStore()
+        first = _request(store=True, instructions=None, input="first")
+        _preprocess(
+            first,
+            scratch_model.model_config,
+            _probe_tokenizer(),
+            conversation_store=store,
+            enable_store=True,
+        )
+        _commit_turn(monkeypatch, first, store)
+        stored = asyncio.run(store.get_conversation_history(first.request_id))
+
+        relayed = _request(
+            store=True,
+            previous_response_id=first.request_id,
+            input="next",
+            disaggregated_params={"request_type": "generation_only"},
+            prompt_token_ids=[7, 8, 9],
+        )
+        input_tokens, _ = _preprocess(
+            relayed,
+            scratch_model.model_config,
+            conversation_store=store,
+            enable_store=True,
+        )
+
+        expected = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "replayed:first"},
+            {"role": "user", "content": "replayed:note from the extension"},
+            {"role": "user", "content": "next"},
+            {"role": "user", "content": "note from the extension"},
+        ]
+        assert input_tokens == [7, 8, 9]
+        assert extension.replayed == stored
+        assert relayed._messages_to_store == expected
+
+        _commit_turn(monkeypatch, relayed, store)
+        assert asyncio.run(store.get_conversation_history(relayed.request_id)) == expected
 
     def test_a_followup_replays_every_stored_turn_before_preparing_history(
-        self, scratch_model
+        self, monkeypatch, scratch_model
     ) -> None:
         extension = scratch_model.extension
         extension.history_note = "note from the extension"
@@ -379,6 +455,7 @@ class TestRequestPreprocess:
             conversation_store=store,
             enable_store=True,
         )
+        _commit_turn(monkeypatch, first, store)
         stored = asyncio.run(store.get_conversation_history(first.request_id))
         followup = _request(store=True, previous_response_id=first.request_id, input="next")
 
@@ -389,6 +466,7 @@ class TestRequestPreprocess:
             conversation_store=store,
             enable_store=True,
         )
+        _commit_turn(monkeypatch, followup, store)
 
         assert extension.replayed == stored
         assert tokenizer.decode(input_tokens) == (
