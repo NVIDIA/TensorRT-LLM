@@ -5,6 +5,7 @@
 import json
 
 import pytest
+import torch
 from safetensors.torch import save_file
 
 # Registers every pipeline as loading does; Praxis-1 registers through register_pipelines().
@@ -89,6 +90,17 @@ def test_manifest_wins_over_root_config(tmp_path):
 def test_route_claims_bf16_single_gpu(monkeypatch, sm):
     monkeypatch.setattr(pipeline_registry, "_sm_version", lambda: sm)
     assert pipeline_registry.route(DiffusionPipelineConfig(), "") is Praxis1Pipeline
+
+
+def test_the_router_reads_the_gpu_this_process_loads_on(monkeypatch):
+    """Not device 0: a worker on the SM120 GPU 1 of a node whose GPU 0 is SM100 routes for SM120."""
+    capability = {0: (10, 0), 1: (12, 0)}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability[device])
+    assert pipeline_registry._sm_version() == 120
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert pipeline_registry._sm_version() == -1
 
 
 @pytest.mark.parametrize("sm", [80, 89, 90, 103, 110, 121])

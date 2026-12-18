@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Routing numerics and the torch reference of the Praxis-1 MoE boundary."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -118,6 +120,24 @@ def test_shared_expert_is_an_eager_swiglu():
     expected = (F.silu(gate) * up) @ w["shared_down"]
     out = shared_expert(tokens, gate_up=w["shared_gate_up"], down=w["shared_down"])
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("device_index, impl", [(0, "trtllm_gen"), (1, "cutlass")])
+def test_the_kernel_follows_the_gpu_of_the_banks(monkeypatch, device_index, impl):
+    """On a node with an SM100 GPU 0 and an SM120 GPU 1, the banks on each GPU get its kernel."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.praxis.ops import (
+        moe_cutlass,
+        moe_trtllm_gen,
+    )
+
+    capability = {0: (10, 0), 1: (12, 0)}
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device: capability[torch.device(device).index]
+    )
+    monkeypatch.setattr(moe_trtllm_gen, "supports", lambda *args: True)
+    monkeypatch.setattr(moe_cutlass, "supports", lambda *args: True)
+    banks = SimpleNamespace(device=torch.device("cuda", device_index), dtype=torch.bfloat16)
+    assert select_moe_impl(banks, banks, TOP_K) == impl
 
 
 def test_moe_feed_forward_is_routed_plus_shared():

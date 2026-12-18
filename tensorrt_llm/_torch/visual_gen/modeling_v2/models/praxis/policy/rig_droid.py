@@ -483,7 +483,10 @@ def check_flange(obs: Observation, pose8_model: np.ndarray) -> None:
     """With ``robot_state.q`` in ``obs``, require the converted pose to match the flange forward kinematics."""
     if "robot_state.q" not in obs:
         return
-    q = np.asarray(obs["robot_state.q"])
+    try:
+        q = np.asarray(obs["robot_state.q"])
+    except (TypeError, ValueError) as error:  # ragged rows, for one
+        raise ObservationError(f"robot_state.q must be 7 joint angles: {error}") from error
     if q.ndim == 2 and q.shape[0]:
         q = q[-1]
     if q.shape != (7,) or q.dtype.kind not in "iuf":

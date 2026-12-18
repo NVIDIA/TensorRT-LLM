@@ -25,9 +25,17 @@ _PARALLEL_SIZES = (
 
 
 def _sm_version() -> int:
-    from tensorrt_llm._utils import get_sm_version
+    """SM version of the GPU this process loads on: the current CUDA device.
 
-    return get_sm_version()
+    The worker selects its GPU before it loads, so this is that GPU even on a node with
+    mixed GPUs, where ``tensorrt_llm._utils.get_sm_version`` would read device 0.
+    """
+    import torch
+
+    if not torch.cuda.is_available():
+        return -1
+    major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+    return major * 10 + minor
 
 
 def _unsupported_options(config: "DiffusionPipelineConfig") -> list[str]:

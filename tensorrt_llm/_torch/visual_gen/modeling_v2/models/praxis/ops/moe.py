@@ -69,9 +69,9 @@ def select_moe_impl(
     """
     if gate_up_weight.device.type != "cuda" or gate_up_weight.dtype != torch.bfloat16:
         return "torch"
-    from tensorrt_llm._utils import get_sm_version
-
-    sm = get_sm_version()
+    # The banks' own GPU, not device 0: on a node with mixed GPUs they can differ.
+    major, minor = torch.cuda.get_device_capability(gate_up_weight.device)
+    sm = major * 10 + minor
     if sm in TRTLLM_GEN_SMS:
         from . import moe_trtllm_gen
 

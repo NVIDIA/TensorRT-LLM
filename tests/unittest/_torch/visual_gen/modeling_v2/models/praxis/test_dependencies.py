@@ -26,10 +26,8 @@ _IMPORT_CALLS = {"__import__", "find_spec", "import_module"}
 
 # VisualGen runtime services and TensorRT-LLM utilities.
 _SERVICES = {
-    "ops/moe.py": {"tensorrt_llm._utils.get_sm_version"},
     "ops/window_attention.py": {f"{_TORCH}.cute_dsl_utils.load_flash_attn_cute_forward"},
     "pipeline_registry.py": {
-        "tensorrt_llm._utils.get_sm_version",
         f"{_VG}.config.DiffusionPipelineConfig",
         f"{_VG}.pipeline.BasePipeline",
     },

@@ -97,7 +97,10 @@ def q99_dims(config: Mapping[str, Any]) -> np.ndarray:
 def _pick(obs: Observation, candidates: tuple[str, ...]) -> np.ndarray:
     for key in candidates:
         if key in obs:
-            return np.asarray(obs[key])
+            try:
+                return np.asarray(obs[key])
+            except (TypeError, ValueError) as error:  # ragged rows, for one
+                raise ObservationError(f"{key} must be numeric: {error}") from error
     raise ObservationKeyError(f"obs missing any of {candidates}; got keys={sorted(obs)}")
 
 
