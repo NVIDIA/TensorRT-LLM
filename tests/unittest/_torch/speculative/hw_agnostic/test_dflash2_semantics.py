@@ -1462,6 +1462,24 @@ def test_folded_lm_head_follows_a_refit_in_place(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_folded_lm_head_survives_a_second_target_hookup(monkeypatch):
+    """A second hookup to the target keeps the folded head that captured CUDA graphs read."""
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    address = folded.weight.data_ptr()
+    with torch.no_grad():
+        shell.lm_head.weight.mul_(-2.0)
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=shell.lm_head)
+    shell.draft_model_full = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
+    shell.load_weights_from_target_model(target)
+    shell.post_load_weights()
+    assert shell.draft_lm_head is folded
+    assert folded.weight.data_ptr() == address
+    torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "case",
     [
