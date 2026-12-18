@@ -2481,7 +2481,7 @@ index 37c495e..994c825 100644
 -__all__ = ["BatchDecodeIndexerPlan", "q8kv4", "q8kv8"]
 +__all__ = ["BatchDecodeIndexerPlan", "q8kv4"]
 diff --git a/inference/msa_v1/indexer/decode/plan.py b/inference/msa_v1/indexer/decode/plan.py
-index 345f929..e271ebe 100644
+index 345f929..8125806 100644
 --- a/inference/msa_v1/indexer/decode/plan.py
 +++ b/inference/msa_v1/indexer/decode/plan.py
 @@ -9,10 +9,12 @@ import cutlass.cute as cute  # noqa: PLR0402
@@ -2499,39 +2499,73 @@ index 345f929..e271ebe 100644
  try:
      import tvm_ffi
  except ImportError:
-@@ -133,7 +135,10 @@ class BatchDecodeIndexerPlan:
+@@ -22,6 +24,25 @@ logger = logging.getLogger(__name__)
+ _COMPILE_CACHE: dict[tuple, object] = {}
+ 
+ 
++def _current_capture_id() -> int | None:
++    """The ID of the CUDA Graph capture that the current stream records into, None outside capture.
++
++    Streams forked into one capture share its ID; IDs are unique over the lifetime of the process.
++    """
++    if not torch.cuda.is_current_stream_capturing():
++        return None
++    from cuda.bindings import runtime as cudart
++
++    error, status, capture_id, *_ = cudart.cudaStreamGetCaptureInfo(
++        torch.cuda.current_stream().cuda_stream
++    )
++    if error != cudart.cudaError_t.cudaSuccess:
++        raise RuntimeError(f"cudaStreamGetCaptureInfo failed: {error}")
++    if status != cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive:
++        raise RuntimeError(f"the current stream's capture is not active: {status}")
++    return int(capture_id)
++
++
+ class BatchDecodeIndexerPlan:
+     """Own one step's logical schedule, shared read-only by layer wrappers.
+ 
+@@ -133,7 +154,10 @@ class BatchDecodeIndexerPlan:
                  )
              logger.info("Compiled decode plan in %.3fs", time.perf_counter() - started)
          self._compiled = _COMPILE_CACHE[key]
-+        # Ready for eager consumers once an update ran outside capture; an update recorded in a capture
-+        # only serves the consumers recorded after it in a capture.
++        # Whether an update ran outside capture. Until one has, run() is allowed only in a CUDA Graph
++        # capture that recorded an update before it: the IDs of those captures, unique for the process.
          self._initialized = False
-+        self._recorded = False
++        self._update_captures: set[int] = set()
  
      @staticmethod
      def workspace_size(batch_size, *, num_index_heads=1, query_length=8, device=None):
-@@ -156,11 +161,22 @@ class BatchDecodeIndexerPlan:
+@@ -156,11 +180,30 @@ class BatchDecodeIndexerPlan:
          context = tvm_ffi.use_torch_stream() if tvm_ffi is not None else nullcontext()
          with torch.cuda.device(self.device), context:
              self._compiled(*self._tensors, *self._args)
 -        self._initialized = True
 +            if not self._initialized:
-+                if torch.cuda.is_current_stream_capturing():
-+                    self._recorded = True
-+                else:
++                capture_id = _current_capture_id()
++                if capture_id is None:
 +                    self._initialized = True
++                    self._update_captures.clear()
++                else:
++                    self._update_captures.add(capture_id)
  
      def _require_updated(self):
 -        if not self._initialized:
 -            raise RuntimeError("shared_plan.update() must precede run()")
++        """Refuse a run() that would read scheduler data no update has written before it.
++
++        Data is in place after an update that ran outside capture, or, within one CUDA Graph capture,
++        after an update recorded earlier in that same capture: a graph replays its own update before
++        its run(), whereas an update recorded in another graph is written only when that graph replays.
++        """
 +        if self._initialized:
 +            return
 +        with torch.cuda.device(self.device):
-+            capturing = torch.cuda.is_current_stream_capturing()
-+        if not (capturing and self._recorded):
++            capture_id = _current_capture_id()
++        if capture_id is None or capture_id not in self._update_captures:
 +            raise RuntimeError(
-+                "shared_plan.update() must precede run(): outside CUDA Graph capture, an update "
-+                "that ran outside capture"
++                "shared_plan.update() must precede run(): run an update outside CUDA Graph capture "
++                "first, or record one earlier in the same capture"
 +            )
  
      def _check_binding(self, seq_lens, *, max_pages, num_index_heads, query_length):
