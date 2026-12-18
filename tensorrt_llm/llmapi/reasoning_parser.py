@@ -740,7 +740,9 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "qwen3": "qwen3",
     "qwen3_moe": "qwen3",
     "qwen3_5": "qwen3",
+    "qwen3_5_text": "qwen3",
     "qwen3_5_moe": "qwen3",
+    "qwen3_5_moe_text": "qwen3",
     "qwen3_next": "qwen3",
     "deepseek_v3": "deepseek-r1",
     "deepseek_v32": "deepseek-r1",
@@ -774,7 +776,9 @@ _QWEN3_MODEL_TYPES = frozenset({
     "qwen3",
     "qwen3_moe",
     "qwen3_5",
+    "qwen3_5_text",
     "qwen3_5_moe",
+    "qwen3_5_moe_text",
     "qwen3_next",
 })
 

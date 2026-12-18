@@ -1023,6 +1023,22 @@ def test_auto_detect_qwen3_template_in_jinja_file(tmp_path, model_type,
     assert resolve_auto_reasoning_parser(model_dir) == expected
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3_5_moe_text"])
+def test_auto_detect_qwen3_5_text_model_types(tmp_path, model_type):
+    """Text-only Qwen3.5/3.8 checkpoints report the `_text` model type.
+
+    Qwen/Qwen3.8-2.4T-A95B-FP8 reports `qwen3_5_moe_text` and its generation
+    prompt always opens `<think>`, so 'auto' must not reject it.
+    """
+    model_dir = str(tmp_path / "Qwen3.8-text")
+    _write_qwen3_checkpoint(model_dir,
+                            model_type,
+                            jinja=_FORCED_THINKING_TEMPLATE,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert resolve_auto_reasoning_parser(model_dir) == "deepseek-r1"
+
+
 def test_auto_detect_qwen3_jinja_file_takes_priority(tmp_path):
     """chat_template.jinja wins over tokenizer_config.json, as in transformers."""
     model_dir = str(tmp_path / "Qwen3-both")
