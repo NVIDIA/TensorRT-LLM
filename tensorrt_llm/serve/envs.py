@@ -613,7 +613,8 @@ _DEPLOY: tuple[EnvVar, ...] = (
         description=(
             "Per-request byte limit on decoded image/video embedding payloads in chat and "
             "Responses requests. Also sets the HTTP request body limit: 64 MiB plus 3/2 of the sum "
-            "of this value and, when prompt_embeds are enabled, TRTLLM_PROMPT_EMBEDS_MAX_BYTES."
+            "of this value and, when prompt_embeds are enabled, TRTLLM_PROMPT_EMBEDS_MAX_BYTES. "
+            "A VisualGen server's limit cannot go below 448 MiB."
         ),
     ),
     EnvVar(

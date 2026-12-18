@@ -205,6 +205,13 @@ def test_user_middleware_is_outermost(serve_env):
             {"TRTLLM_MM_EMBEDS_MAX_BYTES": "1001"},
             (64 << 20) + 1501,
         ),
+        # VisualGen keeps the room its image-edit route needs, and still follows a raised limit.
+        (AggConfig(role=ServerRole.VISUAL_GEN), {"TRTLLM_MM_EMBEDS_MAX_BYTES": "1"}, 448 << 20),
+        (
+            AggConfig(role=ServerRole.VISUAL_GEN),
+            {"TRTLLM_MM_EMBEDS_MAX_BYTES": str(512 << 20)},
+            832 << 20,
+        ),
         (CoordinatorConfig(), {}, 16 << 20),
     ],
     ids=[
@@ -217,6 +224,8 @@ def test_user_middleware_is_outermost(serve_env):
         "disagg_env",
         "agg_perf_metrics_env",
         "disagg_perf_metrics_env",
+        "visual_gen_mm_env_floor",
+        "visual_gen_mm_env_raised",
         "coordinator",
     ],
 )
@@ -227,7 +236,10 @@ def test_body_limit_admits_the_embeddings_limits(
     serve_env,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The body limit is 64 MiB plus 3/2 of the embeddings limits the server applies."""
+    """The body limit is 64 MiB plus 3/2 of the embeddings limits the server applies.
+
+    A VisualGen server's limit is at least 448 MiB.
+    """
     for name in ("TRTLLM_MM_EMBEDS_MAX_BYTES", "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():

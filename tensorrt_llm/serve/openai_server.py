@@ -200,10 +200,9 @@ from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings, build_visual_gen_timing_headers)
-from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
-                                                 parse_visual_gen_params,
-                                                 path_response_is_disabled,
-                                                 request_reads_files)
+from tensorrt_llm.serve.visual_gen_utils import (
+    IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES, check_path_response_policy,
+    parse_visual_gen_params, path_response_is_disabled, request_reads_files)
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
 
@@ -972,6 +971,11 @@ class OpenAIServer(_VideoRoutesMixin):
         # The body limit allows for base64 embeddings within the embeddings limits.
         self._max_request_body_bytes = request_body_limit(
             mm_embeds_max_bytes() + (self._prompt_embeds_max_bytes or 0))
+        if self._is_visual_gen:
+            # Never below what the image-edit route accepts, base64-encoded.
+            self._max_request_body_bytes = max(
+                self._max_request_body_bytes,
+                request_body_limit(IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES))
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
