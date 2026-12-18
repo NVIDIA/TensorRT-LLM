@@ -2414,6 +2414,27 @@ def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None
     assert (not errors) == valid, [error.message for error in errors]
 
 
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        ("context_kv_only", False, True),
+        ("context_kv_only", True, True),
+        ("context_kv_only", "invalid", False),
+        ("context_kv_dtype", "auto", True),
+        ("context_kv_dtype", "fp8", False),
+    ],
+)
+def test_dspark_context_kv_schema(
+    schemas: dict[str, dict], filename: str, field: str, value: bool | str, valid: bool
+) -> None:
+    config = {"speculative_config": {"decoding_type": "DSpark", "max_draft_len": 7, field: value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"context_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
 def _assert_serving_fields_in_schema(source: str, function_name: str, properties: dict) -> None:
     """Check literal top-level config accesses, without tracing aliases or dynamic keys."""
     function = next(

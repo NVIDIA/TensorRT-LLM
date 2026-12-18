@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -148,9 +149,23 @@ def _manifest(vision: "ShortcutVisionFrontend") -> dict:
 class ShortcutVisionFrontend(nn.Module):
     """Produce identical image embeddings on each participating decoder rank."""
 
-    def __init__(self, model_config: ModelConfig) -> None:
+    multimodal_data_device_paths = ("image.patches", "video.patches")
+    supported_encoder_attention_backends = frozenset()
+    supports_encoder_cache = False
+    supports_mm_encoder_item_scheduling = False
+    supports_vision_gpu_normalize = False
+
+    def __init__(
+        self,
+        config: Any,
+        dtype: torch.dtype = torch.bfloat16,
+        *,
+        model_config: ModelConfig | None = None,
+    ) -> None:
         super().__init__()
-        cfg = model_config.pretrained_config
+        if dtype != torch.bfloat16:
+            raise ValueError("The Shortcut vision tower requires BF16 activations.")
+        cfg = config
         check_vision_config(cfg)
         vision = cfg.vision_config
         heads, hidden, inter = (
@@ -198,6 +213,20 @@ class ShortcutVisionFrontend(nn.Module):
                 }
             )
         self.register_buffer("rotary_table", None, persistent=False)
+        self._text_embedding: Callable[[torch.Tensor], torch.Tensor] | None = None
+
+    def set_text_embedding(self, text_embedding: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        # A module here must stay unregistered: the decoder already owns its table.
+        self._text_embedding = (
+            text_embedding.forward if isinstance(text_embedding, nn.Module) else text_embedding
+        )
+
+    def cache_derived_state(self) -> None:
+        with torch.device(self.w["patch"].device):
+            self.rotary_table = axial_cos_sin_table(self.side, self.head_dim, self.theta)
+
+    def post_load_weights(self) -> None:
+        self.cache_derived_state()
 
     @torch.no_grad()
     def load_weights(self, weights: Mapping) -> None:
@@ -299,17 +328,14 @@ class ShortcutVisionFrontend(nn.Module):
             projected, (len(frames), height, width), self.merge_size, rate, template, text_embedding
         )
 
-    def forward(
-        self,
-        params: Sequence[MultimodalParams],
-        text_embedding: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        rows = []
+    def build_batched_input(self, params: Sequence[MultimodalParams]) -> dict[str, Any]:
+        images = []
+        videos = []
         for request in params:
             metadata = request.item_metadata
             if metadata is None:
                 raise ValueError("Visual inputs require prompt-ordered item metadata.")
-            for modality, index in metadata.item_refs:
+            for modality, index in sorted(metadata.item_refs, key=lambda ref: ref[1]):
                 if modality not in ("image", "video"):
                     raise ValueError(f"Unsupported Shortcut input {modality}.")
                 data = request.multimodal_data[modality]
@@ -317,19 +343,29 @@ class ShortcutVisionFrontend(nn.Module):
                     data["patches"], [index]
                 )
                 if modality == "image":
-                    rows.append(
-                        self.project(self.encode_tower(patches, data["image_sizes"][index]))
-                    )
+                    images.append((patches, data["image_sizes"][index]))
                 else:
-                    rows.append(
-                        self._video_rows(
+                    videos.append(
+                        (
                             patches,
                             data["frame_sizes"][index],
                             data["templates"][index],
                             data["pruning_rate"],
-                            text_embedding,
                         )
                     )
+        return {"images": images, "videos": videos}
+
+    def forward(
+        self,
+        images: Sequence[tuple[torch.Tensor, tuple[int, int]]] = (),
+        videos: Sequence[tuple[torch.Tensor, tuple[int, int], Sequence[int], float]] = (),
+        text_embedding: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        rows = [self.project(self.encode_tower(patches, size)) for patches, size in images]
+        rows.extend(
+            self._video_rows(patches, size, template, rate, text_embedding or self._text_embedding)
+            for patches, size, template, rate in videos
+        )
         if not rows:
             raise ValueError("The vision frontend requires at least one image or video.")
         return torch.cat(rows)

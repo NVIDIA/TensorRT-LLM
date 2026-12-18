@@ -364,6 +364,9 @@ DeepSeek-V4.1 selects `CSA2SparseAttentionConfig` from its checkpoint. Keep
 checkpoint compression ratios, KV/index source ownership, window and Top-K
 geometry intact; CSA2 is model-native rather than a switch for arbitrary MLA models.
 
+CSA2 automatically checks for page changes on the CPU during steady decode.
+It uses NumPy when the native check is unavailable or the inputs are unsupported.
+
 ```yaml
 sparse_attention_config:
   algorithm: csa2

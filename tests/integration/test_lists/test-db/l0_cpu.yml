@@ -21,6 +21,8 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
+  # MiniMax-M3.1-Flash sm_103 DEP4 context target: its device-free (cpu_only) tests.
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx
   - disaggregated/test_aiperf_gate.py::test_fires_on_error_storm
   - disaggregated/test_aiperf_gate.py::test_passes_healthy_run_with_cancellations
   - disaggregated/test_aiperf_gate.py::test_missing_export_raises
@@ -141,6 +143,7 @@ l0_cpu:
   - unittest/_torch/models/checkpoints
   - unittest/_torch/modules
   - unittest/_torch/moe
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/test_modeling_v2_megamoe_staging.py
   - unittest/_torch/multimodal
   # Every test in it is cpu_only, so l0_b200's unittest/_torch/kv_cache_compression entry
   # (-m "not cpu_only") runs none of them.
@@ -255,7 +258,7 @@ l0_cpu:
   - unittest/llmapi/test_trtllm_serve_config_schemas.py
   - unittest/metrics
   - unittest/models/test_quant_config_utils.py
-  - unittest/others
+  - unittest/others --ignore=unittest/others/test_cache_transceiver_precheck_config.py
   - unittest/quantization/test_mode.py
   - unittest/quantization/test_nvfp4_plus_format.py
   - unittest/scaffolding
@@ -336,10 +339,11 @@ l0_cpu:
   # kernel source against the DSL's primitives, no device.
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/moe/test_modeling_v2_cute_dsl_routed_moe_xc_sync.py
   # The GLM-5.3-Flash target's admission check and guided-decoding refusal, on fake requests,
-  # and its step metadata's hooks (cpu_only, so the GPU stage's entry for the target's
-  # directory deselects them).
+  # its step metadata's hooks and its speculative step's verified rows (cpu_only, so the GPU
+  # stage's entry for the target's directory deselects them).
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_modeling_v2_glm5_next_validate_request.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_modeling_v2_glm5_next_step_metadata.py
+  - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_modeling_v2_glm5_next_verified_rows.py
   # Run routing and checkpoint-layout contracts before reserving GPUs.
   - unittest/_torch/modeling_v2/models/nemotron_shortcut
   # The qwen4_exp default target's cpu_only tests (its routing among them); this stage runs
@@ -403,6 +407,8 @@ l0_cpu:
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
   - unittest/_torch/modeling_v2/test_modeling_v2_reference_precision.py
   - unittest/_torch/modeling_v2/moe/test_modeling_v2_fp4_test_helpers.py
+  - unittest/_torch/modeling_v2/weight_layout/attention/test_mla_weight_layout.py
+  - unittest/_torch/modeling_v2/weight_layout/moe/test_cutlass_unquantized_and_gated_mlp_weight_layout.py
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_layout.py
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
   - unittest/_torch/modeling_v2/weight_layout/moe/test_trtllm_gen_nvfp4_weight_layout.py
@@ -481,3 +487,8 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_gate_up_swiglu_quack.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3 --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
+  - unittest/others/test_cache_transceiver_precheck_config.py
+  - unittest/visual_gen/test_iteration_stats.py
+  - thirdparty/test_cmake_third_party.py::test_cmake_listfiles
+  - thirdparty/test_git_modules.py::test_gitmodules
+  - test_e2e.py::test_trtllm_serve_profile_example

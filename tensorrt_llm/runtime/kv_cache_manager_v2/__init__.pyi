@@ -2072,6 +2072,8 @@ class KVCacheManager:
         kv_caches: Sequence[_KVCache],
         blocks: Sequence[Sequence[int]],
         dst_level: CacheLevel,
+        layer_group_ids: Sequence[LayerGroupId] | None = None,
+        allow_destination_eviction: bool = True,
     ) -> list[tuple[list[int], bool]]:
         """Move named full committed blocks to ``dst_level``. Returns per-request ``(moved_blocks, retry)``."""
         ...

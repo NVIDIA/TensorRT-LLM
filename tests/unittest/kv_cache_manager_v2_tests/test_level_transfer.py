@@ -98,7 +98,9 @@ def test_transfer_results_page_info_and_introspection_counters() -> None:
         prompt = list(range(4 * TOKENS_PER_BLOCK))
         cache = _committed(manager, stream, prompt)
         assert manager.transfer_blocks([cache], [[0, 1, 9]], 1) == [([0, 1], False)]
-        assert manager.transfer_blocks([cache], [[0]], 1) == [([], False)]
+        assert manager.transfer_blocks(
+            [cache], [[0]], 1, layer_group_ids=[0], allow_destination_eviction=False
+        ) == [([], False)]
 
         info = cache.get_page_info(0)
         assert set(info) == {"level", "slot", "num_lockers", "committed", "restore_level"}
