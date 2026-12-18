@@ -55,7 +55,7 @@ registered fake kernel (:mod:`tensorrt_llm._torch.custom_ops.cpp_custom_ops`), s
 traces cleanly and has no python chain to break the graph on.
 """
 
-from typing import Final, Optional
+from typing import Callable, Final, Optional
 
 import torch
 
@@ -63,6 +63,61 @@ import torch
 # seed may equal, so they take offsets far beyond any a seeded stream reaches counting up
 # from its sequence position.
 UNSEEDED_OFFSET_BASE: Final = 1 << 62
+
+_FAST_TOP_K_MAX_ROWS: Final = 32
+_FAST_TOP_K_MIN_VOCAB: Final = 65536
+_fast_sample_fn: Optional[Callable[..., torch.Tensor]] = None
+_fast_sample_warmup_fn: Optional[Callable[[int], None]] = None
+_fast_sample_warmed_devices: set[int] = set()
+_sharded_fast_sample_max_rows: dict[tuple[int, int], int] = {}
+
+
+def register_fast_top_k_sampler(
+    sample_fn: Optional[Callable[..., torch.Tensor]],
+    warmup_fn: Optional[Callable[[int], None]] = None,
+) -> None:
+    """Register (or clear with ``None``) a small-batch top-k sampling backend."""
+    global _fast_sample_fn, _fast_sample_warmup_fn
+    _fast_sample_fn = sample_fn
+    _fast_sample_warmup_fn = warmup_fn
+    if sample_fn is None:
+        _fast_sample_warmed_devices.clear()
+
+
+def unregister_fast_top_k_sampler(sample_fn: Callable[..., torch.Tensor]) -> None:
+    """Clear the registered fast top-k sampler if it is still ``sample_fn``."""
+    if _fast_sample_fn is sample_fn:
+        register_fast_top_k_sampler(None)
+
+
+def register_sharded_fast_sample_shape(device_index: int, shard_cols: int, max_rows: int) -> None:
+    """Record (or clear with ``max_rows <= 0``) a TP-sharded BF16 vocab width served on ``device_index``."""
+    key = (int(device_index), int(shard_cols))
+    if max_rows > 0:
+        _sharded_fast_sample_max_rows[key] = int(max_rows)
+    else:
+        _sharded_fast_sample_max_rows.pop(key, None)
+
+
+def has_sharded_fast_sample_shape(device: torch.device, shard_cols: int, num_rows: int) -> bool:
+    if device.type != "cuda":
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    return 1 <= num_rows <= _sharded_fast_sample_max_rows.get((dev_idx, int(shard_cols)), 0)
+
+
+def _resolve_fast_sample_op(device: torch.device) -> Optional[Callable[..., torch.Tensor]]:
+    op = _fast_sample_fn
+    if op is not None and device.type == "cuda":
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        if (
+            dev_idx not in _fast_sample_warmed_devices
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            if _fast_sample_warmup_fn is not None:
+                _fast_sample_warmup_fn(dev_idx)
+            _fast_sample_warmed_devices.add(dev_idx)
+    return op
 
 
 def fused_sample_from_logits(
@@ -77,6 +132,34 @@ def fused_sample_from_logits(
     greedy_threshold: float = 0.0,
 ) -> torch.Tensor:
     """Sample one token per row. Returns ``[num_rows]`` int32."""
+    if (
+        _fast_sample_fn is not None
+        and logits.dim() == 2
+        and 1 <= logits.shape[0] <= _FAST_TOP_K_MAX_ROWS
+        and (
+            logits.shape[1] >= _FAST_TOP_K_MIN_VOCAB
+            or (
+                logits.dtype == torch.bfloat16
+                and has_sharded_fast_sample_shape(logits.device, logits.shape[1], logits.shape[0])
+            )
+        )
+    ):
+        op = (
+            _fast_sample_fn
+            if torch.compiler.is_compiling()
+            else _resolve_fast_sample_op(logits.device)
+        )
+        if op is not None:
+            return op(
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                seed,
+                offset,
+                greedy_threshold,
+            )
     return torch.ops.trtllm.fused_sample_from_logits(
         logits, temperatures, top_ks, top_ps, min_ps, seed, offset, greedy_threshold
     )

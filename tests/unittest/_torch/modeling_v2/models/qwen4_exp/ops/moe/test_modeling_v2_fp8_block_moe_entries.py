@@ -804,3 +804,79 @@ CASES = [(entry, check, cell) for entry, cells, check in _CELL_CHECKS for cell i
 def test_certified_cells(entry, check, cell, certifying):  # noqa: F811 — fixture by name
     certifying(entry)
     check(cell)
+
+
+@pytest.mark.parametrize(
+    "geometry, experts, rows",
+    [
+        ((2048, 512, 8), 256, 3072),
+        ((2048, 512, 8), 256, 8192),
+        ((2560, 640, 10), 512, 3072),
+    ],
+)
+def test_prefill_grouped_hc_inject_rstd_bitwise_and_zero_jit(geometry, experts, rows, monkeypatch):
+    """`moe_prefill_grouped_hc_inject_rstd` is bitwise identical to `moe_prefill_grouped` +
+    `qwen4_exp_hc_inject_rstd` and triggers zero post-warm Triton or CuTe compilations."""
+    import cutlass.cute as cute
+    import triton.compiler
+
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_rstd import (
+        qwen4_exp_hc_inject_rstd,
+    )
+
+    hidden, inter, topk = geometry
+    hc_count = 4
+    eps = 1e-6
+    g = torch.Generator(device=DEV).manual_seed(_seed(f"k5-{hidden}-{rows}"))
+    args = _args(rows, hidden, inter, experts, topk, 0, experts, seed=_seed(f"k5a-{hidden}-{rows}"))
+    args["topk_ids"][::19] = -1
+    hc = torch.randn(rows, hc_count * hidden, device=DEV, generator=g).to(torch.bfloat16)
+    inj = (torch.randn(rows, hc_count, device=DEV, generator=g) * 0.02).to(torch.bfloat16)
+    sh = torch.randn(rows, hidden, device=DEV, generator=g).to(torch.bfloat16)
+    gug = torch.randn(rows, 2 * inter + 8, device=DEV, generator=g).to(torch.bfloat16)
+    gate = gug[:, 2 * inter : 2 * inter + 1]
+
+    _grouped.warm_prefill_grouped(DEV, experts, geometry)
+    _grouped.warm_moe_fin_hc_rstd(DEV, geometry)
+    routed_ref = _grouped_call(args)
+    hc_ref, rstd_ref = qwen4_exp_hc_inject_rstd(hc, routed_ref, inj, eps, hc_count, sh, gate)
+    torch.cuda.synchronize()
+
+    compiles = []
+    real_triton = triton.compiler.compile
+    real_cute = cute.compile
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            triton.compiler,
+            "compile",
+            lambda *a, **kw: (compiles.append("triton"), real_triton(*a, **kw))[1],
+        )
+        mp.setattr(
+            cute, "compile", lambda *a, **kw: (compiles.append("cute"), real_cute(*a, **kw))[1]
+        )
+        names = (
+            "hidden_states",
+            "hidden_states_scale",
+            "topk_ids",
+            "topk_weights",
+            "gemm1_weights",
+            "gemm1_weights_scale",
+            "gemm2_weights",
+            "gemm2_weights_scale",
+            "local_expert_offset",
+        )
+        base_args = tuple(args[n] for n in names)
+        hc_oop, rstd_oop = _grouped.moe_prefill_grouped_hc_inject_rstd(
+            *base_args, hc, inj, eps, hc_count, sh, gate, inplace=False
+        )
+        hc_inp_buf = hc.clone()
+        hc_inp, rstd_inp = _grouped.moe_prefill_grouped_hc_inject_rstd(
+            *base_args, hc_inp_buf, inj, eps, hc_count, sh, gate, inplace=True
+        )
+        torch.cuda.synchronize()
+    assert compiles == [], f"unexpected post-warm compiles: {compiles}"
+    assert hc_inp.data_ptr() == hc_inp_buf.data_ptr()
+    assert torch.equal(hc_oop.view(torch.int16), hc_ref.view(torch.int16))
+    assert torch.equal(rstd_oop.view(torch.int32), rstd_ref.view(torch.int32))
+    assert torch.equal(hc_inp.view(torch.int16), hc_ref.view(torch.int16))
+    assert torch.equal(rstd_inp.view(torch.int32), rstd_ref.view(torch.int32))

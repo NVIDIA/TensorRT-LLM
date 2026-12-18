@@ -37,6 +37,7 @@ namespace kernels::fp8_block_moe_tpb
 //! block of every expert.
 constexpr int kMaxRows = 8;
 constexpr int kTpbRanks = 4;
+constexpr int kLamportSlots = 3;
 constexpr int kShItemCols = 32; //!< intermediate columns of one shared item
 
 //! The checkpoint sizes a launch compiles for (TpbParams::hidden / experts / topK pick one).
@@ -87,8 +88,13 @@ struct TpbParams
     void const* shGl; //!< [H] bf16: the gate-logit row
     void const* shDn; //!< [shItems, H, 32] bf16: down_proj's columns of item sb
     int shBlocks;     //!< shItems with the shared-expert fold, else 0
-    void* out;        //!< [T, H] bf16: this rank's partial (the TP sum of the ranks' partials is the layer)
+    void* out;        //!< [T, H] bf16: this rank's partial, or the 4-rank TP sum when lamportCounters != nullptr
     void* workspace;  //!< tpbWorkspaceBytes(), zeroed once; its grid counter only grows (one per device)
+    //! Optional 4-rank Lamport IPC TP-sum epilogue (all 4 peers and lamportCounters non-null): each peer buffer is
+    //! [kLamportSlots, kTpbRanks, kMaxRows, H] bf16 initialized to -0.0bf16 (0x80008000u), and lamportCounters is
+    //! [kMaxRows * (H / 4)] int32_t initialized to 0 (one rotating slot index 0..2 per 4-bf16 unit).
+    void* lamportPeers[kTpbRanks];
+    int32_t* lamportCounters;
 };
 
 //! Bytes of the per-device workspace launchTpb takes.

@@ -31,11 +31,16 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import low_m_bf16_mm__decode as _lowm
 
-#: The GDN conv (width 4) over a tp4/tep4 rank's q|k|v channels.
+#: The GDN conv (width 4) over a rank's q|k|v channels; legacy defaults are Qwen3.8 tp4/tep4.
 CONV_WIDTH = 4
 CONV_DIM = 2560
-#: The projection a tp4/tep4 rank runs: `[q k v | z | a | b | pad]` = 4128 over hidden 2560.
+#: The projection a rank runs: `(conv_dim, n_out, k_in)` for Qwen3.8 tp4/tep4 and Qwen4 tp4/tp1.
 N_OUT, K_IN = 4128, 2560
+GEOMETRIES: tuple[tuple[int, int, int], ...] = (
+    (2560, 4128, 2560),
+    (2048, 3088, 2048),
+    (8192, 12352, 2048),
+)
 
 
 def _ir(x, cls, loc, ip):
@@ -124,9 +129,16 @@ def _silu(x, *, loc=None, ip=None):
 class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
     """FlashInfer's warp split-K kernel with the conv epilogue (see the module docstring)."""
 
-    def __init__(self, tactic, use_pdl: bool, rows_per_request: int) -> None:
+    def __init__(
+        self, tactic, use_pdl: bool, rows_per_request: int, conv_dim: int = CONV_DIM
+    ) -> None:
         super().__init__(tactic, use_pdl, False)
+        assert self.output_tile <= 32 and conv_dim % self.output_tile == 0, (
+            self.output_tile,
+            conv_dim,
+        )
         self.P = rows_per_request
+        self.conv_dim = conv_dim
 
     @cute.experimental.jit
     def __call__(
@@ -274,7 +286,7 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
         conv_lane = cutlass.Int32(0)
         if warp_idx == self.compute_warp_base:
             if lane_idx < self.output_tile:
-                if output_tile_idx * self.output_tile < CONV_DIM:
+                if output_tile_idx * self.output_tile < self.conv_dim:
                     conv_lane = cutlass.Int32(1)
         c64 = cutlass.Int64(output_tile_idx * self.output_tile + lane_idx % self.output_tile)
         wbase = conv_w + c64 * (CONV_WIDTH * 2)
@@ -499,7 +511,7 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
                         output.element_type
                     )
             # ---- the conv epilogue -----------------------------------------------------------
-            if output_base < CONV_DIM:
+            if output_base < self.conv_dim:
                 for value in cutlass.range_constexpr(values_per_lane):
                     linear = value * cute.arch.WARP_SIZE + lane_idx
                     feature = linear % self.output_tile
@@ -525,7 +537,7 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
                             _stg_bf16(wt + win_s_win * 2, col1)
                             _stg_bf16(wt + win_s_win * 4, col2)
                             _stg_bf16(
-                                conv_out + (cutlass.Int64(s * P + t) * CONV_DIM + c64) * 2,
+                                conv_out + (cutlass.Int64(s * P + t) * self.conv_dim + c64) * 2,
                                 _silu(a),
                             )
                         # The pool advanced to the last 3 inputs of [window | rows].
@@ -534,14 +546,14 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
                         _stg_bf16(prow + pool_s_tok * 4, col2)
 
 
-def fused_tactic(rows: int):
-    """The FlashInfer warp split-K tactic `low_m_bf16_mm` runs this projection with at `rows`
-    rows, when it is that kernel in one token tile (the fused launch's domain), else None."""
-    p = _lowm.plan(rows, N_OUT, K_IN)
+def fused_tactic(rows: int, n_out: int = N_OUT, k_in: int = K_IN):
+    """The FlashInfer warp split-K tactic `low_m_bf16_mm` runs `(n_out, k_in)` with at `rows`
+    rows, when it is that kernel in one token tile with `output_tile <= 32`, else None."""
+    p = _lowm.plan(rows, n_out, k_in)
     if p.kind != "warp":
         return None
     tactic = _fw.WarpSplitKTactic(*p.tactic)
-    return tactic if rows <= tactic.token_tile else None
+    return tactic if rows <= tactic.token_tile and tactic.output_tile <= 32 else None
 
 
 def _from_dlpack(tensor: torch.Tensor, *, dynamic_m: bool = False):
@@ -549,26 +561,55 @@ def _from_dlpack(tensor: torch.Tensor, *, dynamic_m: bool = False):
 
 
 @functools.cache
-def _compile(device_index: int, tactic, use_pdl: bool, rows_per_request: int):
+def _compile(
+    device_index: int,
+    tactic,
+    use_pdl: bool,
+    rows_per_request: int,
+    conv_dim: int = CONV_DIM,
+    n_out: int = N_OUT,
+    k_in: int = K_IN,
+):
     with torch.cuda.device(device_index):
         i64 = cutlass.Int64(0)
         return cute_ext.compile(
-            _InProjConvKernel(tactic, use_pdl, rows_per_request),
+            _InProjConvKernel(tactic, use_pdl, rows_per_request, conv_dim),
             *(
                 _from_dlpack(
                     torch.empty(shape, device="cuda", dtype=torch.bfloat16), dynamic_m=dynamic_m
                 )
                 for shape, dynamic_m in (
-                    ((N_OUT, K_IN), False),
-                    ((_fw._MAX_M, K_IN), True),
-                    ((N_OUT,), False),
-                    ((_fw._MAX_M, N_OUT), True),
+                    ((n_out, k_in), False),
+                    ((_fw._MAX_M, k_in), True),
+                    ((n_out,), False),
+                    ((_fw._MAX_M, n_out), True),
                 )
             ),  # fmt: skip
             *([i64] * 13),
             cutlass.Int32(0),
             _cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
+
+
+def precompile(
+    device_index: int,
+    conv_dim: int,
+    n_out: int,
+    k_in: int,
+    use_pdl: bool,
+    rows_per_request: int,
+    max_rows: int = 16,
+) -> int:
+    """Compile every `(tactic, pdl, rows_per_request)` kernel reachable up to `max_rows`."""
+    if (conv_dim, n_out, k_in) not in GEOMETRIES:
+        return 0
+    seen = set()
+    for rows in range(rows_per_request, max_rows + 1, rows_per_request):
+        tactic = fused_tactic(rows, n_out, k_in)
+        if tactic is not None and tactic not in seen:
+            seen.add(tactic)
+            _compile(device_index, tactic, use_pdl, rows_per_request, conv_dim, n_out, k_in)
+    return len(seen)
 
 
 def _launch(
@@ -586,7 +627,9 @@ def _launch(
     tactic,
     pdl: bool,
 ):
-    compiled = _compile(mat_a.device.index, tactic, pdl, rows_per_request)
+    k_in, n_out = mat_b.shape
+    conv_dim = conv_out.shape[1]
+    compiled = _compile(mat_a.device.index, tactic, pdl, rows_per_request, conv_dim, n_out, k_in)
     compiled(
         _from_dlpack(mat_b.T),
         _from_dlpack(mat_a, dynamic_m=True),
@@ -611,13 +654,23 @@ def _launch(
 
 
 def _cells():
-    return tuple(
+    return (
+        *(
+            Cell(
+                why=f"tep4 MTP verify, {n} request(s) x {p} rows: in_proj + conv in one launch",
+                spec=dict(requests=n, p=p, capture=capture),
+            )
+            # One per warp split-K tactic `fused_tactic` picks (3, 6 and 16 rows), the first captured.
+            for n, p, capture in ((1, 3, True), (2, 3, False), (4, 4, False))
+        ),
         Cell(
-            why=f"tep4 MTP verify, {n} request(s) x {p} rows: in_proj + conv in one launch",
-            spec=dict(requests=n, p=p, capture=capture),
-        )
-        # One per warp split-K tactic `fused_tactic` picks (3, 6 and 16 rows), the first captured.
-        for n, p, capture in ((1, 3, True), (2, 3, False), (4, 4, False))
+            why="Qwen4 tp4 MTP-3 verify, 1 request x 4 rows (2048 -> 3088, conv 2048), captured",
+            spec=dict(requests=1, p=4, capture=True, geom=(2048, 3088, 2048)),
+        ),
+        Cell(
+            why="Qwen4 tp4 MTP-3 verify, 4 requests x 4 rows (2048 -> 3088, conv 2048)",
+            spec=dict(requests=4, p=4, capture=False, geom=(2048, 3088, 2048)),
+        ),
     )
 
 
@@ -625,12 +678,13 @@ class GdnInProjConv(OpWrapper):
     """`(proj, conv) = gdn_in_proj_conv(x, in_proj, conv_weight, conv_state, slots, window,
     window_rows, pad_slot_id, rows_per_request, tactic, pdl)` for a verify step's rows.
 
-    `x` `[T, 2560]` bf16 contiguous, `T = n * rows_per_request`; `in_proj` the `[2560, 4128]`
-    column-major operand; `conv_weight` `[2560, 4]`; `conv_state` the `[slots, 2560, 3]` pool;
-    `slots` `[n]` int32 (`pad_slot_id` skipped); `window` the `[rows, p, 2560, 3]` snapshot
-    buffer and `window_rows` `[n]` int32; `tactic` the warp split-K tactic `low_m_bf16_mm` picks
-    at `T` rows (`fused_tactic`). Returns `proj` `[T, 4128]`, bitwise `low_m_bf16_mm`'s, and
-    `conv` `[T, 2560]` token-major with `conv_state` and `window` written, bitwise
+    `x` `[T, K_IN]` bf16 contiguous, `T = n * rows_per_request`; `in_proj` the `[K_IN, N_OUT]`
+    column-major operand for `(CONV_DIM, N_OUT, K_IN)` in `GEOMETRIES`; `conv_weight`
+    `[CONV_DIM, 4]`; `conv_state` the `[slots, CONV_DIM, 3]` pool; `slots` `[n]` int32
+    (`pad_slot_id` skipped); `window` the `[rows, p, CONV_DIM, 3]` snapshot buffer and
+    `window_rows` `[n]` int32; `tactic` the warp split-K tactic `low_m_bf16_mm` picks at `T`
+    rows (`fused_tactic`). Returns `proj` `[T, N_OUT]`, bitwise `low_m_bf16_mm`'s, and `conv`
+    `[T, CONV_DIM]` token-major with `conv_state` and `window` written, bitwise
     `causal_conv1d_token_major` over `proj`'s q|k|v columns.
     """
 
@@ -639,9 +693,9 @@ class GdnInProjConv(OpWrapper):
 
     note = """
     Source: FlashInfer's `CpAsyncWarpSplitKKernel` (CuTe DSL) plus the conv epilogue, compiled
-    per (tactic, PDL, rows per request) with M dynamic: the warmup forward must compile it
-    before capture. Preconditions, refused by `is_valid`: the shapes above, `T` a multiple of
-    `rows_per_request`, `T <= tactic.token_tile`.
+    per (tactic, PDL, rows per request, geometry) with M dynamic: precompiled at cache-manager
+    bind before capture. Preconditions, refused by `is_valid`: `(conv_dim, n_out, k_in)` in
+    `GEOMETRIES`, `T` a multiple of `rows_per_request`, `T <= tactic.token_tile`.
     """
 
     def __call__(
@@ -659,8 +713,10 @@ class GdnInProjConv(OpWrapper):
         pdl: bool,
     ):
         rows = x.shape[0]
-        out = torch.empty([rows, N_OUT], dtype=torch.bfloat16, device=x.device)
-        conv = torch.empty([rows, CONV_DIM], dtype=torch.bfloat16, device=x.device)
+        n_out = in_proj.shape[1]
+        conv_dim = conv_weight.shape[0]
+        out = torch.empty([rows, n_out], dtype=torch.bfloat16, device=x.device)
+        conv = torch.empty([rows, conv_dim], dtype=torch.bfloat16, device=x.device)
         _launch(
             x, in_proj, out, conv, conv_weight, conv_state, slots, window, window_rows,
             pad_slot_id, rows_per_request, tactic, pdl,
@@ -687,7 +743,8 @@ class GdnInProjConv(OpWrapper):
             out = (x.float() @ in_proj.float()).to(torch.bfloat16)
         rows = x.shape[0]
         p = rows_per_request
-        conv = torch.zeros([rows, CONV_DIM], dtype=torch.bfloat16, device=x.device)
+        conv_dim = conv_weight.shape[0]
+        conv = torch.zeros([rows, conv_dim], dtype=torch.bfloat16, device=x.device)
         w = conv_weight.float()
         for s in range(rows // p):
             slot = int(slots[s])
@@ -695,8 +752,8 @@ class GdnInProjConv(OpWrapper):
                 continue
             cols = [conv_state[slot, :, j].float() for j in range(CONV_WIDTH - 1)]
             for t in range(p):
-                xv = out[s * p + t, :CONV_DIM].float()
-                acc = torch.zeros(CONV_DIM, dtype=torch.float32, device=x.device)
+                xv = out[s * p + t, :conv_dim].float()
+                acc = torch.zeros(conv_dim, dtype=torch.float32, device=x.device)
                 for j, v in enumerate(cols + [xv]):
                     acc = acc + (v * w[:, j]).to(torch.bfloat16).float()
                 cols = cols[1:] + [xv]
@@ -721,17 +778,21 @@ class GdnInProjConv(OpWrapper):
         tactic,
         pdl: bool,
     ) -> None:
-        rows = x.shape[0]
+        rows, k_in = x.shape
+        n_out = in_proj.shape[1]
+        conv_dim = conv_weight.shape[0]
         assert x.dtype == in_proj.dtype == torch.bfloat16 and x.is_contiguous()
-        assert tuple(x.shape) == (rows, K_IN) and tuple(in_proj.shape) == (K_IN, N_OUT)
-        assert in_proj.stride() == (1, K_IN), "in_proj is the column-major [2560, 4128] operand"
+        assert (conv_dim, n_out, k_in) in GEOMETRIES, (conv_dim, n_out, k_in)
+        assert tuple(in_proj.shape) == (k_in, n_out)
+        assert in_proj.stride() == (1, k_in), "in_proj must be a column-major [k_in, n_out] operand"
         assert rows % rows_per_request == 0 and 1 <= rows <= tactic.token_tile, (rows, tactic)
+        assert tactic.output_tile <= 32 and conv_dim % tactic.output_tile == 0
         assert conv_weight.dtype == conv_state.dtype == window.dtype == torch.bfloat16, (
             "the epilogue reads and writes the conv taps, pool and window as bf16"
         )
-        assert tuple(conv_weight.shape) == (CONV_DIM, CONV_WIDTH) and conv_weight.is_contiguous()
-        assert conv_state.dim() == 3 and tuple(conv_state.shape[1:]) == (CONV_DIM, CONV_WIDTH - 1)
-        assert window.dim() == 4 and tuple(window.shape[2:]) == (CONV_DIM, CONV_WIDTH - 1)
+        assert tuple(conv_weight.shape) == (conv_dim, CONV_WIDTH) and conv_weight.is_contiguous()
+        assert conv_state.dim() == 3 and tuple(conv_state.shape[1:]) == (conv_dim, CONV_WIDTH - 1)
+        assert window.dim() == 4 and tuple(window.shape[2:]) == (conv_dim, CONV_WIDTH - 1)
         assert window.shape[1] >= rows_per_request
         assert slots.dtype == window_rows.dtype == torch.int32
         n = rows // rows_per_request

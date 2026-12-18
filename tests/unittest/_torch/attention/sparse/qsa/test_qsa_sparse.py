@@ -3,6 +3,7 @@
 
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -2485,3 +2486,403 @@ def test_qsa_draft_table_replays_the_refreshed_draft_pages(monkeypatch) -> None:
 
     torch.testing.assert_close(target_seen, target_slots)
     torch.testing.assert_close(draft_seen, draft_slots)
+
+
+def _steady_qsa_manager(*, layout: dict, base_slot: int) -> Any:
+    """A V2 QSA manager supporting real ``batch_block_table_key`` and counted block-offset copies."""
+    manager: Any = _qsa_layout_manager(**layout)
+    manager.num_pools = layout["num_pools"]
+    manager.max_batch_size = 4
+    manager.max_seq_len = layout["max_blocks_per_seq"] * 64
+    manager.tokens_per_block = 64
+    manager.enable_swa_scratch_reuse = False
+    manager.enable_block_reuse = False
+    manager.max_beam_width = 1
+    manager.max_attention_window_vec = [manager.max_seq_len]
+    manager._use_per_layer_page_tables = False
+    manager._sparse_kv_offload = None
+    manager.kv_cache_map = {rid: SimpleNamespace(num_blocks=2) for rid in range(4)}
+    manager.index_mapper = SimpleNamespace(get_index=lambda rid: rid)
+    manager.copy_calls = 0
+
+    def set_slots(generation: int, *, num_blocks: int = 2) -> torch.Tensor:
+        width = layout["max_blocks_per_seq"]
+        raw = torch.full((4, width), -1, dtype=torch.int32)
+        for rid in range(4):
+            manager.kv_cache_map[rid].num_blocks = num_blocks
+            for blk in range(num_blocks):
+                raw[rid, blk] = base_slot + 100 * generation + rid * 10 + blk
+        manager.host_kv_cache_block_offsets.fill_(7777)
+        scaled = torch.where(raw < 0, raw, raw * layout["scale"])
+        manager.host_kv_cache_block_offsets[layout["pool_id"], :, 0, :] = scaled
+        # Also write pool 0 key role so batch_block_table_key observes page changes on pool 0/1.
+        manager.host_kv_cache_block_offsets[0, :, 0, :] = scaled
+        return raw.cuda()
+
+    def copy_batch_block_offsets(
+        dst_tensor: torch.Tensor,
+        request_ids,
+        beam_width: int,
+        num_context: int,
+        num_seqs: int,
+        max_blocks=None,
+    ) -> None:
+        del beam_width, num_context
+        manager.copy_calls += 1
+        cols = slice(None) if max_blocks is None else slice(0, max_blocks)
+        for idx, rid in enumerate(request_ids[:num_seqs]):
+            dst_tensor[:, idx, :, cols].copy_(
+                manager.host_kv_cache_block_offsets[:, rid, :, cols], non_blocking=True
+            )
+
+    manager.set_slots = set_slots
+    manager.copy_batch_block_offsets = copy_batch_block_offsets
+    return manager
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_steady_decode_step_gating_and_block_table_skip(monkeypatch) -> None:
+    """``QSAAttentionMetadata`` enables ``supports_steady_decode_step`` by default, skips
+    target/draft block-offset copies and QSA unscale kernels while ``batch_block_table_key``
+    is unchanged, and refreshes only the changed manager (or both on admission)."""
+    from tensorrt_llm._torch.attention.backends.interface import KVCacheParams
+
+    target_mgr = _steady_qsa_manager(layout=_TARGET_LAYOUT, base_slot=10)
+    draft_mgr = _steady_qsa_manager(layout=_DRAFT_LAYOUT, base_slot=500)
+    target_slots0 = target_mgr.set_slots(generation=0, num_blocks=2)
+    draft_slots0 = draft_mgr.set_slots(generation=0, num_blocks=2)
+
+    num_seqs = 3
+    seq_lens = torch.tensor([4, 4, 4], dtype=torch.int32)
+    metadata = QSAAttentionMetadata(
+        max_num_requests=4,
+        max_num_tokens=16,
+        kv_cache_manager=target_mgr,
+        draft_kv_cache_manager=draft_mgr,
+        sparse_metadata_params=QSASparseMetadataParams(token_topk=8, compress_ratio=4),
+        is_spec_decoding_enabled=True,
+        num_contexts=0,
+        seq_lens=seq_lens,
+        request_ids=[0, 1, 2],
+        prompt_lens=[16, 20, 24],
+        kv_cache_params=KVCacheParams(
+            use_cache=True,
+            num_cached_tokens_per_seq=[32, 40, 48],
+            num_extra_kv_tokens=3,
+        ),
+    )
+    metadata.mamba_metadata = False
+
+    assert metadata.supports_steady_decode_step is True
+
+    class _CustomPrepareSubclass(QSAAttentionMetadata):
+        def prepare(self) -> None:
+            super().prepare()
+
+    sub = object.__new__(_CustomPrepareSubclass)
+    sub.__dict__.update(metadata.__dict__)
+    assert sub.supports_steady_decode_step is False
+
+    unscale_calls = {"target": 0, "draft": 0, "map": 0}
+    orig_target_refresh = QSAAttentionMetadata._refresh_qsa_block_table
+    orig_draft_refresh = QSAAttentionMetadata._refresh_qsa_draft_block_table
+    orig_map_refresh = QSAAttentionMetadata._refresh_qsa_token_mapping
+
+    def counted_target(self):
+        unscale_calls["target"] += 1
+        return orig_target_refresh(self)
+
+    def counted_draft(self):
+        unscale_calls["draft"] += 1
+        return orig_draft_refresh(self)
+
+    def counted_map(self):
+        unscale_calls["map"] += 1
+        return orig_map_refresh(self)
+
+    monkeypatch.setattr(QSAAttentionMetadata, "_refresh_qsa_block_table", counted_target)
+    monkeypatch.setattr(QSAAttentionMetadata, "_refresh_qsa_draft_block_table", counted_draft)
+    monkeypatch.setattr(QSAAttentionMetadata, "_refresh_qsa_token_mapping", counted_map)
+
+    # Step 0: full prepare() + key_prepared_block_offsets() (as SteadyMtpPrepare.record_batch runs).
+    metadata.prepare()
+    assert metadata._prepared_full_block_offsets is True
+    metadata.key_prepared_block_offsets()
+    assert metadata._steady_block_table_keys[0] is not None
+    assert metadata._steady_block_table_keys[1] is not None
+    torch.testing.assert_close(metadata.qsa_block_table[:num_seqs], target_slots0[:num_seqs])
+    torch.testing.assert_close(metadata.qsa_draft_block_table[:num_seqs], draft_slots0[:num_seqs])
+    assert (target_mgr.copy_calls, draft_mgr.copy_calls) == (1, 1)
+    assert unscale_calls == {"target": 1, "draft": 1, "map": 1}
+
+    # Step 1 (eager steady): unchanged block keys -> zero block-offset copies and zero unscales;
+    # eager metadata still refreshes token mapping from staged kv_lens_cuda.
+    next_kv = [38, 46, 54]
+    metadata.kv_lens_cuda[:num_seqs].copy_(torch.tensor(next_kv, dtype=torch.int32, device="cuda"))
+    metadata.prepare_steady_decode_step(next_kv)
+    assert (target_mgr.copy_calls, draft_mgr.copy_calls) == (1, 1)
+    assert unscale_calls == {"target": 1, "draft": 1, "map": 2}
+    torch.testing.assert_close(
+        metadata.qsa_sequence_lengths[:12],
+        torch.tensor([38] * 4 + [46] * 4 + [54] * 4, dtype=torch.int32, device="cuda"),
+    )
+
+    # Step 2: target allocates a 3rd block while draft stays unchanged -> only target refreshes.
+    target_slots1 = target_mgr.set_slots(generation=1, num_blocks=3)
+    next_kv2 = [42, 50, 58]
+    metadata.kv_lens_cuda[:num_seqs].copy_(torch.tensor(next_kv2, dtype=torch.int32, device="cuda"))
+    metadata.prepare_steady_decode_step(next_kv2)
+    assert (target_mgr.copy_calls, draft_mgr.copy_calls) == (2, 1)
+    assert unscale_calls == {"target": 2, "draft": 1, "map": 3}
+    torch.testing.assert_close(metadata.qsa_block_table[:num_seqs], target_slots1[:num_seqs])
+    torch.testing.assert_close(metadata.qsa_draft_block_table[:num_seqs], draft_slots0[:num_seqs])
+
+    # Step 3: draft allocates a 3rd block while target stays unchanged -> only draft refreshes.
+    draft_slots1 = draft_mgr.set_slots(generation=1, num_blocks=3)
+    next_kv3 = [45, 53, 61]
+    metadata.kv_lens_cuda[:num_seqs].copy_(torch.tensor(next_kv3, dtype=torch.int32, device="cuda"))
+    metadata.prepare_steady_decode_step(next_kv3)
+    assert (target_mgr.copy_calls, draft_mgr.copy_calls) == (2, 2)
+    assert unscale_calls == {"target": 2, "draft": 2, "map": 4}
+    torch.testing.assert_close(metadata.qsa_draft_block_table[:num_seqs], draft_slots1[:num_seqs])
+
+    # Step 4: admission (prompt_lens provided) forces a fresh copy + unscale even on identical keys.
+    metadata.prepare_steady_decode_step(next_kv3, prompt_lens=[12, 14, 18])
+    assert (target_mgr.copy_calls, draft_mgr.copy_calls) == (3, 3)
+    assert unscale_calls == {"target": 3, "draft": 3, "map": 5}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_steady_decode_step_skips_mapping_only_for_captured_prologue_shape(monkeypatch) -> None:
+    """When a decode prologue is captured in a CUDA graph on ``graph_md``,
+    ``prepare_steady_decode_step`` skips the host-launched token mapping for that exact
+    ``(num_seqs, num_tokens)`` shape and the replayed graph produces bitwise-identical QSA
+    mapping tensors to full ``prepare()`` + prologue."""
+    from tensorrt_llm._torch.attention.backends.interface import Buffers, KVCacheParams
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
+        triton_qsa_generation_token_mapping,
+    )
+
+    def prologue(
+        preparer, call_inputs, *, enable_spec_decode: bool, runtime_draft_len: int
+    ) -> bool:
+        assert enable_spec_decode and runtime_draft_len > 0
+        assert not preparer._config.disable_overlap_scheduler
+        md = call_inputs["attn_metadata"]
+        p = call_inputs["position_ids"]
+        n_seqs, n_toks = md.num_seqs, md.num_tokens
+        p[:, :, :n_toks] += preparer._buffers.previous_pos_id_offsets_cuda[:n_toks]
+        md.kv_lens_cuda[:n_seqs] += preparer._buffers.previous_kv_lens_offsets_cuda[:n_seqs]
+        triton_qsa_generation_token_mapping(
+            kv_lens=md.kv_lens_cuda[:n_seqs],
+            seq_lens=md.seq_lens_cuda[:n_seqs],
+            request_indices=md.qsa_req_idx_per_token,
+            logical_positions=md.qsa_logical_positions,
+            sequence_lengths=md.qsa_sequence_lengths,
+            visible_blocks=md.qsa_visible_blocks,
+            num_rows=n_toks,
+            compress_ratio=md.sparse_metadata_params.compress_ratio,
+        )
+        if torch.cuda.is_current_stream_capturing() and md.is_cuda_graph:
+            md._qsa_prologue_captured_shapes.add((n_seqs, n_toks))
+        return True
+
+    target_mgr = _steady_qsa_manager(layout=_TARGET_LAYOUT, base_slot=20)
+    draft_mgr = _steady_qsa_manager(layout=_DRAFT_LAYOUT, base_slot=700)
+    target_mgr.set_slots(generation=0, num_blocks=2)
+    draft_mgr.set_slots(generation=0, num_blocks=2)
+
+    num_seqs, draft_len = 2, 3
+    num_tokens = num_seqs * (1 + draft_len)
+    base_md = QSAAttentionMetadata(
+        max_num_requests=4,
+        max_num_tokens=16,
+        kv_cache_manager=target_mgr,
+        draft_kv_cache_manager=draft_mgr,
+        sparse_metadata_params=QSASparseMetadataParams(token_topk=8, compress_ratio=4),
+        is_spec_decoding_enabled=True,
+        num_contexts=0,
+        seq_lens=torch.tensor([4, 4], dtype=torch.int32),
+        request_ids=[0, 1],
+        prompt_lens=[16, 20],
+        kv_cache_params=KVCacheParams(
+            use_cache=True,
+            num_cached_tokens_per_seq=[28, 36],
+            num_extra_kv_tokens=3,
+        ),
+    )
+    base_md.mamba_metadata = False
+    graph_md = base_md.create_cuda_graph_metadata(num_seqs, False, draft_len, buffers=Buffers())
+    assert graph_md.is_cuda_graph is True
+    assert graph_md._qsa_prologue_captured_shapes == set()
+    assert graph_md._qsa_prologue_captured_shapes is not base_md._qsa_prologue_captured_shapes
+
+    graph_md.request_ids = [0, 1]
+    graph_md.prompt_lens = [16, 20]
+    setattr(graph_md, "num_chunked_ctx_requests", 0)
+    graph_md.kv_cache_params = KVCacheParams(
+        use_cache=True,
+        num_cached_tokens_per_seq=[28, 36],
+        num_extra_kv_tokens=3,
+    )
+    graph_md.prepare()
+    graph_md.key_prepared_block_offsets()
+
+    pos = (
+        torch.arange(num_tokens, dtype=torch.int32, device="cuda")
+        .view(1, 1, num_tokens)
+        .repeat(3, 1, 1)
+    )
+    input_ids = torch.zeros(num_tokens, dtype=torch.int32, device="cuda")
+    pos_off = torch.tensor([-1, -1, -1, -1, 0, 0, 0, 0], dtype=torch.int32, device="cuda")
+    kv_off = torch.tensor([-1, 0], dtype=torch.int32, device="cuda")
+    preparer = SimpleNamespace(
+        _config=SimpleNamespace(disable_overlap_scheduler=False),
+        mapping=SimpleNamespace(has_cp_helix=lambda: False),
+        _buffers=SimpleNamespace(
+            previous_pos_id_offsets_cuda=pos_off,
+            previous_kv_lens_offsets_cuda=kv_off,
+        ),
+    )
+    inputs = {"attn_metadata": graph_md, "position_ids": pos, "input_ids": input_ids}
+
+    # Warmup outside capture does NOT mark the shape captured.
+    assert prologue(preparer, inputs, enable_spec_decode=True, runtime_draft_len=draft_len) is True
+    assert graph_md._qsa_prologue_captured_shapes == set()
+
+    # Capture records (num_seqs, num_tokens) on graph_md (and prepare() preserves it).
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(side):
+        with torch.cuda.graph(graph, stream=side):
+            assert (
+                prologue(preparer, inputs, enable_spec_decode=True, runtime_draft_len=draft_len)
+                is True
+            )
+    torch.cuda.current_stream().wait_stream(side)
+    assert graph_md._qsa_prologue_captured_shapes == {(num_seqs, num_tokens)}
+    assert base_md._qsa_prologue_captured_shapes == set()
+
+    graph_md.prepare()
+    graph_md.key_prepared_block_offsets()
+    assert graph_md._qsa_prologue_captured_shapes == {(num_seqs, num_tokens)}
+
+    map_calls = []
+    orig_map = QSAAttentionMetadata._refresh_qsa_token_mapping
+    monkeypatch.setattr(
+        QSAAttentionMetadata,
+        "_refresh_qsa_token_mapping",
+        lambda self: (map_calls.append(1), orig_map(self))[1],
+    )
+
+    # Steady step at captured shape skips host token mapping, then graph replay writes exact mapping.
+    staged_kv = [44, 56]
+    pos_init = torch.arange(100, 100 + num_tokens, dtype=torch.int32, device="cuda")
+    pos.copy_(pos_init.view(1, 1, num_tokens).expand(3, 1, num_tokens))
+    pos_off.copy_(torch.tensor([-2, -2, -2, -2, -1, -1, -1, -1], dtype=torch.int32, device="cuda"))
+    kv_off.copy_(torch.tensor([-2, -1], dtype=torch.int32, device="cuda"))
+    graph_md.kv_lens_cuda[:num_seqs].copy_(
+        torch.tensor(staged_kv, dtype=torch.int32, device="cuda")
+    )
+    # Poison mapping buffers beforehand to prove node [0] of the graph overwrites all four.
+    graph_md.qsa_req_idx_per_token.fill_(-99)
+    graph_md.qsa_logical_positions.fill_(-99)
+    graph_md.qsa_sequence_lengths.fill_(-99)
+    graph_md.qsa_visible_blocks.fill_(-99)
+
+    graph_md.prepare_steady_decode_step(staged_kv)
+    assert map_calls == []
+    graph.replay()
+    torch.cuda.synchronize()
+
+    actual = (
+        graph_md.qsa_req_idx_per_token[:num_tokens].clone(),
+        graph_md.qsa_logical_positions[:num_tokens].clone(),
+        graph_md.qsa_sequence_lengths[:num_tokens].clone(),
+        graph_md.qsa_visible_blocks[:num_tokens].clone(),
+        pos.clone(),
+    )
+
+    # Reference: full prepare() + eager prologue on the exact same pre-replay state.
+    ref_pos = pos_init.view(1, 1, num_tokens).repeat(3, 1, 1)
+    graph_md.kv_cache_params = KVCacheParams(
+        use_cache=True,
+        num_cached_tokens_per_seq=[staged_kv[0] - 4, staged_kv[1] - 4],
+        num_extra_kv_tokens=3,
+    )
+    graph_md.prepare()
+    assert len(map_calls) == 1
+    assert (
+        prologue(
+            preparer,
+            {"attn_metadata": graph_md, "position_ids": ref_pos, "input_ids": input_ids},
+            enable_spec_decode=True,
+            runtime_draft_len=draft_len,
+        )
+        is True
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(actual[0], graph_md.qsa_req_idx_per_token[:num_tokens])
+    torch.testing.assert_close(actual[1], graph_md.qsa_logical_positions[:num_tokens])
+    torch.testing.assert_close(actual[2], graph_md.qsa_sequence_lengths[:num_tokens])
+    torch.testing.assert_close(actual[3], graph_md.qsa_visible_blocks[:num_tokens])
+    torch.testing.assert_close(actual[4], ref_pos)
+
+
+def test_qsa_advance_spec_decode_step_mapping_and_final_skip() -> None:
+    """``advance_spec_decode_step`` fuses ``kv_lens_cuda += 1`` with the 1-token QSA mapping when
+    ``refresh_mapping=True``, and advances only ``kv_lens_cuda`` when ``refresh_mapping=False``."""
+    from tensorrt_llm._torch.attention.backends.interface import KVCacheParams
+
+    target_mgr = _steady_qsa_manager(layout=_TARGET_LAYOUT, base_slot=10)
+    target_mgr.set_slots(generation=0, num_blocks=2)
+    num_seqs = 3
+    md = QSAAttentionMetadata(
+        max_num_requests=4,
+        max_num_tokens=16,
+        kv_cache_manager=target_mgr,
+        sparse_metadata_params=QSASparseMetadataParams(token_topk=8, compress_ratio=4),
+        is_spec_decoding_enabled=True,
+        num_contexts=0,
+        seq_lens=torch.ones(num_seqs, dtype=torch.int32),
+        request_ids=[0, 1, 2],
+        prompt_lens=[16, 20, 24],
+        kv_cache_params=KVCacheParams(
+            use_cache=True,
+            num_cached_tokens_per_seq=[31, 39, 47],
+            num_extra_kv_tokens=0,
+        ),
+    )
+    md.mamba_metadata = False
+    md.prepare()
+    # Initial kv_lens_cuda is [32, 40, 48].
+    md.advance_spec_decode_step(num_seqs, refresh_mapping=True)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(
+        md.kv_lens_cuda[:num_seqs], torch.tensor([33, 41, 49], dtype=torch.int32, device="cuda")
+    )
+    torch.testing.assert_close(
+        md.qsa_logical_positions[:num_seqs],
+        torch.tensor([32, 40, 48], dtype=torch.int64, device="cuda"),
+    )
+    torch.testing.assert_close(
+        md.qsa_sequence_lengths[:num_seqs],
+        torch.tensor([33, 41, 49], dtype=torch.int32, device="cuda"),
+    )
+    torch.testing.assert_close(
+        md.qsa_visible_blocks[:num_seqs],
+        torch.tensor([33 // 4, 41 // 4, 49 // 4], dtype=torch.int32, device="cuda"),
+    )
+
+    # Final draft step (`refresh_mapping=False`): increments `kv_lens_cuda` without rewriting mapping.
+    md.qsa_sequence_lengths[:num_seqs].fill_(-77)
+    md.advance_spec_decode_step(num_seqs, refresh_mapping=False)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(
+        md.kv_lens_cuda[:num_seqs], torch.tensor([34, 42, 50], dtype=torch.int32, device="cuda")
+    )
+    torch.testing.assert_close(
+        md.qsa_sequence_lengths[:num_seqs],
+        torch.tensor([-77, -77, -77], dtype=torch.int32, device="cuda"),
+    )

@@ -36,6 +36,9 @@ import torch
 import triton
 import triton.language as tl
 
+from ..flashinfer_utils import get_env_enable_pdl
+from ..modules.fla.op import gdc_wait_with_memory_clobber
+
 _BLOCK_TABLE_BLOCK = 2048
 # Rows per program of _strict_accept_kernel. Fixed, like the arguments in its do_not_specialize list, so
 # one compiled variant per draft length serves every batch: serving changes the request counts on every
@@ -58,10 +61,20 @@ def _strict_accept_kernel(
     DRAFT_LEN: tl.constexpr,
     BLOCK_B: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     width = DRAFT_LEN + 1
     rows = tl.program_id(0) * BLOCK_B + tl.arange(0, BLOCK_B)
     cols = tl.arange(0, BLOCK_K)
+    gen_mask = rows < num_gen
+    draft_mask = gen_mask[:, None] & (cols[None, :] < DRAFT_LEN)
+    draft = tl.load(
+        draft_ptr + rows[:, None] * stride_draft_row + cols[None, :] * stride_draft_col,
+        mask=draft_mask,
+        other=0,
+    ).to(tl.int32)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
 
     # Context requests: accept the sampled token only.
     ctx_mask = rows < num_ctx
@@ -71,7 +84,6 @@ def _strict_accept_kernel(
 
     # Generation requests: the accepted row is the K+1 target tokens, and the
     # count is 1 + the number of leading draft tokens equal to them.
-    gen_mask = rows < num_gen
     tile_mask = gen_mask[:, None] & (cols[None, :] < width)
     t_gen = tl.load(
         target_ptr + num_ctx + rows[:, None] * width + cols[None, :], mask=tile_mask, other=0
@@ -79,12 +91,6 @@ def _strict_accept_kernel(
     tl.store(
         accepted_ptr + (num_ctx + rows[:, None]) * width + cols[None, :], t_gen, mask=tile_mask
     )
-    draft_mask = gen_mask[:, None] & (cols[None, :] < DRAFT_LEN)
-    draft = tl.load(
-        draft_ptr + rows[:, None] * stride_draft_row + cols[None, :] * stride_draft_col,
-        mask=draft_mask,
-        other=0,
-    ).to(tl.int32)
     mismatch = draft_mask & (draft != t_gen)
     first_mismatch = tl.min(tl.where(mismatch, cols[None, :], DRAFT_LEN), axis=1)
     tl.store(num_accepted_ptr + num_ctx + rows, (1 + first_mismatch).to(tl.int32), mask=gen_mask)
@@ -116,6 +122,7 @@ def strict_accept(
         return accepted, num_accepted
     block_b = _STRICT_ACCEPT_BLOCK_B
     grid = (triton.cdiv(max(num_contexts, num_gens, 1), block_b),)
+    pdl = get_env_enable_pdl()
     _strict_accept_kernel[grid](
         target_tokens,
         draft_tokens,
@@ -128,7 +135,10 @@ def strict_accept(
         DRAFT_LEN=draft_len,
         BLOCK_B=block_b,
         BLOCK_K=triton.next_power_of_2(draft_len + 1),
+        USE_PDL=pdl,
         num_warps=4,
+        # pyrefly: ignore [unexpected-keyword]
+        launch_pdl=pdl,
     )
     return accepted, num_accepted
 
