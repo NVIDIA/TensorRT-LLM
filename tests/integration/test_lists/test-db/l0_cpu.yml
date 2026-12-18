@@ -143,6 +143,7 @@ l0_cpu:
   - unittest/_torch/models/checkpoints
   - unittest/_torch/modules
   - unittest/_torch/moe
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/test_modeling_v2_megamoe_staging.py
   - unittest/_torch/multimodal
   - unittest/_torch/speculative
   - unittest/_torch/flashinfer/test_flashinfer_cubin_pool.py
