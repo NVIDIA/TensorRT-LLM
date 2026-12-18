@@ -55,9 +55,12 @@ from tensorrt_llm._torch.kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.fla.cache_manager import (
+    GDNCachedReplayState,
+    GDNFlashInferRingReplayState,
     GDNLayerCache,
     GDNMtpReplayState,
     GDNReplayState,
+    GDNVerifyMode,
     Qwen35HybridCacheManager,
     _use_flashinfer_ring_replay,
 )
@@ -664,7 +667,12 @@ def test_kimi_explicit_v2_manager_enables_owned_kda_replay_policy(
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
-    mgr._state_layout = SimpleNamespace(spec_config=spec_config, mamba_pp_layers=())
+    mgr._state_layout = SimpleNamespace(
+        spec_config=spec_config,
+        mamba_pp_layers=(),
+        ssm_state_shape=(16, 128, 128),
+        conv_state_shape=(16 * 128 * 3, 3),
+    )
     mgr._speculative_state = mgr._initialize_spec_state()
     policy = mgr._kda_replay
     assert isinstance(policy, KDAReplayState)
@@ -846,7 +854,12 @@ def test_kimi_kda_replay_respects_fused_verify_draft_limit(
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
-    mgr._state_layout = SimpleNamespace(spec_config=spec_config, mamba_pp_layers=())
+    mgr._state_layout = SimpleNamespace(
+        spec_config=spec_config,
+        mamba_pp_layers=(),
+        ssm_state_shape=(16, 128, 128),
+        conv_state_shape=(16 * 128 * 3, 3),
+    )
     state = mgr._initialize_spec_state()
     assert isinstance(state, KDAReplayState) is replay_enabled
     if isinstance(state, KDAReplayState):
@@ -2393,13 +2406,13 @@ def test_v2_hybrid_fused_replay_promotion_matches_unfused_path():
         max_batch_size=batch_size,
         num_mamba_layers=num_layers,
         spec_config=MTPDecodingConfig(max_draft_len=3),
-        speculative_state=GDNReplayState(4),
+        speculative_state=GDNCachedReplayState(4),
         conv_state_layout="q_k_v",
     )
     try:
         assert isinstance(mgr, Qwen35HybridCacheManager)
         state = mgr._speculative_state
-        assert isinstance(state, GDNReplayState)
+        assert isinstance(state, GDNCachedReplayState)
         assert state._stacked_conv is not None
         torch.manual_seed(0)
         state.intermediate_conv.normal_()
@@ -6815,7 +6828,7 @@ def test_gdn_flashinfer_ring_replay_gate_force_replay_disabled(monkeypatch):
 def test_v2_gdn_ring_replay_allocates_rings_instead_of_double_buffer():
     """Ring replay binds per-layer rings and the ring start, as views of the manager's recurrent-state pool, instead
     of the double-buffered history."""
-    policy = GDNReplayState(tokens_per_gen_step=4, use_flashinfer_ring=True)
+    policy = GDNFlashInferRingReplayState(tokens_per_gen_step=4)
     mgr = _build_v2_hybrid_with_mamba_layer(
         num_mamba_layers=2,
         spec_config=MTPDecodingConfig(max_draft_len=3),
@@ -6825,9 +6838,13 @@ def test_v2_gdn_ring_replay_allocates_rings_instead_of_double_buffer():
     ring_size = FLASHINFER_REPLAY_RING_SIZE
     try:
         assert isinstance(mgr, Qwen35HybridCacheManager)
-        assert mgr.use_gdn_flashinfer_ring_replay
+        assert mgr.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY
         assert not mgr.use_gdn_cached_replay_all_layer_commit
-        assert policy.old_x is None and policy.old_B is None and policy.old_dt is None
+        assert (
+            not hasattr(policy, "old_x")
+            and not hasattr(policy, "old_B")
+            and not hasattr(policy, "old_dt")
+        )
         nheads, head_dim, d_state = mgr.ssm_state_shape
         layers, slots = mgr.local_num_mamba_layers, policy.cache_base.shape[0]
         assert slots == mgr.all_ssm_states[0].shape[0]
@@ -6852,7 +6869,7 @@ def test_v2_gdn_ring_replay_allocates_rings_instead_of_double_buffer():
 
 
 def test_v2_gdn_ring_replay_update_advances_ring_start():
-    policy = GDNReplayState(tokens_per_gen_step=4, use_flashinfer_ring=True)
+    policy = GDNFlashInferRingReplayState(tokens_per_gen_step=4)
     policy.prev_num_accepted_tokens = torch.tensor([13, 13, 2, 13, 13], dtype=torch.int32)
     policy.cache_buf_idx = torch.zeros(5, dtype=torch.int32)
     policy.cache_base = torch.tensor([5, 20, 30, 7, 9], dtype=torch.int32)
@@ -6879,7 +6896,7 @@ def test_v2_gdn_ring_replay_update_advances_ring_start():
 
 
 def test_v2_gdn_ring_replay_resets_context_slots():
-    policy = GDNReplayState(tokens_per_gen_step=4, use_flashinfer_ring=True)
+    policy = GDNFlashInferRingReplayState(tokens_per_gen_step=4)
     policy.prev_num_accepted_tokens = torch.tensor([5, 6, 7], dtype=torch.int32)
     policy.cache_buf_idx = torch.ones(3, dtype=torch.int32)
     policy.cache_base = torch.tensor([5, 6, 7], dtype=torch.int32)
@@ -6898,10 +6915,12 @@ def test_v2_gdn_ring_replay_resets_context_slots():
 
 
 def test_mamba_cache_manager_delegates_kda_replay_capability() -> None:
-    mgr = object.__new__(MambaCacheManager)
-    mgr._impl = SimpleNamespace(use_kda_replay_update=True)
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
-    assert mgr.use_kda_replay_update
+    mgr = object.__new__(MambaCacheManager)
+    mgr._impl = SimpleNamespace(kda_verify_mode=KDAVerifyMode.FUSED_REPLAY)
+
+    assert mgr.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
 
 
 @skip_no_cuda
@@ -6932,10 +6951,12 @@ def test_v2_kda_replay_policy_records_acceptance_and_skips_dummy_rows():
 
 
 def test_legacy_mamba_cache_manager_delegates_kda_replay_capability() -> None:
-    mgr = object.__new__(MambaCacheManager)
-    mgr._impl = SimpleNamespace(use_kda_replay_update=True)
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
-    assert mgr.use_kda_replay_update
+    mgr = object.__new__(MambaCacheManager)
+    mgr._impl = SimpleNamespace(kda_verify_mode=KDAVerifyMode.FUSED_REPLAY)
+
+    assert mgr.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
 
 
 def test_v2_kda_replay_policy_resets_context_slots():
@@ -8503,8 +8524,10 @@ def test_v2_kda_draft_records_seed_disaggregated_generation_slots():
 
 
 def test_kda_replay_path_stays_on_with_the_drafts_records():
-    """``has_kda_replay_caches`` follows the replay conv caches: it holds with the per-draft replay caches and with
-    the drafts' records in their place, and not without the replay path."""
+    """``kda_verify_mode`` follows the replay conv caches: it is ``FUSED_REPLAY`` with the per-draft replay caches
+    and with the drafts' records in their place, and ``INTERMEDIATE`` without the replay path."""
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     t = torch.zeros(1)
     conv_caches = dict(kda_conv_q=t, kda_conv_k=t, kda_conv_v=t)
     with_caches = KDAReplayLayerCache(
@@ -8517,10 +8540,13 @@ def test_kda_replay_path_stays_on_with_the_drafts_records():
         **conv_caches,
     )
     with_records = KDAReplayLayerCache(conv=t, temporal=t, kda_state_tok=t, **conv_caches)
-    assert with_caches.has_kda_replay_caches
-    assert with_records.has_kda_replay_caches
-    assert not KDAReplayLayerCache(conv=t, temporal=t).has_kda_replay_caches
-    assert not PythonMambaCacheManager.State(conv=t, temporal=t).has_kda_replay_caches
+    assert with_caches.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+    assert with_records.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+    assert KDAReplayLayerCache(conv=t, temporal=t).kda_verify_mode is KDAVerifyMode.INTERMEDIATE
+    assert (
+        PythonMambaCacheManager.State(conv=t, temporal=t).kda_verify_mode
+        is KDAVerifyMode.INTERMEDIATE
+    )
 
 
 def test_v2_kda_replay_seeds_bf16_conv_state_from_disagg_transfer():
@@ -8658,7 +8684,7 @@ def test_hybrid_replay_buffers_size_by_tokens_per_gen_step(builder):
 
 @skip_no_cuda
 def test_v2_gdn_replay_builds_affine_state_layout():
-    policy = GDNReplayState(tokens_per_gen_step=4)
+    policy = GDNCachedReplayState(tokens_per_gen_step=4)
     mgr = _build_v2_hybrid_with_mamba_layer(
         max_batch_size=16,
         num_mamba_layers=3,
@@ -8693,7 +8719,7 @@ def test_v2_gdn_replay_all_layer_commit_matches_contiguous_layout():
     )
 
     batch_size = 16
-    policy = GDNReplayState(tokens_per_gen_step=4)
+    policy = GDNCachedReplayState(tokens_per_gen_step=4)
     mgr = _build_v2_hybrid_with_mamba_layer(
         max_batch_size=batch_size,
         num_mamba_layers=3,
@@ -8754,7 +8780,7 @@ def test_v2_gdn_replay_commits_before_advancing_bookkeeping(monkeypatch):
     mgr = object.__new__(Qwen35HybridCacheManager)
     batch_size = 16
     mgr.local_num_mamba_layers = 1
-    policy = GDNReplayState(tokens_per_gen_step=4)
+    policy = GDNCachedReplayState(tokens_per_gen_step=4)
     policy.prev_num_accepted_tokens = torch.zeros(batch_size, dtype=torch.int32)
     policy.cache_buf_idx = torch.zeros(batch_size, dtype=torch.int32)
     policy.intermediate_indices = torch.arange(batch_size, dtype=torch.int32)
@@ -9400,7 +9426,10 @@ def test_v2_kda_draft_records_replace_the_replay_caches(kda_replay_num_spec):
         for layer_idx in range(2):
             layer_cache = _layer_cache_as(mgr, layer_idx, KDAReplayLayerCache)
             cache_size = layer_cache.prev_num_accepted_tokens.shape[0]
-            assert layer_cache.has_kda_replay_caches
+            from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
+            assert layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+            assert layer_cache.uniform_verify_steps == 3
             assert layer_cache.kda_conv_q.shape == (cache_size, 48, 6)
             assert layer_cache.kda_k_cache is None
             assert layer_cache.kda_g_cache is None
@@ -9613,8 +9642,10 @@ def test_v2_kda_replay_allocates_logical_slot_caches():
         assert not hasattr(layer_cache, "intermediate_ssm")
         assert not hasattr(layer_cache, "intermediate_conv_window")
         assert layer_cache.kda_state_tok is None
+        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
         assert not mgr.keeps_kda_draft_records
-        assert layer_cache.has_kda_replay_caches
+        assert layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
     finally:
         mgr.shutdown()
 
@@ -9985,8 +10016,12 @@ def test_v2_kda_worker_role_cache(monkeypatch, role, is_disagg, manager_cls):
         _run_v2_hybrid_context(mgr, req)
         cache = mgr.mamba_layer_cache(0)
         ctx_only = is_disagg and role == "context"
+        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
+        expected_mode = KDAVerifyMode.INTERMEDIATE if ctx_only else KDAVerifyMode.FUSED_REPLAY
         assert mgr.kda_context_only == ctx_only
-        assert mgr.use_kda_replay_update != ctx_only
+        assert mgr.kda_verify_mode is expected_mode
+        assert cache.kda_verify_mode is expected_mode
         assert isinstance(cache, KDAReplayLayerCache) != ctx_only
         assert cache.conv.shape[1:] == (144, 3)
         assert cache.temporal.shape[1:] == (6, 8, 8)
@@ -10082,6 +10117,11 @@ def _kda_cache_budget(monkeypatch, available, model, mapping, **kwargs):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
 
     monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: available)
+    monkeypatch.setattr(
+        _kda_kernels,
+        "is_kda_verify_shape_supported",
+        lambda head_k_dim, head_dim, conv_kernel=None: True,
+    )
 
     def _mock_max_num_spec() -> int:
         return 7
@@ -10332,7 +10372,11 @@ def _force_gdn_ring_replay(monkeypatch):
 
 
 def _gdn_history_names(state):
-    return _GDN_RING_HISTORY if state.use_flashinfer_ring else _GDN_TRITON_HISTORY
+    return (
+        _GDN_RING_HISTORY
+        if isinstance(state, GDNFlashInferRingReplayState)
+        else _GDN_TRITON_HISTORY
+    )
 
 
 def _gdn_replay_rows(mgr, replay_slot):
@@ -10346,7 +10390,9 @@ def _gdn_replay_rows(mgr, replay_slot):
     bookkeeping = (
         int(state.prev_num_accepted_tokens[replay_slot]),
         int(state.cache_buf_idx[replay_slot]),
-        int(state.cache_base[replay_slot]) if state.use_flashinfer_ring else 0,
+        int(state.cache_base[replay_slot])
+        if isinstance(state, GDNFlashInferRingReplayState)
+        else 0,
     )
     return bookkeeping, history
 
@@ -10355,7 +10401,7 @@ def _fill_gdn_replay_slot(mgr, replay_slot, accepted, active_buffer, value):
     state = mgr._speculative_state
     state.prev_num_accepted_tokens[replay_slot] = accepted
     state.cache_buf_idx[replay_slot] = active_buffer
-    if state.use_flashinfer_ring:
+    if isinstance(state, GDNFlashInferRingReplayState):
         state.cache_base[replay_slot] = 5
     for name in _gdn_history_names(state):
         for layer in range(mgr.local_num_mamba_layers):
@@ -10403,7 +10449,7 @@ def test_v2_gdn_replay_history_uses_private_kvcm_buffers(manager_cls):
     mgr = _build_v2_gdn_replay_manager(manager_cls, max_batch_size=2)
     try:
         state = mgr._speculative_state
-        assert isinstance(state, GDNReplayState) and not state.use_flashinfer_ring
+        assert isinstance(state, GDNCachedReplayState)
         assert isinstance(mgr._replay_region, GDNReplayRegion)
         replay_group = mgr.replay_layer_group_id
         assert replay_group is not None
@@ -10449,7 +10495,7 @@ def test_v2_gdn_replay_history_uses_private_kvcm_buffers(manager_cls):
         assert state.prev_num_accepted_tokens.stride(0) == 4
         assert state.cache_buf_idx.stride(0) == 4
         assert mgr.use_gdn_cached_replay_all_layer_commit
-        assert not mgr.use_gdn_flashinfer_ring_replay
+        assert mgr.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
         assert set(mgr._replay_region.layouts[first]) <= mgr.get_disagg_ignored_roles()
         page_table = build_page_table_from_manager(mgr)
         assert not page_table.layer_groups[replay_group].pool_views
@@ -10535,7 +10581,11 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
         )
     spec_config = MTPDecodingConfig(max_draft_len=3)
     mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
-    state = GDNReplayState(spec_config.tokens_per_gen_step, use_flashinfer_ring=flashinfer_ring)
+    state = (
+        GDNFlashInferRingReplayState(spec_config.tokens_per_gen_step)
+        if flashinfer_ring
+        else GDNCachedReplayState(spec_config.tokens_per_gen_step)
+    )
     layout = SimpleNamespace(
         mamba_pp_layers=(0, 1),
         ssm_state_shape=(4, 8, 8),
@@ -10559,7 +10609,7 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
         )
 
     per_slot = fla_cache_manager.estimate_gdn_replay_bytes_per_slot(
-        None, mapping, flashinfer_ring=False, spec_config=spec_config
+        None, mapping, shares_state_slot=False, spec_config=spec_config
     )
     coupled = manager_cls._extra_state_bytes_per_rank(None, mapping, spec_config=spec_config)
     assert (per_slot, coupled) == ((0, declared) if flashinfer_ring else (declared, 0))
@@ -10581,7 +10631,7 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
     assert fixed_bytes(spec_config=spec_config, is_disagg=True) == 0
     assert (
         fla_cache_manager.estimate_gdn_replay_bytes_per_slot(
-            None, mapping, flashinfer_ring=False, spec_config=spec_config, is_disagg=True
+            None, mapping, shares_state_slot=False, spec_config=spec_config, is_disagg=True
         )
         == 0
     )
@@ -10736,8 +10786,8 @@ def test_v2_gdn_ring_replay_buffers_share_the_recurrent_state_slot(monkeypatch, 
     mgr = _build_v2_gdn_replay_manager(manager_cls)
     try:
         state = mgr._speculative_state
-        assert isinstance(state, GDNReplayState) and state.use_flashinfer_ring
-        assert mgr.use_gdn_flashinfer_ring_replay
+        assert isinstance(state, GDNFlashInferRingReplayState)
+        assert mgr.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY
         assert mgr.replay_layer_group_id is None
         assert not mgr.kv_cache_manager_py_config.regions
         assert mgr._fixed_region_quota() == 0
@@ -10902,7 +10952,7 @@ def _gdn_verify_round(mgr, request_id, layer_weights, round_idx, fused_verify=Fa
                 layer_cache.prev_num_accepted_tokens,
                 replay_slots,
             )
-        elif mgr.use_gdn_flashinfer_ring_replay:
+        elif mgr.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             rows = replay_slots.long()
             out = flashinfer_cached_replay_update(
                 inputs["q"],
@@ -10954,7 +11004,7 @@ def _advance_gdn_replay(mgr, request_id, accepted):
     replay_slots = torch.tensor(
         mgr.get_replay_state_indices([request_id]), dtype=torch.int32, device="cuda"
     )
-    if mgr.use_gdn_flashinfer_ring_replay:
+    if mgr.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
         _advance_gdn_ring_start(mgr._speculative_state.cache_base, metadata, replay_slots)
     _advance_gdn_replay_state(
         metadata, replay_slots, torch.tensor([accepted], dtype=torch.int32, device="cuda")
@@ -10979,7 +11029,7 @@ def _run_gdn_verify_rounds(
     others = []
     request = None
     try:
-        assert mgr.use_gdn_flashinfer_ring_replay == flashinfer_ring
+        assert (mgr.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY) == flashinfer_ring
         (request,) = mgr.add_dummy_requests(
             [1], token_nums=[8], is_gen=True, max_num_draft_tokens=3
         )
@@ -11190,7 +11240,10 @@ def _run_gdn_mtp_rounds(manager_cls, accepted_per_round, suspend_after=None, slo
     request = None
     try:
         assert isinstance(mgr._speculative_state, GDNMtpReplayState)
-        assert mgr.use_gdn_mtp_replay and not mgr.use_gdn_cached_replay_all_layer_commit
+        assert (
+            mgr.gdn_verify_mode is GDNVerifyMode.MTP_REPLAY
+            and not mgr.use_gdn_cached_replay_all_layer_commit
+        )
         (request,) = mgr.add_dummy_requests(
             [1], token_nums=[8], is_gen=True, max_num_draft_tokens=3
         )
@@ -11319,10 +11372,10 @@ def test_gdn_mtp_layer_addressing_falls_back_to_indirect_descriptors():
     "ssm_dtype, sm, cute_dsl, head_dim, expected",
     [
         (torch.bfloat16, 100, True, 128, GDNMtpReplayState),
-        (torch.float32, 100, True, 128, GDNReplayState),
-        (torch.bfloat16, 90, True, 128, GDNReplayState),
-        (torch.bfloat16, 100, False, 128, GDNReplayState),
-        (torch.bfloat16, 100, True, 64, GDNReplayState),
+        (torch.float32, 100, True, 128, GDNCachedReplayState),
+        (torch.bfloat16, 90, True, 128, GDNCachedReplayState),
+        (torch.bfloat16, 100, False, 128, GDNCachedReplayState),
+        (torch.bfloat16, 100, True, 64, GDNCachedReplayState),
     ],
     ids=["eligible", "fp32_states", "sm90", "no_cute_dsl", "head_dim64"],
 )
@@ -11369,9 +11422,14 @@ def test_v2_gdn_mtp_replay_is_selected_when_supported(
     try:
         state = mgr._speculative_state
         assert type(state) is expected
-        assert mgr.use_gdn_mtp_replay == (expected is GDNMtpReplayState)
+        expected_mode = (
+            GDNVerifyMode.MTP_REPLAY
+            if expected is GDNMtpReplayState
+            else GDNVerifyMode.CACHED_REPLAY
+        )
+        assert mgr.gdn_verify_mode is expected_mode
         if expected is not GDNMtpReplayState:
-            assert not state.use_flashinfer_ring
+            assert isinstance(state, GDNCachedReplayState)
             assert mgr.get_replay_state_update_metadata().cache_buf_idx is not None
             return
         assert not mgr.use_gdn_cached_replay_all_layer_commit
@@ -11407,7 +11465,7 @@ def test_v2_gdn_ring_replay_flashinfer_reads_kvcm_ring_views(monkeypatch):
     monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "force")
     mgr = _v2_gdn_replay_manager_with_large_slots(Qwen35HybridCacheManager, flashinfer_ring=True)
     try:
-        assert mgr.use_gdn_flashinfer_ring_replay
+        assert mgr.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY
         requests = mgr.add_dummy_requests(
             [1, 2, 3], token_nums=[8, 8, 8], is_gen=True, max_num_draft_tokens=3
         )

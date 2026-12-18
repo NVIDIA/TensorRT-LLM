@@ -32,7 +32,15 @@ Attention:
 import torch
 
 from ... import target
-from ...constants import DEFAULT_QK, HEAD_DIM, key_tiles, qk_channels, qk_row_bytes, qk_scale_atoms
+from ...constants import (
+    DEFAULT_QK,
+    HEAD_DIM,
+    Lens,
+    key_tiles,
+    qk_channels,
+    qk_row_bytes,
+    qk_scale_atoms,
+)
 from ...inputs import Compensation
 from ...runtime import Layout
 from . import launch, prep
@@ -77,7 +85,7 @@ def prepare(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
 ) -> None:
@@ -93,7 +101,7 @@ def attention(
     o: torch.Tensor,
     sk: int,
     rank: tuple[int, int],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
 ) -> None:

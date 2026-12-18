@@ -203,6 +203,7 @@ class BaseWorker(GenerationExecutor):
         self._results: Dict[int, Optional[GenerationResult]] = {}
         # True for proto requests (generated tokens only), False for native prompt echo.
         self._wire_request_origins: dict[int, bool] = {}
+        self._wire_external_tensor_result_clients: set[int] = set()
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
         self._results_lock = RLock()
@@ -543,7 +544,11 @@ class BaseWorker(GenerationExecutor):
                                ", ".join(unsupported) + ".")
         from .._torch.models.modeling_utils import \
             prompt_embeds_unsupported_reason
-        model = self.engine.model_engine.model
+        model_engine = getattr(self.engine, "model_engine", None)
+        if model_engine is None:
+            raise RequestError(
+                "prompt_embeds requires a decoder-only generation model.")
+        model = model_engine.model
         reason = prompt_embeds_unsupported_reason(model)
         if reason is not None:
             raise RequestError(
@@ -1003,15 +1008,58 @@ class BaseWorker(GenerationExecutor):
             elif not request.sampling_params.exclude_input_from_output:
                 origins[client_id] = False
 
+        external_tensor_clients = getattr(
+            self, "_wire_external_tensor_result_clients", None)
+        if external_tensor_clients is not None and getattr(
+                request, "_accepts_external_tensor_results", False):
+            external_tensor_clients.add(client_id)
+
+        mm_handle_ids: set[int] = set()
+        use_verified_handles = (request.multimodal_params is not None
+                                and getattr(request.multimodal_params,
+                                            "_require_verified_handles", False))
+        if (request.multimodal_params is not None
+                and request.disaggregated_params is not None):
+            from .zmq_wire.tensor_handles import (
+                _collect_external_tensor_handles, iter_verified_tensor_handles)
+            collect_handles = (iter_verified_tensor_handles
+                               if use_verified_handles else
+                               _collect_external_tensor_handles)
+            mm_handle_ids.update(
+                id(h) for h in collect_handles(
+                    request.multimodal_params.multimodal_data))
+
         enqueued = False
         try:
             request_id = self._enqueue_request(request)
             enqueued = True
         finally:
             if not enqueued:
+                if request.multimodal_params is not None:
+                    request.multimodal_params.release_handles()
+                if request.disaggregated_params is not None:
+                    from .zmq_wire.tensor_handles import (
+                        _collect_external_tensor_handles,
+                        iter_verified_tensor_handles,
+                        release_external_tensor_handle)
+                    collect_handles = (iter_verified_tensor_handles
+                                       if use_verified_handles else
+                                       _collect_external_tensor_handles)
+
+                    dp = request.disaggregated_params
+                    for h in collect_handles(
+                            getattr(dp, "multimodal_embedding_handles", None),
+                            getattr(dp, "mrope_position_ids_handle", None),
+                            getattr(dp, "mrope_position_deltas_handle", None),
+                    ):
+                        if id(h) not in mm_handle_ids:
+                            mm_handle_ids.add(id(h))
+                            release_external_tensor_handle(h)
                 self._results.pop(client_id, None)
                 if origins is not None:
                     origins.pop(client_id, None)
+                if external_tensor_clients is not None:
+                    external_tensor_clients.discard(client_id)
         # request_id returned from backend is necessary for the abort_request method.
         self._client_id_to_request_id[client_id] = request_id
 
@@ -1870,6 +1918,9 @@ class BaseWorker(GenerationExecutor):
             self._client_id_to_request_id.pop(client_id, None)
             if origins := getattr(self, "_wire_request_origins", None):
                 origins.pop(client_id, None)
+            if external_tensor_clients := getattr(
+                    self, "_wire_external_tensor_result_clients", None):
+                external_tensor_clients.discard(client_id)
         if getattr(self, "_serve_engine_wire_state_key", None) is not None:
             from .zmq_wire.worker_bridge import clear_client_wire_state
 

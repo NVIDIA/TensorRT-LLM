@@ -12,6 +12,7 @@ import json
 import os
 import uuid
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Iterator, List, Optional
 
@@ -139,9 +140,13 @@ MASKS = {
 }
 
 
-@pytest.mark.parametrize("pattern", ["whole", *MASKS])
-def test_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str) -> None:
-    _check_matches_tokens(llm, table, pattern)
+@pytest.mark.parametrize(
+    "pattern, preprocess",
+    [*((pattern, False) for pattern in ["whole", *MASKS]), ("interleaved", True)],
+    ids=["whole", *MASKS, "interleaved_preprocessed"],
+)
+def test_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str, preprocess: bool) -> None:
+    _check_matches_tokens(llm, table, pattern, preprocess)
 
 
 def test_matches_tokens_llama() -> None:
@@ -156,7 +161,9 @@ def test_matches_tokens_llama() -> None:
             _check_matches_tokens(llama, table, pattern)
 
 
-def _check_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str) -> None:
+def _check_matches_tokens(
+    llm: LLM, table: torch.Tensor, pattern: str, preprocess: bool = False
+) -> None:
     # The last prompt stays plain, so every batch mixes embedding and token prompts.
     ids = _token_ids(llm, PROMPTS)
     expected = _run(llm, ids)
@@ -167,7 +174,16 @@ def _check_matches_tokens(llm: LLM, table: torch.Tensor, pattern: str) -> None:
             _placeholder_request(i, [MASKS[pattern](p, len(i)) for p in range(len(i))], table)
             for i in ids[:-1]
         ]
-    assert _run(llm, requests + [ids[-1]]) == expected
+    requests.append(ids[-1])
+    if preprocess:
+        # preprocess() on worker threads, as in a thread-parallel pipeline.
+        with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+            prepared = list(pool.map(llm.preprocess, requests))
+        salt = uuid.uuid4().hex
+        futures = [llm.generate_async(p, _greedy(), cache_salt=salt) for p in prepared]
+        assert [list(f.result().outputs[0].token_ids) for f in futures] == expected
+    else:
+        assert _run(llm, requests) == expected
 
 
 def test_reuse_scoped_to_embeddings(llm: LLM, table: torch.Tensor) -> None:
@@ -295,6 +311,8 @@ def test_rejects_bad_requests(llm: LLM, table: torch.Tensor) -> None:
         )
     with pytest.raises(ValueError, match="cannot be combined"):
         llm.generate({"prompt": PROMPTS[0], "prompt_embeds": rows}, _greedy())
+    with pytest.raises(ValueError, match="prompt_embeds_mask requires prompt_embeds"):
+        llm.preprocess({"prompt_token_ids": ids, "prompt_embeds_mask": [True] * len(ids)})
     encoder = SimpleNamespace(max_seq_len=4096, max_num_tokens=4096, max_batch_size=8)
     encoder.batch_forward = lambda *args, **kwargs: pytest.fail("encode() ran the model")
     encode_only = SimpleNamespace(_encode_only=True, _encoder_executor=encoder)
