@@ -13,15 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
+import json
 import mmap
 import os
 import resource
+import struct
 from pathlib import Path
 
 import pytest
 
 from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.mmap_utils import (
+    SAFETENSORS_MAX_HEADER_BYTES,
+    SafetensorsPreader,
     page_cache_bytes,
     populate_file_pages,
     populate_tensor_pages,
@@ -267,3 +272,81 @@ def test_page_cache_bytes_parses_meminfo(
     monkeypatch.setattr(mmap_utils, "_MEMINFO_PATH", str(meminfo))
 
     assert page_cache_bytes() == expected
+
+
+def _write_safetensors(path: Path, header: dict, payload: bytes) -> None:
+    encoded = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
+
+
+def test_safetensors_header_checks(tmp_path: Path) -> None:
+    from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import _first_layer
+
+    # A header length over the limit fails before a buffer is allocated for it, in both readers.
+    huge = tmp_path / "huge.safetensors"
+    huge.write_bytes(struct.pack("<Q", SAFETENSORS_MAX_HEADER_BYTES + 1))
+    for read_header in (SafetensorsPreader, _first_layer):
+        with pytest.raises(ValueError, match="exceeds"):
+            read_header(str(huge))
+
+    # These offsets tile the payload, so the layout check passes, but F32 [2] needs 8 bytes.
+    short_span = tmp_path / "short_span.safetensors"
+    _write_safetensors(
+        short_span, {"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}, bytes(4)
+    )
+    with pytest.raises(ValueError, match="span 4 bytes"):
+        SafetensorsPreader(str(short_span))
+
+
+def test_safetensors_preader_reads_a_column_shard_slice_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+
+    path = tmp_path / "w.safetensors"
+    weight = torch.arange(64 * 32, dtype=torch.float32).reshape(64, 32)
+    save_file({"w": weight}, str(path))
+    preads = []
+    pread = SafetensorsPreader._read
+    monkeypatch.setattr(
+        SafetensorsPreader,
+        "_read",
+        lambda reader, offset, nbytes: preads.append(nbytes) or pread(reader, offset, nbytes),
+    )
+
+    with SafetensorsPreader(str(path)) as reader:
+        shard = reader.get_slice("w")[:, 8:16]
+    assert torch.equal(shard, weight[:, 8:16])
+    # No private host copy of the whole tensor: the shard is read through the file mapping.
+    assert preads == []
+
+
+def test_safetensors_preader_ignores_a_failed_page_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+
+    path = tmp_path / "w.safetensors"
+    weight = torch.arange(8 * 4, dtype=torch.float32).reshape(8, 4)
+    save_file({"w": weight}, str(path))
+
+    def fail(fd: int, offset: int, length: int, advice: int) -> None:
+        raise OSError(errno.EINVAL, "posix_fadvise failed")
+
+    monkeypatch.setattr(os, "posix_fadvise", fail, raising=False)
+    with SafetensorsPreader(str(path)) as reader:
+        assert torch.equal(reader.get_slice("w")[2:5], weight[2:5])
+
+
+def test_safetensors_preader_raises_on_a_failed_read(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+
+    path = tmp_path / "w.safetensors"
+    save_file({"w": torch.zeros(8, 4)}, str(path))
+    path.write_bytes(path.read_bytes()[:-4])  # cut the payload short
+
+    with SafetensorsPreader(str(path)) as reader, pytest.raises(EOFError):
+        reader.get_slice("w")[6:]

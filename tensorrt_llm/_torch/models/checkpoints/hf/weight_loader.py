@@ -18,7 +18,6 @@ import json
 import multiprocessing
 import os
 import re
-import struct
 import threading
 import time
 from collections import OrderedDict
@@ -36,6 +35,7 @@ from mpi4py import MPI as _MPI
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.mmap_utils import (READ_AHEAD_DIRS, SafetensorsPreader,
                                             populate_file_pages,
+                                            read_safetensors_header_bytes,
                                             safetensors_layout_is_valid)
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import (
     BaseWeightLoader, ConsumableWeightsDict)
@@ -97,8 +97,11 @@ _LAYER_IN_HEADER = re.compile(
 
 def _first_layer(path: str) -> int:
     """The lowest decoder layer a SafeTensors file holds, or -1 if it holds none."""
-    with open(path, "rb") as file:
-        header = file.read(struct.unpack("<Q", file.read(8))[0])
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        header = read_safetensors_header_bytes(fd, path)
+    finally:
+        os.close(fd)
     return min(map(int, _LAYER_IN_HEADER.findall(header)), default=-1)
 
 
@@ -1035,6 +1038,8 @@ class HfWeightLoader(BaseWeightLoader):
             # are the ones read first, and the oldest pages are the first evicted.
             if eligibility_reason is None:
                 first_layer = {path: _first_layer(path) for path, _ in stats}
+                # An extent is (path, offset, length): order by the file's
+                # first decoder layer, then by file, then by offset in it.
                 extents.sort(key=lambda e: (first_layer[e[0]], e[0], e[1]))
         except Exception as error:
             node_error = error
@@ -1302,7 +1307,9 @@ class HfWeightLoader(BaseWeightLoader):
         # checkpoints with ~100k tensors.
         try:
             file_size, header_bytes, header = _read_safetensors_header(file)
-        except ValueError:
+        except ValueError as error:
+            logger.warning(f"Cannot map {file} as per-tensor views ({error}); "
+                           "loading it with safetensors.torch.load_file")
             return safetensors.torch.load_file(file)
         if not safetensors_layout_is_valid(header,
                                            file_size - 8 - header_bytes):

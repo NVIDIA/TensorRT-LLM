@@ -400,6 +400,8 @@ def wait_for_page_migration_to_settle(
 
 
 _PREAD_CHUNK_BYTES = 16 << 20
+# The SafeTensors reference reader rejects larger headers.
+SAFETENSORS_MAX_HEADER_BYTES = 100_000_000
 
 
 @functools.cache
@@ -413,6 +415,25 @@ def _pread_into(fd: int, buf: memoryview, offset: int) -> None:
         if got <= 0:
             raise EOFError(f"pread at offset {offset} returned {got}")
         buf, offset = buf[got:], offset + got
+
+
+def read_safetensors_header_bytes(fd: int, path: str) -> bytearray:
+    """The raw JSON header of the SafeTensors file open as ``fd``.
+
+    Raises ``ValueError`` for a header length over ``SAFETENSORS_MAX_HEADER_BYTES``,
+    before anything is allocated for it.
+    """
+    prefix = bytearray(8)
+    _pread_into(fd, memoryview(prefix), 0)
+    (header_bytes,) = struct.unpack("<Q", prefix)
+    if header_bytes > SAFETENSORS_MAX_HEADER_BYTES:
+        raise ValueError(
+            f"SafeTensors header of {path} exceeds {SAFETENSORS_MAX_HEADER_BYTES} bytes: "
+            f"{header_bytes}"
+        )
+    header = bytearray(header_bytes)
+    _pread_into(fd, memoryview(header), 8)
+    return header
 
 
 def safetensors_layout_is_valid(header: dict, payload_bytes: int | None) -> bool:
@@ -442,17 +463,24 @@ class SafetensorsPreader:
 
         self.path, self._mapped = path, None
         self._fd = os.open(path, os.O_RDONLY)  # one open per shard: a round trip on NFS
-        header_bytes = struct.unpack("<Q", os.pread(self._fd, 8, 0))[0]
-        header = bytearray(header_bytes)
-        _pread_into(self._fd, memoryview(header), 8)
+        header = read_safetensors_header_bytes(self._fd, path)
         self._header = json.loads(header)
         self._header.pop("__metadata__", None)
-        self._data_start = 8 + header_bytes
+        self._data_start = 8 + len(header)
+        self._dtypes = dict(getattr(safetensors.torch, "_TYPES", {}), F8_E8M0=torch.float8_e8m0fnu)
         # No size lookup: an fstat per shard is a server round trip on NFS. A short
         # payload still fails at its read.
         if not safetensors_layout_is_valid(self._header, None):
             raise ValueError(f"invalid SafeTensors tensor layout in {path}")
-        self._dtypes = dict(getattr(safetensors.torch, "_TYPES", {}), F8_E8M0=torch.float8_e8m0fnu)
+        for name, info in self._header.items():
+            begin, end = info["data_offsets"]
+            dtype = self._dtypes.get(info["dtype"])
+            if dtype is not None and end - begin != math.prod(info["shape"]) * dtype.itemsize:
+                raise ValueError(
+                    f"{name!r} in {path}: data_offsets span {end - begin} bytes, but its "
+                    f"{info['dtype']} shape {info['shape']} needs "
+                    f"{math.prod(info['shape']) * dtype.itemsize}"
+                )
 
     def keys(self) -> list[str]:
         return sorted(self._header)
@@ -526,11 +554,8 @@ class _PreadSlice:
     def __getitem__(self, index):
         rows = self._rows(index)
         if rows is None:
-            # A column shard: while the read-ahead fills the page cache, the
-            # mapping copies just the shard's bytes; otherwise one pread of the
-            # whole tensor, which the node's TP ranks share through the page cache.
-            if os.path.dirname(os.path.abspath(self._reader.path)) not in READ_AHEAD_DIRS:
-                return self[...][index]
+            # A column shard: the mapping copies just the shard's bytes, so the
+            # rank never holds the whole tensor in host memory.
             if self._reader._mapped is None:
                 import safetensors
 
@@ -547,7 +572,14 @@ class _PreadSlice:
         if shape and 0 < rows[1] - rows[0] < shape[0]:
             # Only this rank reads these rows (expert or row parallel): drop
             # them, or under a page-cache cap they evict unread read-ahead pages.
-            os.posix_fadvise(
-                self._reader._fd, self._reader._data_start + begin, nbytes, os.POSIX_FADV_DONTNEED
-            )
+            # Only a hint: the rows are already read, so a failure is ignored.
+            try:
+                os.posix_fadvise(
+                    self._reader._fd,
+                    self._reader._data_start + begin,
+                    nbytes,
+                    os.POSIX_FADV_DONTNEED,
+                )
+            except OSError:
+                pass
         return out.reshape(([rows[1] - rows[0]] + shape[1:]) if shape else shape)
