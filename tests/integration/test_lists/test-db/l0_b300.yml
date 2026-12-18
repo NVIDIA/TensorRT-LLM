@@ -33,7 +33,10 @@ l0_b300:
   - unittest/_torch/moe/test_dsv4_route_quant.py
   - unittest/_torch/moe/test_dsv4_fused_router_quant.py
   # The MegaMoE route staging and the adaptive route of the dispatch routers against its definition.
-  - unittest/_torch/moe/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_single_gpu.py::test_bf16_inputs_stage_in_one_launch_as_in_two
+  - unittest/_torch/moe/test_live_rows.py
+  - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_kernels.py::test_router_adaptive_route_is_bitwise_its_definition
   - unittest/_torch/moe/test_moe_module.py::test_dsv4_fused_route_quant_matches_separate_launches
   - unittest/_torch/modules/test_gated_mlp.py::test_fp8_block_scale_mlp_small_m_matches_deep_gemm
   # Three disjoint attention batches use the default per-entry timeout.
@@ -362,7 +365,7 @@ l0_b300:
   # GLM-5.3-Flash FP8 modeling_v2 target (sm_100 / sm_103): its operations. The 4-rank boundary matrix runs in
   # l0_dgx_b300.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
-  - unittest/_torch/moe/kernels/serial
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
@@ -380,7 +383,7 @@ l0_b300:
   - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
   # MXFP8 MoE weight loading and partial refits on SM103 (CUTLASS and CuTe DSL fused FC12).
   - unittest/_torch/moe/test_moe_weight_loading.py
-  - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_single_gpu.py
   # Modeling V2 large boundary and high-footprint cells marked post_merge (the regular cells run in
   # the pre_merge entries above).
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/activation -m post_merge TIMEOUT (30)
