@@ -7,6 +7,7 @@ import dataclasses
 import gc
 import io
 import json
+import sys
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from test_common.serve.fakes import FakeLLM
 
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
+from tensorrt_llm.inputs.registry import DefaultInputProcessor
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV, parse_chat_messages_coroutines
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
@@ -255,19 +257,37 @@ def test_bad_byte_limit_fails_startup(serve_env: ServeTestEnv, env: str, value: 
 
 
 @pytest.mark.parametrize("source", ["env", "config"])
-def test_mm_byte_limit_is_read_at_startup(serve_env: ServeTestEnv, source: str) -> None:
+def test_mm_byte_limit_is_read_at_startup(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
     """The multimodal embeddings limit set at startup holds for the server's life."""
-    with pytest.raises(ValueError, match="embeds_max_bytes"):
-        MultimodalServerConfig(embeds_max_bytes=0)
+    for bad in (0, -1, True, 1.0, "1", sys.maxsize + 1):
+        with pytest.raises(ValueError, match="embeds_max_bytes"):
+            MultimodalServerConfig(embeds_max_bytes=bad)
+    for good in (1, sys.maxsize):
+        assert MultimodalServerConfig(embeds_max_bytes=good).embeds_max_bytes == good
+    # A model's media defaults sit under the server's options, on the server's copy.
+    monkeypatch.setattr(
+        "tensorrt_llm.serve.openai_server.BaseMultimodalInputProcessor", DefaultInputProcessor
+    )
+    monkeypatch.setattr(
+        DefaultInputProcessor,
+        "get_preferred_media_io_kwargs",
+        lambda self: {"video": {"num_frames": 8, "fps": 2}},
+        raising=False,
+    )
     # The environment variable, when set, wins over the configured limit.
     configured = 8 << 20 if source == "env" else 100000
-    shared = MultimodalServerConfig(embeds_max_bytes=configured)
+    shared = MultimodalServerConfig(
+        embeds_max_bytes=configured, media_io_kwargs={"video": {"num_frames": 4}}
+    )
     config = AggConfig(hidden_size=HIDDEN, governor_queue=True, multimodal_server_config=shared)
     if source == "env":
         config = dataclasses.replace(config, env=((MM_EMBEDS_MAX_BYTES_ENV, "100000"),))
     server = serve_env.build_openai_server(config)
     client = serve_env.client(server.app, lifespan=False)
     assert server.resource_governor.multimodal_server_config is server.multimodal_server_config
+    assert server.multimodal_server_config.media_io_kwargs == {"video": {"num_frames": 4, "fps": 2}}
     # Neither a later environment nor another server built from the same
     # config changes this server's limit.
     serve_env.build_openai_server(
@@ -280,6 +300,7 @@ def test_mm_byte_limit_is_read_at_startup(serve_env: ServeTestEnv, source: str) 
     assert "100000-byte limit" in response.text
     assert not _generator(server).generate_calls
     assert shared.embeds_max_bytes == configured
+    assert shared.media_io_kwargs == {"video": {"num_frames": 4}}
 
 
 @pytest.mark.parametrize("prompt", ["", None])
