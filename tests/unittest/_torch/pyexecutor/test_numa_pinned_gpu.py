@@ -6,12 +6,18 @@ import ctypes
 import mmap
 import os
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
 from cuda.bindings import driver
 
-from tensorrt_llm._torch.modules.engram._host_memory import HostRegisteredMem, host_numa_node
+from tensorrt_llm._torch.modules.engram._host_memory import (
+    HostNumaMem,
+    HostNumaOutOfMemoryError,
+    HostRegisteredMem,
+    host_numa_node,
+)
 from tensorrt_llm._torch.pyexecutor import numa_pinned
 from tensorrt_llm._torch.pyexecutor.kv_cache import host_memory, remote_donor
 from tensorrt_llm._utils import prefer_pinned
@@ -41,21 +47,27 @@ def test_small_vmm_buffer_with_remote_cpu(
     if host_numa_node(device) is None:
         pytest.skip("host NUMA VMM unavailable")
     monkeypatch.setattr(numa_pinned, "_ARENAS", {})
+    allocate = numa_pinned._vmm_slice
+
+    def first_slice(size: int, gpu: int, target: int) -> tuple[HostNumaMem, int] | None:
+        try:
+            return allocate(size, gpu, target)
+        except HostNumaOutOfMemoryError:
+            pytest.skip("GPU-local node is full")
+
+    monkeypatch.setattr(numa_pinned, "_vmm_slice", first_slice)
     original = os.sched_getaffinity(0)
     remote = original - (numa_pinned.numa_node_cpus(node) or original)
     if not remote:
         pytest.skip("no CPUs available on another node")
     try:
         os.sched_setaffinity(0, remote)
-        with torch.cuda.device(device):
-            try:
-                numa_pinned._vmm_slice(1, device, node)
-            except MemoryError:
-                pytest.skip("GPU-local node is full")
         slot = numa_pinned.numa_pinned_empty(65536, dtype=torch.uint8, device=device, enabled=True)
         assert os.sched_getaffinity(0) == remote
-        chunk = numa_pinned._ARENAS[(device, node)].chunks[0]
-        assert chunk.address <= slot.data_ptr() < chunk.address + chunk.size
+        arena = numa_pinned._ARENAS.get((device, node))
+        assert arena is not None and len(arena.chunks) == 1
+        chunk = arena.chunks[0]
+        assert slot.data_ptr() == chunk.address and slot.nbytes <= chunk.size
         slot.fill_(17)
         assert slot.is_pinned() and torch.equal(slot.to("cuda", non_blocking=True).cpu(), slot)
         first = slot.data_ptr() & -mmap.PAGESIZE
@@ -63,6 +75,15 @@ def test_small_vmm_buffer_with_remote_cpu(
         addresses = (ctypes.c_void_p * len(pages))(*pages)
         status = (ctypes.c_int * len(pages))()
         libnuma = ctypes.CDLL("libnuma.so.1")
+        libnuma.numa_move_pages.argtypes = [
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+        ]
+        libnuma.numa_move_pages.restype = ctypes.c_int
         if libnuma.numa_move_pages(0, len(pages), addresses, None, status, 0) != 0:
             pytest.skip("physical page queries unavailable")
         assert set(status) == {node}
@@ -84,11 +105,6 @@ def test_registered_table_is_readable_by_block_offset_kernel(
         if result != driver.CUresult.CUDA_SUCCESS or not supported:
             pytest.skip("visible GPUs do not guarantee matching host and device addresses")
 
-    # Allocate the kernel inputs first so cuMemHostRegister has a current CUDA context.
-    rows = torch.tensor([16], dtype=torch.int32, device="cuda")
-    scales = torch.tensor([2], dtype=torch.int32, device="cuda")
-    offsets = torch.tensor([1], dtype=torch.int32, device="cuda")
-
     # The PyTorch fallback can also return pinned memory. Keep only a weak reference to the owner.
     register = numa_pinned._registered_buffer
     registered: weakref.ReferenceType[HostRegisteredMem] | None = None
@@ -105,9 +121,18 @@ def test_registered_table_is_readable_by_block_offset_kernel(
         return owner, address
 
     monkeypatch.setattr(numa_pinned, "_registered_buffer", track_registration)
-    table = numa_pinned.numa_pinned_zeros(
-        1, 17, 2, 24532, dtype=torch.int32, device=device, enabled=True
-    )
+    # A fresh thread cannot inherit a current CUDA context from earlier tests.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        table = worker.submit(
+            numa_pinned.numa_pinned_zeros,
+            1,
+            17,
+            2,
+            24532,
+            dtype=torch.int32,
+            device=device,
+            enabled=True,
+        ).result()
     assert registered is not None, reason
     owner = registered()
     assert owner is not None and table.data_ptr() == owner.address, (
@@ -118,7 +143,16 @@ def test_registered_table_is_readable_by_block_offset_kernel(
     # MPOL_PREFERRED allows individual pages to spill under memory pressure.
     mode = ctypes.c_int(-1)
     mask = (ctypes.c_ulong * (max(1024, node + 1) // 64 + 1))()
-    rc = ctypes.CDLL("libnuma.so.1").get_mempolicy(
+    get_mempolicy = ctypes.CDLL("libnuma.so.1").get_mempolicy
+    get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    get_mempolicy.restype = ctypes.c_long
+    rc = get_mempolicy(
         ctypes.byref(mode),
         mask,
         ctypes.c_ulong(len(mask) * 64),
@@ -135,6 +169,9 @@ def test_registered_table_is_readable_by_block_offset_kernel(
         f"Registered mapping on GPU {device} does not prefer node {node}. Node mask: {list(mask)}"
     )
     table[0, 16, 0, -1] = 42
+    rows = torch.tensor([16], dtype=torch.int32, device="cuda")
+    scales = torch.tensor([2], dtype=torch.int32, device="cuda")
+    offsets = torch.tensor([1], dtype=torch.int32, device="cuda")
     output = torch.empty((1, 1, 2, table.shape[-1]), dtype=torch.int32, device="cuda")
     copy_batch_block_offsets_to_device(
         table, output, rows, scales, offsets, torch.cuda.current_stream().cuda_stream

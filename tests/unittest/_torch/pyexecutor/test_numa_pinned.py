@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from cuda.bindings import driver
+from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.modules.engram import _host_memory as engram_memory
 from tensorrt_llm._torch.pyexecutor import host_stall, numa_pinned
@@ -72,6 +73,7 @@ def two_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(numa_pinned, "gpu_numa_node", lambda device: 1)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(driver, "cuCtxGetCurrent", lambda: (driver.CUresult.CUDA_SUCCESS, 1))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(host_memory, "host_numa_nodes", lambda: [0, 1])
     monkeypatch.setattr(remote_donor, "_launcher_allows_auto_numa", lambda node, nodes: True)
@@ -109,6 +111,7 @@ def test_unsafe_placement_skips_both_allocators(
 ) -> None:
     with (
         refusal,
+        patch.object(driver, "cuCtxGetCurrent") as get_context,
         patch.object(numa_pinned, "_vmm_slice") as vmm,
         patch.object(numa_pinned, "_registered_buffer") as register,
         patch.object(numa_pinned.logger, "_appeared_keys", set()),
@@ -116,11 +119,71 @@ def test_unsafe_placement_skips_both_allocators(
     ):
         for elements in (16, 1 << 20):
             assert numa_pinned._local_tensor((elements,), torch.int32, 0) is None
+        get_context.assert_not_called()
         vmm.assert_not_called()
         register.assert_not_called()
         log.assert_called_once()
         assert log.call_args.args[0] == numa_pinned.logger.INFO
         assert reason in log.call_args.args[1]
+
+
+@pytest.mark.usefixtures("two_nodes")
+@pytest.mark.parametrize("device, ordinal", [("cuda:2", 2), ("cuda", 3)])
+def test_missing_context_binds_selected_device(device: str, ordinal: int) -> None:
+    data = (ctypes.c_ubyte * 16)()
+    with (
+        patch.object(torch.cuda, "current_device", return_value=3),
+        patch.object(numa_pinned, "gpu_numa_node", return_value=1) as lookup,
+        patch.object(driver, "cuCtxGetCurrent", return_value=(driver.CUresult.CUDA_SUCCESS, 0)),
+        patch.object(
+            cudart, "cudaSetDevice", return_value=(cudart.cudaError_t.cudaSuccess,)
+        ) as bind,
+        patch.object(numa_pinned, "_vmm_slice", return_value=(data, ctypes.addressof(data))) as vmm,
+        patch.object(torch.Tensor, "is_pinned", return_value=True),
+    ):
+        result = numa_pinned.numa_pinned_empty(16, dtype=torch.uint8, device=device, enabled=True)
+        lookup.assert_called_once_with(ordinal)
+        bind.assert_called_once_with(ordinal)
+        vmm.assert_called_once_with(16, ordinal, 1)
+        assert result.data_ptr() == ctypes.addressof(data)
+
+
+@pytest.mark.usefixtures("two_nodes")
+def test_context_setup_failure_skips_both_allocators() -> None:
+    with (
+        patch.object(driver, "cuCtxGetCurrent", return_value=(driver.CUresult.CUDA_SUCCESS, None)),
+        patch.object(
+            cudart, "cudaSetDevice", return_value=(cudart.cudaError_t.cudaErrorInvalidDevice,)
+        ) as bind,
+        patch.object(numa_pinned, "_vmm_slice") as vmm,
+        patch.object(numa_pinned, "_registered_buffer") as register,
+        patch.object(torch, "empty") as native,
+    ):
+        result = numa_pinned.numa_pinned_empty(16, dtype=torch.uint8, device=0, enabled=True)
+        bind.assert_called_once_with(0)
+        vmm.assert_not_called()
+        register.assert_not_called()
+        assert result is native.return_value
+
+
+@pytest.mark.usefixtures("two_nodes")
+def test_cpu_device_string_skips_numa() -> None:
+    with (
+        patch.object(numa_pinned, "gpu_numa_node") as lookup,
+        patch.object(torch, "empty") as native,
+    ):
+        result = numa_pinned.numa_pinned_empty(16, dtype=torch.uint8, device="cpu", enabled=True)
+        lookup.assert_not_called()
+        native.assert_called_once_with((16,), dtype=torch.uint8, device="cpu", pin_memory=True)
+        assert result is native.return_value
+
+
+def test_oversized_slice_does_not_create_a_chunk() -> None:
+    arena = numa_pinned._Arena()
+    with patch.object(engram_memory, "HostNumaMem") as create:
+        assert arena.allocate(numa_pinned._CHUNK_BYTES + 1, 0, 1) is None
+        create.assert_not_called()
+    assert not arena.chunks and arena.offset == arena.capacity == 0
 
 
 @pytest.mark.usefixtures("two_nodes")
@@ -138,7 +201,9 @@ def test_arena_alignment_and_rounded_budget(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(numa_pinned, "_ARENA_LIMIT", 6 << 20)
     empty, zeros = numa_pinned.pinned_buffer_factories(torch.device("cuda", 0))
-    first = empty(1, dtype=torch.uint8)
+    with patch.object(cudart, "cudaSetDevice") as bind:
+        first = empty(1, dtype=torch.uint8)
+        bind.assert_not_called()
     first.fill_(7)
     second = zeros(8, 4, dtype=torch.int64)
     assert second.data_ptr() - first.data_ptr() == 256

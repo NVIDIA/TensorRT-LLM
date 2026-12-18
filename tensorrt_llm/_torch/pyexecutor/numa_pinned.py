@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import CUASSERT, prefer_pinned
 from tensorrt_llm.llmapi.utils import parse_cpu_list, worker_affinity_managed
 from tensorrt_llm.logger import logger
 
@@ -77,8 +77,11 @@ class _Arena:
         from tensorrt_llm._torch.modules.engram._host_memory import HostNumaMem, round_up
 
         size = round_up(size, 256)
+        if not 0 < size <= _CHUNK_BYTES:
+            return None
         if not self.chunks or self.offset + size > self.chunks[-1].size:
-            if self.chunks and self.capacity + self.chunks[-1].size > _ARENA_LIMIT:
+            chunk_bytes = self.chunks[-1].size if self.chunks else _CHUNK_BYTES
+            if self.capacity + chunk_bytes > _ARENA_LIMIT:
                 return None
             # Use the mapping directly. Staging must never evict the host's page cache.
             chunk = HostNumaMem(_CHUNK_BYTES, device, node)
@@ -108,6 +111,12 @@ def _vmm_slice(size: int, device: int, node: int) -> tuple[HostNumaMem, int] | N
 
 
 def _registered_buffer(nbytes: int, device: int, node: int) -> tuple[HostRegisteredMem, int]:
+    """Register host pages for the lifetime of the tensor storage.
+
+    The last tensor or NumPy view can release the mapping during garbage collection.
+    The finalizer synchronizes the device before unregistering the pages.
+    Keep the storage alive through graph replay. Release the last view outside graph capture.
+    """
     from cuda.bindings import driver
 
     from tensorrt_llm._torch.modules.engram._host_memory import HostRegisteredMem, round_up
@@ -146,8 +155,20 @@ def _fallback(reason: str) -> None:
     )
 
 
+def _ensure_cuda_context(device: int) -> None:
+    """Bind the selected GPU's primary context only if the calling thread has no context."""
+    from cuda.bindings import driver
+    from cuda.bindings import runtime as cudart
+
+    result, context = driver.cuCtxGetCurrent()
+    if result != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cuCtxGetCurrent failed: {result}")
+    if context is None or int(context) == 0:
+        CUASSERT(cudart.cudaSetDevice(device))
+
+
 def _local_tensor(
-    shape: tuple[int, ...], dtype: torch.dtype, device: int | torch.device | None
+    shape: tuple[int, ...], dtype: torch.dtype, device: int | str | torch.device | None
 ) -> torch.Tensor | None:
     if not worker_affinity_managed():
         return _fallback("TLLM_NUMA_AWARE_WORKER_AFFINITY disables worker affinity management")
@@ -155,6 +176,8 @@ def _local_tensor(
         return _fallback("the runtime prefers pageable memory")
     if any(dim <= 0 for dim in shape):
         return _fallback("the buffer has a nonpositive dimension")
+    if isinstance(device, str):
+        device = torch.device(device)
     if isinstance(device, torch.device):
         if device.type != "cuda":
             return _fallback("the target device is not a CUDA device")
@@ -184,6 +207,7 @@ def _local_tensor(
         with torch.cuda.device(index):
             if torch.cuda.is_current_stream_capturing():
                 return _fallback("the CUDA stream is capturing a graph")
+            _ensure_cuda_context(index)
             allocation = None
             if nbytes <= _CHUNK_BYTES:
                 try:
@@ -213,7 +237,7 @@ def _local_tensor(
 def numa_pinned_empty(
     *shape: int,
     dtype: torch.dtype,
-    device: int | torch.device | None = None,
+    device: int | str | torch.device | None = None,
     pin_memory: bool | None = None,
     enabled: bool = False,
 ) -> torch.Tensor:
@@ -222,7 +246,8 @@ def numa_pinned_empty(
     Args:
         *shape: Buffer dimensions.
         dtype: Staging element type.
-        device: CUDA device or ordinal, defaulting to the current GPU.
+        device: CUDA device, device string or ordinal. The default is the current GPU.
+            A non-CUDA device selects the PyTorch fallback.
         pin_memory: Whether to pin the tensor. Defaults to prefer_pinned().
         enabled: Model opt-in to NUMA placement.
     """
@@ -239,7 +264,7 @@ def numa_pinned_empty(
 def numa_pinned_zeros(
     *shape: int,
     dtype: torch.dtype,
-    device: int | torch.device | None = None,
+    device: int | str | torch.device | None = None,
     pin_memory: bool | None = None,
     enabled: bool = False,
 ) -> torch.Tensor:
