@@ -159,8 +159,7 @@ _ATTN = FakeAttention()  # the libraries keep a weak reference to their attentio
 
 
 def _whole_batch_combined(events):
-    """The pairing the manager builds: a phased whole-batch library (the thop op) and an
-    opted-in generation library."""
+    """Use a whole-batch library for context and a higher-priority library for generation."""
     attn = _ATTN
     context_fmha = FakePhasedFmha(
         attn, {None, FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, "fallback", events

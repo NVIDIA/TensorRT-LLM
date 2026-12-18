@@ -757,23 +757,25 @@ paged-context kernel serves the call instead of corrupting the cached prefix.
 
 ##### 3.2.2.3 Mixed batches and phased libraries
 
-For mixed non-MLA batches, the manager checks each active phase
-independently with `is_supported(..., phase=...)`; a phased library accepts only
-phases backed by its corresponding `run_*()` entry point.
+For mixed non-MLA batches, the manager selects the first supported library
+in the configured order for each phase. If neither phase has a library yet,
+a library that supports the whole batch runs both phases directly.
 
-A phased generation library may serve the generation rows of a mixed batch
-while a phased library that supports the whole batch (a native library such
-as `trtllm_gen`) serves its context phase. The generation library opts in with
-`pairs_with_whole_batch_context`; the manager then pairs the two in a
-`CombinedFmha`. In a batch with both phases, the manager selects such a library
-for the generation phase only on the steps `serves_mixed_generation_rows(metadata)`
-accepts, and keys its selection cache on that choice. On other steps a library
-that supports the whole batch, or another library serving the generation phase,
-takes the generation rows; the paired library keeps them only when none does. A
-library that serves only
-generation rows with the same number of query tokens sets
-`requires_uniform_generation_rows`; the manager then keys selection on
-`generation_rows_uniform`.
+After the manager selects one phase, it checks each later phased library
+for the remaining phase with `is_supported(..., phase=...)`.
+A phased library must implement the corresponding `run_*()` method.
+The manager returns a `CombinedFmha` when it finds a pair.
+If it first reaches a library that can only serve the whole batch, that
+library runs both phases. The manager never pairs a library with itself
+after that library rejects the whole batch.
+
+A generation library can return `False` from
+`serves_mixed_generation_rows(metadata)` to give other libraries priority
+for this step. The manager uses the first such library if no other library
+can serve generation. The selection cache key includes this decision.
+Libraries that require equal query lengths for all generation rows set
+`requires_uniform_generation_rows`. The manager then includes
+`generation_rows_uniform` in the cache key.
 
 Use `PhasedFmha` for libraries that implement one or more phase-specific entry
 points. Use `Fmha` directly for libraries that already own the full request
