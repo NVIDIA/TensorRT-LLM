@@ -389,9 +389,8 @@ class CSA2ForwardState:
     output_fp8: tuple[torch.Tensor, ...] | None = None
     output_fp8_written: bool = False
     # (data, scale, positions, cos/sin) of the grouped MXFP8 o_a projection's input: the fused
-    # decode kernel, the ``gen_fmha`` generation core, or a PrimTS context or generation tile
-    # whose plan can, writes data and scale instead of the BF16 output and sets
-    # output_mxfp8_written; the module projects this input only then.
+    # SWA context kernel, fused decode, gen_fmha or a compatible PrimTS plan writes the data
+    # and scale in place of BF16 and sets output_mxfp8_written before the module projects it.
     output_mxfp8: tuple[torch.Tensor, ...] | None = None
     output_mxfp8_written: bool = False
     # (data, scale) of the TP8 8-head O-A projection's MXFP8 input written directly by the SM103

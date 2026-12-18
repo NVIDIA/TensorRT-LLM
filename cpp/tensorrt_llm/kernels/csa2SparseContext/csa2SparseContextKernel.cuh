@@ -63,6 +63,12 @@
 #endif
 #endif
 
+#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH_FEAT_SM103_ALL) || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1030)
+#define CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED 1
+#endif
+#endif
+
 TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels::csa2SparseContext
@@ -171,6 +177,38 @@ __device__ __forceinline__ uint32_t smemAddress(void const* ptr)
 {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
+
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+#define CSA2_SM103_TMEM_LD_RED32(OP_SUFFIX, ADDR, V_PTR, OUT_MAX)                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        uint32_t* r = reinterpret_cast<uint32_t*>(V_PTR);                                                              \
+        asm volatile("tcgen05.ld.red.sync.aligned.32x32b.x32." OP_SUFFIX                                               \
+                     " {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"                                        \
+                     "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, [%33];"                   \
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), \
+                     "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]),          \
+                     "=r"(r[15]), "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]),        \
+                     "=r"(r[22]), "=r"(r[23]), "=r"(r[24]), "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]),        \
+                     "=r"(r[29]), "=r"(r[30]), "=r"(r[31]), "=f"(OUT_MAX)                                              \
+                     : "r"(ADDR));                                                                                     \
+    } while (false)
+
+__device__ __forceinline__ float tmemLoadRed32Max(uint32_t address, float* v)
+{
+    float m;
+    CSA2_SM103_TMEM_LD_RED32("f32.max", address, v, m);
+    return m;
+}
+
+__device__ __forceinline__ void tmemLoadRed32MaxAbs(uint32_t address, float* v, float& maxAbs)
+{
+    CSA2_SM103_TMEM_LD_RED32("max.abs.f32", address, v, maxAbs);
+}
+
+#undef CSA2_SM103_TMEM_LD_RED32
+
+#endif
 
 __device__ __forceinline__ void mbarInit(uint64_t* bar, uint32_t count)
 {
@@ -772,27 +810,43 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 mbarWait(&sm.sFull[sb], (g >> 1) & 1);
                 tcFenceAfter();
                 float s[64];
-                tmemLoad32(tmemBase + laneOffset + kTmemS + 64 * sb, s);
-                tmemLoad32(tmemBase + laneOffset + kTmemS + 64 * sb + 32, s + 32);
+                uint32_t const address = tmemBase + laneOffset + kTmemS + 64 * sb;
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+                float const lo = tmemLoadRed32Max(address, s);
+                float const hi = tmemLoadRed32Max(address + 32, s + 32);
+#else
+                tmemLoad32(address, s);
+                tmemLoad32(address + 32, s + 32);
+#endif
                 tmemLoadWait();
                 tcFenceBefore();
                 mbarArrive(&sm.sEmpty[sb]);
 
                 int valid = keys - k * kBlockKeys - keyHalf * 64;
                 valid = valid < 0 ? 0 : (valid > 64 ? 64 : valid);
-                if (valid < 64)
-                {
-#pragma unroll
-                    for (int j = 0; j < 64; ++j)
-                    {
-                        s[j] = j < valid ? s[j] : -INFINITY;
-                    }
-                }
                 float mx = -INFINITY;
-#pragma unroll
-                for (int j = 0; j < 64; j += 2)
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+                // LDRED includes padding. Only a complete half can use the hardware maximum.
+                if (valid == 64)
                 {
-                    mx = fmaxf(mx, fmaxf(s[j], s[j + 1]));
+                    mx = fmaxf(lo, hi);
+                }
+                else
+#endif
+                {
+                    if (valid < 64)
+                    {
+#pragma unroll
+                        for (int j = 0; j < 64; ++j)
+                        {
+                            s[j] = j < valid ? s[j] : -INFINITY;
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 64; j += 2)
+                    {
+                        mx = fmaxf(mx, fmaxf(s[j], s[j + 1]));
+                    }
                 }
                 mx *= scaleLog2;
                 sm.rowMax[sb][t] = mx;

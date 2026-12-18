@@ -4227,6 +4227,43 @@ def _prefill_outputs(layers, manager, requests, hidden):
 
 
 @skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (3072, 1), 4096)], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_swa_ring_projection(monkeypatch, fused_context_cache):
+    """A native block-32 O-A consumes the fused SWA buffers, preserving the original GEMMs."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    if not gen_fmha.gen_fmha_device_supported(torch.cuda.current_device()):
+        pytest.skip("SM103 required")
+    manager, requests = fused_context_cache
+    model, _ = _native_model(
+        layout=manager.layout,
+        attention_heads=64,
+        num_groups=8,
+        kv_cache_dtype="fp8_ds_mla",
+        max_positions=4096,
+        hidden_size=256,
+    )
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+    calls = []
+    project = model._project_grouped_mxfp8
+
+    def record(output, prequantized=None):
+        calls.append(prequantized is not None)
+        return project(output, prequantized)
+
+    monkeypatch.setattr(model, "_project_grouped_mxfp8", record)
+    supported = gen_fmha._gen_fmha_sm103_op_supported(torch.cuda.current_device())
+    actual = _prefill_outputs([model], manager, requests, hidden)
+    monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _: False)
+    expected = _prefill_outputs([model], manager, requests, hidden)
+    assert calls == [supported, False]
+    assert torch.equal(actual[0], expected[0])
+
+
+@skip_no_fused_context
 @pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
 @pytest.mark.parametrize("kv_magnitude", [1.0, 1024.0])
 @torch.inference_mode()
