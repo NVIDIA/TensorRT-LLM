@@ -2124,9 +2124,12 @@ def analyze_python_changes(
         ):
             continue
         if isinstance(node, ast.ImportFrom) and import_from_delta is not None:
-            current_bindings = _import_from_bindings(node)
             changed_locals, old_targets, new_targets, added_locals = import_from_delta
-            if current_bindings is None or not current_bindings.keys() & changed_locals:
+            # A shortened import can retain only unchanged names. Check both images.
+            if not any(
+                (target.level, target.module) == (node.level, node.module)
+                for target in old_targets | new_targets
+            ):
                 return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
             if not handled_import_from_delta:
                 binding_names.update(changed_locals)
