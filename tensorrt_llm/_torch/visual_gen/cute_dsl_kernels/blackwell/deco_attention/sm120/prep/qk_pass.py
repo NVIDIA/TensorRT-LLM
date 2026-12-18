@@ -39,7 +39,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import bf16x2, f2u, round_m3, warp_max
+from ...common.expmath import bf16x2, f2u, round_m3, u2f, warp_max
+from ...common.hot_tile import SCORE_PARTS
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import (
     COMP_CHANNELS,
@@ -63,6 +64,8 @@ from ..valid_len import valid_len
 from .basis import of_side, row_addr, tok_addr
 
 QK_THREADS = 256
+# most Q heads per K/V head for which the Q'/K' pass scores the keys (register limit)
+SCORE_GROUPS = 2
 # block scales of a key tile of Q' or K': one per token and 16 channels, in the atom layout of the QK MMA
 TILE_SCALES = QK_SCALE_ATOMS * 512
 K_CHUNKS = QK_CHANNELS // 32
@@ -258,6 +261,45 @@ def _load_rows(afn, base, rstride, rg, nv, live=None):
         afn[4 * a + 3] = wb[1]
 
 
+def _score_words(af, t):
+    """Return the words of the K row that thread t scores (row g on an even t, g + 8 on an odd one), in the channel
+    order of k_score_kernel."""
+    odd = (t & 1) != 0
+    kv = []
+    for a in range(8):
+        own = [Uint32(cutlass.select_(odd, af[4 * a + 2 + i], af[4 * a + i])) for i in range(2)]
+        send = [Uint32(cutlass.select_(odd, af[4 * a + i], af[4 * a + 2 + i])) for i in range(2)]
+        recv = [cute.arch.shuffle_sync_bfly(send[i], offset=Int32(1)) for i in range(2)]
+        kv += [Uint32(cutlass.select_(odd, recv[i], own[i])) for i in range(2)]
+        kv += [Uint32(cutlass.select_(odd, own[i], recv[i])) for i in range(2)]
+    return kv
+
+
+def _head_score(kv, t, bb, head, H, sums_p):
+    """Return the score of the row kv for Q head `head`. It adds the products in the order of k_score_kernel, so both
+    give the same bits."""
+    means = (
+        sums_p
+        + ((Int64(bb) * Int64(SCORE_PARTS) * Int64(H) + Int64(head)) * 128 + Int64((t >> 1) * 8))
+        * 4
+    )
+    parts = []
+    for a in range(8):
+        m0 = load_invariant(Float32, means + a * 64, 4)
+        m1 = load_invariant(Float32, means + a * 64 + 16, 4)
+        m = [m0[e] for e in range(4)] + [m1[e] for e in range(4)]
+        part = Float32(0.0)
+        for e in range(8):
+            w = kv[4 * a + e // 2]
+            x = u2f(w << Uint32(16)) if e % 2 == 0 else u2f(w & Uint32(0xFFFF0000))
+            part = part + x * m[e]
+        parts.append(part)
+    s1 = [parts[a] + parts[a + 4] for a in range(4)]
+    s2 = [s1[a] + s1[a + 2] for a in range(2)]
+    s3 = s2[0] + s2[1]
+    return s3 + cute.arch.shuffle_sync_bfly(s3, offset=Int32(2))
+
+
 @cute.jit
 def _store_rows(stg, lane, tok0, dst, bb, hh, S, H):
     for m in cutlass.range_constexpr(4):
@@ -317,11 +359,14 @@ def qk_kernel(
     head_groups: cutlass.Constexpr,
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
+    hot_score=None,
 ):
     """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile).
 
     * SQ, T and SK, TK: the tokens and the 128-token tiles of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): the k tile of head h reads head h // head_groups.
+    * hot_score: None, or the addresses of the hot tile's Q mean rows and key scores. The pass then writes the key
+      scores in place of k_score_kernel.
     """
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
@@ -440,6 +485,18 @@ def qk_kernel(
             nvn,
             nok,
         )
+        if cutlass.const_expr(hot_score is not None):
+            if (side != 0) & (hh % head_groups == 0):
+                # the maximum over the Q heads of the group; the words are rebuilt per head to save registers
+                best = _head_score(_score_words(af, t), t, bb, hh, H, hot_score[0])
+                for i in cutlass.range_constexpr(1, head_groups):
+                    best = cute.arch.fmax(
+                        best, _head_score(_score_words(af, t), t, bb, hh + i, H, hot_score[0])
+                    )
+                key = tile * 128 + warp * 16 + g + 8 * (t & 1)
+                if (t < 2) & (key < SK):
+                    row = Int64(bb * (H // head_groups) + hh // head_groups) * Int64(SK)
+                    cute.arch.store(gptr(Float32, hot_score[1] + (row + Int64(key)) * 4), best)
         live = cutlass.const_expr(lens_p is None) or tile * 128 < valid_len(lens_p, bb, seq)
         if live:
             if bhs != cur:

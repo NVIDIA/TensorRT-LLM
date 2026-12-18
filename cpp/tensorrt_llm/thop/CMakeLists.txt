@@ -267,6 +267,7 @@ add_th_common_family(
   userbuffersTensorOp.cpp
   virtualMemoryAllocator.cpp
   fusedGemmAllreduceOp.cpp
+  ../runtime/ipcNvlsMemoryTorch.cpp
   dwdpFabricGatherOp.cpp
   LINK_LIBRARIES
   tllm::torch_tensor_allocators
@@ -351,6 +352,7 @@ add_th_common_family(
   globaltimerStampOp.cpp
   mhcOp.cpp
   compressorOp.cpp
+  engramOp.cpp
   LINK_LIBRARIES
   tllm::kernel_logits
   tllm::kernel_stream
@@ -362,7 +364,8 @@ add_th_common_family(
   OBJECT_LIBRARIES
   fusedSamplingKernels_src
   mhcKernels_src
-  compressorKernels_src)
+  compressorKernels_src
+  engram_sm103_src)
 add_library(tllm::torch_decoding ALIAS th_common_decoding)
 if(TARGET dspark_markov_sm103_src)
   target_sources(th_common_decoding PRIVATE dsparkMarkovChainOp.cpp)
@@ -395,6 +398,11 @@ if(BUILD_DEEP_GEMM)
   target_compile_definitions(th_common_decoding
                              PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
   target_compile_definitions(th_common PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
+endif()
+
+if(USING_OSS_CUTLASS_ALLREDUCE_GEMM)
+  set_property(SOURCE fusedGemmAllreduceOp.cpp APPEND
+               PROPERTY COMPILE_DEFINITIONS USING_OSS_CUTLASS_ALLREDUCE_GEMM)
 endif()
 
 if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)

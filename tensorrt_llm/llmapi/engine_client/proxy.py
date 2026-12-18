@@ -2278,7 +2278,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                               dedup_key=dedup_key)
 
             sender_for_wire = _SenderPolicyView()
-        if self._serve_engine_wire_mode != "off":
+        wire_mode = self._serve_engine_wire_mode
+        if wire_mode != "off":
             original_request = None
             if (self._frontend_postproc_pool is not None and is_submission
                     and request.postproc_params is not None):
@@ -2291,7 +2292,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                   self, "_is_supervised", False)) else None)
             if proxy_send_request(self.request_queue,
                                   request,
-                                  mode=self._serve_engine_wire_mode,
+                                  mode=wire_mode,
                                   frontend_id=getattr(self, "_frontend_id", 0),
                                   request_sender=sender_for_wire,
                                   session_key=getattr(self, "_wire_session_key",
@@ -2305,7 +2306,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             # In strict mode a False return only occurs when a closed
             # _RequestSender dropped the frame during shutdown; never fall back
             # to pickle.
-            if self._serve_engine_wire_mode == "strict":
+            if wire_mode == "strict":
                 return False
             if self._request_sender is not None and (
                     getattr(self._request_sender, "_closed", False) or
