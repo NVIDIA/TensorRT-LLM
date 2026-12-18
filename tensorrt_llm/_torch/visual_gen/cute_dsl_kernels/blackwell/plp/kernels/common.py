@@ -142,22 +142,33 @@ def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
     return cute.make_tensor(aligned, cute.make_layout(size))
 
 
-def _pv_sw32_with_sums(
-    o_addr: Int32, p_addr: Int32, descriptor_low: Int32, accumulate: Int32, idesc: int
+def tcgen05_mma_f8f6f4_swB32(
+    d_tmem: Int32, a_tmem: Int32, b_desc_lo: Int32, idesc: int, accumulate: Int32
 ) -> None:
-    """Build the descriptor for a 32-key panel of a K-major SW32 value tile."""
-    high = (256 >> 4) | (1 << 14) | (6 << 29)
+    """D = A @ B, or D += A @ B when `accumulate` is not zero.
+
+    D and A are tensor-memory addresses. B is in shared memory in the 32-byte swizzle layout
+    with a stride byte offset of 256 bytes; `b_desc_lo` is the low word of its descriptor.
+    `idesc` gives the operand formats and the matrix sizes. The calling thread issues the
+    multiply.
+    """
+    # High word of the descriptor of B: stride byte offset / 16, descriptor version 1,
+    # 32-byte swizzle.
+    b_desc_hi = (256 >> 4) | (1 << 14) | (6 << 29)
     cute.arch.inline_ptx(
         "{\n"
         "  .reg .pred acc;\n"
         "  .reg .b32 hi, id;\n"
         "  .reg .b64 desc;\n"
-        f"  mov.b32 hi, {high};\n"
+        # The 64-bit descriptor of B from its two words.
+        f"  mov.b32 hi, {b_desc_hi};\n"
         "  mov.b64 desc, {{$r2}, hi};\n"
         f"  mov.b32 id, {idesc};\n"
+        # The multiply adds to D when `acc` is set and overwrites D when it is not.
         "  setp.ne.b32 acc, {$r3}, 0;\n"
+        # One CTA, 8/6/4-bit float operands; A is not kept for a following multiply.
         "  tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
         " [{$r0}], [{$r1}], desc, id, acc;\n"
         "}",
-        read_only_args=[o_addr, p_addr, descriptor_low, accumulate],
+        read_only_args=[d_tmem, a_tmem, b_desc_lo, accumulate],
     )
