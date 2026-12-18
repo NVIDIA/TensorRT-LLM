@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import torch
 from msa_v1_q8kv4 import _build_utils
+from msa_v1_q8kv4.attention.decode.q8kv4 import interface as attention_interface
 from msa_v1_q8kv4.attention.decode.q8kv4 import jit as attention_jit
 from msa_v1_q8kv4.indexer.decode import plan as plan_module
 from msa_v1_q8kv4.indexer.decode.q8kv4 import interface as indexer_interface
@@ -289,3 +290,39 @@ def test_graph_mode_keeps_its_owned_plan(graph_wrapper):
                 page_table, seq_lens, **{"num_index_heads": 1, "query_length": 8, **replanned}
             )
     assert wrapper._shared_plan is owned
+
+
+@pytest.fixture
+def attention_plan(monkeypatch, captures):
+    """Plans the decode attention on host metadata, with no extension or device behind it."""
+    monkeypatch.setattr(
+        attention_interface, "_check_cuda_contiguous", lambda tensor, **kwargs: None
+    )
+    monkeypatch.setattr(
+        attention_interface, "_check_same_device", lambda reference, tensor, **kwargs: None
+    )
+    monkeypatch.setattr(
+        attention_interface, "_prepare_decode_plan", lambda *args, **kwargs: object()
+    )
+    monkeypatch.setattr(attention_jit, "_validate_gqa_arch", lambda gqa, device: None)
+    batch, q_len, kv_heads = 2, 1, 1
+    topk = torch.zeros(batch * q_len, kv_heads, 16, dtype=torch.int32)
+    page_table = torch.zeros(batch, 4, dtype=torch.int32)
+    seq_lens = torch.zeros(batch, dtype=torch.int32)
+
+    def plan():
+        attention_interface.BatchDecodeWithPagedKVCacheWrapper().plan(
+            topk, page_table, seq_lens, q_len_per_req=q_len, num_q_heads=8, num_kv_heads=kv_heads
+        )
+
+    return plan, page_table.device
+
+
+def test_attention_plan_refuses_capture_on_the_metadata_device(attention_plan, captures):
+    plan, metadata_device = attention_plan
+    with captures.capture(1, device=metadata_device):
+        with pytest.raises(RuntimeError, match="outside CUDA Graph capture"):
+            plan()
+    # Only the current device (not the metadata's) is capturing.
+    with captures.capture(1):
+        plan()

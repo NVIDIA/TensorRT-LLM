@@ -1760,7 +1760,7 @@ index 275acb8..18438c5 100644
                                   ? static_cast<int *>(maybe_merge_counter.value().data_ptr())
                                   : nullptr;
 diff --git a/inference/msa_v1/attention/decode/q8kv4/interface.py b/inference/msa_v1/attention/decode/q8kv4/interface.py
-index 2be9c67..ad8cf4b 100644
+index 2be9c67..93457c4 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/interface.py
 +++ b/inference/msa_v1/attention/decode/q8kv4/interface.py
 @@ -10,11 +10,12 @@ from dataclasses import dataclass
@@ -1973,9 +1973,19 @@ index 2be9c67..ad8cf4b 100644
          q,
          k,
          v,
-@@ -308,7 +364,8 @@ class _PlanState:
+@@ -306,9 +362,17 @@ class _PlanState:
+ 
+ 
  class BatchDecodeWithPagedKVCacheWrapper:
-     """Manage reusable metadata and workspace for Q8KV4 sparse decode."""
+-    """Manage reusable metadata and workspace for Q8KV4 sparse decode."""
++    """Manage reusable metadata and workspace for Q8KV4 sparse decode.
++
++    ``plan()`` runs outside CUDA Graph capture and writes the whole schedule there, on the current
++    stream of the metadata's device, so ``run()`` has no step that a graph must replay first. Each
++    ``plan()`` replaces the schedule, workspace and output buffers of the previous one, which a graph
++    that captured ``run()`` keeps reading and writing: plan a wrapper once per captured geometry and
++    keep it while such graphs can replay.
++    """
  
 -    def __init__(self) -> None:
 +    def __init__(self, options: DecodeBuildOptions = DecodeBuildOptions()) -> None:
@@ -1983,7 +1993,19 @@ index 2be9c67..ad8cf4b 100644
          self._plan_state: _PlanState | None = None
  
      def plan(
-@@ -380,6 +437,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
+@@ -335,8 +399,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
+             _check_same_device(topk_indices, tensor, name=name)
+             if tensor.dtype != torch.int32:
+                 raise TypeError(f"{name} must be torch.int32")
+-        if torch.cuda.is_current_stream_capturing():
+-            raise RuntimeError("plan() must be called outside CUDA Graph capture")
++        with torch.cuda.device(page_table.device):
++            if torch.cuda.is_current_stream_capturing():
++                raise RuntimeError("plan() must be called outside CUDA Graph capture")
+         if output_mode not in ("bf16", "mxfp8"):
+             raise ValueError("output_mode must be 'bf16' or 'mxfp8'")
+         if page_table.ndim != 2 or page_table.shape[0] <= 0:
+@@ -380,6 +445,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
              num_kv_splits=num_kv_splits,
              usable_sm_count=usable_sm_count,
              output_mode=output_mode,
@@ -1991,7 +2013,7 @@ index 2be9c67..ad8cf4b 100644
          )
          num_tokens = batch_size * q_len_per_req
          self._plan_state = _PlanState(
-@@ -511,5 +569,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
+@@ -511,5 +577,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
              out=out_tensor,
              out_scale=scale_tensor,
              sm_scale=state.sm_scale,
