@@ -215,26 +215,43 @@ def test_cancel_before_dispatch_consumes_peer_deltas_once(
 ) -> None:
     accept(manager, req)
     delta = connector.RequestData(
-        request_id=9,
-        new_tokens=[1, 2],
-        new_block_ids=[30],
+        request_id=1,
+        new_tokens=list(range(32)),
+        new_block_ids=[10, 11],
         computed_position=0,
-        num_scheduled_tokens=2,
+        num_scheduled_tokens=16,
     )
     manager.set_scheduler_output(connector.SchedulerOutput(new_requests=[delta]))
+    builds = 0
+    tokens: list[int] = []
     pages: list[int] = []
 
-    def build(output: connector.SchedulerOutput) -> connector.SchedulerOutput:
-        for request in output.new_requests:
-            pages.extend(request.new_block_ids)
-        return connector.SchedulerOutput(prefix_loads=output.prefix_loads.copy())
+    def build(output: connector.SchedulerOutput) -> SimpleNamespace:
+        nonlocal builds
+        builds += 1
+        plan = SimpleNamespace(prefix_loads=output.prefix_loads.copy(), loads=[], saves=[])
+        for peer in output.new_requests:
+            # The first pass consumes the offered prefix and schedules the remaining page.
+            if not pages:
+                plan.loads.append((peer.request_id, peer.new_block_ids[:1]))
+                plan.saves.append((peer.request_id, peer.new_block_ids[1:]))
+            tokens.extend(peer.new_tokens)
+            pages.extend(peer.new_block_ids)
+        return plan
 
     monkeypatch.setattr(manager.scheduler, "build_connector_meta", build)
     manager.handle_metadata()
     manager.release_unstarted_prefix_loads(req)
     dispatch(manager)
+
+    assert builds == 1
+    assert tokens == list(range(32))
+    assert pages == [10, 11]
+    plan = manager.worker.get_connector_meta()
+    assert isinstance(plan, SimpleNamespace)
+    assert plan.loads == [(1, [10])]
+    assert plan.saves == [(1, [11])]
     assert manager.worker.started == []
-    assert pages == [30]
 
 
 def test_cancelled_load_waits_for_every_rank(manager, req):
