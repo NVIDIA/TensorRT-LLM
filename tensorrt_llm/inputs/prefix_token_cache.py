@@ -554,9 +554,11 @@ class PrefixTokenCache:
         if split is None:
             return self._tokenize(tokenizer, text)
         if not self._split_verified:
+            ids, offsets = self._tokenize(tokenizer, text)
+            # Claimed once the tokenizer accepts the text, so a prompt it
+            # rejects leaves the check to the next one.
             with self._lock:
                 claimed, self._split_claimed = self._split_claimed, True
-            ids, offsets = self._tokenize(tokenizer, text)
             if claimed:
                 return ids, offsets
             if split.matches(text, ids, offsets):

@@ -16,14 +16,14 @@ from unittest.mock import patch
 
 import pytest
 
-from tensorrt_llm.inputs import prefix_token_cache
+from tensorrt_llm.inputs import prefix_token_cache, registry
 from tensorrt_llm.inputs.prefix_token_cache import (
     PrefixTokenCache,
     PrefixTokenCacheConfig,
     _common_prefix_len,
     create_prefix_token_cache,
 )
-from tensorrt_llm.inputs.registry import DefaultInputProcessor
+from tensorrt_llm.inputs.registry import DefaultInputProcessor, enable_cache_split_encode
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -632,7 +632,7 @@ def test_split_encode_cuts_into_at_most_max_pieces() -> None:
     assert cache.enable_split_encode(_fast_tokenizer())
     text = _chat_turns(40)[-1]
     cuts = cache._split.cuts(text)
-    assert cuts[0] == 0 and len(cuts) <= prefix_token_cache.SPLIT_ENCODE_MAX_PIECES
+    assert cuts[0] == 0 and 1 < len(cuts) <= prefix_token_cache.SPLIT_ENCODE_MAX_PIECES
     assert all(text.startswith("<s>", cut) for cut in cuts[1:])
 
 
@@ -652,3 +652,67 @@ def test_split_encode_uses_the_tokenizer_while_the_backend_truncates() -> None:
         ids = cache.encode(tokenizer, prompt)
         assert ids == tokenizer(prompt, add_special_tokens=False)["input_ids"]
     assert cache.split_fallbacks == len(turns) - 1 and cache.split_encodes == 0
+
+
+def test_split_encode_is_off_when_the_startup_probe_mismatches() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    with patch.object(prefix_token_cache._SplitEncoder, "matches", return_value=False):
+        assert not cache.enable_split_encode(tokenizer)
+    assert cache._split is None
+    for prompt in _chat_turns(4):
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache.hits > 0 and cache.split_encodes == 0
+
+
+def test_split_encode_is_off_when_the_first_prompt_mismatches() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    with patch.object(prefix_token_cache._SplitEncoder, "matches", return_value=False):
+        turns = _chat_turns(4)
+        for prompt in turns:
+            ids = cache.encode(tokenizer, prompt)
+            assert ids == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    assert cache._split is None and not cache._split_verified
+    assert cache.hits > 0 and cache.split_encodes == 0
+
+
+def test_split_encode_is_verified_after_a_prompt_the_tokenizer_rejects() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    turns = _chat_turns(3)
+    with patch.object(PrefixTokenCache, "_tokenize", side_effect=TypeError("rejected")):
+        with pytest.raises(TypeError):
+            cache.encode(tokenizer, turns[0])
+    assert not cache.disabled and not cache._split_verified
+    for prompt in turns[1:]:
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache._split_verified and cache.split_encodes > 0
+
+
+@pytest.mark.parametrize("split_encode", [True, False])
+def test_processor_split_encode_option(monkeypatch: pytest.MonkeyPatch, split_encode: bool) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "64")
+    processor = DefaultInputProcessor(None, None, _fast_tokenizer(), enable_tokenization_cache=True)
+    if split_encode:
+        assert enable_cache_split_encode(processor)
+    cache = processor._prefix_token_cache
+    params = SamplingParams(add_special_tokens=False)
+    for prompt in _chat_turns(4):
+        processor({"prompt": prompt}, params)
+    assert (cache._split is not None) == split_encode
+    assert (cache.split_encodes > 0) == split_encode
+
+
+def test_processor_split_encode_option_without_a_cache_warns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    processor = _processor(monkeypatch, enabled=False)
+    with patch.object(registry.logger, "warning") as warning:
+        assert not enable_cache_split_encode(processor)
+    assert "tokenization_cache_split_encode is ignored" in warning.call_args.args[0]
