@@ -11,7 +11,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 
 from ...kernels.moe.small_m_experts import (
     MAX_TOPK,
+    STATE_WORDS,
     activation_table,
+    new_state,
     small_m_experts,
     small_m_supported,
 )
@@ -57,6 +59,12 @@ class SmallMNvfp4PreQMoe(OpWrapper):
             ),
         ),
     )
+    note = (
+        "When state is None, the engine caches call state per (device, stream) and allocates "
+        "graph-local state during capture on an uncached stream. "
+        "Pass a dedicated state tensor from new_state() when concurrent launches or "
+        "CUDA graph replays can overlap on one device."
+    )
 
     def __call__(
         self,
@@ -74,6 +82,7 @@ class SmallMNvfp4PreQMoe(OpWrapper):
         out_features: int,
         ep_rank: int,
         clamp: float,
+        state: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ntokens = expert_ids.shape[0]
         if ntokens == 0:
@@ -96,6 +105,7 @@ class SmallMNvfp4PreQMoe(OpWrapper):
             out,
             table,
             ep_rank=ep_rank,
+            state=state,
         )
         return out[:, :out_features]
 
@@ -115,12 +125,17 @@ class SmallMNvfp4PreQMoe(OpWrapper):
         out_features: int,
         ep_rank: int,
         clamp: float,
+        state: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Compute the plain-PyTorch reference and ignore ``state``."""
+        del state
         ntokens, topk = expert_ids.shape
         if ntokens == 0:
             return torch.empty((0, out_features), dtype=torch.float32, device=x_q.device)
         num_local = up_weight.shape[0]
         quant_x = _dequantize_linear_nvfp4(x_q, x_sf)
+        up_sf = up_scales.reshape(num_local, -1)
+        down_sf = down_scales.reshape(num_local, -1)
         slots = torch.zeros(
             (ntokens, topk, down_weight.shape[1]), dtype=torch.float32, device=x_q.device
         )
@@ -128,11 +143,11 @@ class SmallMNvfp4PreQMoe(OpWrapper):
             token, slot = (expert_ids == ep_rank * num_local + expert).nonzero(as_tuple=True)
             if token.numel() == 0:
                 continue
-            up = nvfp4_gemm._dequantize(up_weight[expert], up_scales[expert])
+            up = nvfp4_gemm._dequantize(up_weight[expert], up_sf[expert])
             h = ((quant_x[token] @ up.T) * up_alpha[expert]).to(torch.bfloat16)
             h = (clamped_relu2(h, clamp).float() * scores[token, slot, None]).to(torch.bfloat16)
             quant_h = nvfp4_roundtrip(h, down_inv_input_scale)
-            down = nvfp4_gemm._dequantize(down_weight[expert], down_scales[expert])
+            down = nvfp4_gemm._dequantize(down_weight[expert], down_sf[expert])
             slots[token, slot] = (quant_h @ down.T) * down_alpha[expert]
         return slots.sum(dim=1)[:, :out_features]
 
@@ -152,6 +167,7 @@ class SmallMNvfp4PreQMoe(OpWrapper):
         out_features: int,
         ep_rank: int,
         clamp: float,
+        state: torch.Tensor | None = None,
     ) -> None:
         assert x_q.is_cuda and x_q.dtype == torch.uint8 and x_q.ndim == 2
         assert x_sf.dtype == torch.uint8 and x_sf.ndim in (1, 2)
@@ -175,8 +191,19 @@ class SmallMNvfp4PreQMoe(OpWrapper):
             )
         )
         assert all(t.dtype == torch.uint8 for t in (up_weight, up_scales, down_weight, down_scales))
+        assert up_weight.data_ptr() % 32 == 0 and down_weight.data_ptr() % 32 == 0
+        assert up_scales.data_ptr() % 16 == 0 and down_scales.data_ptr() % 16 == 0
+        assert x_q.data_ptr() % 16 == 0 and x_sf.data_ptr() % 4 == 0
         assert all(t.dtype == torch.float32 for t in (up_alpha, down_inv_input_scale, down_alpha))
         assert down_inv_input_scale.numel() == 1 and 0 <= ep_rank
+        if state is not None:
+            assert (
+                state.is_contiguous()
+                and state.device == x_q.device
+                and state.dtype == torch.int32
+                and state.numel() >= STATE_WORDS
+                and state.data_ptr() % 4 == 0
+            )
         hidden = up_weight.shape[2] * 2
         assert x_q.shape[1] == hidden // 2
         if x_sf.ndim == 2:
@@ -206,3 +233,8 @@ class SmallMNvfp4PreQMoe(OpWrapper):
 
 
 small_m_nvfp4_preq_moe = SmallMNvfp4PreQMoe()
+__all__ = [
+    "SmallMNvfp4PreQMoe",
+    "new_state",
+    "small_m_nvfp4_preq_moe",
+]

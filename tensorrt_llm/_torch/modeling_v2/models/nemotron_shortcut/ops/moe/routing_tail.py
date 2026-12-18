@@ -12,7 +12,7 @@ from ...kernels.moe.routing_tail import MAX_TOPK, selected_weights_launch, suppo
 
 
 class RoutingTail(OpWrapper):
-    ARCHS = frozenset(Arch)
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(why="single-expert decode topk=1", spec=dict(rows=4, experts=128, topk=1)),
         Cell(why="non-power-of-two topk=6", spec=dict(rows=32, experts=128, topk=6)),

@@ -9,6 +9,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.moe.small_m_nvfp4_moe import (
+    new_state,
     small_m_nvfp4_moe,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.moe.small_m_nvfp4_preq_moe import (
@@ -19,7 +20,7 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="SmallMExpertEngine requires Blackwell SM100/SM103",
 )
 
@@ -82,6 +83,13 @@ def _make_problem(tokens, local_experts, hidden, inter, topk, ep_rank, num_slots
     )
 
 
+def _misalign_u8(tensor: torch.Tensor) -> torch.Tensor:
+    buf = torch.empty(tensor.numel() + 1, dtype=torch.uint8, device=tensor.device)
+    view = buf[1:].view(tensor.shape)
+    view.copy_(tensor)
+    return view
+
+
 @pytest.mark.parametrize("cell", small_m_nvfp4_moe.CELLS, ids=lambda c: c.why[:48])
 def test_small_m_nvfp4_moe_cells(cell, certifying):  # noqa: F811
     certifying(small_m_nvfp4_moe)
@@ -96,9 +104,18 @@ def test_small_m_nvfp4_moe_cells(cell, certifying):  # noqa: F811
         s["num_slots"],
         seed=s["tokens"] * 13 + s["ep_rank"],
     )
-    out = small_m_nvfp4_moe(*args, s["hidden"], s["ep_rank"], CLAMP)
-    ref = small_m_nvfp4_moe.reference(*args, s["hidden"], s["ep_rank"], CLAMP)
+    in_features = s.get("in_features", s["hidden"])
+    out_features = s.get("out_features", s["hidden"])
+    if in_features < s["hidden"]:
+        args = (args[0][:, :in_features].contiguous(), *args[1:])
+    out = small_m_nvfp4_moe(*args, out_features, s["ep_rank"], CLAMP)
+    ref = small_m_nvfp4_moe.reference(*args, out_features, s["ep_rank"], CLAMP)
+    assert out.shape == (s["tokens"], out_features)
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    if s["tokens"] == 1:
+        flat_args = (*args[:4], args[4].reshape(-1), *args[5:8], args[8].reshape(-1), *args[9:])
+        ref_flat = small_m_nvfp4_moe.reference(*flat_args, out_features, s["ep_rank"], CLAMP)
+        assert torch.equal(ref, ref_flat)
 
 
 @pytest.mark.parametrize("cell", small_m_nvfp4_preq_moe.CELLS, ids=lambda c: c.why[:48])
@@ -161,6 +178,24 @@ def test_small_m_nvfp4_preq_moe_cells(cell, certifying):  # noqa: F811
         CLAMP,
     )
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    if s["tokens"] == 1:
+        ref_flat = small_m_nvfp4_preq_moe.reference(
+            x_q,
+            x_sf,
+            ids,
+            scores,
+            up_q,
+            up_s.reshape(-1),
+            up_alpha,
+            down_q,
+            down_s.reshape(-1),
+            down_inv_in,
+            down_alpha,
+            s["hidden"],
+            s["ep_rank"],
+            CLAMP,
+        )
+        assert torch.equal(ref, ref_flat)
 
 
 def test_small_m_empty_local_experts_and_skewed_cuda_graph():
@@ -187,10 +222,111 @@ def test_small_m_empty_local_experts_and_skewed_cuda_graph():
     torch.cuda.synchronize()
     torch.testing.assert_close(graphed, ref, rtol=2e-2, atol=2e-2)
 
+    # Overwrite the captured routing ids in place with remote experts and replay again.
+    remote48 = torch.tensor([[4, 5]] * 48, dtype=torch.int32, device="cuda")
+    skewed_ids.copy_(remote48)
+    g.replay()
+    torch.cuda.synchronize()
+    eager_remote = small_m_nvfp4_moe(x48, remote48, scores48, *rest48, 256, 0, CLAMP)
+    assert torch.count_nonzero(graphed) == 0
+    assert torch.equal(graphed, eager_remote)
 
-def test_small_m_rejects_non_scalar_down_scale():
+    # Overwrite with a new local expert pair and replay against an eager call with explicit state.
+    local48 = torch.tensor([[2, 3]] * 48, dtype=torch.int32, device="cuda")
+    skewed_ids.copy_(local48)
+    g.replay()
+    torch.cuda.synchronize()
+    eager_local = small_m_nvfp4_moe(
+        x48, local48, scores48, *rest48, 256, 0, CLAMP, state=new_state(x48.device)
+    )
+    assert torch.count_nonzero(graphed) > 0
+    torch.testing.assert_close(graphed, eager_local, rtol=1e-5, atol=1e-5)
+
+
+def test_small_m_rejects_invalid_and_misaligned_inputs():
     args = _make_problem(4, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=303)
     bad_scale = torch.ones(4, dtype=torch.float32, device="cuda")
     bad_args = (*args[:9], bad_scale, args[10])
     with validating(small_m_nvfp4_moe), pytest.raises(AssertionError):
         small_m_nvfp4_moe(*bad_args, 256, 0, CLAMP)
+
+    # Unaligned packed weights fail both validation and direct launch.
+    bad_up = _misalign_u8(args[3])
+    misaligned_weight_args = (*args[:3], bad_up, *args[4:])
+    with validating(small_m_nvfp4_moe), pytest.raises(AssertionError):
+        small_m_nvfp4_moe(*misaligned_weight_args, 256, 0, CLAMP)
+    with pytest.raises(ValueError, match="up_weight must be 32-byte aligned"):
+        small_m_nvfp4_moe(*misaligned_weight_args, 256, 0, CLAMP)
+
+    # Unaligned pre-quantized operands fail validation and copy into aligned storage on direct call.
+    x, ids, scores, up_q, up_s, up_inv_in, up_alpha, down_q, down_s, down_inv_in, down_alpha = args
+    x_q, x_sf = fp4_quantize(x.contiguous(), up_inv_in, 16, False, False)
+    bad_xq = _misalign_u8(x_q)
+    bad_xsf = _misalign_u8(x_sf)
+    with validating(small_m_nvfp4_preq_moe), pytest.raises(AssertionError):
+        small_m_nvfp4_preq_moe(
+            bad_xq,
+            x_sf,
+            ids,
+            scores,
+            up_q,
+            up_s,
+            up_alpha,
+            down_q,
+            down_s,
+            down_inv_in,
+            down_alpha,
+            256,
+            0,
+            CLAMP,
+        )
+    with validating(small_m_nvfp4_preq_moe), pytest.raises(AssertionError):
+        small_m_nvfp4_preq_moe(
+            x_q,
+            bad_xsf,
+            ids,
+            scores,
+            up_q,
+            up_s,
+            up_alpha,
+            down_q,
+            down_s,
+            down_inv_in,
+            down_alpha,
+            256,
+            0,
+            CLAMP,
+        )
+    out = small_m_nvfp4_preq_moe(
+        bad_xq,
+        bad_xsf,
+        ids,
+        scores,
+        up_q,
+        up_s,
+        up_alpha,
+        down_q,
+        down_s,
+        down_inv_in,
+        down_alpha,
+        256,
+        0,
+        CLAMP,
+    )
+    ref = small_m_nvfp4_preq_moe.reference(
+        x_q,
+        x_sf,
+        ids,
+        scores,
+        up_q,
+        up_s,
+        up_alpha,
+        down_q,
+        down_s,
+        down_inv_in,
+        down_alpha,
+        256,
+        0,
+        CLAMP,
+    )
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)

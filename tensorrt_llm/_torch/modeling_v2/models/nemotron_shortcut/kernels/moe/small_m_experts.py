@@ -130,14 +130,18 @@ MAX_TOPK = 32
 # Call-state bytes of the CTAs' "output zeroed" counts, one int32 per parity (free words of
 # main's state layout: gen, done and the ticket pools take bytes 0-15, the counters start at 64).
 _ZERO_OFFSET = 16
+#: Minimum int32 element count of a call-state tensor from ``new_state``.
+STATE_WORDS = 16 + 2 * CNT_CAP
 _ACT_TABLES: dict[tuple[float, torch.device], tuple[torch.Tensor, int, int]] = {}
 
 __all__ = [
     "MAX_TOKENS",
     "MAX_TOPK",
     "N_MAX",
+    "STATE_WORDS",
     "SmallMExpertEngine",
     "activation_table",
+    "new_state",
     "scratch_rows",
     "small_m_experts",
     "small_m_supported",
@@ -1268,21 +1272,27 @@ def activation_table(clamp: float, device: torch.device) -> tuple[torch.Tensor, 
     key = (float(clamp), device)
     cached = _ACT_TABLES.get(key)
     if cached is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("build the small-M activation table before CUDA graph capture")
-        bits = torch.arange(1, 0x7F80, dtype=torch.int32, device=device)
-        h = bits.to(torch.int16).view(torch.bfloat16)
-        act = (
-            (float(clamp) * torch.tanh(h.float() / float(clamp))).to(torch.bfloat16).relu().square()
-        )
-        differ = (act != h.square()).nonzero()
-        first = int(differ[0]) if differ.numel() else act.numel() - 1
-        unsaturated = (act != act[-1]).nonzero()
-        last = int(unsaturated[-1]) + 1 if unsaturated.numel() else first
-        if last < first:
-            last = first
-        cached = (act[first : last + 1].float().contiguous(), first + 1, last - first)
-        _ACT_TABLES[key] = cached
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("build the small-M activation table before CUDA graph capture")
+            bits = torch.arange(1, 0x7F80, dtype=torch.int32, device=device)
+            h = bits.to(torch.int16).view(torch.bfloat16)
+            act = (
+                (float(clamp) * torch.tanh(h.float() / float(clamp)))
+                .to(torch.bfloat16)
+                .relu()
+                .square()
+            )
+            differ = (act != h.square()).nonzero()
+            first = int(differ[0]) if differ.numel() else act.numel() - 1
+            unsaturated = (act != act[-1]).nonzero()
+            last = int(unsaturated[-1]) + 1 if unsaturated.numel() else first
+            if last < first:
+                last = first
+            cached = (act[first : last + 1].float().contiguous(), first + 1, last - first)
+            # Wait for the FP32 conversion on the calling stream before publishing to other streams.
+            torch.cuda.current_stream(device).synchronize()
+            _ACT_TABLES[key] = cached
     return cached
 
 
@@ -1362,7 +1372,7 @@ def scratch_rows(tokens: int, topk: int, experts: int) -> int:
     return slots + 7 * min(experts, slots)
 
 
-_STATES: dict[torch.device, torch.Tensor] = {}
+_STATES: dict[tuple[torch.device, int], torch.Tensor] = {}
 
 
 def small_m_experts(
@@ -1382,59 +1392,94 @@ def small_m_experts(
     *,
     ep_rank: int,
     scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
+    state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run ``SmallMExpertEngine``; ``out`` (FP32 ``[tokens, hidden]``) receives the rank's partial.
 
     ``x_q`` / ``x_sf`` are quantized tokens with linear scales, ``ids`` / ``weights`` are int32
     global expert ids and FP32 router weights ``[tokens, topk]`` (contiguous), of which this rank
     holds ``[ep_rank * E, (ep_rank + 1) * E)``, ``down_inv_input_scale`` is the scalar ``[1]``
-    FC2 inverse input scale, and ``table`` is from ``activation_table``.
+    FC2 inverse input scale, and ``table`` is from ``activation_table``. Pass ``state`` from
+    ``new_state`` to isolate concurrent launches or graph replays on one device.
     """
     e, inter, half_h = up_weight.shape
     hidden = 2 * half_h
     tokens, topk = ids.shape
     dev = x_q.device
+    for name, tensor, align in (
+        ("up_weight", up_weight, 32),
+        ("up_scales", up_scales, 16),
+        ("down_weight", down_weight, 32),
+        ("down_scales", down_scales, 16),
+        ("out", out, 16),
+    ):
+        if tensor.data_ptr() % align != 0:
+            raise ValueError(f"{name} must be {align}-byte aligned")
+    if state is not None and (
+        not state.is_contiguous()
+        or state.device != dev
+        or state.dtype != torch.int32
+        or state.numel() < STATE_WORDS
+        or state.data_ptr() % 4 != 0
+    ):
+        raise ValueError(
+            f"state must be a contiguous 4-byte-aligned int32 tensor on {dev} "
+            f"with at least {STATE_WORDS} elements"
+        )
     n_max, mask_words = shape_for(tokens, e)
     tile_k = tile_k_for(n_max, hidden, inter)
     per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
     num_stages = min(10, ring_smem_bytes(dev) // per_stage)
-    if scratch is None:
-        rows = scratch_rows(tokens, topk, e)
-        h = torch.empty((rows, inter // 2), dtype=torch.uint8, device=dev)
-        hsf = torch.empty((rows * inter // SF_VEC,), dtype=torch.uint8, device=dev)
-    else:
-        h, hsf = scratch
-    state = _STATES.get(dev)
-    if state is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("create the small-M expert state before CUDA graph capture")
-        state = _STATES[dev] = new_state(dev)
-    act, lo, last = table
-    args = (
-        gmem_ptr(up_weight, cutlass.Float4E2M1FN, 32),
-        gmem_ptr(up_scales, cutlass.Float8E4M3FN, 16),
-        gmem_ptr(down_weight, cutlass.Float4E2M1FN, 32),
-        gmem_ptr(down_scales, cutlass.Float8E4M3FN, 16),
-        gmem_ptr(down_weight, cutlass.Float4E2M1FN, 32),
-        Int64(x_q.data_ptr()),
-        Int64(x_sf.data_ptr()),
-        Int64(ids.data_ptr()),
-        Int64(weights.data_ptr()),
-        Int32(tokens),
-        Int32(ep_rank * e),
-        Int64(down_inv_input_scale.data_ptr()),
-        Int64(up_alpha.data_ptr()),
-        Int64(down_alpha.data_ptr()),
-        Int64(act.data_ptr()),
-        Int32(lo),
-        Int32(last),
-        Int64(h.data_ptr()),
-        Int64(hsf.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(out.numel() // 4),
-        Int64(state.data_ptr()),
-        Int32(e),
-    )
-    config = (hidden, inter, n_max, num_stages, tile_k, topk, mask_words)
-    launch(lambda: SmallMExpertEngine(*config), (SmallMExpertEngine, e, *config), args, dev)
+    with torch.cuda.device(dev):
+        if not x_q.is_contiguous() or x_q.data_ptr() % 16 != 0:
+            x_q = x_q.clone(memory_format=torch.contiguous_format)
+        if not x_sf.is_contiguous() or x_sf.data_ptr() % 4 != 0:
+            x_sf = x_sf.clone(memory_format=torch.contiguous_format)
+        if scratch is None:
+            rows = scratch_rows(tokens, topk, e)
+            h = torch.empty((rows, inter // 2), dtype=torch.uint8, device=dev)
+            hsf = torch.empty((rows * inter // SF_VEC,), dtype=torch.uint8, device=dev)
+        else:
+            h, hsf = scratch
+            if h.data_ptr() % 16 != 0:
+                raise ValueError("scratch h must be 16-byte aligned")
+            if hsf.data_ptr() % 4 != 0:
+                raise ValueError("scratch hsf must be 4-byte aligned")
+        if state is None:
+            stream_id = torch.cuda.current_stream(dev).cuda_stream
+            state_key = (dev, stream_id)
+            state = _STATES.get(state_key)
+            if state is None:
+                if torch.cuda.is_current_stream_capturing():
+                    state = new_state(dev)
+                else:
+                    state = _STATES[state_key] = new_state(dev)
+        act, lo, last = table
+        args = (
+            gmem_ptr(up_weight, cutlass.Float4E2M1FN, 32),
+            gmem_ptr(up_scales, cutlass.Float8E4M3FN, 16),
+            gmem_ptr(down_weight, cutlass.Float4E2M1FN, 32),
+            gmem_ptr(down_scales, cutlass.Float8E4M3FN, 16),
+            gmem_ptr(down_weight, cutlass.Float4E2M1FN, 32),
+            Int64(x_q.data_ptr()),
+            Int64(x_sf.data_ptr()),
+            Int64(ids.data_ptr()),
+            Int64(weights.data_ptr()),
+            Int32(tokens),
+            Int32(ep_rank * e),
+            Int64(down_inv_input_scale.data_ptr()),
+            Int64(up_alpha.data_ptr()),
+            Int64(down_alpha.data_ptr()),
+            Int64(act.data_ptr()),
+            Int32(lo),
+            Int32(last),
+            Int64(h.data_ptr()),
+            Int64(hsf.data_ptr()),
+            Int64(out.data_ptr()),
+            Int32(out.numel() // 4),
+            Int64(state.data_ptr()),
+            Int32(e),
+        )
+        config = (hidden, inter, n_max, num_stages, tile_k, topk, mask_words)
+        launch(lambda: SmallMExpertEngine(*config), (SmallMExpertEngine, e, *config), args, dev)
     return out

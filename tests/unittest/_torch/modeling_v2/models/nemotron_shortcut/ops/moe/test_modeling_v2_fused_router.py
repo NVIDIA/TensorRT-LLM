@@ -103,18 +103,24 @@ def test_selection_ties_signed_zeros_and_warp_order_bitwise():
         dtype=torch.float32,
     )
     logits[6, selected] = torch.log(probs / (1.0 - probs))
-    bias = torch.zeros(experts, device="cuda")
+    bias = torch.full((experts,), -0.0, device="cuda")
     weights, ids = select_experts(logits.unsqueeze(0).contiguous(), bias, topk, SCALE)
     ref_weights, ref_ids = routing_weights(logits, bias, topk, SCALE)
     assert torch.equal(ids, ref_ids)
     assert _same_bits(weights, ref_weights)
+    # Signed-zero row keeps -0.0 under -0.0 bias, so all +0.0 even columns win.
+    assert torch.equal(ids[3], torch.arange(0, 2 * topk, 2, device="cuda", dtype=torch.int32))
 
 
 def test_fused_router_rejects_invalid_inputs():
-    x_3d = torch.randn(2, 4, 128, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
+    row_major_router = torch.randn(128, 16, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16).t()
     b = torch.randn(16, device="cuda", dtype=torch.float32)
-    assert not supports_fused_router(x_3d, w, b, 4)
-    assert not supports_fused_router(x_3d.reshape(8, 128), w, b.cpu(), 4)
+    strided_b = torch.randn(32, device="cuda", dtype=torch.float32)[::2]
+    assert not supports_fused_router(x, row_major_router, b, 4)
+    assert not supports_fused_router(x, w, strided_b, 4)
     with validating(fused_router), pytest.raises(AssertionError):
-        fused_router(x_3d, w, b, 4, SCALE)
+        fused_router(x, row_major_router, b, 4, SCALE)
+    with validating(fused_router), pytest.raises(AssertionError):
+        fused_router(x, w, strided_b, 4, SCALE)

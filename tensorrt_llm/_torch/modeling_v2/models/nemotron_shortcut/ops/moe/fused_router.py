@@ -13,7 +13,7 @@ from ...moe import routing_weights
 
 
 class FusedRouter(OpWrapper):
-    ARCHS = frozenset(Arch)
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
             why="single-token decode GEMV path", spec=dict(rows=1, hidden=1024, experts=128, topk=6)
@@ -27,8 +27,16 @@ class FusedRouter(OpWrapper):
             spec=dict(rows=64, hidden=1024, experts=128, topk=8),
         ),
         Cell(
-            why="cuBLAS prefill path above MAX_GEMV_ROWS",
-            spec=dict(rows=200, hidden=1024, experts=128, topk=6),
+            why="ragged empty K split, non-pow2 rows, block_e=16",
+            spec=dict(rows=100, hidden=3100, experts=16, topk=16),
+        ),
+        Cell(
+            why="MAX_GEMV_ROWS boundary with 256 experts",
+            spec=dict(rows=128, hidden=512, experts=256, topk=8),
+        ),
+        Cell(
+            why="cuBLAS prefill path just above MAX_GEMV_ROWS",
+            spec=dict(rows=129, hidden=1024, experts=128, topk=6),
         ),
     )
 
