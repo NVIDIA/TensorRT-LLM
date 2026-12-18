@@ -345,6 +345,21 @@ def test_engram_decode_hash_row_map_hit_still_consumes_seed(providers):
     torch.testing.assert_close(candidate._history, reference._history, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("ring", [False, True])
+def test_engram_partial_seed_preserves_deferred_history(providers, ring: bool) -> None:
+    """Restoring a context on the current GPU keeps other requests on that GPU."""
+    candidate, reference = providers(ring=ring)
+    initial = _arguments([21, 58], [0, 0], [7, 8])
+    _assert_hashes(candidate.compute_hashes(**initial), reference.compute_hashes(**initial))
+    for provider, device in (
+        (candidate, torch.device("cuda")),
+        (reference, initial["input_ids"].device),
+    ):
+        provider.seed_context_history([7], {7: (1, [42])}, max_seq_len=64, device=device)
+    resumed = _arguments([72, 91], [1, 1], [8, 7])
+    _assert_hashes(candidate.compute_hashes(**resumed), reference.compute_hashes(**resumed))
+
+
 def test_engram_decode_hash_declines_history_on_another_device(providers):
     provider, _ = providers()
     provider.seed_context_history(
@@ -523,17 +538,17 @@ def test_engram_decode_aliases_refresh_all_dummy_capture(providers, monkeypatch)
 
 @pytest.mark.skipif(not is_blackwell_datacenter(), reason="Fused refresh on SM100/SM103")
 @pytest.mark.parametrize(
-    "tokens_per_request,real_requests,padding",
-    [(4, 9, 7), (4, 300, 20)],
-    ids=["one_launch", "scatter_then_hash"],
+    "tokens_per_request,real_requests,padding,ring",
+    [(4, 9, 7, False), (4, 300, 20, False), (4, 17, 2, True)],
+    ids=["one_launch", "scatter_then_hash", "mixed_ring"],
 )
 @pytest.mark.parametrize("use_graph", [True], ids=["graph"])
 def test_engram_decode_padded_batches_take_the_fused_path(
-    providers, monkeypatch, tokens_per_request, real_requests, padding, use_graph
+    providers, monkeypatch, tokens_per_request, real_requests, padding, ring, use_graph
 ):
     """A batch padded with a repeated dummy request takes the fused launches; every real request's
     history and hashes match the Torch path bit for bit."""
-    candidate, reference = providers(pad=-7)
+    candidate, reference = providers(pad=-7, ring=ring)
     monkeypatch.setattr(candidate, "_lookback_from_history", Mock(side_effect=AssertionError))
     scatter = Mock(wraps=engram_module.engram_history_scatter)
     refresh = Mock(wraps=engram_module.compile_engram_decode_refresh)
@@ -550,8 +565,11 @@ def test_engram_decode_padded_batches_take_the_fused_path(
     dummy_id = (1 << 64) - 1
     real_ids = list(range(1, real_requests + 1))
     request_ids = real_ids + [dummy_id] * padding
-    num_tokens = len(request_ids) * tokens_per_request
-    real_tokens = real_requests * tokens_per_request
+    lengths = [tokens_per_request] * len(request_ids)
+    if ring:
+        lengths[0] = 1  # A later draft spans the 64-row boundary.
+    num_tokens = sum(lengths)
+    real_tokens = sum(lengths[:real_requests])
     for provider in (candidate, reference):
         for request_id in real_ids:
             provider.queue_history_seed(
@@ -562,18 +580,16 @@ def test_engram_decode_padded_batches_take_the_fused_path(
         ids = [
             (37 * request + 11 * step + j) % 300
             for request in real_ids
-            for j in range(tokens_per_request)
+            for j in range(lengths[request - 1])
         ]
         positions = [
-            3 + step * tokens_per_request + j for _ in real_ids for j in range(tokens_per_request)
+            3 + step * length + j for length in lengths[:real_requests] for j in range(length)
         ]
         # Padding repeats one request at fixed positions with different tokens: colliding writes.
         ids += [11 + 17 * k + j for k in range(padding) for j in range(tokens_per_request)]
         positions += [j for _ in range(padding) for j in range(tokens_per_request)]
         kwargs = _arguments(ids, positions, request_ids, padded=num_tokens)
-        kwargs["seq_lens_host"] = torch.full(
-            (len(request_ids),), tokens_per_request, dtype=torch.int32
-        )
+        kwargs["seq_lens_host"] = torch.tensor(lengths, dtype=torch.int32, device="cpu")
         return kwargs
 
     stream = torch.cuda.Stream()
@@ -612,8 +628,11 @@ def test_engram_decode_padded_batches_take_the_fused_path(
     for actual, expected in observed:
         _assert_hashes(actual, expected)
     for request_id in real_ids:
+        actual_row = candidate._history[candidate._history_row_of[request_id]]
+        if ring:
+            actual_row = actual_row[: reference._history.shape[1]].int()
         torch.testing.assert_close(
-            candidate._history[candidate._history_row_of[request_id]],
+            actual_row,
             reference._history[reference._history_row_of[request_id]],
             atol=0,
             rtol=0,

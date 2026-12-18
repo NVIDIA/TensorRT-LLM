@@ -376,8 +376,11 @@ def _history_scatter_kernel(
     tokens = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = tokens < num_tokens
     ids = tl.load(ids_ptr + tokens, live, 0).to(tl.int64)
-    ids = tl.minimum(tl.maximum(ids, 0), lookup_size - 1)
-    compressed = tl.load(lookup_ptr + ids, live, 0)
+    if lookup_ptr is None:
+        compressed = ids
+    else:
+        ids = tl.minimum(tl.maximum(ids, 0), lookup_size - 1)
+        compressed = tl.load(lookup_ptr + ids, live, 0)
     if HAS_MASK:
         keep = tl.load(mask_ptr + tokens, live, 0) != 0
         compressed = tl.where(keep, compressed, DEAD)
@@ -402,11 +405,11 @@ def engram_history_scatter(
     position_ids: torch.Tensor,
     rows: torch.Tensor,
     token_mask: torch.Tensor | None,
-    lookup_table: torch.Tensor,
+    lookup_table: torch.Tensor | None,
     history: torch.Tensor,
     dead: int,
 ) -> None:
-    """Scatter compressed IDs into dense int32 rows or position-tagged int64 rings."""
+    """Scatter IDs into history. Omit the lookup table for already compressed IDs."""
     num_tokens = input_ids.numel()
     if num_tokens == 0:
         return
@@ -415,7 +418,7 @@ def engram_history_scatter(
         history.dtype not in (torch.int32, torch.int64)
         or (history.dtype == torch.int64 and history.shape[1].bit_count() != 1)
         or history.stride(1) != 1
-        or not lookup_table.is_contiguous()
+        or (lookup_table is not None and not lookup_table.is_contiguous())
         or any(v.numel() != num_tokens or not v.is_contiguous() for v in vectors)
     ):
         raise ValueError(
@@ -432,7 +435,7 @@ def engram_history_scatter(
         history.stride(0),
         history.shape[1],
         num_tokens,
-        lookup_table.shape[0],
+        lookup_table.shape[0] if lookup_table is not None else 0,
         DEAD=dead,
         HAS_MASK=token_mask is not None,
         BLOCK=block,

@@ -732,6 +732,10 @@ class EngramHashProvider:
                 raise ValueError("Engram history token_mask must have one entry per token")
             if any(token < 0 or token >= self._lookup_table.numel() for token in tokens):
                 raise ValueError("Engram lookback token is outside the tokenizer vocabulary")
+        # An unindexed CUDA device refers to the current GPU. Compare concrete devices
+        # so a partial context restore keeps the rows of deferred requests.
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         self._ensure_on_device(device)
         rows = dict(zip(request_ids, self._reserve_history_rows(request_ids, max_seq_len, device)))
         slots, positions, raw, text_mask = [], [], [], []
@@ -786,8 +790,18 @@ class EngramHashProvider:
             f"forward carries {num_tokens}"
         )
 
-        if self._use_ring_history:
-            # Padding positions must never evict a real cell at the end of the ring.
+        if self._use_ring_history and compressed.is_cuda:
+            # Mask negative positions on device without a variable-size index transfer.
+            engram_history_scatter(
+                compressed.contiguous(),
+                positions.contiguous(),
+                row_of_token,
+                token_mask=None,
+                lookup_table=None,
+                history=self._history,
+                dead=self._DEAD,
+            )
+        elif self._use_ring_history:
             live = (positions >= 0).nonzero(as_tuple=True)[0]
             self._scatter_history(row_of_token[live], positions[live], compressed[live])
         else:
