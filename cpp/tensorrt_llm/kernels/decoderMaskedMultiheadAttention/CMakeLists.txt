@@ -63,44 +63,87 @@ foreach(HEAD ${extra_heads})
   list(APPEND SRC_CU_EXTRA ${HEAD_SRCS})
 endforeach()
 
-if(NOT WIN32)
-  target_sources(decoder_attention_src PRIVATE ${SRC_CPP})
+target_sources(decoder_attention_src PRIVATE ${SRC_CPP})
+include(tllm_cuda_elf)
+set_property(GLOBAL PROPERTY TLLM_MMHA_BACKEND_TARGETS "")
 
-  # Split some sources to shared library for Linux
-  add_library(${DECODER_SHARED_TARGET_0} SHARED ${SRC_CU})
-  set_property(TARGET ${DECODER_SHARED_TARGET_0}
-               PROPERTY POSITION_INDEPENDENT_CODE ON)
-  set_property(TARGET ${DECODER_SHARED_TARGET_0}
-               PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-  add_library(${DECODER_SHARED_TARGET_1} SHARED ${SRC_CU_EXTRA})
-  set_property(TARGET ${DECODER_SHARED_TARGET_1}
-               PROPERTY POSITION_INDEPENDENT_CODE ON)
-  set_property(TARGET ${DECODER_SHARED_TARGET_1}
-               PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-  foreach(target ${DECODER_SHARED_TARGET_0} ${DECODER_SHARED_TARGET_1})
-    target_link_libraries(${target} PUBLIC tllm::common_environment)
-  endforeach()
-  # Export cascade workspace helpers even without MMHA references.
+function(_tllm_add_mmha_shard target)
+  add_library(${target} SHARED ${ARGN})
+  set_target_properties(
+    ${target}
+    PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 20
+               CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  target_link_libraries(${target} PRIVATE tllm::common_environment)
+  tllm_configure_cuda_elf(${target})
+  set_property(GLOBAL APPEND PROPERTY TLLM_MMHA_BACKEND_TARGETS ${target})
+endfunction()
+
+if(NOT WIN32)
+  _tllm_add_mmha_shard(decoder_attention_0 ${SRC_CU})
+  _tllm_add_mmha_shard(decoder_attention_1 ${SRC_CU_EXTRA})
+  # The workspace API is exported even when the shard has no direct cascade
+  # calls.
   target_link_libraries(
-    ${DECODER_SHARED_TARGET_0}
+    decoder_attention_0
     PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm::kernel_cascade_attention>)
+  get_property(backends GLOBAL PROPERTY TLLM_MMHA_BACKEND_TARGETS)
+  set(artifacts)
+  foreach(backend IN LISTS backends)
+    string(APPEND artifacts "$<TARGET_FILE:${backend}>\n")
+  endforeach()
+  file(
+    GENERATE
+    OUTPUT "${CMAKE_BINARY_DIR}/tllm_decoder_libraries-$<CONFIG>.txt"
+    CONTENT "${artifacts}")
 else()
-  target_sources(decoder_attention_src PRIVATE ${SRC_CPP})
   add_library(tllm_kernel_mmha_instantiations STATIC ${SRC_CU} ${SRC_CU_EXTRA})
   add_library(tllm::kernel_mmha_instantiations ALIAS
               tllm_kernel_mmha_instantiations)
   target_link_libraries(
-    tllm_kernel_mmha_instantiations PUBLIC tllm::common_environment
-                                           tllm::kernel_cascade_attention)
+    tllm_kernel_mmha_instantiations PRIVATE tllm::common_environment
+                                            tllm::kernel_cascade_attention)
   set_target_properties(
-    tllm_kernel_mmha_instantiations PROPERTIES POSITION_INDEPENDENT_CODE ON
-                                               CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    tllm_kernel_mmha_instantiations
+    PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 20
+               CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  set_property(GLOBAL PROPERTY TLLM_MMHA_BACKEND_TARGETS
+                               tllm_kernel_mmha_instantiations)
   target_link_libraries(decoder_attention_src
                         PUBLIC tllm::kernel_mmha_instantiations)
 endif()
 
-target_link_libraries(decoder_attention_src PUBLIC nvrtc_wrapper_src
-                                                   trtllm_gen_fmha_interface)
-set_property(TARGET decoder_attention_src PROPERTY POSITION_INDEPENDENT_CODE ON)
-set_property(TARGET decoder_attention_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS
-                                                   ON)
+target_link_libraries(
+  decoder_attention_src
+  PUBLIC nvrtc_wrapper_src trtllm_gen_fmha_interface
+  PRIVATE tllm::common_environment)
+set_target_properties(
+  decoder_attention_src PROPERTIES POSITION_INDEPENDENT_CODE ON
+                                   CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+
+# The launcher and cascade inherit the kernel component scope's CUDA policy.
+# Shards retain their decoder directory policy.
+function(tllm_add_attention_decode_component)
+  add_tllm_kernel_library(
+    tllm_kernel_cascade_attention SOURCES
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cascadeAttentionKernel.cu"
+    LINK_LIBRARIES tllm::common_environment)
+  set_property(TARGET tllm_kernel_cascade_attention
+               PROPERTY CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+
+  get_property(backends GLOBAL PROPERTY TLLM_MMHA_BACKEND_TARGETS)
+  if(WIN32)
+    list(APPEND TLLM_KERNEL_COMPONENT_TARGETS ${backends})
+  else()
+    # Linux shard 0 retains and exports the cascade workspace API.
+    list(REMOVE_ITEM TLLM_KERNEL_COMPONENT_TARGETS
+         tllm_kernel_cascade_attention)
+  endif()
+  add_tllm_kernel_library(
+    tllm_kernel_mmha SOURCES
+    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../decoderMaskedMultiheadAttention.cu"
+    LINK_LIBRARIES ${backends})
+  add_library(tllm::kernel_attention_decode ALIAS tllm_kernel_mmha)
+  set(TLLM_KERNEL_COMPONENT_TARGETS
+      "${TLLM_KERNEL_COMPONENT_TARGETS}"
+      PARENT_SCOPE)
+endfunction()

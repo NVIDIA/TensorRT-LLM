@@ -42,7 +42,7 @@ add_tllm_gtest(
   cascadeAttentionNumericsTest.cu
   LINK_LIBRARIES
   tllm::kernel_cascade_attention
-  tllm::kernel_mmha
+  tllm::kernel_attention_decode
   LABELS
   "unit;kernels;cascade-attention;gpu")
 add_tllm_gtest(
