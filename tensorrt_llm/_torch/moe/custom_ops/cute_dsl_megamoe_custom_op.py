@@ -224,7 +224,8 @@ _MEGAMOE_CAPTURED_SHARED_PTRS: set = set()
 
 # True once ANY MegaMoE launch was captured into a CUDA graph. Before that
 # the whole local-workspace cache is safely evictable; afterwards only
-# tuning-latched entries may go. See ``release_megamoe_profiling_scratch``.
+# tuning-latched entries may go. Reset by ``release_megamoe_caches`` when no
+# open executor remains.
 _MEGAMOE_GRAPH_CAPTURE_SEEN: bool = False
 
 
@@ -1279,6 +1280,7 @@ def _default_megamoe_tactic_for_problem(
     shape_tuned_tactic: Optional[Tuple] = None,
     genphase_shape_tactic: Optional[Tuple] = None,
 ) -> Tuple:
+    """Resolve a launch default, or the format-specific autotune seed without shape overrides."""
     if combine_format != "bf16":
         if sm_version == 107:
             return _unpack_tactic(_MEGAMOE_NONBULK_STANDALONE_TACTIC)
@@ -1305,21 +1307,53 @@ def _default_megamoe_tactic_for_problem(
     return default_megamoe_tactic(num_tokens)
 
 
+# Bulk FC2 stores from epilogue warps avoid materializing the worst-case
+# per-route FC2 output in local memory for a large prefill bucket.
+_SM107_LARGE_PREFILL_TACTIC: Tuple = (
+    [256, 256, 256],
+    [4, 1, 1],
+    [2, 1, 1],
+    ("phase_interleave", 4),
+    "atomic_counter",
+    "epi_warps",
+    True,
+    2,
+    1,
+    (1, 4),
+)
+
+
 def _default_megamoe_tactic_for_key(
     problem_key: Tuple, *, num_tokens: int, combine_dedup: bool = True
 ) -> Tuple:
     """Default tactic for ``problem_key``; ``combine_dedup=False`` returns it without the dedup rule."""
+    sm, world_size, top_k = problem_key[:3]
+    capacity = problem_key[7]
+    shape_tactic = _shape_tuned_megamoe_tactic(problem_key)
+    dedup = _sm107_default_combine_dedup(problem_key)
+    # Preserve measured shapes and both layouts throughout each dedup range.
+    # For other large buckets prefer bounded FC2 workspace over grouped dispatch.
+    # Use the shared capacity even for short TP decode launches without a bucket hint.
+    if (
+        shape_tactic is None
+        and not dedup
+        and sm == 107
+        and 8192 < capacity <= 32768
+        and world_size in (4, 8, 16)
+        and top_k in (4, 6, 8)
+    ):
+        shape_tactic = _SM107_LARGE_PREFILL_TACTIC
     tactic = _default_megamoe_tactic_for_problem(
-        sm_version=problem_key[0],
-        max_tokens_per_rank=problem_key[7],
+        sm_version=sm,
+        max_tokens_per_rank=capacity,
         num_tokens=num_tokens,
         apply_topk_in_fc1=problem_key[9],
         in_kernel_fc2_reduce=problem_key[13],
         combine_format=problem_key[14],
-        shape_tuned_tactic=_shape_tuned_megamoe_tactic(problem_key),
+        shape_tuned_tactic=shape_tactic,
         genphase_shape_tactic=_sm107_genphase_shape_tactic(problem_key),
     )
-    if combine_dedup and _sm107_default_combine_dedup(problem_key):
+    if combine_dedup and dedup:
         return _with_combine_dedup(tactic)
     return tactic
 
@@ -1902,6 +1936,8 @@ class MegaMoeKernelProperties:
     # The kernel's dispatch router can map and count an adaptive balancer's routes
     # (``megamoe_kernel_routes_adaptive``); without it the balancer's route op stages the slots.
     routes_adaptive: bool = False
+    # The actual sizing kernel, including any build fallback, for pre-launch calibration.
+    resolved_tactic: Optional[Tuple] = None
 
 
 def megamoe_activation_sf_bytes_per_row(hidden_size: int) -> int:
@@ -2925,6 +2961,38 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 world_size=self.world_size,
             )
 
+        def release(self) -> int:
+            """Drop references to the symmetric buffer, rendezvous handle, and views.
+
+            Safe to call repeatedly. Returns the buffer size in bytes that was
+            held prior to release (0 if already released).
+            """
+            buf = getattr(self, "_buf", None)
+            nbytes = int(buf.nbytes) if isinstance(buf, torch.Tensor) else 0
+            self._regions.clear()
+            self.cute_views.clear()
+            self._handle = None
+            self._buf = None
+            self.process_group = None
+            return nbytes
+
+    def _evict_stale_symm_provider(
+        cache: dict[tuple, MegaMoeSymmMemProvider],
+        cache_key: tuple,
+        cached: MegaMoeSymmMemProvider,
+    ) -> None:
+        """Drop and release a cached provider bound to a dead EP process group."""
+        del cache[cache_key]
+        dead_shared = set()
+        for regions in cached._regions.values():
+            sw = regions.shared_workspace
+            if isinstance(sw, torch.Tensor):
+                dead_shared.add(int(sw.data_ptr()))
+        if dead_shared:
+            _megamoe_prune_fenced_keys({k for k in _MEGAMOE_FENCED_KEYS if k[1] in dead_shared})
+            _MEGAMOE_CAPTURED_SHARED_PTRS.difference_update(dead_shared)
+        cached.release()
+
     def _register_megamoe_symm_buffer(buf: torch.Tensor) -> None:
         from tensorrt_llm._torch.memory.monitor import providers
 
@@ -2991,8 +3059,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
             cache_key += (int(num_experts_per_rank),)
         cached = _MEGAMOE_SYMM_PROVIDER_CACHE.get(cache_key)
         if cached is not None:
-            _register_megamoe_symm_buffer(cached._buf)
-            return cached
+            if cached.process_group is process_group:
+                _register_megamoe_symm_buffer(cached._buf)
+                return cached
+            # Stale entry from a previous EP group whose name was reused.
+            # Evict and release it before allocating a fresh provider.
+            _evict_stale_symm_provider(_MEGAMOE_SYMM_PROVIDER_CACHE, cache_key, cached)
         provider = MegaMoeSymmMemProvider(
             process_group=process_group,
             world_size=world_size,
@@ -3053,8 +3125,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
         )
         cached = _MEGAMOE_PROFILING_SCRATCH_CACHE.get(cache_key)
         if cached is not None:
-            _register_megamoe_symm_buffer(cached._buf)
-            return cached
+            if cached.process_group is process_group:
+                _register_megamoe_symm_buffer(cached._buf)
+                return cached
+            _evict_stale_symm_provider(_MEGAMOE_PROFILING_SCRATCH_CACHE, cache_key, cached)
         provider = MegaMoeSymmMemProvider(
             process_group=process_group,
             world_size=world_size,
@@ -3192,11 +3266,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # Prune fence keys pairing with the dying scratch shared buffers: a
         # future allocation on the recycled VA must re-fence (ABA).
         _dead_shared = {
-            int(_p.get_regions().shared_workspace.data_ptr())
+            int(regions.shared_workspace.data_ptr())
             for _p in _MEGAMOE_PROFILING_SCRATCH_CACHE.values()
+            for regions in _p._regions.values()
+            if isinstance(regions.shared_workspace, torch.Tensor)
         }
         if _dead_shared:
             _megamoe_prune_fenced_keys({k for k in _MEGAMOE_FENCED_KEYS if k[1] in _dead_shared})
+            _MEGAMOE_CAPTURED_SHARED_PTRS.difference_update(_dead_shared)
+        for _provider in list(_MEGAMOE_PROFILING_SCRATCH_CACHE.values()):
+            _provider.release()
         _MEGAMOE_PROFILING_SCRATCH_CACHE.clear()
         # EVICT stale local workspaces -- do not merely clear the latch: the
         # latch may hold the LAST LOSER, and a losing default's multi-GiB
@@ -3211,6 +3290,63 @@ if IS_MEGAMOE_OP_AVAILABLE:
             _MEGAMOE_TUNING_WORKSPACE_KEYS.clear()
         else:
             _evict_latched_tuning_workspaces()
+
+    def release_megamoe_caches() -> None:
+        """Drop module-cached CuteDSL MegaMoE symmetric providers and local workspaces.
+
+        Call this function at MPI worker teardown once no open executor remains.
+        Call it after CUDA graph reset and before ``destroy_process_group()``.
+        It drops cache references to symmetric providers and local workspaces,
+        and resets fence keys, captured pointers, launch epochs, and the capture
+        latch. Layer-held references finalize on the subsequent ``gc.collect()``.
+        RPC and Ray workers do not call this function today.
+        """
+        global _ACTIVE_MEGAMOE_PROFILING_SCRATCH
+        global _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY
+        global _ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE
+        global _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE
+        global _MEGAMOE_GRAPH_CAPTURE_SEEN
+
+        _ACTIVE_MEGAMOE_PROFILING_SCRATCH = None
+        _ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY = None
+        _ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE = None
+        _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE = None
+
+        released_providers = 0
+        total_symm_bytes = 0
+        for cache in (_MEGAMOE_SYMM_PROVIDER_CACHE, _MEGAMOE_PROFILING_SCRATCH_CACHE):
+            entries = list(cache.values())
+            cache.clear()
+            for provider in entries:
+                total_symm_bytes += int(provider.release())
+                released_providers += 1
+
+        released_local = len(_MEGAMOE_LOCAL_WORKSPACE_CACHE)
+        _MEGAMOE_LOCAL_WORKSPACE_CACHE.clear()
+        _MEGAMOE_TUNING_WORKSPACE_KEYS.clear()
+        _MEGAMOE_CUTE_PTR_CACHE.clear()
+        _MEGAMOE_CU_STREAMS.clear()
+        for runner in _MEGAMOE_RUNNER_CACHE.values():
+            runner._profiling_scratch = None
+            runner._profiling_scratch_factory = None
+            runner._helper_ready_flags = None
+            runner._helper_ready_generation_tensor = None
+            runner._shared_live_row_word = None
+            runner._adaptive_route = None
+        _MEGAMOE_FENCED_KEYS.clear()
+        _MEGAMOE_FENCED_KEY_WS_REFS.clear()
+        _MEGAMOE_CAPTURED_SHARED_PTRS.clear()
+        _MEGAMOE_LAUNCH_EPOCH.clear()
+        _MEGAMOE_GRAPH_CAPTURE_SEEN = False
+
+        if released_providers or released_local:
+            logger.info(
+                "[MegaMoE-CuteDSL] dropped cache references to %d symmetric provider(s) "
+                "(%.2f GiB) and %d local workspace(s) on executor teardown",
+                released_providers,
+                total_symm_bytes / (1 << 30),
+                released_local,
+            )
 
     def query_megamoe_kernel_properties(
         *,
@@ -3388,6 +3524,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             supports_direct_inputs=isinstance(probe, RubinInferenceGenphaseMegaMoE),
             masks_invalid_routes=bool(getattr(probe, "masks_invalid_combine_slots", False)),
             routes_adaptive=megamoe_kernel_routes_adaptive(probe),
+            resolved_tactic=_unpack_tactic(resolved),
         )
 
     def _megamoe_autotune_num_tokens(shapes: List[torch.Size]) -> int:
@@ -3633,9 +3770,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 in_kernel_fc2_reduce=self.in_kernel_fc2_reduce,
                 combine_format=self.combine_format,
             )
-            defaults = [default_tactic]
+            # Keep the format-specific seed as well as the runner's static choice.
+            selected = _unpack_tactic(self._default_tactic(num_tokens))
+            defaults = [default_tactic, selected]
             if self.helper_expert_count > 0 and self.sm_version in _ATOMIC_COUNTER_TWIN_SM_VERSIONS:
-                defaults.append(_atomic_counter_twin(default_tactic, self.sm_version))
+                defaults.append(_atomic_counter_twin(selected, self.sm_version))
             candidates.extend(tactic for tactic in defaults if tactic not in candidates)
             # The static defaults are recorded without helper slots, so a runner with
             # helper slots also looks its shape up under the helper-free key.
@@ -3651,14 +3790,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         default_tactic = _unpack_tactic(default_tactic)
                         if default_tactic not in candidates:
                             candidates.append(default_tactic)
-            # The provider fits a dedup default and its non-dedup base (see
-            # query_megamoe_kernel_properties); no other dedup tactic is sized for.
-            if _sm107_default_combine_dedup(self.unique_id()):
-                default_tactic = _default_megamoe_tactic_for_key(
-                    self.unique_id(), num_tokens=num_tokens
-                )
-                if default_tactic not in candidates:
-                    candidates.append(default_tactic)
             choices = _token_back_ready_granularity_choices(
                 load_balance=self.helper_expert_count > 0
             )
@@ -3956,7 +4087,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def _default_tactic(self, num_tokens: int) -> Tuple:
             """Default tactic of this runner; a subclass with its own kernels overrides it."""
-            return _default_megamoe_tactic_for_key(self._tactic_lookup_key(), num_tokens=num_tokens)
+            tactic = _default_megamoe_tactic_for_key(
+                self._tactic_lookup_key(), num_tokens=num_tokens
+            )
+            return tactic if len(tactic) == _TACTIC_LEN else _unpack_tactic(tactic)
 
         def _resolve_kernel_descriptor(
             self, tactic: Tuple, *, allow_fallback: bool

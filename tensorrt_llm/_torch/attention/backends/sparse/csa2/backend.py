@@ -162,7 +162,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         swa_cache_format = resolve_swa_cache_format(
             getattr(model_config, "extra_attrs", {}).get("kv_cache_dtype", "auto")
         )
-        if select_csa2_backend(get_sm_version(), provider_params, swa_cache_format) == "prims_ts":
+        selected_backend = select_csa2_backend(get_sm_version(), provider_params, swa_cache_format)
+        if selected_backend == "prims_ts":
             from .prims_ts import workspace_reservation_bytes
 
             heads = model_config.pretrained_config.num_attention_heads
@@ -239,6 +240,24 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 reserve += (
                     4 * max_num_tokens * (width + layout.candidate_topk_blocks + sparse_words)
                 )
+        tp = mapping.tp_size if mapping is not None and not mapping.enable_attention_dp else 1
+        heads_tp = getattr(model_config.pretrained_config, "num_attention_heads", 0) // max(tp, 1)
+        if (
+            selected_backend == "trtllm"
+            and swa_cache_format == "swa"
+            and heads_tp == 8
+            and layout.window_size == _SWA_TILE
+            and layout.index_topk == 512
+        ):
+            from .direct_decode import H8_MAX_ROWS, h8_sm103_enabled, main_rows_bytes
+
+            dev = torch.device("cuda", torch.cuda.current_device())
+            if h8_sm103_enabled(dev.index):
+                row_bytes = main_rows_bytes(8, _SWA_TILE, 512, dev)
+                direct_rows = min(H8_MAX_ROWS, max_num_tokens)
+                reserve += direct_rows * row_bytes
+                if enable_cuda_graph:
+                    reserve += direct_rows * row_bytes
         return reserve
 
     def __init__(
@@ -455,12 +474,22 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
         The single decision point, a pure function of what a captured graph fixes: generation
         tiles of forwards without context tokens (which keeps the decoder passes of context
-        workers out) with at most ``MAX_ROWS`` query rows on this rank. Every layer of such a
-        forward takes it, so a staging group never sees part of a forward staged.
+        workers out) with at most ``direct_decode_max_rows`` query rows on this rank (16 in
+        general, up to 64 for SM103 TP8 8-head geometry). Every layer of such a forward takes it,
+        so a staging group never sees part of a forward staged.
         """
         inputs = forward_args.sparse_backend_args
         state = getattr(inputs, "state", None)
         context_tokens = metadata.num_contexts if state is None else state.metadata.num_ctx_tokens
+        swa_width = _SWA_TILE
+        main_width = metadata.num_sparse_topk - _SWA_TILE
+        if isinstance(inputs, CSA2BackendForwardArgs) and inputs.swa_indices is not None:
+            swa_width = int(inputs.swa_indices.shape[1]) if inputs.swa_indices.ndim == 2 else 0
+            main_width = (
+                int(inputs.topk_indices.shape[1])
+                if inputs.topk_indices is not None and inputs.topk_indices.ndim == 2
+                else 0
+            )
         return (
             isinstance(inputs, CSA2BackendForwardArgs)
             and forward_args.attention_input_type == AttentionInputType.generation_only
@@ -471,12 +500,15 @@ class CSA2TrtllmAttention(TrtllmAttention):
             and self.direct_decode_serves(
                 metadata.num_tokens,
                 context_tokens,
-                metadata.num_sparse_topk - _SWA_TILE,
+                main_width,
                 q.device,
+                swa_width,
             )
         )
 
-    def direct_decode_serves(self, rows, context_tokens, main_width, device) -> bool:
+    def direct_decode_serves(
+        self, rows, context_tokens, main_width, device, swa_width: int = _SWA_TILE
+    ) -> bool:
         """The forward-level part of ``direct_decode_applies``: the module asks it before
         projecting, to leave the query RoPE to the launch. The launch decodes either SWA format;
         native FP8 staging takes it for legacy scaled SWA records only (payload-only FP8 uses
@@ -484,8 +516,28 @@ class CSA2TrtllmAttention(TrtllmAttention):
         For PrimTS the launch saturates the keys as its packed kernels do (``saturate``), so a
         request attends the same keys whatever its step's row count.
         """
-        from .direct_decode import MAX_ROWS, direct_decode_device_supported, direct_decode_fits
+        from . import direct_decode as dd
 
+        params = self.sparse_params
+        if params is None:
+            return False
+        lo = getattr(params, "layout", None)
+        h8 = swa_width == _SWA_TILE and (
+            lo is None
+            or (
+                getattr(lo, "window_size", None) == _SWA_TILE
+                and (not main_width or getattr(lo, "index_topk", None) == 512)
+            )
+        )
+        cap = dd.direct_decode_max_rows(
+            self.num_heads,
+            swa_width,
+            main_width,
+            device,
+            swa_scaled=self.swa_cache_format == "swa",
+            saturate=self.compute_backend == "prims_ts",
+        )
+        max_rows = cap if h8 else dd.MAX_ROWS
         return (
             (
                 (self.native_fp8 and self.swa_cache_format == "swa")
@@ -494,11 +546,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     and self.swa_cache_format in ("swa", "swa_fp8")
                 )
             )
-            and not self.sparse_params.use_packed_sparse_attention
+            and not getattr(params, "use_packed_sparse_attention", False)
             and context_tokens == 0
-            and 0 < rows <= MAX_ROWS
-            and direct_decode_fits(self.num_heads, _SWA_TILE, main_width)
-            and direct_decode_device_supported(device)
+            and 0 < rows <= max_rows
+            and dd.direct_decode_fits(self.num_heads, swa_width, main_width)
+            and dd.direct_decode_device_supported(device)
         )
 
     def direct_decode_carveout(self, main_width, device) -> int:
@@ -550,14 +602,25 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
     def _forward_gen_fmha(self, q, metadata, forward_args):
         """Stage this tile with its indices as bank rows, then attend with the ``gen_fmha`` core."""
-        from .gen_fmha import gen_sparse_attention
+        from .gen_fmha import gen_sparse_attention, validate_gen_fmha_pre_staging
 
-        if forward_args.output is None:
-            forward_args.output = torch.empty_like(q)
-        self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
         count = metadata.num_tokens
         state = getattr(forward_args.sparse_backend_args, "state", None)
         mxfp8 = None if state is None else state.output_mxfp8
+        if mxfp8 is None and forward_args.output is not None:
+            validate_gen_fmha_pre_staging(
+                q,
+                count,
+                self.num_heads,
+                forward_args.output,
+                sinks=forward_args.attention_sinks,
+                projected_quant_q=getattr(
+                    forward_args.sparse_backend_args, "projected_quant_q", None
+                ),
+            )
+        if forward_args.output is None:
+            forward_args.output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
         gen_sparse_attention(
             forward_args.quant_q_buffer.view(count, self.num_heads, _HEAD_DIM),
             metadata,
@@ -617,6 +680,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         inputs, slots_out, row_images = self._exported_slots(
             inputs, metadata, module, row_image_bytes
         )
+        out_mxfp8 = None if state is None else state.direct_h8_mxfp8
         result = direct_sparse_decode(
             query,
             inputs.swa_pool,
@@ -626,7 +690,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             forward_args.attention_sinks,
             1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
             main_mapping=inputs.main_mapping,
-            output=None if output is None else output.view_as(query),
+            output=None if output is None or out_mxfp8 is not None else output.view_as(query),
             inputs_ready=ready,
             main_ready=main_ready,
             plain_edge=plain_edge,
@@ -636,8 +700,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
             rows_out=row_images if slots_out is not None else None,
             rows_in=row_images if main_ready else None,
             saturate=self.compute_backend == "prims_ts",
+            out_mxfp8=out_mxfp8,
         )
-        return result.flatten(1)
+        return result.reshape(query.shape[0], -1)
 
     def _exported_slots(
         self, inputs, metadata, module, row_image_bytes
@@ -675,13 +740,22 @@ class CSA2TrtllmAttention(TrtllmAttention):
         exported[self.layer_idx] = slots
         if not row_image_bytes:
             return inputs, slots[start : start + count], None
-        from .direct_decode import MAX_ROWS
+        from .direct_decode import direct_decode_max_rows
 
         # One buffer serves every source, so only its latest exporter is recorded; the next source
         # stores its rows after its dependency wait, when the previous source's Reuse decodes completed.
-        total = state.swa_kv.shape[0]
+        total, w = state.swa_kv.shape[0], int(inputs.topk_indices.shape[1])
+        cap = direct_decode_max_rows(
+            self.num_heads,
+            _SWA_TILE,
+            w,
+            inputs.swa_pool.device,
+            swa_scaled=self.swa_cache_format == "swa",
+            saturate=self.compute_backend == "prims_ts",
+        )
+        floor = min(cap, max(source.max_num_tokens, total))
         row_images = source._get_csa2_buffer(
-            "direct_rows", (max(MAX_ROWS, total), row_image_bytes), torch.uint8
+            "direct_rows", (max(floor, total), row_image_bytes), torch.uint8
         )[:total]
         source.csa2_direct_rows = (self.layer_idx, row_images)
         return inputs, slots[start : start + count], row_images[start : start + count]

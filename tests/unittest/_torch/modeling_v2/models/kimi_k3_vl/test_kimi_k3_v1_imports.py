@@ -90,6 +90,7 @@ RUNTIME_INTERFACES: Dict[str, Tuple[object, str]] = {
             "KimiK3HybridCacheManager",
             "KDAReplayState",
             "KDAReplayLayerCache",
+            "KDAVerifyMode",
             "_is_disagg_context_server",
         },
         "the KV cache manager the engine resolves for K3 (README: 'the KV cache managers'), "

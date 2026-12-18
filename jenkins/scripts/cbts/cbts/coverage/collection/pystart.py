@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import json
 import os
 import secrets
 import socket
@@ -57,6 +58,7 @@ class PyStartTracker:
         *,
         repository_root: Optional[str] = None,
         include: Iterable[str] = (),
+        process_role: str = "",
     ) -> None:
         self.source_roots = tuple(os.path.realpath(p).rstrip("/") + "/" for p in source_roots if p)
         self.repository_root = os.path.realpath(repository_root) if repository_root else None
@@ -64,6 +66,7 @@ class PyStartTracker:
         self.data_dir = data_dir
         self.stage = stage
         self.tool_id = tool_id
+        self.process_role = process_role
         self._ctx: str = os.environ.get("CBTS_TEST_ID", "") or ""
         self._data: dict[str, set[tuple[str, str]]] = {}  # context -> set((filename, qualname))
         self._outcomes: dict[str, str] = {}  # context -> pytest outcome (outer pytest only)
@@ -79,11 +82,47 @@ class PyStartTracker:
     @property
     def process_uid(self) -> str:
         """Identity of this process's leaf database, stable for its lifetime."""
-        return f"{self.stage}/{self._suffix}.pid{os.getpid()}"
+        role = f"{self.process_role}/" if self.process_role else ""
+        return f"{self.stage}/{role}{self._suffix}.pid{os.getpid()}"
 
     @property
     def available(self) -> bool:
         return _MON is not None and bool(self.source_roots)
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def has_touches(self, nodeid: str) -> bool:
+        """Return whether this process entered source code for the current test."""
+        return bool(self._data.get(nodeid))
+
+    def note_rank_flush(
+        self,
+        nodeid: str,
+        token: str,
+        *,
+        expected_ranks: Optional[list[int]] = None,
+        scope: str = "",
+    ) -> None:
+        """Publish flush provenance alongside the data it acknowledges."""
+        self.note_process_diagnostic(
+            self.process_uid,
+            {
+                f"multi_node_flush:{token}": json.dumps(
+                    {
+                        "stage": self.stage,
+                        "test": nodeid.removeprefix(f"{self.stage}/"),
+                        "token": token,
+                        "touched": self.has_touches(nodeid),
+                        **(
+                            {"expected_ranks": expected_ranks} if expected_ranks is not None else {}
+                        ),
+                        **({"scope": scope} if scope else {}),
+                    }
+                )
+            },
+        )
 
     def _new_suffix(self) -> None:
         # No pid here: save() adds the live pid, so a forked child writes to a distinct file without
@@ -175,15 +214,17 @@ class PyStartTracker:
 
     def save(self) -> Optional[str]:
         # Write a compact per-process SQLite that downstream reducers can union directly.
-        snap = self._data.copy()  # atomic shallow copy; each set snapshotted below
-        outcomes = dict(self._outcomes)
-        taints = set(self._taints)
-        diagnostics = dict(self._diagnostics)
-        if not snap and not outcomes and not taints and not diagnostics:
-            return None
         # Serialize saves so the periodic-save thread and the atexit final save never race on the
         # shared temp file (a concurrent os.remove(tmp) mid-write surfaces as a sqlite disk I/O error).
         with self._save_lock:
+            # Snapshot inside the lock so an older periodic save cannot replace
+            # a newer snapshot already acknowledged to the coordinator.
+            snap = self._data.copy()
+            outcomes = dict(self._outcomes)
+            taints = set(self._taints)
+            diagnostics = {uid: dict(facts) for uid, facts in self._diagnostics.items()}
+            if not snap and not outcomes and not taints and not diagnostics:
+                return None
             os.makedirs(self.data_dir, exist_ok=True)
             path = os.path.join(
                 self.data_dir, f".cbtscov.{self.stage}.{self._suffix}.pid{os.getpid()}.sqlite"

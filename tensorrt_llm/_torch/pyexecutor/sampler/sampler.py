@@ -37,7 +37,12 @@ from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.logger import logger
 
 from ...utils import torch_multi_arange
-from ..llm_request import LlmRequest, LlmRequestState, get_draft_token_length
+from ..llm_request import (
+    LlmRequest,
+    LlmRequestState,
+    get_draft_token_length,
+    get_effective_draft_token_length,
+)
 from ..resource_manager import ResourceManager
 from ..scheduler import ScheduledRequests
 from .beam_search import (
@@ -119,13 +124,14 @@ class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTenso
     runtime_draft_len: Optional[int] = None
     nonfinite_requests: list[LlmRequest] = field(default_factory=list)
     """Requests ``update_requests`` stopped because their logits held NaN or
-    +inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
+    +inf, or (speculative decoding) their verified hidden rows held NaN or
+    +-inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
 
 
 NONFINITE_LOGITS_ERROR = (
-    "The model produced non-finite (NaN or +inf) logits for this request, or every token was "
-    "masked, so it was stopped. This usually means the request's inputs, such as "
-    "client-supplied embeddings, overflowed the model's dtype."
+    "The model produced non-finite values (NaN or inf) in this request's logits or final hidden "
+    "states, or every token was masked, so it was stopped. This usually means the request's "
+    "inputs, such as client-supplied embeddings, overflowed the model's dtype."
 )
 
 
@@ -401,6 +407,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
     # Text-watermark state; set by __init__ when the engine configures a watermark.
     _watermark: WatermarkHandler | None = None
+    # Created by _process_requests on the first biased request.
+    _embedding_bias_cache: EmbeddingBiasCache | None = None
 
     @override
     def get_cache_indirection(self) -> torch.Tensor | None:
@@ -1325,6 +1333,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
     @override
     def release_request(self, request: LlmRequest) -> None:
         self._finish_reasons_handler.release_request(request)
+        if self._embedding_bias_cache is not None:
+            self._embedding_bias_cache.release_request(request)
         # The staged batch is reused only by the same requests on a later step, which a released
         # request never joins again; dropping it keeps it from holding the request (and the
         # outputs it owns, such as generation logits) after its output was returned.
@@ -1644,11 +1654,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                     # static max for CUDA graphs, so use the pre-padding
                     # length the drafter recorded. py_rewind_len keeps the
                     # padded length (padding occupies KV cache).
-                    effective_len = req.py_draft_tokens_effective_len
-                    req.py_num_draft_tokens_verified = (
-                        min(effective_len, actual_draft_len)
-                        if effective_len is not None
-                        else actual_draft_len
+                    req.py_num_draft_tokens_verified = get_effective_draft_token_length(
+                        req, actual_draft_len
                     )
                     req.py_rewind_len = actual_draft_len - num_accepted
                 else:
@@ -2564,8 +2571,10 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         # really describe this batch: a forward that was skipped, repeated or
         # replaced (context-only steps, eager fallbacks) would
         # otherwise be sampled against another batch's destinations.
+        seq_slots_host = None
         if self._current_sample_type is not SampleType.FULL:
             staged = self._staged_batch
+            single_step_greedy = False
             if (
                 staged is not None
                 and self._in_graph_staged
@@ -2776,20 +2785,19 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         seq_slots_cuda = seq_slots_host.to(device="cuda", dtype=torch.int64, non_blocking=True)
         seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
 
-        # Handle embedding bias
-        if self._embedding_bias_cache is None:
-            # Always initializing to ensure correct KV cache sizing
-            self._embedding_bias_cache = EmbeddingBiasCache(
-                logit_dtype=logits_cuda.dtype,
-                vocab_size=logits_cuda.size(-1),
-                max_seq_slots=self.max_num_sequences,
-                device=logits_cuda.device,
+        # Handle embedding bias (instantiated lazily on the first biased request;
+        # each distinct active bias tuple allocates count * 8 bytes outside the KV budget).
+        if any(req.py_embedding_bias for req in sampling_requests):
+            if self._embedding_bias_cache is None:
+                self._embedding_bias_cache = EmbeddingBiasCache(
+                    vocab_size=logits_cuda.size(-1),
+                    device=logits_cuda.device,
+                )
+            self._embedding_bias_cache.apply_bias(
+                logits_cuda,
+                sampling_requests,
+                sampling_requests_metadata.req_num_generated_tokens,
             )
-        self._embedding_bias_cache.apply_bias(
-            logits_cuda,
-            sampling_requests,
-            sampling_requests_metadata.req_num_steps,
-        )
 
         # Apply repetition/presence/frequency penalties in place, before the greedy fast
         # path, so both greedy and grouped-sampling logits are penalized. With beam search

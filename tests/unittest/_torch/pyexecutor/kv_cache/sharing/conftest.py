@@ -942,6 +942,21 @@ def pytest_runtest_makereport(
     return report
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_imported_gc_objects() -> Iterator[None]:
+    """Exclude pre-test imported module graphs from per-test cyclic GC scans.
+
+    Every object created during a test remains tracked and collected by
+    ``gc.collect()``; unfreezing on module exit restores the process GC state.
+    """
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
 @pytest.fixture(autouse=True)
 def _let_go_of_what_the_test_kept(request: pytest.FixtureRequest) -> Iterator[None]:
     yield from _release_retained(request.node.stash)

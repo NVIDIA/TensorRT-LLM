@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """MegaMoE CuteDSL NVFP4 launch of the K3.1 Rubin targets: bucket buffers, staging, launch.
 
-A copy of the engine backend's launch path (``TrtllmCutedslMegaMoeNvfp4Impl`` in
-``moe/fused_moe/mega_moe/mega_moe_cute_dsl.py``: the bucket ladder, the build-time symmetric
-buffers, ``_acquire_buffers``, ``_stage_inputs``, ``_launch_megamoe_kernel``, ``_prime_ladder`` and
-``_run_moe``), with nothing kept per call and nothing read from the environment:
+Stateless counterpart to the engine backend's launch path (``TrtllmCutedslMegaMoeNvfp4Impl`` in
+``moe/fused_moe/mega_moe/mega_moe_cute_dsl.py``: the bucket ladder, build-time symmetric buffers,
+staging, kernel launch, and ``_prime``), with nothing kept per call and nothing read from the
+environment:
 
 * :func:`build_workspace` allocates every bucket's buffers once (collective, in ladder order) and
   every call takes them as an argument;
@@ -42,7 +42,7 @@ SM107_RUNGS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
 #: The SM107 kernel's expert-id dtype.
 TOPK_DTYPE = torch.int32
 
-# Buckets already primed in this process, by the workspace's first symmetric buffer.
+# Workspace variant sets already primed in this process (see ``_prime``).
 _PRIMED: set = set()
 
 
@@ -64,6 +64,7 @@ class MegaMoeBucket(NamedTuple):
     # (``masks_invalid_routes``).
     routes_adaptive: bool = False
     masks_invalid_routes: bool = False
+    resolved_tactic: tuple | None = None
 
 
 class MegaMoeWorkspace(NamedTuple):
@@ -241,6 +242,7 @@ def build_workspace(
                 precomputed_tactic,
                 bool(properties.routes_adaptive),
                 bool(properties.masks_invalid_routes),
+                properties.resolved_tactic,
             )
         else:
             regions = get_megamoe_symm_provider(
@@ -268,6 +270,7 @@ def build_workspace(
                 precomputed_tactic,
                 bool(properties.routes_adaptive),
                 bool(properties.masks_invalid_routes),
+                properties.resolved_tactic,
             )
         buckets.append(bucket)
     if ep_rank == 0:
@@ -373,48 +376,94 @@ def _launch(
     return bucket.combine_output[:num_tokens].squeeze(1)
 
 
+def _prime_adaptive_kwargs(
+    ws: MegaMoeWorkspace, device: torch.device, adaptive_kwargs: Optional[dict]
+) -> dict:
+    if adaptive_kwargs:
+        return dict(
+            adaptive_kwargs, adaptive_route_stats_tokens=0, adaptive_route_stats_first=False
+        )
+    experts = int(ws.adaptive_route_experts)
+    slots = int(ws.ep_size * ws.num_local_experts)
+    return dict(
+        adaptive_route_experts=experts,
+        adaptive_route_tables=torch.zeros(2 * (experts + slots), dtype=torch.int32, device=device),
+        adaptive_route_stats=torch.zeros(experts, dtype=torch.float32, device=device),
+        adaptive_route_forwards=torch.zeros(1, dtype=torch.int64, device=device),
+        adaptive_route_stats_enabled=torch.zeros(1, dtype=torch.int32, device=device),
+        adaptive_route_live_word=torch.zeros(1, dtype=torch.int32, device=device),
+        adaptive_route_stats_tokens=0,
+        adaptive_route_stats_first=False,
+    )
+
+
 def _prime(
     ws: MegaMoeWorkspace,
     live: MegaMoeBucket,
     experts: tuple,
     adaptive_kwargs: Optional[dict] = None,
 ) -> None:
-    """Warm-up: launch every other bucket once with no rows, so no bucket compiles in serving.
+    """Warm-up: launch the reachable bucket variants with no rows (and precompile the routing
+    variants), so serving compiles nothing.
 
-    Runs in the first tuning pass, once per process and workspace (the bucket that pass runs live
-    is left out); the buckets and their order are the same on every rank. With ``adaptive_kwargs`` the
-    buckets whose router maps adaptive routes prime that kernel variant (no rows, nothing counted), the
-    one their serving launches take.
+    Runs in the first tuning pass, once per process and workspace variant set; the buckets and
+    variants run in the same order on every rank. Under adaptive EPLB pure-decode launches map
+    slots in the routing kernel and launch MegaMoE without ``adaptive_route_*``, while mixed and
+    staged steps launch the router-mapped MegaMoE variant: every ``routes_adaptive`` bucket builds
+    both MegaMoE variants (derived from ``ws``, leaving ``live``'s staged buffers intact).
     """
-    key = (int(ws.buckets[0].shared_workspace.data_ptr()), int(ws.adaptive_route_experts))
+    has_adaptive = int(ws.adaptive_route_experts) > 0
+    num_slots = int(ws.ep_size * ws.num_local_experts) if has_adaptive else 0
+    primed_adaptive = tuple(
+        bucket.max_tokens for bucket in ws.buckets if has_adaptive and bucket.routes_adaptive
+    )
+    key = (
+        int(ws.buckets[0].shared_workspace.data_ptr()),
+        tuple(bucket.max_tokens for bucket in ws.buckets),
+        int(ws.adaptive_route_experts),
+        num_slots,
+        primed_adaptive,
+    )
     if key in _PRIMED:
         return
     t0 = time.perf_counter()
+    device = ws.buckets[0].combine_output.device
+    if has_adaptive and device.type == "cuda":
+        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if IS_CUTLASS_DSL_AVAILABLE:
+            from ....kernels.moe.rubin_route_tail import precompile_k3_route_slot_map
+
+            precompile_k3_route_slot_map(num_slots)
+    route_kwargs = _prime_adaptive_kwargs(ws, device, adaptive_kwargs) if primed_adaptive else None
+    launched = 0
     for bucket in ws.buckets:
-        if bucket.max_tokens == live.max_tokens:
+        if not has_adaptive and bucket.max_tokens == live.max_tokens:
             continue
-        stage(bucket, None, None, None, None, 0, ws.top_k, False)
-        primed = None
-        if adaptive_kwargs and bucket.routes_adaptive:
-            primed = dict(
-                adaptive_kwargs, adaptive_route_stats_tokens=0, adaptive_route_stats_first=False
+        if bucket.max_tokens == live.max_tokens:
+            empty_ids = torch.full_like(bucket.topk_idx, -1)
+        else:
+            stage(bucket, None, None, None, None, 0, ws.top_k, False)
+            empty_ids = bucket.topk_idx
+        variants = (None, route_kwargs) if route_kwargs and bucket.routes_adaptive else (None,)
+        for variant in variants:
+            _launch(
+                ws,
+                bucket,
+                bucket.activation,
+                bucket.activation_sf,
+                empty_ids,
+                bucket.topk_weights[:, : ws.top_k],
+                experts,
+                0,
+                variant,
             )
-        _launch(
-            ws,
-            bucket,
-            bucket.activation,
-            bucket.activation_sf,
-            bucket.topk_idx,
-            bucket.topk_weights[:, : ws.top_k],
-            experts,
-            0,
-            primed,
-        )
+            launched += 1
+    if route_kwargs is not None and not adaptive_kwargs and device.type == "cuda":
+        torch.cuda.synchronize(device)
     _PRIMED.add(key)
     if ws.ep_rank == 0:
-        logger.info(
-            f"MegaMoE primed {len(ws.buckets) - 1} buckets in {time.perf_counter() - t0:.1f}s"
-        )
+        logger.info(f"MegaMoE primed {launched} bucket variants in {time.perf_counter() - t0:.1f}s")
 
 
 def bucket_for(ws: MegaMoeWorkspace, chunk_max_tokens: int, num_tokens: int) -> MegaMoeBucket:

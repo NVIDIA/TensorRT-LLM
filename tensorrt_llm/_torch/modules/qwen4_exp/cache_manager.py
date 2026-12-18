@@ -28,16 +28,14 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.params import QSASparsePa
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNIntermediateState,
-    GDNMtpReplayState,
+    GDNReplayManagerMixin,
     GDNReplayState,
-    ReplayStateUpdateMetadata,
+    _scan_gdn_mtp_layers,
     create_gdn_state,
     estimate_gdn_replay_bytes_per_slot,
     uses_gdn_fused_verify,
-    uses_gdn_mtp_replay,
     validate_gdn_layout,
 )
-from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import (
     InforwardSnapshotHost,
@@ -204,7 +202,9 @@ def _qwen4_exp_ple_state_bytes_per_rank(
     return local_ple_layers * ple_bytes_per_layer
 
 
-class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2):
+class Qwen4ExpHybridCacheManager(
+    GDNReplayManagerMixin, InforwardSnapshotHost, MambaHybridCacheManagerV2
+):
     """Hybrid GDN/KV manager with lifecycle-coupled sparse side buffers.
 
     QSA adds a per-layer index-K cache and request-wide position coordinates.
@@ -221,17 +221,10 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     # Its QSA side buffers and get_buffers override do not support mixed-precision KV.
     _supports_mixed_precision_kv = False
     mamba_metadata_cls = GDNMambaMetadata
-    _replay_region: GDNReplayRegion | None = None
     _context_only = False
     # A model that implements the in-forward snapshot split opts in per instance
     # (inforward_snapshot_min_main).
     _supports_inforward_snapshot = False
-    # Whether the model's GDN layers verify drafts with the fused kernels, which
-    # commit in-layer at every batch size.
-    gdn_fused_verify = False
-    # Whether the model's GDN layers can verify drafts with the GDN MTP replay
-    # kernels (modules/mamba/gdn_mixer.py) instead of the cached replay.
-    gdn_mtp_replay = False
 
     # The parent opts in because its draft pool is attention-only. QSA's is
     # not: each draft layer adds a Role.INDEX_KEY buffer and a
@@ -284,8 +277,11 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        has_gdn_layer, layer_unsupported_reason = _scan_gdn_mtp_layers(model)
         if gdn_mtp_replay is None:
-            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+            gdn_mtp_replay = has_gdn_layer and layer_unsupported_reason is None
+        self._gdn_mtp_layer_unsupported_reason = layer_unsupported_reason
+        self._gdn_stacked_pools_cache = None
         if model_config is not None:
             if pretrained_config is None:
                 pretrained_config = model_config.pretrained_config
@@ -711,7 +707,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if self._qsa_enabled and self.dtype == DataType.NVFP4:
             for layer_id in self.pp_layers:
                 local_idx = self.layer_offsets[layer_id]
-                if self._is_local_mamba_layer(local_idx):
+                if self.is_local_recurrent_layer(local_idx):
                     continue
                 data_scale = self.impl.get_page_index_scale(local_idx, Role.KEY)
                 scale_scale = self.impl.get_page_index_scale(local_idx, Role.KEY_BLOCK_SCALE)
@@ -943,20 +939,6 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         )
         return state
 
-    def get_replay_dummy_request_mask(self) -> torch.Tensor | None:
-        """The batch-ordered dummy-request mask of the last state-index setup.
-
-        The GDN MTP replay skips dummy rows; the buffer address stays fixed.
-        """
-        return self._dummy_request_mask
-
-    def gdn_replay_partitioned(self, num_decodes: int) -> bool:
-        """Whether a GDN decode batch of num_decodes requests takes the
-        partitioned cached replay and one all-layer checkpoint commit; other
-        batches commit inside each layer, as the fused target verify of the
-        model's GDN layers (gdn_fused_verify) does at every batch size."""
-        return not self.gdn_fused_verify and num_decodes >= CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
-
     @override
     def _region_providers(self) -> Sequence[RegionProvider]:
         providers = super()._region_providers()
@@ -1007,7 +989,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             return 0
         return GDNReplayRegion.estimate_fixed_bytes(
             estimate_gdn_replay_bytes_per_slot(
-                model_config, mapping, flashinfer_ring=False, **kwargs
+                model_config, mapping, shares_state_slot=False, **kwargs
             ),
             mapping,
             max_batch_size,
@@ -1036,34 +1018,9 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         super().prepare_resources(scheduled_batch)
         self._plan_inforward_snapshots(scheduled_batch)
 
-    @property
-    def replay_layer_group_id(self) -> int | None:
-        """Layer group of the replay history's own slots; None when it shares the state slots."""
-        region = self._replay_region
-        return region.group_id if region is not None else None
-
-    @property
-    def cuda_replay_state_indices(self) -> torch.Tensor:
-        region = self._replay_region
-        return (
-            region.cuda_indices(self.cuda_state_indices)
-            if region is not None
-            else self.cuda_state_indices
-        )
-
-    def get_replay_state_indices(
-        self, request_ids: list[int] | None = None
-    ) -> torch.Tensor | list[int]:
-        """Replay slots like get_state_indices(), without touching the dummy mask."""
-        if request_ids is None:
-            return self.cuda_replay_state_indices
-        region = self._replay_region
-        if region is None or region.group_id is None:
-            return [self._request_id_to_state_index[rid] for rid in request_ids]
-        return region.request_indices(request_ids)
-
     @override
     def _restore_memory_bindings(self) -> None:
+        self._gdn_stacked_pools_cache = None
         super()._restore_memory_bindings()
         if self._replay_region is not None and self.local_num_mamba_layers:
             self._replay_region.restore_indices(self.kv_cache_map)
@@ -1148,9 +1105,9 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     @classmethod
     @override
     def _extra_state_bytes_per_rank(cls, model_config, mapping, **kwargs) -> int:
-        # FlashInfer rings share every recurrent-state slot.
+        # Replay variants that share every recurrent-state slot (FlashInfer rings).
         ring_bytes = estimate_gdn_replay_bytes_per_slot(
-            model_config, mapping, flashinfer_ring=True, **kwargs
+            model_config, mapping, shares_state_slot=True, **kwargs
         )
         if kwargs.get("is_draft", False):
             return ring_bytes
@@ -1171,6 +1128,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
 
     @override
     def shutdown(self) -> None:
+        self._gdn_stacked_pools_cache = None
         if self._replay_region is not None:
             self._replay_region.shutdown()
         self._ple_conv_states.clear()
@@ -1180,28 +1138,6 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         self._inforward_snapshots.shutdown()
         self._inforward_stage_ple = {}
         super().shutdown()
-
-    def get_replay_state_update_metadata(self) -> ReplayStateUpdateMetadata | None:
-        state = self._speculative_state
-        return state.get_replay_metadata() if isinstance(state, GDNReplayState) else None
-
-    @property
-    def use_gdn_flashinfer_ring_replay(self) -> bool:
-        state = self._speculative_state
-        return isinstance(state, GDNReplayState) and state.use_flashinfer_ring
-
-    @property
-    def use_gdn_cached_replay_all_layer_commit(self) -> bool:
-        state = self._speculative_state
-        return (
-            isinstance(state, GDNReplayState)
-            and not isinstance(state, GDNMtpReplayState)
-            and state.has_bound_states
-        )
-
-    @property
-    def use_gdn_mtp_replay(self) -> bool:
-        return isinstance(self._speculative_state, GDNMtpReplayState)
 
 
 def get_qwen4_exp_ple_cache_params(config, *, total_layers: int, is_draft: bool):

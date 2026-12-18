@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import unittest
+import weakref
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, Mock, patch
@@ -392,6 +393,154 @@ class CaptureStateTestCase(unittest.TestCase):
         self.assertEqual(attn_metadata.on_update_kv_lens.call_count, 2)
 
 
+@pytest.mark.parametrize("fusion_enabled", [False, True])
+@pytest.mark.parametrize("prioritize,decode_priority", [(False, 0), (True, 0), (True, -1)])
+@pytest.mark.parametrize(
+    "warmup_only,fail_warmup,skip_after_warmup",
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+    ],
+)
+def test_capture_warms_stream_local_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    fusion_enabled: bool,
+    prioritize: bool,
+    decode_priority: int,
+    warmup_only: bool,
+    fail_warmup: bool,
+    skip_after_warmup: bool,
+) -> None:
+    caller, capture = Mock(name="caller_stream"), Mock(name="capture_stream")
+    implicit_capture = Mock(name="pytorch_capture_stream")
+    current = caller
+    capturing = False
+    warmed = set()
+    calls = []
+    events = []
+    capture_stream_args = []
+    caller.wait_stream.side_effect = lambda stream: events.append(("wait", caller, stream))
+    capture.wait_stream.side_effect = lambda stream: events.append(("wait", capture, stream))
+
+    @contextlib.contextmanager
+    def use_stream(stream):
+        nonlocal current
+        previous = current
+        current = stream
+        try:
+            yield
+        finally:
+            current = previous
+
+    @contextlib.contextmanager
+    def capture_graph(graph, pool, *, stream):
+        nonlocal capturing
+        capture_stream_args.append(stream)
+        with use_stream(implicit_capture if stream is None else stream):
+            capturing = True
+            try:
+                yield
+            finally:
+                capturing = False
+
+    def forward(inputs):
+        calls.append((current, capturing))
+        events.append(("forward", current, capturing))
+        if capturing and fusion_enabled:
+            assert current in warmed, "stream-local allocation attempted during capture"
+        elif not capturing:
+            warmed.add(current)
+            if fail_warmup:
+                events.append(("failure", current))
+                raise ValueError("warmup failed after submitting work")
+        return inputs["input_ids"] + 1
+
+    stream_factory = Mock(return_value=capture)
+    monkeypatch.setattr(torch.cuda, "Stream", stream_factory)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    monkeypatch.setattr(torch.cuda, "stream", use_stream)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", MagicMock())
+    monkeypatch.setattr(
+        cuda_graph_runner_module, "decode_stream_priority", lambda _: decode_priority
+    )
+    monkeypatch.setattr(cuda_graph_runner_module, "nccl_window_graph_capture", capture_graph)
+    monkeypatch.setattr(cuda_graph_runner_module, "make_weak_ref", lambda output: output)
+    monkeypatch.setattr(cuda_graph_runner_module, "_STRICT_BUFFER_CHECK", False)
+    monkeypatch.setattr(
+        cuda_graph_runner_module,
+        "discard_nccl_window_tensor_outputs",
+        lambda _: contextlib.nullcontext(),
+    )
+    if fusion_enabled:
+        monkeypatch.setenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "1")
+    else:
+        monkeypatch.delenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", raising=False)
+    runner = _empty_runner()
+    runner.memory_pool = (1, 2)
+    runner.config = SimpleNamespace(
+        use_mrope=False, prioritize_decode_graphs=prioritize, max_num_tokens=1
+    )
+    runner._capture_stream = None
+    runner.max_beam_width = 1
+    runner.is_warmup_only = warmup_only
+    runner.sparse_config = None
+    runner._pre_replay_hooks = [object()]
+    runner.shared_static_tensors = {
+        "input_ids": torch.tensor([1]),
+        "position_ids": torch.tensor([[0]]),
+    }
+    key = KeyType(batch_size=1, draft_len=0)
+    if fail_warmup:
+        with pytest.raises(ValueError, match="warmup failed after submitting work"):
+            runner.capture(key, forward, {"attn_metadata": object()})
+    else:
+        result = runner.capture(key, forward, {"attn_metadata": object()})
+        assert result.tolist() == [2]
+    expected_stream = capture if fusion_enabled else caller
+    explicit_capture = fusion_enabled or (prioritize and decode_priority != 0)
+    expected_capture_stream = capture if explicit_capture else implicit_capture
+    warmup_steps = 1 if fail_warmup else runner.WARMUP_STEPS
+    captured_calls = [] if warmup_only or fail_warmup else [(expected_capture_stream, True)]
+    assert calls == [(expected_stream, False)] * warmup_steps + captured_calls
+    assert events == (
+        ([("wait", expected_stream, caller)] if fusion_enabled else [])
+        + [("forward", expected_stream, False)] * warmup_steps
+        + ([("failure", expected_stream)] if fail_warmup else [])
+        + ([("wait", caller, expected_stream)] if fusion_enabled else [])
+        + [("forward", stream, capturing) for stream, capturing in captured_calls]
+    )
+    assert capture_stream_args == (
+        [capture if explicit_capture else None] if captured_calls else []
+    )
+    assert current is caller
+    if skip_after_warmup:
+        calls.clear()
+        events.clear()
+        runner.is_warmup_only = False
+        runner.skip_capture_warmup = True
+        result = runner.capture(key, forward, {"attn_metadata": object()})
+        assert result.tolist() == [2]
+        assert calls == [(expected_capture_stream, True)]
+        assert events == (
+            ([("wait", capture, caller), ("wait", caller, capture)] if fusion_enabled else [])
+            + [("forward", expected_capture_stream, True)]
+        )
+        assert capture_stream_args == [capture if explicit_capture else None]
+        assert current is caller
+    created_stream = fusion_enabled or (
+        explicit_capture and not fail_warmup and (not warmup_only or skip_after_warmup)
+    )
+    if created_stream:
+        stream_factory.assert_called_once_with(priority=decode_priority if prioritize else 0)
+        assert runner._get_capture_stream() is capture
+        stream_factory.assert_called_once()
+    else:
+        stream_factory.assert_not_called()
+
+
 def test_encoder_capture_discards_warmup_and_capture_outputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -726,6 +875,271 @@ def test_private_metadata_buffers_give_each_runner_its_own_pool() -> None:
     assert first.cuda_graph_meta_buffers is not second.cuda_graph_meta_buffers
 
 
+def test_buffers_hardening_shared_pool_device_and_oom_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    orig_empty = torch.empty
+
+    def _cpu_empty(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        return orig_empty(shape, dtype=dtype)
+
+    use_pool_calls: list[object] = []
+    active_pool: list[object] = []
+
+    @contextlib.contextmanager
+    def _track_use_mem_pool(pool: object):
+        use_pool_calls.append(pool)
+        active_pool.append(pool)
+        try:
+            yield
+        finally:
+            active_pool.pop()
+
+    monkeypatch.setattr(torch.cuda.memory, "use_mem_pool", _track_use_mem_pool)
+    monkeypatch.setattr(mbu, "_current_cuda_device_index", lambda: -1)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+
+    # 1. None or tuple graph-pool handles must not enter torch.cuda.memory.use_mem_pool;
+    #    a valid MemPool enters use_mem_pool, falls back once on pool OOM, and propagates non-OOM.
+    class _FakeMemPool:
+        pass
+
+    monkeypatch.setattr(torch.cuda, "MemPool", _FakeMemPool)
+    fake_pool = _FakeMemPool()
+    bufs = Buffers()
+    with mbu.with_shared_pool(None):
+        assert bufs.get_buffer([4], torch.int32, "a_none", reserve_buffer=False).shape == (4,)
+    with mbu.with_shared_pool((0, 1)):
+        view = bufs.get_buffer([4], torch.int32, "a_tuple", reserve_buffer=False)
+    assert view.shape == (4,)
+    assert use_pool_calls == []
+
+    seen_pools: list[object] = []
+
+    def _record_pool_empty(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        seen_pools.append(active_pool[-1] if active_pool else None)
+        return orig_empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "empty", _record_pool_empty)
+    with mbu.with_shared_pool(fake_pool):
+        assert bufs.get_buffer([4], torch.int32, "a_mempool", reserve_buffer=False).shape == (4,)
+        with mbu.with_shared_pool(None):
+            assert bufs.get_buffer([4], torch.int32, "a_override", reserve_buffer=False).shape == (
+                4,
+            )
+        assert mbu.get_shared_pool() is fake_pool
+    assert mbu.get_shared_pool() is None
+    assert use_pool_calls == [fake_pool]
+    assert seen_pools == [fake_pool, None]
+
+    # Pool OOM retries once outside use_mem_pool.
+    pool_oom_pools: list[object] = []
+
+    def _pool_oom_then_default(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        current = active_pool[-1] if active_pool else None
+        pool_oom_pools.append(current)
+        if current is fake_pool:
+            raise torch.OutOfMemoryError("pool OOM")
+        return orig_empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "empty", _pool_oom_then_default)
+    with mbu.with_shared_pool(fake_pool):
+        assert bufs.get_buffer([4], torch.int32, "a_pool_oom", reserve_buffer=False).shape == (4,)
+    assert pool_oom_pools == [fake_pool, None]
+
+    # Non-OOM errors inside use_mem_pool propagate without retrying outside the pool.
+    non_oom_calls: list[object] = []
+
+    def _pool_runtime_error(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        non_oom_calls.append(active_pool[-1] if active_pool else None)
+        raise RuntimeError("non-oom pool failure")
+
+    monkeypatch.setattr(torch, "empty", _pool_runtime_error)
+    with mbu.with_shared_pool(fake_pool):
+        with pytest.raises(RuntimeError, match="non-oom pool failure"):
+            bufs.get_buffer([4], torch.int32, "a_pool_err", reserve_buffer=False)
+    assert non_oom_calls == [fake_pool]
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+
+    # 2. Blocks on another device are neither reused nor evicted for this device.
+    other_dev_tensor = SimpleNamespace(numel=lambda: 64, get_device=lambda: 1)
+    bufs.buffers["dev_buf"] = [BufferBlock(buffer=other_dev_tensor, is_reserved=False)]
+    view_dev = bufs.get_buffer([4], torch.int32, "dev_buf", reserve_buffer=False)
+    assert view_dev.numel() == 4
+    assert any(b.buffer is other_dev_tensor for b in bufs.buffers["dev_buf"])
+
+    # 3. OOM on allocation evicts unreserved blocks from OTHER buffer names, preserves
+    #    reserved and foreign-device blocks, and retries once without empty_cache().
+    bufs.buffers["idle_other"] = [
+        BufferBlock(buffer=orig_empty((32,), dtype=torch.uint8), is_reserved=False)
+    ]
+    reserved_other = orig_empty((32,), dtype=torch.uint8)
+    bufs.buffers["reserved_other"] = [BufferBlock(buffer=reserved_other, is_reserved=True)]
+    empty_cache_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+
+    attempts = {"count": 0}
+
+    def _oom_once(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise torch.OutOfMemoryError("simulated OOM")
+        return orig_empty(shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "empty", _oom_once)
+    recovered = bufs.get_buffer([8], torch.int32, "new_buf", reserve_buffer=False)
+    assert recovered.shape == (8,)
+    assert attempts["count"] == 2
+    assert empty_cache_calls == []
+    assert "idle_other" not in bufs.buffers
+    assert bufs.buffers["reserved_other"][0].buffer is reserved_other
+    assert any(b.buffer is other_dev_tensor for b in bufs.buffers["dev_buf"])
+
+    # 4. When only reserved or other-device blocks remain, OOM propagates without retry.
+    bufs.buffers["new_buf"][0].is_reserved = True
+    oom_calls = {"count": 0}
+
+    def _always_oom(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        oom_calls["count"] += 1
+        raise torch.OutOfMemoryError("unrecoverable OOM")
+
+    monkeypatch.setattr(torch, "empty", _always_oom)
+    with pytest.raises(torch.OutOfMemoryError, match="unrecoverable OOM"):
+        bufs.get_buffer([4], torch.int32, "no_evict_buf", reserve_buffer=False)
+    assert oom_calls["count"] == 1
+    assert empty_cache_calls == []
+
+    # 5. During stream capture, same-name and cross-name eviction are both skipped
+    #    (even when an unreserved same-name block is >= 1 GiB) so empty_cache() cannot run.
+    bufs.buffers["idle_capture"] = [
+        BufferBlock(buffer=orig_empty((16,), dtype=torch.uint8), is_reserved=False)
+    ]
+    large_same_name = SimpleNamespace(numel=lambda: 1024 * 1024 * 1024, get_device=lambda: -1)
+    bufs.buffers["capture_buf"] = [BufferBlock(buffer=large_same_name, is_reserved=False)]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(torch.OutOfMemoryError, match="unrecoverable OOM"):
+        bufs.get_buffer([1024 * 1024 * 1024 + 16], torch.uint8, "capture_buf", reserve_buffer=True)
+    assert empty_cache_calls == []
+    assert "idle_capture" in bufs.buffers
+    assert any(b.buffer is large_same_name for b in bufs.buffers["capture_buf"])
+
+    # 6. Top-k single-pass multi-CTA runners re-zero replacement row_states storage after
+    #    eviction instead of relying on a process-wide boolean flag.
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
+
+    if hasattr(cute_dsl_custom_ops, "CuteDSLTopKDecodeSinglePassMultiCTARunner"):
+        for runner_cls in (
+            cute_dsl_custom_ops.CuteDSLTopKDecodeSinglePassMultiCTARunner,
+            cute_dsl_custom_ops.CuteDSLTopKDecodeSinglePassMultiCTAClusterRunner,
+        ):
+            runner_bufs = Buffers()
+            seen_states: list[torch.Tensor] = []
+
+            def _fake_kernel(
+                _input_values,
+                row_states,
+                _seq_lens,
+                _output_indices,
+                _output_values,
+                *,
+                _seen: list[torch.Tensor] = seen_states,
+            ) -> None:
+                _seen.append(row_states.clone())
+                # Simulate an uninitialized / dirty storage state only cleared by zero_().
+                row_states.fill_(0)
+
+            def _dirty_empty(
+                shape: tuple[int, ...],
+                *,
+                device: torch.device | str | None = None,
+                dtype: torch.dtype = torch.uint8,
+            ) -> torch.Tensor:
+                return torch.full(shape, 0xFF, dtype=dtype)
+
+            monkeypatch.setattr(runner_cls, "buffers", runner_bufs)
+            monkeypatch.setattr(runner_cls, "_initialized_row_states_storages", weakref.WeakSet())
+            monkeypatch.setattr(cute_dsl_custom_ops, "_get_num_sms", lambda: 2)
+            monkeypatch.setattr(cute_dsl_custom_ops, "_query_max_cluster_size", lambda: 8)
+            monkeypatch.setattr(
+                runner_cls, "_get_chunk_config", classmethod(lambda cls, *a, **k: (16, 1, 1))
+            )
+            monkeypatch.setattr(
+                runner_cls, "_compute_max_chunk", classmethod(lambda cls, *a, **k: (16, 1))
+            )
+            monkeypatch.setattr(runner_cls, "_compile", classmethod(lambda cls, *a, **k: None))
+            key = (
+                cute_dsl_custom_ops._TORCH_TO_CUTLASS_DTYPE[torch.float32],
+                16,
+                4,
+                1,
+                256,
+                1,
+                2,
+                False,
+            )
+            monkeypatch.setitem(runner_cls.kernel_cache, key, _fake_kernel)
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+            monkeypatch.setattr(torch, "empty", _dirty_empty)
+
+            inp = torch.zeros((2, 16), dtype=torch.float32)
+            seq_lens = torch.tensor([16, 16], dtype=torch.int32)
+            # Capture-time zero_() must not mark the storage initialized before an eager launch.
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            runner_cls.forward(inp, seq_lens, top_k=4, next_n=1)
+            assert len(seen_states) == 1
+            assert torch.all(seen_states[0] == 0)
+            assert len(runner_cls._initialized_row_states_storages) == 0
+
+            # Eager call on the same unexecuted storage re-zeros it and marks it initialized.
+            for blk in runner_bufs.buffers[runner_cls._row_states_buffer_name]:
+                blk.buffer.fill_(0xFF)
+                blk.is_reserved = False
+            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+            runner_cls.forward(inp, seq_lens, top_k=4, next_n=1)
+            assert len(seen_states) == 2
+            assert torch.all(seen_states[1] == 0)
+            assert len(runner_cls._initialized_row_states_storages) == 1
+
+            # Evict the unreserved row_states block; replacement storage arrives filled with -1.
+            runner_bufs._evict_unreserved()
+            runner_cls.forward(inp, seq_lens, top_k=4, next_n=1)
+            assert len(seen_states) == 3
+            assert torch.all(seen_states[2] == 0)
+
+
 def _generation_batch(*num_tokens: int) -> ScheduledRequests:
     batch = ScheduledRequests()
     batch.generation_requests = [
@@ -904,6 +1318,66 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     runner.clear()
     assert reference() is None
     assert not runner.forward_scratch_buffers.buffers
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("runner_kind", ["decoder", "encoder"])
+def test_runner_clear_skips_release_lock_when_finalizing(
+    runner_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    lock_events: list[str] = []
+    guard_held_during_clear: list[bool] = []
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self.held = False
+
+        def __enter__(self) -> None:
+            self.held = True
+            lock_events.append("enter")
+
+        def __exit__(self, *args: object) -> None:
+            self.held = False
+            lock_events.append("exit")
+
+    class _ObservedDict(dict):
+        def clear(self) -> None:
+            guard_held_during_clear.append(tracker.held)
+            super().clear()
+
+    if runner_kind == "decoder":
+        runner = _empty_runner()
+        runner.reset_padding_dummies = lambda: None
+    else:
+        runner = _feature_encoder_runner([1])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    # Normal teardown: both runners must hold release_guard() while clearing graph_metadata.
+    tracker = _TrackingLock()
+    runner.graph_metadata = _ObservedDict({0: {"attn_metadata": object()}})
+    monkeypatch.setattr(
+        mbu.release_guard, "__defaults__", (lambda: False, contextlib.nullcontext())
+    )
+    monkeypatch.setattr(mbu, "_release_lock", tracker)
+    runner.clear(release_nccl_window_owners=False)
+    assert lock_events == ["enter", "exit"]
+    assert guard_held_during_clear == [True]
+
+    # Finalizing teardown: both runners must bypass _release_lock.
+    class _MustNotAcquire:
+        def __enter__(self) -> None:
+            raise AssertionError("_release_lock acquired while finalizing")
+
+        def __exit__(self, *args: object) -> None:
+            raise AssertionError("_release_lock released while finalizing")
+
+    monkeypatch.setattr(mbu.release_guard, "__defaults__", (lambda: True, contextlib.nullcontext()))
+    monkeypatch.setattr(mbu, "_release_lock", _MustNotAcquire())
+    runner.clear(release_nccl_window_owners=False)
 
 
 class KvRegimeGraphKeyTestCase(unittest.TestCase):

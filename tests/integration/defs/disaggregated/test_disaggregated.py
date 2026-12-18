@@ -66,6 +66,7 @@ class TestConfig:
     accuracy_threshold: float
     incomplete_threshold: float = 1.0
     speculative_model_path: Optional[str] = None
+    tokenizer_path: Optional[str] = None
     cancellation_rate: Optional[int] = None
     cancellation_delay: Optional[float] = None
     concurrency: int = 512
@@ -432,6 +433,14 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_qwen3_5_4b_fp8_tllm.yaml",
         "qwen3_32b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
+        "glm5_2_nvfp4_tp4_ep4_dp_mtp_stress":
+        f"{test_configs_root}/disagg_config_ctxtp4ep4_gentp4ep4_glm5_2_nvfp4_dp_mtp_tllm.yaml",
+        "deepseek_v41_flash_nvfp4_dp_dspark_stress":
+        f"{test_configs_root}/disagg_config_ctxdp4_gendp4_deepseek_v41_flash_nvfp4_dspark.yaml",
+        "minimax_m3_nvfp4_eagle3_stress":
+        f"{test_configs_root}/disagg_config_ctxtp2_gentp4_minimax_m3_nvfp4_eagle3.yaml",
+        "minimax_m3_nvfp4_eagle3_stress_short":
+        f"{test_configs_root}/disagg_config_ctxtp2_gentp4_minimax_m3_nvfp4_eagle3.yaml",
         "req120-conc64-qwen3_32b_fp8_mixed_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp4_qwen3_32b_fp8.yaml",
         "req10k-conc512-qwen3_32b_fp8_mixed_stress":
@@ -1049,7 +1058,7 @@ def setup_disagg_cluster(
 
             async def _tick():
                 nonlocal last_tick
-                last_worker_count = 0
+                last_worker_count = None
                 last_status_log = start
 
                 while True:
@@ -1073,7 +1082,8 @@ def setup_disagg_cluster(
                         print(
                             f"[startup] {elapsed}s elapsed, "
                             f"{status} (timeout={server_start_timeout}s, "
-                            f"workers registered: {last_worker_count}/"
+                            "workers registered: "
+                            f"{'?' if last_worker_count is None else last_worker_count}/"
                             f"{num_ctx_instances + num_gen_instances})",
                             flush=True,
                         )
@@ -1099,15 +1109,19 @@ def setup_disagg_cluster(
                             async with session.get(
                                     f"http://localhost:{server_port}/cluster_info"
                             ) as info_resp:
-                                if info_resp.status == 200:
-                                    workers = (await info_resp.json()).get(
-                                        "current_workers", {})
+                                # A fleet's public /cluster_info reports
+                                # readiness only, without the workers.
+                                info = (await info_resp.json()
+                                        if info_resp.status == 200 else {})
+                                if "current_workers" in info:
+                                    workers = info["current_workers"]
                                     count = (len(
                                         workers.get("context_servers", [])) +
                                              len(
                                                  workers.get(
                                                      "generation_servers", [])))
-                                    if count > last_worker_count:
+                                    if (last_worker_count is None
+                                            or count > last_worker_count):
                                         last_worker_count = count
                     except (aiohttp.ClientError, asyncio.TimeoutError):
                         pass
@@ -2538,7 +2552,8 @@ def run_disaggregated_aiperf(config_file,
                              max_error_rate=0.05,
                              env=None,
                              cwd=None,
-                             log_output_dir=None):
+                             log_output_dir=None,
+                             tokenizer_path=None):
     """Run disaggregated test with genai-perf for performance/stress testing.
 
     Args:
@@ -2561,6 +2576,8 @@ def run_disaggregated_aiperf(config_file,
         cwd: Working directory
         log_output_dir: If set, the full worker/server logs are copied there
             when the run fails (pass the output_dir fixture so CI uploads them)
+        tokenizer_path: Tokenizer directory for aiperf and lm_eval when the
+            model's own tokenizer does not load there (defaults to model_path)
     """
     run_env = env.copy()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
@@ -2587,7 +2604,7 @@ def run_disaggregated_aiperf(config_file,
         # Build base command (using aiperf instead of genai-perf)
         aiperf_cmd = [
             'aiperf', 'profile', '--model', model_path, '--tokenizer',
-            model_path, '--endpoint-type', endpoint_type
+            tokenizer_path or model_path, '--endpoint-type', endpoint_type
         ]
 
         # Add endpoint path based on type
@@ -2689,6 +2706,7 @@ def run_disaggregated_aiperf(config_file,
         if accuracy_test:
             accuracy_test_result, accuracy_value = run_accuracy_test(
                 model_path=model_path,
+                tokenizer_path=tokenizer_path,
                 server_url=f"http://{server_host}:{server_port}",
                 concurrency=concurrency,
                 max_retries=3,
@@ -2750,9 +2768,15 @@ def run_disaggregated_aiperf(config_file,
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def run_accuracy_test(model_path: str, server_url: str, concurrency: int,
-                      max_retries: int, timeout: int, max_gen_toks: int,
-                      max_length: int) -> tuple[bool, float]:
+def run_accuracy_test(
+        model_path: str,
+        server_url: str,
+        concurrency: int,
+        max_retries: int,
+        timeout: int,
+        max_gen_toks: int,
+        max_length: int,
+        tokenizer_path: Optional[str] = None) -> tuple[bool, float]:
     """
     Run accuracy test using lm_eval with GSM8K dataset
 
@@ -2803,7 +2827,8 @@ def run_accuracy_test(model_path: str, server_url: str, concurrency: int,
         f"tokenized_requests=False,"
         f"timeout={timeout},"
         f"max_gen_toks={max_gen_toks},"
-        f"max_length={max_length}",
+        f"max_length={max_length}" +
+        (f",tokenizer={tokenizer_path}" if tokenizer_path else ""),
     ]
 
     test_start_time = time.time()
@@ -3294,9 +3319,14 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
     return seen_ids
 
 
-# The configs these Blackwell cases load pin moe_config.tactic trtllm_gen, whose
-# implementations run on the SM100 family only.
-@pytest.mark.timeout(12600)
+# Most of the configs these Blackwell cases load pin MoE implementations
+# (trtllm_gen, cutedsl.grouped_gemm, or the built-in MiniMax-M3 model's CUTLASS
+# backend) that are exercised on the SM100 family only.
+# minimax_m3_nvfp4_eagle3_stress_short is the post-merge variant of the
+# MiniMax-M3 case: same servers and load profile, a quarter of the requests.
+# Each case sets its timeout in its own marks, not on the function.
+# pytest-timeout applies the first timeout marker of an item. A function marker
+# comes before the case markers and before the TIMEOUT value of a test list.
 @pytest.mark.parametrize("test_config", [
     pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
                             test_desc='gpt_oss_120b_trtllm_stress',
@@ -3304,7 +3334,8 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
                             accuracy_threshold=0.42,
                             cancellation_rate=10,
                             cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(4), skip_no_sm100f)),
+                 marks=(pytest.mark.timeout(12600),
+                        pytest.mark.skip_less_device(4), skip_no_sm100f)),
     pytest.param(
         TestConfig(
             model_path='gpt_oss/gpt-oss-120b',
@@ -3315,7 +3346,8 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
             cancellation_rate=10,
             cancellation_delay=0.5,
         ),
-        marks=(pytest.mark.skip_less_device(8), skip_no_hopper),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
+               skip_no_hopper),
     ),
     pytest.param(
         TestConfig(
@@ -3327,7 +3359,8 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
             cancellation_rate=10,
             cancellation_delay=0.5,
         ),
-        marks=(pytest.mark.skip_less_device(8), skip_no_sm100f),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
+               skip_no_sm100f),
     ),
     pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
                             test_desc='gpt_oss_120b_triton_stress',
@@ -3335,14 +3368,16 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
                             accuracy_threshold=0.42,
                             cancellation_rate=10,
                             cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(4), skip_no_hopper)),
+                 marks=(pytest.mark.timeout(12600),
+                        pytest.mark.skip_less_device(4), skip_no_hopper)),
     pytest.param(TestConfig(model_path='Qwen3.5-4B-FP8',
                             test_desc='qwen3_5_4b_fp8_stress',
                             request_count=3000,
                             accuracy_threshold=0.72,
                             cancellation_rate=10,
                             cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(2), skip_no_hopper)),
+                 marks=(pytest.mark.timeout(12600),
+                        pytest.mark.skip_less_device(2), skip_no_hopper)),
     pytest.param(TestConfig(
         model_path='Qwen3/Qwen3-32B-FP8',
         test_desc='qwen3_32b_fp8_stress',
@@ -3351,7 +3386,48 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
         speculative_model_path='Zhi-Create-Qwen3-32B-Eagle3',
         cancellation_rate=10,
         cancellation_delay=0.5),
-                 marks=(pytest.mark.skip_less_device(8), skip_pre_hopper)),
+                 marks=(pytest.mark.timeout(12600),
+                        pytest.mark.skip_less_device(8), skip_pre_hopper)),
+    pytest.param(
+        TestConfig(model_path='GLM-5.2-NVFP4',
+                   tokenizer_path='GLM-5-NVFP4',
+                   test_desc='glm5_2_nvfp4_tp4_ep4_dp_mtp_stress',
+                   request_count=35000,
+                   accuracy_threshold=0.85,
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
+               pytest.mark.skip_less_device_memory(80000), skip_no_sm100f)),
+    pytest.param(
+        TestConfig(model_path='DeepSeek-V4.1-Flash-NVFP4',
+                   test_desc='deepseek_v41_flash_nvfp4_dp_dspark_stress',
+                   request_count=35000,
+                   accuracy_threshold=0.85,
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
+               pytest.mark.skip_less_device_memory(140000),
+               skip_pre_blackwell)),
+    pytest.param(
+        TestConfig(model_path='MiniMax-M3-NVFP4',
+                   test_desc='minimax_m3_nvfp4_eagle3_stress',
+                   request_count=10000,
+                   accuracy_threshold=0.85,
+                   speculative_model_path='MiniMax-M3-EAGLE3-GQA',
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(6),
+               pytest.mark.skip_less_device_memory(140000), skip_no_sm100f)),
+    pytest.param(
+        TestConfig(model_path='MiniMax-M3-NVFP4',
+                   test_desc='minimax_m3_nvfp4_eagle3_stress_short',
+                   request_count=2500,
+                   accuracy_threshold=0.85,
+                   speculative_model_path='MiniMax-M3-EAGLE3-GQA',
+                   cancellation_rate=10,
+                   cancellation_delay=0.5),
+        marks=(pytest.mark.timeout(3600), pytest.mark.skip_less_device(6),
+               pytest.mark.skip_less_device_memory(140000), skip_no_sm100f)),
 ],
                          ids=lambda x: x.test_desc)
 @pytest.mark.parametrize("concurrency", [512], ids=lambda x: f"conc{x}")
@@ -3368,6 +3444,8 @@ def test_disaggregated_stress_test(disaggregated_test_root,
     test_desc = test_config.test_desc
     model_dir = resolve_llm_model_path(model_path)
     setup_model_symlink(llm_venv, model_dir, model_path)
+    tokenizer_dir = (resolve_llm_model_path(test_config.tokenizer_path)
+                     if test_config.tokenizer_path else None)
 
     config_file = get_test_config(test_desc, disaggregated_example_root,
                                   os.path.dirname(__file__))
@@ -3404,6 +3482,7 @@ def test_disaggregated_stress_test(disaggregated_test_root,
 
     run_disaggregated_aiperf(config_file=config_file,
                              model_path=model_dir,
+                             tokenizer_path=tokenizer_dir,
                              server_start_timeout=7200,
                              input_tokens=input_tokens,
                              output_tokens=output_tokens,

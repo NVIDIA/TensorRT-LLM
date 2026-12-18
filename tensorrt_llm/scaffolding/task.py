@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 @dataclass
 class Task:
     # Scaffolding delivers the task to the Worker by worker_tag.
-    worker_tag: str = field(default=None)
+    worker_tag: str | Enum | None = field(default=None)
 
     # For streaming output.
     streaming_output_flag: bool = field(default=False)
@@ -96,9 +96,8 @@ class GenerationTask(Task):
     top_k: Optional[int] = None
     return_context_logits: Optional[bool] = False
 
-    # suggest to use Controller.WorkerTag
-    # anyway, users need to ensure that the value of the worker_tag can be found in the scaffoldingLlm's workers map
-    worker_tag: Union[str, "Controller.WorkerTag"] = None
+    # Controllers can use their own enum members as keys in ScaffoldingLlm.workers.
+    worker_tag: str | Enum | None = None
 
     # result field
     output_str: Optional[str] = None
