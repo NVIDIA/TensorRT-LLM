@@ -2103,9 +2103,58 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
         throw new Exception("Unsupported container runtime: ${cluster.containerRuntime}")
     }
 
-    // TODO: Add mounts for different cache directories like pip, triton, etc.
+    // Per-application shared cache mounts are resolved from jenkins/config/shared_cache_registry.yml.
 
     return mounts
+}
+
+// Resolves per-application shared cache mounts and launch exports for a Slurm sbatch stage
+// from jenkins/config/shared_cache_registry.yml. Returns null when disabled or not applicable;
+// any unexpected resolution error logs a warning and falls back to cold start.
+def getSharedCacheLaunch(pipeline, SlurmCluster cluster, String clusterName, String stageName, String llmSrcLocal)
+{
+    if (isInfraDryRun() || !cluster || cluster.containerRuntime.toString() != "ENROOT" || !cluster.scratchPath) {
+        return null
+    }
+    def registryScript = "${llmSrcLocal}/jenkins/scripts/shared_cache_registry.py"
+    def registryFile = "${llmSrcLocal}/jenkins/config/shared_cache_registry.yml"
+    if (!pipeline.fileExists(registryScript) || !pipeline.fileExists(registryFile)) {
+        return null
+    }
+    try {
+        def postMergeBuildNumber = globalVars[POST_MERGE_BUILD_NUMBER]?.toString() ?: ""
+        def disableFlag = env.DISABLE_SHARED_CACHE?.toString() ?: ""
+        def disabledApps = env.DISABLE_SHARED_CACHE_APPS?.toString() ?: ""
+        def jobName = env.JOB_NAME?.toString() ?: ""
+        def resolvedJson = pipeline.sh(
+            returnStdout: true,
+            label: "Resolve shared cache mounts",
+            script: """python3 "${escapeShellDoubleQuoted(registryScript)}" resolve \
+                --registry "${escapeShellDoubleQuoted(registryFile)}" \
+                --cluster "${escapeShellDoubleQuoted(clusterName)}" \
+                --scratch-path "${escapeShellDoubleQuoted(cluster.scratchPath)}" \
+                --container-runtime "${escapeShellDoubleQuoted(cluster.containerRuntime.toString())}" \
+                --stage-name "${escapeShellDoubleQuoted(stageName)}" \
+                --post-merge-build-number "${escapeShellDoubleQuoted(postMergeBuildNumber)}" \
+                --job-name "${escapeShellDoubleQuoted(jobName)}" \
+                --disable-shared-cache "${escapeShellDoubleQuoted(disableFlag)}" \
+                --disabled-apps "${escapeShellDoubleQuoted(disabledApps)}" """
+        ).trim()
+        if (!resolvedJson) {
+            return null
+        }
+        def parsed = pipeline.readJSON(text: resolvedJson, returnPojo: true)
+        if (!parsed?.mounts || parsed.mounts.isEmpty()) {
+            return null
+        }
+        return [
+            mounts: parsed.mounts,
+            exports: parsed.exports ?: [],
+        ]
+    } catch (Exception e) {
+        echo "WARNING: Failed to resolve shared cache mounts for ${stageName} on ${clusterName}: ${e.message}. Falling back to cold start."
+        return null
+    }
 }
 
 // Returns the path of the read helper, jenkins/scripts/fetch_build_artifact.sh from the run's
@@ -2693,6 +2742,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
+                def sharedCache = getSharedCacheLaunch(pipeline, cluster, partition.clusterName, stageName, llmSrcLocal)
+                if (sharedCache) {
+                    mounts += ",${sharedCache.mounts.join(',')}"
+                }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
                 String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
@@ -2858,6 +2911,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
                     "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
+                if (sharedCache && sharedCache.exports) {
+                    envExportStatements += "\n${sharedCache.exports.join('\n')}"
+                }
 
                 def scriptLaunchPrefix = """#!/bin/bash
                     #SBATCH ${exemptionComment}
