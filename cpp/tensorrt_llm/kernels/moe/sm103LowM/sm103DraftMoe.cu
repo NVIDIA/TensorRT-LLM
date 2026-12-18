@@ -35,7 +35,10 @@ constexpr int kThreads = 256;
 constexpr int kNumAcc = 2;
 namespace detail = sm103LowMMoe::detail;
 constexpr int kCtasPerSm = 2;
-constexpr int kStages = 5;
+// FC1 streams 40 K tiles. Six stages keep two CTAs per SM within the shared memory budget.
+// FC2 consumes only five K tiles per output tile.
+constexpr int kFc1Stages = 6;
+constexpr int kFc2Stages = 5;
 constexpr int kPdlKt = 24;
 static_assert(kMaxRows * kTopK <= kExperts);
 constexpr int kValidM1Tiles = (2 * kIValid) / kTileM;
@@ -199,40 +202,6 @@ __device__ __forceinline__ float ue8m0InvF32(uint8_t e)
 
     uint32_t const invExp = static_cast<uint32_t>(254U - static_cast<uint32_t>(e));
     return __uint_as_float(invExp << 23);
-}
-
-__device__ __forceinline__ float selectRacc(float const r[8], int j)
-{
-    float v = r[0];
-    if (j == 1)
-    {
-        v = r[1];
-    }
-    else if (j == 2)
-    {
-        v = r[2];
-    }
-    else if (j == 3)
-    {
-        v = r[3];
-    }
-    else if (j == 4)
-    {
-        v = r[4];
-    }
-    else if (j == 5)
-    {
-        v = r[5];
-    }
-    else if (j == 6)
-    {
-        v = r[6];
-    }
-    else if (j == 7)
-    {
-        v = r[7];
-    }
-    return v;
 }
 
 #endif // defined(__CUDA_ARCH__)
@@ -511,10 +480,15 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(CUtensorMap cons
             detail::tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
             releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
-#pragma unroll 1
-            for (int j = 0; j < rows; ++j)
+            // Keep the accumulator index constant for each live row.
+#pragma unroll
+            for (int j = 0; j < TileN; ++j)
             {
-                float const v0 = selectRacc(rAcc, j);
+                if (j >= rows)
+                {
+                    break;
+                }
+                float const v0 = rAcc[j];
                 float const v1 = __shfl_down_sync(0xFFFFFFFFU, v0, 8);
                 uint32_t const p0 = packBf16x2Tail(v0, v1);
                 uint32_t const p1 = __shfl_down_sync(0xFFFFFFFFU, p0, 16);
@@ -554,7 +528,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
 {
 #if defined(__CUDA_ARCH__)
     static_assert(TileN == 8);
-    static_assert(Stages >= 3 && Stages <= 5);
+    static_assert(Stages >= 3 && Stages <= 6);
     constexpr uint32_t kTmemCols = 32U;
     constexpr uint32_t kSfaCol0 = kNumAcc * TileN;
     constexpr uint32_t kSfbCol0 = kSfaCol0 + 8U;
@@ -644,7 +618,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             int const yRow = ex * (2 * kIPad) + mt * kTileM;
             uint8_t const* sfBase = w1SfPtr + (static_cast<int64_t>(ex) * kM1Tiles + mt) * kW1SfTileBytes;
 
-#pragma unroll 1
+#pragma unroll Stages
             for (int kt = 0; kt < kK1Tiles; ++kt)
             {
                 int const idx = step % Stages;
@@ -688,7 +662,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             uint8_t const* xRow = xFp8 + static_cast<int64_t>(tok) * kHDim;
             uint8_t const* xsfRow = xSf + static_cast<int64_t>(tok) * kHSfBytes;
 
-#pragma unroll 1
+#pragma unroll Stages
             for (int kt = 0; kt < kK1Tiles; ++kt)
             {
                 int const idx = step % Stages;
@@ -729,7 +703,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             }
             uint32_t const tmemAcc = tmemBase + static_cast<uint32_t>(aidx * TileN);
 
-#pragma unroll 1
+#pragma unroll Stages
             for (int kt = 0; kt < kK1Tiles; ++kt)
             {
                 int const sidx = abStep % Stages;
@@ -802,18 +776,14 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             uint32_t const qbHi = __shfl_down_sync(0xFFFFFFFFU, qb, 16);
             uint32_t const p16 = qb | (qbHi << 8);
             uint32_t const p32 = p16 | (__shfl_down_sync(0xFFFFFFFFU, p16, 1) << 16);
-            uint32_t const w1 = __shfl_down_sync(0xFFFFFFFFU, p32, 2);
-            uint32_t const w2 = __shfl_down_sync(0xFFFFFFFFU, p32, 4);
-            uint32_t const w3 = __shfl_down_sync(0xFFFFFFFFU, w1, 4);
-
-            if (lane == 0)
+            // Lanes 0, 2, 4 and 6 each hold four consecutive bytes.
+            if (lane < 8 && (lane & 1) == 0)
             {
                 int const rPerm = y * TileN + j;
                 int const colBase = mt * 64 + wq * 16;
                 uint32_t* dst = reinterpret_cast<uint32_t*>(hOut + static_cast<int64_t>(rPerm) * kIPad + colBase);
-                detail::stGlobalV2B32(dst, p32, w1);
-                detail::stGlobalV2B32(dst + 2, w2, w3);
-                if ((wq & 1) == 0)
+                dst[lane / 2] = p32;
+                if (lane == 0 && (wq & 1) == 0)
                 {
                     int const blk32 = mt * 2 + (wq >> 1);
                     int const grp = blk32 >> 2;
@@ -841,10 +811,15 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             detail::tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
             releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
-#pragma unroll 1
-            for (int j = 0; j < rows; ++j)
+            // Keep the accumulator index constant for each live row.
+#pragma unroll
+            for (int j = 0; j < TileN; ++j)
             {
-                emitRow(selectRacc(rAcc, j), lim, y, j, mt);
+                if (j >= rows)
+                {
+                    break;
+                }
+                emitRow(rAcc[j], lim, y, j, mt);
             }
         }
     }
@@ -996,10 +971,10 @@ cudaError_t launchDraftMoe(Draft const& p, cudaStream_t stream)
             break;
         }
     }
-    constexpr int kFirstBytes = sizeof(DraftFc1MxSmem<kTileRows, kStages>) + 128;
-    constexpr int kSecondBytes = sizeof(DraftFc2MxSmem<kTileRows, kStages>);
-    auto const first = draftFc1<kTileRows, kStages, kCtasPerSm, UsePdl>;
-    auto const second = draftFc2<kTileRows, kStages, kCtasPerSm, UsePdl>;
+    constexpr int kFirstBytes = sizeof(DraftFc1MxSmem<kTileRows, kFc1Stages>) + 128;
+    constexpr int kSecondBytes = sizeof(DraftFc2MxSmem<kTileRows, kFc2Stages>);
+    auto const first = draftFc1<kTileRows, kFc1Stages, kCtasPerSm, UsePdl>;
+    auto const second = draftFc2<kTileRows, kFc2Stages, kCtasPerSm, UsePdl>;
     if (!selected)
     {
         Maps m{};
