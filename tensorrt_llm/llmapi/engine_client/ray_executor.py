@@ -717,9 +717,10 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 # Publish the result before the RPC can return a rejection or
                 # the memory controller can terminate the worker group.
                 with self._get_admission_lock():
-                    if not getattr(self, "_accepting_requests",
-                                   True) or (hasattr(self, "_shutdown_event")
-                                             and self._shutdown_event.is_set()):
+                    shutdown_event = getattr(self, "_shutdown_event", None)
+                    if not getattr(self, "_accepting_requests", True) or (
+                            shutdown_event is not None
+                            and shutdown_event.is_set() is True):
                         raise RuntimeError("Executor is shutting down")
                     self._results[request.id] = result
                 try:

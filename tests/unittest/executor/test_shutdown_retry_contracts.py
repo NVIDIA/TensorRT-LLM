@@ -1684,3 +1684,77 @@ def test_rpc_mixin_handle_responses_concurrent_with_shutdown_notifies_all_enqueu
         len(q2.items) == 1 and q2.items[0].error_msg == "Executor shut down" and q2.notified is True
     )
     assert len(released) == 1 and released[0].client_id == 2
+
+
+@pytest.mark.parametrize("executor_kind", ["rpc", "ray"])
+def test_submit_accepts_unconfigured_magicmock_and_rejects_explicit_shutdown(executor_kind):
+    """submit() treats only boolean True from _shutdown_event.is_set() as shutdown (MagicMock-safe)."""
+    from unittest.mock import MagicMock
+
+    if executor_kind == "rpc":
+        executor_cls = _extract_class(
+            _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py",
+            "RpcExecutorMixin",
+            {"submit"},
+            {
+                "RequestError": RuntimeError,
+                "GenerationRequest": object,
+                "GenerationResult": lambda req, **kwargs: SimpleNamespace(request=req),
+                "nvtx_range_debug": lambda *a, **k: __import__("contextlib").nullcontext(),
+            },
+        )
+    else:
+        executor_cls = _extract_class(
+            _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+            "RayExecutor",
+            {"submit"},
+            {
+                "RequestError": RuntimeError,
+                "GenerationResult": lambda req, **kwargs: SimpleNamespace(request=req),
+                "nvtx_range_debug": lambda *a, **k: __import__("contextlib").nullcontext(),
+            },
+        )
+
+    def _make_req():
+        req = SimpleNamespace(
+            id=None,
+            prompt_adapter_request=None,
+            disaggregated_params=None,
+        )
+        req.set_id = lambda v: setattr(req, "id", v)
+        return req
+
+    peer_result = object()
+    proxy = MagicMock(_results={8: peer_result}, _handle_background_error=None)
+    proxy._get_next_client_id.return_value = 7
+    proxy._get_logprob_params.return_value = None
+
+    req = _make_req()
+    result = executor_cls.submit(proxy, req)
+    proxy.rpc_client.submit.assert_called_once_with(req)
+    proxy.rpc_client.submit.return_value.remote.assert_called_once_with(need_response=False)
+    assert req.id == 7
+    assert proxy._results == {7: result, 8: peer_result}
+
+    # Explicit boolean True from mocked _shutdown_event.is_set() still blocks admission.
+    shutting_mock = MagicMock(_results={8: peer_result}, _handle_background_error=None)
+    shutting_mock._get_next_client_id.return_value = 9
+    shutting_mock._get_logprob_params.return_value = None
+    shutting_mock._shutdown_event.is_set.return_value = True
+    with pytest.raises(RuntimeError, match="Executor is shutting down"):
+        executor_cls.submit(shutting_mock, _make_req())
+    shutting_mock.rpc_client.submit.assert_not_called()
+    assert shutting_mock._results == {8: peer_result}
+
+    # Real set threading.Event also blocks admission.
+    ev = threading.Event()
+    ev.set()
+    shutting_real = MagicMock(
+        _results={8: peer_result}, _handle_background_error=None, _shutdown_event=ev
+    )
+    shutting_real._get_next_client_id.return_value = 10
+    shutting_real._get_logprob_params.return_value = None
+    with pytest.raises(RuntimeError, match="Executor is shutting down"):
+        executor_cls.submit(shutting_real, _make_req())
+    shutting_real.rpc_client.submit.assert_not_called()
+    assert shutting_real._results == {8: peer_result}
