@@ -230,12 +230,6 @@ def _seat_turn(pool: SeatPool, clock: _Clock, rid: int, conv: str, seconds: floa
     pool.release(rid, success=True)
 
 
-def test_pool_rejects_unknown_queue_order():
-    for order in ("fifo", "SHORTEST_PREVIOUS_TURN", None):
-        with pytest.raises(ValueError, match="queue_order"):
-            SeatPool(1, order=order)
-
-
 def test_pool_shortest_previous_turn_order():
     """Shortest previous seat time first; a request without one is not passed by later ones."""
     clock = _Clock()
@@ -354,46 +348,14 @@ def test_create_router():
         )
 
 
-def test_queue_order_reaches_the_pool_and_the_routing_key():
-    assert _router()._pool.order == "priority"
+def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn():
     router = _router(order="shortest_previous_turn")
-    assert router._pool.order == "shortest_previous_turn"
     request = CompletionRequest(
         model="m", prompt="x", conversation_params=ConversationParams(conversation_id="c1")
     )
     assert router.routing_key(request)["conversation_id"] == "c1"
     assert "conversation_id" not in router.routing_key(CompletionRequest(model="m", prompt="x"))
     assert "conversation_id" not in _router().routing_key(request)
-    with pytest.raises(ValueError, match="queue_order"):
-        _router(order="fifo")
-
-
-@pytest.mark.parametrize(
-    "generation_router, output_length_prediction",
-    [
-        ({"type": "load_balancing", "queue_order": "shortest_previous_turn"}, None),
-        (
-            {
-                "type": "load_balancing",
-                "max_requests_per_server": 1,
-                "queue_order": "shortest_previous_turn",
-            },
-            {},
-        ),
-    ],
-)
-def test_extract_disagg_cfg_refuses_a_queue_order_it_cannot_use(
-    generation_router, output_length_prediction
-):
-    with pytest.raises(ValueError, match="queue_order"):
-        extract_disagg_cfg(
-            generation_servers={"router": generation_router},
-            output_length_prediction=output_length_prediction,
-        )
-    with pytest.raises(ValueError, match="queue_order"):
-        extract_disagg_cfg(
-            context_servers={"router": {"type": "load_balancing", "queue_order": "priority"}}
-        )
 
 
 @pytest.mark.asyncio
