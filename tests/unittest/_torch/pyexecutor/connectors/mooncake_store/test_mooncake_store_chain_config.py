@@ -241,6 +241,44 @@ def test_an_exclusive_pool_keeps_the_pool_copies_of_multimodal_loads():
     assert removed == ["k1"]
 
 
+def test_an_exclusive_pool_deduplicates_shared_prefix_keys_across_loads():
+    worker = chain_worker()
+    removed = []
+    worker._chain = SimpleNamespace(exclusive=True, on_loaded=removed.extend)
+    worker._codec = None
+    worker._load_staging = None
+    worker._batch_size = 8
+    worker._load_lock = threading.Lock()
+    worker._load_error = None
+    worker._unsettled_write = False
+    worker._load_stats = None
+    worker._recover_failed_loads = False
+    worker._failed_load_requests = set()
+    worker._store = SimpleNamespace(
+        batch_get_into_multi_buffers=lambda keys, addresses, sizes: [1] * len(keys)
+    )
+    def noop_fence(request_ids):
+        return None
+
+    worker.get_allocation_fence = lambda: noop_fence
+    loads = [
+        RequestTransfers(1, [PageTransfer(b"shared", 0, 0), PageTransfer(b"h1", 0, 1)]),
+        RequestTransfers(2, [PageTransfer(b"shared", 0, 2), PageTransfer(b"h2", 0, 3)]),
+    ]
+    worker.get_connector_meta = lambda: MooncakeStoreMetadata(loads=loads)
+    worker._resolve_pages = lambda transfers: [
+        (p.block_hash.decode(), 0, 0) for t in transfers for p in t.pages
+    ]
+    worker._resolve = lambda transfers: (
+        [p.block_hash.decode() for t in transfers for p in t.pages],
+        [[0] for t in transfers for _ in t.pages],
+        [[1] for t in transfers for _ in t.pages],
+        sum(len(t.pages) for t in transfers),
+    )
+    worker.start_load_kv(None)
+    assert removed == ["shared", "h1", "h2"]
+
+
 def test_the_worker_reports_a_chain_that_did_not_stop():
     """The executor then keeps the KV cache manager, and the ring with it, allocated."""
     worker = chain_worker()

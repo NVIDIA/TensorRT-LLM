@@ -1626,7 +1626,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 for entry in loads
                 if not entry.keep_pool_copy and entry.request_id not in failed_requests
             ]
-            self._chain.on_loaded([key for key, _, _ in self._resolve_pages(removable)])
+            self._chain.on_loaded(
+                list(dict.fromkeys(key for key, _, _ in self._resolve_pages(removable)))
+            )
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
 
     def _restart_failed_loads(
