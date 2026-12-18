@@ -436,13 +436,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                       or getattr(_llm_args, "cp_config", None))
         _cp_type = (_cp_config.get("cp_type") if isinstance(_cp_config, dict)
                     else getattr(_cp_config, "cp_type", None))
-        _is_helix = self._engine_cp_size > 1 and (
-            getattr(_cp_type, "name", None) == "HELIX"
-            or str(_cp_type).lower() == "helix")
+        _cp_name = getattr(_cp_type, "name", str(_cp_type)).upper()
         _kv_cache_config = getattr(_llm_args, "kv_cache_config", None)
         self._engine_max_seq_len_counts_whole_sequence = bool(
-            _is_helix and getattr(_kv_cache_config, "use_kv_cache_manager_v2",
-                                  None) is True)
+            self._engine_cp_size > 1
+            and (_cp_name == "ULYSSES" or (_cp_name == "HELIX" and getattr(
+                _kv_cache_config, "use_kv_cache_manager_v2", None) is True)))
         super().__init__(
             num_postprocess_workers=postproc_worker_config.
             num_postprocess_workers,
@@ -1905,7 +1904,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             True if the request was sent or queued for delivery, False if it was
             dropped by a closed ``_request_sender`` during shutdown.
         """
-        if self._serve_engine_wire_mode != "off":
+        wire_mode = self._serve_engine_wire_mode
+        if wire_mode != "off":
             original_request = None
             if (self._frontend_postproc_pool is not None
                     and isinstance(request, GenerationRequest)
@@ -1916,7 +1916,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             from .zmq_wire import proxy_send_request
             if proxy_send_request(self.request_queue,
                                   request,
-                                  mode=self._serve_engine_wire_mode,
+                                  mode=wire_mode,
                                   frontend_id=getattr(self, "_frontend_id", 0),
                                   request_sender=self._request_sender,
                                   session_key=getattr(self, "_wire_session_key",

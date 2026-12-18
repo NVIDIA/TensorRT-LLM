@@ -29,6 +29,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "attention_dp_config.enable_cuda_graph_bucket_routing"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "attention_dp_config.enable_kv_balanced_admission"
     },
     {
@@ -823,6 +828,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_config.enable_block_reuse"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.enable_disagg_completion_reservation"
     },
     {
       "capture_policy": "bool",
@@ -2198,6 +2208,19 @@
       "capture_policy": "float",
       "kind": "value",
       "path": "speculative_config.confidence_min_predicted_gain"
+    },
+    {
+      "allowed_values": [
+        "auto"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "speculative_config.context_kv_dtype"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "speculative_config.context_kv_only"
     },
     {
       "capture_policy": "int|none",
