@@ -1035,9 +1035,7 @@ def test_model_kwargs_leave_avg_seq_len_unset(tmp_path: Path) -> None:
     assert "avg_seq_len" not in kv_cache_config
 
 
-def _settings_reading_config(
-    tmp_path: Path, yaml_text: str | None, load_config: mock.Mock
-) -> dict:
+def _settings_reading_config(tmp_path: Path, yaml_text: str | None, load_config: mock.Mock) -> dict:
     """Run get_settings with load_config as the model config reader."""
     params = {"tp": 1, "pp": 1, "ep": 1, "max_batch_size": 8, "max_num_tokens": 2048}
     params["modality"] = None
@@ -1080,9 +1078,7 @@ def test_avg_seq_len_reads_the_config_as_the_llm_loads_it(
 
 def test_untrusted_remote_code_config_leaves_avg_seq_len_unset(tmp_path: Path) -> None:
     load_config = mock.Mock(side_effect=ValueError("requires trust_remote_code=True"))
-    kv_cache_config = _settings_reading_config(
-        tmp_path, "trust_remote_code: false\n", load_config
-    )
+    kv_cache_config = _settings_reading_config(tmp_path, "trust_remote_code: false\n", load_config)
     assert "avg_seq_len" not in kv_cache_config
 
 
