@@ -55,7 +55,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
-from ..attention.backends import get_sparse_attn_kv_cache_manager
+from ..attention.backends import resolve_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.sparse.params import \
     get_indexer_mqa_logits_workspace_bytes
@@ -72,10 +72,12 @@ from ..model_config import ModelConfig, _get_kv_cache_layer_specs
 from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
                                                 _active_encoder_layout,
                                                 _run_encoder_on_replica)
-from ..models.modeling_utils import (declares_recurrent_state,
+from ..models.modeling_utils import (_resolve_target_or_model_hook,
+                                     declares_recurrent_state,
                                      get_model_config_recurrent_state_spec,
-                                     resolve_model_class,
-                                     resolve_recurrent_kv_cache_manager_cls)
+                                     resolve_attention_backend_cls,
+                                     resolve_recurrent_kv_cache_manager_cls,
+                                     resolve_requires_kv_cache_manager_v2)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
@@ -90,8 +92,8 @@ from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
                            extract_mamba_kv_cache_params,
                            get_layer_attention_window, is_decode_only,
-                           is_hybrid_linear, is_kimi_linear, is_mla,
-                           resolve_vocab_size, uses_vswa_kv_cache_layout)
+                           is_kimi_linear, is_mla, resolve_vocab_size,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
@@ -351,9 +353,10 @@ def get_kv_cache_manager_cls(
 
     For hybrid mamba models the choice between
     ``MambaHybridCacheManagerV2`` and compatibility managers is made here.
-    The V2 class is the one the model class declares for its recurrent
-    family. Callers that don't care about disagg can omit ``is_disagg`` and
-    get the unified-pool default.
+    The V2 class comes from ``modeling_v2_target``, the registered model class,
+    or the Modeling V2 routing registry, with sparse-hybrid routes resolved
+    through ``resolve_sparse_attn_kv_cache_manager``. Callers that don't care
+    about disagg can omit ``is_disagg`` and get the unified-pool default.
 
     Model loading resolves ``use_kv_cache_manager_v2="auto"`` to V2 for
     supported hybrid Mamba models. An explicit ``False`` selects a
@@ -366,36 +369,47 @@ def get_kv_cache_manager_cls(
       * ``TLLM_MAMBA_MANAGER_PREFERENCE`` — explicit manager preference.
     """
     config = model_config.pretrained_config
-    family_cls = resolve_recurrent_kv_cache_manager_cls(config)
-    if family_cls is not None or is_hybrid_linear(config):
-        # The model class declares the layer kinds that the selection counts
-        # and the V2 manager of its family.
-        architectures = getattr(config, 'architectures', None)
-        if family_cls is None:
-            model_cls = resolve_model_class(config)
-            if model_cls is None:
-                raise ValueError(
-                    "No model class is registered for this hybrid Mamba / "
-                    "linear-attention config (architectures="
-                    f"{architectures!r}); the model class declares the "
-                    "recurrent state and its cache manager.")
-            raise ValueError(
-                f"{model_cls.__name__} declares no recurrent cache manager "
-                "for this hybrid Mamba / linear-attention config "
-                f"(architectures={architectures!r}). A model class declares "
-                "it with get_recurrent_kv_cache_manager_cls, beside "
-                "get_recurrent_state_spec.")
+    family_cls = resolve_recurrent_kv_cache_manager_cls(model_config)
+    if family_cls is not None:
         # A missing declaration counts no recurrent layer, which the routes
         # below take for a model without recurrent layers.
         if (model_config.get_num_mamba_layers() == 0
                 and not declares_recurrent_state(model_config)):
+            architectures = getattr(config, 'architectures', None)
+            _, declaring_cls, _ = _resolve_target_or_model_hook(
+                model_config, 'get_recurrent_kv_cache_manager_cls')
+            if declaring_cls is None:
+                raise ValueError(
+                    f"{family_cls.__name__} is declared for this config "
+                    f"(architectures={architectures!r}), but no recurrent "
+                    "state is declared. Declare it with "
+                    "@recurrent_state_specs beside "
+                    "@recurrent_kv_cache_managers.")
             raise ValueError(
-                f"{family_cls.__name__} is declared for this hybrid Mamba / "
-                "linear-attention config, but its model class declares no "
-                f"recurrent state (architectures={architectures!r}). A model "
-                "class declares it with get_recurrent_state_spec.")
+                f"{family_cls.__name__} is declared by "
+                f"{declaring_cls.__name__} for this hybrid Mamba / "
+                f"linear-attention config, but {declaring_cls.__name__} "
+                f"declares no recurrent state (architectures={architectures!r}). "
+                "A model class declares it with get_recurrent_state_spec.")
+    elif declares_recurrent_state(model_config):
+        architectures = getattr(config, 'architectures', None)
+        _, declaring_cls, _ = _resolve_target_or_model_hook(
+            model_config,
+            'get_recurrent_state_spec',
+            quant_config=getattr(model_config, 'quant_config', None))
+        if declaring_cls is None:
+            raise ValueError(
+                "Recurrent state is declared for this config "
+                f"(architectures={architectures!r}), but no recurrent cache "
+                "manager is declared. Declare it with "
+                "@recurrent_kv_cache_managers beside @recurrent_state_specs.")
+        raise ValueError(
+            f"{declaring_cls.__name__} declares recurrent state for this "
+            f"config (architectures={architectures!r}), but declares no "
+            "recurrent cache manager. A model class declares it with "
+            "get_recurrent_kv_cache_manager_cls, beside "
+            "get_recurrent_state_spec.")
     sparse_attn_config = model_config.sparse_attention_config
-    sparse_attn_algorithm = getattr(sparse_attn_config, "algorithm", None)
     # An algorithm that keeps the dense KV cache, such as Skip Softmax, takes
     # the dense manager selection, including the V2 requirement for variable
     # per-layer KV geometry.
@@ -435,29 +449,25 @@ def get_kv_cache_manager_cls(
         # Degenerate case: model is flagged as hybrid but the config has zero
         # mamba layers. Fall through to the standard non-hybrid routes.
         if model_config.get_num_mamba_layers() == 0:
+            if uses_sparse_kv_cache_manager:
+                non_hybrid_cls = resolve_sparse_attn_kv_cache_manager(
+                    sparse_attn_config, use_kv_cache_manager_v2=use_v2)
+                logger.info("Hybrid linear model has 0 mamba layers; using "
+                            "KV cache manager without mamba caching")
+                return non_hybrid_cls
             logger.info("Hybrid linear model has 0 mamba layers; using "
                         "KV cache manager without mamba caching")
-            if uses_sparse_kv_cache_manager:
-                return get_sparse_attn_kv_cache_manager(
-                    sparse_attn_config, use_kv_cache_manager_v2=use_v2)
             return _non_hybrid_kv_cache_manager_cls(model_config,
                                                     kv_cache_config)
 
-        # DSA takes the hybrid V2 manager below only when the model declares
-        # the subclass that keeps the DSA indexer K cache
-        # (RuntimeHooks.kv_cache_manager_cls).
-        hybrid_sparse_algorithms = (
-            "qsa", "dsa") if model_declares_manager else ("qsa", )
-        if sparse_attn_algorithm in hybrid_sparse_algorithms and not use_v2:
-            raise ValueError(
-                f"{sparse_attn_algorithm.upper()} with hybrid Mamba / "
-                "linear-attention models requires use_kv_cache_manager_v2=True."
+        manager_cls = family_cls
+        if uses_sparse_kv_cache_manager:
+            manager_cls = resolve_sparse_attn_kv_cache_manager(
+                sparse_attn_config,
+                use_kv_cache_manager_v2=use_v2,
+                hybrid_manager_cls=family_cls,
+                model_declares_manager=model_declares_manager,
             )
-        if (uses_sparse_kv_cache_manager
-                and sparse_attn_algorithm not in hybrid_sparse_algorithms):
-            raise ValueError(
-                f"Sparse attention algorithm {sparse_attn_algorithm!r} is not "
-                "supported with hybrid Mamba / linear-attention models.")
 
         state_config = kv_cache_config.mamba_state_config
         has_additional_snapshots = bool(
@@ -477,15 +487,12 @@ def get_kv_cache_manager_cls(
                              "linear-attention models requires "
                              "kv_cache_config.use_kv_cache_manager_v2=True.")
 
-        model_cls = resolve_model_class(config)
-        get_requires_v2 = getattr(model_cls, "requires_kv_cache_manager_v2",
-                                  None)
-        if (model_cls is None
-                or (get_requires_v2 is not None and get_requires_v2(config))):
-            # A family declared only through Modeling V2 has no V1 model.
+        requires_v2, v2_owner_cls = resolve_requires_kv_cache_manager_v2(
+            model_config)
+        if requires_v2:
             # Reject settings that would select a non-V2 manager.
-            model_name = (model_cls.__name__
-                          if model_cls is not None else family_cls.__name__)
+            model_name = (v2_owner_cls.__name__
+                          if v2_owner_cls is not None else family_cls.__name__)
             if use_py_mamba_cache_manager() or os.environ.get(
                     'TLLM_MAMBA_MANAGER_PREFERENCE'):
                 raise ValueError(
@@ -502,7 +509,7 @@ def get_kv_cache_manager_cls(
                     "to True.")
             # V2-only families also enforce the shared hybrid cache constraints.
             _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
-            return family_cls
+            return manager_cls
 
         # Helix x speculation bookkeeping (per-token verify groups on the
         # superblock ledger, py_helix_decode_group_index advancement) exists
@@ -628,19 +635,10 @@ def get_kv_cache_manager_cls(
             return CppMambaHybridCacheManager
 
         _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
-        if sparse_attn_algorithm == "qsa":
-            return get_sparse_attn_kv_cache_manager(
-                sparse_attn_config, use_kv_cache_manager_v2=True)
-        return family_cls
+        return manager_cls
     elif uses_sparse_kv_cache_manager:
-        if sparse_attn_algorithm == "qsa":
-            # The QSA manager extends the hybrid manager because it must retain
-            # both paged attention data and recurrent GDN state.
-            raise ValueError(
-                "QSA sparse attention currently requires a hybrid Mamba / "
-                "linear-attention model.")
-        return get_sparse_attn_kv_cache_manager(sparse_attn_config,
-                                                use_kv_cache_manager_v2=use_v2)
+        return resolve_sparse_attn_kv_cache_manager(
+            sparse_attn_config, use_kv_cache_manager_v2=use_v2)
     else:
         return _non_hybrid_kv_cache_manager_cls(model_config, kv_cache_config)
 
@@ -743,6 +741,14 @@ class CacheCost:
         return self.slope * tokens + self.intercept
 
 
+def _resolve_attention_backend(model_config: ModelConfig) -> type:
+    """Resolve the attention backend class for whole-model workspace queries."""
+    from ..attention.backends.utils import get_attention_backend
+
+    return (resolve_attention_backend_cls(model_config)
+            or get_attention_backend(model_config.attn_backend))
+
+
 def get_attention_workspace_bytes_per_token(model_config, mapping) -> int:
     """Per-token workspace headroom the model's selected attention backend declares.
 
@@ -753,33 +759,25 @@ def get_attention_workspace_bytes_per_token(model_config, mapping) -> int:
     workspace is reserved and no admission cap is installed for it. See ``ATTENTION_DEVELOPER_GUIDE.md``
     §2.3.
     """
-    from ..attention.backends.utils import get_attention_backend
-
     # Resolved without ``sparse_params``: those are per-layer, while this workspace is one buffer shared
     # across every attention layer, so the declaration is a whole-model question. The sparse backends all
     # derive from the dense class and inherit its declaration, which reads the sparse gate off model_config.
-    return get_attention_backend(
-        model_config.attn_backend).runtime_workspace_bytes_per_token(
-            model_config, mapping)
+    return _resolve_attention_backend(
+        model_config).runtime_workspace_bytes_per_token(model_config, mapping)
 
 
 def get_attention_workspace_is_chunked_prefill_bounded(model_config) -> bool:
     """Whether chunked prefill bounds the selected backend's runtime workspace."""
-    from ..attention.backends.utils import get_attention_backend
-
-    return get_attention_backend(
-        model_config.attn_backend).runtime_workspace_is_chunked_prefill_bounded(
-            model_config)
+    return _resolve_attention_backend(
+        model_config).runtime_workspace_is_chunked_prefill_bounded(model_config)
 
 
 def get_attention_workspace_min_tokens(
         model_config: ModelConfig, mapping: Mapping, *, max_num_tokens: int,
         runtime_features: AttentionRuntimeFeatures) -> int:
     """Minimum staging capacity declared by the model's selected backend."""
-    from ..attention.backends.utils import get_attention_backend
-
-    return get_attention_backend(
-        model_config.attn_backend).runtime_workspace_min_tokens(
+    return _resolve_attention_backend(
+        model_config).runtime_workspace_min_tokens(
             model_config,
             mapping,
             max_num_tokens=max_num_tokens,
@@ -789,15 +787,9 @@ def get_attention_workspace_min_tokens(
 def get_attention_workspace_fixed_bytes(model_config, mapping,
                                         **capacities) -> int:
     """Capacity-sized reserve declared by the model's selected backend."""
-    from ..attention.backends.utils import get_attention_backend
-    backend = get_attention_backend(model_config.attn_backend)
-    if config_utils.is_glm5_next(model_config.pretrained_config):
-        # glm5_next layers select the glm_kpool sparse backend themselves, so
-        # model_config carries no sparse_attention_config naming it.
-        from ..attention.backends.sparse.glm_kpool import \
-            GlmKpoolSparseAttention as backend
-    return backend.runtime_workspace_fixed_bytes(model_config, mapping,
-                                                 **capacities)
+    return _resolve_attention_backend(
+        model_config).runtime_workspace_fixed_bytes(model_config, mapping,
+                                                    **capacities)
 
 
 def get_attention_workspace_profiled_tokens(model_config: ModelConfig, *,
@@ -805,10 +797,8 @@ def get_attention_workspace_profiled_tokens(model_config: ModelConfig, *,
                                             max_num_tokens: int,
                                             max_batch_size: int) -> int:
     """Staging actually executed by the selected backend during profiling."""
-    from ..attention.backends.utils import get_attention_backend
-
-    return get_attention_backend(
-        model_config.attn_backend).runtime_workspace_profiled_tokens(
+    return _resolve_attention_backend(
+        model_config).runtime_workspace_profiled_tokens(
             model_config,
             profiled_prompt_len=profiled_prompt_len,
             max_num_tokens=max_num_tokens,

@@ -46,17 +46,9 @@ it for these questions:
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
 | Legacy cache parameters (V1 managers, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
-| Whether the model is a recurrent architecture | `ModelConfig.declares_recurrent_state` and `declares_recurrent_state` (`models/modeling_utils.py`), called in `pyexecutor/_util.py`, `model_engine.py` and `py_executor_creator.py` |
-| Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks the model class (`resolve_recurrent_kv_cache_manager_cls`) |
+| Whether the model is a recurrent architecture | `ModelConfig.declares_recurrent_state` and `declares_recurrent_state` (`models/modeling_utils.py`), called in `pyexecutor/_util.py`, `model_loader.py`, `model_engine.py`, `py_executor_creator.py` and `tools/layer_wise_benchmarks/runner.py` |
+| Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which calls `resolve_recurrent_kv_cache_manager_cls`. It checks `modeling_v2_target.get_recurrent_kv_cache_manager_cls` first, then the registered model class, or `@recurrent_kv_cache_managers` when no built-in class is registered |
 | How a recurrent manager is constructed | `_create_kv_cache_manager`; see "Construction" below |
-
-The predicate `is_hybrid_linear` (`pyexecutor/config_utils.py`) is still read in three places:
-
-- The entry of `get_kv_cache_manager_cls` and `_validate_and_adjust_mamba_snapshot_config` in
-  `pyexecutor/model_loader.py`. Either can be given the composite config of Nemotron-H multimodal,
-  Qwen3.5 VL or MiniCPM-V 4.6. The predicate does not recognise these configs while their wrappers
-  declare state, so reading the declaration there changes the answer for these models.
-- `tools/layer_wise_benchmarks`, which constructs its cache managers on its own.
 
 The per-family predicates remain elsewhere in shared code, for example where the arguments of a
 V1 hybrid manager are chosen ("Construction" below), and so do `isinstance` checks on the
@@ -192,7 +184,7 @@ What a reader does then:
 | Reader | Without a recurrent-state declaration |
 |---|---|
 | `extract_mamba_kv_cache_params` | Raises `ValueError` |
-| `get_kv_cache_manager_cls` | Raises `ValueError` for a config that `is_hybrid_linear` recognises |
+| `get_kv_cache_manager_cls` | Raises `ValueError` when only one of `get_recurrent_state_spec` and `get_recurrent_kv_cache_manager_cls` is declared; otherwise routes as a model without recurrent state |
 | `_create_kv_cache_manager` | Builds the manager class through the branches of a model without recurrent state |
 | The layer counts and the "is it a recurrent architecture" readers | Answer as for a model without recurrent state |
 
@@ -566,22 +558,20 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    backbone. Accept both the composite config and the text config used to build that model.
    Forward `requires_kv_cache_manager_v2` when the model overrides it. The loader reads it on
    the wrapper class.
-4. Add the family's predicate to `is_hybrid_linear` in `pyexecutor/config_utils.py`, which the
-   entry of `get_kv_cache_manager_cls` and the snapshot validation of the loader read. That entry
-   rejects a config the predicate recognises unless both its state and manager class are declared.
-5. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
+4. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
    family's state. They hold it only for a family with a branch in
    `legacy_recurrent_manager_arguments` (`mamba_cache_manager/legacy.py`); for any other family,
    a setting that leads to a V1 manager fails at construction. For a model that returns `True`,
-   `get_kv_cache_manager_cls` returns the family class after the V1 rejections and does not reach
-   the later checks of the shared V2 route: block reuse with pool rebalancing, and the QSA route.
-6. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
-7. When a verification forward writes state beside the base state that a rejection has to undo,
-
+   `get_kv_cache_manager_cls` rejects `use_kv_cache_manager_v2=False`, non-Python or non-NIXL
+   disaggregated transceivers, and `TRTLLM_USE_PY_MAMBA` or `TLLM_MAMBA_MANAGER_PREFERENCE`. It then
+   enforces `_validate_v2_mamba_block_reuse_without_rebalance` and returns the resolved V2 manager
+   class.
+5. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
+6. When a verification forward writes state beside the base state that a rejection has to undo,
    hold what it staged on the family's manager and commit it in an override of
    `_commit_auxiliary_speculative_state()` (see Speculative acceptance for the workers that raise
    the phase).
-8. Add the family's configuration to `test_recurrent_state_spec.py`. The test compares the
+7. Add the family's configuration to `test_recurrent_state_spec.py`. The test compares the
    declaration with the buffers the manager allocates, and with the family's geometry function
    when the declaration is converted from one.
-9. `tools/layer_wise_benchmarks` supports a family only through a branch of its own.
+8. `tools/layer_wise_benchmarks` supports a family only through a branch of its own.

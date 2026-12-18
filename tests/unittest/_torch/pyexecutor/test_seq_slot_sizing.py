@@ -512,7 +512,9 @@ def test_sleep_keeps_selected_sparse_v2_manager(algorithm: str) -> None:
         sparse_attention_config=SimpleNamespace(algorithm=algorithm),
     )
 
-    manager = util_module.get_sparse_attn_kv_cache_manager(
+    from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
+
+    manager = get_sparse_attn_kv_cache_manager(
         model_config.sparse_attention_config, use_kv_cache_manager_v2=True
     )
     assert issubclass(manager, KVCacheManagerV2)

@@ -353,7 +353,13 @@ required operator or sparse path already exists.
 **Workspace memory-accounting contract.** The KV-cache estimator profiles peak
 memory against an empty cache and hands the rest to the KV pool, so a workspace
 sized by a runtime quantity the profiling forward never drives to its serving
-maximum is under-reserved and can OOM mid-forward. If a backend stages such a
+maximum is under-reserved and can OOM mid-forward. The estimator resolves the
+backend class through `resolve_attention_backend_cls(model_config)` before it
+falls back to `get_attention_backend(model_config.attn_backend)`. It checks
+`modeling_v2_target.get_attention_backend_cls` first, then the registered model
+class. Models whose layers instantiate a specialized backend without
+`model_config.sparse_attention_config` override `get_attention_backend_cls`, and
+VLM wrappers forward it to their text decoder. If a backend stages such a
 buffer, declare its per-token cost via
 `runtime_workspace_bytes_per_token(model_config, mapping)` (default `0`): the
 estimator reserves it from the KV budget and the scheduler caps the driving sum.

@@ -724,21 +724,49 @@ def test_kv_cache_reserve_covers_every_planned_call(capacities, fp8):
         assert max(_call_costs(backend, calls)) * 4 <= reserve
 
 
-def test_kv_cache_sizing_reserves_the_context_score_bound():
+def test_kv_cache_sizing_reserves_the_context_score_bound() -> None:
     from tensorrt_llm._torch.pyexecutor._util import get_attention_workspace_fixed_bytes
 
     capacities = dict(
         max_batch_size=64, max_num_tokens=16384, max_seq_len=131072, enable_cuda_graph=True
     )
 
-    def reserve(model_type):
+    def reserve(
+        architecture: str,
+        model_type: str,
+        *,
+        attn_backend: str = "TRTLLM",
+        modeling_v2_target: type | None = None,
+    ) -> int:
         config = SimpleNamespace(
-            attn_backend="TRTLLM",
+            attn_backend=attn_backend,
             sparse_attention_config=None,
-            pretrained_config=SimpleNamespace(model_type=model_type),
+            modeling_v2_target=modeling_v2_target,
+            pretrained_config=SimpleNamespace(architectures=[architecture], model_type=model_type),
         )
         return get_attention_workspace_fixed_bytes(config, None, **capacities)
 
     bound = GlmKpoolSparseAttention._CONTEXT_SCORE_ELEMENTS * 4
-    assert reserve("glm5_next") == reserve("glm5_next_text") == bound
-    assert reserve("llama") == 0
+    assert (
+        reserve("Glm5NextForConditionalGeneration", "glm5_next")
+        == reserve("Glm5NextForCausalLM", "glm5_next_text")
+        == bound
+    )
+    assert reserve("Glm5NextForCausalLM", "glm5_next_text", attn_backend="VANILLA") == 0
+    assert reserve("LlamaForCausalLM", "llama") == 0
+
+    class _CustomBackend:
+        @classmethod
+        def runtime_workspace_fixed_bytes(
+            cls, model_config: object, mapping: object, **kwargs: object
+        ) -> int:
+            return 12345
+
+    class _CustomTarget:
+        @staticmethod
+        def get_attention_backend_cls(
+            pretrained_config: object, attn_backend: str = "TRTLLM"
+        ) -> type:
+            return _CustomBackend
+
+    assert reserve("LlamaForCausalLM", "llama", modeling_v2_target=_CustomTarget) == 12345
