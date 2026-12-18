@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import settle_ties
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.selection import settle_ties
 
 # Settle geometry rows: the width/keep axes flip the WIDTH and KEEP_COUNT
 # static_range trip counts across the 256-lane BLOCK.
@@ -106,7 +106,6 @@ def test_settle_matches_torch_oracle(eviction_mode, width, keep_count):
             provisional,
             output_actual,
             request_count=request_count,
-            selection_rows_per_request=selection_rows,
         )
         torch.cuda.synchronize(device)
 
@@ -153,7 +152,6 @@ def test_settle_handles_topk_sentinel_padding():
         provisional,
         output,
         request_count=rows_total,
-        selection_rows_per_request=1,
     )
     torch.cuda.synchronize(device)
 

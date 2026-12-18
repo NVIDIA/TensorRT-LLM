@@ -13,6 +13,8 @@ from unittest import mock
 
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
+
 
 def encode_block_offsets(page_ids: torch.Tensor) -> torch.Tensor:
     """Native V2 [pool, request, K/V, block] layout: K = 2*page, V = K+1."""
@@ -112,7 +114,9 @@ def build_compaction(**overrides):
     destination bases, and hands the test's pre-settled
     ``kept_token_ordinals`` in as the decision rows. Returns the opaque
     ``params`` plus a test-side mirror of the caller-owned inputs."""
-    from tensorrt_llm._torch.kv_cache_compression.compaction import build_compaction_params
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+        build_compaction_params,
+    )
 
     args = dict(
         eviction_mode="union",
@@ -208,7 +212,7 @@ def run_compaction(compaction):
     """Replica of the round's move stage in production order: SWA
     destination rebase, then ``compact`` loops the opaque params (each packs
     its decision rows into move sources and fires its native moves)."""
-    from tensorrt_llm._torch.kv_cache_compression.compaction import compact
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import compact
 
     if compaction["swa_destination_bases"] is not None:
         torch.add(
@@ -228,7 +232,6 @@ def make_bare_staging(device, *, max_requests, staged_blocks_per_seq):
     staging = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     staging.kv_cache_manager = None
     staging.draft_kv_cache_manager = None
-    staging._request_capacity = max_requests
     staging.budget = 4
     staging._swa_window = None
     staging._draft_protected_tail_capacity = 0
@@ -375,8 +378,8 @@ def make_eviction_request(
     target_cache=None,
     draft_cache=None,
 ):
-    """One due request shaped exactly like ``_evict_due_requests`` builds."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import _EvictionRequest
+    """One due request shaped exactly like ``on_generation_step_end`` builds."""
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import _EvictionRequest
 
     if request is None:
         request = SimpleNamespace(
@@ -413,7 +416,7 @@ def make_request(request_id, **overrides):
 
 @contextmanager
 def mocked_eviction_internals(manager):
-    """Run the real ``_evict_due_requests`` transaction around a mocked round executor."""
+    """Run the real ``on_generation_step_end`` transaction around a mocked round executor."""
     with mock.patch.object(manager, "_execute_eviction_round") as execute:
         yield SimpleNamespace(execute=execute)
 
@@ -516,21 +519,20 @@ def make_cute_buffers(
     manager = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     manager.kv_cache_manager = SimpleNamespace(
         max_seq_len=requested_tokens,
+        max_batch_size=max_requests,
         num_pools=max(layer_pool_ids) + 1,
         tokens_per_block=tokens_per_block,
         max_blocks_per_seq=source_blocks,
         host_kv_cache_block_offsets=torch.empty(1, 1, 2, source_blocks, dtype=torch.int32),
-        mapping=SimpleNamespace(tp_size=1, tp_rank=0, enable_attention_dp=False),
+        mapping=SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True),
         uses_device_page_table=False,
     )
     manager.draft_kv_cache_manager = None
     manager._draft_protected_tail_capacity = 0
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
-    manager._request_capacity = max_requests
+    manager.round_buffers = CompressionBuffers(max_requests, layer_pools[0].device)
     manager._selection_width_capacity = decode_width
-    manager._batch_workspace_attempts = 0
-    manager._batch_workspace_ooms = 0
     manager._phase_omega = omega
     manager.budget = keep_count
     manager._protected_tail_capacity = protected_tail_capacity
@@ -545,19 +547,10 @@ def make_cute_buffers(
     manager._num_kv_heads = int(layer_pools[0].shape[2])
     manager._union_tp_mapping = None
     manager._swa_window = None
-    manager._allocate_metadata_buffers(
-        layer_pools[0].device,
-        num_freqs=int(q_real.shape[2]),
-    )
-    manager._allocate_selection_buffers(layer_pools[0].device, tp_size=1)
-    manager._score_scratch = None
-    manager._score_token_capacity = 0
-    manager._launch_score = None
-    manager._compaction_params = ()
-    manager._staging_reuse_event = torch.cuda.Event()
-    manager._staging_reuse_event.record(torch.cuda.current_stream(layer_pools[0].device))
-    manager._compaction_done_event = torch.cuda.Event()
-    manager._compaction_done_event.record(torch.cuda.current_stream(layer_pools[0].device))
+    manager._allocate_round_metadata()
+    manager._allocate_phase_buffers(int(q_real.shape[2]))
+    manager._allocate_selection_buffers(tp_size=1)
+    manager._bind_compaction()
     manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
     return manager
 

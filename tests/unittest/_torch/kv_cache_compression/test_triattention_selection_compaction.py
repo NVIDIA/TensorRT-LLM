@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import CompressionBuffers
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
@@ -49,14 +50,14 @@ def _make_selection_buffers(
     """Allocate the production selection buffers without score or compaction."""
     tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     tri.eviction_mode = eviction_mode
-    tri._request_capacity = max_requests
+    tri.round_buffers = CompressionBuffers(max_requests, device)
     tri._selection_width_capacity = width
     tri.budget = keep_count
     tri._num_layers = num_layers
     tri._num_q_heads = num_query_heads
     tri._num_kv_heads = num_kv_heads
     tri._prompt_lengths_device = torch.zeros(max_requests, dtype=torch.int32, device=device)
-    tri._allocate_selection_buffers(device, tp_size=1)
+    tri._allocate_selection_buffers(tp_size=1)
     return tri
 
 
@@ -78,7 +79,7 @@ def _select_per_head(tri, scores, *, normalize_scores):
         per_layer=tri.eviction_mode == "per_layer_perhead",
         normalize_scores=normalize_scores,
     )
-    tri._select_kept_ordinals(tri._request_capacity)
+    tri._select_kept_ordinals(tri.round_buffers.capacity)
 
 
 def _stable_topk(row: torch.Tensor, width: int, keep_count: int) -> torch.Tensor:
@@ -204,7 +205,7 @@ def test_union_eager_cuda_resolves_heavy_ties_and_ragged_lengths(keep_count, wid
         torch.tensor([prompt_len] * request_count, dtype=torch.int32, device=device)
     )
     tri._selection_scores_rows.copy_(scores.amax(dim=1))
-    tri._select_kept_ordinals(tri._request_capacity)
+    tri._select_kept_ordinals(tri.round_buffers.capacity)
     actual = tri._kept_ordinal_rows.cpu()
 
     combined = scores.amax(dim=1).cpu()
@@ -602,9 +603,7 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
 
 def test_fold_union_ranks_matches_max_oracle():
     """The TP union fold is an exact elementwise max over the gathered rank blocks."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import (
-        fold_union_ranks,
-    )
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.selection import fold_union_ranks
 
     device = torch.device("cuda", torch.cuda.current_device())
     tp_size, request_count, width = 4, 3, 300

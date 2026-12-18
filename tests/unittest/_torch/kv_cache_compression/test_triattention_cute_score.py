@@ -344,15 +344,13 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             optional = tri._try_score_workspace(2)
             assert optional is not None
             del optional
-    assert tri._batch_workspace_attempts == 2
-    assert tri._batch_workspace_ooms == 0
 
     with mock.patch.object(torch.cuda, "mem_get_info") as query:
         assert tri._try_score_workspace(1) is None
         with mock.patch.object(tri, "_union_tp_mapping", object()):
             assert tri._try_score_workspace(2) is None
         with pytest.raises(ValueError, match="batch capacity"):
-            tri._try_score_workspace(tri._request_capacity + 1)
+            tri._try_score_workspace(tri.round_buffers.capacity + 1)
         query.assert_not_called()
 
     # Exercise allocation failure through the scheduling entry point, including
@@ -417,13 +415,9 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                     tri, "_execute_eviction_round", wraps=tri._execute_eviction_round
                 ) as execute,
             ):
-                tri._evict_due_requests(batch)
+                tri.on_generation_step_end(batch)
             torch.cuda.synchronize()
             allocate.assert_called_once()
-            assert (
-                tri._batch_workspace_ooms
-                == ("union", "per_head", "per_layer_perhead").index(mode) + 1
-            )
             assert execute.call_count == 2
             assert [call.args[0][0].request for call in execute.call_args_list] == requests
             assert all(

@@ -286,7 +286,7 @@ class TestCompressedTokenPublication:
         manager.kv_cache_manager.kv_cache_map = {7: cache}
 
         with _mocked_eviction_internals(manager) as internals:
-            manager._evict_due_requests(SimpleNamespace(generation_requests=[request]))
+            manager.on_generation_step_end(SimpleNamespace(generation_requests=[request]))
 
         internals.execute.assert_not_called()
         assert request.py_num_compressed_tokens == 0
@@ -301,7 +301,7 @@ class TestEvictionLifecycle:
             context_requests_last_chunk=[],
             generation_requests=[_make_request(7)],
         )
-        with mock.patch.object(manager, "_evict_due_requests") as evict_due:
+        with mock.patch.object(manager, "on_generation_step_end") as evict_due:
             manager.prepare_resources(batch)
             evict_due.assert_not_called()
 
@@ -363,7 +363,7 @@ class TestEvictionLifecycle:
         batch = SimpleNamespace(generation_requests=[first_request, second_request])
 
         with _mocked_eviction_internals(manager) as internals:
-            manager._evict_due_requests(batch)
+            manager.on_generation_step_end(batch)
             # Only the active request launched in the first round.
             eviction_requests = internals.execute.call_args.args[0]
             assert [item.request.py_request_id for item in eviction_requests] == [7]
@@ -372,7 +372,7 @@ class TestEvictionLifecycle:
             second_cache.is_active = True
             # Resumption executes one more token before the next final update.
             second_cache.capacity += 1
-            manager._evict_due_requests(SimpleNamespace(generation_requests=[second_request]))
+            manager.on_generation_step_end(SimpleNamespace(generation_requests=[second_request]))
 
         resumed = internals.execute.call_args.args[0]
         assert [item.request.py_request_id for item in resumed] == [8]
@@ -384,7 +384,7 @@ class TestEvictionLifecycle:
 
         with _mocked_eviction_internals(manager) as internals:
             with pytest.raises(RuntimeError, match="selection width"):
-                manager._evict_due_requests(batch)
+                manager.on_generation_step_end(batch)
 
         internals.execute.assert_not_called()
 
@@ -416,7 +416,7 @@ class TestEvictionLifecycle:
         mgr._draft_protected_tail_capacity = 1
 
         with _mocked_eviction_internals(mgr) as internals:
-            mgr._evict_due_requests(batch)
+            mgr.on_generation_step_end(batch)
 
         # Tail excluded from the source length; keep target = prompt + budget.
         internals.execute.assert_called_once()
@@ -454,7 +454,7 @@ class TestEvictionLifecycle:
         )
 
         with _mocked_eviction_internals(manager) as internals:
-            manager._evict_due_requests(SimpleNamespace(generation_requests=[request]))
+            manager.on_generation_step_end(SimpleNamespace(generation_requests=[request]))
 
         eviction_requests = internals.execute.call_args.args[0]
         assert eviction_requests[0].source_length == physical_confirmed
