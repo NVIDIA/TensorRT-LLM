@@ -586,7 +586,7 @@ def _cpu_mrope_model(
         assert isinstance(hf.vision_config, Qwen3VLVisionConfig)
         hf.vision_config.deepstack_visual_indexes = []
     hf._attn_implementation = "eager"
-    config = ModelConfig(pretrained_config=hf, max_num_tokens=8)
+    config = ModelConfig(pretrained_config=hf, max_num_tokens=8, disable_mm_encoder=True)
 
     # Exercise the real wrapper and engine setup with small, deterministic CPU weights.
     def language_model(config: ModelConfig) -> torch.nn.Embedding:
@@ -608,7 +608,6 @@ def _cpu_mrope_model(
             torch, factory, lambda *args, op=original, **kw: op(*args, **(kw | {"device": "cpu"}))
         )
     module = modeling_qwen2vl if owner is modeling_qwen2vl.Qwen2VLModelBase else modeling_qwen3vl
-    monkeypatch.setattr(module, "_is_mm_disagg", lambda: True)
     monkeypatch.setattr(module.AutoModelForCausalLM, "from_config", language_model)
     monkeypatch.setattr(owner, "init_mrope_embedding", init_mrope_embedding)
     return owner(config, disable_fuse_rope=disable_fuse_rope)
@@ -645,8 +644,6 @@ def _mrope_engine_on_cpu(
         lambda engine, _: engine._initialize_decoder_runner(runner),
     )
     model = _cpu_mrope_model(monkeypatch, owner)
-    # The model loader copies the setting into the model's config, which the engine reads.
-    model.model_config.disable_mm_encoder = args.disable_mm_encoder
     engine = model_engine.ModelEngine(
         model_path="dummy", llm_args=args, mapping=model.model_config.mapping, model=model
     )
