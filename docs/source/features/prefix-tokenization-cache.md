@@ -108,14 +108,19 @@ The same switch enables reuse for compatible Qwen2-VL, Qwen2.5-VL, Qwen3-VL and 
 This includes Qwen4-Exp checkpoints that use the stock Qwen3-VL processor.
 A processor that expands token IDs directly keeps its native path.
 Hugging Face expands the media placeholders first. The cache splits eligible prompts after isolated message and vision markers.
-Each segment uses one cache entry. Its entire expanded text must match for the processor to reuse its IDs.
+The entire expanded segment must match for the processor to reuse its IDs.
 Dropping an image or editing a message preserves reuse of unchanged segments on either side.
 The processor tokenizes all distinct missing segments in one batch. It still processes the media on every request.
 Unsupported tokenizers and custom text options, such as truncation, use the original tokenizer call.
 
 The media processor can use a different tokenizer from the text processor.
 Each frontend keeps a separate media cache and a copy of the checkpoint tokenizer for default calls.
-The size limits apply to each cache separately. Media requests always use the local cache, even with conversation routing enabled.
+The media cache counts each distinct segment once. It retains at most `TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS` characters.
+Its strings, int32 IDs and lookup index together use at most twice this number of bytes (128 MiB by default).
+The prompt count limit applies only to the text cache. Both caches use the same minimum prompt length.
+A lookup refreshes the start of a conversation last, so eviction first removes its older, less recently used tail segments.
+Under memory pressure, a new segment that replaces another stays first in line for eviction until a lookup reuses it.
+Media requests always use the local cache, even with conversation routing enabled.
 
 ## Split encode
 

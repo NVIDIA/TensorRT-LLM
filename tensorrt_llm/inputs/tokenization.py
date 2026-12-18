@@ -147,6 +147,10 @@ class MediaTokenizer:
         if set(markers) <= {t.content for t in added}:
             processor.tokenizer = cls(tokenizer, markers)
 
+    def __reduce__(self) -> tuple:
+        """Rebuild copies with a private tokenizer and an empty cache."""
+        return type(self), (self._tokenizer, self._GLM if self._glm else self._QWEN)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._tokenizer, name)
 

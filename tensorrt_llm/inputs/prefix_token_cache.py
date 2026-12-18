@@ -40,6 +40,7 @@ import contextlib
 import copy
 import os
 import re
+import sys
 import threading
 from array import array
 from collections import OrderedDict
@@ -576,8 +577,7 @@ class PrefixTokenCache:
         return (
             f"{self.hits}/{total} hits ({rate:.1%}, {self.divergent_hits} divergent), "
             f"{self.resync_failures} resync fallbacks, {self.routed} routed, "
-            f"{self.route_failures} route failures, "
-            f"{len(self._entries)} entries, {self._total_chars} cached chars"
+            f"{self.route_failures} route failures, {self._occupancy()}"
             + (
                 f", {self.split_encodes} texts cut into pieces"
                 + (" (no text was cut)" if self.split_encodes == 0 else "")
@@ -585,6 +585,9 @@ class PrefixTokenCache:
                 else ""
             )
         )
+
+    def _occupancy(self) -> str:
+        return f"{len(self._entries)} entries, {self._total_chars} cached chars"
 
     def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
         found = self._lookup(text)
@@ -845,26 +848,68 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
     """Reuse exact segments of an expanded prompt, including segments after edits.
 
     The tokenizer must isolate each marker before normalization and BPE merges.
-    Each segment occupies one entry in the local LRU.
+    Charge each distinct segment once against the text cache's memory budget.
     """
 
     def __init__(self, config: PrefixTokenCacheConfig, markers: tuple[str, ...]) -> None:
         super().__init__(config)
         self._markers = re.compile("|".join(map(re.escape, markers)))
+        self._segments: OrderedDict[str, array] = OrderedDict()
+        self._payload_bytes = 0
 
-    def _bucket_key(self, text: str) -> int:
-        return hash(text)
+    @property
+    def _total_bytes(self) -> int:
+        return self._payload_bytes + sys.getsizeof(self._segments) if self._segments else 0
+
+    def _occupancy(self) -> str:
+        return (
+            f"{len(self._segments)} segments, {self._total_chars} cached chars, "
+            f"{self._total_bytes} bytes"
+        )
 
     def _lookup_segments(self, parts: list[str]) -> dict[str, array]:
         found = {}
         with self._lock:
-            for part in parts:
-                for eid, entry in self._buckets.get(self._bucket_key(part), {}).items():
-                    if entry.text == part:
-                        self._entries.move_to_end(eid)
-                        found[part] = entry.ids
-                        break
+            # Refresh the head last so the oldest conversation loses its tail first.
+            for part in reversed(parts):
+                ids = self._segments.get(part)
+                if ids is not None:
+                    self._segments.move_to_end(part)
+                    found[part] = ids
         return found
+
+    def _store_segments(self, parts: list[str], fresh: dict[str, list[int]]) -> None:
+        """Caller holds the lock. Count string storage, packed IDs and the LRU index."""
+        limit = self._config.max_total_chars
+        evicted = False
+        for part in reversed(parts):
+            if part in self._segments:
+                self._segments.move_to_end(part)
+                continue
+            if part not in fresh or len(part) > limit:
+                continue
+            ids = array("i", fresh[part])
+            size = sys.getsizeof(part) + sys.getsizeof(ids)
+            if size > 2 * limit:
+                continue
+            self._segments[part] = ids
+            self._total_chars += len(part)
+            self._payload_bytes += size
+            while self._total_chars > limit or self._total_bytes > 2 * limit:
+                text, old = self._segments.popitem(last=False)
+                self._total_chars -= len(text)
+                self._payload_bytes -= sys.getsizeof(text) + sys.getsizeof(old)
+                evicted = True
+                if not self._segments:
+                    # Release the index allocation when even one entry exceeds the budget.
+                    self._segments.clear()
+
+        # Under pressure, give new segments priority only on a second use.
+        # Keep their tails first so a scan cannot displace every active head.
+        if evicted:
+            for part in fresh:
+                if part in self._segments:
+                    self._segments.move_to_end(part, last=False)
 
     def _encode(self, tokenizer: Callable[..., Mapping[str, Sequence]], text: str) -> list[int]:
         parts = []
@@ -888,8 +933,8 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
                 self.hits += 1
             else:
                 self.misses += 1
-            for part, ids in fresh.items():
-                self._insert(part, ids, len(ids), len(part), array("i"), array("i"))
+            if fresh:
+                self._store_segments(parts, fresh)
 
         result = []
         for part in parts:

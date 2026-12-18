@@ -1629,7 +1629,7 @@ def _make_qwen_media_processor(model, tokenizer=None):
     return processor
 
 
-def _qwen_media_tokenizer():
+def _qwen_media_tokenizer(message_marker: str = "<|im_start|>"):
     from tokenizers import processors
     from tokenizers.pre_tokenizers import ByteLevel
     from transformers import Qwen2Tokenizer
@@ -1638,7 +1638,7 @@ def _qwen_media_tokenizer():
         vocab={char: i for i, char in enumerate(sorted(ByteLevel.alphabet()))},
         merges=[],
         additional_special_tokens=[
-            "<|im_start|>",
+            message_marker,
             "<|im_end|>",
             "<|vision_start|>",
             "<|vision_end|>",
@@ -1776,19 +1776,59 @@ def test_qwen_media_prefix_cache_segments(monkeypatch) -> None:
 
 @pytest.mark.cpu_only
 def test_qwen_media_prefix_cache_eviction(monkeypatch) -> None:
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "2")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "1")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "1")
+
+    def make() -> MediaTokenizer:
+        hf = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer()).processor
+        MediaTokenizer.install(hf)
+        return hf.tokenizer
+
+    first, second = "system A<|im_start|>", "system B<|im_start|>"
+    prompts = (first + "a", second + "b")
+    probe = make()
+    for text in prompts:
+        probe._cache.encode(probe._plain, text)
+    # Fit both conversations, then force one eviction after refreshing each.
+    limit = (probe._cache._total_bytes + 1) // 2
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS", str(limit))
+    adapter = make()
+    cache = adapter._cache
+    for text in (*prompts, *prompts, "c"):
+        ids = cache.encode(adapter._plain, text)
+        assert ids == adapter.encode(text, add_special_tokens=False)
+        assert cache._total_bytes <= 2 * limit
+    assert (cache.hits, cache.misses) == (2, 3)
+    assert set(cache._segments) == {first, second, "b", "c"}
+    assert cache._total_chars == len(first) + len(second) + 2
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS", "128")
+    tiny = make()
+    empty_size = sys.getsizeof(tiny._cache._segments)
+    assert tiny._cache.encode(tiny._plain, "a") == tiny.encode("a", add_special_tokens=False)
+    assert not tiny._cache._segments
+    assert sys.getsizeof(tiny._cache._segments) == empty_size
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_copy(monkeypatch) -> None:
+    import pickle
+
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "1")
     hf = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer()).processor
+    text = ["system<|vision_start|><|image_pad|><|vision_end|>"]
+    expected = dict(hf.tokenizer(text, padding=True))
     MediaTokenizer.install(hf)
-    cache = hf.tokenizer._cache
-    tokenizer = hf.tokenizer._plain
-    shared = "system<|im_start|>"
-    for tail in ("a", "b", "a"):
-        text = shared + tail
-        assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
-        assert len(cache._entries) == 2 and cache._total_chars == len(text)
-        assert set(cache._lookup_segments([shared, "a", "b"])) == {shared, tail}
-    assert (cache.hits, cache.misses) == (2, 1)
+    assert hf.tokenizer._plain.backend_tokenizer is not hf.tokenizer.backend_tokenizer
+    assert hf.tokenizer(text, padding=True) == expected
+    assert hf.tokenizer._cache._segments
+    for restored in (copy.deepcopy(hf), pickle.loads(pickle.dumps(hf))):
+        adapter = restored.tokenizer
+        assert isinstance(adapter, MediaTokenizer)
+        assert not adapter._cache._segments
+        assert adapter(text, padding=True) == expected
+        assert (adapter._cache.hits, adapter._cache.misses) == (0, 1)
+    assert hf.tokenizer._cache.requests == 1
 
 
 @pytest.mark.cpu_only
@@ -1830,22 +1870,57 @@ def test_qwen_media_prefix_cache_fast_backend() -> None:
 
 @pytest.mark.cpu_only
 def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
-    from tokenizers import AddedToken, pre_tokenizers
+    from tokenizers import AddedToken, normalizers, pre_tokenizers
     from tokenizers.processors import TemplateProcessing
+    from transformers import Qwen2Tokenizer
+
+    def reject(tokenizer: Qwen2Tokenizer) -> None:
+        hf = _make_qwen_media_processor("qwen3", tokenizer).processor
+        MediaTokenizer.install(hf)
+        assert hf.tokenizer is tokenizer
 
     overlap = _qwen_media_tokenizer()
     overlap.add_tokens([AddedToken("<|im_start|>user", normalized=False)])
+    reject(overlap)
     bos = _qwen_media_tokenizer()
     bos.backend_tokenizer.post_processor = TemplateProcessing(
         single="<|im_start|> $A",
         special_tokens=[("<|im_start|>", bos.convert_tokens_to_ids("<|im_start|>"))],
     )
+    reject(bos)
+    template = _qwen_media_tokenizer()
+    template.backend_tokenizer.post_processor = TemplateProcessing(single="$A $A")
+    reject(template)
+    # Isolate the HF special token count from the backend processor type.
+    counted = _qwen_media_tokenizer()
+    with patch.object(counted, "num_special_tokens_to_add", return_value=1):
+        reject(counted)
     positional = _qwen_media_tokenizer()
     positional.backend_tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme="first")
-    for tokenizer in (overlap, bos, positional):
-        hf = _make_qwen_media_processor("qwen3", tokenizer).processor
-        MediaTokenizer.install(hf)
-        assert hf.tokenizer is tokenizer
+    reject(positional)
+    prefixed = _qwen_media_tokenizer()
+    split, _ = prefixed.backend_tokenizer.pre_tokenizer
+    prefixed.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [split, pre_tokenizers.ByteLevel(add_prefix_space=True, use_regex=False)]
+    )
+    reject(prefixed)
+    normalized = _qwen_media_tokenizer()
+    normalized.backend_tokenizer.normalizer = normalizers.Lowercase()
+    reject(normalized)
+    reject(_qwen_media_tokenizer("<|different_start|>"))
+    for flag in ("normalized", "single_word", "lstrip", "rstrip"):
+        extra = _qwen_media_tokenizer()
+        extra.add_tokens([AddedToken("<extra>", special=True, **{flag: True})])
+        reject(extra)
+    unpadded = _qwen_media_tokenizer()
+    unpadded.pad_token = None
+    reject(unpadded)
+    spaced = _qwen_media_tokenizer()
+    spaced.add_prefix_space = True
+    reject(spaced)
+    split_special = _qwen_media_tokenizer()
+    split_special.split_special_tokens = True
+    reject(split_special)
 
 
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):
