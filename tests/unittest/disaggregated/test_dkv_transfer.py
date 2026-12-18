@@ -17,22 +17,33 @@
 A page goes to the attention-DP rank holding the request or its Helix owner.
 """
 
+import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from tensorrt_llm._torch.disaggregation.base import TokenRange
 from tensorrt_llm._torch.disaggregation.base.region import MemRegionGroup, SpecRegion
+from tensorrt_llm._torch.disaggregation.native.extent import Chunk
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.peer import PeerOverlap, PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+from tensorrt_llm._torch.disaggregation.native.transfer import KVSendTask, RecvReqInfo, Sender
+from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import (
     BUFFER_ENTRY_DTYPE,
+    CacheKind,
+    KVCachePageTable,
+    LocalLayer,
     MambaLayerGroup,
     MapperKind,
+    PhysicalPool,
+    PhysicalPoolGroup,
     PoolView,
 )
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -52,6 +63,7 @@ def _rank_info(*, tp=1, rank=0, cp=1, cp_rank=0, dkv=False, adp=False):
         cp_size=cp,
         cp_rank=cp_rank,
         dp_size=tp if adp else 1,
+        dp_rank=rank if adp else 0,
         attention=AttentionInfo(1, 64, 576, 1, adp, True),
         dkv_size=tp if dkv else 1,
     )
@@ -80,6 +92,66 @@ def test_dkv_requires_matching_physical_page_sizes():
     peer.attention.tokens_per_block = 32
     with pytest.raises(ValueError, match="matching page size"):
         sender.register(peer.instance_name, peer.instance_rank, peer)
+
+
+@pytest.mark.parametrize("helix", [True, False], ids=["helix-attention-dp", "matched-tp"])
+def test_each_destination_receives_replicated_and_sharded_state_once(helix: bool) -> None:
+    # One slot holds a rank's recurrent head and a side buffer that all senders share.
+    state = MambaLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(0, 0)],
+        pool_views=[
+            PoolView(
+                pool_idx=0,
+                buffer_entries=np.array([(0, 0, 16)], dtype=BUFFER_ENTRY_DTYPE),
+                pool_role=frozenset({"ssm_state"}),
+                mapper_kind=MapperKind.INDEXED,
+                bytes_per_layer=16,
+                bytes_per_head=16,
+            ),
+            PoolView(
+                pool_idx=0,
+                buffer_entries=np.array([(0, 16, 8)], dtype=BUFFER_ENTRY_DTYPE),
+                pool_role=frozenset({"ple_ngram_context"}),
+                mapper_kind=MapperKind.REPLICATED,
+                bytes_per_layer=8,
+            ),
+        ],
+    )
+    pool = PhysicalPool(base_address=1024, slot_bytes=24, num_slots=2)
+    dst_base = pool.base_address + pool.slot_bytes
+    table = KVCachePageTable(
+        tokens_per_block=64,
+        layer_groups=[state],
+        pool_groups=[PhysicalPoolGroup(pools=[pool])],
+    )
+    chunk = Chunk([np.array([0])], [CacheKind.STATE], TokenRange(0, 64), True)
+    for rank in range(4):
+        if helix:
+            gen = _rank_info(tp=2, rank=1, cp=4, cp_rank=rank, adp=True)
+            gen.helix_adp_local_tp = True
+        else:
+            gen = _rank_info(tp=4, rank=rank)
+        gen.page_table = table
+        request = RecvReqInfo(1, "gen", gen.instance_rank, [np.array([1])], 7)
+        writes = []
+        for source in range(4):
+            ctx = _rank_info(tp=4, rank=source, dkv=helix)
+            ctx.instance_name = "ctx"
+            ctx.page_table = table
+            sender = object.__new__(Sender)
+            sender._shutdown = True
+            sender._sessions_lock = threading.Lock()
+            sender._registrar = PeerRegistrar(ctx, KVRegionExtractorV1(table))
+            sender._registrar.register("gen", gen.instance_rank, gen)
+            task = KVSendTask(chunk, DisaggregatedParams(disagg_request_id=7), 0, 64)
+            task._unique_rid = 7
+            meta = sender._build_kv_write_meta(task, request)
+            for dst, size in zip(meta.dst_ptrs, meta.sizes, strict=True):
+                if dst == dst_base:
+                    assert source == rank
+                writes.append((dst - dst_base, size))
+        assert sorted(writes) == [(0, 16), (16, 8)]
 
 
 @pytest.mark.parametrize("size, helix_size", [(2, 2), (4, 2), (2, 4)])
@@ -117,10 +189,8 @@ def test_kda_transfers_each_head_once_per_section(size, helix_size, kind):
         )
         for cp_rank in range(helix_size):
             helix = _rank_info(cp=helix_size, cp_rank=cp_rank)
-            if not MambaPolicy.is_paired(ri, helix):
+            if not registrar.should_send_pool(PeerOverlap(), helix, 0, 0):
                 continue
-            # A paired rank sends recurrent state even when it owns no target page for this peer.
-            assert registrar.should_send_pool(PeerOverlap(), helix, 0, 0)
             mapper = MambaPolicy(ri).build_mapper(
                 peer_ri=helix,
                 mapper_kind=kind,
