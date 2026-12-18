@@ -911,13 +911,15 @@ def helix_agg_schedule_check_requested() -> bool:
     return os.environ.get("TLLM_HELIX_AGG_CHECK_SCHEDULE", "0") == "1"
 
 
-def helix_agg_dsa_whole_prompts(mapping: Mapping, sparse_attention_config) -> bool:
+def helix_agg_dsa_whole_prompts(mapping: Mapping, model: torch.nn.Module) -> bool:
     """Whether aggregated Helix runs DSA under TLLM_HELIX_AGG_ENABLE_DSA. Its prefill cannot continue a prompt that
-    has cached tokens, so each prompt must run in one context chunk."""
+    has cached tokens, so each prompt must run in one context chunk. Reads nothing from mapping or model without the
+    opt-in."""
+    if os.environ.get("TLLM_HELIX_AGG_ENABLE_DSA", "0") != "1":
+        return False
     return (
         mapping.has_cp_helix()
-        and getattr(sparse_attention_config, "algorithm", None) == "dsa"
-        and os.environ.get("TLLM_HELIX_AGG_ENABLE_DSA", "0") == "1"
+        and getattr(model.model_config.sparse_attention_config, "algorithm", None) == "dsa"
     )
 
 
