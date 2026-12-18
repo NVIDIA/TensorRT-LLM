@@ -2259,11 +2259,6 @@ def executor_request_to_llm_request(
     # Preserve input-processor values and fill only missing entries when a
     # directly constructed executor request carries the public MropeConfig.
     py_multimodal_data = inputs.multimodal_data
-    # A decode keyed by item digests needs no media payload. Without digests,
-    # the empty dict stays as the media marker that KV sharing checks.
-    if (llm_request_type == LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
-            and not py_multimodal_data and multimodal_hashes is not None):
-        py_multimodal_data = None
     if executor_request.mrope_config is not None:
         if py_multimodal_data is None:
             py_multimodal_data = {}

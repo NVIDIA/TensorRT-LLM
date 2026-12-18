@@ -398,7 +398,7 @@ The KV cache and encoder cache use the same identity for each media item. When t
 
 For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A `VideoData` that carries `raw_bytes_hash`, such as one returned by `load_video` or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without `raw_bytes_hash`, changes the digest.
 
-For requests with item digests, admission rejects conflicting handoff values and token runs that are out of order or extend past the prompt. These checks apply with `kv_cache_config.enable_block_reuse` on or off. Admission compares token runs with the embedding mask only when the media payload includes that mask. When decode has no local identity, it checks the context layout against the media tokens that the processor declares. When decode computes its own hashes, conflicting context hashes cannot replace them.
+For aggregated and prefill requests with item digests, admission checks the handoff values and token runs. It rejects conflicting values and runs that are out of order or extend past the prompt. These checks apply with `kv_cache_config.enable_block_reuse` on or off. Admission compares token runs with the embedding mask only when the media payload includes that mask. A generation-only request uses its own media, attached embeddings or prepared item hashes. Prompt token IDs alone supply no media identity.
 
 You can optionally supply a UUID string for each item through `multi_modal_uuids`. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid. If the processing settings cannot be serialized, the item gets a random digest and shares no cache entries.
 
@@ -420,7 +420,7 @@ prompt = TextPrompt(
 - Changing the content or processing settings produces a different item digest even when the UUID stays the same.
 - **User Isolation**: Same content with different UUIDs produces different cache entries, enabling per-user or per-session cache isolation.
 - A `cache_salt` scopes multimodal encoder cache entries as well as KV blocks.
-- **Stable Event Identifiers**: `get_kv_cache_events()` returns the original UUID in V1's `hash` field. V2 returns the item digest in `hash`. A worker that received the caller's UUID also includes it in `uuid`. A generation worker that received only the context worker's hashes and token layout omits that field.
+- **Stable Event Identifiers**: `get_kv_cache_events()` returns the original UUID in V1's `hash` field. V2 returns the item digest in `hash`. A worker that received the caller's UUID also includes it in `uuid`.
 - Use `None` for an individual item or omit `multi_modal_uuids` altogether to key those items by content and processing settings alone.
 - **Cross-Modality Support**: Different modalities (images, videos) can each have their own UUIDs.
 

@@ -1166,29 +1166,7 @@ def test_embedding_bias_values_are_checked_without_a_vocabulary_size(bad_value: 
 
 
 def test_admission_checks_media_identity_of_each_request() -> None:
-    from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
-    from tensorrt_llm.bindings.executor import MultimodalInput, Request
     from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
-
-    def decode(request_id, identity=None, **handoff):
-        params = DisaggregatedParams(
-            request_type="generation_only",
-            ctx_request_id=request_id,
-            first_gen_tokens=[1],
-            **handoff,
-        )
-        native = Request(
-            [5, 7, 5, 7, 5],
-            1,
-            type=params.get_request_type(),
-            context_phase_params=params.get_context_phase_params(),
-        )
-        if identity is not None:
-            native.multimodal_input = identity
-        envelope = ExecutorRequest.adapt(native)
-        envelope.inputs.disaggregated_params = params
-        envelope.inputs.multimodal_data = {}
-        return executor_request_to_llm_request(request_id, envelope, [], False)
 
     def request(request_id, **options):
         return LlmRequest(
@@ -1211,11 +1189,6 @@ def test_admission_checks_media_identity_of_each_request() -> None:
     mask = torch.tensor([0, 1, 1, 2, 2])
     sparse = request(1, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **record)
     missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
-    generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
-    gen = decode(3, multimodal_positions=[1], multimodal_lengths=[2])
-    # Without digests the empty payload still marks media for KV sharing.
-    assert gen.py_multimodal_data == {}
-    assert decode(11, MultimodalInput([[1] * 8], [1], [2])).py_multimodal_data is None
     wrong_runs = request(
         4,
         py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
@@ -1224,6 +1197,13 @@ def test_admission_checks_media_identity_of_each_request() -> None:
     prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
     keyed_conflict = request(13, **record)
     keyed_conflict.py_disaggregated_params = DisaggregatedParams(
+        request_type="context_only", multimodal_hashes=[[2] * 8]
+    )
+    # Generation uses only the identity on the request.
+    generation = request(
+        14, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, **record
+    )
+    generation.py_disaggregated_params = DisaggregatedParams(
         request_type="generation_only", multimodal_hashes=[[2] * 8]
     )
     framing = {
@@ -1231,14 +1211,6 @@ def test_admission_checks_media_identity_of_each_request() -> None:
         "multimodal_embed_mask_cumsum": torch.tensor([0, 0, 0, 1, 1]),
     }
     framed = request(8, py_multimodal_data=framing, **record)
-    text = request(
-        9,
-        llm_request_type=generation_only,
-        py_multimodal_data={
-            "mrope_config": {},
-            "multimodal_embed_mask_cumsum": torch.zeros_like(mask),
-        },
-    )
     missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
     # One item that ends past the 5-token prompt, with and without runs.
     one_run = {"multimodal_item_run_cu_offsets": [0, 1], "multimodal_run_lengths": [2]}
@@ -1261,7 +1233,7 @@ def test_admission_checks_media_identity_of_each_request() -> None:
     def with_layout(request_id, data, offsets, starts, sizes, bound=span):
         bound = request(request_id, py_multimodal_data=data, **bound)
         bound.py_disaggregated_params = DisaggregatedParams(
-            request_type="generation_only",
+            request_type="context_only",
             multimodal_input_layout=MultimodalInputLayout(
                 prompt_token_ids=[5, 7, 5, 7, 5],
                 multimodal_lengths=[2],
@@ -1285,12 +1257,11 @@ def test_admission_checks_media_identity_of_each_request() -> None:
     requests = [
         sparse,
         missing,
-        gen,
         wrong_runs,
         prepared,
         keyed_conflict,
+        generation,
         framed,
-        text,
         missing_runs,
         past_prompt,
         in_prompt,
@@ -1328,61 +1299,6 @@ def test_admission_checks_media_identity_of_each_request() -> None:
     )
     assert "provided together" in errors[missing_runs.request_id]
     assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
-
-
-def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
-    from tensorrt_llm._torch.pyexecutor.request_utils import merge_helix_requests
-    from tensorrt_llm.bindings.executor import MultimodalInput, Request
-    from tensorrt_llm.bindings.executor import SamplingConfig as NativeSamplingConfig
-    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
-
-    tokens = list(range(1, 17))
-    params = DisaggregatedParams(
-        request_type="generation_only",
-        ctx_request_id=1,
-        first_gen_tokens=[1],
-        multimodal_input_layout=MultimodalInputLayout(
-            prompt_token_ids=tokens,
-            multimodal_positions=[10],
-            multimodal_lengths=[4],
-            multimodal_embedding_lengths=[4],
-            multimodal_item_run_cu_offsets=[0, 1],
-            multimodal_run_positions=[10],
-            multimodal_run_lengths=[4],
-        ),
-    )
-    native = Request(
-        tokens,
-        1,
-        sampling_config=NativeSamplingConfig(num_return_sequences=2),
-        type=params.get_request_type(),
-        context_phase_params=params.get_context_phase_params(),
-    )
-    # Decode binds the context's item identity to the full prompt.
-    native.multimodal_input = MultimodalInput([[1] * 8], [10], [4], None, [0, 1], [10], [4])
-    envelope = ExecutorRequest.adapt(native)
-    envelope.inputs.disaggregated_params = params
-    item = RequestQueueItem(1, envelope, child_req_ids=[2])
-
-    # Each of four ranks holds 4 prompt tokens; the item starts at prompt position 10.
-    for rank in range(4):
-        requests = merge_helix_requests(
-            [item],
-            cp_rank=rank,
-            cp_size=4,
-            tokens_per_block=4,
-            exclude_last_generation_logits=False,
-        )
-        assert len(requests) == 2
-        assert all(req.multimodal_hashes == [[1] * 8] for req in requests)
-        assert all(
-            req.multimodal_run_positions == [10] and req.multimodal_run_lengths == [4]
-            for req in requests
-        )
-        assert all(req.total_input_len_cp == len(tokens) for req in requests)
-        executor = _make_admission_executor(None, requests)
-        assert PyExecutor._fetch_and_activate_new_requests(executor) == requests
-        executor._handle_errors.assert_not_called()
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:

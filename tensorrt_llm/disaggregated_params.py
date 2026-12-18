@@ -29,13 +29,6 @@ if TYPE_CHECKING:
     from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 
 
-def unshared_multimodal_hashes(num_items: int) -> List[List[int]]:
-    """One random digest for the items of a request, so they share no cache entries."""
-    # From the OS: a seeded or forked NumPy state would repeat the digest.
-    vals = np.frombuffer(os.urandom(32), dtype=np.int32).tolist()
-    return [vals] * num_items
-
-
 class DisaggScheduleStyle(IntEnum):
     CONTEXT_FIRST = 0
     GENERATION_FIRST = 1
@@ -192,13 +185,12 @@ class DisaggregatedParams:
                     assert len(mm_hash) == 8, "mm_hash must be a list of 8 integers"
                     assert all(isinstance(x, int) for x in mm_hash), "mm_hash must contain integers"
             else:
-                # if user did not provide mm embedding handles, kvcache reuse will be disabled
                 assert len(self.multimodal_embedding_handles) > 0, (
                     "multimodal_embedding_handles must be provided"
                 )
-                self.multimodal_hashes = unshared_multimodal_hashes(
-                    len(self.multimodal_embedding_handles)
-                )
+                # A seeded NumPy generator can repeat a digest for unrelated encoder outputs.
+                vals = np.frombuffer(os.urandom(32), dtype=np.int32).tolist()
+                self.multimodal_hashes = [vals] * len(self.multimodal_embedding_handles)
 
 
 # Snowflake global disagg request id, 64-bit / positive int64 (MSB reserved 0):

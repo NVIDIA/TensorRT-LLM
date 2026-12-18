@@ -11374,8 +11374,8 @@ class PyExecutor:
 
         _validate_connector_admission(
             getattr(self, "kv_connector_manager", None), request)
-        if getattr(request, "multimodal_hashes", None) is not None:
-            # A Helix generation rank holds a prompt slice; runs use full-prompt positions.
+        if (getattr(request, "multimodal_hashes", None) is not None
+                and not request.is_generation_only_request):
             llm_request._check_mm_identity(request, request.total_input_len_cp)
         # GUARANTEED_NO_EVICT rejects an impossible request on arrival through
         # `_validate_request_budget`; the manager checks it again at admission.

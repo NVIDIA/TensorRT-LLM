@@ -16,7 +16,6 @@ from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Literal,
                     NamedTuple, Optional, Union)
 from weakref import WeakMethod
 
-import numpy as np
 import torch
 
 from tensorrt_llm.llmapi import tracing
@@ -859,16 +858,14 @@ class GenerationResultBase:
             if isinstance(context_phase_params, DisaggregatedParams):
                 self._disaggregated_params = context_phase_params
             elif context_phase_params is not None:
-                existing_disagg_params = self.disaggregated_params or DisaggregatedParams(
-                )
-                hashes = existing_disagg_params.multimodal_hashes
+                existing_disagg_params = self.disaggregated_params
                 remote_tail_start = getattr(response_result,
                                             "remote_tail_start", None)
                 # Use `replace` to preserve things like `mrope_position_ids_handle` and
                 # `mrope_position_deltas_handle`. However, explicitly set
                 # `multimodal_embedding_handles=None` since they should no longer be needed.
                 self._disaggregated_params = dataclasses.replace(
-                    existing_disagg_params,
+                    existing_disagg_params or DisaggregatedParams(),
                     request_type="context_only",
                     first_gen_tokens=[] if remote_tail_start is not None else
                     context_phase_params.first_gen_tokens,
@@ -880,9 +877,7 @@ class GenerationResultBase:
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
                     remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
-                    multimodal_input_layout=(
-                        existing_disagg_params.multimodal_input_layout
-                        if hashes else None),
+                    multimodal_input_layout=None,
                     prompt_embeds=getattr(
                         getattr(self, "_generation_request", None),
                         "prompt_embeds", None)
@@ -892,10 +887,11 @@ class GenerationResultBase:
             if (mm_embedding_handles :=
                     getattr(response_result, "mm_embedding_handles",
                             None)) is not None:
+                params = self._disaggregated_params or DisaggregatedParams()
                 self._disaggregated_params = dataclasses.replace(
-                    self._disaggregated_params
-                    or DisaggregatedParams(multimodal_hashes=getattr(
-                        self, "_multimodal_hashes", None)),
+                    params,
+                    multimodal_hashes=getattr(self, "_multimodal_hashes", None)
+                    or params.multimodal_hashes,
                     multimodal_embedding_handles=mm_embedding_handles)
 
             finish_reasons = response_result.finish_reasons
@@ -1529,46 +1525,14 @@ class GenerationResult(GenerationResultBase):
         self._multimodal_hashes = [
             list(digest) for digest in mm_input.multimodal_hashes
         ] if mm_input else None
-        if mm_input is not None and disaggregated_params is not None:
-            layout = disaggregated_params.multimodal_input_layout
-            if disaggregated_params.request_type == "context_only":
-                # Decode must use the token layout bound by this context worker.
-                from ...inputs.multimodal import MultimodalInputLayout
-
-                lengths = list(mm_input.multimodal_lengths)
-                assert params is not None and params.multimodal_data is not None
-                specials = params.multimodal_data.get("special_token_offsets")
-                metadata = params.item_metadata
-                embedding_lengths = (metadata.output_embedding_lengths
-                                     if metadata is not None else None)
-                if embedding_lengths is not None:
-                    embedding_lengths = list(embedding_lengths)
-                elif specials is not None and len(specials):
-                    # The offsets mark a set of positions; count them in order.
-                    ends = np.cumsum(lengths)
-                    embedding_lengths = np.diff(
-                        ends - np.searchsorted(np.unique(specials), ends),
-                        prepend=0).tolist()
-                else:
-                    embedding_lengths = lengths
-                layout = MultimodalInputLayout(
-                    prompt_token_ids=list(generation_request.prompt_token_ids),
-                    multimodal_lengths=lengths,
-                    multimodal_positions=list(mm_input.multimodal_positions),
-                    multimodal_embedding_lengths=embedding_lengths,
-                    special_token_offsets=list(specials)
-                    if specials is not None else None,
-                    **{
-                        name: list(values)
-                        for name, values in mm_input.run_metadata().items()
-                    },
-                )
+        if (disaggregated_params is not None
+                and disaggregated_params.request_type == "context_only"
+                and mm_input is not None):
+            # Seed before postprocessing workers receive the request metadata.
             self._disaggregated_params = dataclasses.replace(
                 disaggregated_params,
-                multimodal_hashes=self._multimodal_hashes,
                 multimodal_positions=list(mm_input.multimodal_positions),
                 multimodal_lengths=list(mm_input.multimodal_lengths),
-                multimodal_input_layout=layout,
             )
 
     @property

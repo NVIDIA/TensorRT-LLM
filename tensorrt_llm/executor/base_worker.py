@@ -2619,12 +2619,14 @@ def _send_rsp_to_postproc(
                 and not sampling_params.return_perf_metrics
                 and is_wire_id(response.client_id)):
             clients.add(response.client_id)
-        if (sampling_params is not None and disaggregated_params is None
+        if (sampling_params is not None
                 and not isinstance(response, ErrorResponse)
                 and is_llm_response(response)
                 and not response.has_error() and getattr(
-                    response.result, "mm_embedding_handles", None) is not None):
-            disaggregated_params = DisaggregatedParams(
+                    response.result, "mm_embedding_handles", None) is not None
+                and result._multimodal_hashes is not None):
+            disaggregated_params = dataclasses.replace(
+                disaggregated_params or DisaggregatedParams(),
                 multimodal_hashes=result._multimodal_hashes)
         inp = PostprocWorker.Input(
             response,
