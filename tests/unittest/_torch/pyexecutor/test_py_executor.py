@@ -3209,6 +3209,7 @@ def test_idle_entry_refreshes_load_before_waiting():
 def test_capacity_and_load_use_the_same_pool_group_units():
     class Manager:
         tokens_per_block = 32
+        capacity_tokens_per_block = 128
         blocks_in_primary_pool = 100
 
         def get_primary_block_counts(self):
@@ -3218,7 +3219,11 @@ def test_capacity_and_load_use_the_same_pool_group_units():
     executor._kv_load_tracker.record_local(
         executor._kv_load_tracker.sample(executor._kv_cache_capacity)
     )
-    assert executor.get_kv_cache_capacity()["maxNumBlocks"] == 200
+    assert executor.get_kv_cache_capacity() == {
+        "maxNumBlocks": 200,
+        "tokensPerBlock": 128,
+        "maxNumTokens": 25600,
+    }
     assert executor.get_kv_cache_load()["totalKvBlocks"] == 200
     assert executor.get_kv_cache_load()["usedKvBlocks"] == 150
 
@@ -3226,6 +3231,7 @@ def test_capacity_and_load_use_the_same_pool_group_units():
 def test_kv_pool_rebalance_refreshes_capacity_without_mixing_discovery_metadata():
     class Manager:
         tokens_per_block = 32
+        capacity_tokens_per_block = tokens_per_block
 
         def __init__(self):
             self.total_blocks = 100

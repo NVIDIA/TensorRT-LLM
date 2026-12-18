@@ -61,6 +61,7 @@ from tensorrt_llm._torch.pyexecutor.sampler import SampleStateTensors
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RemoteTailPhase
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import (
+    DynamicBatch,
     SteadyMtpPrepare,
     SteadyMtpRecord,
     steady_glue_enabled,
@@ -161,6 +162,14 @@ def uses_full_generation_page_table(
         and getattr(spec_config, "_use_shared_kv_cache", False)
         and hasattr(attn_metadata, "apply_spec_decode_kv_lens_offsets")
     )
+
+
+def _consume_onehot_slot(request: LlmRequest, slots: list[int]) -> None:
+    """Collect each request's one-hot draft probability slot once."""
+    if getattr(request, "py_needs_onehot_draft_probs", False):
+        if request.py_seq_slot is not None:
+            slots.append(request.py_seq_slot)
+        request.py_needs_onehot_draft_probs = False
 
 
 def _get_context_prompt_lookahead_token(request: LlmRequest, chunk_end: int) -> int:
@@ -1100,7 +1109,16 @@ class DecoderInputPreparer:
             stage_rng = False
             if self.runtime_hooks.pack_spec_rng_uploads:
                 stage_rng = True
+            graph_widths = ()
+            if self._config.steady_decode_prepare and spec_config.draft_len_schedule:
+                mapping = cuda_graph_runner.dynamic_draft_len_mapping or {}
+                graph_widths = tuple(
+                    self.get_runtime_tokens_per_gen_step(k)
+                    for k in sorted(set(mapping.values()))
+                    if k > 0
+                )
             self._steady_mtp = SteadyMtpPrepare(
+                graph_tokens_per_step=graph_widths,
                 max_batch_size=self._config.max_batch_size,
                 max_num_tokens=self._config.max_num_tokens,
                 max_tokens_per_step=self.get_runtime_tokens_per_gen_step(
@@ -1133,16 +1151,12 @@ class DecoderInputPreparer:
         promoted_context_request_ids: frozenset[int],
         runtime_draft_len: int,
         is_dummy: bool,
-    ) -> Literal["steady", "admit"] | None:
+    ) -> Literal["steady", "admit"] | DynamicBatch | None:
         """Check whether the recorded steady one-model MTP decode prepare applies.
 
-        The record is only kept by a full pass whose batch consisted of generation
-        requests that all verified their previous device drafts or all took their
-        first step, plus any CUDA graph padding rows (see _record_steady_mtp).
-        Returns "steady" when the step runs the same requests on the same slots and
-        metadata, "admit" when the model has ``steady_decode_prepare`` and the step's
-        requests all join on that metadata and padding rows (SteadyMtpPrepare.admits),
-        else None.
+        A full pass records a generation batch when all requests verify device drafts or all start on this worker.
+        Return "steady" for unchanged requests and slots, or "admit" for a full admission with unchanged padding.
+        Return a DynamicBatch for compatible changes in the same graph bucket. Otherwise return None.
         """
         if (
             steady_mtp is None
@@ -1162,7 +1176,9 @@ class DecoderInputPreparer:
             requests, attn_metadata, spec_metadata, runtime_draft_len
         ):
             return "admit"
-        return None
+        return steady_mtp.matches_dynamic(
+            requests, attn_metadata, spec_metadata, new_tensors_device, runtime_draft_len
+        )
 
     @nvtx_range("_apply_steady_mtp_fast_prepare")
     def _apply_steady_mtp_fast_prepare(
@@ -1177,9 +1193,9 @@ class DecoderInputPreparer:
         runtime_draft_len: int,
         gather_context_logits: bool,
         admit: bool = False,
+        dynamic: DynamicBatch | None = None,
     ) -> PreparedInputs:
-        """Prepare inputs for an unchanged one-model MTP decode batch, or with ``admit``
-        for requests that join on its metadata and padding rows.
+        """Prepare a recorded MTP batch, a full admission or a dynamic update in its graph bucket.
 
         The speculative counterpart of _apply_steady_gen_fast_prepare: one
         kernel writes the device inputs the full pass writes (see
@@ -1193,16 +1209,23 @@ class DecoderInputPreparer:
         use_full_prepare = (
             steady_mtp.steady_decode_prepare or self.breakable_cuda_graph_runner is not None
         )
+        padding_gen_slots = []
         if admit:
             steady_mtp.admit(requests)
             for request in requests:
+                request.py_batch_idx = request.py_seq_slot
+        elif dynamic is not None:
+            steady_mtp.update_dynamic(requests, dynamic)
+            for request in requests[: dynamic.num_new]:
+                _consume_onehot_slot(request, padding_gen_slots)
                 request.py_batch_idx = request.py_seq_slot
         elif record.has_placeholder_drafts:
             # All rows now verify device drafts. Update the captured mask once per batch.
             assert spec_metadata.real_draft_rows is not None
             spec_metadata.real_draft_rows[: len(requests)].fill_(True)
             if spec_metadata.draft_prob_lens is not None:
-                spec_metadata.draft_prob_lens[: len(requests)].fill_(runtime_draft_len)
+                # Repeated graph padding rows keep the zero probability length from the full pass.
+                spec_metadata.draft_prob_lens[: len(record.slots)].fill_(runtime_draft_len)
             record.has_placeholder_drafts = False
         rng_state = None
         rng_rows = steady_mtp.rng_rows()
@@ -1219,6 +1242,7 @@ class DecoderInputPreparer:
                 self._buffers,
                 attn_metadata,
                 from_host=admit,
+                dynamic=dynamic,
                 copy_host_positions=use_full_prepare,
                 rng_state=rng_state,
                 rng_buffers=(
@@ -1263,7 +1287,9 @@ class DecoderInputPreparer:
                     allow_final_window=self.replays_final_windows_only(),
                 )
         with nvtx_range("steady_mtp_metadata_prepare"):
-            steady_mtp.prepare_attention(attn_metadata, kv_lens, admitted=admit)
+            steady_mtp.prepare_attention(
+                attn_metadata, kv_lens, batch_changed=admit or dynamic is not None
+            )
 
         if not use_full_prepare:
             inputs = self._build_unchanged_mtp_inputs(
@@ -1289,12 +1315,13 @@ class DecoderInputPreparer:
                 sequence_lengths=list(record.sequence_lengths),
                 request_ids=list(record.request_ids),
                 draft_lens=step.draft_lens,
+                padding_gen_slots=padding_gen_slots,
                 gather_ids=step.gather_ids,
                 num_cached_tokens_per_seq=num_cached_tokens_per_seq,
                 extend_requests=requests,
             ),
         )
-        if admit and self._mark_real_drafts:
+        if (admit or dynamic is not None) and self._mark_real_drafts:
             assert self._config.spec_config is not None
             self._mark_real_draft_rows(
                 host, scheduled_requests, self._config.spec_config, runtime_draft_len
@@ -1324,14 +1351,14 @@ class DecoderInputPreparer:
             sampling_populated=rng_rows is not None,
         )
         self._record_iter_states(host, scheduled_requests)
-        if admit:
-            # What the full pass of these first steps leaves for the next one.
+        if admit or dynamic is not None:
+            # Keep the same predecessor state as a full pass.
             self.previous_request_ids = list(record.request_ids)
-            self.has_previous_device_draft = (
-                isinstance(new_tensors_device, SampleStateTensorsSpec)
-                and new_tensors_device.next_draft_tokens is not None
-            )
-            self._dspark_prev_covers_batch = False
+        self.has_previous_device_draft = (
+            isinstance(new_tensors_device, SampleStateTensorsSpec)
+            and new_tensors_device.next_draft_tokens is not None
+        )
+        self._dspark_prev_covers_batch = not admit and (dynamic is None or not dynamic.num_new)
         return PreparedInputs(
             inputs, static_inputs_staged=static_inputs_staged, pre_replay_staged=glue
         )
@@ -1466,6 +1493,9 @@ class DecoderInputPreparer:
         runtime_draft_len = resolve_runtime_draft_len(spec_config, runtime_draft_len)
 
         steady_mtp = self._steady_mtp if enable_spec_decode else None
+        if not enable_spec_decode and self._steady_mtp is not None:
+            # A non-speculative step can overwrite the record's shared graph buffers.
+            self._steady_mtp.invalidate()
 
         fast_inputs = self._prepare_inputs_fast_path(
             scheduled_requests,
@@ -1516,6 +1546,7 @@ class DecoderInputPreparer:
                     runtime_draft_len,
                     gather_context_logits,
                     admit=steady_mode == "admit",
+                    dynamic=steady_mode if isinstance(steady_mode, DynamicBatch) else None,
                 ),
                 scheduled_requests,
                 kv_cache_manager,
@@ -2212,10 +2243,7 @@ class DecoderInputPreparer:
                 extend_tokens_emitted = num_packed * runtime_tokens_per_gen_step
         for request in extend_requests[num_packed:] if num_packed else extend_requests:
             is_promoted_context = request.py_request_id in promoted_context_request_ids
-            if getattr(request, "py_needs_onehot_draft_probs", False):
-                if request.py_seq_slot is not None:
-                    padding_gen_slots.append(request.py_seq_slot)
-                request.py_needs_onehot_draft_probs = False  # consume once
+            _consume_onehot_slot(request, padding_gen_slots)
             request_ids.append(request.py_request_id)
             # the request has no previous tensor:
             # (1) next_draft_tokens_device is None, which means overlap scheduler is disabled; or
@@ -2427,10 +2455,7 @@ class DecoderInputPreparer:
             return 0
         requests = extend_requests[:count] if count < len(extend_requests) else extend_requests
         for request in requests:
-            if getattr(request, "py_needs_onehot_draft_probs", False):
-                if request.py_seq_slot is not None:
-                    lists.padding_gen_slots.append(request.py_seq_slot)
-                request.py_needs_onehot_draft_probs = False
+            _consume_onehot_slot(request, lists.padding_gen_slots)
         past_seen = np.fromiter(
             (request.max_beam_num_tokens for request in requests), dtype=np.int64, count=count
         )
@@ -3835,6 +3860,8 @@ class DecoderInputPreparer:
             and self.guided_decoder is None
             and not promoted_context_request_ids
             and host.num_ctx_requests == 0
+            and not host.locality_domain_reorder
+            and attn_metadata.num_contexts == 0
             and scheduled_requests.num_context_requests == 0
             and (not padding or steady_decode_prepare)
             and not host.lists.generation_requests

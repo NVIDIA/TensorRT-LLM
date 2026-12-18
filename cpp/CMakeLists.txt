@@ -512,6 +512,16 @@ else()
   set(CMAKE_CXX_FLAGS "/wd4996 /wd4505 /wd4100 ${CMAKE_CXX_FLAGS}")
 endif()
 
+# GCC 15 and newer report -Warray-bounds and -Wstringop-overflow on code that
+# GCC 13 accepts. A report depends on the optimizer, so unrelated code in the
+# same function can add or remove it. These two warnings stay visible, and
+# WARNING_IS_ERROR does not make them errors.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION
+                                            VERSION_GREATER_EQUAL 15)
+  set(CMAKE_CXX_FLAGS
+      "-Wno-error=array-bounds -Wno-error=stringop-overflow ${CMAKE_CXX_FLAGS}")
+endif()
+
 # A Windows header file defines max() and min() macros, which break our macro
 # declarations.
 if(WIN32)
