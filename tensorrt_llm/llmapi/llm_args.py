@@ -10915,7 +10915,8 @@ class TorchLlmArgs(BaseLlmArgs):
                 or self.kv_connector_config is not None
                 or self.speculative_config is not None
                 or self.max_beam_width != 1 or self.context_parallel_size != 1
-                or cache.enable_kv_pool_rebalance or self.sleep_config is not None):
+                or cache.enable_kv_pool_rebalance
+                or self.sleep_config is not None):
             raise ValueError(
                 "fp8_k_nvfp4_v requires dense single-beam attention without "
                 "speculation, context parallelism, connectors, compression, "
@@ -12070,8 +12071,8 @@ class TorchLlmArgs(BaseLlmArgs):
         assert self.quant_config is not None
         if self.kv_cache_config.dtype == "auto":
             return self
-        elif self.kv_cache_config.dtype in ('fp8', 'fp8_ds_mla', 'fp8_k_nvfp4_v',
-                                            'mixed_nvfp4_fp8'):
+        elif self.kv_cache_config.dtype in ('fp8', 'fp8_ds_mla',
+                                            'fp8_k_nvfp4_v', 'mixed_nvfp4_fp8'):
             self.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
         elif self.kv_cache_config.dtype == 'nvfp4':
             self.quant_config.kv_cache_quant_algo = QuantAlgo.NVFP4

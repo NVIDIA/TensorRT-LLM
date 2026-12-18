@@ -1434,7 +1434,8 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._host_paged_kv_indptr_decode: Optional[torch.Tensor] = None
         self._uses_full_generation_page_table = False
         self._max_num_blocks_per_seq = 0
-        self._fp8_k_nvfp4_v_tables: Optional[Dict[Optional[int], torch.Tensor]] = None
+        self._fp8_k_nvfp4_v_tables: Optional[Dict[Optional[int],
+                                                  torch.Tensor]] = None
         if getattr(self.kv_cache_manager, "is_fp8_k_nvfp4_v", False) is True:
             if not hasattr(flashinfer, "paged_fp8_k_nvfp4_v_fmha"):
                 raise RuntimeError(
@@ -2147,7 +2148,8 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             if self._fp8_k_nvfp4_v_tables is not None:
                 # Keep lengths and page tables at stable addresses across graph replays.
                 if not use_full_generation_page_table:
-                    self._logical_kv_lens[:self.num_seqs].copy_(position_kv_lens)
+                    self._logical_kv_lens[:self.num_seqs].copy_(
+                        position_kv_lens)
                 self._max_q_len = int(self.seq_lens_kv.numpy().max())
                 self._write_xqa_block_tables(self._fp8_k_nvfp4_v_tables,
                                              self.max_num_requests,
@@ -3033,9 +3035,11 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 metadata.kv_cache_manager.get_buffers(self.layer_idx,
                                                       kv_layout="HND"),
                 table[:metadata.num_seqs], metadata.batch_indices,
-                metadata.positions, metadata._logical_kv_lens[:metadata.num_seqs],
+                metadata.positions,
+                metadata._logical_kv_lens[:metadata.num_seqs],
                 metadata.qo_indptr[:metadata.num_seqs + 1], metadata._max_q_len,
-                output.view_as(q), _softmax_scale(self.head_dim, self.q_scaling))
+                output.view_as(q), _softmax_scale(self.head_dim,
+                                                  self.q_scaling))
             return
 
         # MLA dispatch
