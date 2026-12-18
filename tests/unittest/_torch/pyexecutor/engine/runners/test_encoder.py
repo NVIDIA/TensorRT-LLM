@@ -484,6 +484,7 @@ def test_multi_item_batch_runs_eagerly_without_context_logits() -> None:
 
     graph.multi_item_graph_metadata.assert_not_called()
     runner._prepare_encoder_batch.assert_called_once()
+    assert runner._prepare_encoder_batch.call_args.kwargs["multi_item_part_lens"] == [[1, 1]]
     assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
 
 
