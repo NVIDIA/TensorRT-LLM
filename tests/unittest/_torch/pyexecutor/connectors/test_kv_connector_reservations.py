@@ -194,10 +194,10 @@ def test_confirmed_async_load_survives_a_second_output_build(manager, req):
     assert manager.worker.get_connector_meta().new_requests == []
 
 
-@pytest.mark.parametrize("already_bound", [False, True])
-def test_unstarted_load_can_be_released_without_dispatch(manager, req, already_bound):
+@pytest.mark.parametrize("after_handle_metadata", [False, True])
+def test_unstarted_load_can_be_released_without_dispatch(manager, req, after_handle_metadata):
     reservation = accept(manager, req)
-    if already_bound:
+    if after_handle_metadata:
         manager.handle_metadata()
     manager.release_unstarted_prefix_loads(req)
     manager.handle_metadata()
@@ -206,6 +206,35 @@ def test_unstarted_load_can_be_released_without_dispatch(manager, req, already_b
     assert manager.worker.started == []
     assert manager.scheduler.releases == [(reservation.reservation_id, 32, 96)]
     assert not manager.has_pending_loads()
+
+
+def test_cancel_before_dispatch_consumes_peer_deltas_once(
+    manager: connector.KvCacheConnectorManager,
+    req: connector.LlmRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accept(manager, req)
+    delta = connector.RequestData(
+        request_id=9,
+        new_tokens=[1, 2],
+        new_block_ids=[30],
+        computed_position=0,
+        num_scheduled_tokens=2,
+    )
+    manager.set_scheduler_output(connector.SchedulerOutput(new_requests=[delta]))
+    pages: list[int] = []
+
+    def build(output: connector.SchedulerOutput) -> connector.SchedulerOutput:
+        for request in output.new_requests:
+            pages.extend(request.new_block_ids)
+        return connector.SchedulerOutput(prefix_loads=output.prefix_loads.copy())
+
+    monkeypatch.setattr(manager.scheduler, "build_connector_meta", build)
+    manager.handle_metadata()
+    manager.release_unstarted_prefix_loads(req)
+    dispatch(manager)
+    assert manager.worker.started == []
+    assert pages == [30]
 
 
 def test_cancelled_load_waits_for_every_rank(manager, req):
