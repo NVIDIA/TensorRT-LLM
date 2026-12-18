@@ -30,7 +30,9 @@ pytestmark = pytest.mark.cpu_only
 LADDER = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 
 
-class _FakeKV:
+class _FakeKV(KVCacheManagerV2):
+    num_locality_domains = 1
+
     def __init__(
         self,
         *,
@@ -61,7 +63,7 @@ class _FakeKV:
 
     def add_dummy_requests(self, *, request_ids, token_nums, **kwargs):
         if len(self.active) + len(request_ids) > self._max_requests:
-            raise RuntimeError("KV cache full")
+            return None
         self.active.extend(request_ids)
         return list(request_ids)
 
@@ -521,7 +523,7 @@ class TestReactGraphPowerProbe(unittest.TestCase):
         # Estimation: admit limit cuts [1..256] -> [1..128], then power probe cuts -> [1..32].
         # Final warmup: admit limit sees exact 12 requests -> cuts [1..32] -> [1..16],
         # and power probe is already resolved so it performs zero forward passes.
-        cfg = _make_config(expected_isl=512, expected_osl=512, free_gpu_memory_fraction=1.0)
+        cfg = _make_config(expected_isl=1024, expected_osl=512, free_gpu_memory_fraction=1.0)
         graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
         dummies = _FakeDummyRequests()
         est_kv = _FakeKV(is_estimating=True, allocated_bytes=2 << 30, bytes_per_token=1 << 20)
@@ -565,7 +567,7 @@ class TestReactGraphPowerProbe(unittest.TestCase):
         self.assertEqual(cfg.cuda_graph_batch_sizes, [1, 2, 4, 8, 16])
 
     def test_decoder_warmup_scheduled_runs_power_probe_before_capture(self) -> None:
-        cfg = _make_config()
+        cfg = _make_config(expected_isl=1024)
         graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
         captured: list[list[int]] = []
         graphs.reset_padding_dummies = lambda: None
@@ -613,7 +615,7 @@ class TestReactGraphPowerProbe(unittest.TestCase):
         self.assertEqual(captured, [[1, 2, 4, 8, 16, 32], [1, 2, 4, 8, 16, 32]])
 
     def test_decoder_warmup_scheduled_reprobes_unresolved_estimation(self) -> None:
-        cfg = _make_config()
+        cfg = _make_config(expected_isl=1024)
         graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
         captured: list[tuple[list[int], bool]] = []
         graphs.reset_padding_dummies = lambda: None
@@ -1110,8 +1112,8 @@ class TestReactGraphPowerProbe(unittest.TestCase):
             t[0] += 0.01
             return t[0]
 
-        class _FirstCallRaises(_FakeDummyRequests):
-            def __init__(self, error: RuntimeError) -> None:
+        class _FirstCallOutcome(_FakeDummyRequests):
+            def __init__(self, error: RuntimeError | None) -> None:
                 super().__init__()
                 self.error = error
                 self.ctxs: list[int] = []
@@ -1119,7 +1121,9 @@ class TestReactGraphPowerProbe(unittest.TestCase):
             def create_uniform_decode_warmup_request(self, resource_manager, size, draft_len, ctx):
                 self.ctxs.append(ctx)
                 if len(self.ctxs) == 1:
-                    raise self.error
+                    if self.error is not None:
+                        raise self.error
+                    return None
                 return super().create_uniform_decode_warmup_request(
                     resource_manager, size, draft_len, ctx
                 )
@@ -1135,10 +1139,8 @@ class TestReactGraphPowerProbe(unittest.TestCase):
             tgp_cutoff=0.95,
             window_s=0.01,
         )
-        capacity = _FirstCallRaises(
-            RuntimeError("Can't allocate new blocks for window size 4. No free blocks left.")
-        )
-        bug = _FirstCallRaises(RuntimeError("corrupted page table"))
+        capacity = _FirstCallOutcome(None)
+        bug = _FirstCallOutcome(RuntimeError("corrupted page table"))
         with (
             patch("torch.cuda.synchronize"),
             patch.object(power_probe.time, "monotonic", side_effect=_fake_monotonic),
@@ -1578,12 +1580,27 @@ class TestReactGraphPowerProbe(unittest.TestCase):
                 self.assertTrue(fake_nvml.closed)
                 self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
 
+    def test_non_v2_kv_cache_manager_is_skipped(self) -> None:
+        cfg = _make_config()
+        graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
+        dummies = _FakeDummyRequests()
+        v1_kv = NS(is_estimating_kv_cache=True)
+        with (
+            patch.object(power_probe, "logger") as log,
+            patch.object(power_probe, "_RankNvml") as nvml_cls,
+        ):
+            resolved = power_probe.apply_power_probe(
+                cfg, graphs, dummies, _make_rm(v1_kv), None, _mapping()
+            )
+        self.assertFalse(resolved)
+        nvml_cls.assert_not_called()
+        log.info.assert_called_once()
+        self.assertIn("not KVCacheManagerV2", log.info.call_args.args[0])
+        self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
+
     def test_v2_allocation_exception_is_not_retried(self) -> None:
         cfg = _make_config()
         graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
-
-        class _FakeKVV2(_FakeKV, KVCacheManagerV2):
-            pass
 
         class _OomOnceDummies(_FakeDummyRequests):
             calls = 0
@@ -1605,7 +1622,7 @@ class TestReactGraphPowerProbe(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "CUDA out of memory"),
         ):
             power_probe.apply_power_probe(
-                cfg, graphs, dummies, _make_rm(_FakeKVV2()), None, _mapping()
+                cfg, graphs, dummies, _make_rm(_FakeKV()), None, _mapping()
             )
         self.assertEqual(dummies.calls, 1)
         self.assertEqual(graphs.forward_sizes, [])
@@ -1778,7 +1795,7 @@ class TestReactGraphPowerProbe(unittest.TestCase):
             def create_uniform_decode_warmup_request(self, resource_manager, size, draft_len, ctx):
                 self.calls.append((size, ctx))
                 if size * ctx > 256 * 192:
-                    raise RuntimeError("Can't allocate new blocks. No free blocks left.")
+                    return None
                 return super().create_uniform_decode_warmup_request(
                     resource_manager, size, draft_len, ctx
                 )

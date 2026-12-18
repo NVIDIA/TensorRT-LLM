@@ -43,7 +43,6 @@ from .admit_limit import (
     _apply_decode_top,
     _batch_sizes_set_by_user,
     _draft_shape,
-    _is_kv_capacity_error,
     _skip_collectives,
 )
 
@@ -388,12 +387,7 @@ def _probe_batch(
                 resource_manager, size, draft_len, ctx
             )
         except Exception as exc:  # noqa: BLE001
-            if (
-                not isinstance(exc, RuntimeError)
-                or isinstance(kv_cache_manager, KVCacheManagerV2)
-                or not _is_kv_capacity_error(exc)
-            ):
-                alloc_exc = exc
+            alloc_exc = exc
         if not _all_ranks_ok(dist, mapping, alloc_exc is None):
             if local_req is not None:
                 with dummy_requests.release_batch_context(local_req, resource_manager):
@@ -744,9 +738,13 @@ def apply_power_probe(
     kv_cache_manager = resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
     if kv_cache_manager is None:
         return False
-    if not _all_ranks_ok(
-        dist, mapping, not getattr(kv_cache_manager, "keeps_recurrent_state", False)
-    ):
+    is_v2 = isinstance(kv_cache_manager, KVCacheManagerV2)
+    eligible = is_v2 and not getattr(kv_cache_manager, "keeps_recurrent_state", False)
+    if not _all_ranks_ok(dist, mapping, eligible):
+        if not is_v2 and mapping.rank == 0:
+            logger.info(
+                "ReactGraph power probe skipped: KV cache manager is not KVCacheManagerV2."
+            )
         return False
 
     sizes_asc = sorted(int(s) for s in config.cuda_graph_batch_sizes)
