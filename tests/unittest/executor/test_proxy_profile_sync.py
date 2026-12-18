@@ -228,8 +228,9 @@ def test_start_profile_propagates_worker_rejection_as_runtime_error(bare_proxy):
 def test_profile_control_after_shutdown_raises_runtime_error(bare_proxy, kind):
     """Profile control after shutdown fails cleanly, not with AttributeError.
 
-    ``shutdown()`` drains ``_profile_control_executor`` and sets it to
-    ``None``. A ``/start_profile`` or ``/stop_profile`` racing teardown
+    ``shutdown()`` cancels, then joins the profile thread and sets
+    ``_profile_control_executor`` to ``None``. A ``/start_profile`` or
+    ``/stop_profile`` racing teardown
     would then hit ``None.submit(...)``. ``OpenAIServer`` only catches
     ``RuntimeError``/``OSError``/``ValueError``/``TimeoutError``, so an
     ``AttributeError`` escapes to FastAPI instead of producing a
@@ -845,12 +846,10 @@ def test_ray_executor_forwards_profile_calls_via_engine_profile():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("batching", [False, True])
-@pytest.mark.parametrize("acknowledge", [False, True])
 def test_profile_close_settles_running_and_queued_calls_with_private_peer(
     bare_proxy: GenerationExecutorProxy,
     monkeypatch: pytest.MonkeyPatch,
     batching: bool,
-    acknowledge: bool,
 ) -> None:
     proxy = bare_proxy
     proxy.request_queue = IpcQueue(is_server=True)
@@ -865,12 +864,31 @@ def test_profile_close_settles_running_and_queued_calls_with_private_peer(
         proxy._request_sender = None
     received = threading.Event()
     submitted = threading.Event()
-    allow_ack = threading.Event()
+    close_done = threading.Event()
     worker_errors: list[Exception] = []
     requests: list[object] = []
+    send_calls = 0
+
+    orig_put_interruptible = proxy.request_queue.put_interruptible
+    orig_put_noblock = proxy.request_queue.put_noblock
+
+    def counting_put_interruptible(payload, should_stop):
+        nonlocal send_calls
+        if payload is not None:
+            send_calls += 1
+        return orig_put_interruptible(payload, should_stop)
+
+    def counting_put_noblock(payload, *args, **kwargs):
+        nonlocal send_calls
+        if payload is not None:
+            send_calls += 1
+        return orig_put_noblock(payload, *args, **kwargs)
+
+    monkeypatch.setattr(proxy.request_queue, "put_interruptible", counting_put_interruptible)
+    monkeypatch.setattr(proxy.request_queue, "put_noblock", counting_put_noblock)
+
     executor = proxy._profile_control_executor
     original_submit = executor.submit
-    original_shutdown = executor.shutdown
     submit_count = 0
 
     def record_submit(*args, **kwargs):
@@ -881,34 +899,23 @@ def test_profile_close_settles_running_and_queued_calls_with_private_peer(
             submitted.set()
         return future
 
-    def record_shutdown(wait: bool = True, *, cancel_futures: bool = False) -> None:
-        original_shutdown(wait=wait, cancel_futures=cancel_futures)
-        if not wait:
-            allow_ack.set()
-
     monkeypatch.setattr(executor, "submit", record_submit)
-    monkeypatch.setattr(executor, "shutdown", record_shutdown)
 
     def worker():
         peer = IpcQueue(proxy.request_queue.address, is_server=False, recv_timeout=2.0)
-        ack = None
         try:
             incoming = _incoming_requests(peer)
-            for _ in range(2 if acknowledge else 1):
-                request = next(incoming)
-                requests.append(request)
-                received.set()
-                if not acknowledge:
-                    return
-                assert allow_ack.wait(timeout=2.0)
-                if ack is None:
-                    ack = IpcQueue(request.ack_addr, is_server=False)
-                ack.put(("start", None, request.request_id))
+            request = next(incoming)
+            requests.append(request)
+            received.set()
+            # Keep peer alive until _close_profile_control() completes so any
+            # unexpectedly sent second request would still be observed.
+            assert close_done.wait(timeout=3.0)
+            while peer.poll(0.05):
+                requests.append(next(incoming))
         except Exception as exc:
             worker_errors.append(exc)
         finally:
-            if ack is not None:
-                ack.close()
             peer.close()
 
     peer_thread = threading.Thread(target=worker)
@@ -923,21 +930,22 @@ def test_profile_close_settles_running_and_queued_calls_with_private_peer(
             owner = proxy._profile_control_thread
             with proxy._get_admission_lock():
                 proxy.doing_shutdown = True
-                proxy._PROFILE_SHUTDOWN_TIMEOUT_S = 2.0 if acknowledge else 0.05
             assert proxy._close_profile_control() is True
             assert owner is not None and not owner.is_alive()
-            if acknowledge:
-                first.result(timeout=1.0)
-                second.result(timeout=1.0)
-                assert len(requests) == 2
-            else:
-                for future in (first, second):
-                    with pytest.raises(RuntimeError, match="shutting down"):
-                        future.result(timeout=1.0)
-                assert len(requests) == 1
+            for future in (first, second):
+                with pytest.raises(RuntimeError, match="shutting down"):
+                    future.result(timeout=1.0)
+            # Stop and join _RequestSender while the peer is still listening so any
+            # queued second profile request would be flushed and observed.
+            assert proxy._close_request_sender() is True
+            close_done.set()
+            peer_thread.join(timeout=3.0)
+            assert not peer_thread.is_alive()
+            assert send_calls == 1
+            assert len(requests) == 1
             assert proxy._profile_control_executor is None
     finally:
-        allow_ack.set()
+        close_done.set()
         try:
             peer_thread.join(timeout=3.0)
             assert not peer_thread.is_alive()
@@ -977,7 +985,7 @@ def test_profile_close_overrun_warns_abandons_ack_queue_and_retries(
             closed += 1
 
     proxy.profile_ack_queue = _StuckAckQueue()
-    proxy._PROFILE_SHUTDOWN_TIMEOUT_S = 0.05
+    monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 0.05)
     warnings: list[str] = []
     monkeypatch.setattr(proxy_module.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
     try:
@@ -993,14 +1001,14 @@ def test_profile_close_overrun_warns_abandons_ack_queue_and_retries(
             assert warnings
 
             release.set()
-            proxy._PROFILE_SHUTDOWN_TIMEOUT_S = 2.0
+            monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 2.0)
             assert proxy._close_profile_control() is True
             assert closed == 1
             with pytest.raises(RuntimeError, match="shutting down"):
                 fut.result(timeout=2.0)
     finally:
         release.set()
-        proxy._PROFILE_SHUTDOWN_TIMEOUT_S = 2.0
+        monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 2.0)
         proxy._close_profile_control()
 
 
@@ -1013,7 +1021,6 @@ def test_profile_shutdown_still_delivers_cancel_and_quit(
     proxy.mpi_futures = [concurrent.futures.Future()]
     proxy._results = {7: SimpleNamespace(abort=lambda: proxy.abort_request(7))}
     proxy._REQUEST_SHUTDOWN_TIMEOUT_S = 0.1
-    proxy._PROFILE_SHUTDOWN_TIMEOUT_S = 0.1
     proxy._START_PROFILE_ACK_TIMEOUT_S = 2.0
     proxy.request_queue = IpcQueue(is_server=True)
     proxy.profile_ack_queue = None
@@ -1131,7 +1138,6 @@ def test_close_profile_control_bounds_thread_join_when_worker_thread_lingers(
     proxy._profile_control_executor = fake_exec
     proxy._profile_control_thread = lingering_thread
     proxy.profile_ack_queue = _FakeAckQueue()
-    proxy._PROFILE_SHUTDOWN_TIMEOUT_S = 0.02
     monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 0.02)
     try:
         t0 = time.monotonic()
@@ -1282,7 +1288,6 @@ def test_queued_profile_request_honors_unified_deadline_and_engine_dead_cancella
             f3 = pool.submit(proxy.start_profile)
             time.sleep(0.02)
             proxy._mark_engine_dead(RuntimeError("boom"))
-            proxy._PROFILE_SHUTDOWN_TIMEOUT_S = 0.02
             release_first.set()
             proxy._close_profile_control()
             with pytest.raises(EngineDeadError):

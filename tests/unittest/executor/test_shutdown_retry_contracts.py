@@ -870,6 +870,7 @@ def test_rpc_rank_local_detects_dead_shared_worker_even_if_manager_thread_alive(
     proxy.rpc_client.close = Mock()
 
     stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    late_broken: concurrent.futures.Future | None = None
     identities: tuple = ()
     pool_dead = False
     if signal_kind in ("worker_identity_gone", "worker_identity_recycled"):
@@ -884,7 +885,7 @@ def test_rpc_rank_local_detects_dead_shared_worker_even_if_manager_thread_alive(
         broken_only.set_exception(concurrent.futures.BrokenExecutor("worker crashed immediately"))
         proxy.worker_futures = [broken_only]
     elif signal_kind == "broken_executor_on_retry":
-        late_broken: concurrent.futures.Future = concurrent.futures.Future()
+        late_broken = concurrent.futures.Future()
         proxy.worker_futures = [late_broken, stuck_future]
     else:
         proxy.worker_futures = [stuck_future]
@@ -914,6 +915,7 @@ def test_rpc_rank_local_detects_dead_shared_worker_even_if_manager_thread_alive(
     if signal_kind == "broken_executor_on_retry":
         # Initial timeout saw no death signal yet; BrokenExecutor arrives before retry.
         session.release_exit_joins.assert_not_called()
+        assert late_broken is not None
         late_broken.set_exception(concurrent.futures.BrokenExecutor("worker crashed later"))
         with pytest.raises(TimeoutError, match="RPC MPI worker future"):
             proxy.shutdown()

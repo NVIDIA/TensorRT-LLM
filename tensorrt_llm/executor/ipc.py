@@ -815,7 +815,8 @@ class ZeroMqQueue:
                          *,
                          retry: int = 1,
                          wait_time: float = 0.001,
-                         timeout_ms: Optional[int] = None) -> bool:
+                         timeout_ms: Optional[int] = None,
+                         raise_on_transport_error: bool = False) -> bool:
         """Send pre-serialized bytes without blocking, retrying like ``put_noblock``.
 
         When ``timeout_ms`` is provided, polls for ``zmq.POLLOUT`` up to that
@@ -823,9 +824,15 @@ class ZeroMqQueue:
         succeed without blocking indefinitely.
 
         Returns whether the bytes were sent; like ``put_noblock`` it logs
-        instead of raising when the peer does not take them.
+        instead of raising when the peer does not take them unless
+        ``raise_on_transport_error`` is set, in which case permanent socket /
+        context transport errors propagate to the caller while transient
+        ``zmq.Again`` backpressure still returns ``False``.
         """
         if self.socket is None:
+            if raise_on_transport_error:
+                raise zmq.ZMQError(zmq.ENOTSOCK,
+                                   f"Socket is closed on {self.name}")
             logger.warning(
                 f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
             )
@@ -833,6 +840,11 @@ class ZeroMqQueue:
         try:
             self.setup_lazily()
         except (AttributeError, zmq.ZMQError) as exc:
+            if raise_on_transport_error:
+                if isinstance(exc, zmq.ZMQError):
+                    raise
+                raise zmq.ZMQError(zmq.ENOTSOCK,
+                                   f"Socket is closed on {self.name}") from exc
             if isinstance(exc, zmq.ZMQError) and exc.errno not in (zmq.ENOTSOCK,
                                                                    zmq.ETERM):
                 raise
@@ -847,6 +859,9 @@ class ZeroMqQueue:
             while True:
                 sock: Optional[zmq.Socket] = self.socket
                 if sock is None:
+                    if raise_on_transport_error:
+                        raise zmq.ZMQError(zmq.ENOTSOCK,
+                                           f"Socket is closed on {self.name}")
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                     )
@@ -861,13 +876,18 @@ class ZeroMqQueue:
                             break
                         remaining_ms = max(1, math.ceil(remaining_s * 1000))
                         events = sock.poll(remaining_ms, zmq.POLLOUT)
-                except AttributeError:
+                except AttributeError as exc:
+                    if raise_on_transport_error:
+                        raise zmq.ZMQError(
+                            zmq.ENOTSOCK,
+                            f"Socket is closed on {self.name}") from exc
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                     )
                     return False
                 except zmq.ZMQError as exc:
-                    if exc.errno in (zmq.ENOTSOCK, zmq.ETERM):
+                    if (not raise_on_transport_error
+                            and exc.errno in (zmq.ENOTSOCK, zmq.ETERM)):
                         logger.warning(
                             f"Failed to send {len(data)} raw bytes on {self.name}: {exc}"
                         )
@@ -883,6 +903,9 @@ class ZeroMqQueue:
         assert 0 <= retry <= 10, "Retry must be between 0 and 10, adjust the wait_time if needed"
         for attempt in range(retry + 1):
             if self.socket is None:
+                if raise_on_transport_error:
+                    raise zmq.ZMQError(zmq.ENOTSOCK,
+                                       f"Socket is closed on {self.name}")
                 logger.warning(
                     f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                 )
@@ -893,13 +916,18 @@ class ZeroMqQueue:
             except zmq.Again:
                 if attempt < retry:
                     time.sleep(wait_time)
-            except AttributeError:
+            except AttributeError as exc:
+                if raise_on_transport_error:
+                    raise zmq.ZMQError(
+                        zmq.ENOTSOCK,
+                        f"Socket is closed on {self.name}") from exc
                 logger.warning(
                     f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                 )
                 return False
             except zmq.ZMQError as exc:
-                if exc.errno in (zmq.ENOTSOCK, zmq.ETERM):
+                if (not raise_on_transport_error
+                        and exc.errno in (zmq.ENOTSOCK, zmq.ETERM)):
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: {exc}"
                     )
