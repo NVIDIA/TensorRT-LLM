@@ -599,11 +599,11 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                         )
                     )
                 if rank == 0:
-                    log.info.assert_called_once()
-                    self.assertIn("pruning skipped", log.info.call_args.args[0])
-                    self.assertIn("batch_sizes", log.info.call_args.args[0])
+                    log.warning.assert_called_once()
+                    self.assertIn("pruning skipped", log.warning.call_args.args[0])
+                    self.assertIn("batch_sizes", log.warning.call_args.args[0])
                 else:
-                    log.info.assert_not_called()
+                    log.warning.assert_not_called()
                 self.assertEqual(cfg.cuda_graph_batch_sizes, before)
                 self.assertEqual(kv.recorded_token_nums, [])
 

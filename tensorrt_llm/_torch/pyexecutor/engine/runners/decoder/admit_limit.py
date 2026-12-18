@@ -354,7 +354,7 @@ def apply_admit_limit(
         return None
     if _batch_sizes_set_by_user(cuda_graph_config):
         if mapping.rank == 0:
-            logger.info(
+            logger.warning(
                 "ReactGraph admit-limit pruning skipped: cuda_graph_config.batch_sizes is set "
                 "explicitly"
             )
