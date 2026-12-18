@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
 if TYPE_CHECKING:
-    from .mhc_lowm import MoeCombinePlane, MoeSharedAdd
+    from .mhc_lowm import Csa2ObPartials, MoeCombinePlane, MoeSharedAdd
 
 import torch
 import triton
@@ -974,7 +974,7 @@ class mHC(nn.Module):
 
     def split_hc_lagged(
         self,
-        x_prev: Optional[Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd"]],
+        x_prev: Optional[Union[torch.Tensor, "MoeCombinePlane", "MoeSharedAdd", "Csa2ObPartials"]],
         residual_prev: torch.Tensor,
         post_mix_prev: Optional[torch.Tensor],
         comb_mix_prev: Optional[torch.Tensor],
@@ -1020,6 +1020,7 @@ class mHC(nn.Module):
         """
         from .mhc_lowm import (
             MMA_SYNC_MAX_TOKENS,
+            Csa2ObPartials,
             MoeCombinePlane,
             MoeSharedAdd,
             mhc_allreduce_post_collapse_norm,
@@ -1029,6 +1030,10 @@ class mHC(nn.Module):
         _join_sinkhorn()
         n = self.mult
         res_in = residual_prev.reshape(-1, n, self.hidden_size)
+        streamk_layout = None
+        if isinstance(x_prev, Csa2ObPartials):
+            assert allreduce is None
+            streamk_layout, x_prev = x_prev.layout, x_prev.values
         if allreduce is not None and isinstance(x_prev, (MoeSharedAdd, MoeCombinePlane)):
             x_prev = x_prev.finalize()
         # A resolved residual is complete before the critical half: above MMA_SYNC_MAX_TOKENS rows
@@ -1074,6 +1079,7 @@ class mHC(nn.Module):
                 residual_after_wait=residual_after_wait,
                 l2_prefetch=l2_prefetch,
                 skip_bf16=skip_bf16,
+                streamk_layout=streamk_layout,
             )
         if nvfp4_scale is not None:
             (fp4, scales), quantized = quantized[0], ()
