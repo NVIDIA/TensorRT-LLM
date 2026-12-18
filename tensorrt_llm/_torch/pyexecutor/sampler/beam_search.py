@@ -207,9 +207,6 @@ class BeamSearchStore:
     cache_indirection: torch.Tensor
     """[max_num_sequences, max_beam_width, attention_size] int32, cache
     indirection for beam search sampling."""
-    cache_indirection_buffer: torch.Tensor
-    """[max_num_sequences, max_beam_width, attention_size] int32, second buffer
-    used to update the cache indirection during sampling."""
     cum_log_probs: torch.Tensor
     """[max_num_sequences, max_beam_width] float32, current cumulative logprob
     of each active beam."""
@@ -260,7 +257,6 @@ class BeamSearchStore:
         per_beam = cache_indirection_shape[:-1]
         return cls(
             cache_indirection=torch.empty(cache_indirection_shape, device="cuda", dtype=torch.int),
-            cache_indirection_buffer=int_tensor(cache_indirection_shape),
             cum_log_probs=torch.empty(per_beam, device="cuda", dtype=torch.float32),
             predecessor_beams=int_tensor(per_beam),
             original_tokens=int_tensor(cache_indirection_shape),
@@ -358,7 +354,6 @@ class BeamSearchMetadata:
     """Stateful tensors required by beam_search_sampling_batch_cba."""
 
     cache_indirection: torch.Tensor
-    cache_indirection_buffer: torch.Tensor
     cum_log_probs: torch.Tensor
     new_log_probs: torch.Tensor
     seq_slots: torch.Tensor
@@ -374,15 +369,6 @@ class BeamSearchMetadata:
     regardless of its early_stopping mode; None until the first one."""
 
 
-def _update_cache_indirection_buffer(
-    cache_indirection_input: torch.Tensor,
-    cache_indirection_output: torch.Tensor,
-    seq_slots: torch.Tensor,
-) -> None:
-    assert cache_indirection_input.device == cache_indirection_output.device
-    cache_indirection_input.index_copy_(0, seq_slots, cache_indirection_output[seq_slots])
-
-
 def _beam_step_preprocess(
     logits: torch.Tensor,
     *,
@@ -390,15 +376,11 @@ def _beam_step_preprocess(
     row_stride: int | None = None,
     temperature: float | None,
     return_probs: bool,
-    args: "BeamSearchMetadata",
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], int]:
-    """Shared front-end of both beam-search step ops.
+    """Apply temperature and compute probabilities for the live beams.
 
-    Applies temperature, snapshots the cache indirection into its buffer, and
-    returns ``(logprobs, softmax, batch_size)``. ``softmax`` is None when
+    Returns ``(logprobs, softmax, batch_size)``. ``softmax`` is None when
     ``return_probs`` is False.
-
-    Eager only: it mutates ``args.cache_indirection_buffer`` in place.
 
     ``row_stride`` is how many rows the forward path allocated per request,
     which is the static admission width. It differs from ``beam_width_in``
@@ -426,10 +408,6 @@ def _beam_step_preprocess(
     softmax: Optional[torch.Tensor] = None
     if return_probs:
         softmax = torch.softmax(logits, dim=-1)
-    _update_cache_indirection_buffer(
-        args.cache_indirection_buffer, args.cache_indirection, args.seq_slots
-    )
-    assert batch_size == args.seq_slots.size(0)
 
     return torch.log_softmax(logits, dim=-1), softmax, batch_size
 
@@ -875,8 +853,8 @@ def beam_search_sampling_batch_cba(
         row_stride=row_stride,
         temperature=temperature,
         return_probs=return_probs,
-        args=args,
     )
+    assert batch_size == slots.size(0)
     # Beams latched finished by the finish handler after the previous step
     # are harvested into the CBA below; mask their rows so the freed slots
     # refill with active candidates from the other beams. Only STOP_WORDS
@@ -1019,14 +997,9 @@ def beam_search_sampling_batch_cba(
 
     # --- Beam-slot state updates (same contract as beam_search_sampling_batch_cba).
     args.predecessor_beams[slots, :num_beams] = slot_pred
-    cache_indirection = args.cache_indirection[slots, :num_beams]
-    cache_indirection_buffer = args.cache_indirection_buffer[slots, :beam_width_in]
-    torch.gather(
-        cache_indirection_buffer,
-        dim=1,
-        index=slot_pred.long().unsqueeze(2).expand(-1, -1, cache_indirection.size(2)),
-        out=cache_indirection,
-    )
+    # Advanced indexing copies all parent paths before writeback, even when
+    # beams swap slots or several children share a parent.
+    cache_indirection = args.cache_indirection[slots[:, None], slot_pred]
     index = args.seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1)
     src = args.beam_idx_arange[:num_beams].view(1, num_beams, 1).expand(batch_size, num_beams, 1)
     cache_indirection.scatter_(2, index, src)
@@ -1602,13 +1575,12 @@ class BeamSearchHandler:
         else:
             group_seq_slots_cuda = seq_slots[group_req_indices].to(
                 device="cuda", dtype=torch.int64, non_blocking=True
-            )  # Should be on device for beam search, need long for index_copy_
+            )
             group_seq_lens_cuda = seq_lens[group_req_indices].to(
                 device="cuda", non_blocking=True
             )  # Should be on device for beam search
         return BeamSearchMetadata(
             cache_indirection=store.cache_indirection,
-            cache_indirection_buffer=store.cache_indirection_buffer,
             cum_log_probs=store.cum_log_probs,
             new_log_probs=new_log_probs,
             seq_slots=group_seq_slots_cuda,
