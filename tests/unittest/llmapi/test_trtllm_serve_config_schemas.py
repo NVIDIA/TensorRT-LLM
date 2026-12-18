@@ -1555,6 +1555,7 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
                     "min_rows": 1 << 20,
                     "min_pos": 2,
                     "planner": "cost",
+                    "cost_target_batch_size": 512,
                     "decay": 0.5,
                     "min_round_gain": 0.5,
                     "count_every_steps": 4,
@@ -1566,6 +1567,13 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ),
         ({"num_slots": 288, "warmup_placement": {"interval_steps": 4000}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "interval_steps": 0}}, False),
+        (
+            {
+                "num_slots": 288,
+                "warmup_placement": {**_WARMUP_PLACEMENT, "cost_target_batch_size": 0},
+            },
+            False,
+        ),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": 1.0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": -0.1}}, False),

@@ -8484,6 +8484,21 @@
       "additionalProperties": false,
       "description": "Expert placement learned online from a server's own traffic, in bounded swap rounds.\n\nThe MoE layers stay static load-balancer layers: with ``num_slots`` equal to the expert count\neach expert keeps one slot, and extra slots per rank get copies of the hottest experts (no\n``initial_global_assignments``). From ``start_step`` on, per-layer expert\ncounters run on the GPU over the live rows of real requests; at ``start_step + k *\ninterval_steps`` a round swaps slots between heavy and light ranks, at most\n``max_moved_fraction`` of a layer's slots (moved GPU to GPU, in place); after\n``max_migrations`` rounds the placement is frozen. Steps are the executor's forward steps.\nWith ``decay < 1``, a large ``max_migrations`` and ``min_pos >= 2`` the placement keeps\nfollowing the served decode traffic. Outputs equal those of any other placement except for\nthe order of sums across EP ranks.",
       "properties": {
+        "cost_target_batch_size": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Steady-state requests per EP rank for the last initial cost planning round. Each pass uses at least this many requests times its rows per request. None uses measured rows only. This setting does not affect sampling or migration thresholds.",
+          "status": "prototype",
+          "title": "Cost Target Batch Size"
+        },
         "count_every_steps": {
           "default": 1,
           "description": "Count the routes of one forward in this many (lowers the host work of a placement that keeps learning).",

@@ -2259,6 +2259,13 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "Weigh each expert by its counted routes (lpt), or by its modelled MegaMoE cost "
         "(active experts and routed rows per rank; better at EP16 / EP32).",
         status="prototype")
+    cost_target_batch_size: Optional[PositiveInt] = Field(
+        default=None,
+        description=
+        "Steady-state requests per EP rank for the last initial cost planning round. "
+        "Each pass uses at least this many requests times its rows per request. "
+        "None uses measured rows only. This setting does not affect sampling or migration thresholds.",
+        status="prototype")
     min_pos: int = Field(
         default=0,
         ge=0,
