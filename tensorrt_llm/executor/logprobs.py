@@ -60,6 +60,7 @@ class LogProbsResult(NamedTuple):
 
 
 _RADIX_TOPK_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_TORCH_TOPK_CUDA_DTYPES = (torch.float32, torch.float16, torch.bfloat16, torch.float64)
 
 
 def _reduce_prompt_logprobs_chunk_torch(
@@ -121,7 +122,12 @@ def _reduce_prompt_logprobs_cuda_streaming(
         if logits.is_contiguous() and logits.dtype in _RADIX_TOPK_DTYPES and topk_module_ready():
             top_values, top_ids = radix_topk_op(logits, top_k)
         else:
-            top_values, top_ids = torch.topk(logits, k=top_k, dim=-1)
+            topk_input = (
+                logits
+                if logits.dtype in _TORCH_TOPK_CUDA_DTYPES
+                else logits.to(dtype=torch.float32)
+            )
+            top_values, top_ids = torch.topk(topk_input, k=top_k, dim=-1)
         top_values = top_values.to(dtype=torch.float32)
         if not normalized:
             assert row_max is not None and row_log_sum is not None

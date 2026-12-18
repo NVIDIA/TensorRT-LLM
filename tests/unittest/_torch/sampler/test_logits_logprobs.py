@@ -1665,7 +1665,8 @@ def test_selected_raw_logprobs():
         ranks = (reference > sampled[:, None]).sum(-1, dtype=torch.int32)
         for num_rows, top_k in ((5, 0), (5, 3), (5, 100), (1, 100)):
             reference_rows = reference[:num_rows]
-            # Exercise the contiguous direct_topk (radix_topk) fast path alongside strided logits.
+            # Exercise the contiguous candidate (radix_topk when compiled, torch.topk
+            # fallback otherwise) alongside strided logits.
             candidates = (
                 (logits, logits.contiguous())
                 if vocab_size == 4099 and num_rows == 5 and top_k == 100
