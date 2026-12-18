@@ -1580,6 +1580,28 @@ class TestReactGraphPowerProbe(unittest.TestCase):
                 self.assertTrue(fake_nvml.closed)
                 self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
 
+    def test_explicit_batch_sizes_log_warning_on_rank_zero(self) -> None:
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                cfg = _make_config(batch_sizes=[1, 2, 4])
+                graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)
+                dummies = _FakeDummyRequests()
+                with (
+                    patch.object(power_probe, "logger") as log,
+                    patch.object(power_probe, "_RankNvml") as nvml_cls,
+                ):
+                    resolved = power_probe.apply_power_probe(
+                        cfg, graphs, dummies, _make_rm(_FakeKV()), None, _mapping(rank=rank)
+                    )
+                self.assertFalse(resolved)
+                nvml_cls.assert_not_called()
+                if rank == 0:
+                    log.warning.assert_called_once()
+                    self.assertIn("power probe skipped", log.warning.call_args.args[0])
+                    self.assertIn("batch_sizes", log.warning.call_args.args[0])
+                else:
+                    log.warning.assert_not_called()
+
     def test_non_v2_kv_cache_manager_is_skipped(self) -> None:
         cfg = _make_config()
         graphs = _FakeGraphs(cfg.cuda_graph_batch_sizes)

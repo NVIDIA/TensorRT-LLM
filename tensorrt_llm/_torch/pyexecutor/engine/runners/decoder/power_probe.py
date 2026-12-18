@@ -725,11 +725,16 @@ def apply_power_probe(
         return True
     cuda_graph_config = config.cuda_graph_config
     runner = graphs.cuda_graph_runner
+    if not _power_probe_enabled(cuda_graph_config) or not runner.enabled:
+        return False
+    if _batch_sizes_set_by_user(cuda_graph_config):
+        if mapping.rank == 0:
+            logger.warning(
+                "ReactGraph power probe skipped: cuda_graph_config.batch_sizes is set explicitly."
+            )
+        return False
     if (
-        not _power_probe_enabled(cuda_graph_config)
-        or not runner.enabled
-        or _batch_sizes_set_by_user(cuda_graph_config)
-        or mapping.dwdp_enabled
+        mapping.dwdp_enabled
         or mapping.has_cp_helix()
         or len(config.cuda_graph_batch_sizes) < 2
     ):
