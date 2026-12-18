@@ -4017,6 +4017,33 @@
           "allOf": [
             {
               "if": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "active_kv_ttl_s"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "active_kv_inflight_weight"
+                    ]
+                  }
+                ]
+              },
+              "then": {
+                "properties": {
+                  "type": {
+                    "pattern": "^[cC][oO][nN][vV][eE][rR][sS][aA][tT][iI][oO][nN]$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            },
+            {
+              "if": {
                 "properties": {
                   "max_queue_wait_s": {
                     "type": "number"

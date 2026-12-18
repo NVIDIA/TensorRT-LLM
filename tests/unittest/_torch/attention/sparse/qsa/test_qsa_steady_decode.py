@@ -395,6 +395,27 @@ def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatc
     assert keys == ("t0", None)
 
 
+@pytest.mark.cpu_only
+def test_row_ring_teardown_keeps_explicit_drain_strict(monkeypatch):
+    ring = qsa_metadata._ChangedRowRing(1, torch.device("cpu"))
+    calls = []
+
+    def synchronize():
+        calls.append(True)
+        raise RuntimeError("CUDA shutdown")
+
+    monkeypatch.setattr(qsa_metadata, "sys", SimpleNamespace(is_finalizing=lambda: True))
+    ring.events[0] = SimpleNamespace(synchronize=synchronize)
+    ring.__del__()
+    assert not calls
+    monkeypatch.setattr(qsa_metadata, "sys", SimpleNamespace(is_finalizing=lambda: False))
+    ring.__del__()
+    assert len(calls) == 1
+    with pytest.raises(RuntimeError, match="CUDA shutdown"):
+        ring.drain()
+    ring.events[0] = None
+
+
 @_CUDA
 def test_row_diff_uva_ring_wrap_and_growth(monkeypatch):
     """Keep the GPU behind the writer across a wrap and a capacity change."""

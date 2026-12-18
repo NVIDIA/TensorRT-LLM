@@ -497,9 +497,9 @@ class MoeRouteFrontKernel:
 
     @staticmethod
     def supports(**kw: Union[int, bool]) -> bool:
-        """Whether the constructor takes these keyword arguments (``use_pdl`` aside): ``__init__``'s integer shape
-        arguments and its ``lean`` / ``ids_in`` / ``use_pdl`` / ``fast2`` flags."""
-        kw.pop("use_pdl", None)
+        """Check the constructor's shape constraints independently of PDL scheduling."""
+        for flag in ("use_pdl", "early", "lean_wait"):
+            kw.pop(flag, None)
         return _shape_error(**kw) is None
 
     def __init__(
@@ -1184,48 +1184,6 @@ class MoeRouteFrontKernel:
                     )
             _st_shared(spick + (tl * top_k + lane) * 4, pick)
         return my_sel, my_w
-
-    @cute.jit
-    def _route_warp_ids(
-        self,
-        idw_ptr: Int64,
-        wsrc_ptr: Int64,
-        ids_ptr: Int64,
-        wts_ptr: Int64,
-        local_start: Int32,
-        smask: Int32,
-        spick: Int32,
-        t_first,
-        tl,
-        lane,
-    ) -> None:
-        """``ids_in``: token ``t_first + tl``'s experts and weight bits from its row of slots
-        (``IDS_ROW_SLOTS``; ``ids32``: from the int32 experts at ``idw_ptr`` and the BF16 weights at
-        ``wsrc_ptr``), stored out, then the routing warps' mask / pick statements."""
-        top_k: cutlass.Constexpr = self.top_k
-        num_local: cutlass.Constexpr = self.num_local
-        if lane < top_k:
-            o = Int64(t_first + tl) * Int64(top_k) + Int64(lane)
-            if const_expr(self.ids32):
-                raw = _ld_b32(idw_ptr + o * Int64(4))
-                # the 16-bit slot's value: -1 -> 65535, outside every window as in `ids_in`
-                my_sel = raw & Int32(65535)
-                my_w = _ld_u16(wsrc_ptr + o * Int64(2))
-                _st_b32(ids_ptr + o * Int64(4), raw)
-            else:
-                row = idw_ptr + Int64(t_first + tl) * Int64(IDS_ROW_BYTES)
-                my_sel = _ld_u16(row + Int64(lane) * Int64(2))
-                my_w = _ld_u16(row + (Int64(top_k) + Int64(lane)) * Int64(2))
-                _st_b32(ids_ptr + o * Int64(4), my_sel)
-            _st_b16(wts_ptr + o * Int64(2), my_w)
-            lid = my_sel - local_start
-            pick = _sel_lt(lid, Int32(num_local), lid, Int32(-1))
-            if pick >= Int32(0):
-                # token tl's bit in word tl // 32 of the expert's ceil(TPC / 32) mask words
-                _red_or_shared(
-                    smask + (pick * Int32(self.mw) + tl // Int32(32)) * 4, _bit(tl % Int32(32))
-                )
-            _st_shared(spick + (tl * top_k + lane) * 4, pick)
 
     @cute.jit
     def _route_warp(

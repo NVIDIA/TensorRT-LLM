@@ -72,7 +72,7 @@ class PersistentMoeEngine:
     #: Whether the engine's FC2 runs a K tail: an intermediate size that is not a multiple of ``tile_k`` (but of 128)
     #: takes ``ceil(inter / tile_k)`` stages, the last one's K past ``inter`` zero-filled (the subclass loads it so).
     k2_tail_ok: bool = False
-    release: Release = Release.END
+    release: Release | None = Release.END
     # Launched as a programmatic dependent (TRTLLM_ENABLE_PDL); set by launch() before compiling.
     use_pdl: bool = True
 

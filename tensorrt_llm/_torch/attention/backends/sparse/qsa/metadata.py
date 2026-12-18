@@ -3,6 +3,7 @@
 """Attention metadata for QSA sparse attention."""
 
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -66,7 +67,13 @@ class _ChangedRowRing:
 
     def __del__(self) -> None:
         # The host allocator cannot see a raw Triton load, even on the last step.
-        self.drain()
+        if sys.is_finalizing():
+            return
+        try:
+            self.drain()
+        except RuntimeError:
+            # CUDA can shut down before the last metadata object is collected.
+            pass
 
     def prepare(self, rows: list[int]) -> torch.Tensor:
         event = self.events[self.slot]

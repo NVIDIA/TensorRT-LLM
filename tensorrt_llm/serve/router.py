@@ -2239,8 +2239,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
     def _expire_active_kv(self, now: float) -> None:
         # Rollback can restore an older timestamp behind newer placements.
-        cutoff = now - self._active_kv_ttl_s
-        while self._kv_expiry and self._kv_expiry[0][0] < cutoff:
+        # Match the subtraction in _settle_active_kv at the floating-point TTL boundary.
+        while (self._kv_expiry
+               and now - self._kv_expiry[0][0] > self._active_kv_ttl_s):
             ts, key = heapq.heappop(self._kv_expiry)
             turns = self._kv_turns.get(key)
             if turns and turns[-1].ts == ts:
@@ -3648,6 +3649,11 @@ def create_router(
     if "args" in extra_args:
         raise ValueError("Place router options directly under router, "
                          "without a nested args mapping")
+    if router_class is not ConversationRouter:
+        for key in ("active_kv_ttl_s", "active_kv_inflight_weight"):
+            if key in extra_args:
+                raise ValueError(f"{key} requires the conversation router, "
+                                 f"got {router_type}")
     if extra_args.get("max_requests_per_server") is not None:
         if router_class is not LoadBalancingRouter:
             raise ValueError("max_requests_per_server needs the load_balancing "

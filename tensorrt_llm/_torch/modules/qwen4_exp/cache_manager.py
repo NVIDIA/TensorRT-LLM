@@ -421,9 +421,6 @@ class Qwen4ExpHybridCacheManager(
                 f"{HOT_COMPACT_INDEX_ENV}=1 requires unified trunk+draft KV cache (standard in "
                 "disagg and DEP; standalone separate draft KV cache manager is not supported)"
             )
-        self._use_separate_draft_kv_cache = bool(
-            pool_args.get("use_separate_draft_kv_cache", False)
-        )
         pool_args.setdefault("conv_state_layout", "q_k_v")
         super().__init__(layer_mask=layer_mask, **pool_args)
 
@@ -468,6 +465,11 @@ class Qwen4ExpHybridCacheManager(
         self.qsa_side_planes_size = None
         if self.qsa_position_layer_id is None:
             return {}
+        if self._hot_compact_index and not self.local_num_mamba_layers:
+            raise ValueError(
+                f"{HOT_COMPACT_INDEX_ENV}=1 requires a local Mamba layer for QSA tail buffers "
+                "on each pipeline rank with QSA layers"
+            )
         position_local_idx = self.layer_offsets[self.qsa_position_layer_id]
         main_page_sizes = self._main_cache_page_sizes(tokens_per_block)
         if self._hot_compact_index:
@@ -508,9 +510,6 @@ class Qwen4ExpHybridCacheManager(
         """Ordinal (0..N_tail-1) of sparse layer `layer_idx` in QSA_INDEX_TAIL_*."""
         if layer_idx in self.qsa_local_sparse_layer_ids:
             return self.qsa_local_sparse_layer_ids.index(layer_idx)
-        # Standalone separate draft manager's single layer maps to the trailing ordinal on trunk.
-        if self._use_separate_draft_kv_cache and not self._is_ple_draft:
-            return len(self.qsa_local_sparse_layer_ids)
         raise KeyError(f"Layer {layer_idx} is not a local QSA sparse layer")
 
     @override
@@ -1028,7 +1027,7 @@ class Qwen4ExpHybridCacheManager(
     def _qsa_tail_buffer_configs(self) -> list[BufferConfig]:
         if not self._hot_compact_index or self._is_ple_draft:
             return []
-        n_tail = len(self.qsa_local_sparse_layer_ids) + int(self._use_separate_draft_kv_cache)
+        n_tail = len(self.qsa_local_sparse_layer_ids)
         if n_tail <= 0:
             return []
         self._qsa_tail_num_layers = n_tail
@@ -1077,7 +1076,8 @@ class Qwen4ExpHybridCacheManager(
         self._qsa_tail_pos = tail_pos
         logger.info(
             f"QSA C1 compact index: side_planes={self.qsa_side_planes_size} B/page "
-            f"({len(self.qsa_local_sparse_layer_ids)} layers x 8 e4m3 anchors), "
+            f"({len(self.qsa_local_sparse_layer_ids)} layers x "
+            f"{self.tokens_per_block // _C1_COMPRESS_RATIO} e4m3 anchors), "
             f"PG1 tail bound on layer {self._qsa_tail_host_layer_id}: "
             f"tail_k={list(tail_k.shape)} ({tail_k.dtype}), tail_pos={list(tail_pos.shape)} ({tail_pos.dtype})"
         )
@@ -1381,9 +1381,8 @@ class Qwen4ExpHybridCacheManager(
         ):
             # Match _qsa_tail_buffer_configs on this PP rank. The layout
             # helper already partitions the masks, including speculative layers.
-            n_tail = local_attention_layers + int(kwargs.get("use_separate_draft_kv_cache", False))
             idx_dim = int(getattr(pretrained_config, "indexer_head_dim", 128) or 128)
-            c1_tail_bytes = _qsa_c1_tail_bytes_per_slot(n_tail, idx_dim)
+            c1_tail_bytes = _qsa_c1_tail_bytes_per_slot(local_attention_layers, idx_dim)
         return ring_bytes + ple_bytes + c1_tail_bytes
 
     @override

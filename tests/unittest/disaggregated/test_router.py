@@ -4850,6 +4850,17 @@ def _active_router(**kwargs):
                               **kwargs)
 
 
+def test_active_kv_expiry_keeps_heap_entry_at_ttl_boundary():
+    router = _active_router()
+    router._record_active_kv("key", "s1", 500, now=0.3)
+    # 10.3 - 0.3 equals the TTL, but 10.3 - 10 rounds above 0.3.
+    router._expire_active_kv(10.3)
+    assert router._server_active_kv["s1"] == 500
+    router._expire_active_kv(10.4)
+    assert router._server_active_kv["s1"] == 0
+    assert not router._kv_turns
+
+
 @pytest.mark.asyncio
 async def test_active_kv_implicit_turns(monkeypatch):
     from tensorrt_llm.serve import router as router_mod

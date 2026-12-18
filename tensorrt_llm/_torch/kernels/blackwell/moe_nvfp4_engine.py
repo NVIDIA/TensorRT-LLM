@@ -410,9 +410,10 @@ def smem_views(storage):
 # ----------------------------------------------------------------------------------------------------------------
 class MoeNvfp4Engine(PersistentMoeEngine):
     """Compile-time configuration: ``n_max`` (MMA N, rows per segment), ``num_stages`` (ring depth), ``tile`` (the
-    routing tables' token tile), ``tile_k`` (K per ring stage), ``release_after_wait`` (PDL release point:
-    ``Release.AFTER_WAIT``, else ``Release.POOL_SPENT``), ``route_top_k`` / ``route_lists`` (0: tables given; else the
-    engine routes the call, module doc).
+    routing tables' token tile), and ``tile_k`` (K per ring stage).
+    ``release_after_wait`` selects the PDL release point. True selects ``Release.AFTER_WAIT`` and False selects
+    ``Release.POOL_SPENT``. Use -1 to disable early release.
+    Set ``route_top_k`` and ``route_lists`` to zero for supplied tables. Otherwise the engine routes the call.
 
     The scheduler queues an FC2 unit once its segment's FC1 counter is complete. Warps: 0 weight TMA, 1 activation
     loader, 2 MMA, 3 unit scheduler, 4-11 two epilogue groups taking alternate units.
@@ -435,7 +436,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         num_stages: int,
         tile: int,
         tile_k: int,
-        release_after_wait: bool,
+        release_after_wait: bool | int,
         route_top_k: int = 0,
         route_lists: int = 0,
         fc2_wait_in_scheduler: bool = True,
@@ -462,6 +463,10 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         self.smart_evict = smart_evict
         self.fc2_chunk = fc2_chunk
         self.ctas_per_sm = ctas_per_sm
+        if not 0 <= pf_ktiles <= self.k1_tiles:
+            raise ValueError(f"pf_ktiles must be in [0, {self.k1_tiles}], got {pf_ktiles}")
+        if pf_units < 0:
+            raise ValueError(f"pf_units must be nonnegative, got {pf_units}")
         self.pf_ktiles = pf_ktiles
         self.pf_units = pf_units
         self.ownk_rows = ownk_rows
@@ -2246,7 +2251,7 @@ def moe_nvfp4_engine(
     tile: int,
     n_max: int,
     tile_k: int,
-    release_after_wait: bool = False,
+    release_after_wait: bool | int = False,
     spare_sms: int = 0,
     fc2_wait_in_scheduler: bool = True,
     vec_fc1_store: bool = False,

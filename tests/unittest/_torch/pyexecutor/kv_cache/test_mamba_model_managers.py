@@ -2447,9 +2447,37 @@ def test_qwen4_c1_tail_bytes_per_pp_rank(monkeypatch, rank, local_layers):
         sparse_attention_config=QSASparseAttentionConfig(),
     )
     estimate = Qwen4ExpHybridCacheManager._extra_state_bytes_per_rank
-    assert estimate(model, mapping) == _qsa_c1_tail_bytes_per_slot(local_layers)
+    expected = _qsa_c1_tail_bytes_per_slot(local_layers)
+    assert estimate(model, mapping) == expected
+    assert estimate(model, mapping, use_separate_draft_kv_cache=True) == expected
     model.sparse_attention_config = None
     assert estimate(model, mapping) == 0
+
+
+def test_qwen4_c1_requires_a_local_recurrent_layer_only_for_local_qsa():
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager._qsa_enabled = manager._hot_compact_index = True
+    manager._is_ple_draft = False
+    manager.qsa_sparse_layer_ids = [2, 5]
+    manager.layer_offsets = {5: 0}
+    manager.local_num_mamba_layers = 0
+    with pytest.raises(ValueError, match="local Mamba layer"):
+        manager._extra_buffers_per_layer(tokens_per_block=32)
+    assert manager.qsa_layer_ordinal(5) == 0
+    with pytest.raises(KeyError, match="not a local QSA"):
+        manager.qsa_layer_ordinal(2)
+
+    manager.local_num_mamba_layers = 1
+    manager.qsa_index_dim = 128
+    assert len(manager._qsa_tail_buffer_configs()) == 2
+    assert manager._qsa_tail_num_layers == 1
+
+    empty = object.__new__(Qwen4ExpHybridCacheManager)
+    empty._qsa_enabled = empty._hot_compact_index = True
+    empty.local_num_mamba_layers = 0
+    empty.qsa_sparse_layer_ids = [2, 5]
+    empty.layer_offsets = {}
+    assert empty._extra_buffers_per_layer(tokens_per_block=32) == {}
 
 
 def test_qwen4_requires_one_mapping_and_skips_nonlocal_layers():

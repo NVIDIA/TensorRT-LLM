@@ -1229,6 +1229,44 @@ def test_engine_routes_another_top_k(m, top_k, tile, state):
     assert torch.equal(out[rows].view(torch.int16), ref[rows].view(torch.int16))
 
 
+def test_route_front_supports_pdl_scheduling_flags():
+    from tensorrt_llm._torch.kernels.blackwell.moe_route_front import MoeRouteFrontKernel
+
+    for lean in (False, True):
+        config = dict(
+            num_rows=16,
+            k_extent=H,
+            num_experts=E,
+            top_k=TOPK,
+            num_local=E_LOCAL,
+            tile=8,
+            a_stride=H,
+            use_pdl=True,
+            lean=lean,
+            early=not lean,
+            lean_wait=lean,
+        )
+        assert MoeRouteFrontKernel.supports(**config)
+        kernel = MoeRouteFrontKernel(**config)
+        assert kernel.early == (not lean) and kernel.lean_wait == lean
+        assert not MoeRouteFrontKernel.supports(**{**config, "top_k": 1})
+
+
+def test_engine_prefetch_bounds():
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import MoeNvfp4Engine
+
+    tile_k = 256
+    args = (H, INTER, 32, 4, 8, tile_k, -1)
+    tiles = H // tile_k
+    engine = MoeNvfp4Engine(*args, pf_ktiles=tiles, pf_units=0)
+    assert engine.release is None
+    for invalid in (-1, tiles + 1):
+        with pytest.raises(ValueError, match="pf_ktiles"):
+            MoeNvfp4Engine(*args, pf_ktiles=invalid)
+    with pytest.raises(ValueError, match="pf_units"):
+        MoeNvfp4Engine(*args, pf_units=-1)
+
+
 def test_engine_route_bounds():
     """``route_error``: whole 16-byte candidate vectors, at most two per thread for 64 tokens."""
     from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import route_error
