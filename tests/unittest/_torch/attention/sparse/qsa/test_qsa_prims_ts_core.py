@@ -1093,12 +1093,10 @@ def test_dsa_mqa_logits_pools_register_with_memory_monitor(monkeypatch: pytest.M
 
     dev0 = SimpleNamespace(index=0)
     dev1 = SimpleNamespace(index=1)
-    with dsa_indexer._mqa_logits_pool(dev0, max_seqlen_k=128):
-        pass
-    with dsa_indexer._mqa_logits_pool(dev0, max_seqlen_k=256):
-        pass
-    with dsa_indexer._mqa_logits_pool(dev1, max_seqlen_k=128):
-        pass
+    sentinel = object()
+    assert dsa_indexer._run_mqa_logits(dev0, max_seqlen_k=128, run=lambda: sentinel) is sentinel
+    assert dsa_indexer._run_mqa_logits(dev0, max_seqlen_k=256, run=lambda: sentinel) is sentinel
+    assert dsa_indexer._run_mqa_logits(dev1, max_seqlen_k=128, run=lambda: sentinel) is sentinel
 
     assert len(created_pools) == 2
     assert registered == [((0, 700), "dsa_mqa_logits"), ((0, 701), "dsa_mqa_logits")]
