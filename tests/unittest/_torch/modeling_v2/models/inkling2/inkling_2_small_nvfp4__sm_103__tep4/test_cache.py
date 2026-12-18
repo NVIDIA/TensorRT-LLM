@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests of the Inkling 2 KV cache manager: block reuse refused, the decoder layers' recurrent
-twins and their windows, the slots of windows the manager keeps and their share of the KV cache
-budget, the step buffers against the KV cache's retention, and the check that a window kind's
-layers share their pages."""
+"""CPU tests of the Inkling 2 KV cache manager: the decoder layers' recurrent twins and their
+windows, the slots of windows the manager keeps and their share of the KV cache budget (snapshots
+under block reuse included), the step buffers against the KV cache's retention, and the check that
+a window kind's layers share their pages."""
 
 import re
 from types import SimpleNamespace
@@ -25,7 +25,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MambaStateConfig
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -34,23 +34,7 @@ pytestmark = pytest.mark.cpu_only
 _WINDOW = 8
 _TOKENS_PER_BLOCK = 4
 _TP4 = Mapping(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4)
-
-
-def test_block_reuse_is_refused_before_any_allocation(monkeypatch):
-    def base_init(self, *args, **kwargs):
-        raise AssertionError("the base manager was built")
-
-    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", base_init)
-    # Anything past the refusal would read the config or allocate on the GPU.
-    with pytest.raises(ValueError, match="enable_block_reuse"):
-        cache.Inkling2KVCacheManager(
-            KvCacheConfig(enable_block_reuse=True),
-            "SELF",
-            num_layers=2,
-            num_kv_heads=4,
-            pretrained_config=SimpleNamespace(),
-            mapping=_TP4,
-        )
+_OVERLAP_OFF = dict(disable_overlap_scheduler=True)
 
 
 @pytest.mark.parametrize(
@@ -192,29 +176,83 @@ def test_attention_dp_reserves_one_more_dummy_slot_of_windows(monkeypatch, no_pr
     assert charged == 23 + 1 + 1
 
 
+@pytest.mark.parametrize(
+    "deployment, residents, state_config, slots_per_resident, slope, partial_pages",
+    [
+        # A snapshot at each prompt's end: a second slot per resident request.
+        (_OVERLAP_OFF, 23, MambaStateConfig(additional_snapshot_offsets_from_end=[0]), 2, 0, True),
+        # The overlap scheduler doubles the residents, and so their snapshots and partial pages.
+        (
+            dict(disable_overlap_scheduler=False),
+            2 * 23,
+            MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+            2,
+            0,
+            True,
+        ),
+        # One every 256 tokens: their slots scale with the tokens.
+        (_OVERLAP_OFF, 23, MambaStateConfig(periodic_snapshot_interval=256), 1, 1, True),
+        # No snapshot points the policy places: what block reuse off costs.
+        (_OVERLAP_OFF, 23, MambaStateConfig(), 1, 0, False),
+    ],
+    ids=["prompt_end", "prompt_end_overlap_on", "periodic", "no_policy"],
+)
+def test_snapshots_count_against_the_kv_cache_budget_under_block_reuse(
+    monkeypatch,
+    no_prefetch,
+    deployment,
+    residents,
+    state_config,
+    slots_per_resident,
+    slope,
+    partial_pages,
+):
+    """As the hybrid manager costs recurrent state: a slot per snapshot, and, once the policy
+    places any, the partial attention page a snapshot keeps, once per resident request."""
+    config = KvCacheConfig(enable_block_reuse=True, mamba_state_config=state_config)
+    mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    per_slot = cache.window_bytes_per_slot(InklingDims.from_config(small_text_config()), 1)
+    assert _cost(monkeypatch, mapping, config, **deployment) == (
+        100 + slope * -(-per_slot // 256),
+        7
+        + (slots_per_resident * residents + 1) * per_slot
+        + (residents * 100 * _TOKENS_PER_BLOCK if partial_pages else 0),
+    )
+
+
 def _window_slots_charged(monkeypatch, mapping, deployment) -> int:
-    """The slots of windows `get_cache_size_per_token` adds to the attention pages' fixed bytes,
-    for 23 requests a step and the keywords the engine passes."""
+    """The slots of windows the manager's cost adds to the attention pages' fixed bytes without
+    block reuse."""
+    slope, fixed = _cost(
+        monkeypatch, mapping, KvCacheConfig(enable_block_reuse=False), **deployment
+    )
+    assert slope == 100
+    per_slot = cache.window_bytes_per_slot(
+        InklingDims.from_config(small_text_config()), mapping.tp_size
+    )
+    slots, rest = divmod(fixed - 7, per_slot)
+    assert rest == 0
+    return slots
+
+
+def _cost(monkeypatch, mapping, kv_cache_config, **deployment):
+    """The manager's cost over an attention cost of 100 bytes per token and 7 fixed, for 23
+    requests a step, a 4096-token context and the keywords the engine passes."""
     monkeypatch.setattr(
         KVCacheManagerV2,
         "get_cache_size_per_token",
         classmethod(lambda cls, model_config, mapping, **kwargs: (100, 7)),
     )
-    text_config = small_text_config()
-    slope, fixed = cache.Inkling2KVCacheManager.get_cache_size_per_token(
-        SimpleNamespace(pretrained_config=SimpleNamespace(text_config=text_config)),
+    return cache.Inkling2KVCacheManager.get_cache_size_per_token(
+        SimpleNamespace(pretrained_config=SimpleNamespace(text_config=small_text_config())),
         mapping,
         max_batch_size=23,
-        kv_cache_config=KvCacheConfig(),
+        kv_cache_config=kv_cache_config,
         tokens_per_block=_TOKENS_PER_BLOCK,
+        max_seq_len=4096,
         spec_config=None,
         **deployment,
     )
-    assert slope == 100
-    per_slot = cache.window_bytes_per_slot(InklingDims.from_config(text_config), mapping.tp_size)
-    slots, rest = divmod(fixed - 7, per_slot)
-    assert rest == 0
-    return slots
 
 
 @pytest.mark.parametrize(

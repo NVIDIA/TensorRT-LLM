@@ -29,7 +29,6 @@ from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_1
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     weights as w,
 )
-from tensorrt_llm._torch.modeling_v2.models.inkling2.inputs import image_tiles
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.inputs.multimodal import MultimodalParams, MultimodalRuntimeData
 
@@ -38,7 +37,6 @@ pytestmark = pytest.mark.skipif(
     reason="the target's kernels are certified on sm_103 only",
 )
 
-TILE = 40
 VOCAB = SMALL_TEXT["unpadded_vocab_size"]
 #: Text tokens after the image and decode steps after the prompt where the chunked prompt is
 #: compared with the whole one: the compared tokens must be many for the statistics
@@ -46,20 +44,6 @@ VOCAB = SMALL_TEXT["unpadded_vocab_size"]
 AFTER_IMAGE = 120
 DECODE_STEPS = 16
 CHECKPOINT = os.path.join(os.environ.get("LLM_MODELS_ROOT", ""), "Inkling-2-Small")
-
-
-def _images(sizes, seed):
-    """Random images of the given (height, width) pixels, as the processor's payload."""
-    g = torch.Generator().manual_seed(seed)
-    tiles, grids = [], []
-    for height, width in sizes:
-        rgb = torch.randint(0, 256, (3, height, width), generator=g, dtype=torch.uint8)
-        tiles.append(image_tiles(rgb))
-        grids.append([1, -(-height // TILE), -(-width // TILE)])
-    return {
-        "pixel_values": torch.cat(tiles).cuda(),
-        "image_grid_thw": torch.tensor(grids, dtype=torch.int64),
-    }
 
 
 def _tower(tensors: dict, dims: InklingVisionDims) -> vision.VisionTower:
@@ -87,7 +71,7 @@ def small_tower():
 @torch.inference_mode()
 def test_the_tower_gives_the_reference_rows(small_tower, sizes):
     tower, tensors, dims = small_tower
-    images = _images(sizes, seed=len(sizes))
+    images = small.random_images(sizes, seed=len(sizes))
     out = tower(images["pixel_values"], images["image_grid_thw"])
     ref = reference_tower(tensors, dims, images["pixel_values"], images["image_grid_thw"])
     assert out.shape == ref.shape == (images["pixel_values"].shape[0], SMALL_TEXT["hidden_size"])
@@ -101,7 +85,7 @@ def test_an_image_does_not_change_another_images_rows(small_tower):
     """Attention stays within an image: a second image leaves the first one's rows as they are
     alone."""
     tower, _, _ = small_tower
-    pair = _images([(80, 120), (40, 80)], seed=5)
+    pair = small.random_images([(80, 120), (40, 80)], seed=5)
     first_tiles = 2 * 3
     alone = tower(pair["pixel_values"][:first_tiles], pair["image_grid_thw"][:1])
     both = tower(pair["pixel_values"], pair["image_grid_thw"])
@@ -130,7 +114,7 @@ def test_the_tower_on_the_release_weights_gives_the_reference_rows():
             for name in file_names:
                 tensors[name] = f.get_tensor(name)
     assert set(tensors) == set(vision_layout(dims))
-    images = _images([(200, 280), (40, 120)], seed=7)
+    images = small.random_images([(200, 280), (40, 120)], seed=7)
     out = _tower(tensors, dims)(images["pixel_values"], images["image_grid_thw"])
     ref = reference_tower(tensors, dims, images["pixel_values"], images["image_grid_thw"])
     assert torch.isfinite(out).all()
@@ -185,7 +169,7 @@ def _recording_embeddings(model, monkeypatch) -> list:
 def test_placeholder_rows_carry_the_towers_rows(model, monkeypatch):
     """The decoder's first input: the tower's rows at the placeholders, the token embeddings
     elsewhere."""
-    images = _images([(80, 120)], seed=11)
+    images = small.random_images([(80, 120)], seed=11)
     prompt = _prompt(seed=12)
     real = modeling.rmsnorm_to_bf16
     recorded = _recording_embeddings(model, monkeypatch)
@@ -204,8 +188,8 @@ def test_placeholder_rows_carry_the_towers_rows(model, monkeypatch):
 @torch.inference_mode()
 def test_the_image_reaches_the_logits_after_it_and_not_before(model):
     prompt = _prompt(seed=13)
-    first = _run(model, prompt, [len(prompt)], _images([(80, 120)], seed=14))
-    other = _run(model, prompt, [len(prompt)], _images([(80, 120)], seed=15))
+    first = _run(model, prompt, [len(prompt)], small.random_images([(80, 120)], seed=14))
+    other = _run(model, prompt, [len(prompt)], small.random_images([(80, 120)], seed=15))
     start = prompt.index(small.IMAGE_ID)
     torch.testing.assert_close(first[:start], other[:start], atol=0, rtol=0)
     assert (first[start:] - other[start:]).abs().mean() > 0.05
@@ -220,7 +204,7 @@ def test_the_image_reaches_the_logits_after_it_and_not_before(model):
 def test_each_chunk_splices_its_slice_of_the_rows(model, monkeypatch, chunks):
     """A chunk's placeholder rows carry the tower's rows for the image tokens it holds, in
     order, whichever way the chunks split the image."""
-    images = _images([(80, 120)], seed=16)
+    images = small.random_images([(80, 120)], seed=16)
     prompt = _prompt(seed=17)
     rows = model.model.vision_tower(images["pixel_values"], images["image_grid_thw"])
     recorded = _recording_embeddings(model, monkeypatch)
@@ -251,7 +235,7 @@ def test_chunks_through_an_image_give_the_whole_prompts_logits(model):
     """Splitting the image between two chunks gives the whole prompt's logits, to the rounding
     of steps of other sizes (`assert_logits_agree`), for the tokens of the second chunk and the
     decode steps after the prompt."""
-    images = _images([(80, 120)], seed=16)
+    images = small.random_images([(80, 120)], seed=16)
     prompt = _prompt(seed=17, after=AFTER_IMAGE)
     g = torch.Generator().manual_seed(1017)
     tokens = torch.randint(0, small.IMAGE_ID, (DECODE_STEPS,), generator=g).tolist()
@@ -262,7 +246,7 @@ def test_chunks_through_an_image_give_the_whole_prompts_logits(model):
 
 def test_admission_refuses_a_malformed_payload(model):
     tower = model.model.vision_tower
-    good = _images([(80, 120)], seed=18)
+    good = small.random_images([(80, 120)], seed=18)
     request = SimpleNamespace(py_multimodal_data={"image": dict(good)})
     vision.validate_request(tower, request)
     request.py_multimodal_data = {"image": dict(good, pixel_values=good["pixel_values"][:5])}

@@ -25,6 +25,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     KvCacheConnectorConfig,
     LoraConfig,
+    MambaStateConfig,
     MTPDecodingConfig,
     MultimodalConfig,
     MultimodalEncoderCudaGraphConfig,
@@ -157,8 +158,7 @@ def test_the_model_defaults_complete_a_deployment_that_leaves_them_unset(
 
 
 def test_the_model_defaults_keep_what_the_deployment_sets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An explicit `enable_block_reuse: true` stays, and the feature check refuses it: the route
-    admits the deployment, but the target declares block reuse unsupported."""
+    """An explicit `enable_block_reuse: true` stays, and the deployment resolves to the target."""
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: _SM103)
     pretrained = _pretrained()
     pretrained.architectures = ["Inkling2ForConditionalGeneration"]
@@ -171,11 +171,7 @@ def test_the_model_defaults_keep_what_the_deployment_sets(monkeypatch: pytest.Mo
     assert target.__name__ == _TARGET
     assert llm_utils.apply_model_defaults_to_llm_args(args, target.get_model_defaults(args)) == {}
     assert args.max_seq_len == 4096 and args.kv_cache_config.enable_block_reuse
-    with pytest.raises(
-        ValueError, match=f"{_TARGET} does not support kv_cache_config.enable_block_reuse"
-    ) as refused:
-        _router_index.modeling_v2_resolve(_model_config(pretrained), args)
-    assert not isinstance(refused.value, NoTarget)
+    assert _router_index.modeling_v2_resolve(_model_config(pretrained), args) is target
 
 
 def test_an_explicit_none_max_seq_len_resolves_to_the_limit() -> None:
@@ -238,6 +234,20 @@ def test_admits_the_encoder_options_it_does_not_read() -> None:
         encoder_cache_max_bytes=0, encoder_scheduling_policy="DISABLED"
     )
     assert _route(multimodal_config=multimodal_config).__name__ == _TARGET
+
+
+@pytest.mark.parametrize(
+    "state_config",
+    [
+        MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+        MambaStateConfig(periodic_snapshot_interval=256),
+        MambaStateConfig(),
+    ],
+    ids=["prompt_end_snapshots", "periodic_snapshots", "no_snapshot_policy"],
+)
+def test_admits_block_reuse(state_config: MambaStateConfig) -> None:
+    kv_cache_config = KvCacheConfig(enable_block_reuse=True, mamba_state_config=state_config)
+    assert _route(kv_cache_config=kv_cache_config).__name__ == _TARGET
 
 
 @pytest.mark.parametrize(

@@ -3,9 +3,7 @@
 """Where an Inkling2ForConditionalGeneration config lands. Read this file and you know.
 
 There is no built-in implementation of this architecture, so a deployment this route declines
-fails in `auto` and `require` alike, with the reason `NoTarget` states. KV cache block reuse is not
-a fact here: the target declares it unsupported (`@KvCacheBlockReuse.unsupported()`), so
-`modeling_v2_resolve` refuses it with a `ValueError`.
+fails in `auto` and `require` alike, with the reason `NoTarget` states.
 """
 
 from __future__ import annotations

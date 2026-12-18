@@ -19,7 +19,7 @@ architecture, so `auto` would resolve to the same target, but `require` states t
 target under test.
 """
 
-from typing import Any
+from typing import Any, Callable, Optional
 
 import pytest
 from PIL import Image, ImageDraw, ImageFont
@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw, ImageFont
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import MambaStateConfig
 
 from .....conftest import llm_models_root
 from ....accuracy_core import GSM8KInferenceX, LlmapiAccuracyTestHarness
@@ -49,6 +50,8 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
     MODEL_NAME = "thinkingmachines/Inkling-2-Small"
     MODEL_PATH = f"{llm_models_root()}/Inkling-2-Small"
     IMAGE_ID = 200054
+    #: Tokens between the periodic snapshots of `test_gsm8k_block_reuse`.
+    SNAPSHOT_INTERVAL = 256
 
     @skip_not_sm103
     @pytest.mark.skip_less_device(4)
@@ -67,6 +70,69 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
         """Decode CUDA graphs, the overlap scheduler and chunked prefill (`_fast`)."""
         self._gsm8k(**self._fast())
 
+    @skip_not_sm103
+    @pytest.mark.skip_less_device(4)
+    def test_gsm8k_block_reuse(self) -> None:
+        """`_fast` with KV cache block reuse, then prompts that restore a saved prefix.
+
+        The KV cache saves each request's convolution windows at the end of its prompt and every
+        256 tokens of it. GSM8K draws the examples of each question anew, so its prompts share few
+        snapshot points, if any: the run saves snapshots and restores almost none. The restore
+        probes (`_restore_probes`) then run on the same engine.
+        """
+        snapshots = MambaStateConfig(
+            additional_snapshot_offsets_from_end=[0],
+            periodic_snapshot_interval=self.SNAPSHOT_INTERVAL,
+        )
+        self._gsm8k(
+            kv_cache_config=KvCacheConfig(
+                free_gpu_memory_fraction=0.6, enable_block_reuse=True, mamba_state_config=snapshots
+            ),
+            after=self._restore_probes,
+            **self._fast(),
+        )
+
+    def _restore_probes(self, llm: LLM) -> None:
+        """Questions about one list of facts; each prompt after the first restores a snapshot.
+
+        The prompts share the chat header and the list, about 1,700 tokens, and end in their own
+        question. The first prompt finds nothing to restore and saves its snapshots. The other
+        prompts run together. Each restores the last snapshot in the shared tokens, computes the
+        rest of its prompt, and answers right.
+        """
+        facts, probes = _locker_probes()
+        prompts = [
+            llm.tokenizer.apply_chat_template(
+                [{"role": "user", "content": facts + question}],
+                tokenize=False,
+                add_generation_prompt=True,
+                reasoning_effort="none",
+            )
+            for question, _ in probes
+        ]
+        params = SamplingParams(max_tokens=32, temperature=0.0)
+        outputs = [*llm.generate(prompts[:1], params), *llm.generate(prompts[1:], params)]
+        ids = [output.prompt_token_ids for output in outputs]
+        shared = next(
+            (i for i, column in enumerate(zip(*ids)) if len(set(column)) > 1), min(map(len, ids))
+        )
+        restorable = shared // self.SNAPSHOT_INTERVAL * self.SNAPSHOT_INTERVAL
+        assert restorable >= 4 * self.SNAPSHOT_INTERVAL, f"the prompts share {shared} tokens"
+        failures = []
+        if outputs[0].cached_tokens:
+            failures.append(f"the first prompt restored {outputs[0].cached_tokens} tokens")
+        for (question, words), output in zip(probes, outputs):
+            answer = output.outputs[0].text.lower()
+            if any(word not in answer for word in words):
+                failures.append(f"{question!r}: {answer!r} lacks {words}")
+        for (question, _), output in zip(probes[1:], outputs[1:]):
+            if not restorable <= output.cached_tokens < len(output.prompt_token_ids):
+                failures.append(
+                    f"{question!r}: restored {output.cached_tokens} tokens, not the {restorable} "
+                    "up to the last snapshot the prompts share"
+                )
+        assert not failures, failures
+
     @staticmethod
     def _fast() -> dict:
         """Decode CUDA graphs, the overlap scheduler and chunked prefill, as the guide sets them.
@@ -84,7 +150,13 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
             enable_chunked_prefill=True,
         )
 
-    def _gsm8k(self, **deployment: Any) -> None:
+    def _gsm8k(
+        self,
+        kv_cache_config: Optional[KvCacheConfig] = None,
+        after: Optional[Callable[[LLM], None]] = None,
+        **deployment: Any,
+    ) -> None:
+        """Score GSM8K on an engine of this deployment; `after` then runs on the same engine."""
         # Every Modeling V2 accuracy engine is built in an environment scope
         # (test_modeling_v2_env_scope.py); this one overrides nothing.
         with (
@@ -96,14 +168,17 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
                 modeling_v2="require",
                 max_seq_len=32768,
                 max_batch_size=64,
-                # Block reuse stays off: the target's model defaults turn it off.
-                kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.6),
+                # Unless the test turns it on, block reuse stays off: the target's model defaults
+                # turn it off.
+                kv_cache_config=kv_cache_config or KvCacheConfig(free_gpu_memory_fraction=0.6),
                 env_overrides=rank_env,
                 **deployment,
             ) as llm,
         ):
             task = GSM8KInferenceX(self.MODEL_NAME)
             task.evaluate(llm)
+            if after is not None:
+                after(llm)
 
     @skip_not_sm103
     @pytest.mark.skip_less_device(4)
@@ -155,6 +230,28 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
         assert not failures, failures
         longest = max(len(output.prompt_token_ids) for output in outputs)
         assert longest > deployment["max_num_tokens"], "no probe is longer than a step"
+
+
+def _locker_probes():
+    """160 lockers and what each holds, with questions about six of them.
+
+    Returns the list and (question, the words of its answer). The prompt of the first question is
+    the one that saves the list.
+    """
+    colors = ("red", "green", "blue", "yellow", "white", "black", "orange", "purple")
+    objects = (
+        "kettle", "ladder", "violin", "helmet", "lantern", "compass", "blanket", "hammer",
+        "teapot", "camera", "umbrella", "basket", "guitar", "candle", "bicycle", "mirror",
+        "bucket", "pillow", "wrench", "trumpet", "kite", "anchor", "saddle", "telescope",
+        "typewriter",
+    )  # fmt: skip
+    holds = {i: (colors[i % 8], objects[i * 7 % 25]) for i in range(1, 161)}
+    facts = "A warehouse has numbered lockers.\n"
+    facts += "".join(
+        f"Locker {i} holds a {color} {thing}.\n" for i, (color, thing) in holds.items()
+    )
+    ask = "\nWhat does locker {} hold? Answer with the color and the object."
+    return facts, [(ask.format(i), holds[i]) for i in (5, 48, 77, 102, 139, 160)]
 
 
 _COLORS = {"red": (220, 20, 20), "green": (20, 170, 40), "blue": (20, 40, 220)}

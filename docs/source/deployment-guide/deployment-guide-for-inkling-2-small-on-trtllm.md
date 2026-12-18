@@ -30,12 +30,13 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 ## Feature Support Notes
 
 * **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), with text and image input and a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs, and every step runs under the overlap scheduler. Steps that compute prompt tokens run eagerly. The exception is a final one-token context (a one-token prompt or last chunk), which runs as a decode row.
-* **TensorRT LLM builds the model only for that deployment.** Unless the configuration sets them, the model turns KV cache block reuse off and sets `max_seq_len` to 262,144. So `trtllm-serve` and the LLM API need no setting beyond the parallelism; `trtllm-eval` needs one more (see [Troubleshooting Tips](#troubleshooting-tips)). The model refuses `kv_cache_config.enable_block_reuse: true`, a `max_seq_len` above 262,144, and these changes to the defaults:
+* **TensorRT LLM builds the model only for that deployment.** Unless the configuration sets them, the model turns KV cache block reuse off and sets `max_seq_len` to 262,144. So the deployment needs no setting beyond its parallelism. The model refuses a `max_seq_len` above 262,144, and these changes to the defaults:
   * in `kv_cache_config`: `use_kv_cache_manager_v2: false`, a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, `enable_kv_pool_rebalance: true`, and a `pool_ratio`;
   * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), a vision-encoder-only engine (`mm_encoder_only`), the `multimodal_config` options `encoder_data_parallel_size`, `encoder_cuda_graph`, `encoder_attention_backend`, `vision_gpu_normalize`, `encoder_side_stream_max_ahead` and `video_pruning_rate`, the encoder limits `encoder_max_batch_size` and `encoder_max_num_tokens`, speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
 
   Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
-* **Not supported yet:** KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
+* **Not supported yet:** beam search, speculative decoding (DSpark), disaggregated serving, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
+* **KV cache block reuse is supported**, off unless the configuration turns it on; see [`kv_cache_config`](#kv_cache_config).
 * **Chunked prefill is supported.** With `enable_chunked_prefill: true`, as in the configuration below, a prompt longer than `max_num_tokens` is computed over several steps.
 * **Reasoning and tool calling are supported** with the `inkling` reasoning and tool parsers.
 * **Image input is supported**, one or more images per request; see [Image Input](#image-input). Each image costs one prompt token per 40x40-pixel tile, since images are never resized.
@@ -88,8 +89,6 @@ cuda_graph_config:
   batch_sizes: [1, 2, 4, 8, 16, 32, 64]
   enable_padding: true
 enable_chunked_prefill: true
-kv_cache_config:
-  enable_block_reuse: false
 EOF
 ```
 
@@ -141,7 +140,16 @@ Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer a
 
 #### `kv_cache_config`
 
-Block reuse must stay off: besides the KV cache, each request carries the windows of its short convolutions, which block reuse does not restore. It is the model's default. The YAML file sets it too, for tools that turn block reuse on themselves, such as `trtllm-eval`. Lower `free_gpu_memory_fraction` (default 0.9) if other processes share the GPUs.
+Besides its KV cache, each request carries the windows of its short convolutions, which the KV cache keeps for reuse only at snapshot points of the prompt. Block reuse stays off, the model's default, unless the configuration turns it on. To reuse a whole earlier prompt, as the next turn of a conversation does, save the windows at the end of every prompt:
+
+```yaml
+kv_cache_config:
+  enable_block_reuse: true
+  mamba_state_config:
+    additional_snapshot_offsets_from_end: [0]
+```
+
+A later request reuses a cached prefix up to the last snapshot point it shares; without snapshot points, block reuse finds little to reuse. A prefix with images is reused only by a request that sends the same images. `mamba_state_config.periodic_snapshot_interval` (in tokens) also saves the windows along the prompt, for requests that share a long prefix but not a whole prompt. Each snapshot takes memory from the KV cache. Lower `free_gpu_memory_fraction` (default 0.9) if other processes share the GPUs.
 
 ### LLM API
 
@@ -352,7 +360,6 @@ GSM8K under the InferenceX protocol scores 97.80 through the LLM API with decode
   ```
 
   With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.
-* **Startup fails with `ModelingV2Inkling2SmallNvfp4Sm103Tep4 does not support kv_cache_config.enable_block_reuse`:** the configuration turns KV cache block reuse on, which the model does not support. Remove the setting, or set `kv_cache_config.enable_block_reuse: false`. `trtllm-eval` turns block reuse on itself: pass `--disable_kv_cache_reuse`, or a YAML file that turns it off, such as the one above.
 * **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** set `enable_chunked_prefill: true`, or raise `max_num_tokens`.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
 * **A request with images fails with `the prompt holds N image placeholders (<|unused_200054|>) for M images`:** through the LLM API, the prompt needs one placeholder per image in `multi_modal_data`; the chat template writes them for chat requests.
