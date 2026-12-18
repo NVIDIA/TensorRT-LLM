@@ -56,7 +56,10 @@ class _DailyGuardReporter:
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         identity = getattr(report, "perf_guard_identity", None)
         if identity is None:
-            return
+            known = self._nodes.get(report.nodeid)
+            if known is None:
+                return
+            identity = (known["card"], known["revision"], known["test"])
         card, revision, rel_path = identity
         entry = self._nodes.setdefault(
             report.nodeid,
@@ -64,9 +67,9 @@ class _DailyGuardReporter:
                 "card": card,
                 "revision": revision,
                 "test": rel_path,
-                "status": "passed",
+                "status": "incomplete",
                 "duration": 0.0,
-                "error": None,
+                "error": "Test call did not complete.",
             },
         )
         entry["duration"] = float(entry["duration"]) + float(getattr(report, "duration", 0.0))
@@ -74,13 +77,16 @@ class _DailyGuardReporter:
             if report.failed:
                 entry["status"] = "failed"
                 entry["error"] = str(report.longrepr)[-400:]
-            elif report.skipped and entry["status"] == "passed":
+            elif report.skipped and entry["status"] in ("incomplete", "passed"):
                 entry["status"] = "skipped"
-        elif report.when in ("setup", "teardown"):
+            elif report.passed and entry["status"] == "incomplete":
+                entry["status"] = "passed"
+                entry["error"] = None
+        else:
             if report.failed:
                 entry["status"] = "error"
                 entry["error"] = str(report.longrepr)[-400:]
-            elif report.skipped and entry["status"] == "passed":
+            elif report.skipped and entry["status"] in ("incomplete", "passed"):
                 entry["status"] = "skipped"
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
