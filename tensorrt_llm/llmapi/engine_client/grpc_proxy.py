@@ -243,6 +243,15 @@ def _make_kv_events_reset_marker(event_id: int | None) -> dict[str, object]:
     }
 
 
+async def _cancel_and_await_task(task: asyncio.Task[None] | None) -> None:
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
 @dataclasses.dataclass(slots=True)
 class _PhasedRequestState:
     """Per-request disaggregated handoff tracking record (phased requests only)."""
@@ -413,12 +422,7 @@ class _HandoffTracker:
         task = self._drainer_task
         self._drainer_task = None
         self.clear_pending()
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+        await _cancel_and_await_task(task)
 
 
 @dataclasses.dataclass(slots=True)
@@ -669,15 +673,12 @@ class _KvEventBuffer:
 
     async def aclose(self) -> None:
         self._wake.set()
-        for attr in ("_watcher_task", "_pull_task"):
-            task = getattr(self, attr)
-            setattr(self, attr, None)
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+        watcher = self._watcher_task
+        self._watcher_task = None
+        await _cancel_and_await_task(watcher)
+        pull = self._pull_task
+        self._pull_task = None
+        await _cancel_and_await_task(pull)
 
 
 _UINT64_MAX = (1 << 64) - 1
@@ -1705,7 +1706,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             kv_events.sync_capacity(self._capabilities.kv_events_buffer_max)
             if prev_kv_mode != self._capabilities.kv_events_mode:
                 kv_events.push_fallback_pull = False
-            self._maybe_start_kv_events_task()
+            if not self._reconnecting and self._verified_ready:
+                self._maybe_start_kv_events_task()
 
     def _clear_client_state_locked(self, client_id: int) -> tuple[int, int] | None:
         """Remove all per-request state for ``client_id`` (caller must hold ``_results_lock``)."""
@@ -1830,7 +1832,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if not self._closing:
             self._healthy = False
             self._verified_ready = False
-        self._kv_events_obj().stop_watcher()
+        self._kv_events_obj().cancel_all()
         err_code, public_reason = classify_disconnect_error(exc)
         if self._engine_dead or self._fatal_error is not None:
             self._fail_all_pending_results(EngineDeadError(self._fatal_error))
@@ -3546,9 +3548,6 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             apply_cursor_dedup=apply_cursor_dedup,
         )
 
-    def _drain_kv_events_buf(self) -> list[dict[str, object]]:
-        return self._kv_events_obj().drain()
-
     async def _watch_kv_events(self) -> None:
         backoff = 0.05
         kv = self._kv_events_obj()
@@ -3613,11 +3612,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             or not self._verified_ready
         ):
             return
+        pull_session_gen = self._session_gen
         try:
             batch = await control.get_kv_events(
                 max_count=self._kv_events_obj().max_buffered,
                 timeout=self._control_timeout,
             )
+            if self._session_gen != pull_session_gen or self._closing or self._engine_is_lost():
+                return
             self._ingest_kv_event_batch(batch, apply_cursor_dedup=False)
         except asyncio.CancelledError:
             raise
@@ -3917,12 +3919,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._verified_ready = False
         task = self._health_task
         self._health_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+        await _cancel_and_await_task(task)
         await self._kv_events_obj().aclose()
         await self._handoff_tracker().aclose()
         session = self._session

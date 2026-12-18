@@ -530,14 +530,24 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
         )
     )
     # Role-less aggregated frontends keep pre-PR reconnect tolerance (lower max_seq_len allowed),
-    # while role-less phased frontends drifting to aggregated still fail, and aggregated->disagg
-    # validates disagg integrity metadata.
+    # while losing PHASE_AGGREGATED, enabling benchmark_gen_only, role-less phased frontends
+    # drifting to aggregated, or aggregated->disagg with bad integrity all still fail.
     agg_base = _mut(
         _caps((_AGG,), tb="", keys=()), "disagg.integrity.scheme", _CAP.INTEGRITY_SCHEME_NONE
     )
     cap_m.validate_reconnect_compatibility(agg_base, _mut(agg_base, "model.max_seq_len", 64))
     _startup_err(partial(cap_m.validate_reconnect_compatibility, p, agg_base))
-    bad_disagg = _mut(_caps((_CTX,), keys=("k1",)), "disagg.integrity.key_ids", [])
+    _startup_err(
+        partial(cap_m.validate_reconnect_compatibility, agg_base, _caps((_CTX,), keys=("k1",)))
+    )
+    _startup_err(
+        partial(
+            cap_m.validate_reconnect_compatibility,
+            agg_base,
+            _caps((_AGG, _GEN), keys=("k1",), bench=True),
+        )
+    )
+    bad_disagg = _mut(_caps((_AGG, _CTX), keys=("k1",)), "disagg.integrity.key_ids", [])
     _startup_err(partial(cap_m.validate_reconnect_compatibility, agg_base, bad_disagg))
     cap_m.validate_pd_peer_pair(cap_m.CapabilityCache(p), cap_m.CapabilityCache(d))
     cap_m.validate_pd_peer_pair(p, _mut(d, "tokenizer.files_sha256", b""))
