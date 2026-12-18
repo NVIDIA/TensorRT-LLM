@@ -876,6 +876,35 @@ def test_generation_prefix_skips_ineligible_pass(
     assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in expected]
 
 
+@pytest.mark.parametrize("blocked", [0, 1], ids=["head", "native"])
+def test_generation_prefix_preserves_kv_blocked_decode(monkeypatch, blocked: int) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager(
+        has_cache_tier_below_gpu=False,
+        try_allocate_generation_fn=lambda req: req.py_request_id != blocked,
+    )
+    manager.max_beam_width = 1
+    scheduler = make_scheduler(manager, max_batch_size=4, enable_recompute_pause=False)
+    results = _observe_native_prefix(scheduler, True)
+    decodes = [_make_native_prefix_request(rid, 0) for rid in range(3)]
+    init = make_disagg_request(3)
+
+    output = scheduler.schedule_request([*decodes, init], set())
+
+    assert results == ([(0, 0, 1)] if blocked == 1 else [])
+    assert manager.try_allocate_generation.call_args_list == [call(req) for req in decodes]
+    assert ids(output.generation_requests) == [rid for rid in range(3) if rid != blocked]
+    assert output.kv_blocked_ids == {blocked}
+    manager.prepare_disagg_gen_init.assert_not_called()
+    assert scheduler._defer_new_gen_init
+
+    manager.try_allocate_generation.side_effect = lambda req: True
+    output = scheduler.schedule_request([decodes[blocked], init], set())
+    assert ids(output.generation_requests) == [blocked]
+    assert ids(output.fitting_disagg_gen_init_requests) == [3]
+    assert not output.kv_blocked_ids and not scheduler._defer_new_gen_init
+
+
 @pytest.mark.parametrize("refused", [0, 2], ids=["head", "native"])
 def test_generation_prefix_respects_evicted_tail(
     monkeypatch: pytest.MonkeyPatch, refused: int

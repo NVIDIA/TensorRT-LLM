@@ -1346,6 +1346,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         has_inflight = len(inflight_request_ids) > 0
         forward_stopped = False
         stalled_gen_id = None
+        failed_allocation_tokens = None
         if (
             req_it_end > 2
             and self._schedule_generation_prefix is not None
@@ -1365,7 +1366,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # Handle head refusals without a binding call. Keep the single-beam
                 # charge in sync with _try_schedule_generation and scheduleGenerationPrefix.
                 self._lost_kv_error = None
-                failed_allocation_tokens = None
                 if self._try_allocate_generation(req):
                     req_it = 1
                     tokens = 0
@@ -1388,31 +1388,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 else:
                     failed_allocation_tokens = head_tokens
 
-                if failed_allocation_tokens is not None:
-                    req = requests_list[req_it]
-                    action, tokens, scheduled_beam_width, req_it_end = (
-                        self._try_schedule_generation(
-                            req,
-                            budget,
-                            requests_list,
-                            req_it,
-                            req_it_end,
-                            recompute_pause_state,
-                            evicted,
-                            recompute_paused,
-                            inflight_request_ids,
-                            1,
-                            failed_allocation_tokens,
-                        )
-                    )
-                    if action is ScheduleAction.STOP:
-                        req_it = req_it_end
-                    else:
-                        if action is ScheduleAction.SCHEDULED:
-                            scheduled_gen.append(req)
-                            budget.commit(req, tokens, 0)
-                        req_it += 1
-
+        # A refused prefix leaves req_it on the failed decode. Recover it in
+        # the regular loop so all scheduling outcomes share the same handling.
         while req_it < req_it_end:
             req = requests_list[req_it]
 
@@ -1542,7 +1519,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                     recompute_paused,
                     inflight_request_ids,
                     scheduled_beam_width,
+                    failed_allocation_tokens,
                 )
+                failed_allocation_tokens = None
                 if action is ScheduleAction.STOP:
                     stalled_gen_id = req.py_request_id
                     break
