@@ -1796,7 +1796,7 @@ index 275acb8..18438c5 100644
                                   ? static_cast<int *>(maybe_merge_counter.value().data_ptr())
                                   : nullptr;
 diff --git a/inference/msa_v1/attention/decode/q8kv4/interface.py b/inference/msa_v1/attention/decode/q8kv4/interface.py
-index 2be9c67..ad8cf4b 100644
+index 2be9c67..93457c4 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/interface.py
 +++ b/inference/msa_v1/attention/decode/q8kv4/interface.py
 @@ -10,11 +10,12 @@ from dataclasses import dataclass
@@ -2009,9 +2009,19 @@ index 2be9c67..ad8cf4b 100644
          q,
          k,
          v,
-@@ -308,7 +364,8 @@ class _PlanState:
+@@ -306,9 +362,17 @@ class _PlanState:
+ 
+ 
  class BatchDecodeWithPagedKVCacheWrapper:
-     """Manage reusable metadata and workspace for Q8KV4 sparse decode."""
+-    """Manage reusable metadata and workspace for Q8KV4 sparse decode."""
++    """Manage reusable metadata and workspace for Q8KV4 sparse decode.
++
++    ``plan()`` runs outside CUDA Graph capture and writes the whole schedule there, on the current
++    stream of the metadata's device, so ``run()`` has no step that a graph must replay first. Each
++    ``plan()`` replaces the schedule, workspace and output buffers of the previous one, which a graph
++    that captured ``run()`` keeps reading and writing: plan a wrapper once per captured geometry and
++    keep it while such graphs can replay.
++    """
  
 -    def __init__(self) -> None:
 +    def __init__(self, options: DecodeBuildOptions = DecodeBuildOptions()) -> None:
@@ -2019,7 +2029,19 @@ index 2be9c67..ad8cf4b 100644
          self._plan_state: _PlanState | None = None
  
      def plan(
-@@ -380,6 +437,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
+@@ -335,8 +399,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
+             _check_same_device(topk_indices, tensor, name=name)
+             if tensor.dtype != torch.int32:
+                 raise TypeError(f"{name} must be torch.int32")
+-        if torch.cuda.is_current_stream_capturing():
+-            raise RuntimeError("plan() must be called outside CUDA Graph capture")
++        with torch.cuda.device(page_table.device):
++            if torch.cuda.is_current_stream_capturing():
++                raise RuntimeError("plan() must be called outside CUDA Graph capture")
+         if output_mode not in ("bf16", "mxfp8"):
+             raise ValueError("output_mode must be 'bf16' or 'mxfp8'")
+         if page_table.ndim != 2 or page_table.shape[0] <= 0:
+@@ -380,6 +445,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
              num_kv_splits=num_kv_splits,
              usable_sm_count=usable_sm_count,
              output_mode=output_mode,
@@ -2027,7 +2049,7 @@ index 2be9c67..ad8cf4b 100644
          )
          num_tokens = batch_size * q_len_per_req
          self._plan_state = _PlanState(
-@@ -511,5 +569,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
+@@ -511,5 +577,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
              out=out_tensor,
              out_scale=scale_tensor,
              sm_scale=state.sm_scale,
@@ -2517,7 +2539,7 @@ index 37c495e..994c825 100644
 -__all__ = ["BatchDecodeIndexerPlan", "q8kv4", "q8kv8"]
 +__all__ = ["BatchDecodeIndexerPlan", "q8kv4"]
 diff --git a/inference/msa_v1/indexer/decode/plan.py b/inference/msa_v1/indexer/decode/plan.py
-index 345f929..e271ebe 100644
+index 345f929..1de8f87 100644
 --- a/inference/msa_v1/indexer/decode/plan.py
 +++ b/inference/msa_v1/indexer/decode/plan.py
 @@ -9,10 +9,12 @@ import cutlass.cute as cute  # noqa: PLR0402
@@ -2535,39 +2557,89 @@ index 345f929..e271ebe 100644
  try:
      import tvm_ffi
  except ImportError:
-@@ -133,7 +135,10 @@ class BatchDecodeIndexerPlan:
+@@ -22,6 +24,25 @@ logger = logging.getLogger(__name__)
+ _COMPILE_CACHE: dict[tuple, object] = {}
+ 
+ 
++def _current_capture() -> tuple[int, int] | None:
++    """The ID of the CUDA Graph capture that the current stream records into and the stream's handle,
++    None outside capture.
++
++    Streams forked into one capture share its ID; IDs are unique over the lifetime of the process.
++    """
++    if not torch.cuda.is_current_stream_capturing():
++        return None
++    from cuda.bindings import runtime as cudart
++
++    stream = torch.cuda.current_stream().cuda_stream
++    error, status, capture_id, *_ = cudart.cudaStreamGetCaptureInfo(stream)
++    if error != cudart.cudaError_t.cudaSuccess:
++        raise RuntimeError(f"cudaStreamGetCaptureInfo failed: {error}")
++    if status != cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive:
++        raise RuntimeError(f"the current stream's capture is not active: {status}")
++    return int(capture_id), int(stream)
++
++
+ class BatchDecodeIndexerPlan:
+     """Own one step's logical schedule, shared read-only by layer wrappers.
+ 
+@@ -133,7 +154,11 @@ class BatchDecodeIndexerPlan:
                  )
              logger.info("Compiled decode plan in %.3fs", time.perf_counter() - started)
          self._compiled = _COMPILE_CACHE[key]
-+        # Ready for eager consumers once an update ran outside capture; an update recorded in a capture
-+        # only serves the consumers recorded after it in a capture.
++        # Whether an update ran outside capture. Until one has, run() is allowed only on a stream that
++        # recorded an update earlier in the same CUDA Graph capture: the (capture ID, stream handle)
++        # pairs of those updates. Capture IDs are unique for the process.
          self._initialized = False
-+        self._recorded = False
++        self._update_captures: set[tuple[int, int]] = set()
  
      @staticmethod
      def workspace_size(batch_size, *, num_index_heads=1, query_length=8, device=None):
-@@ -156,11 +161,22 @@ class BatchDecodeIndexerPlan:
+@@ -152,15 +177,44 @@ class BatchDecodeIndexerPlan:
+         ) * 4
+ 
+     def update(self):
+-        """Refresh metadata without allocation, compilation or host synchronization."""
++        """Refresh metadata without allocation, compilation or host synchronization.
++
++        The update is one kernel on the current stream. A wrapper ``run()`` that reads it must be
++        ordered after it on the device: on the same stream, or on another stream that waits on a CUDA
++        event recorded after the update (in a CUDA Graph capture, an event edge between the two forked
++        streams). Sharing a capture is not enough: a ``run()`` on a sibling stream forked into the same
++        capture without such an edge may read the metadata before the update writes it.
++        """
          context = tvm_ffi.use_torch_stream() if tvm_ffi is not None else nullcontext()
          with torch.cuda.device(self.device), context:
              self._compiled(*self._tensors, *self._args)
 -        self._initialized = True
 +            if not self._initialized:
-+                if torch.cuda.is_current_stream_capturing():
-+                    self._recorded = True
-+                else:
++                capture = _current_capture()
++                if capture is None:
 +                    self._initialized = True
++                    self._update_captures.clear()
++                else:
++                    self._update_captures.add(capture)
  
      def _require_updated(self):
 -        if not self._initialized:
 -            raise RuntimeError("shared_plan.update() must precede run()")
++        """Refuse a run() that would read scheduler data no update has written before it.
++
++        Data is in place after an update that ran outside capture, or, within one CUDA Graph capture,
++        after an update recorded earlier on the same stream of that capture: a graph replays its own
++        update before its run(), whereas an update recorded in another graph is written only when that
++        graph replays. Before the first update outside capture, a run() on another stream of the capture
++        is refused, because event edges between the streams are not checked. After it, this check
++        passes and the caller keeps the ordering that ``update()`` documents.
++        """
 +        if self._initialized:
 +            return
 +        with torch.cuda.device(self.device):
-+            capturing = torch.cuda.is_current_stream_capturing()
-+        if not (capturing and self._recorded):
++            capture = _current_capture()
++        if capture is None or capture not in self._update_captures:
 +            raise RuntimeError(
-+                "shared_plan.update() must precede run(): outside CUDA Graph capture, an update "
-+                "that ran outside capture"
++                "shared_plan.update() must precede run(): run an update outside CUDA Graph capture "
++                "first, or record one earlier on the same stream of the same capture"
 +            )
  
      def _check_binding(self, seq_lens, *, max_pages, num_index_heads, query_length):
@@ -2627,7 +2699,7 @@ index b47f591..1c00721 100644
  
    static cudaError_t run(IndexerGemmParams const &params, cudaStream_t stream) {
 diff --git a/inference/msa_v1/indexer/decode/q8kv4/interface.py b/inference/msa_v1/indexer/decode/q8kv4/interface.py
-index 4850a0f..7ac3db7 100644
+index 4850a0f..6e1aec8 100644
 --- a/inference/msa_v1/indexer/decode/q8kv4/interface.py
 +++ b/inference/msa_v1/indexer/decode/q8kv4/interface.py
 @@ -4,15 +4,11 @@ from __future__ import annotations
@@ -2649,7 +2721,37 @@ index 4850a0f..7ac3db7 100644
  
  
  def _check_workspace_buffer(workspace_buffer: torch.Tensor) -> None:
-@@ -273,7 +269,13 @@ class _BatchDecodeProxyScoreWrapper:
+@@ -61,6 +57,11 @@ class _BatchDecodeProxyScoreWrapper:
+ 
+     A wrapper instance is not safe for concurrent use from multiple streams.
+     Use one wrapper per concurrent stream.
++
++    Capture ``run()`` in CUDA Graphs only in CUDA Graph mode. There, the first ``plan()`` fixes the
++    plan, the index heads and the query length for the wrapper lifetime, so a later ``plan()`` never
++    replaces or frees the buffers a captured graph reads. Outside it, ``plan()`` binds the given
++    metadata and builds a new owned plan whenever the bound lengths change.
+     """
+ 
+     def __init__(
+@@ -135,6 +136,17 @@ class _BatchDecodeProxyScoreWrapper:
+             raise ValueError("num_index_heads must be 1, 2, or 4")
+         if type(query_length) is not int or not 1 <= query_length <= 16:
+             raise ValueError("query_length must be an integer in [1, 16]")
++        if self._use_cuda_graph and self._shared_plan is not None:
++            fixed_plan = None if self._owned_plan is not None else self._shared_plan
++            if (
++                shared_plan is not fixed_plan
++                or num_index_heads != self._num_index_heads
++                or query_length != self._query_length
++            ):
++                raise ValueError(
++                    "CUDA Graph mode fixes the shared plan, num_index_heads and query_length "
++                    "for the wrapper lifetime"
++                )
+         self._query_length = query_length
+         self._num_index_heads = num_index_heads
+         _check_metadata(page_table, seq_lens)
+@@ -273,7 +285,13 @@ class _BatchDecodeProxyScoreWrapper:
  
  
  class BatchDecodeIndexerWithPagedKVCacheWrapper:
@@ -2664,7 +2766,7 @@ index 4850a0f..7ac3db7 100644
  
      def __init__(
          self,
-@@ -291,7 +293,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -291,7 +309,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
          )
          self._proxy_scores: torch.Tensor | None = None
          self._num_valid_pages: torch.Tensor | None = None
@@ -2672,7 +2774,7 @@ index 4850a0f..7ac3db7 100644
  
      @staticmethod
      def workspace_size(batch_size: int) -> int:
-@@ -308,7 +309,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -308,7 +325,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
          query_length: int = 8,
          shared_plan: BatchDecodeIndexerPlan | None = None,
      ) -> None:
@@ -2681,7 +2783,7 @@ index 4850a0f..7ac3db7 100644
  
          self._proxy_score.plan(
              page_table,
-@@ -335,58 +336,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -335,58 +352,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
                  dtype=torch.float32,
                  **options,
              )
