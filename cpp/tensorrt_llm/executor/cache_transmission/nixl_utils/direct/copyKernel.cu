@@ -29,7 +29,11 @@ namespace
 {
 
 constexpr std::uint32_t kWarpSize = 32;
-constexpr std::uint32_t kWarps = kCopyKernelThreads / kWarpSize;
+constexpr std::uint32_t kRingThreads = 256;
+constexpr std::uint32_t kRegisterThreads = 512;
+//! The bulk loads of the TMA-load ring, its mbarriers and its proxy fence need compute capability 9.0.
+constexpr int kRingMinComputeMajor = 9;
+constexpr std::uint32_t kWarps = kRingThreads / kWarpSize;
 constexpr std::uint32_t kVectorBytes = sizeof(uint4);
 constexpr unsigned kAllLanes = 0xffffffffU;
 //! Each warp copies through a ring of kSlots shared-memory slots. While the warp stores one slot to the destination,
@@ -44,7 +48,7 @@ constexpr std::uint32_t kSharedBytes = kAllSlots * (kSlotBytes + 2 * sizeof(std:
 
 static_assert(kSlotBytes % (kVectorBytes * kWarpSize) == 0, "a full slot gives every lane the same vectors");
 
-//! The bulk loads, the mbarriers and the proxy fence need sm_90 (kCopyKernelMinComputeMajor).
+//! The device code of the TMA-load ring exists only for sm_90 and newer (kRingMinComputeMajor).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 
 __device__ __forceinline__ std::uint32_t sharedAddress(void const* pointer)
@@ -200,13 +204,13 @@ __device__ __forceinline__ void loadNext(PieceWalk& walk, Ring const& ring, std:
 
 #endif
 
-//! The warps walk the plan units grid-stride. In each warp, lane 0 loads the pieces of the warp's aligned units into
-//! the warp's slots with bulk loads, kSlots pieces ahead, and writes the destination and size of each piece beside its
-//! slot. All lanes wait until a slot is full, then store it to the destination, which can be peer memory, with 16-byte
-//! stores. Then lane 0 loads the next piece into that slot. After the ring, the warp copies its units that are not
-//! 16-byte aligned byte by byte.
-__global__ void __launch_bounds__(kCopyKernelThreads, kCopyKernelMaxCtasPerSm)
-    copyKernel(CopyUnit const* __restrict__ plan, std::uint32_t units)
+//! The TMA-load ring kernel. The warps walk the plan units grid-stride. In each warp, lane 0 loads the pieces of the
+//! warp's aligned units into the warp's slots with bulk loads, kSlots pieces ahead, and writes the destination and size
+//! of each piece beside its slot. All lanes wait until a slot is full, then store it to the destination, which can be
+//! peer memory, with 16-byte stores. Then lane 0 loads the next piece into that slot. After the ring, the warp copies
+//! its units that are not 16-byte aligned byte by byte.
+__global__ void __launch_bounds__(kRingThreads, kCopyKernelMaxCtasPerSm)
+    ringCopyKernel(CopyUnit const* __restrict__ plan, std::uint32_t units)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     // Bulk loads need 16-byte aligned shared memory.
@@ -295,6 +299,64 @@ __global__ void __launch_bounds__(kCopyKernelThreads, kCopyKernelMaxCtasPerSm)
 #endif
 }
 
+//! 16-byte loads each lane keeps in flight before it stores them.
+constexpr std::uint32_t kUnroll = 4;
+
+//! One warp copies `unit`. Each lane keeps kUnroll 16-byte loads in flight, then stores them to the destination, which
+//! can be peer memory. The source is read once, so the loads are cache-streaming and do not displace other data in L2.
+__device__ __forceinline__ void copyUnit(CopyUnit const& unit, std::uint32_t lane)
+{
+    if (((unit.src | unit.dst | unit.size) & (kVectorBytes - 1)) == 0)
+    {
+        auto const* s4 = reinterpret_cast<uint4 const*>(unit.src);
+        auto* d4 = reinterpret_cast<uint4*>(unit.dst);
+        auto const n4 = static_cast<std::uint32_t>(unit.size / kVectorBytes);
+        std::uint32_t i = lane;
+        for (; i + (kUnroll - 1) * kWarpSize < n4; i += kUnroll * kWarpSize)
+        {
+            uint4 v[kUnroll];
+#pragma unroll
+            for (std::uint32_t u = 0; u < kUnroll; ++u)
+            {
+                v[u] = __ldcs(s4 + i + u * kWarpSize);
+            }
+#pragma unroll
+            for (std::uint32_t u = 0; u < kUnroll; ++u)
+            {
+                d4[i + u * kWarpSize] = v[u];
+            }
+        }
+        for (; i < n4; i += kWarpSize)
+        {
+            d4[i] = __ldcs(s4 + i);
+        }
+        return;
+    }
+    auto const* s1 = reinterpret_cast<char const*>(unit.src);
+    auto* d1 = reinterpret_cast<char*>(unit.dst);
+    for (std::uint32_t i = lane; i < unit.size; i += kWarpSize)
+    {
+        d1[i] = s1[i];
+    }
+}
+
+//! The register kernel. One warp copies one unit, and the warps walk the units grid-stride. All lanes of a warp read
+//! the same unit. A warp reads its next unit before it copies the current one, so the read overlaps the copy.
+__global__ void __launch_bounds__(kRegisterThreads)
+    registerCopyKernel(CopyUnit const* __restrict__ plan, std::uint32_t units)
+{
+    std::uint32_t const lane = threadIdx.x % kWarpSize;
+    std::uint32_t const warps = (gridDim.x * blockDim.x) / kWarpSize;
+    std::uint32_t unit = (blockIdx.x * blockDim.x + threadIdx.x) / kWarpSize;
+    CopyUnit next = unit < units ? plan[unit] : CopyUnit{};
+    for (; unit < units; unit += warps)
+    {
+        CopyUnit const current = next;
+        next = unit + warps < units ? plan[unit + warps] : CopyUnit{};
+        copyUnit(current, lane);
+    }
+}
+
 //! Lets the calling thread make calls that another thread's CUDA graph capture in global mode refuses. Such a refusal
 //! also invalidates that capture. The plan allocation and the upload from pageable memory are such calls, but they use
 //! only the streams of the transport, which no capture uses.
@@ -378,32 +440,55 @@ KernelPlan buildKernelPlan(CopySegments const& segments)
     return plan;
 }
 
-std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t maxCtas) noexcept
+std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t unitsPerCta, std::uint32_t maxCtas) noexcept
 {
-    std::uint32_t const needed = (units + kCopyKernelUnitsPerCta - 1) / kCopyKernelUnitsPerCta;
+    std::uint32_t const needed = (units + unitsPerCta - 1) / unitsPerCta;
     return std::max<std::uint32_t>(1, std::min(needed, maxCtas));
 }
 
-std::string getCopyKernel(CUdevice device, CopyKernel* kernel)
+CopyKernelKind copyKernelKindFor(int major) noexcept
 {
+    return major >= kRingMinComputeMajor ? CopyKernelKind::kTmaRing : CopyKernelKind::kRegister;
+}
+
+std::string getCopyKernel(CUdevice device, std::optional<CopyKernelKind> kind, CopyKernel* kernel)
+{
+    int major = 0;
+    int perSm = 0;
+    CUresult result = cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device);
+    result = result == CUDA_SUCCESS
+        ? cuDeviceGetAttribute(&perSm, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, device)
+        : result;
+    char const* name = "an unknown error";
+    if (result != CUDA_SUCCESS)
+    {
+        (void) cuGetErrorName(result, &name);
+        return std::string("reading the compute capability failed: ") + name;
+    }
+    kernel->kind = kind.value_or(copyKernelKindFor(major));
+    bool const ring = kernel->kind == CopyKernelKind::kTmaRing;
+    if (ring && major < kRingMinComputeMajor)
+    {
+        return "the TMA-load copy kernel needs compute capability 9.0 or newer";
+    }
     cudaFunction_t runtimeFunction = nullptr;
-    cudaError_t const error = cudaGetFuncBySymbol(&runtimeFunction, reinterpret_cast<void const*>(&copyKernel));
+    void const* const symbol
+        = ring ? reinterpret_cast<void const*>(&ringCopyKernel) : reinterpret_cast<void const*>(&registerCopyKernel);
+    cudaError_t const error = cudaGetFuncBySymbol(&runtimeFunction, symbol);
     if (error != cudaSuccess)
     {
         return std::string("getting the SM copy kernel failed: ") + cudaGetErrorName(error);
     }
     kernel->function = reinterpret_cast<CUfunction>(runtimeFunction);
-    int perSm = 0;
-    CUresult result = cuDeviceGetAttribute(&perSm, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, device);
-    kernel->sharedBytes = std::max(kSharedBytes, static_cast<std::uint32_t>(perSm / (kCopyKernelMaxCtasPerSm + 1) + 1));
-    result = result == CUDA_SUCCESS ? cuFuncSetAttribute(kernel->function,
-                 CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(kernel->sharedBytes))
-                                    : result;
+    kernel->threads = ring ? kRingThreads : kRegisterThreads;
+    auto const capBytes = static_cast<std::uint32_t>(perSm / (kCopyKernelMaxCtasPerSm + 1) + 1);
+    kernel->sharedBytes = ring ? std::max(kSharedBytes, capBytes) : capBytes;
+    result = cuFuncSetAttribute(
+        kernel->function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(kernel->sharedBytes));
     if (result == CUDA_SUCCESS)
     {
         return {};
     }
-    char const* name = "an unknown error";
     (void) cuGetErrorName(result, &name);
     return std::string("setting the shared memory of the SM copy kernel failed: ") + name;
 }
@@ -465,8 +550,8 @@ KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, Kern
     {
         void* args[] = {&buffer, &units};
         // The driver API reports the error of this launch and leaves the per-thread error of the runtime untouched.
-        result = cuLaunchKernel(kernel.function, kernelCtas(units, maxCtas), 1, 1, kCopyKernelThreads, 1, 1,
-            kernel.sharedBytes, stream, args, nullptr);
+        result = cuLaunchKernel(kernel.function, kernelCtas(units, kernel.threads / kWarpSize, maxCtas), 1, 1,
+            kernel.threads, 1, 1, kernel.sharedBytes, stream, args, nullptr);
         failedCall = result == CUDA_SUCCESS ? nullptr : "cuLaunchKernel";
     }
     if (failedCall != nullptr)

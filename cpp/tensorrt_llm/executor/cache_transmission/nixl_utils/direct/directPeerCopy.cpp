@@ -268,7 +268,7 @@ private:
 } // namespace
 
 std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
-    DirectPeerCopyConfig const& config, std::string agentName, int deviceId)
+    DirectPeerCopyConfig const& config, std::string agentName, int deviceId, std::optional<CopyKernelKind> kernelKind)
 {
     if (!config.enable)
     {
@@ -283,15 +283,8 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     };
     CUdevice device = 0;
     CUcontext context = nullptr;
-    int major = 0;
     CUresult result = cuInit(0);
     result = result == CUDA_SUCCESS ? cuDeviceGet(&device, deviceId) : result;
-    result = result == CUDA_SUCCESS ? cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)
-                                    : result;
-    if (result == CUDA_SUCCESS && major < kCopyKernelMinComputeMajor)
-    {
-        return unavailable("the SM copy kernel needs compute capability 9.0 or newer");
-    }
     result = result == CUDA_SUCCESS ? cuDevicePrimaryCtxRetain(&context, device) : result;
     if (result != CUDA_SUCCESS)
     {
@@ -311,16 +304,16 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     result = result == CUDA_SUCCESS ? createPlanPool(device, &planPool) : result;
     CopyKernel kernel;
     // Here and not at the first launch: the lookup can load the module, which a graph capture refuses.
-    std::string const kernelError = result == CUDA_SUCCESS ? getCopyKernel(device, &kernel) : std::string{};
+    std::string const kernelError = result == CUDA_SUCCESS ? getCopyKernel(device, kernelKind, &kernel) : std::string{};
     if (result == CUDA_SUCCESS && kernelError.empty())
     {
         char const* const methods[] = {"auto", "copy_engine", "sm_kernel"};
         TLLM_LOG_INFO(
             "DirectPeerCopy(%s): enabled on device %d (copy_method=%s, copy_engine_min_bytes=%llu, "
-            "sm_kernel_max_ctas=%u, idle_unmap_timeout_s=%g)",
+            "sm_kernel_max_ctas=%u, idle_unmap_timeout_s=%g, sm_kernel=%s)",
             agentName.c_str(), deviceId, methods[static_cast<int>(config.copyMethod)],
             static_cast<unsigned long long>(config.copyEngineMinBytes), config.smKernelMaxCtas,
-            config.idleUnmapTimeoutS);
+            config.idleUnmapTimeoutS, kernel.kind == CopyKernelKind::kTmaRing ? "tma_ring" : "register");
         return std::unique_ptr<DirectPeerCopy>(new DirectPeerCopy(
             config, std::move(agentName), deviceId, busId.data(), std::move(retained), streams, kernel, planPool));
     }
