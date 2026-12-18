@@ -25,7 +25,14 @@ def find_common_prefix(s1: str, s2: str) -> str:
     return prefix
 
 
-def partial_json_loads(input_str: str, flags: Allow) -> tuple[Any, int]:
+_STRICT_JSON_DECODER = JSONDecoder()
+_NON_STRICT_JSON_DECODER = JSONDecoder(strict=False)
+
+
+def partial_json_loads(input_str: str,
+                       flags: Allow,
+                       *,
+                       strict: bool = True) -> tuple[Any, int]:
     """
     Parse incomplete or partial JSON strings commonly encountered during streaming.
 
@@ -37,6 +44,7 @@ def partial_json_loads(input_str: str, flags: Allow) -> tuple[Any, int]:
             - Allow.OBJ: Allow partial objects (e.g., '{"key":' -> {'key': None})
             - Allow.ARR: Allow partial arrays (e.g., '[1, 2,' -> [1, 2])
             - Allow.ALL: Allow all types of partial data
+        strict (bool): When False, allow unescaped control characters inside JSON strings.
 
     Returns:
         Tuple[Any, int]: A tuple containing:
@@ -44,12 +52,22 @@ def partial_json_loads(input_str: str, flags: Allow) -> tuple[Any, int]:
             - consumed_length: Number of characters consumed from input_str
     """
     try:
-        return (partial_json_parser.loads(input_str, flags), len(input_str))
+        if strict:
+            return (partial_json_parser.loads(input_str, flags), len(input_str))
+        return (
+            partial_json_parser.loads(input_str,
+                                      flags,
+                                      parser=_NON_STRICT_JSON_DECODER.decode),
+            len(input_str),
+        )
     except (JSONDecodeError, IndexError) as e:
         msg = getattr(e, "msg", str(e))
         if "Extra data" in msg or "pop from empty list" in msg:
             start = WHITESPACE.match(input_str, 0).end()
-            obj, end = JSONDecoder().raw_decode(input_str, start)
+            if start < len(input_str) and input_str[start].isspace():
+                start = len(input_str) - len(input_str.lstrip())
+            decoder = _STRICT_JSON_DECODER if strict else _NON_STRICT_JSON_DECODER
+            obj, end = decoder.raw_decode(input_str, start)
             return obj, end
         raise
 
