@@ -39,7 +39,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.parallel import (
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from .request_batch import QwenImageBatchLayout
@@ -734,7 +734,14 @@ class QwenJointAttention(Attention):
             attn_kwargs = {}
             if attention_mask is not None:
                 attn_kwargs["key_padding_mask"] = attention_mask
-            out = self._attn_impl(joint_q, joint_k, joint_v, timestep=timestep, **attn_kwargs)
+            token_tags = modality_tags(
+                (Modality.TEXT, seq_txt),
+                (Modality.VISUAL, joint_q.shape[1] - seq_txt),
+                device=joint_q.device,
+            )
+            out = self._attn_impl(
+                joint_q, joint_k, joint_v, timestep=timestep, token_tags=token_tags, **attn_kwargs
+            )
         elif self._uses_sequence_parallel_attention:
             raise NotImplementedError(
                 "Padded Qwen-Image prompts require a key-padding-mask-capable "

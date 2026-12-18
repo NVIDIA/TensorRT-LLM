@@ -18,6 +18,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention
     deco_attention,
     deco_attention_ineligible_reason,
 )
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 _CERTIFIED_CAPABILITIES = {
@@ -80,7 +81,8 @@ def test_deco_attention(spec, require_deco_kernels):
             v_dtype=v_dtype,
             basis=basis,
             **sampling,
-        )
+        ),
+        token_tags=Modality.VISUAL,
     )
     qk_smoothing = spec.get("qk_smoothing", True)
     assert kwargs["recipe"].qk_smoothing is qk_smoothing
@@ -105,7 +107,7 @@ def test_deco_attention(spec, require_deco_kernels):
         assert prepare.call_args.kwargs["qk_smoothing"] is qk_smoothing
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
-        if "token_tags" in kwargs:
+        if isinstance(kwargs["token_tags"], torch.Tensor):
             assert prepare.call_args.kwargs["rows"] is None
             assert prepare.call_args.kwargs["grams"] is not None
             assert (prepare.call_args.kwargs["k_mean"] is not None) is qk_smoothing

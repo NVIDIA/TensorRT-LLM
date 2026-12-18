@@ -39,7 +39,7 @@ from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import FluxJointAttnM
 from tensorrt_llm._torch.visual_gen.models.flux.pos_embed_flux import FluxPosEmbed
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -914,6 +914,18 @@ class FluxTransformer2DModel(BaseDiffusionModel):
 
         # Shard image tokens (no-op when sharder is inactive).
         hidden_states = self.sharder.shard(hidden_states, dim=1)
+        # Ulysses gathers the [text | image] shards of all ranks in rank order.
+        joint_attention_kwargs = {
+            **(joint_attention_kwargs or {}),
+            "token_tags": modality_tags(
+                *[
+                    (Modality.TEXT, encoder_hidden_states.shape[1]),
+                    (Modality.VISUAL, hidden_states.shape[1]),
+                ]
+                * self.sharder.size,
+                device=hidden_states.device,
+            ),
+        }
 
         # Dual-stream blocks
         for block in self.transformer_blocks:

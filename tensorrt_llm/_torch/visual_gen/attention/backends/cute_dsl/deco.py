@@ -15,7 +15,7 @@
 """DeCo-Attention for VisualGen diffusion attention.
 
 The CuTe DSL kernels take BF16 Q in [B, SQ, H, 128] layout and K/V in [B, SK, Hkv, 128]
-layout. Cross-attention can take token_tags [SQ] for Q and kv_token_tags [SK] for K.
+layout. Each call must pass ``token_tags``. Cross-attention must also pass ``kv_token_tags``.
 Explicit cross-attention layers send key padding masks to VANILLA to preserve holes.
 Other calls read the mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
@@ -152,6 +152,14 @@ class DeCoAttention(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Return attention over Q [B, SQ, H, D] and K/V [B, SK, Hkv, D] in [B, SQ, H, D] layout."""
+        token_tags, kv_token_tags = deco_attention.kernel_tags(
+            kwargs.get("token_tags"),
+            kwargs.get("kv_token_tags"),
+            q.shape[1],
+            k.shape[1],
+            q.device,
+            cross_attention=self.is_cross_attention,
+        )
         key_padding_mask = kwargs.get("key_padding_mask")
         if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
             raise ValueError(
@@ -163,7 +171,6 @@ class DeCoAttention(AttentionBackend):
             attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
             reason = self._fallback_reason(q, k, v, attention_mask, key_padding_mask)
             if reason is None:
-                token_tags, kv_token_tags = kwargs.get("token_tags"), kwargs.get("kv_token_tags")
                 return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags)
             if not self._noted_unquantized:
                 self._note_unquantized(reason)

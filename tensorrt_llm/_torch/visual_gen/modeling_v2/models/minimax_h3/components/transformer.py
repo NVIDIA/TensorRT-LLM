@@ -29,6 +29,7 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig, VCQuantAttentionConfig
 
@@ -422,6 +423,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             _norm_2d(self.norm1, hidden_states),
             key_padding_mask=key_padding_mask,
             valid_seq_len=valid_seq_len,
+            token_tags=Modality.TEXT,
             step_context=step_context,
         )
         residual = hidden_states

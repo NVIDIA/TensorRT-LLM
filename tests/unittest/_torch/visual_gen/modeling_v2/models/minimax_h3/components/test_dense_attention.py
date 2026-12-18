@@ -722,6 +722,7 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
             "timestep": torch.tensor([0.5]),
             "discard_padded_queries": True,
             "step_context": step_ctx,
+            "token_tags": tags,
         },
     ) == {"key_padding_mask": mask}
     assert filter_adapter_inputs(
@@ -739,7 +740,6 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
         (dense, {"routes": routes}),
         (dense, {"valid_seq_len": 4}),
         (vanilla, {"routes": routes}),
-        (vanilla, {"token_tags": tags}),
         (vanilla, {"encoder_k": q}),
         (block_sparse, {"key_padding_mask": mask}),
     ):

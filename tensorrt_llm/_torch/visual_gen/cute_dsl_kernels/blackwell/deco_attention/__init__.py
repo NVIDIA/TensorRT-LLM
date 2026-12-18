@@ -37,6 +37,7 @@ from .constants import MIN_SAMPLE_ROWS, SAMPLE_FRAC
 from .inputs import (
     basis_inputs,
     capture_graph,
+    kernel_tags,
     modality_grams,
     modality_grams_and_k_mean,
     modality_k_mean,
@@ -223,6 +224,7 @@ __all__ = [
     "capture_graph",
     "default_rank",
     "ineligible_reason",
+    "kernel_tags",
     "max_comp_channels",
     "min_seq_len",
     "modality_grams",
