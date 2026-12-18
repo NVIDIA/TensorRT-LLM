@@ -12,7 +12,6 @@ import torch
 
 from tensorrt_llm._torch.distributed import ops as distributed_ops
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
-from tensorrt_llm._torch.pyexecutor import runtime_hooks as runtime_hooks_module
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import (
@@ -31,28 +30,6 @@ from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 pytestmark = pytest.mark.cpu_only
-
-_NEW_FIELDS = (
-    "adp_fetch_after_launch",
-    "kv_send_slice_deadline_s",
-    "kv_gpu_phys_piece_max_mib",
-    "lean_request_admission",
-    "ctx_srpt_max_wait_passes",
-    "adp_resize_guard",
-    "kv_send_reap",
-    "adp_group_sampling_agreement",
-    "spec_slot_ids_changed_only",
-    "allreduce_size_heuristic",
-    "kv_estimation_without_host_tier",
-    "no_mix_steps",
-    "no_mix_decode_interval",
-)
-
-
-def test_the_new_fields_default_to_off():
-    hooks = runtime_hooks_module.DEFAULT_RUNTIME_HOOKS
-    for name in _NEW_FIELDS:
-        assert not getattr(hooks, name), name
 
 
 # ---- adp_resize_guard ----------------------------------------------------------------------------

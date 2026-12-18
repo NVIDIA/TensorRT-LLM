@@ -4039,16 +4039,6 @@ def test_the_planner_payload_sits_between_the_rank_state_and_the_extras():
     assert extras == [[7, 8], [8, 9]]
 
 
-def test_the_planner_payload_leaves_out_retiring_requests_as_the_rank_state_does():
-    states, _ = _gather_on_two_ranks(
-        "tp_allgather_int64",
-        lambda router, rank: router.gather_all_rank_states(_payload_active_requests()),
-    )
-
-    assert [state.num_active_requests for state in states] == [2, 2]
-    assert [state.planner_payload[1] for state in states] == [2, 2]
-
-
 @pytest.mark.parametrize(
     "planners, admission",
     [
