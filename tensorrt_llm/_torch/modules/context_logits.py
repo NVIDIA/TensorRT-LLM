@@ -16,6 +16,12 @@ from typing import TYPE_CHECKING, Iterator, Protocol
 
 import torch
 
+from .deterministic_linear import (
+    deterministic_linear,
+    load_triton_kernels,
+    use_deterministic_linear,
+)
+
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
@@ -81,14 +87,21 @@ class ContextLogitsWorkspace:
             self._vote = torch.empty(1, dtype=torch.int64, device=self.device)
             self._votes = torch.empty(self.tp_size, dtype=torch.int64, device=self.device)
         resident = hidden = None
+        error: RuntimeError | None = None
         try:
             resident = self._allocate(self.MIN_ROWS)
             hidden = torch.zeros(
                 (self.MIN_ROWS, head.weight.shape[1]), dtype=head.weight.dtype, device=self.device
             )
-        except torch.OutOfMemoryError:
-            pass
-        self.require_all(resident is not None and hidden is not None, "context-logits warmup")
+            if use_deterministic_linear(hidden, head.weight):
+                # A kernel load that fails on one rank must fail in this vote.
+                # DeepGEMM compiles more kernels while it serves, but a GEMM
+                # it does not take runs the Triton kernel loaded here.
+                with torch.inference_mode():
+                    load_triton_kernels(head.weight, self.dtype)
+        except RuntimeError as failure:  # torch.OutOfMemoryError included
+            error = failure
+        self._require_all_or_reraise(error, True, "context-logits warmup")
         assert resident is not None and hidden is not None
         self.resident = resident
         # Initialize GEMM and collective backends before serving consumes headroom.
@@ -114,6 +127,17 @@ class ContextLogitsWorkspace:
         """Raise on every TP rank if any rank failed, before the next gather."""
         if not self._min_capacity(int(succeeded)):
             raise torch.OutOfMemoryError(f"Insufficient memory for {operation} on a TP rank")
+
+    def _require_all_or_reraise(
+        self, error: RuntimeError | None, local_ok: bool, operation: str
+    ) -> None:
+        """Vote on a local failure, then raise it here and an OOM on the peers."""
+        try:
+            self.require_all(error is None and local_ok, operation)
+        except torch.OutOfMemoryError:
+            if error is not None and not isinstance(error, torch.OutOfMemoryError):
+                raise error
+            raise
 
     def _allocate(self, rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         local = torch.empty((rows, self.local_vocab_size), dtype=self.dtype, device=self.device)
@@ -190,13 +214,17 @@ class ContextLogitsWorkspace:
         local = local[:rows]
         converted = converted[:rows]
         kwargs = {} if self.dtype == head.weight.dtype else {"out_dtype": self.dtype}
-        succeeded = False
+        error: RuntimeError | None = None
         try:
-            torch.mm(hidden, head.weight.t(), out=local, **kwargs)
-            succeeded = True
-        except torch.OutOfMemoryError:
-            pass
-        self.require_all(succeeded and local_ok, "context-logits projection or storage")
+            if use_deterministic_linear(hidden, head.weight):
+                # Same K reduction order for every chunk size, as in the LM
+                # head's own GEMM.
+                deterministic_linear(hidden, head.weight, out=local)
+            else:
+                torch.mm(hidden, head.weight.t(), out=local, **kwargs)
+        except RuntimeError as failure:  # torch.OutOfMemoryError included
+            error = failure
+        self._require_all_or_reraise(error, local_ok, "context-logits projection or storage")
         if self.tp_size > 1:
             gathered = gathered[: self.tp_size * rows]
             self._allgather(local, gathered)
