@@ -30,7 +30,7 @@ The kernel takes sequences of at least one key tile (128 tokens).
 import torch
 
 from ...common.hot_tile import hot_buffers, hot_tile
-from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
+from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, Lens, key_tiles
 from ...inputs import Compensation
 from ...runtime import Layout
 from . import launch, prep
@@ -70,7 +70,7 @@ def prepare(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
 ) -> None:
     """Run the preparation of this kernel (prep.run) on the buffers of a call, which may hold anything on entry."""
@@ -84,7 +84,7 @@ def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
     sk: int,
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
 ) -> None:
     """Run the attention of this kernel: BF16 o from the buffers that prepare has filled, with the sequence length sk

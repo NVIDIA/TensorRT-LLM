@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -36,6 +37,15 @@ from .inforward_snapshot import InforwardSnapshotEntry
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import GdnIterationContext
+
+
+class GDNVerifyMode(str, Enum):
+    """Speculative verification variant selected for a GDN cache manager."""
+
+    INTERMEDIATE = "intermediate"
+    CACHED_REPLAY = "cached_replay"
+    FLASHINFER_RING_REPLAY = "flashinfer_ring_replay"
+    MTP_REPLAY = "mtp_replay"
 
 
 class GdnCopySite(CopySiteEnum):
@@ -254,8 +264,10 @@ class GDNMambaMetadata(Mamba2Metadata):
         self, kv_cache_manager, batch_size: int, num_contexts: int
     ) -> None:
         self.replay_num_decodes = 0
-        get_replay_metadata = getattr(kv_cache_manager, "get_replay_state_update_metadata", None)
-        replay_metadata = get_replay_metadata() if get_replay_metadata is not None else None
+        mode = getattr(kv_cache_manager, "gdn_verify_mode", None)
+        if mode in (None, GDNVerifyMode.INTERMEDIATE):
+            return
+        replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
         if replay_metadata is None:
             return
         num_decodes = batch_size - num_contexts
@@ -263,13 +275,13 @@ class GDNMambaMetadata(Mamba2Metadata):
         if num_decodes == 0:
             return
         # FlashInfer ring replay folds in-kernel and never reads work items.
-        if getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False):
+        if mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             return
-        use_mtp = getattr(kv_cache_manager, "use_gdn_mtp_replay", False)
+        use_mtp = mode is GDNVerifyMode.MTP_REPLAY
         # Fused small-batch replay reads the slots directly in the forward.
         if (
             not use_mtp
-            and getattr(kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False)
+            and kv_cache_manager.use_gdn_cached_replay_all_layer_commit
             and not kv_cache_manager.gdn_replay_partitioned(num_decodes)
         ):
             return
@@ -441,6 +453,7 @@ def gdn_metadata_for_batch(attn_metadata: AttentionMetadata) -> GDNMambaMetadata
 
 __all__ = [
     "GDNMambaMetadata",
+    "GDNVerifyMode",
     "GdnCopySite",
     "InforwardSnapshotSplit",
     "gdn_metadata_for_batch",
