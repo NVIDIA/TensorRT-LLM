@@ -508,16 +508,23 @@ class ADPRouter(ABC):
             num_inflight_kv_sends,
         )
         serialized = local_state.serialize(include_kv_cache_load)
-        serialized = self._with_planner_payload(serialized, active_requests)
+        planner = self._planner_payload_source()
+        if planner is not None:
+            serialized = self._with_planner_payload(serialized, active_requests, planner)
         if iter_stats_enabled:
             # The iteration payload carries a float hit rate and a KV snapshot
             # that only some ranks hold, so its width and types differ between
             # ranks; only the object gather carries that.
-            return [self._rank_state_from(resp) for resp in self.dist.tp_allgather(serialized)]
+            responses = self.dist.tp_allgather(serialized)
+            if planner is None:
+                return [RankState.deserialize(data=resp) for resp in responses]
+            return [self._rank_state_from(resp) for resp in responses]
         # Without iteration stats the serialized RankState is a fixed-size flat
         # int list: one int64 gather instead of an object allgather's size
         # exchange plus pickling, on the per-iteration hot path.
         responses = self.dist.tp_allgather_int64(serialized)
+        if planner is None:
+            return [RankState.deserialize(data=resp.tolist()) for resp in responses]
         return [self._rank_state_from(resp.tolist()) for resp in responses]
 
     def gather_all_rank_states_with_extras(
@@ -548,10 +555,15 @@ class ADPRouter(ABC):
             num_inflight_kv_sends=num_inflight_kv_sends,
         )
         state_ints = local_state.serialize(include_kv_cache_load)
-        state_ints = self._with_planner_payload(state_ints, active_requests)
+        planner = self._planner_payload_source()
+        if planner is not None:
+            state_ints = self._with_planner_payload(state_ints, active_requests, planner)
         width = len(state_ints)
         rows = self.dist.allgather_ints([*state_ints, *extra_ints])
-        states = [self._rank_state_from(row[:width]) for row in rows]
+        if planner is None:
+            states = [RankState.deserialize(data=row[:width]) for row in rows]
+        else:
+            states = [self._rank_state_from(row[:width]) for row in rows]
         extras = [list(row[width:]) for row in rows]
         return states, extras
 
@@ -594,23 +606,21 @@ class ADPRouter(ABC):
             return None
         return planner
 
-    def _with_planner_payload(self, serialized: list, active_requests: list[LlmRequest]) -> list:
-        """`serialized` followed by the planner's per-rank ints and their count (see `_rank_state_from`).
+    def _with_planner_payload(
+        self, serialized: list, active_requests: list[LlmRequest], planner
+    ) -> list:
+        """`serialized` followed by `planner`'s per-rank ints and their count (see `_rank_state_from`).
 
         The planner sees the requests the rank state counts: without the retiring ones when
         `exclude_retiring_requests` is on."""
-        planner = self._planner_payload_source()
-        if planner is None:
-            return serialized
         if self.exclude_retiring_requests:
             active_requests = build_active_requests_for_overlap(active_requests)
         payload = [int(value) for value in planner.rank_payload(active_requests)]
         return [*serialized, *payload, len(payload)]
 
     def _rank_state_from(self, data: list) -> RankState:
-        """`RankState.deserialize` of a gathered row, the planner's per-rank ints split off its end first."""
-        if self._planner_payload_source() is None:
-            return RankState.deserialize(data=data)
+        """`RankState.deserialize` of a gathered row that carries the planner's per-rank ints, split off its end
+        first (`_with_planner_payload`)."""
         values = list(data)
         count = int(values[-1])
         payload = [int(value) for value in values[len(values) - 1 - count : -1]]
