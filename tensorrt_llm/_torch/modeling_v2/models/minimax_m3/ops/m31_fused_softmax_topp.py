@@ -14,12 +14,14 @@ Workspace: one zero-initialized byte buffer per device, `MAX_ROWS` rows of
 address). Every launch leaves it ready for the next, so it is zeroed once, and the allocating stream is synchronized
 after the zero-fill so that a first launch on any stream finds it zeroed. `prebuild` allocates it outside any
 CUDA-graph capture; a call that finds no workspace allocates one when the device's current stream is not capturing, and
-inside a capture returns None rather than allocating from the graph's private pool. Calls that share it must be
+inside a capture returns None rather than allocating from the graph's private pool. Allocation holds a module lock,
+so concurrent first calls on one device allocate one workspace and every caller gets it. Calls that share it must be
 stream-ordered.
 """
 
 from __future__ import annotations
 
+import threading
 from typing import Optional
 
 import torch
@@ -42,6 +44,8 @@ _STATE: dict = {}
 # Per device index: the persistent workspace and the SM count.
 _WORKSPACES: dict = {}
 _SMS: dict = {}
+# Serializes workspace allocation; an entry, once in _WORKSPACES, is never replaced.
+_WORKSPACE_LOCK = threading.Lock()
 
 
 def fused_softmax_topp_op():
@@ -71,7 +75,14 @@ def prebuild(device: Optional[torch.device] = None) -> Optional[torch.Tensor]:
     if fused_softmax_topp_op() is None:
         return None
     idx = _device_index(device)
-    if idx not in _WORKSPACES:
+    workspace = _WORKSPACES.get(idx)
+    if workspace is not None:
+        return workspace
+    with _WORKSPACE_LOCK:
+        # Another thread may have allocated it while this one waited for the lock.
+        workspace = _WORKSPACES.get(idx)
+        if workspace is not None:
+            return workspace
         with torch.cuda.device(idx):
             if torch.cuda.is_current_stream_capturing():
                 return None
@@ -81,7 +92,7 @@ def prebuild(device: Optional[torch.device] = None) -> Optional[torch.Tensor]:
             # The zero-fill runs on this stream; the first launch may run on another.
             torch.cuda.current_stream(idx).synchronize()
         _WORKSPACES[idx] = workspace
-    return _WORKSPACES[idx]
+    return workspace
 
 
 def _sm_count(idx: int) -> int:
