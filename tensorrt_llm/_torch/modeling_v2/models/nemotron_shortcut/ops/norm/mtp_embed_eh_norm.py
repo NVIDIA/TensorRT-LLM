@@ -32,6 +32,7 @@ def _mtp_embed_eh_norm_ref(
     e = torch.where(valid.unsqueeze(-1), e, torch.zeros_like(e))
     e_f = e.float()
     e_n = (e_f * torch.rsqrt(e_f.square().mean(dim=-1, keepdim=True) + eps)).to(e.dtype) * enorm
+    e_n = torch.where(valid.unsqueeze(-1), e_n, torch.zeros_like(e_n))
     h_f = hidden_states.float()
     h_n = (h_f * torch.rsqrt(h_f.square().mean(dim=-1, keepdim=True) + eps)).to(
         hidden_states.dtype

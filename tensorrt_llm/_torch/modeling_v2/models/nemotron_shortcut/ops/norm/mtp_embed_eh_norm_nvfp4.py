@@ -67,7 +67,7 @@ class MtpEmbedEhNormNvfp4(OpWrapper):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute BF16 MTP embed+eh_norm and matching 128x4-swizzled NVFP4 quantization."""
         out_bf16 = _mtp_embed_eh_norm_ref(input_ids, embed_tokens, hidden_states, enorm, hnorm, eps)
-        out_q, out_sf = fp4_quantize(out_bf16, q_scale, 16)
+        out_q, out_sf = fp4_quantize.reference(out_bf16, q_scale, 16)
         return out_bf16, out_q, out_sf
 
     def is_valid(

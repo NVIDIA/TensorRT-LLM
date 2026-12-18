@@ -97,18 +97,21 @@ def _mtp_embed_eh_norm_kernel(
     col_ok = cols < H
     if half == 0:
         tok = tl.load(ids_ptr + row64).to(tl.int64)
-        tok_ok = (tok >= 0) & (tok < vocab)
-        safe_tok = tl.where(tok_ok, tok, 0)
-        x_bf = tl.load(embed_ptr + safe_tok * H + cols, mask=col_ok & tok_ok, other=0.0)
+        row_ok = (tok >= 0) & (tok < vocab)
+        safe_tok = tl.where(row_ok, tok, 0)
+        x_bf = tl.load(embed_ptr + safe_tok * H + cols, mask=col_ok & row_ok, other=0.0)
         w_f = tl.load(enorm_ptr + cols, mask=col_ok, other=0.0).to(tl.float32)
     else:
+        row_ok = row < rows
         x_bf = tl.load(hidden_ptr + row64 * h_stride + cols, mask=col_ok, other=0.0)
         w_f = tl.load(hnorm_ptr + cols, mask=col_ok, other=0.0).to(tl.float32)
 
     x_f = tl.where(col_ok, x_bf.to(tl.float32), 0.0)
     inv = tl.math.rsqrt(tl.sum(x_f * x_f, axis=0) * (1.0 / H) + eps)
     # Match family branch RMSNorm contract: round normalized activations to BF16 before weight scale.
-    out_bf = ((x_f * inv).to(tl.bfloat16).to(tl.float32) * w_f).to(tl.bfloat16)
+    out_f = (x_f * inv).to(tl.bfloat16).to(tl.float32) * w_f
+    # Zero invalid token outputs after normalization so eps=0 cannot emit NaN.
+    out_bf = tl.where(col_ok & row_ok, out_f, 0.0).to(tl.bfloat16)
 
     dst_col_off = row64 * (2 * H) + half * H + cols
     tl.store(out_bf16 + dst_col_off, out_bf, mask=col_ok)
@@ -198,7 +201,7 @@ def supports_mtp_embed_eh_norm(
         if (
             q_scale is None
             or q_scale.dtype != torch.float32
-            or q_scale.numel() < 1
+            or q_scale.numel() != 1
             or not q_scale.is_contiguous()
             or q_scale.device != dev
         ):
