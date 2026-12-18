@@ -199,6 +199,34 @@ def test_musespark_nullable_string_reads_bare_null_as_none(cursor_schema):
         assert [(i, n, json.loads(a)) for i, n, a in streamed] == [(0, "page", arguments)]
 
 
+def test_musespark_referenced_strings_keep_text_and_nullable_values():
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="page",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "cursor": {"$ref": "#/$defs/Cursor"},
+                        "label": {"$ref": "#/$defs/Label"},
+                    },
+                    "$defs": {
+                        "Cursor": {"allOf": [{"$ref": "#/$defs/MaybeLabel"}]},
+                        "MaybeLabel": {"anyOf": [{"$ref": "#/$defs/Label"}, {"type": "null"}]},
+                        "Label": {"type": "string"},
+                    },
+                },
+            )
+        )
+    ]
+    text = musespark_block(musespark_invoke("page", cursor="null", label="true"))
+    expected = [(0, "page", {"cursor": None, "label": "true"})]
+    whole = MuseSparkToolParser().detect_and_parse(text, tools)
+    assert musespark_calls_as_dicts(whole.calls) == expected
+    _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))
+    assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
+
+
 def test_musespark_parameter_value_not_trimmed(musespark_parser):
     text = musespark_block(
         '<atem:invoke name="f"><atem:parameter name="a"> x \n</atem:parameter></atem:invoke>'

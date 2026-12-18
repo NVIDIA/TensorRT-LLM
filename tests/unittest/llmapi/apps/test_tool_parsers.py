@@ -10391,3 +10391,28 @@ def test_minimax_streaming_reports_each_call_of_a_reply_in_one_increment(
 
     assert len(streamed) == (1 if calls == "one_call" else 2)
     assert streamed == _whole_calls(parser_cls(), text, sample_tools)
+
+
+def test_minimax_m3_tool_argument_uses_its_own_schema_root():
+    """Resolve the same reference against each tool's parameters."""
+
+    def schema(definition):
+        return {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "$ref": "#/$defs/Code"
+                }
+            },
+            "$defs": {
+                "Code": definition
+            },
+        }
+
+    tools = _make_tools(("count", schema({"type": "integer"})),
+                        ("lookup", schema({"enum": ["1", "2"]})))
+    parser_cls, opener, closer, invoke = _MINIMAX_FORMATS["m3"]
+    text = opener + invoke("lookup", "code", "1") + closer
+    expected = [("lookup", {"code": "1"})]
+    assert _whole_calls(parser_cls(), text, tools) == expected
+    assert _streamed_calls(parser_cls(), list(text), tools) == expected
