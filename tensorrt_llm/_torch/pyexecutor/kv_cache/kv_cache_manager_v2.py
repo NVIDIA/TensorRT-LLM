@@ -8436,10 +8436,17 @@ class KVCacheManagerV2(BaseResourceManager):
             return "helix context parallelism enabled"
         if self._sparse_kv_offload is not None:
             return "sparse KV offload enabled"
+        if getattr(self, "enable_swa_scratch_reuse", False):
+            return "enable_swa_scratch_reuse=True"
         if self.kv_compression_manages_history:
             return "kv_compression_manages_history=True"
         if type(self).prepare_disagg_gen_init is not KVCacheManagerV2.prepare_disagg_gen_init:
             return f"{type(self).__name__} overrides prepare_disagg_gen_init"
+        if (
+            type(self)._prepare_disagg_gen_init_cache
+            is not KVCacheManagerV2._prepare_disagg_gen_init_cache
+        ):
+            return f"{type(self).__name__} overrides _prepare_disagg_gen_init_cache"
         return None
 
     def _get_disagg_prealloc_tokens(self) -> int:
@@ -8473,19 +8480,236 @@ class KVCacheManagerV2(BaseResourceManager):
         credit = self._disagg_prealloc_credit.pop(request_id, 0)
         self._disagg_prealloc_inflight_used.pop(request_id, None)
         if kv_cache is not None and kv_cache.is_active:
+            pre_cap = kv_cache.capacity
+            min_cap = hist if hist is not None else kv_cache.history_length
             new_cap: Optional[int] = None
             if lcap is not None and lcap != ccap:
-                new_cap = lcap
-            elif credit > 0:
-                trimmed = kv_cache.capacity - credit
-                min_cap = hist if hist is not None else kv_cache.history_length
-                if trimmed >= min_cap:
+                if lcap >= pre_cap or not getattr(kv_cache, "has_scratch_slots", False):
+                    new_cap = max(min_cap, lcap)
+            elif credit > 0 and not getattr(kv_cache, "has_scratch_slots", False):
+                trimmed = max(min_cap, pre_cap - credit)
+                if trimmed < pre_cap:
                     new_cap = trimmed
             if (new_cap is not None or hist is not None) and not kv_cache.resize(new_cap, hist):
                 raise RuntimeError(
                     f"Failed to flush deferred KV cache state for request {request_id} "
                     f"(capacity={new_cap}, history_length={hist})"
                 )
+            if kv_cache.capacity < pre_cap:
+                self._after_shrink(request_id, kv_cache)
+
+    def _cache_locality_domain_id(self, kv_cache: _KVCache) -> Optional[int]:
+        if getattr(self, "num_locality_domains", 1) <= 1:
+            return None
+        return getattr(kv_cache, "locality_domain_id", None)
+
+    def _reclaim_request_disagg_prealloc(
+        self,
+        request_id: int,
+        *,
+        locality_domain_id: Optional[int] = None,
+        attempted: Optional[set[int]] = None,
+    ) -> bool:
+        """Release unused optional disagg preallocation blocks from one active cache."""
+        tpb = self.tokens_per_block
+        if request_id in self._disagg_prealloc_credit:
+            credit = self._disagg_prealloc_credit.get(request_id, 0)
+            if credit <= 0:
+                self._disagg_prealloc_credit.pop(request_id, None)
+                return False
+            other_cache = self.kv_cache_map.get(request_id)
+            if (
+                other_cache is None
+                or not other_cache.is_active
+                or getattr(other_cache, "batch_row", None) is not None
+                or getattr(other_cache, "has_scratch_slots", False)
+            ):
+                return False
+            if (
+                locality_domain_id is not None
+                and getattr(other_cache, "locality_domain_id", None) != locality_domain_id
+            ):
+                return False
+            cur_cap = other_cache.capacity
+            hist = other_cache.history_length
+            trimmed = max(hist, cur_cap - credit)
+            if attempted is not None:
+                attempted.add(request_id)
+            if ceil_div(trimmed, tpb) >= ceil_div(cur_cap, tpb):
+                return False
+            if not other_cache.resize(trimmed):
+                return False
+            reclaimed = cur_cap - other_cache.capacity
+            rem = credit - reclaimed
+            if rem > 0:
+                self._disagg_prealloc_credit[request_id] = rem
+            else:
+                self._disagg_prealloc_credit.pop(request_id, None)
+            self._after_shrink(request_id, other_cache)
+            return True
+        if request_id in self._prealloc_floor_cpp:
+            other_cache = self.kv_cache_map.get(request_id)
+            lcap = self._logical_cap.get(request_id)
+            ccap = self._cpp_cap.get(request_id)
+            if other_cache is None or lcap is None or ccap is None:
+                self._prealloc_floor_cpp.pop(request_id, None)
+                return False
+            if (
+                not other_cache.is_active
+                or getattr(other_cache, "batch_row", None) is not None
+                or getattr(other_cache, "has_scratch_slots", False)
+            ):
+                return False
+            if (
+                locality_domain_id is not None
+                and getattr(other_cache, "locality_domain_id", None) != locality_domain_id
+            ):
+                return False
+            hist = max(other_cache.history_length, self._deferred_hist_len.get(request_id, 0))
+            needed_cpp = max(hist, self._round_up_lazy_cap(lcap))
+            if attempted is not None:
+                attempted.add(request_id)
+            if ceil_div(needed_cpp, tpb) >= ceil_div(ccap, tpb):
+                self._prealloc_floor_cpp.pop(request_id, None)
+                return False
+            if not other_cache.resize(needed_cpp):
+                return False
+            self._cpp_cap[request_id] = other_cache.capacity
+            self._prealloc_floor_cpp.pop(request_id, None)
+            self._after_shrink(request_id, other_cache)
+            return True
+        return False
+
+    def _reclaim_one_disagg_prealloc(
+        self,
+        *,
+        exclude_request_id: Optional[int],
+        locality_domain_id: Optional[int],
+        attempted: set[int],
+    ) -> bool:
+        """Release unused optional disagg preallocation blocks from the newest eligible cache."""
+        if self._disagg_prealloc_credit:
+            for other_id in reversed(list(self._disagg_prealloc_credit)):
+                if other_id == exclude_request_id or other_id in attempted:
+                    continue
+                if KVCacheManagerV2._reclaim_request_disagg_prealloc(
+                    self,
+                    other_id,
+                    locality_domain_id=locality_domain_id,
+                    attempted=attempted,
+                ):
+                    return True
+        if self._prealloc_floor_cpp:
+            for other_id in reversed(list(self._prealloc_floor_cpp)):
+                if other_id == exclude_request_id or other_id in attempted:
+                    continue
+                if KVCacheManagerV2._reclaim_request_disagg_prealloc(
+                    self,
+                    other_id,
+                    locality_domain_id=locality_domain_id,
+                    attempted=attempted,
+                ):
+                    return True
+        return False
+
+    def _has_reclaimable_disagg_prealloc(self) -> bool:
+        credit = getattr(self, "_disagg_prealloc_credit", None)
+        floor = getattr(self, "_prealloc_floor_cpp", None)
+        return (isinstance(credit, dict) and bool(credit)) or (
+            isinstance(floor, dict) and bool(floor)
+        )
+
+    def _retry_after_reclaiming_disagg_prealloc(
+        self,
+        op: Callable[[], bool],
+        *,
+        exclude_request_id: Optional[int] = None,
+        locality_domain_id: Optional[int] = None,
+    ) -> bool:
+        """Retry ``op`` after flushing deferred closes and releasing optional prealloc blocks."""
+        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            return False
+        deferred_closes = getattr(self, "_deferred_closes", None)
+        if isinstance(deferred_closes, deque) and deferred_closes:
+            self.flush_deferred_closes()
+            if op():
+                return True
+        attempted: set[int] = set()
+        while KVCacheManagerV2._reclaim_one_disagg_prealloc(
+            self,
+            exclude_request_id=exclude_request_id,
+            locality_domain_id=locality_domain_id,
+            attempted=attempted,
+        ):
+            if op():
+                return True
+        return False
+
+    def _resize_with_prealloc_reclaim(
+        self,
+        request_id: int,
+        kv_cache: _KVCache,
+        capacity: Optional[int],
+        history_length: Optional[int] = None,
+    ) -> bool:
+        """Resize ``kv_cache``, reclaiming optional disagg preallocation blocks on failure."""
+        ok = (
+            kv_cache.resize(capacity, history_length)
+            if history_length is not None
+            else kv_cache.resize(capacity)
+        )
+        if ok:
+            return True
+        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            return False
+        return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
+            self,
+            lambda: (
+                kv_cache.resize(capacity, history_length)
+                if history_length is not None
+                else kv_cache.resize(capacity)
+            ),
+            exclude_request_id=request_id,
+            locality_domain_id=KVCacheManagerV2._cache_locality_domain_id(self, kv_cache),
+        )
+
+    def _resume_with_prealloc_reclaim(
+        self,
+        request_id: int,
+        kv_cache: _KVCache,
+        stream: int,
+        optional_reuse_groups=None,
+        *,
+        optional_reuse_endpoints=None,
+    ) -> bool:
+        """Resume ``kv_cache``, reclaiming optional disagg preallocation blocks on failure."""
+        if optional_reuse_groups is None and optional_reuse_endpoints is None:
+            if kv_cache.resume(stream):
+                return True
+            if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+                return False
+            return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
+                self,
+                lambda: kv_cache.resume(stream),
+                exclude_request_id=request_id,
+            )
+        if kv_cache.resume(
+            stream,
+            optional_reuse_groups=optional_reuse_groups,
+            optional_reuse_endpoints=optional_reuse_endpoints,
+        ):
+            return True
+        if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            return False
+        return KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
+            self,
+            lambda: kv_cache.resume(
+                stream,
+                optional_reuse_groups=optional_reuse_groups,
+                optional_reuse_endpoints=optional_reuse_endpoints,
+            ),
+            exclude_request_id=request_id,
+        )
 
     def _resize_lazy_cap(self, request_id: int, kv_cache: _KVCache, target_cpp: int) -> bool:
         """Resize a lazy-tracked cache to ``target_cpp``, fusing any pending deferred history."""
@@ -8503,9 +8727,13 @@ class KVCacheManagerV2(BaseResourceManager):
                     return False
                 self._deferred_hist_len.pop(request_id, None)
                 self._next_swa_sync_hist[request_id] = self._next_swa_stale_history(dh_val)
-                if not kv_cache.resize(target_cpp):
+                if not KVCacheManagerV2._resize_with_prealloc_reclaim(
+                    self, request_id, kv_cache, target_cpp
+                ):
                     return False
-        elif not kv_cache.resize(target_cpp):
+        elif not KVCacheManagerV2._resize_with_prealloc_reclaim(
+            self, request_id, kv_cache, target_cpp
+        ):
             return False
         self._cpp_cap[request_id] = target_cpp
         return True
@@ -8586,7 +8814,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 return True
             if kv_cache.batch_row is None:
                 if not kv_cache.is_active:
-                    if not kv_cache.resume(self._stream.cuda_stream):
+                    if not KVCacheManagerV2._resume_with_prealloc_reclaim(
+                        self, request_id, kv_cache, self._stream.cuda_stream
+                    ):
                         return False
                     self._restore_page_index_bufs(request_id, kv_cache)
                 pre_capacity = kv_cache.capacity
@@ -8594,7 +8824,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 new_logical = max(kv_cache.history_length, pre_capacity - credit) + 1 + draft_slots
                 target_cpp = max(pre_capacity, self._round_up_lazy_cap(new_logical))
                 if target_cpp != pre_capacity:
-                    if not kv_cache.resize(target_cpp):
+                    if not KVCacheManagerV2._resize_with_prealloc_reclaim(
+                        self, request_id, kv_cache, target_cpp
+                    ):
                         if credit > 0:
                             self._disagg_prealloc_credit[request_id] = credit
                         return False
@@ -8610,7 +8842,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 return True
 
         if not kv_cache.is_active:
-            if not kv_cache.resume(self._stream.cuda_stream):
+            if not KVCacheManagerV2._resume_with_prealloc_reclaim(
+                self, request_id, kv_cache, self._stream.cuda_stream
+            ):
                 return False
             self._restore_page_index_bufs(request_id, kv_cache)
 
@@ -8624,7 +8858,9 @@ class KVCacheManagerV2(BaseResourceManager):
             draft_slots = max(retained, self._generation_draft_slots(req))
             extra_slots = draft_slots - retained
             if extra_slots > 0:
-                if not kv_cache.resize(kv_cache.capacity + extra_slots):
+                if not KVCacheManagerV2._resize_with_prealloc_reclaim(
+                    self, request_id, kv_cache, kv_cache.capacity + extra_slots
+                ):
                     self._retained_generation_allocations[request_id] = retained
                     return False
                 self._fill_fresh_kv_pages(request_id)
@@ -8655,7 +8891,9 @@ class KVCacheManagerV2(BaseResourceManager):
             used, delta = 0, growth
         pre_capacity = kv_cache.capacity
         new_capacity = pre_capacity + delta
-        if delta > 0 and not kv_cache.resize(new_capacity):
+        if delta > 0 and not KVCacheManagerV2._resize_with_prealloc_reclaim(
+            self, request_id, kv_cache, new_capacity
+        ):
             return False
         if used > 0 or self._disagg_prealloc_inflight_used:
             self._commit_disagg_credit_usage(request_id, used, append_step=True)
@@ -8914,9 +9152,18 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache.beam_width == target_beam_width:
             return True
 
-        try:
-            kv_cache.beam_width = target_beam_width
-        except OutOfPagesError:
+        def _try_widen_beam() -> bool:
+            try:
+                kv_cache.beam_width = target_beam_width
+            except OutOfPagesError:
+                return False
+            return True
+
+        if not _try_widen_beam() and not KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
+            self,
+            _try_widen_beam,
+            locality_domain_id=KVCacheManagerV2._cache_locality_domain_id(self, kv_cache),
+        ):
             return False
 
         self._set_page_index_bufs(req.py_request_id, kv_cache)
@@ -8944,14 +9191,13 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache.is_active:
             return True
         stream = self._cache_stream(req_id)
-        if not (
-            kv_cache.resume(stream)
-            if optional_reuse_groups is None and optional_reuse_endpoints is None
-            else kv_cache.resume(
-                stream,
-                optional_reuse_groups=optional_reuse_groups,
-                optional_reuse_endpoints=optional_reuse_endpoints,
-            )
+        if not KVCacheManagerV2._resume_with_prealloc_reclaim(
+            self,
+            req_id,
+            kv_cache,
+            stream,
+            optional_reuse_groups,
+            optional_reuse_endpoints=optional_reuse_endpoints,
         ):
             return False
         self._restore_page_index_bufs(req_id, kv_cache)
@@ -9477,8 +9723,8 @@ class KVCacheManagerV2(BaseResourceManager):
             else None
         )
         history = reservation.end if reservation is not None else None
-        success = (
-            kv_cache.resize(capacity, history) if history is not None else kv_cache.resize(capacity)
+        success = KVCacheManagerV2._resize_with_prealloc_reclaim(
+            self, req.py_request_id, kv_cache, capacity, history
         )
         if not success:
             logger.debug(
@@ -9840,13 +10086,15 @@ class KVCacheManagerV2(BaseResourceManager):
         return end
 
     def release_cancelled_completion_bound(self, req: LlmRequest) -> None:
-        """Drop a cancelled receive's GUARANTEED_NO_EVICT bound; its pages stay allocated until retirement.
+        """Drop a cancelled receive's GUARANTEED_NO_EVICT bound; its prompt pages stay until retirement.
 
         Call it only once the cancellation is committed, which every rank sees in
         the same pass, so the ledger stays in step across ranks.
         """
         if self._reserves_completion:
             self._completion_limits.pop(req.py_request_id, None)
+        if KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            KVCacheManagerV2._reclaim_request_disagg_prealloc(self, req.py_request_id)
 
     def _completion_prompt_len(self, req: LlmRequest) -> int:
         """Prompt tokens a completion bound covers.
@@ -10037,12 +10285,17 @@ class KVCacheManagerV2(BaseResourceManager):
         return self._completion_blocks_fit(self._unallocated_completion_blocks())
 
     def release_disagg_completion_reservation(self, req: LlmRequest) -> None:
-        """Drop the completion bound of a cancelled receive; its pages stay allocated.
+        """Drop the completion bound of a cancelled receive; its prompt pages stay allocated.
 
         A cancelled generation request never decodes, so its unallocated headroom
-        must not keep other requests out while its destination awaits retirement.
+        and unused optional preallocated blocks must not keep other requests out
+        while its destination awaits retirement.
         """
         self._disagg_completion_limits.pop(req.py_request_id, None)
+        if not self._reserves_completion and KVCacheManagerV2._has_reclaimable_disagg_prealloc(
+            self
+        ):
+            KVCacheManagerV2._reclaim_request_disagg_prealloc(self, req.py_request_id)
 
     def remeasure_disagg_completion_cap(self) -> None:
         """Measure the completion cap again from the GPU pool as warmup left it.
@@ -10411,6 +10664,13 @@ class KVCacheManagerV2(BaseResourceManager):
             prealloc_added = 0
             capacity = max(pre_cap, base_target)
             success = kv_cache.resize(capacity, history_len)
+        if not success and KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            success = KVCacheManagerV2._retry_after_reclaiming_disagg_prealloc(
+                self,
+                lambda: kv_cache.resize(capacity, history_len),
+                exclude_request_id=req.py_request_id,
+                locality_domain_id=KVCacheManagerV2._cache_locality_domain_id(self, kv_cache),
+            )
         if not success:
             if self._release_failed_disagg_init(req):
                 return False
@@ -10540,7 +10800,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 used, rem_delta = 0, delta
             if rem_delta > 0:
                 new_capacity = kv_cache.capacity + rem_delta
-                if not kv_cache.resize(new_capacity):
+                if not KVCacheManagerV2._resize_with_prealloc_reclaim(
+                    self, request_id, kv_cache, new_capacity
+                ):
                     raise ValueError(
                         f"Failed to extend capacity of KV cache for request "
                         f"{request_id} by {delta} tokens (target capacity {new_capacity})"
@@ -11202,7 +11464,9 @@ class KVCacheManagerV2(BaseResourceManager):
             target += get_draft_token_length(req)
         pre_cap = kv_cache.capacity
         capacity = max(pre_cap, target)
-        if not kv_cache.resize(capacity, position):
+        if not KVCacheManagerV2._resize_with_prealloc_reclaim(
+            self, req.py_request_id, kv_cache, capacity, position
+        ):
             logger.debug(
                 "req %s: could not cover a served prefix through %d (capacity %d -> %d)",
                 req.py_request_id,
@@ -12631,7 +12895,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 release_resources(req)
                 return None
             assert kv_cache.num_committed_tokens == 0
-            success = kv_cache.resume(self._stream.cuda_stream)
+            success = KVCacheManagerV2._resume_with_prealloc_reclaim(
+                self, req.py_request_id, kv_cache, self._stream.cuda_stream
+            )
             if not success:
                 release_resources(req)
                 return None
@@ -12640,7 +12906,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache.enable_swa_scratch_reuse = False
             # Need to hint the committed history to activate stale-block
             # optimization and match the solver's pool budget.
-            success = kv_cache.resize(dummy_capacity, history_length=history_hint)
+            success = KVCacheManagerV2._resize_with_prealloc_reclaim(
+                self, req.py_request_id, kv_cache, dummy_capacity, history_hint
+            )
             if not success:
                 release_resources(req)
                 return None
@@ -12695,7 +12963,9 @@ class KVCacheManagerV2(BaseResourceManager):
                     return None
                 # token_num already includes the current generation input.
                 new_capacity = kv_cache.capacity + _kv_draft
-                success = kv_cache.resize(new_capacity, history_length=history_hint)
+                success = KVCacheManagerV2._resize_with_prealloc_reclaim(
+                    self, req.py_request_id, kv_cache, new_capacity, history_hint
+                )
                 if not success:
                     release_resources(req, free_draft_resources=draft_kv_cache is not None)
                     return None
