@@ -21,11 +21,6 @@
 
 version: 1
 llm_perf_multinode:
-# ===== GB200-OCI =====
-- condition:
-    clusters: [GB200-OCI]
-  tests:
-
 # ===== GB200-LYRIS =====
 - condition:
     clusters: [GB200-LYRIS]
