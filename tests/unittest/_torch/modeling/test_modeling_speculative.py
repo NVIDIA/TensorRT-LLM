@@ -911,22 +911,25 @@ def test_replacement_owns_quantized_mtp_head_across_architectures(
     [
         (True, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, True),
         (False, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
+        # None: the layer has no takes_prompt_embeds_rows attribute at all.
+        (None, SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
         (True, SpeculativeDecodingMode.MTP, False),
     ],
 )
 def test_mtp_drafter_builds_the_target_models_own_layer(
-    takes_rows: bool, mode: SpeculativeDecodingMode, reads_rows: bool
+    takes_rows: bool | None, mode: SpeculativeDecodingMode, reads_rows: bool
 ) -> None:
     """A target model that names ``mtp_layer_cls`` gets that layer, whatever its model type.
     Only the MTP-Eagle drafter reads prompt-embedding rows, when its layer declares it takes them."""
     built = []
 
     class OwnedMTPLayer(nn.Module):
-        takes_prompt_embeds_rows = takes_rows
-
         def __init__(self, model_config, layer_idx, aux_stream_dict):
             super().__init__()
             built.append(layer_idx)
+
+    if takes_rows is not None:
+        OwnedMTPLayer.takes_prompt_embeds_rows = takes_rows
 
     config = ModelConfig(
         pretrained_config=SimpleNamespace(
