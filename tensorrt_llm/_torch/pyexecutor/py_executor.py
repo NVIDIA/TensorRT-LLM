@@ -16,6 +16,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
+from functools import partial
 from queue import Queue
 from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
                     Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
@@ -4410,7 +4411,7 @@ class PyExecutor:
             route_capture = getattr(getattr(self, "model_engine", None),
                                     "route_capture", None)
             on_target_cleared = self._build_v2_reuse_clear_callback(
-                route_capture)
+                getattr(route_capture, "clear_shared", None))
             try:
                 for manager in self._kv_memory_resources():
                     if (on_target_cleared is not None
@@ -14758,21 +14759,20 @@ class PyExecutor:
             sched = sched.scheduler
         return sched if isinstance(sched, KVCacheV2Scheduler) else None
 
-    def _build_v2_reuse_clear_callback(self, route_capture):
+    def _build_v2_reuse_clear_callback(self, clear_routes):
         """Return an ``on_cleared`` callback for V2 prefix-cache resets, or None when unneeded."""
         v2_scheduler = self._inner_v2_scheduler()
         clear_records = (
             v2_scheduler.clear_demote_prompt_records if v2_scheduler is not None
             and v2_scheduler._ctx_prompt_records is not None else None)
         if clear_records is None:
-            return (route_capture.clear_shared
-                    if route_capture is not None else None)
-        if route_capture is None:
+            return clear_routes
+        if clear_routes is None:
             return clear_records
 
         def _on_cleared() -> None:
             clear_records()
-            route_capture.clear_shared()
+            clear_routes()
 
         return _on_cleared
 
@@ -17103,9 +17103,15 @@ class PyExecutor:
         # rejection keeps them intact.
         route_capture = getattr(getattr(self, "model_engine", None),
                                 "route_capture", None)
-        is_v2 = isinstance(self.kv_cache_manager, KVCacheManagerV2)
-        on_cleared = (self._build_v2_reuse_clear_callback(route_capture)
-                      if is_v2 else None)
+        on_cleared = None
+        if isinstance(self.kv_cache_manager, KVCacheManagerV2):
+            clear_routes = None
+            if route_capture is not None:
+                open_ids = list(
+                    getattr(self.kv_cache_manager, "kv_cache_map", ()))
+                clear_routes = partial(route_capture.clear_shared,
+                                       open_request_ids=open_ids)
+            on_cleared = self._build_v2_reuse_clear_callback(clear_routes)
         if on_cleared is not None:
             self.kv_cache_manager.reset_reuse_state(on_cleared=on_cleared)
         else:

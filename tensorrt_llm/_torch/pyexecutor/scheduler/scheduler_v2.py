@@ -1349,6 +1349,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if (
             req_it_end > 2
             and self._schedule_generation_prefix is not None
+            # Handoff must track the blocked request and keep scanning for transfers.
             and not self._gen_handoff_seat
             and not has_inflight
             and exclusive_remote_mode is None
