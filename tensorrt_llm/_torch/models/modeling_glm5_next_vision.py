@@ -57,6 +57,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
 )
 from ...inputs.registry import BaseMultimodalDummyInputsBuilder, BaseMultimodalInputProcessor
+from ...inputs.tokenization import MediaTokenizer
 from ...inputs.video import VideoFrameSampler, VideoSamplingSpec, VideoSource, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
@@ -102,6 +103,7 @@ from .multimodal_encoder_graph import (
 )
 
 if TYPE_CHECKING:
+    from transformers import BatchEncoding, ProcessorMixin
     from transformers.image_processing_utils import BatchFeature
     from transformers.image_utils import ImageInput
     from transformers.video_processing_utils import BaseVideoProcessor
@@ -879,6 +881,44 @@ class Glm5NextFrameSampler(VideoFrameSampler):
         return indices
 
 
+class _GlmMediaTokenizer(MediaTokenizer):
+    _markers = (
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    )
+
+    @staticmethod
+    def _supports(processor: "ProcessorMixin") -> bool:
+        import transformers
+        from transformers import PreTrainedTokenizerFast, Qwen2Tokenizer
+
+        if type(processor) is not getattr(transformers, "Glm5NextProcessor", None):
+            return False
+        return type(processor.tokenizer) in (Qwen2Tokenizer, PreTrainedTokenizerFast)
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> "BatchEncoding | None":
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is False
+            and kwargs.get("return_token_type_ids") is False
+            and isinstance(kwargs.get("padding_side"), str)
+            and kwargs["padding_side"] == "left"
+            and isinstance(kwargs.get("return_tensors"), str)
+            and kwargs["return_tensors"] == "pt"
+            and len(kwargs) == 4
+        ):
+            from transformers import BatchEncoding
+
+            return BatchEncoding(self._encode(prompt), tensor_type="pt")
+        return None
+
+
 class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Adapt HF image/video preprocessing and placeholder expansion to engine inputs.
 
@@ -886,6 +926,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     """
 
     supports_tokenization_cache = True
+    media_tokenizer = _GlmMediaTokenizer
     video_frame_sampler = Glm5NextFrameSampler()
 
     def __init__(

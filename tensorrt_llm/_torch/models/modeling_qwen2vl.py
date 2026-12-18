@@ -36,6 +36,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
 from ..._utils import async_tensor_h2d, nvtx_range
@@ -93,6 +94,8 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
 
 if TYPE_CHECKING:
+    from transformers import ProcessorMixin
+
     from ..pyexecutor.llm_request import LlmRequest
 
 
@@ -346,10 +349,42 @@ def _check_attached_embedding(embedding: Any, name: str) -> torch.Tensor:
     return embedding
 
 
+class _QwenMediaTokenizer(MediaTokenizer):
+    _VISION = "<|vision_start|>"
+    _MESSAGE = "<|im_start|>"
+    _markers = (_MESSAGE, _VISION, "<|vision_end|>")
+
+    @staticmethod
+    def _supports(processor: "ProcessorMixin") -> bool:
+        from transformers import (PreTrainedTokenizerFast, Qwen2_5_VLProcessor,
+                                  Qwen2Tokenizer, Qwen2VLProcessor,
+                                  Qwen3VLProcessor)
+
+        if type(processor) not in (Qwen2VLProcessor, Qwen2_5_VLProcessor,
+                                   Qwen3VLProcessor):
+            return False
+        return type(processor.tokenizer) in (Qwen2Tokenizer,
+                                             PreTrainedTokenizerFast)
+
+    def _try_encode(
+            self, prompt: str,
+            kwargs: dict[str, Any]) -> dict[str, list[list[int]]] | None:
+        if (kwargs.get("padding") is True
+                and kwargs.get("return_token_type_ids", False) is False
+                and kwargs.get("return_tensors") is None and kwargs.keys()
+                <= {"padding", "return_token_type_ids", "return_tensors"}):
+            vision = prompt.rfind(self._VISION)
+            message = prompt.rfind(self._MESSAGE)
+            if vision >= 0 and max(vision, message) >= self._min_chars:
+                return self._encode(prompt)
+        return None
+
+
 class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    media_tokenizer = _QwenMediaTokenizer
 
     # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
     # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.

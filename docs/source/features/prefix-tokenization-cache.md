@@ -105,13 +105,19 @@ fails loudly rather than silently disabling a feature you turned on.
 ### Media requests
 
 The same switch enables reuse for compatible Qwen2-VL, Qwen2.5-VL, Qwen3-VL and GLM-5.3-Flash processors.
-This includes Qwen4-Exp checkpoints that use the stock Qwen3-VL processor.
+This includes Qwen3.5 and Qwen4-Exp checkpoints that use the stock Qwen3-VL processor.
 A processor that expands token IDs directly keeps its native path.
+
+To opt in, set `media_tokenizer` on the input processor to a private `MediaTokenizer` subclass.
+Call `_init_media_tokenization_cache` when caching is enabled and the media processor is ready.
+Subclasses inherit the declaration and can set it to `None` to keep the original tokenizer without a media cache warning.
+
 Hugging Face expands the media placeholders first. The cache splits eligible prompts after isolated message and vision markers.
 The entire expanded segment must match for the processor to reuse its IDs.
 Dropping an image or editing a message preserves reuse of unchanged segments on either side.
 The processor tokenizes all distinct missing segments in one batch. It still processes the media on every request.
 Unsupported tokenizers and custom text options, such as truncation, use the original tokenizer call.
+If a declared adapter cannot handle a checkpoint, the processor logs one warning for that checkpoint.
 
 The media processor can use a different tokenizer from the text processor.
 Each frontend keeps a separate media cache and a copy of the checkpoint tokenizer for default calls.
@@ -122,6 +128,7 @@ A lookup refreshes the start of a conversation last, so eviction first removes i
 New sessions can replace idle history even when the cache is full.
 The cache tracks hashes of evicted segments to prevent a rotation just beyond capacity from displacing every session.
 It can defer storing a segment again while requests still reuse the oldest cached segments.
+When a session returns after eviction, the tokenizer can encode its full history twice before reuse resumes.
 Only an exact text match can return cached IDs.
 Media requests always use the local cache, even with conversation routing enabled.
 

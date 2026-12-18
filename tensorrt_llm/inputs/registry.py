@@ -245,6 +245,9 @@ class BaseMultimodalInputProcessor(ABC):
     # the loader's uniform schedule and the delivered frames.
     video_frame_sampler: ClassVar[Optional[VideoFrameSampler]] = None
 
+    # None keeps the checkpoint tokenizer for requests with media.
+    media_tokenizer: ClassVar[Optional[type[MediaTokenizer]]] = None
+
     @property
     def supported_modalities(self) -> frozenset[str]:
         """Registered modalities, narrowed by checkpoint-specific overrides."""
@@ -389,8 +392,11 @@ class BaseMultimodalInputProcessor(ABC):
 
     def _init_media_tokenization_cache(self, processor: AutoProcessor) -> None:
         """Cache expanded media text with the processor's own tokenizer."""
-        MediaTokenizer.install(processor)
-        if not isinstance(getattr(processor, "tokenizer", None), MediaTokenizer):
+        if self.media_tokenizer is None:
+            return
+        self.media_tokenizer.install(processor)
+        if not isinstance(getattr(processor, "tokenizer", None),
+                          MediaTokenizer):
             logger.warning_once(
                 f"Cannot cache media tokenization for {self._model_path}. "
                 "The processor or tokenizer is incompatible.",

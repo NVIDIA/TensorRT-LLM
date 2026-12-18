@@ -25,7 +25,8 @@ import copy
 import re
 import threading
 import weakref
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Tuple
 
 from .._utils import nvtx_range_debug
 from .prefix_token_cache import BoundaryPrefixTokenCache, PrefixTokenCache, PrefixTokenCacheConfig
@@ -56,61 +57,41 @@ TIKTOKEN_ALLOWED_SPECIAL_TOKENS = {
 }
 
 
-class MediaTokenizer:
+class MediaTokenizer(ABC):
     """Reuse rendered history after HF expands the media placeholders."""
 
-    _VISION = "<|vision_start|>"
-    _MESSAGE = "<|im_start|>"
-    _QWEN = (_MESSAGE, _VISION, "<|vision_end|>")
-    _GLM = (
-        "<|system|>",
-        "<|user|>",
-        "<|assistant|>",
-        "<|observation|>",
-        "<|begin_of_image|>",
-        "<|end_of_image|>",
-        "<|begin_of_video|>",
-        "<|end_of_video|>",
-    )
+    _markers: tuple[str, ...]
 
-    def __init__(self, tokenizer: PreTrainedTokenizerFast, markers: tuple[str, ...]) -> None:
-        self._glm = markers == self._GLM
+    def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
         self._tokenizer = tokenizer
         # HF changes backend padding and truncation state for request options.
         # Keep the default encodes independent of concurrent overrides.
         self._plain = copy.deepcopy(tokenizer)
         config = PrefixTokenCacheConfig.from_env()
         self._min_chars = config.min_chars
-        self._cache = BoundaryPrefixTokenCache(config, markers)
+        self._cache = BoundaryPrefixTokenCache(config, self._markers)
+
+    @staticmethod
+    @abstractmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        """Check the exact processor and tokenizer classes before inspecting the backend."""
+
+    @abstractmethod
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> Mapping[str, Any] | None:
+        """Return the cached encoding or None to use the original tokenizer call."""
 
     @classmethod
     def install(cls, processor: ProcessorMixin) -> None:
         """Install the adapter only for supported processor and tokenizer contracts."""
-        import transformers
         from tokenizers import pre_tokenizers
         from tokenizers.models import BPE
         from tokenizers.normalizers import NFC
         from tokenizers.processors import ByteLevel
-        from transformers import (
-            PreTrainedTokenizerFast,
-            Qwen2_5_VLProcessor,
-            Qwen2Tokenizer,
-            Qwen2VLProcessor,
-            Qwen3VLProcessor,
-        )
 
-        if type(processor) in (Qwen2VLProcessor, Qwen2_5_VLProcessor, Qwen3VLProcessor):
-            markers = cls._QWEN
-        elif type(processor) is getattr(transformers, "Glm5NextProcessor", None):
-            markers = cls._GLM
-        else:
+        if not cls._supports(processor):
             return
         tokenizer = processor.tokenizer
-        # A subclass can override encoding without changing its backend.
-        if (
-            type(tokenizer) not in (Qwen2Tokenizer, PreTrainedTokenizerFast)
-            or not tokenizer.is_fast
-        ):
+        if not tokenizer.is_fast:
             return
         backend = tokenizer.backend_tokenizer
         pre = backend.pre_tokenizer
@@ -132,8 +113,7 @@ class MediaTokenizer:
             or tokenizer.model_input_names != ["input_ids", "attention_mask"]
         ):
             return
-        # A marker cannot overlap another added token. Plain tokens such as
-        # GLM's [gMASK] cannot cross either bracket of a marker.
+        # No other added token can cross either bracket of a marker.
         added = tokenizer.added_tokens_decoder.values()
         if any(
             t.normalized
@@ -144,12 +124,12 @@ class MediaTokenizer:
             for t in added
         ):
             return
-        if set(markers) <= {t.content for t in added}:
-            processor.tokenizer = cls(tokenizer, markers)
+        if set(cls._markers) <= {t.content for t in added}:
+            processor.tokenizer = cls(tokenizer)
 
     def __reduce__(self) -> tuple:
         """Rebuild copies with a private tokenizer and an empty cache."""
-        return type(self), (self._tokenizer, self._GLM if self._glm else self._QWEN)
+        return type(self), (self._tokenizer,)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._tokenizer, name)
@@ -164,31 +144,9 @@ class MediaTokenizer:
         # Check the merged HF options, including the checkpoint defaults.
         text = args[0] if len(args) == 1 else None
         if isinstance(text, list) and len(text) == 1 and isinstance(text[0], str):
-            prompt = text[0]
-            if self._glm:
-                if (
-                    len(prompt) >= self._min_chars
-                    and kwargs.get("padding") is False
-                    and kwargs.get("return_token_type_ids") is False
-                    and isinstance(kwargs.get("padding_side"), str)
-                    and kwargs["padding_side"] == "left"
-                    and isinstance(kwargs.get("return_tensors"), str)
-                    and kwargs["return_tensors"] == "pt"
-                    and len(kwargs) == 4
-                ):
-                    from transformers import BatchEncoding
-
-                    return BatchEncoding(self._encode(prompt), tensor_type="pt")
-            elif (
-                kwargs.get("padding") is True
-                and kwargs.get("return_token_type_ids", False) is False
-                and kwargs.get("return_tensors") is None
-                and kwargs.keys() <= {"padding", "return_token_type_ids", "return_tensors"}
-            ):
-                vision = prompt.rfind(self._VISION)
-                message = prompt.rfind(self._MESSAGE)
-                if vision >= 0 and max(vision, message) >= self._min_chars:
-                    return self._encode(prompt)
+            result = self._try_encode(text[0], kwargs)
+            if result is not None:
+                return result
         return self._tokenizer(*args, **kwargs)
 
     def _encode(self, prompt: str) -> dict[str, list[list[int]]]:

@@ -552,11 +552,12 @@ def glm_processor():
 
 @pytest.mark.cpu_only
 def test_media_tokenization_cache(glm_processor, monkeypatch) -> None:
+    from collections import UserString
+
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
     from transformers import PreTrainedTokenizerFast
 
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
-    from tensorrt_llm.inputs.tokenization import MediaTokenizer
 
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
     alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
@@ -565,12 +566,33 @@ def test_media_tokenization_cache(glm_processor, monkeypatch) -> None:
         [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
     )
     backend.post_processor = processors.ByteLevel(trim_offsets=False)
-    tokenizer = PreTrainedTokenizerFast(
+    markers = [
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    ]
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    tokens = dict(
         tokenizer_object=backend,
         pad_token="[MASK]",
-        additional_special_tokens=[*MediaTokenizer._GLM, "<|image|>"],
+        additional_special_tokens=[*markers, "<|image|>"],
     )
+    tokenizer = PreTrainedTokenizerFast(**tokens)
     hf = glm_processor.processor
+    custom = Mock(spec=type(hf), tokenizer=tokenizer)
+    glm_processor.media_tokenizer.install(custom)
+    assert custom.tokenizer is tokenizer
+    hf.tokenizer = CustomTokenizer(**tokens)
+    glm_processor.media_tokenizer.install(hf)
+    assert type(hf.tokenizer) is CustomTokenizer
     hf.tokenizer = tokenizer
     processor = Glm5NextInputProcessor(
         "unused", _config(), tokenizer=_MergeTokenizer(), enable_tokenization_cache=True
@@ -586,9 +608,26 @@ def test_media_tokenization_cache(glm_processor, monkeypatch) -> None:
         torch.testing.assert_close(
             dict(cached(prompt, **options)), dict(tokenizer(prompt, **options))
         )
+    with patch.object(cached, "_tokenizer") as original:
+        assert cached(["short"], **options) is original.return_value
+        for override in (
+            {"padding": True},
+            {"return_token_type_ids": True},
+            {"padding_side": "right"},
+            {"padding_side": UserString("left")},
+            {"return_tensors": "np"},
+            {"return_tensors": UserString("pt")},
+        ):
+            kwargs = {**options, **override}
+            assert cached(prompt, **kwargs) is original.return_value
+            original.assert_called_with(prompt, **kwargs)
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    result = cached(["".join(markers) + "tail"], **options)
+    assert isinstance(result, BatchEncoding) and isinstance(result.input_ids, torch.Tensor)
+    assert set(markers) <= cached._cache._segments.keys()
     options.update(truncation=True, max_length=8)
     torch.testing.assert_close(dict(cached(prompt, **options)), dict(tokenizer(prompt, **options)))
-    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    assert cached._cache.requests == 3
 
 
 @pytest.mark.cpu_only
