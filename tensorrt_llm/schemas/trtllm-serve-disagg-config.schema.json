@@ -4089,6 +4089,28 @@
             {
               "if": {
                 "properties": {
+                  "queue_order": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "queue_order"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "max_requests_per_server": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "max_requests_per_server"
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
                   "max_requests_per_server": {
                     "type": "integer"
                   }
@@ -4148,6 +4170,14 @@
               "type": [
                 "integer",
                 "null"
+              ]
+            },
+            "queue_order": {
+              "description": "Pooled generation dispatch: the order waiting requests get a seat in. 'priority' (the default): highest request priority first. 'shortest_previous_turn': shortest seat time of the conversation's previous request first, a request without one at its arrival position (needs max_requests_per_server).",
+              "enum": [
+                "priority",
+                "shortest_previous_turn",
+                null
               ]
             },
             "type": {
@@ -12204,6 +12234,35 @@
           "schedule_style": {
             "not": {
               "const": "generation_first"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "output_length_prediction": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "output_length_prediction"
+        ]
+      },
+      "then": {
+        "properties": {
+          "generation_servers": {
+            "properties": {
+              "router": {
+                "properties": {
+                  "queue_order": {
+                    "not": {
+                      "const": "shortest_previous_turn"
+                    }
+                  }
+                }
+              }
             }
           }
         }
