@@ -55,7 +55,7 @@ def test_shared_replay_family_includes_rubin(
     "runtime_options",
     [
         {"draft_len_schedule": {4: 3, 8: 0}},
-        {"acceptance_rate_threshold": 0.5},
+        {"acceptance_rate_window_size": 8, "acceptance_rate_threshold": 0.5},
     ],
     ids=["schedule", "acceptance-cutoff"],
 )
@@ -111,3 +111,40 @@ def test_dynamic_gdn_width_excludes_fixed_width_replay(
         RuntimeError, match="TRTLLM_USE_GDN_FLASHINFER_REPLAY=force.*fixed draft length"
     ):
         cache_manager.create_gdn_state(manager, use_replay=True, allow_flashinfer_ring=True)
+
+
+@pytest.mark.parametrize("window", [None, 0], ids=["unset-window", "zero-window"])
+def test_disabled_acceptance_cutoff_allows_fixed_width_replay(
+    monkeypatch: pytest.MonkeyPatch, window: int | None
+) -> None:
+    from tensorrt_llm._torch.modules.fla import flashinfer_cached_replay
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        CppMambaHybridCacheManager,
+    )
+
+    monkeypatch.setattr(cache_manager, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(cache_manager, "is_gdn_replay_enabled", lambda: True)
+    monkeypatch.setattr(
+        flashinfer_cached_replay, "is_flashinfer_cached_replay_available", lambda: True
+    )
+    monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "force")
+    spec = SimpleNamespace(tokens_per_gen_step=4, acceptance_rate_threshold=0.5)
+    if window is not None:
+        spec.acceptance_rate_window_size = window
+
+    state = cache_manager.select_gdn_replay_state(
+        spec_config=spec, ssm_cache_dtype=torch.bfloat16, manager_cls=CppMambaHybridCacheManager
+    )
+    assert isinstance(state, cache_manager.GDNCachedReplayState)
+
+    layout = SimpleNamespace(
+        mamba_pp_layers=[0],
+        ssm_state_shape=(4, 128, 128),
+        conv_state_layout="q_k_v",
+        conv_state_dtype=torch.bfloat16,
+        ssm_state_dtype=torch.bfloat16,
+    )
+    assert cache_manager._flashinfer_ring_replay_reason(layout, spec, replay_enabled=True) == (
+        True,
+        None,
+    )
