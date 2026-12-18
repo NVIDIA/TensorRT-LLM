@@ -889,7 +889,6 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/.git/*",
                     "*/3rdparty/*",
                     "*/cpp/tensorrt_llm/deep_ep/nvshmem_src_*.txz",
-                    "*/examples/scaffolding/contrib/mcp/weather/weather.py",
                     // Grafana's log datasource identifier and the config key that names it.
                     "*/examples/serve/grafana/README.md",
                     "*/examples/serve/grafana/dashboard.py",
@@ -2069,16 +2068,13 @@ def getOnlyOneGroupChanged(pipeline, testFilter, globalVars) {
         "PyTorch": [
             prefixes: [
                 "tensorrt_llm/_torch/",
-                "tensorrt_llm/scaffolding/",
                 "tests/unittest/_torch/",
-                "tests/unittest/scaffolding/",
                 "tests/unittest/llmapi/test_llm_pytorch",
                 "tests/unittest/llmapi/test_llm_multi_gpu_pytorch.py",
                 "tests/integration/defs/accuracy/test_llm_api_pytorch.py",
                 "tests/integration/defs/disaggregated/",
                 "examples/disaggregated",
                 "examples/pytorch/",
-                "examples/scaffolding/",
                 "docs/",
             ],
         ],

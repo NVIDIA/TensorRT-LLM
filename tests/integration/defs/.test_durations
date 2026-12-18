@@ -4348,8 +4348,6 @@
    "test_unittests.py::test_unittests_v2[unittest/quantization/test_mode.py]": 17.631851147174036,
    "unittest/quantization/test_nvfp4_plus_format.py": 17.582964185786235,
    "test_unittests.py::test_unittests_v2[unittest/quantization/test_nvfp4_plus_format.py]": 17.582964185786235,
-   "unittest/scaffolding": 138.2045997693195,
-   "test_unittests.py::test_unittests_v2[unittest/scaffolding]": 138.2045997693195,
    "unittest/scripts": 320.1715028126352,
    "test_unittests.py::test_unittests_v2[unittest/scripts]": 320.1715028126352,
    "unittest/serve --ignore=unittest/serve/api/visual_gen": 144.43364089635855,

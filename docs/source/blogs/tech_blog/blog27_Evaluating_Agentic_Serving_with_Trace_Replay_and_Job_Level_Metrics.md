@@ -96,7 +96,7 @@ Figure 1 shows the pipeline: a trace-collection phase (top), in which agents run
 
 The pieces, one by one:
 
-- **Scaffolding agents.** The traced agents are built on [Scaffolding](https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/scaffolding), TensorRT LLM's inference-time-compute framework introduced in [Tech Blog 13](blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.md), whose controller/worker structure makes an agent's execution graph explicit and therefore traceable.
+- **Scaffolding agents.** The traced agents are built on [Scaffolding](https://github.com/NVIDIA/TensorRT-LLM/tree/v1.4.0rc7/tensorrt_llm/scaffolding), TensorRT LLM's inference-time-compute framework introduced in [Tech Blog 13](blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.md), whose controller/worker structure makes an agent's execution graph explicit and therefore traceable.
 - **Trace hooks.** Two decorators attach tracing to an existing agent with no change to its logic, so collecting a trace is one CLI switch.
 - **Trace files.** Each run is serialized as one `ExecutionTrace` JSON file in the format above; a directory of them forms a replayable dataset.
 - **Replay engine.** It applies the replay rules and runs one queue per branch path, so parallel sections and their join points execute concurrently rather than serially.
@@ -106,7 +106,7 @@ The pieces, one by one:
 
 ### Running the Pipeline
 
-All of these pieces ship in TensorRT LLM: the tracing hooks and replay engine in [`tensorrt_llm/scaffolding/trace_replay/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/scaffolding/trace_replay), and an example trace, the replay drivers, and the offline analyzer in [`examples/scaffolding/trace_replay/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/scaffolding/trace_replay). Four steps cover the flow.
+All of these pieces ship in TensorRT LLM: the tracing hooks and replay engine in [`tensorrt_llm/scaffolding/trace_replay/`](https://github.com/NVIDIA/TensorRT-LLM/tree/v1.4.0rc7/tensorrt_llm/scaffolding/trace_replay), and an example trace, the replay drivers, and the offline analyzer in [`examples/scaffolding/trace_replay/`](https://github.com/NVIDIA/TensorRT-LLM/tree/v1.4.0rc7/examples/scaffolding/trace_replay). Four steps cover the flow.
 
 Collecting a trace is one switch on a Scaffolding agent run, which writes a compact `*.trace.json` alongside a full one:
 
@@ -138,7 +138,7 @@ The offline analyzer needs neither GPU nor server, and reports the `optimal_*` c
 python examples/scaffolding/trace_replay/analysis/compute_cache_hit_trace.py <trace_dir>/
 ```
 
-See [`examples/scaffolding/trace_replay/README.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/scaffolding/trace_replay/README.md) for more details.
+See [`examples/scaffolding/trace_replay/README.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc7/examples/scaffolding/trace_replay/README.md) for more details.
 
 ## Trace Dataset
 

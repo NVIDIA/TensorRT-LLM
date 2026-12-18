@@ -721,7 +721,6 @@
   "unittest/others": 384.018,
   "unittest/quantization/test_mode.py": 20.136,
   "unittest/quantization/test_nvfp4_plus_format.py": 19.244,
-  "unittest/scaffolding": 76.86,
   "unittest/scripts": 223.488,
   "unittest/serve --ignore=unittest/serve/api/visual_gen": 132.323,
   "unittest/serve/api/visual_gen/": 40.79,
@@ -1118,7 +1117,6 @@
   "unittest/others/test_cache_transceiver_precheck_config.py": 33.549,
   "unittest/quantization/test_mode.py": 16.676,
   "unittest/quantization/test_nvfp4_plus_format.py": 16.238,
-  "unittest/scaffolding": 74.663,
   "unittest/scripts": 225.18,
   "unittest/serve --ignore=unittest/serve/api/visual_gen": 95.878,
   "unittest/serve/api/visual_gen/": 33.193,
@@ -3242,7 +3240,6 @@
   "unittest/llmapi/test_memory_profiling.py::test_multimodal_encoder_profile_survives_release_resume": 40.987,
   "unittest/others/test_import_cuda_context.py": 31.065,
   "unittest/others/test_lora_manager.py": 27.912,
-  "unittest/scaffolding": 250.85,
   "unittest/usage/test_e2e_capture.py": 19.88
  },
  "DGX_H100-PyTorch-Post-Merge": {
