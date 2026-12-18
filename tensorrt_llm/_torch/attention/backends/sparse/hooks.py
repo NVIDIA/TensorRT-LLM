@@ -8,10 +8,10 @@ subclass directly.
 """
 
 from abc import ABC, abstractmethod
-from dataclasses import replace
 from importlib import import_module
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Protocol, runtime_checkable
 
+from .params import SparseRuntimeParams
 from .skip_softmax import SkipSoftmaxParams
 
 if TYPE_CHECKING:
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from ...mla import MLA
     from ..interface import AttentionForwardArgs, AttentionMask, AttentionMetadata
     from ..trtllm import TrtllmAttention
-    from .params import SparseRuntimeParams
 
 __all__ = [
     "AttentionSparseHooks",
@@ -228,6 +227,12 @@ def get_sparse_attention_hooks(attention: "Attention") -> Optional[AttentionSpar
     return None if hooks is None else hooks()
 
 
+@runtime_checkable
+class _IndexedSparseParams(Protocol):
+    @property
+    def indices_block_size(self) -> int: ...
+
+
 def prepare_sparse_runtime_params(
     backend: "TrtllmAttention",
     q: "torch.Tensor",
@@ -239,27 +244,53 @@ def prepare_sparse_runtime_params(
     """Predict all sparse inputs for one attention call.
 
     Runs the ``sparse_kv_predict``, ``sparse_attn_predict`` and
-    ``block_sparse_attn_predict`` hooks once each and returns a new
-    ``SparseRuntimeParams`` built from ``forward_args.sparse_runtime_params``
-    plus the hook results. Fields a backend writes into that carrier outside
-    the hooks, such as an auxiliary pool pointer, are carried over. SkipSoftmax
-    backends receive their threshold schedule last.
+    ``block_sparse_attn_predict`` hooks once each. When ``SkipSoftmax`` is not
+    active and all predicted inputs and ``indices_block_size`` match
+    ``forward_args.sparse_runtime_params``, returns that carrier directly;
+    otherwise returns a new ``SparseRuntimeParams`` carrying over non-hook
+    fields (such as ``aux_kv_cache_pool_ptr``) and applying the ``SkipSoftmax``
+    threshold schedule last. Treat the returned carrier as borrowed: callers
+    that need to reassign fields while preserving the original values must copy
+    it first with ``dataclasses.replace(result)``.
     """
     kv_indices, kv_offsets = backend.sparse_kv_predict(q, k, metadata, forward_args)
     attn_indices, attn_offsets = backend.sparse_attn_predict(q, k, metadata, forward_args)
     block_sparse_inputs = backend.block_sparse_attn_predict(q, k, v, metadata, forward_args)
     has_attn_indices = attn_indices is not None or attn_offsets is not None
     sparse_params = backend.sparse_params
-    runtime_params = replace(
-        forward_args.sparse_runtime_params,
+    indices_block_size = 0
+    if has_attn_indices:
+        if not isinstance(sparse_params, _IndexedSparseParams):
+            raise AttributeError(
+                f"{type(sparse_params).__name__} object has no attribute 'indices_block_size'"
+            )
+        indices_block_size = sparse_params.indices_block_size
+    current = forward_args.sparse_runtime_params
+    is_skip_softmax = isinstance(sparse_params, SkipSoftmaxParams)
+    if (
+        not is_skip_softmax
+        and current.sparse_kv_indices is kv_indices
+        and current.sparse_kv_offsets is kv_offsets
+        and current.sparse_attn_indices is attn_indices
+        and current.sparse_attn_offsets is attn_offsets
+        and current.sparse_attn_indices_block_size == indices_block_size
+        and current.block_sparse_inputs is block_sparse_inputs
+    ):
+        return current
+    runtime_params = SparseRuntimeParams(
         sparse_kv_indices=kv_indices,
         sparse_kv_offsets=kv_offsets,
         sparse_attn_indices=attn_indices,
         sparse_attn_offsets=attn_offsets,
-        sparse_attn_indices_block_size=sparse_params.indices_block_size if has_attn_indices else 0,
+        sparse_attn_indices_block_size=indices_block_size,
+        sparse_attn_kv_lens=current.sparse_attn_kv_lens,
+        aux_kv_cache_pool_ptr=current.aux_kv_cache_pool_ptr,
+        max_num_ctas_per_seq_kv=current.max_num_ctas_per_seq_kv,
+        threshold_scale_factor_prefill=current.threshold_scale_factor_prefill,
+        threshold_scale_factor_decode=current.threshold_scale_factor_decode,
         block_sparse_inputs=block_sparse_inputs,
     )
-    if isinstance(sparse_params, SkipSoftmaxParams):
+    if is_skip_softmax:
         runtime_params = sparse_params.scheduler.get_runtime_params(
             runtime_params=runtime_params,
             timestep=forward_args.timestep,

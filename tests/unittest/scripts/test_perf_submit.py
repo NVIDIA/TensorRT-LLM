@@ -22,6 +22,8 @@ from types import ModuleType
 import pytest
 from pytest_split.algorithms import LeastDurationAlgorithm
 
+pytestmark = pytest.mark.cpu_only
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 CI_SUBMIT_PATH = REPO_ROOT / "jenkins" / "scripts" / "perf" / "submit.py"
 SUBMIT_PATHS = (
@@ -884,7 +886,6 @@ def test_local_submit_adds_eplb_shm_mount_to_launch_script(
     assert f'"--container-mounts=/a:/a,{REPO_ROOT}:{REPO_ROOT},tmpfs:/dev/shm:size=640G"' in content
 
 
-@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("ctx_transceiver", "expected"),
     [

@@ -12,7 +12,8 @@ import pytest
 
 grpc = pytest.importorskip("grpc", reason="gRPC runtime not installed")
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
-from grpc_health.v1 import health_pb2, health_pb2_grpc  # noqa: E402
+from grpc_health.v1 import health_pb2  # noqa: E402
+from health_client import AsyncHealthStub  # noqa: E402
 
 import tensorrt_llm.grpc.openengine.coordinator as coordination  # noqa: E402
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
@@ -261,7 +262,7 @@ async def test_standard_health_tracks_frontend_group_readiness():
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 control = openengine_pb2_grpc.ControlStub(channel)
                 request = health_pb2.HealthCheckRequest(service="inference")
                 assert (

@@ -437,6 +437,14 @@ def test_trtllm_serve_top_logprobs(llm_root, llm_venv, backend: str):
     ])
 
 
+def test_openai_spec_dec_logprobs(llm_root, llm_venv):
+    test_root = unittest_path() / "llmapi" / "apps"
+    llm_venv.run_cmd([
+        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
+        str(test_root / "_test_openai_spec_dec_logprobs.py")
+    ])
+
+
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_misc_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
@@ -493,20 +501,18 @@ def test_trtllm_serve_profile_example(llm_root, llm_venv):
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_completions_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
-    filter_expr = f"{backend} and not sampler"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_completions.py"), "-k", filter_expr
+        str(test_root / "_test_openai_completions.py"), "-k", backend
     ])
 
 
 @pytest.mark.parametrize("backend", ["pytorch"])
 def test_openai_chat_example(llm_root, llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
-    filter_expr = f"{backend} and not sampler"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_chat.py"), "-k", filter_expr
+        str(test_root / "_test_openai_chat.py"), "-k", backend
     ])
 
 
@@ -553,23 +559,6 @@ def test_openai_post_processor(llm_root, llm_venv):
     ])
 
 
-def test_openai_completions_with_logit_bias(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_completions.py"), "-k",
-        "logit_bias_effect"
-    ])
-
-
-def test_openai_chat_with_logit_bias(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_chat.py"), "-k", "logit_bias_effect"
-    ])
-
-
 def test_openai_perf_metrics(llm_root, llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
     llm_venv.run_cmd([
@@ -604,11 +593,13 @@ def test_anthropic_messages(llm_root, llm_venv):
     ])
 
 
-def test_openai_responses(llm_root, llm_venv):
+@pytest.mark.parametrize("markexpr", ["not post_merge", "post_merge"],
+                         ids=["pre_merge", "post_merge"])
+def test_openai_responses(llm_root, llm_venv, markexpr: str):
     test_root = unittest_path() / "llmapi" / "apps"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_responses.py")
+        str(test_root / "_test_openai_responses.py"), "-m", markexpr
     ])
 
 

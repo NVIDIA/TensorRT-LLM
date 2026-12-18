@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared harness for the deepseek_v41 modeling_v2 accuracy targets (DeepSeek-V4.1-Flash-NVFP4, GB300).
+"""Shared harness for the deepseek_v41 modeling_v2 accuracy targets (DeepSeek-V4.1-Flash-NVFP4 on GB300, and the
+native DeepSeek-V4.1-Flash release on RTX PRO 6000).
 
 Every test here passes ``modeling_v2="require"`` to ``LLM``. Under ``"auto"`` a configuration that missed
 a target's criteria would quietly fall back to the built-in implementation, pass, and report the built-in's
@@ -38,6 +39,8 @@ Protocol: lm_eval GSM8K, 5-shot, no chat template, greedy, up to 4096 generated 
 strict filter to be meaningful here).
 """
 
+import contextlib
+
 import pytest
 
 from tensorrt_llm import LLM
@@ -59,11 +62,16 @@ from ...accuracy_core import (
     assert_acceptance_length_for_llm,
 )
 from .._env import scoped_env_overrides
+from .._peer_memory import skip_unsupported_peer_placement
 
 # The targets assert their own SM at construction: certification is per GPU architecture.
 skip_not_sm103 = pytest.mark.skipif(
     get_sm_version() != 103,
-    reason="the deepseek_v41 modeling_v2 targets are certified on sm_103 (GB300) only",
+    reason="the deepseek_v41 GB300 modeling_v2 targets are certified on sm_103 only",
+)
+skip_not_sm120 = pytest.mark.skipif(
+    get_sm_version() != 120,
+    reason="the deepseek_v41 RTX PRO 6000 modeling_v2 target is certified on sm_120 only",
 )
 
 _SCORES_FILTER = {"scores_filter": "exact_match,flexible-extract"}
@@ -74,6 +82,32 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
     MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash"
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash-NVFP4"
 
+    # As in the deployed generation configs: decode selects with the hint-free self-sampling GVR top-k.
+    SPARSE_ATTENTION_CONFIG = {"algorithm": "csa2", "enable_heuristic_topk": True}
+
+    @contextlib.contextmanager
+    def _llm(self, *, images=False, **engine_kwargs):
+        skip_unsupported_peer_placement(engine_kwargs["tensor_parallel_size"], "DeepSeek-V4.1")
+        if images:
+            engine_kwargs["custom_tokenizer"] = "deepseek_v41"
+        else:
+            engine_kwargs["disable_mm_encoder"] = True
+        # The target checks its step contract on the first forward and only when asked; it travels
+        # as ``env_overrides`` because the check runs where the metadata does, on the rank.
+        with (
+            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
+            LLM(
+                self.MODEL_PATH,
+                modeling_v2="require",
+                trust_remote_code=True,
+                enable_chunked_prefill=True,
+                sparse_attention_config=self.SPARSE_ATTENTION_CONFIG,
+                env_overrides=rank_env,
+                **engine_kwargs,
+            ) as llm,
+        ):
+            yield llm
+
     def _gsm8k(self, mocker, acceptance_key=None, **engine_kwargs):
         mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN", 4096)
         mocker.patch.dict(GSM8K.EVALUATE_KWARGS, _SCORES_FILTER)
@@ -83,22 +117,7 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
             engine_kwargs["enable_iter_perf_stats"] = True
             # the whole run's iterations (the default queue keeps the last 1000)
             engine_kwargs["max_stats_len"] = -1
-        # The target checks its step contract on the first forward and only when asked; it travels
-        # as ``env_overrides`` because the check runs where the metadata does, on the rank.
-        with (
-            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
-            LLM(
-                self.MODEL_PATH,
-                modeling_v2="require",
-                trust_remote_code=True,
-                disable_mm_encoder=True,
-                enable_chunked_prefill=True,
-                # As in the deployed generation configs: decode selects with the hint-free self-sampling GVR top-k.
-                sparse_attention_config={"algorithm": "csa2", "enable_heuristic_topk": True},
-                env_overrides=rank_env,
-                **engine_kwargs,
-            ) as llm,
-        ):
+        with self._llm(**engine_kwargs) as llm:
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm, sampling_params=SamplingParams(max_tokens=4096, temperature=0))
             if acceptance_key is not None:
@@ -106,19 +125,7 @@ class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
 
     def _mmmu(self, **engine_kwargs):
         """MMMU with the image encoder on (``disable_mm_encoder`` left off): the target's image class."""
-        with (
-            scoped_env_overrides({MODELING_V2_VALIDATE_ENV: "1"}) as rank_env,
-            LLM(
-                self.MODEL_PATH,
-                modeling_v2="require",
-                trust_remote_code=True,
-                custom_tokenizer="deepseek_v41",
-                enable_chunked_prefill=True,
-                sparse_attention_config={"algorithm": "csa2", "enable_heuristic_topk": True},
-                env_overrides=rank_env,
-                **engine_kwargs,
-            ) as llm,
-        ):
+        with self._llm(images=True, **engine_kwargs) as llm:
             task = MMMU(self.MODEL_NAME)
             task.evaluate(
                 llm,
@@ -152,7 +159,7 @@ class _AttentionDpGenerationGate(_DeepseekV41Gate):
             max_num_tokens=8192,
             max_seq_len=10240,
             kv_cache_config=KvCacheConfig(
-                dtype="fp8",
+                dtype="fp8_ds_mla",
                 tokens_per_block=128,
                 enable_block_reuse=False,
                 free_gpu_memory_fraction=0.6,
@@ -187,7 +194,7 @@ class _AttentionDpGenerationGate(_DeepseekV41Gate):
             max_num_tokens=8192,
             max_seq_len=8192,
             kv_cache_config=KvCacheConfig(
-                dtype="fp8",
+                dtype="fp8_ds_mla",
                 tokens_per_block=128,
                 enable_block_reuse=False,
                 free_gpu_memory_fraction=0.6,

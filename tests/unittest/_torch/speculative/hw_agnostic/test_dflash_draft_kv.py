@@ -112,12 +112,15 @@ def test_slot_from_zero_cannot_store_a_chunk_past_the_trail_on_a_windowed_pool(
     assert worker._ctx_store_start(cur, first_pos) == expected
 
 
-def test_slot_from_zero_skips_a_context_store_past_the_trail(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "first_pos, capacity, warning",
+    [(8192, 1 << 17, "skipping its context store"), (0, 3, "drafts nothing")],
+    ids=["past_trail", "overflow"],
+)
+def test_skipped_context_store_releases_managed_slot(
+    monkeypatch: pytest.MonkeyPatch, first_pos: int, capacity: int, warning: str
 ) -> None:
-    """A Kimi K3 style worker whose request lost its slot mid-prompt skips that
-    chunk's context store and releases the slot, with a warning, instead of
-    failing the batch."""
+    """A skipped chunk releases just that request's slot and managed binding."""
     import collections
 
     import torch
@@ -127,9 +130,11 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
 
     worker = object.__new__(DFlashWorker)
     worker._ctx_block_tables = object()
+    worker._ctx_kv_manager = None
+    worker._managed_cache_bindings = {7: object(), 9: object()}
     worker._ctx_block_counts = torch.tensor([300])
     worker._ctx_page_size = 64
-    worker._max_ctx = 1 << 17
+    worker._max_ctx = capacity
     worker._ctx_reuse_addressable = False
     worker._ctx_reads_rebased_view = False
     worker._ctx_pool_windowed = True
@@ -145,7 +150,7 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
     warnings = []
     monkeypatch.setattr(dflash.logger, "warning", warnings.append)
 
-    slen, first_pos = 4, 8192
+    slen = 4
     draft_model = SimpleNamespace(
         fc=object(), hidden_norm=object(), project_target_hidden=lambda hs: hs
     )
@@ -166,11 +171,11 @@ def test_slot_from_zero_skips_a_context_store_past_the_trail(
     )
 
     assert 7 not in worker._req_to_slot and 7 not in worker._req_ctx_pos
+    assert set(worker._managed_cache_bindings) == {9}
     assert list(worker._free_slots) == [2]
     assert worker._ctx_len_host[2] == 0 and worker._ctx_len.tolist()[2] == 0
     assert len(warnings) == 1
-    assert "skipping its context store" in warnings[0]
-    assert "drafts nothing" not in warnings[0]
+    assert warning in warnings[0]
 
 
 @pytest.mark.parametrize(
@@ -511,7 +516,7 @@ def test_prepare_reseeds_the_slots_of_a_cuda_graph_warmup_batch(
 
     metadata = object.__new__(DFlashSpecMetadata)
     metadata._batch_indices_buffer = _Buffer()
-    metadata._dflash_worker = worker
+    setattr(metadata, "_dflash_worker", worker)
     metadata.request_ids = [7, 8]
     metadata.num_generations = 2
     metadata.seq_lens = [2, 2]

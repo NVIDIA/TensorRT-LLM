@@ -929,9 +929,9 @@ def max_shared_memory_per_block(device: torch.device) -> int:
             err, cu_device = cuda.cuDeviceGet(index)
             if err == cuda.CUresult.CUDA_SUCCESS:
                 err, value = cuda.cuDeviceGetAttribute(oversized, cu_device)
-            if err == cuda.CUresult.CUDA_SUCCESS:
-                limit = max(limit, int(value))
-            else:
+                if err == cuda.CUresult.CUDA_SUCCESS:
+                    limit = max(limit, int(value))
+            if err != cuda.CUresult.CUDA_SUCCESS:
                 unread = f"the oversized limit could not be read ({err!r})"
         _SMEM_PER_BLOCK_CACHE[index] = limit
         if limit < SMEM_BYTES_PER_CTA:

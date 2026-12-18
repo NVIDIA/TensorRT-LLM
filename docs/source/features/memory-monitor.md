@@ -315,7 +315,15 @@ pool, followed by consistency checks between independent readings.
     total.
   * *Model weights* follows the loaded model, including weights that were
     replaced or moved after loading.
-  * *Runtime buffers* are named by the startup step that allocated them.
+  * *Runtime buffers* are named by the startup step that allocated them, or at
+    report time as `reusable memory buffers` (cached `Buffers` pools) and
+    `attention workspace` (attention-backend workspaces, including eager and
+    CUDA-graph workspaces, locality-domain workspaces, FlashInfer XQA caches,
+    and CSA2 tile/family workspaces). Report-time claims supersede frozen
+    startup labels (and work in default `oom` mode as well as `full` mode) so
+    reusable pools and workspaces grown or replaced after startup stay
+    explicitly named; blocks physically inside a private CUDA graph pool remain
+    under *CUDA graphs*.
   * *Communication buffers* name NCCL communicators, NCCL window buffers,
     CUDA IPC buffers (such as the custom allreduce workspace and the TP peer
     buffers of the low-latency all-gather and sharded sampling), NVLS and
@@ -331,8 +339,12 @@ pool, followed by consistency checks between independent readings.
   row that grew is usually the one to look at. The warmup report is taken at
   rest, while an out-of-memory report is taken inside a forward pass, so
   growth in *PyTorch, unattributed* up to what the profiled forward pass
-  allocated is that step's activations; only growth beyond it is called held
-  memory, which `TLLM_MEM_MONITOR_STACKS=1` attributes to code.
+  allocated is that step's activations; when reusable buffers or attention
+  workspaces regrow after warmup and move out of *PyTorch, unattributed* into
+  *Runtime buffers*, the OOM summary deducts that claimed growth (excluding any
+  separately budgeted FP8 context-MLA staging reserve) from the profiled
+  activation allowance before flagging remaining growth as held memory, which
+  `TLLM_MEM_MONITOR_STACKS=1` attributes to code.
 * **Startup plan** compares the memory in use with what KV cache sizing
   planned for when the engine started: the peak it profiled outside the KV
   cache, workspace reserves included, plus the KV cache pools. It appears

@@ -439,6 +439,28 @@ def test_gdn_gating_strided_views():
 
 
 @skip_no_cuda
+@pytest.mark.no_xdist
+def test_gdn_gating_strided_view_rows_past_int32():
+    """(batch - 1) * stride_a_row = 94787 * 22656 passes INT32_MAX: the last rows of
+    a view sliced out of the packed projection are read at int64 offsets."""
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import fused_gdn_gating
+
+    batch, row_width, num_heads = 94788, 22656, 32
+    free, _ = torch.cuda.mem_get_info()
+    if free < 8e9:
+        pytest.skip(f"needs 8 GB of free GPU memory, {free / 1e9:.1f} GB free")
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    packed = torch.randn(batch, row_width, dtype=torch.bfloat16, device=device)
+    a_view = packed[:, :num_heads]
+    A_log = torch.randn(num_heads, dtype=torch.float32, device=device)
+    dt_bias = torch.randn(num_heads, dtype=torch.float32, device=device)
+
+    g = fused_gdn_gating(A_log, a_view, dt_bias)
+    assert torch.equal(g[-4:], fused_gdn_gating(A_log, a_view[-4:].contiguous(), dt_bias))
+
+
+@skip_no_cuda
 def test_transpose_helpers_strided_views():
     """The prefill transpose helper must read column-slice views in place."""
     from tensorrt_llm._torch.modules.mamba.fuse_elementwise_ops import (
@@ -610,7 +632,10 @@ def _run_fused_gdn_conv_post_conv(
         ba[:, :num_v_heads],
         torch.randn(num_v_heads, device="cuda") - 2.0,
         torch.randn(num_v_heads, device="cuda") * 0.1,
-        *heads,
+        num_k_heads,
+        head_k_dim,
+        num_v_heads,
+        head_v_dim,
     )
 
     conv_out = _ref_prefill_conv(mixed_qkv, weight, bias, expected_states, *seq_args)
@@ -851,7 +876,10 @@ def test_gdn_attaches_only_static_fp8_scale():
 def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
     """Triton replay addresses the history by the replay slots; ring replay gathers the
     cursors at the replay slots, which equal the state slots for rings."""
-    from tensorrt_llm._torch.modules.fla.cache_manager import ReplayStateUpdateMetadata
+    from tensorrt_llm._torch.modules.fla.cache_manager import (
+        GDNVerifyMode,
+        ReplayStateUpdateMetadata,
+    )
     from tensorrt_llm._torch.modules.mamba import gdn_mixer
 
     layer = gdn_mixer.Qwen3NextGatedDeltaNet.__new__(gdn_mixer.Qwen3NextGatedDeltaNet)
@@ -873,6 +901,9 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
     prev_num_accepted_tokens = torch.tensor([0, 3, 9, 13, 5, 7], dtype=torch.int32)
     cache_buf_idx = torch.zeros(6, dtype=torch.int32)
     layer_cache = SimpleNamespace(
+        gdn_verify_mode=(
+            GDNVerifyMode.FLASHINFER_RING_REPLAY if ring_mode else GDNVerifyMode.CACHED_REPLAY
+        ),
         prev_num_accepted_tokens=prev_num_accepted_tokens,
         cache_buf_idx=cache_buf_idx,
         cache_base=torch.tensor([0, 1, 2, 30, 4, 5], dtype=torch.int32) if ring_mode else None,
@@ -1178,6 +1209,61 @@ def _assert_late_copy_overlaps(src):
         torch.cuda.synchronize()
         stale.append(not torch.equal(snap, src))
     assert any(stale), "the delayed producer did not overlap a PDL dependent: the test is not valid"
+
+
+@pytest.mark.cpu_only
+def test_conv1d_rejects_width_five_before_launch():
+    from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    )
+
+    x = torch.ones(1, 1)
+    state = torch.zeros(1, 1, 4)
+    weight = torch.tensor([[0.0, 0.0, 0.0, 0.0, 1.0]])
+    with pytest.raises(ValueError, match="widths 2 through 4"):
+        causal_conv1d_fn(
+            x, weight, None, state, torch.tensor([0, 1], dtype=torch.int32), [1], activation=None
+        )
+    with pytest.raises(ValueError, match="widths 2 through 4"):
+        causal_conv1d_update(x, state, weight)
+
+
+@pytest.mark.cpu_only
+def test_conv1d_update_requires_snapshot_rows_for_indexed_states() -> None:
+    from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update
+
+    with pytest.raises(ValueError, match="requires intermediate_state_indices"):
+        causal_conv1d_update(
+            torch.ones(1, 1),
+            torch.zeros(2, 1, 1),
+            torch.ones(1, 2),
+            conv_state_indices=torch.tensor([1], dtype=torch.int32),
+            intermediate_conv_window=torch.empty(1, 1, 1, 1),
+        )
+
+
+@skip_no_cuda
+def test_conv1d_update_remaps_intermediate_rows_without_cache_indices():
+    from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update
+
+    state = torch.tensor([[[1.0, 2.0, 3.0]], [[4.0, 5.0, 6.0]]], device="cuda")
+    x = torch.tensor([[[7.0, 8.0]], [[9.0, 10.0]]], device="cuda")
+    weight = torch.tensor([[1.0, 2.0, 3.0, 4.0]], device="cuda")
+    windows = torch.empty(2, 2, 1, 3, device="cuda")
+    history = torch.cat((state, x), dim=-1).unfold(-1, 4, 1)
+
+    out = causal_conv1d_update(
+        x,
+        state,
+        weight,
+        conv_state_indices=None,
+        intermediate_conv_window=windows,
+        intermediate_state_indices=torch.tensor([1, 0], device="cuda", dtype=torch.int32),
+    )
+
+    torch.testing.assert_close(out, (history * weight).sum(-1))
+    torch.testing.assert_close(windows, history[..., 1:].transpose(1, 2).flip(0))
 
 
 @skip_no_cuda

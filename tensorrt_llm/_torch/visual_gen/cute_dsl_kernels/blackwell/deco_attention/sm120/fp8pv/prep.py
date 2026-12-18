@@ -20,12 +20,13 @@ smoothed E4M3 V, its means and its non-finite flags, next to Q', K' and their sc
 
 import torch
 
+from ...constants import Lens
 from ...inputs import Compensation
 from ..prep import chain
 from .softmax import MIN_SCORE_LOG2
-from .v_pass import V_THREADS, basis_kernel, v_kernel
+from .v_pass import V_THREADS, basis_kernel, v_fix_kernel, v_kernel
 
-_host = chain.make_host(basis_kernel, v_kernel, V_THREADS, 4)
+_host = chain.make_host(basis_kernel, v_kernel, V_THREADS, 4, v_fix_kernel=v_fix_kernel)
 _compiled = {}
 
 # Workspace buffers in host argument order, after Q/K/V, sampled rows, Grams, bases and the rotation.
@@ -56,9 +57,9 @@ def run(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
 ) -> None:
     """Fill the operands of the attention from raw q, k, v: Q'/K', score_scale (>= 2^MIN_SCORE_LOG2), smoothed V.
-    lens, comp: as in chain.run."""
+    lens: None, or the valid lengths (constants.Lens). comp: the compensation of the call (inputs.Compensation)."""
     chain.run(_host, _compiled, _HOST_BUFFERS, MIN_SCORE_LOG2, q, k, v, buffers, lens, comp)

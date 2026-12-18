@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
-from defs.conftest import skip_pre_blackwell, skip_x86
+from defs.conftest import get_sm_version, skip_x86
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
     check_peer,
@@ -58,7 +58,13 @@ __extra_import_path__ = ["~/tests/unittest/llmapi/apps"]
 
 pytestmark = [
     skip_x86,
-    skip_pre_blackwell,
+    pytest.mark.skipif(
+        get_sm_version() not in (103, 107),
+        reason="Requires SM103 (GB300) or SM107 (VR200)",
+    ),
+    pytest.mark.skip_less_device(4),
+    pytest.mark.skip_less_device_memory(180000),
+    pytest.mark.timeout(13200),
     pytest.mark.threadleak(enabled=False),
 ]
 
@@ -102,8 +108,11 @@ class _AccuracyConfig:
     threshold: float | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
+    apply_chat_template: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.apply_chat_template) is not bool:
+            raise ValueError("Accuracy apply_chat_template must be boolean")
         for name, value in (("ref_accuracy", self.ref_accuracy), ("threshold", self.threshold)):
             if name == "threshold" and value is None:
                 continue
@@ -243,15 +252,11 @@ def _worker_env(config: _StressConfig) -> dict[str, str]:
     return env
 
 
-def _check_aiperf_request_counts(
-    artifacts: Path, min_cancelled_requests: int | None, min_successful_requests: int = 0
-) -> None:
-    """Require cancellation and successful-generation coverage from a validated export."""
-    min_cancelled_requests = min_cancelled_requests or 0
-    if min_cancelled_requests < 0 or min_successful_requests < 0:
-        raise ValueError("Request count minima must be nonnegative")
-    if min_cancelled_requests == 0 and min_successful_requests == 0:
-        return
+def _check_aiperf_request_counts(artifacts: Path, workload: _Workload) -> int:
+    """Validate the complete export and return the client-side success count."""
+    min_cancelled_requests = workload.min_cancelled_requests or 0
+    min_successful_requests = workload.min_successful_requests
+    total = 0
     cancelled = 0
     successful = 0
     with (artifacts / "profile_export.jsonl").open(errors="replace") as stream:
@@ -262,6 +267,7 @@ def _check_aiperf_request_counts(
                 continue
             if not isinstance(record, dict) or ("metrics" not in record and "error" not in record):
                 continue
+            total += 1
             error = record.get("error") or {}
             metadata = record.get("metadata") or {}
             if (
@@ -272,6 +278,9 @@ def _check_aiperf_request_counts(
                 cancelled += 1
             elif not error:
                 successful += 1
+    assert total == workload.request_count, (
+        f"aiperf recorded {total} requests; expected exactly {workload.request_count}."
+    )
     assert cancelled >= min_cancelled_requests, (
         f"aiperf recorded {cancelled} cancelled requests; "
         f"at least {min_cancelled_requests} were required."
@@ -280,6 +289,7 @@ def _check_aiperf_request_counts(
         f"aiperf recorded {successful} successful requests; "
         f"at least {min_successful_requests} were required."
     )
+    return successful
 
 
 def _print_process_logs(directory: Path, rank: int) -> None:
@@ -369,9 +379,12 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         pool = ThreadPoolExecutor(max_workers=workload.concurrency)
         generation_stats: list[tuple[int, int]] = []
         non_speculative_stats: list[tuple[int, int]] = []
+        finish_reasons: list[str] = []
         submitted = 0
 
-        def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
+        def complete(
+            prompt: str, sampling_params: "SamplingParams", prompt_tokens: int
+        ) -> SimpleNamespace:
             cluster.check()
             remaining = deadline - time.monotonic()
             if remaining <= 10:
@@ -395,10 +408,8 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             assert len(response.choices) == 1
             choice = response.choices[0]
             assert choice.finish_reason in ("stop", "length"), choice
+            finish_reasons.append(choice.finish_reason)
             assert response.usage is not None
-            prompt_tokens = len(
-                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
-            )
             assert response.usage.prompt_tokens == min(prompt_tokens, workload.input_len_mean)
             assert 0 < response.usage.completion_tokens <= workload.output_len_mean
             if config.min_acceptance_length is not None:
@@ -424,7 +435,10 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             nonlocal submitted
             assert not streaming
             submitted += 1
-            future = pool.submit(complete, prompt, sampling_params)
+            prompt_tokens = len(
+                tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
+            )
+            future = pool.submit(complete, prompt, sampling_params, prompt_tokens)
 
             def result(timeout: float | None = None) -> SimpleNamespace:
                 remaining = deadline - time.monotonic()
@@ -457,6 +471,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                         num_fewshot=5,
                         log_samples=True,
                         output_path=str(cluster.artifacts / "gsm8k"),
+                        apply_chat_template=config.apply_chat_template,
                     ),
                 ),
             )
@@ -480,19 +495,19 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 **task.EVALUATE_KWARGS,
             )
             assert submitted == config.request_count, (submitted, config.request_count)
+            assert len(finish_reasons) == submitted
             if time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
-            print(hypothesis.report(score), flush=True)
-            hypothesis.assert_passing(score)
             summary = dict(
                 score=score,
-                ref_accuracy=config.ref_accuracy,
-                threshold=hypothesis.threshold,
+                task="gsm8k",
+                apply_chat_template=config.apply_chat_template,
                 request_count=submitted,
                 concurrency=workload.concurrency,
                 max_batch_size=worker["max_batch_size"],
                 max_input_tokens=workload.input_len_mean,
                 max_output_tokens=workload.output_len_mean,
+                length_limited_requests=finish_reasons.count("length"),
             )
             if config.min_acceptance_length is not None:
                 evidence = generation_stats + non_speculative_stats
@@ -507,6 +522,9 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 assert acceptance_length >= config.min_acceptance_length, (
                     f"Acceptance length {acceptance_length:.3f} < {config.min_acceptance_length}"
                 )
+            print(hypothesis.report(score), flush=True)
+            hypothesis.assert_passing(score)
+            summary.update(ref_accuracy=config.ref_accuracy, threshold=hypothesis.threshold)
             (cluster.artifacts / "accuracy.json").write_text(json.dumps(summary, indent=2) + "\n")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -624,6 +642,49 @@ def disagg_cluster(
                     _print_process_logs(work_dir, rank)
 
 
+def _generation_counters(url: str) -> tuple[int, int]:
+    from urllib.request import urlopen
+
+    from prometheus_client.parser import text_string_to_metric_families
+
+    with urlopen(url, timeout=5) as response:
+        metrics = response.read().decode()
+    # Successes are split by finish reason. Bytes cover the reporting generation rank.
+    requests = "trtllm_request_success_total"
+    received = "trtllm_kv_cache_transfer_bytes_total"
+    totals = {}
+    for family in text_string_to_metric_families(metrics):
+        for sample in family.samples:
+            if sample.name in (requests, received):
+                assert math.isfinite(sample.value) and sample.value >= 0, sample
+                totals[sample.name] = totals.get(sample.name, 0) + int(sample.value)
+    assert requests in totals, f"Missing {requests} at {url}"
+    # The collector creates the labeled byte counter on the first nonzero transfer.
+    return totals[requests], totals.get(received, 0)
+
+
+def _check_kv_progress(samples: list[tuple[int, int]], successful: int, requested: int) -> None:
+    # Use completed requests as the clock to exclude startup and export idle time.
+    from itertools import pairwise
+
+    windows = 0
+    for (prev_count, prev_bytes), (completed, received) in pairwise(samples):
+        assert completed >= prev_count and received >= prev_bytes, (
+            f"Generation counters decreased: {(prev_count, prev_bytes)} -> {(completed, received)}"
+        )
+        if completed > prev_count:
+            assert received > prev_bytes, (
+                f"No KV bytes received across requests {prev_count}..{completed}"
+            )
+            windows += 1
+    assert windows >= 2, "Insufficient KV transfer samples during load"
+    covered = samples[-1][0] - samples[0][0]
+    # Generation may finish before the worker sees a client cancellation.
+    assert successful <= covered <= requested, (
+        f"Generation metrics covered {covered} requests, expected {successful}..{requested}"
+    )
+
+
 def _run_stress_test(cluster: _Cluster) -> None:
     """Drive the configured stress load and post-stress server accuracy checks."""
     budget = cluster.budget
@@ -669,17 +730,34 @@ def _run_stress_test(cluster: _Cluster) -> None:
         artifact_dir=str(artifacts),
     )
     cmd.extend(workload.extra_args)
+    samples = []
+    metrics_url = f"http://{cluster.hosts[1]}:{GEN_PORT}/prometheus/metrics"
+    progress = cluster.artifacts / "kv_transfer.jsonl"
+    next_sample = 0.0
+
+    def check_load(*, force: bool = False) -> None:
+        nonlocal next_sample
+        cluster.check()
+        if force or time.monotonic() >= next_sample:
+            completed, received = _generation_counters(metrics_url)
+            record = dict(timestamp=time.time(), completed=completed, received_bytes=received)
+            with progress.open("a" if samples else "w") as stream:
+                stream.write(json.dumps(record) + "\n")
+            samples.append((completed, received))
+            next_sample = time.monotonic() + 10
+
+    check_load()
     assert run_aiperf_process(
-        cmd, time.time(), budget.timeout("stress"), server, health_check=cluster.check
+        cmd, time.time(), budget.timeout("stress"), server, health_check=check_load
     )
+    check_load(force=True)
     enforce_aiperf_error_rate(
         str(artifacts),
         max_error_rate=workload.max_error_rate,
         expected_records=workload.request_count,
     )
-    _check_aiperf_request_counts(
-        artifacts, workload.min_cancelled_requests, workload.min_successful_requests
-    )
+    successful = _check_aiperf_request_counts(artifacts, workload)
+    _check_kv_progress(samples, successful, workload.request_count)
     cluster.check()
     cluster.check_logs()
     _check_accuracy(cluster, server.url)
@@ -697,28 +775,31 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
 
 
-@pytest.mark.timeout(12000)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.skip_less_device_memory(140000)
 def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Gate cross-node KV-transfer stability under 8k/1k load and post-stress accuracy."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(12000)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.skip_less_device_memory(140000)
 def test_glm_53_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Stress GLM-5.3-Flash context and generation workers on separate nodes."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(21600)
-@pytest.mark.skip_less_device(4)
-@pytest.mark.skip_less_device_memory(180000)
+def test_mistral_large4_1p1d_tep4(disagg_cluster: _Cluster) -> None:
+    """Stress Mistral Large 4 sparse prefill and cross-node NIXL transfers before GSM8K."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
 def test_muse_spark_open_1p1d_tp4_ep4(disagg_cluster: _Cluster) -> None:
     """Stress attention-TP Muse workers with V2 KV transfer and post-load GSM8K."""
+    _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True
+
+
+def test_minimax_m31_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
+    """QA stress coverage for the built-in MiniMax M3.1 Flash MSA path."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
