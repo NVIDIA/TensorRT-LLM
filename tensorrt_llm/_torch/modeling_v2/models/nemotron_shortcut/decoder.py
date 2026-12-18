@@ -341,6 +341,7 @@ class ShortcutDecoder(DecoderModel):
         self.latent = cfg.moe_latent_size
         self.expert_inter = cfg.moe_intermediate_size // moe_tp
         self.local_experts = self.num_experts // ep
+        self.moe_ep_size = ep
         self.moe_ep_rank = mapping.moe_ep_rank
         self.eplb = EplbLayers()
         self.eplb_host_copies: set[str] = set()
