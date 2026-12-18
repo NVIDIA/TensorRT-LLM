@@ -4752,11 +4752,10 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
     monkeypatch.setattr(logger, "info", info)
     addresses = ["", "127.0.0.1", "127.0.0.1"]
     if failure == "listen":
-        # Not assigned to this host: NIQL cannot bind it.
-        addresses[2] = "192.0.2.77"
-        fabric = _FakeNiql(
-            tcp_refused={"192.0.2.77": OSError(errno.EADDRNOTAVAIL, "not available")}
-        )
+        # NIQL's own listen fails (its pin's device is gone) on an address that ZeroMQ, which
+        # binds by address alone, can still bind: 127.0.0.2 is this host's, as all of 127/8 is.
+        addresses[2] = "127.0.0.2"
+        fabric = _FakeNiql(tcp_refused={"127.0.0.2": OSError(errno.ENODEV, "no such device")})
     else:
         fabric = _FakeNiql(tcp_unreached=(1,))  # the leader's connection to rank 1 is refused
     _use_fake_niql(monkeypatch, fabric)
@@ -4788,7 +4787,7 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
     # Every follower's transport and why; the leader's reason where both sides failed.
     expected = (
         "zmq 2 (rank 2 has no tcp path); rank 1: zmq (the group's fallback); "
-        "rank 2: zmq (tcp: listen: EADDRNOTAVAIL)"
+        "rank 2: zmq (tcp: listen: ENODEV)"
         if failure == "listen"
         else "zmq 2 (rank 1 has no tcp path); rank 1: zmq (tcp: connect: ECONNREFUSED); "
         "rank 2: zmq (the group's fallback)"
@@ -4832,11 +4831,12 @@ def test_a_failed_close_of_a_discarded_link_still_reaches_the_zeromq_fallback(mo
     warning = Mock()
     monkeypatch.setattr(logger, "warning", warning)
     fabric = _FakeNiql(
-        tcp_refused={"192.0.2.77": OSError(errno.EADDRNOTAVAIL, "not available")},
+        # NIQL's own listen fails on an address that ZeroMQ can still bind.
+        tcp_refused={"127.0.0.2": OSError(errno.ENODEV, "no such device")},
         close_fails={0: OSError(errno.EIO, "the socket's close failed")},
     )
     _use_fake_niql(monkeypatch, fabric)
-    addresses = [None, "127.0.0.1", "127.0.0.1", "192.0.2.77"]
+    addresses = [None, "127.0.0.1", "127.0.0.1", "127.0.0.2"]
     world = _ThreadWorld(4)
     tiers = [runtime.WakeTier.REMOTE] * 4
 
