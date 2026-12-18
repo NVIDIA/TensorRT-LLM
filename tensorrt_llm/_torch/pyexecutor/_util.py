@@ -74,6 +74,8 @@ from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
                                                 _run_encoder_on_replica)
 from ..models.modeling_utils import (declares_recurrent_state,
                                      get_model_config_recurrent_state_spec,
+                                     model_class_of,
+                                     resolve_mamba_lora_projection_dims,
                                      resolve_model_class,
                                      resolve_recurrent_kv_cache_manager_cls)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
@@ -6186,20 +6188,14 @@ def create_py_executor_resources(
         if moe_intermediate is not None and moe_intermediate > 0:
             moe_hidden_size = moe_intermediate // mapping.tp_size
 
-        # Mamba dimensions for hybrid models (e.g., Nemotron-H)
-        # d_inner = mamba_head_dim * mamba_num_heads
-        # d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
         mamba_in_proj_size = 0
         mamba_inner_size = 0
-        mamba_head_dim = getattr(pretrained_config, 'mamba_head_dim', 0)
-        mamba_num_heads = getattr(pretrained_config, 'mamba_num_heads', 0)
-        if mamba_head_dim > 0 and mamba_num_heads > 0:
-            d_inner = mamba_head_dim * mamba_num_heads
-            mamba_inner_size = d_inner // mapping.tp_size
-            n_groups = getattr(pretrained_config, 'n_groups', 1)
-            d_state = getattr(pretrained_config, 'ssm_state_size', 128)
-            d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
+        mamba_lora_dims = resolve_mamba_lora_projection_dims(
+            pretrained_config, model_cls=model_class_of(model_engine.model))
+        if mamba_lora_dims is not None:
+            d_in_proj, d_inner = mamba_lora_dims
             mamba_in_proj_size = d_in_proj // mapping.tp_size
+            mamba_inner_size = d_inner // mapping.tp_size
 
         # MoE latent size for latent MoE models (e.g., Nemotron-H SuperV3).
         # Latent projections are replicated (not TP-sharded), so pass the
@@ -6416,6 +6412,7 @@ def create_py_executor_resources(
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
+            native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
                                if scheduler_config is not None else None),
             # Non-ADP disaggregated context servers probe prefix reuse directly.

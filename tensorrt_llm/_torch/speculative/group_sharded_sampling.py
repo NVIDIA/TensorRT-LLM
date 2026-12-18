@@ -527,7 +527,10 @@ class GroupShardedVerify:
     the same ``R``.
     """
 
-    def __init__(self, group: Mapping, weight: torch.Tensor, max_rows: int, buffers: PeerBuffers):
+    def __init__(
+        self, group: Mapping, weight: torch.Tensor, max_rows: int, buffers: PeerBuffers
+    ) -> None:
+        self.sm103_argmax_rows = 0
         self.group_size = group.tp_size
         self.rank = group.tp_rank
         self.first_dp_rank = group.rank - group.tp_rank
@@ -690,8 +693,8 @@ class GroupShardedVerify:
         offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """This rank's vocabulary slice of the group's logits, ``[G * R, vocab / G]`` in member order
-        (or a ``[G * R, 0]`` sentinel when greedy keys were computed in the fused Blackwell BF16
-        argmax epilogue and held in ``self._local_keys``). With ``temperatures`` (and the rows'
+        (or a ``[G * R, 0]`` sentinel when a fused BF16 kernel writes greedy keys to
+        ``self._local_keys``). With ``temperatures`` (and the rows'
         Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by :meth:`sample`;
         without them every row is greedy."""
         count = rows.shape[0]
@@ -702,8 +705,10 @@ class GroupShardedVerify:
         row_words = self.hidden // 2
         sampled = temperatures is not None
         self._sampled = sampled
+        greedy = not sampled and self._local_keys is not None
+        use_native = greedy and 0 < total_rows <= self.sm103_argmax_rows
         use_fused = False
-        if not sampled and self._local_keys is not None:
+        if greedy and not use_native:
             from ..kernels.blackwell.argmax_epilogue import (
                 _bf16_cache_key,
                 bf16_head_argmax_keys,
@@ -766,7 +771,17 @@ class GroupShardedVerify:
         )
         _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
         self._fused_argmax_active = False
-        if use_fused:
+        if use_native:
+            assert self._local_keys is not None
+            torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                self.rows[:total_rows],
+                self.weight,
+                self.local_vocab,
+                self.vocab_offset,
+                self._local_keys,
+            )
+            self._fused_argmax_active = True
+        elif use_fused:
             assert self._local_keys is not None
             from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys
 
@@ -778,6 +793,7 @@ class GroupShardedVerify:
                 vocab_offset=self.vocab_offset,
             )
             self._fused_argmax_active = True
+        if self._fused_argmax_active:
             return self.slice_logits[:total_rows, :0]
         out = self.slice_logits[:total_rows]
         torch.mm(self.rows[:total_rows], self.weight.t(), out=out)

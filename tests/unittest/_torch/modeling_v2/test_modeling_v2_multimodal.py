@@ -389,3 +389,59 @@ def test_composite_forwards_vocab_shard_hooks_and_recurrent_class_flags():
     assert model.runtime_hooks is hooks
     model.llm._sharded = False
     assert model.samples_from_vocab_shards is False
+
+
+def test_multimodal_forwards_model_declaration_hooks_to_llm_class() -> None:
+    from tensorrt_llm._torch.models.modeling_utils import (
+        resolve_language_model_config,
+        resolve_mamba_lora_projection_dims,
+        resolve_mtp_hidden_size,
+        resolve_num_mtp_layers,
+    )
+
+    class _DeclaredLlm(nn.Module):
+        @staticmethod
+        def get_num_mtp_layers(pretrained_config: PretrainedConfig) -> int:
+            return pretrained_config.num_nextn_predict_layers
+
+        @staticmethod
+        def get_mtp_hidden_size(pretrained_config: PretrainedConfig) -> int:
+            return pretrained_config.hidden_size * 4
+
+        @staticmethod
+        def get_mamba_lora_projection_dims(
+            pretrained_config: PretrainedConfig,
+        ) -> tuple[int, int]:
+            return (pretrained_config.hidden_size * 2, pretrained_config.hidden_size)
+
+    class _DeclaredVlm(MultimodalModelForCausalLM):
+        llm_class = _DeclaredLlm
+        mm_encoder_specs = _TinyModel.mm_encoder_specs
+
+    class _CustomConfigLlm(_DeclaredLlm):
+        @staticmethod
+        def get_language_model_config(pretrained_config: PretrainedConfig) -> PretrainedConfig:
+            return getattr(pretrained_config, "llm_config", None) or pretrained_config
+
+    class _CustomConfigVlm(MultimodalModelForCausalLM):
+        llm_class = _CustomConfigLlm
+        mm_encoder_specs = _TinyModel.mm_encoder_specs
+
+    text_config = PretrainedConfig(hidden_size=64, num_nextn_predict_layers=1)
+    llm_config = PretrainedConfig(hidden_size=32, num_nextn_predict_layers=2)
+    composite = PretrainedConfig(text_config=text_config, llm_config=llm_config)
+
+    assert resolve_language_model_config(composite, model_cls=_DeclaredVlm) is text_config
+    assert resolve_num_mtp_layers(composite, model_cls=_DeclaredVlm) == 1
+    assert resolve_num_mtp_layers(text_config, model_cls=_DeclaredVlm) == 1
+    assert resolve_mtp_hidden_size(composite, model_cls=_DeclaredVlm) == 256
+    assert resolve_mamba_lora_projection_dims(composite, model_cls=_DeclaredVlm) == (128, 64)
+
+    assert resolve_language_model_config(composite, model_cls=_CustomConfigVlm) is llm_config
+    assert resolve_num_mtp_layers(composite, model_cls=_CustomConfigVlm) == 2
+    assert resolve_mtp_hidden_size(composite, model_cls=_CustomConfigVlm) == 128
+    assert resolve_mamba_lora_projection_dims(composite, model_cls=_CustomConfigVlm) == (64, 32)
+
+    assert resolve_num_mtp_layers(composite, model_cls=_TinyModel) is None
+    assert resolve_mtp_hidden_size(composite, model_cls=_TinyModel) is None
+    assert resolve_mamba_lora_projection_dims(composite, model_cls=_TinyModel) is None
