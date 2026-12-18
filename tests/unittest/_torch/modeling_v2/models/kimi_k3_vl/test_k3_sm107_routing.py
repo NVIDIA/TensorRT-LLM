@@ -79,7 +79,7 @@ _TARGET_CLASSES = {
 _MLA_LAYERS = (*range(3, 91, 4), 91, 92)
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _rubin_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Simulate the deployment in routing without enabling Rubin kernel imports on the CPU host."""
     monkeypatch.setattr(routing, "_rubin_helpers_available", lambda: True)
@@ -178,6 +178,7 @@ def _route_name(model_config, llm_args) -> str:
     return routing._check_sm107(model_config, llm_args)
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 @pytest.mark.parametrize("stem", sorted(_RECIPE_TARGETS))
 @pytest.mark.parametrize("role", ["ctx", "gen"])
 def test_each_recipe_role_routes_to_its_target(stem, role):
@@ -187,6 +188,7 @@ def test_each_recipe_role_routes_to_its_target(stem, role):
     assert _route_name(_model_config(_mapping(worker)), args) == expected
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 def test_context_servers_of_a_dwdp12_recipe_route_to_tp1():
     """A recipe with 12 context servers (DWDP12): the layout of each is still one rank."""
     worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
@@ -216,6 +218,7 @@ _FC12 = SimpleNamespace(
 )
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 @pytest.mark.parametrize(
     "tp, hidden, intermediate, reason",
     [
@@ -244,12 +247,22 @@ def test_helix8_cutedsl_expert_widths(
 @pytest.mark.parametrize("role", ["ctx", "gen"])
 def test_cutedsl_declines_missing_rubin_helpers(role: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The same recipe uses grouped GEMM on TP1 and fused FC12 on Helix8."""
+    from tensorrt_llm._torch import cute_dsl_utils
+
     worker = _worker(_HELIX8_TP2EP4_RECIPE, role)
-    monkeypatch.setattr(routing, "_rubin_helpers_available", lambda: False)
+    config, args = _model_config(_mapping(worker)), _llm_args(worker)
+    expected = _RECIPE_TARGETS[_HELIX8_TP2EP4_RECIPE][0 if role == "ctx" else 1]
+
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", False)
     with pytest.raises(NoTarget, match="Rubin CuTe DSL helpers"):
-        _route_name(_model_config(_mapping(worker)), _llm_args(worker))
+        _route_name(config, args)
+
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+    assert _route_name(config, args) == expected
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 def test_tp1_declines_partial_rubin_activation_scale_rows() -> None:
     worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
     config = _model_config(_mapping(worker))
@@ -381,6 +394,7 @@ def test_constructor_unsupported_configs_get_no_target(model_fields, llm_fields,
         _route_name(model_config, llm_args)
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 def test_route_returns_the_target_class_only_on_sm107():
     worker = _worker(_HELIX8_EP8_RECIPE, "gen")
     model_config, llm_args = _model_config(_mapping(worker)), _llm_args(worker)
