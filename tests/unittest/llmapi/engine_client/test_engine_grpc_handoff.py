@@ -591,18 +591,42 @@ def test_generation_first_rendezvous_builder_and_template_stamping() -> None:
             h.apply_generation_request_disagg(_req(), bad_pre)
         assert exc_pre.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
 
-    # /server_info synthesis filters mismatched identity/integrity and handles oversized tickets.
+    # /server_info synthesis filters mismatched identity/integrity, DP topology, and oversized tickets.
+    # Broadcast works even when attention_dp_size is unknown (None).
     assert (
-        h.build_generation_first_server_info_params([bcast], expected_instance_id="other-ctx") == {}
+        h.build_generation_first_server_info_params([bcast], attention_dp_size=None)["ctx_dp_rank"]
+        is None
     )
+    # Single-rank host may fall back to rank-0 targeted ticket; multi-rank / unknown / rank-1 return {}.
+    assert (
+        h.build_generation_first_server_info_params([ticket], attention_dp_size=1)["ctx_dp_rank"]
+        == 0
+    )
+    ticket_rank1 = disagg_pb2.RendezvousTicket()
+    ticket_rank1.CopyFrom(ticket)
+    ticket_rank1.attention_dp_rank = 1
+    assert h.build_generation_first_server_info_params([ticket], attention_dp_size=2) == {}
+    assert h.build_generation_first_server_info_params([ticket_rank1], attention_dp_size=1) == {}
+    assert h.build_generation_first_server_info_params([ticket], attention_dp_size=None) == {}
     assert (
         h.build_generation_first_server_info_params(
-            [bcast], require_mac=True, valid_key_ids=frozenset({"k2"})
+            [bcast], attention_dp_size=1, expected_instance_id="other-ctx"
         )
         == {}
     )
-    assert h.build_generation_first_server_info_params([bcast], max_handoff_bytes=8) == {}
-    assert h.build_generation_first_server_info_params([]) == {}
+    assert (
+        h.build_generation_first_server_info_params(
+            [bcast], attention_dp_size=1, require_mac=True, valid_key_ids=frozenset({"k2"})
+        )
+        == {}
+    )
+    assert (
+        h.build_generation_first_server_info_params(
+            [bcast], attention_dp_size=1, max_handoff_bytes=8
+        )
+        == {}
+    )
+    assert h.build_generation_first_server_info_params([], attention_dp_size=1) == {}
 
 
 def test_max_handoff_bytes_and_validate_before_mutate() -> None:

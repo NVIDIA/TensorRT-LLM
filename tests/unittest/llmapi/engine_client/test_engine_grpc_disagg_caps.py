@@ -514,13 +514,31 @@ def test_role_reconnect_and_pd_peer_validation(caplog: pytest.LogCaptureFixture)
     cap_m.validate_reconnect_compatibility(p, re_p, expected_role="context")
     re_d_grow = _caps((_GEN,), keys=("k1", "k2", "k3"))
     cap_m.validate_reconnect_compatibility(_caps((_GEN,), keys=("k1", "k2")), re_d_grow)
+    # Planned key retirement (k1, k2) -> (k2) keeps overlap and succeeds for generation role too.
+    cap_m.validate_reconnect_compatibility(
+        _caps((_GEN,), keys=("k1", "k2")),
+        _caps((_GEN,), keys=("k2",)),
+        expected_role="generation",
+    )
+    # Disjoint key swap (k1) -> (k2) still fails overlap check.
     _startup_err(
         partial(
             cap_m.validate_reconnect_compatibility,
-            _caps((_GEN,), keys=("k1", "k2")),
+            _caps((_GEN,), keys=("k1",)),
             _caps((_GEN,), keys=("k2",)),
+            expected_role="generation",
         )
     )
+    # Role-less aggregated frontends keep pre-PR reconnect tolerance (lower max_seq_len allowed),
+    # while role-less phased frontends drifting to aggregated still fail, and aggregated->disagg
+    # validates disagg integrity metadata.
+    agg_base = _mut(
+        _caps((_AGG,), tb="", keys=()), "disagg.integrity.scheme", _CAP.INTEGRITY_SCHEME_NONE
+    )
+    cap_m.validate_reconnect_compatibility(agg_base, _mut(agg_base, "model.max_seq_len", 64))
+    _startup_err(partial(cap_m.validate_reconnect_compatibility, p, agg_base))
+    bad_disagg = _mut(_caps((_CTX,), keys=("k1",)), "disagg.integrity.key_ids", [])
+    _startup_err(partial(cap_m.validate_reconnect_compatibility, agg_base, bad_disagg))
     cap_m.validate_pd_peer_pair(cap_m.CapabilityCache(p), cap_m.CapabilityCache(d))
     cap_m.validate_pd_peer_pair(p, _mut(d, "tokenizer.files_sha256", b""))
     cap_m.validate_pd_peer_pair(p, _mut(d, "disagg.max_handoff_bytes", 0))
@@ -751,53 +769,8 @@ def test_gen_first_routing_role_prompt_tail_and_subagent_affinity() -> None:
         with pytest.raises(err_m.EngineStartupError):
             cap_m.validate_server_role(c_no_styles, role_name)
 
-    # prompt_tail_omitted_tokens > 0 mutual exclusions (digest, penalties, prompt_logprobs).
-    dc_caps = _caps((_GEN,), max_ho=4096)
-    dc_caps.sampling.repetition_penalty.kind = _CAP.PARAM_DOMAIN_KIND_ANY
-    dc_caps.sampling.presence_penalty.kind = _CAP.PARAM_DOMAIN_KIND_ANY
-    dc_caps.logprobs.prompt.supported = True
-    dc_caps.logprobs.prompt.max_top_k = 5
-    dc_caps.logprobs.rank = True
-    dc_plain = cap_m.CapabilityCache(dc_caps)
-    kv_nodig = pb.disagg_pb2.KvHandoff.FromString(_ho().handoff_bytes)
-    kv_nodig.digest_version = 0
-    ho_nodig = wire_codec.sign_handoff(kv_nodig, key=b"secret", key_id="k1")
-    ok_tail = _req(
-        _GEN,
-        _DP(request_id=101, schedule_style=_CF, handoff=ho_nodig, prompt_tail_omitted_tokens=4),
-    )
-    dc_plain.validate_request(ok_tail)
-
-    # Digest version != 0 rejected for prompt_tail_omitted_tokens > 0.
-    _bad(
-        dc_plain,
-        _req(
-            _GEN,
-            _DP(request_id=101, schedule_style=_CF, handoff=_ho(), prompt_tail_omitted_tokens=4),
-        ),
-        _C.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
-        "disagg.prompt_tail_omitted_tokens",
-    )
-    # Penalties rejected.
-    req_pen = _req(
-        _GEN,
-        _DP(request_id=101, schedule_style=_CF, handoff=ho_nodig, prompt_tail_omitted_tokens=4),
-    )
-    req_pen.sampling.repetition_penalty = 1.2
-    _bad(
-        dc_plain, req_pen, _C.ERROR_CODE_UNSUPPORTED_IN_DISAGG, "disagg.prompt_tail_omitted_tokens"
-    )
-    # prompt_logprobs rejected.
-    req_plp = _req(
-        _GEN,
-        _DP(request_id=101, schedule_style=_CF, handoff=ho_nodig, prompt_tail_omitted_tokens=4),
-    )
-    req_plp.output.prompt_logprobs = 1
-    _bad(
-        dc_plain, req_plp, _C.ERROR_CODE_UNSUPPORTED_IN_DISAGG, "disagg.prompt_tail_omitted_tokens"
-    )
-
-    # Phased sched.subagent_affinity_id: PHASE_CONTEXT_ONLY only + non-empty trimmed conversation_id.
+    # Phased sched.subagent_affinity_id: accepted on both CONTEXT_ONLY and GENERATION_ONLY
+    # (supporting subagent_affinity_scope: both) with non-empty trimmed conversation_id.
     pc_sub_caps = _caps((_CTX,))
     pc_sub_caps.sched.subagent_affinity = True
     pc_sub = cap_m.CapabilityCache(pc_sub_caps)
@@ -826,4 +799,8 @@ def test_gen_first_routing_role_prompt_tail_and_subagent_affinity() -> None:
     r_gen_sub = _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=_ho()))
     r_gen_sub.sched.conversation_id = "conv-1"
     r_gen_sub.sched.subagent_affinity_id = "parent-1"
-    _bad(dc_sub, r_gen_sub, _C.ERROR_CODE_UNSUPPORTED_IN_DISAGG, "sched.subagent_affinity_id")
+    dc_sub.validate_request(r_gen_sub)
+
+    r_gen_no_conv = _req(_GEN, _DP(request_id=101, schedule_style=_CF, handoff=_ho()))
+    r_gen_no_conv.sched.subagent_affinity_id = "parent-1"
+    _bad(dc_sub, r_gen_no_conv, _C.ERROR_CODE_INVALID_ARGUMENT, "sched.conversation_id")

@@ -37,7 +37,6 @@ __all__ = [
     "compute_local_tokenizer_fingerprint",
     "describe_param_domain",
     "param_domain_accepts",
-    "prompt_tail_omission_blocker",
     "validate_disagg_integrity",
     "validate_pd_peer_pair",
     "validate_reconnect_compatibility",
@@ -670,7 +669,7 @@ class CapabilityCache:
                 )
 
         req_msg = cast("pb.request_pb2.Request", req)
-        req_phase, disagg_style, kv_handoff = self._validate_phase_and_disagg(req_msg)
+        req_phase, disagg_style = self._validate_phase_and_disagg(req_msg)
         if req.HasField("lora"):
             raise EngineValidationError(
                 "lora is not supported by this engine",
@@ -853,31 +852,8 @@ class CapabilityCache:
 
         self._validate_scheduling(req_msg, req_phase=req_phase, disagg_style=disagg_style)
         self._validate_kv(req)
-        self._validate_prompt_tail_omission(req_msg, req_phase=req_phase, kv_handoff=kv_handoff)
 
-    def _validate_prompt_tail_omission(
-        self,
-        req: pb.request_pb2.Request,
-        *,
-        req_phase: int,
-        kv_handoff: pb.disagg_pb2.KvHandoff | None,
-    ) -> None:
-        if (
-            req_phase != pb.common_pb2.PHASE_GENERATION_ONLY
-            or not req.HasField("disagg")
-            or req.disagg.prompt_tail_omitted_tokens <= 0
-        ):
-            return
-        if (reason := prompt_tail_omission_blocker(req, kv_handoff)) is not None:
-            _fail_validation(
-                "disagg.prompt_tail_omitted_tokens",
-                reason,
-                pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
-            )
-
-    def _validate_phase_and_disagg(
-        self, req: pb.request_pb2.Request
-    ) -> tuple[int, int, pb.disagg_pb2.KvHandoff | None]:
+    def _validate_phase_and_disagg(self, req: pb.request_pb2.Request) -> tuple[int, int]:
         c = pb.common_pb2
         err_ph, err_da = c.ERROR_CODE_PHASE_NOT_SUPPORTED, c.ERROR_CODE_UNSUPPORTED_IN_DISAGG
         req_phase = int(req.phase)
@@ -893,7 +869,7 @@ class CapabilityCache:
                     else c.ERROR_CODE_UNSUPPORTED
                 )
                 _fail_validation("disagg", "disagg must not be set on aggregated requests", code)
-            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED, None
+            return req_phase, c.SCHEDULE_STYLE_UNSPECIFIED
 
         if req_phase not in self.disagg_phases:
             _fail_validation("phase", f"phase={req_phase} is not supported", err_ph)
@@ -926,12 +902,12 @@ class CapabilityCache:
                 _fail_validation("disagg.schedule_style", "schedule_style required on CONTEXT_ONLY")
             if style == c.SCHEDULE_STYLE_GENERATION_FIRST and not disagg.HasField("request_id"):
                 _fail_validation("disagg.request_id", "request_id required for GENERATION_FIRST")
-            return req_phase, style, None
+            return req_phase, style
 
         if not disagg.HasField("handoff"):
             if not self._caps.disagg.benchmark_gen_only:
                 _fail_validation("disagg.handoff", "handoff required", c.ERROR_CODE_HANDOFF_INVALID)
-            return req_phase, style, None
+            return req_phase, style
         handoff = disagg.handoff
         if not handoff.handoff_bytes:
             _fail_validation("disagg.handoff", "empty handoff_bytes", c.ERROR_CODE_HANDOFF_INVALID)
@@ -1021,7 +997,7 @@ class CapabilityCache:
                     c.ERROR_CODE_HANDOFF_INVALID,
                 )
             self._validate_mac_and_key_id(ticket.mac, ticket.key_id)
-        return req_phase, kv_style, kv
+        return req_phase, kv_style
 
     def _validate_mac_and_key_id(
         self, mac: bytes, key_id: str, *, require_unsigned: bool = False
@@ -1326,13 +1302,6 @@ class CapabilityCache:
                     field="sched.subagent_affinity_id",
                 )
             if req_phase != pb.common_pb2.PHASE_AGGREGATED:
-                if req_phase != pb.common_pb2.PHASE_CONTEXT_ONLY:
-                    _fail_validation(
-                        "sched.subagent_affinity_id",
-                        "sched.subagent_affinity_id is only supported on PHASE_CONTEXT_ONLY "
-                        "in disaggregated mode",
-                        pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
-                    )
                 if not sched.subagent_affinity_id.strip():
                     _fail_validation(
                         "sched.subagent_affinity_id",
@@ -1457,7 +1426,7 @@ def _check_shared_caps(
     b: pb.capabilities_pb2.Capabilities,
     *,
     strict_files_sha256: bool,
-    key_mode: Literal["signing", "overlap", "preserve_all"],
+    key_mode: Literal["signing", "overlap"],
     require_kv_layout: bool = False,
     check_digest_overlap: bool = True,
 ) -> list[str]:
@@ -1503,8 +1472,6 @@ def _check_shared_caps(
     elif a_sch == pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256 and not (a_int_err or b_int_err):
         if key_mode == "signing":
             keys_ok = ak[0] in bk
-        elif key_mode == "preserve_all":
-            keys_ok = set(ak) <= set(bk)
         else:
             keys_ok = bool(set(ak) & set(bk))
         if not keys_ok:
@@ -1566,48 +1533,6 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
         _fail_peer_startup(f"Server role mismatch (role={role_key!r})", err)
 
 
-def prompt_tail_omission_blocker(
-    req: pb.request_pb2.Request,
-    kv_handoff: pb.disagg_pb2.KvHandoff | None,
-) -> str | None:
-    """Return an incompatibility reason when ``prompt_tail_omitted_tokens > 0`` is disallowed."""
-    c = pb.common_pb2
-    if kv_handoff is not None and (
-        kv_handoff.HasField("remote_tail_start")
-        or int(kv_handoff.schedule_style) == c.SCHEDULE_STYLE_GENERATION_FIRST
-        or bool(kv_handoff.request_digest)
-        or int(kv_handoff.digest_version) != 0
-    ):
-        return (
-            "prompt_tail_omitted_tokens is incompatible with remote_tail_start, "
-            "GENERATION_FIRST, or request_digest handoffs"
-        )
-    if req.HasField("sampling"):
-        sp = req.sampling
-        if (
-            (sp.HasField("repetition_penalty") and sp.repetition_penalty != 1.0)
-            or (sp.HasField("presence_penalty") and sp.presence_penalty != 0.0)
-            or (sp.HasField("frequency_penalty") and sp.frequency_penalty != 0.0)
-            or (sp.HasField("no_repeat_ngram_size") and sp.no_repeat_ngram_size > 0)
-            or (sp.HasField("prompt_ignore_length") and sp.prompt_ignore_length > 0)
-        ):
-            return "prompt_tail_omitted_tokens is incompatible with prompt-dependent penalties"
-    if req.HasField("output") and req.output.HasField("prompt_logprobs"):
-        return "prompt_tail_omitted_tokens is incompatible with output.prompt_logprobs"
-    if req.HasField("mm") and req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
-        return "prompt_tail_omitted_tokens is incompatible with multimodal inputs"
-    if (
-        req.encoder_input_tokens
-        or req.logits_processors
-        or (req.HasField("stop") and bool(req.stop.bad_sequences))
-    ):
-        return (
-            "prompt_tail_omitted_tokens is incompatible with encoder inputs, "
-            "logits_processors, or bad_sequences"
-        )
-    return None
-
-
 def validate_disagg_integrity(caps: CapabilityCache | ProtoMessage) -> None:
     """Raise ``EngineStartupError(fatal=True)`` on invalid disagg integrity or digest metadata."""
     _, _, _, _, d = _disagg_view(_unwrap_caps(caps))
@@ -1632,15 +1557,18 @@ def validate_reconnect_compatibility(
         validate_server_role(new, expected_role)
     p_ph, p_tb, p_st, p_max, p_d = _disagg_view(prev)
     n_ph, n_tb, n_st, n_max, n_d = _disagg_view(new)
+    prev_supports_disagg = bool(p_tb and (p_ph & _DISAGG_PHASES))
+    new_supports_disagg = bool(n_tb and (n_ph & _DISAGG_PHASES))
+    if expected_role is None and not prev_supports_disagg:
+        if new_supports_disagg:
+            validate_disagg_integrity(new)
+        return
     is_phased = bool((p_ph | n_ph) - {pb.common_pb2.PHASE_AGGREGATED})
-    key_mode: Literal["overlap", "preserve_all"] = (
-        "preserve_all" if pb.common_pb2.PHASE_GENERATION_ONLY in p_ph else "overlap"
-    )
     err = _check_shared_caps(
         prev,
         new,
         strict_files_sha256=True,
-        key_mode=key_mode,
+        key_mode="overlap",
         require_kv_layout=is_phased,
     )
     if p_ph != n_ph:

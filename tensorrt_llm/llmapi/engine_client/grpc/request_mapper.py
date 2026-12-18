@@ -15,7 +15,7 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
-from .capabilities import CapabilityCache, param_domain_accepts, prompt_tail_omission_blocker
+from .capabilities import CapabilityCache, param_domain_accepts
 from .errors import EngineValidationError
 from .handoff import (
     GenerationRequestHandoff,
@@ -409,7 +409,6 @@ class RequestMapper:
         prompt_adapter_request: object | None = None,
         return_time_breakdown: bool = False,
         return_decoding_stats: bool = False,
-        prompt_tail_tokens: int = 0,
         validate: bool = True,
         max_request_bytes: int = 0,
     ) -> MappedRequest:
@@ -572,7 +571,6 @@ class RequestMapper:
             disagg_request_id, handoff_key = self._fill_disagg(
                 req,
                 disaggregated_params,
-                prompt_tail_tokens=prompt_tail_tokens,
                 explicit_queue_age_us=queue_age_us,
             )
 
@@ -586,22 +584,11 @@ class RequestMapper:
             handoff_key=handoff_key,
         )
 
-    @staticmethod
-    def _can_omit_prompt_tail(req: pb.request_pb2.Request, kv: pb.disagg_pb2.KvHandoff) -> bool:
-        if kv.HasField("expanded_prompt_tokens") and bool(kv.expanded_prompt_tokens.tokens):
-            return False
-        if req.HasField("sampling"):
-            sp = req.sampling
-            if sp.use_beam_search or sp.beam_width > 1 or sp.num_sequences > 1:
-                return False
-        return prompt_tail_omission_blocker(req, kv) is None
-
     def _fill_disagg(
         self,
         req: pb.request_pb2.Request,
         dp: DisaggregatedParams,
         *,
-        prompt_tail_tokens: int,
         explicit_queue_age_us: int | None,
     ) -> tuple[int | None, tuple[str, int] | None]:
         req_type = dp.request_type
@@ -659,15 +646,6 @@ class RequestMapper:
                     req.prompt_tokens[:] = [
                         int(t) for t in gen_handoff.kv_handoff.expanded_prompt_tokens.tokens
                     ]
-                if (
-                    not isinstance(prompt_tail_tokens, bool)
-                    and isinstance(prompt_tail_tokens, int)
-                    and 0 < prompt_tail_tokens < len(req.prompt_tokens)
-                    and self._can_omit_prompt_tail(req, gen_handoff.kv_handoff)
-                ):
-                    omitted = len(req.prompt_tokens) - prompt_tail_tokens
-                    req.prompt_tokens[:] = list(req.prompt_tokens[omitted:])
-                    req.disagg.prompt_tail_omitted_tokens = omitted
         else:
             raise EngineValidationError(
                 f"Unsupported disaggregated_params.request_type: {req_type!r}",
@@ -688,7 +666,11 @@ class RequestMapper:
             is_gen_first_gen = int(req.phase) == int(pb.common_pb2.PHASE_GENERATION_ONLY) and int(
                 req.disagg.schedule_style
             ) == int(pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
-            if self._caps.supports_queue_age and not is_gen_first_gen:
+            if (
+                self._caps.supports_queue_age
+                and self._caps.supports_disagg_queue_age
+                and not is_gen_first_gen
+            ):
                 age_us = max(0, min(_UINT64_MAX, int(round(float(raw_elapsed) * 1_000_000))))
                 req.queue_age_us = age_us
 
