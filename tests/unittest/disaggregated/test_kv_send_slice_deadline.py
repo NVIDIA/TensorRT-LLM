@@ -227,6 +227,7 @@ def test_held_slices_wait_for_an_unsent_in_doubt_report():
     assert dispatched == [queued] and sender._parked_blocked[0] == {}
 
 
+@pytest.mark.timeout(60)
 def test_the_worker_settles_its_parked_slices_before_it_stops(monkeypatch):
     monkeypatch.setattr(transfer.torch.cuda, "set_device", Mock())
     monkeypatch.setattr(transfer, "CUASSERT", Mock())
