@@ -532,11 +532,42 @@ mistralai/Mistral-Small-3.1-24B-Instruct-2503:
   - quant_algo: FP8
     kv_cache_quant_algo: FP8
     accuracy: 89.23
+openai/gpt-oss-120b:
+  - accuracy: 90.3
 openai/gpt-oss-20b:
   - accuracy: 85.823
 GPT-OSS/120B-MXFP4:
   - accuracy: 90.3
+  - spec_dec_algo: Eagle
+    accuracy: 90.3
+  - spec_dec_algo: Eagle3
+    accuracy: 90.3
   - quant_algo: W4A8_MXFP4_MXFP8
+    accuracy: 90.3
+  - quant_algo: W4A8_MXFP4_MXFP8
+    spec_dec_algo: Eagle
+    accuracy: 90.3
+  - quant_algo: W4A8_MXFP4_MXFP8
+    spec_dec_algo: Eagle3
+    accuracy: 90.3
+  - quant_algo: W4A8_MXFP4_MXFP8
+    kv_cache_quant_algo: FP8
+    accuracy: 90.3
+  - quant_algo: W4A8_MXFP4_FP8
+    accuracy: 90.3
+  - quant_algo: W4A8_MXFP4_FP8
+    kv_cache_quant_algo: FP8
+    accuracy: 90.3
+  - quant_algo: W4A16_MXFP4
+    accuracy: 90.3
+  - quant_algo: W4A16_MXFP4
+    spec_dec_algo: Eagle
+    accuracy: 90.3
+  - quant_algo: W4A16_MXFP4
+    spec_dec_algo: Eagle3
+    accuracy: 90.3
+  - quant_algo: W4A16_MXFP4
+    kv_cache_quant_algo: FP8
     accuracy: 90.3
 GPT-OSS/20B-MXFP4:
   - accuracy: 85.0
