@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import math
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional, Tuple
@@ -333,6 +334,17 @@ class Attention(nn.Module):
             "CUTEDSL",
         ):
             sparse_params = sparse_config.to_sparse_params()
+            if is_cross_attention_layer:
+                # SOL routes one self-attending sequence. The backend sees only
+                # shapes, and a cross-attention call whose context is as long as
+                # the query looks like self-attention to it, so the module, which
+                # knows the layer kind, keeps this layer dense. The params are
+                # this module's own copy; other layers with the same index are
+                # unaffected.
+                sparse_params = dataclasses.replace(
+                    sparse_params,
+                    dense_layers=sparse_params.dense_layers | {self.layer_idx},
+                )
         self.sparse_params = sparse_params
 
         if enable_sequence_parallel and is_separate_qkv_cross_attention and vgm is not None:

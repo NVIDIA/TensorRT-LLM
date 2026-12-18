@@ -1092,6 +1092,55 @@ def test_sol_attention_module_dispatches_by_attention_role(
 
 
 @_CPU_ONLY
+@pytest.mark.parametrize(
+    ("qkv_mode", "is_self_attention", "stays_sparse"),
+    (
+        (QKVMode.FUSE_QKV, False, True),
+        (QKVMode.SEPARATE_QKV, True, True),
+        (QKVMode.SEPARATE_QKV, False, False),
+        (QKVMode.FUSE_KV, False, False),
+    ),
+    ids=("fused_self", "separate_self", "separate_cross", "fuse_kv_cross"),
+)
+def test_cutedsl_sol_module_keeps_cross_attention_layers_dense(
+    monkeypatch, qkv_mode, is_self_attention: bool, stays_sparse: bool
+) -> None:
+    """A cross-attention layer must not reach the sparse kernel, whatever its lengths.
+
+    The backend tells cross- from self-attention only by unequal Q/K lengths, so
+    a cross-attention call whose context is as long as the query would be routed
+    sparse. The module knows the layer kind and lists the layer as dense in its
+    own params; self-attention layers keep the configured schedule.
+    """
+
+    captured = {}
+
+    def _create_attention(*, backend, **kwargs):
+        captured.update(backend=backend, **kwargs)
+        return SimpleNamespace(preferred_layout=None)
+
+    monkeypatch.setattr(attention_module, "create_attention", _create_attention)
+
+    attention = Attention(
+        hidden_size=256,
+        num_attention_heads=2,
+        head_dim=128,
+        qkv_mode=qkv_mode,
+        qk_norm=False,
+        config=_sol_model_config(backend="CUTEDSL"),
+        layer_idx=1,
+        separate_qkv_is_self_attention=is_self_attention,
+    )
+
+    assert attention.attn_backend == "CUTEDSL"
+    assert captured["sparse_params"] is attention.sparse_params
+    # The configured dense layers are kept either way; only layer 1's role differs.
+    assert {0, 2, 3} <= attention.sparse_params.dense_layers
+    assert (1 in attention.sparse_params.dense_layers) is not stays_sparse
+    assert attention.sparse_params.tau == 0.75
+
+
+@_CPU_ONLY
 @_BACKENDS
 def test_sol_attention_rejects_context_parallelism(backend: str) -> None:
     """SOL needs the full sequence per rank, so Ring/Attention2D fail at construction."""
