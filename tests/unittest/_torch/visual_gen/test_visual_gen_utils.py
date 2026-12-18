@@ -748,6 +748,51 @@ class TestInlineArrayDecoding:
         assert params.extra_params["images"] == {"exterior": "frame.png"}
 
 
+class TestLoggableParams:
+    """The request log line names the shape of an array-typed extra param, not its values.
+
+    An action policy's camera frames and robot state are data the client sent: written
+    whole, they would put the robot's observations in the server's INFO log.
+    """
+
+    SPECS = {
+        "images": _StubExtraParamSpec(type="dict[str, numpy.ndarray | list]"),
+        "state": _StubExtraParamSpec(type="numpy.ndarray | list"),
+        "layers": _StubExtraParamSpec(type="list"),
+    }
+
+    def test_arrays_and_their_dicts_are_written_as_dtype_and_shape(self):
+        frames = np.zeros((1, 4, 6, 3), dtype=np.uint8)
+        state = np.array([[0.123456, 0.5, 0.25, 1.0, 0.0, 0.0, 0.0, 0.75]])
+        params = VisualGenParams(
+            seed=3,
+            extra_params={"images": {"exterior": frames}, "state": state, "layers": [1, 2]},
+        )
+        logged = visual_gen_utils.loggable_params(params, self.SPECS)
+        assert logged.extra_params == {
+            "images": {"exterior": "<uint8 array (1, 4, 6, 3)>"},
+            "state": "<float64 array (1, 8)>",
+            "layers": [1, 2],
+        }
+        assert logged.seed == 3
+        assert "0.123456" not in str(logged)
+        # The request itself keeps its arrays.
+        assert params.extra_params["state"] is state
+        assert params.extra_params["images"]["exterior"] is frames
+
+    def test_a_list_that_stayed_a_list_is_written_as_its_length(self):
+        params = VisualGenParams(extra_params={"state": [[1, 2], [3]]})
+        logged = visual_gen_utils.loggable_params(params, self.SPECS)
+        assert logged.extra_params == {"state": "<list of 2 items>"}
+
+    def test_params_without_arrays_are_logged_as_they_are(self):
+        params = VisualGenParams(extra_params={"layers": [1, 2]})
+        assert visual_gen_utils.loggable_params(params, self.SPECS) is params
+        assert visual_gen_utils.loggable_params(params, None) is params
+        bare = VisualGenParams()
+        assert visual_gen_utils.loggable_params(bare, self.SPECS) is bare
+
+
 class TestPrepareReferenceSlots:
     """The engine choke point: every declared form resolves to raw bytes."""
 

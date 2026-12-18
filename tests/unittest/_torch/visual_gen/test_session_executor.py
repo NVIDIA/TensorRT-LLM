@@ -1458,6 +1458,52 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
     assert asyncio.run(receive()) is supported
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["client", "streaming-client"])
+def test_the_receive_loop_answers_a_lost_output_and_goes_on(streaming):
+    """A response whose tensors cannot be rebuilt is stored as its request's answer.
+
+    The receive loop answers it as :data:`OUTPUT_LOST` and stores the next response as is,
+    so neither request waits forever.
+    """
+    from tensorrt_llm._torch.visual_gen.executor import OUTPUT_LOST, DiffusionRemoteClient
+    from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+
+    class _Unreceivable(PipelineOutput):
+        def to_tensor(self) -> None:
+            raise MemoryError("cannot allocate the clone")
+
+    lost = DiffusionResponse(request_id=7, output=_Unreceivable())
+    received = DiffusionResponse(request_id=8, output=PipelineOutput())
+
+    async def receive():
+        if streaming:
+            client = _make_client()
+        else:
+            client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+        client._event_loop = asyncio.get_running_loop()
+        stored = []
+        both = asyncio.Event()
+
+        async def store(response):
+            stored.append(response)
+            if len(stored) == 2:
+                both.set()
+
+        client._store_response = store
+        waiting = [received, lost]  # popped from the end: the lost output arrives first
+        client.responses_ipc = SimpleNamespace(
+            poll=lambda timeout: bool(waiting), get=lambda: waiting.pop()
+        )
+        client._process_responses(max_responses=2)
+        await asyncio.wait_for(both.wait(), timeout=10)
+        return stored
+
+    first, second = asyncio.run(receive())
+    assert (first.request_id, first.output, first.error_type) == (7, None, OUTPUT_LOST)
+    assert first.error_msg == "the workers' output could not be received: cannot allocate the clone"
+    assert second is received
+
+
 class RecordingEvent:
     def __init__(self):
         self.streams = []
