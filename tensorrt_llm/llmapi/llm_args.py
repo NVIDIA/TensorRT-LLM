@@ -7695,10 +7695,11 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "Extra KV cache tokens preallocated on disaggregated generation "
         "admission (default 0 disables preallocation). Consumed as credit "
         "across early decode steps, returning speculative rewind tokens to "
-        "credit instead of shrinking preallocated blocks, and falls back to "
-        "the base target under tight GPU memory. Only used by KV cache "
-        "manager v2 (non-draft, without block reuse, pipeline parallelism, "
-        "helix CP, sparse KV offload, history-managing KV compression, or a "
+        "credit instead of shrinking preallocated blocks; falls back to the "
+        "base target and reclaims unused preallocated blocks on demand under "
+        "tight GPU memory. Only used by KV cache manager v2 (non-draft, "
+        "without block reuse, pipeline parallelism, helix CP, sparse KV "
+        "offload, SWA scratch reuse, history-managing KV compression, or a "
         "custom gen-init admission gate); ignored with a warning on "
         "unsupported generation worker configurations.")
 

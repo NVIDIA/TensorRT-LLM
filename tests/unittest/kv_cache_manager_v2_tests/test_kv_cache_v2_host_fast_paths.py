@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import sys
 import types
-from typing import Optional
+from typing import Any, Optional
 
 import pytest
 import torch
@@ -704,11 +704,14 @@ def test_disagg_prealloc_gated_off_for_pp_keeps_stages_aligned(
     assert stage1.kv_cache_map[2].history_length == 62
 
     # Sanity check: with PP=1 on the same 32-page full-attention pool, preallocation=64 takes
-    # 31 pages for A (928 + 63 = 991) and leaves only 1 page, confirming why PP must gate it off.
+    # 31 pages for A (928 + 63 = 991), and admitting B reclaims A's two optional pages on demand.
     single_stage, single_pool = _make_stage(0, 1, window=None, total_pages=32)
     assert single_stage.prepare_disagg_gen_init(req_a)
     assert single_pool["used"] == 31 and single_stage._disagg_prealloc_credit[1] == 63
-    assert not single_stage.prepare_disagg_gen_init(req_b)
+    assert single_stage.prepare_disagg_gen_init(req_b)
+    assert single_pool["used"] == 31 and 1 not in single_stage._disagg_prealloc_credit
+    assert single_stage.kv_cache_map[1].capacity == 928
+    assert single_stage.kv_cache_map[2].capacity == 62
 
 
 @pytest.mark.cpu_only
@@ -912,6 +915,402 @@ def test_disagg_prealloc_bounds_credit_by_remaining_gen_writes_for_tight_fill(
     assert mgr.kv_cache_map[1].capacity == 160 and mgr.kv_cache_map[1].num_blocks == 5
     assert mgr.kv_cache_map[2].capacity == 180 and mgr.kv_cache_map[2].num_blocks == 6
     assert pool["used"] == 11
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("prealloc_tokens", [0, 256])
+@pytest.mark.parametrize("defer_decode_resize", [False, True])
+def test_disagg_prealloc_async_receive_gpu_only_resume_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+    prealloc_tokens: int,
+    defer_decode_resize: bool,
+) -> None:
+    """Optional GEN preallocation must not strand a resident decode above the 0.95 resume limit."""
+    from collections import deque
+
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+    )
+    tpb = 64
+    total_pages = 128
+    max_util_for_resume = 0.95
+    pool = {"used": 0}
+
+    class _GpuOnlyPoolCache(_FakeKvCache):
+        def __init__(self, capacity: int = 0, history_length: int = 0, *, is_active: bool = True):
+            super().__init__(capacity=capacity, history_length=history_length, tokens_per_block=tpb)
+            self.is_active = is_active
+            self.suspended = not is_active
+            self._pages = self.num_blocks
+            pool["used"] += self._pages
+
+        def resize(
+            self, capacity: Optional[int] = None, history_length: Optional[int] = None
+        ) -> bool:
+            new_cap = self.capacity if capacity is None else capacity
+            new_pages = (new_cap + tpb - 1) // tpb if new_cap > 0 else 0
+            if pool["used"] + (new_pages - self._pages) > total_pages:
+                return False
+            ok = super().resize(capacity, history_length)
+            if ok:
+                pool["used"] += new_pages - self._pages
+                self._pages = new_pages
+            return ok
+
+        def resume(self, _stream: int) -> bool:
+            # GPU-only HELD pages stay allocated on suspend, so utilization counts all held pages.
+            if pool["used"] / total_pages > max_util_for_resume:
+                return False
+            return super().resume(_stream)
+
+        def close(self) -> None:
+            pool["used"] -= self._pages
+            self._pages = 0
+            self.capacity = 0
+            self.is_active = False
+
+    class _SchedReq:
+        def __init__(
+            self, req_id: int, prompt_len: int, max_new_tokens: int, state: LlmRequestState
+        ):
+            self.request_id = req_id
+            self.py_request_id = req_id
+            self.prompt_len = prompt_len
+            self.max_new_tokens = max_new_tokens
+            self.max_beam_num_tokens = prompt_len + 1
+            self.py_beam_width = 1
+            self.py_draft_tokens: list[int] = []
+            self.num_draft_tokens = 0
+            self.has_draft_tokens = False
+            self.py_num_accepted_draft_tokens = 0
+            self.py_num_accepted_draft_tokens_indices: list[int] = []
+            self.py_rewind_len = 0
+            self.lora_task_id = None
+            self.is_dummy = False
+            self.is_dummy_request = False
+            self.is_generation_only_request = True
+            self.is_context_only_request = False
+            self.is_first_context_chunk = True
+            self.context_current_position = 0
+            self.context_remaining_length = prompt_len
+            self.prepopulated_prompt_len = 0
+            self.py_csa2_remote_tail_mode = None
+            self.py_csa2_remote_tail_start = None
+            self.py_encoder_output_ready_event = None
+            self.py_multimodal_data = None
+            self.py_ctx_pre_resize_cap = None
+            self.py_batch_idx = None
+            self.py_is_gen_only_first_token = False
+            self.is_disagg_generation_transmission_complete = False
+            self.set_state(state)
+
+        def set_state(self, state: LlmRequestState) -> None:
+            self.state = state
+            self.state_value = state.value
+            self.is_context_init_state = state == LlmRequestState.CONTEXT_INIT
+            self.is_generation_in_progress_state = state == LlmRequestState.GENERATION_IN_PROGRESS
+            self.is_generation_to_complete_state = state == LlmRequestState.GENERATION_TO_COMPLETE
+            self.is_disagg_generation_init_state = state == LlmRequestState.DISAGG_GENERATION_INIT
+            self.is_finished = state == LlmRequestState.GENERATION_COMPLETE
+
+        def get_beam_width_by_iter(self, _iter: int = 0) -> int:
+            return 1
+
+        def get_num_tokens(self, _beam: int = 0) -> int:
+            return self.max_beam_num_tokens
+
+    mgr = _make_stub_manager(
+        tpb=tpb,
+        max_seq_len=8192,
+        windows=[None],
+        defer_decode_resize=defer_decode_resize,
+        disagg_gen_prealloc_tokens=prealloc_tokens,
+    )
+    mgr.__dict__.update(
+        enable_joint_kv_cache_reuse=False,
+        has_remote_cache_level=False,
+        can_share_inflight_prefix=False,
+        reserves_completion=False,
+        _reserves_completion=False,
+        _reserves_disagg_completion=False,
+        inforward_snapshot_rows=0,
+        _can_evict=False,
+        _only_remote_below_gpu=False,
+        _deferred_closes=deque(),
+        _pending_preemption={},
+        _pending_alignment_forfeits=set(),
+        _on_allocation_stream=set(),
+        num_locality_domains=1,
+    )
+
+    def _prepare(req: _SchedReq) -> int:
+        if req.py_request_id not in mgr.kv_cache_map:
+            cache = _GpuOnlyPoolCache(capacity=0, history_length=0, is_active=False)
+            if not mgr._resume_and_restore(req.py_request_id, cache):
+                cache.close()
+                return 0
+            mgr.kv_cache_map[req.py_request_id] = cache
+        return 0
+
+    def _free(req: _SchedReq, pin_on_release: bool = False) -> None:
+        del pin_on_release
+        mgr._clear_deferred_tracking(req.py_request_id)
+        cache = mgr.kv_cache_map.pop(req.py_request_id, None)
+        if cache is not None:
+            cache.close()
+
+    mgr.prepare_context_cache = _prepare
+    mgr.free_resources = _free
+
+    sched = KVCacheV2Scheduler(
+        max_batch_size=8,
+        max_num_tokens=8192,
+        kv_cache_manager=mgr,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        enable_prefix_aware_scheduling=False,
+        enable_recompute_pause=False,
+    )
+
+    # A (3712 prompt, 386 max new) reaches 4096 KV positions on the pass admitting B (3840, 257).
+    req_a = _SchedReq(
+        1, prompt_len=3712, max_new_tokens=386, state=LlmRequestState.GENERATION_IN_PROGRESS
+    )
+    req_a.max_beam_num_tokens = 4096
+    req_a.is_first_context_chunk = False
+    mgr.kv_cache_map[1] = _GpuOnlyPoolCache(capacity=4095, history_length=4095)
+
+    req_b = _SchedReq(
+        2, prompt_len=3840, max_new_tokens=257, state=LlmRequestState.DISAGG_GENERATION_INIT
+    )
+    active: list[_SchedReq] = [req_a, req_b]
+    b_recv_passes_left: Optional[int] = None
+    completed: list[int] = []
+    failed: list[int] = []
+
+    for _ in range(1500):
+        if not active:
+            break
+        if b_recv_passes_left is not None:
+            if b_recv_passes_left == 0:
+                req_b.set_state(LlmRequestState.GENERATION_IN_PROGRESS)
+                req_b.is_first_context_chunk = False
+                req_b.is_disagg_generation_transmission_complete = True
+                b_recv_passes_left = None
+            else:
+                b_recv_passes_left -= 1
+
+        out = sched.schedule_request(active, set())
+        if out.failed_requests:
+            failed.extend(r.py_request_id for r in out.failed_requests)
+            break
+
+        for r in out.fitting_disagg_gen_init_requests:
+            r.set_state(LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS)
+            if r is req_b:
+                # Keep B receiving for one extra scheduling pass after admission.
+                b_recv_passes_left = 1
+
+        if out.generation_requests:
+            batch = ScheduledRequests()
+            batch.generation_requests = list(out.generation_requests)
+            for r in batch.generation_requests:
+                r.max_beam_num_tokens += 1
+                if r.max_beam_num_tokens >= r.prompt_len + r.max_new_tokens:
+                    r.set_state(LlmRequestState.GENERATION_COMPLETE)
+            mgr.update_resources(batch)
+            for r in batch.generation_requests:
+                if r.is_finished:
+                    mgr.free_resources(r)
+                    active.remove(r)
+                    completed.append(r.py_request_id)
+
+    assert failed == []
+    assert completed == [1, 2]
+    assert pool["used"] == 0
+    assert sched._stalled_schedules == 0
+
+
+@pytest.mark.cpu_only
+def test_disagg_prealloc_reclaims_across_multi_receiver_lazy_floor_and_resume_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On-demand reclaim covers multi-receiver credit, lazy floors, and 0.95 resume checks."""
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+    )
+    tpb = 64
+    total_pages = 128
+    max_util_for_resume = 0.95
+
+    def _make_pool_mgr(
+        *, defer_decode_resize: bool
+    ) -> tuple[KVCacheManagerV2, dict[str, int], Any]:
+        pool = {"used": 0}
+
+        class _PoolCache(_FakeKvCache):
+            def __init__(
+                self, capacity: int = 0, history_length: int = 0, *, is_active: bool = True
+            ):
+                super().__init__(
+                    capacity=capacity, history_length=history_length, tokens_per_block=tpb
+                )
+                self.is_active = is_active
+                self.suspended = not is_active
+                self._pages = self.num_blocks
+                pool["used"] += self._pages
+
+            def resize(
+                self, capacity: Optional[int] = None, history_length: Optional[int] = None
+            ) -> bool:
+                new_cap = self.capacity if capacity is None else capacity
+                new_pages = (new_cap + tpb - 1) // tpb if new_cap > 0 else 0
+                if pool["used"] + (new_pages - self._pages) > total_pages:
+                    return False
+                ok = super().resize(capacity, history_length)
+                if ok:
+                    pool["used"] += new_pages - self._pages
+                    self._pages = new_pages
+                return ok
+
+            def resume(self, _stream: int) -> bool:
+                if pool["used"] / total_pages > max_util_for_resume:
+                    return False
+                return super().resume(_stream)
+
+        mgr = _make_stub_manager(
+            tpb=tpb,
+            max_seq_len=8192,
+            windows=[None],
+            defer_decode_resize=defer_decode_resize,
+            disagg_gen_prealloc_tokens=256,
+        )
+        mgr.__dict__.update(_on_allocation_stream=set(), num_locality_domains=1)
+
+        def _prepare(req: types.SimpleNamespace) -> int:
+            if req.py_request_id not in mgr.kv_cache_map:
+                cache = _PoolCache(capacity=0, history_length=0, is_active=False)
+                if mgr._resume_and_restore(req.py_request_id, cache):
+                    mgr.kv_cache_map[req.py_request_id] = cache
+            return 0
+
+        mgr.prepare_context_cache = _prepare
+        return mgr, pool, _PoolCache
+
+    # 1) Multi-receiver reclaim (newest first): A needs 6 pages across B2 then B1.
+    mgr1, pool1, cache1 = _make_pool_mgr(defer_decode_resize=False)
+    mgr1.kv_cache_map[1] = cache1(capacity=60 * tpb, history_length=60 * tpb)
+    req_b1 = _make_req(2, prompt_len=26 * tpb, num_tokens=26 * tpb, max_new_tokens=300)
+    req_b2 = _make_req(3, prompt_len=34 * tpb, num_tokens=34 * tpb, max_new_tokens=300)
+    assert mgr1.prepare_disagg_gen_init(req_b1)
+    assert mgr1.prepare_disagg_gen_init(req_b2)
+    assert pool1["used"] == 128
+    assert mgr1._resize_with_prealloc_reclaim(1, mgr1.kv_cache_map[1], 66 * tpb)
+    assert pool1["used"] == 126
+    assert mgr1.kv_cache_map[2].capacity == 26 * tpb and 2 not in mgr1._disagg_prealloc_credit
+    assert mgr1.kv_cache_map[3].capacity == 34 * tpb and 3 not in mgr1._disagg_prealloc_credit
+
+    # 2) Post-receive lazy decode (_prealloc_floor_cpp) reclaim without suspending B.
+    mgr2, pool2, cache2 = _make_pool_mgr(defer_decode_resize=True)
+    mgr2.kv_cache_map[1] = cache2(capacity=64 * tpb, history_length=64 * tpb)
+    req_a2 = _make_req(1, prompt_len=64 * tpb, num_tokens=64 * tpb, max_new_tokens=512)
+    req_b = _make_req(2, prompt_len=60 * tpb, num_tokens=60 * tpb, max_new_tokens=300)
+    assert mgr2.prepare_disagg_gen_init(req_b)
+    assert pool2["used"] == 128
+    # B enters lazy decode (logical 3841 -> 61 pages needed, floor holds 64 pages = 3 spare pages).
+    assert mgr2.try_allocate_generation(req_b)
+    assert mgr2._prealloc_floor_cpp[2] == 64 * tpb and mgr2._cpp_cap[2] == 64 * tpb
+    # A grows by 1 token (needs page 65): reclaims B's 3 unused tail pages without suspending B.
+    assert mgr2.try_allocate_generation(req_a2)
+    assert mgr2.kv_cache_map[1].num_blocks == 65
+    assert mgr2.kv_cache_map[2].is_active and mgr2.kv_cache_map[2].num_blocks == 61
+    assert mgr2._cpp_cap[2] == 61 * tpb and 2 not in mgr2._prealloc_floor_cpp
+    assert pool2["used"] == 126
+
+    # 3) resume_request above 0.95 reclaims unused optional prealloc to bring utilization <= 0.95.
+    mgr3, pool3, cache3 = _make_pool_mgr(defer_decode_resize=False)
+    mgr3.kv_cache_map[1] = cache3(capacity=60 * tpb, history_length=60 * tpb)
+    req_b3 = _make_req(2, prompt_len=58 * tpb, num_tokens=58 * tpb, max_new_tokens=300)
+    assert mgr3.prepare_disagg_gen_init(req_b3)
+    assert pool3["used"] == 122  # 95.3125% > 0.95
+    req_c3 = _make_req(3, prompt_len=tpb, num_tokens=tpb, max_new_tokens=64)
+    mgr3.kv_cache_map[3] = cache3(capacity=0, history_length=0, is_active=False)
+    assert mgr3.resume_request(req_c3)
+    assert mgr3.kv_cache_map[3].is_active
+    assert mgr3.kv_cache_map[2].capacity == 58 * tpb and 2 not in mgr3._disagg_prealloc_credit
+    assert pool3["used"] == 118  # 92.1875% <= 0.95
+
+    # 4) Cancelled disagg receives reclaim unused prealloc while respecting GNE TP lock-step.
+    mgr4, pool4, _ = _make_pool_mgr(defer_decode_resize=False)
+    mgr4.__dict__.update(_disagg_completion_limits={}, _completion_limits={})
+    req_b4 = _make_req(2, prompt_len=60 * tpb, num_tokens=60 * tpb, max_new_tokens=300)
+    assert mgr4.prepare_disagg_gen_init(req_b4)
+    mgr4._disagg_completion_limits[2] = 65
+    assert pool4["used"] == 64
+    mgr4.release_disagg_completion_reservation(req_b4)
+    assert 2 not in mgr4._disagg_completion_limits and 2 not in mgr4._disagg_prealloc_credit
+    assert mgr4.kv_cache_map[2].capacity == 60 * tpb and pool4["used"] == 60
+
+    mgr4_gne, pool4_gne, _ = _make_pool_mgr(defer_decode_resize=False)
+    mgr4_gne.__dict__.update(_disagg_completion_limits={}, _completion_limits={2: 65})
+    req_b4_gne = _make_req(2, prompt_len=60 * tpb, num_tokens=60 * tpb, max_new_tokens=300)
+    assert mgr4_gne.prepare_disagg_gen_init(req_b4_gne)
+    mgr4_gne._reserves_completion = True
+    assert pool4_gne["used"] == 64
+    # Before TP-agreed cancellation, release_disagg_completion_reservation must not shrink GNE pages.
+    mgr4_gne.release_disagg_completion_reservation(req_b4_gne)
+    assert mgr4_gne.kv_cache_map[2].capacity == 64 * tpb and pool4_gne["used"] == 64
+    # Once TP agrees on cancellation, release_cancelled_completion_bound drops bound and prealloc.
+    mgr4_gne.release_cancelled_completion_bound(req_b4_gne)
+    assert 2 not in mgr4_gne._completion_limits and 2 not in mgr4_gne._disagg_prealloc_credit
+    assert mgr4_gne.kv_cache_map[2].capacity == 60 * tpb and pool4_gne["used"] == 60
+
+    # 5) Pending deferred closes are flushed before stripping live requests' preallocated blocks.
+    from collections import deque
+
+    mgr5, pool5, cache5 = _make_pool_mgr(defer_decode_resize=False)
+    dead_cache = cache5(capacity=10 * tpb, history_length=10 * tpb)
+
+    def _close_dead() -> None:
+        pool5["used"] -= dead_cache._pages
+        dead_cache._pages = 0
+        dead_cache.is_active = False
+
+    dead_cache.close = _close_dead
+    mgr5.__dict__.update(
+        _deferred_closes=deque([(99, dead_cache)]),
+        impl=types.SimpleNamespace(clear_stats_excluded=lambda _rid: None),
+    )
+    mgr5.kv_cache_map[1] = cache5(capacity=54 * tpb, history_length=54 * tpb)
+    req_b5 = _make_req(2, prompt_len=60 * tpb, num_tokens=60 * tpb, max_new_tokens=300)
+    assert mgr5.prepare_disagg_gen_init(req_b5)
+    assert pool5["used"] == 128
+    assert mgr5._resize_with_prealloc_reclaim(1, mgr5.kv_cache_map[1], 56 * tpb)
+    assert not mgr5._deferred_closes and not dead_cache.is_active
+    assert mgr5.kv_cache_map[2].capacity == 64 * tpb and 2 in mgr5._disagg_prealloc_credit
+    assert pool5["used"] == 120
+
+    # 6) _flush_deferred_state clamps partial prealloc shrink to min_cap and notifies _after_shrink;
+    # subclasses overriding _prepare_disagg_gen_init_cache are gated off from preallocation.
+    mgr6, pool6, cache6 = _make_pool_mgr(defer_decode_resize=False)
+    shrunk_ids: list[int] = []
+    mgr6._after_shrink = lambda rid, _kv: shrunk_ids.append(rid)
+    kv6 = cache6(capacity=64 * tpb, history_length=62 * tpb)
+    mgr6.kv_cache_map[6] = kv6
+    mgr6._disagg_prealloc_credit[6] = 4 * tpb
+    mgr6._flush_deferred_state(6, kv6)
+    assert kv6.capacity == 62 * tpb and pool6["used"] == 62 and shrunk_ids == [6]
+
+    class _CustomPrepareCacheSubManager(KVCacheManagerV2):
+        def _prepare_disagg_gen_init_cache(self, req):
+            return super()._prepare_disagg_gen_init_cache(req)
+
+    sub_mgr = _make_stub_manager(tpb=tpb, max_seq_len=1024, disagg_gen_prealloc_tokens=256)
+    sub_mgr.__class__ = _CustomPrepareCacheSubManager
+    assert sub_mgr._disagg_prealloc_ineligible_reason() is not None
 
 
 @pytest.mark.cpu_only
@@ -1735,3 +2134,139 @@ def test_gpu_csa2_defer_decode_resize_and_scratch_guard() -> None:
     lazy_masks, lazy_hist = run_trace(lazy=True)
     assert lazy_hist == ref_hist == 399
     assert lazy_masks == ref_masks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gpu_disagg_prealloc_reclaim_prevents_resume_threshold_stall() -> None:
+    """Real GPU-only KVCacheManagerV2 reclaims optional disagg prealloc for growth and 0.95 resume."""
+    import math
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import SamplingConfig
+
+    tpb = 64
+    mgr = KVCacheManagerV2(
+        KvCacheConfig(
+            max_tokens=128 * tpb,
+            host_cache_size=0,
+            enable_block_reuse=False,
+            max_util_for_resume=0.95,
+            disagg_gen_prealloc_tokens=256,
+        ),
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=64,
+        tokens_per_block=tpb,
+        max_seq_len=16384,
+        max_batch_size=8,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        dtype=DataType.HALF,
+        vocab_size=1024,
+    )
+
+    def _real_gen_init_req(rid: int, prompt: int, output: int) -> LlmRequest:
+        req = LlmRequest(
+            request_id=rid,
+            max_new_tokens=output,
+            input_tokens=[rid] * prompt,
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        req.state = LlmRequestState.DISAGG_GENERATION_INIT
+        return req
+
+    reqs: list[LlmRequest] = []
+    fillers = []
+    try:
+        total_pages = mgr.impl.get_storage_statistics(CacheLevel(0))[0].total
+        assert total_pages >= 128
+
+        # 1) Exact tight GPU-only pool: filler + A (64 pages) + B (60 prompt + 4 optional) = total_pages.
+        pad_pages = total_pages - 128
+        if pad_pages > 0:
+            kv_fill = mgr.impl.create_kv_cache(id=99)
+            fillers.append(kv_fill)
+            kv_fill.stop_committing()
+            assert kv_fill.resume(mgr._stream.cuda_stream) and kv_fill.resize(
+                pad_pages * tpb, pad_pages * tpb
+            )
+
+        req_a = _real_gen_init_req(1, prompt=3712, output=386)
+        req_b = _real_gen_init_req(2, prompt=3840, output=257)
+        reqs.extend([req_a, req_b])
+
+        kv_a = mgr.impl.create_kv_cache(id=1)
+        mgr.kv_cache_map[1] = kv_a
+        mgr.index_mapper.add_new_sequence(1)
+        kv_a.stop_committing()
+        assert kv_a.resume(mgr._stream.cuda_stream) and kv_a.resize(4096, 4096)
+
+        assert mgr.prepare_disagg_gen_init(req_b)
+        kv_b = mgr.kv_cache_map[2]
+        assert kv_b.capacity == 4096 and kv_b.history_length == 3840
+        assert mgr._disagg_prealloc_credit[2] == 256
+        assert mgr.impl.get_storage_statistics(CacheLevel(0))[0].free == 0
+        b_prompt_pages = [int(idx) for idx in kv_b.get_base_page_indices(0)[:60]]
+
+        # A needs page 65 while B is still receiving: reclaims B's 4 optional tail pages in place
+        # without moving or releasing any of B's 60 prompt receive pages.
+        req_a.state = LlmRequestState.GENERATION_IN_PROGRESS
+        assert mgr.try_allocate_generation(req_a)
+        assert kv_a.is_active and kv_a.num_blocks == 65
+        assert kv_b.is_active and kv_b.capacity == 3840 and kv_b.history_length == 3840
+        assert 2 not in mgr._disagg_prealloc_credit
+        assert [int(idx) for idx in kv_b.get_base_page_indices(0)[:60]] == b_prompt_pages
+        assert mgr.impl.get_storage_statistics(CacheLevel(0))[0].free == 3
+
+        # 2) Real C++ max_util_for_resume=0.95 gate: push utilization just above 0.95 using E's 4
+        # optional prealloc pages, verify direct resume() rejects, and verify resume_request()
+        # reclaims E's optional pages to bring utilization <= 0.95 and succeeds.
+        mgr.free_resources(req_a)
+        mgr.free_resources(req_b)
+        reqs.clear()
+        for f in fillers:
+            f.close()
+        fillers.clear()
+
+        threshold_pages = math.floor(total_pages * 0.95)
+        e_prompt_pages = 58
+        d_pages = (threshold_pages + 1) - (e_prompt_pages + 4)
+        assert d_pages > 0
+
+        req_d = _real_gen_init_req(3, prompt=d_pages * tpb, output=64)
+        req_e = _real_gen_init_req(4, prompt=e_prompt_pages * tpb, output=300)
+        req_c = _real_gen_init_req(5, prompt=tpb, output=64)
+        reqs.extend([req_d, req_e, req_c])
+
+        kv_d = mgr.impl.create_kv_cache(id=3)
+        mgr.kv_cache_map[3] = kv_d
+        mgr.index_mapper.add_new_sequence(3)
+        kv_d.stop_committing()
+        assert kv_d.resume(mgr._stream.cuda_stream) and kv_d.resize(d_pages * tpb, d_pages * tpb)
+
+        assert mgr.prepare_disagg_gen_init(req_e)
+        kv_e = mgr.kv_cache_map[4]
+        assert kv_e.capacity == (e_prompt_pages + 4) * tpb and mgr._disagg_prealloc_credit[4] == 256
+        stats = mgr.impl.get_storage_statistics(CacheLevel(0))[0]
+        assert stats.total - stats.free == threshold_pages + 1
+
+        kv_c = mgr.impl.create_kv_cache(id=5)
+        mgr.kv_cache_map[5] = kv_c
+        mgr.index_mapper.add_new_sequence(5)
+        kv_c.stop_committing()
+        assert not kv_c.is_active
+        assert not kv_c.resume(mgr._stream.cuda_stream)  # Real C++ 0.95 gate blocks resume.
+        assert mgr.resume_request(req_c)
+        assert kv_c.is_active
+        assert kv_e.capacity == e_prompt_pages * tpb and 4 not in mgr._disagg_prealloc_credit
+        stats_after = mgr.impl.get_storage_statistics(CacheLevel(0))[0]
+        assert stats_after.total - stats_after.free == threshold_pages - 3
+    finally:
+        mgr._stream.synchronize()
+        for f in fillers:
+            f.close()
+        for r in list(reqs):
+            if r.py_request_id in mgr.kv_cache_map:
+                mgr.free_resources(r)
+        mgr.shutdown()
