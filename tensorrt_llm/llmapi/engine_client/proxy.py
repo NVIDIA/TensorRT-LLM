@@ -671,8 +671,23 @@ class GenerationExecutorProxy(GenerationExecutor):
                 error = EngineDeadError(RuntimeError("Frontend shut down"))
             pool.shutdown(timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
                           error=error)
-            # Requests with no responses yet never reached the pool.
-            for result in list(self._results.values()):
+            # Requests with no responses yet never reached the pool. Clear
+            # proxy mappings before detaching _frontend_postproc_pool so a
+            # still-running dispatch thread (such as an attached frontend)
+            # cannot observe _frontend_postproc_pool is None while a request
+            # remains mapped and bypass pool terminal ownership.
+            thinking_lock = getattr(self, "_thinking_lock", None)
+            if thinking_lock is not None:
+                with thinking_lock:
+                    pending = list(dict.fromkeys(self._results.values()))
+                    self._results.clear()
+                    self._thinking_requests.clear()
+            else:
+                pending = list(dict.fromkeys(self._results.values()))
+                self._results.clear()
+                if hasattr(self, "_thinking_requests"):
+                    self._thinking_requests.clear()
+            for result in pending:
                 pool.fail(result, error, self._retire_postprocessed_result)
             self._frontend_postproc_pool = None
         if self._proto_admin_client is not None:
@@ -799,9 +814,13 @@ class GenerationExecutorProxy(GenerationExecutor):
             if self._engine_dead:
                 return
             self._engine_dead = True
+            # Capture the postproc pool BEFORE snapshotting _results;
+            # _close_frontend_services() clears _results before detaching
+            # _frontend_postproc_pool, so any result seen here when pool is
+            # None cannot have been owned by a detached pool.
+            pool = self._frontend_postproc_pool
             pending_results = list(dict.fromkeys(self._results.values()))
         dead_error = EngineDeadError(error)
-        pool = self._frontend_postproc_pool
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
@@ -1630,12 +1649,42 @@ class GenerationExecutorProxy(GenerationExecutor):
         with self._get_admission_lock():
             if getattr(self, "_engine_dead", False):
                 return
+            pool = getattr(self, "_frontend_postproc_pool", None)
             results_map = getattr(self, "_results", None)
             if not results_map:
                 return
-            results = list(results_map.items())
-            results_map.clear()
-        for client_id, result in results:
+            if pool is not None:
+                thinking_lock = getattr(self, "_thinking_lock", None)
+                if thinking_lock is not None:
+                    with thinking_lock:
+                        pending_results = list(
+                            dict.fromkeys(results_map.values()))
+                        results_map.clear()
+                        if hasattr(self, "_thinking_requests"):
+                            self._thinking_requests.clear()
+                else:
+                    pending_results = list(dict.fromkeys(results_map.values()))
+                    results_map.clear()
+                    if hasattr(self, "_thinking_requests"):
+                        self._thinking_requests.clear()
+                results = None
+            else:
+                results = list(results_map.items())
+                results_map.clear()
+                pending_results = None
+        if pool is not None and pending_results is not None:
+            shutdown_err = EngineDeadError(
+                RuntimeError("Executor proxy shut down"))
+            for result in pending_results:
+                try:
+                    pool.fail(result, shutdown_err,
+                              self._retire_postprocessed_result)
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to deliver shutdown error to request "
+                        f"{result.request_id}: {e}")
+            return
+        for client_id, result in results or ():
             try:
                 result.queue.put(
                     ErrorResponse(client_id, 'Executor proxy shut down',
@@ -2349,6 +2398,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 executor=self,
                 disaggregated_params=request.disaggregated_params,
                 logprob_params=logprob_params)
+            if frontend_postproc is not None:
+                result._postproc_terminal_published = threading.Event()
             lock = getattr(self, "_thinking_lock", None)
             with self._get_admission_lock():
                 if self._engine_dead or self._fatal_error is not None:
@@ -2383,7 +2434,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 for candidate in wire_requests:
                     candidate._prompt_tail_tokens = tail
 
-            retire_unavailable = None
+            finalize_unavailable = None
             with nvtx_range_debug("request_queue.put"):
                 for candidate in wire_requests:
                     if thinking is None:
@@ -2393,22 +2444,15 @@ class GenerationExecutorProxy(GenerationExecutor):
                     else:
                         with self._thinking_lock:
                             budget = thinking.get(candidate.id)
-                            if self.doing_shutdown:
-                                raise EngineDeadError(
-                                    RuntimeError("Frontend is shutting down"))
-                            if frontend_postproc is not None:
-                                available, retire_unavailable = (
-                                    frontend_postproc.claim_unavailable(
-                                        result,
-                                        self._retire_postprocessed_result))
-                                if not available:
-                                    # Postprocessing already finalized this
-                                    # request (hook termination, shutdown, or
-                                    # shard exit); cancel any still-running
-                                    # siblings and return the result.
-                                    self._abort_thinking_candidates(thinking)
-                                    submitted = True
-                                    break
+                            if (frontend_postproc is not None
+                                    and frontend_postproc.is_finished(result)):
+                                # Postprocessing already finalized this request
+                                # (for example, a hook terminated before
+                                # shutdown began); cancel any still-running
+                                # siblings and preserve the result.
+                                self._abort_thinking_candidates(thinking)
+                                submitted = True
+                                break
                             if (budget is None or self._results.get(
                                     candidate.id) is not result):
                                 # Dispatch or postprocessing already retired
@@ -2416,6 +2460,22 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 self._abort_thinking_candidates(thinking)
                                 submitted = True
                                 break
+                            if self.doing_shutdown:
+                                raise EngineDeadError(
+                                    RuntimeError("Frontend is shutting down"))
+                            if frontend_postproc is not None:
+                                available, finalize_unavailable = (
+                                    frontend_postproc.claim_unavailable(
+                                        result,
+                                        self._retire_postprocessed_result))
+                                if not available:
+                                    # Postprocessing became unavailable
+                                    # (hook termination, shutdown, or shard
+                                    # exit); cancel any still-running siblings
+                                    # and finalize outside the lock.
+                                    self._abort_thinking_candidates(thinking)
+                                    submitted = True
+                                    break
                             if budget.aborted:
                                 raise EngineDeadError(
                                     RuntimeError(
@@ -2426,7 +2486,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 break
                             budget.submitted = True
                             if frontend_postproc is not None:
-                                available, retire_unavailable = (
+                                available, finalize_unavailable = (
                                     frontend_postproc.claim_unavailable(
                                         result,
                                         self._retire_postprocessed_result))
@@ -2436,8 +2496,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     break
                 else:
                     submitted = True
-            if retire_unavailable is not None:
-                retire_unavailable(request.id, result)
+            if finalize_unavailable is not None:
+                finalize_unavailable()
         finally:
             # A failed send can leave an earlier candidate or continuation active.
             if not submitted:
@@ -3161,6 +3221,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             # Drain submitted postprocessing tasks, then fail requests whose
             # terminal reply did not arrive before the pool closed.
             error = EngineDeadError(RuntimeError("Attached frontend shut down"))
+            pool = self._frontend_postproc_pool
             self._close_frontend_services(error)
             if hasattr(self, "_thinking_lock"):
                 with self._thinking_lock:
@@ -3168,6 +3229,10 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                     self._results.clear()
                     self._thinking_requests.clear()
                 for result in pending:
+                    if pool is not None:
+                        pool.fail(result, error,
+                                  self._retire_postprocessed_result)
+                        continue
                     try:
                         result.queue.put(error)
                     except AsyncQueue.EventLoopShutdownError:

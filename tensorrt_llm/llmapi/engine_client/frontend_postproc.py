@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
 from queue import Empty, SimpleQueue
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 from types import MappingProxyType
 from weakref import WeakKeyDictionary
@@ -292,16 +292,36 @@ class FrontendPostprocPool:
         with self._lock:
             return result in self._finished
 
+    def _publish_terminal(
+        self,
+        result: GenerationResult,
+        output: object,
+        retire: Retire,
+    ) -> None:
+        published = getattr(result, "_postproc_terminal_published", None)
+        if published is None:
+            published = Event()
+            result._postproc_terminal_published = published
+        try:
+            try:
+                retire(result.request_id, result)
+            finally:
+                if output is not None:
+                    self._put_output(result, output)
+        finally:
+            published.set()
+
     def claim_unavailable(
         self,
         result: GenerationResult,
         retire: Retire,
-    ) -> tuple[bool, Retire | None]:
+    ) -> tuple[bool, Callable[[], None] | None]:
         """Return whether postprocessing can still accept work for ``result``.
 
         When the pool is closed or this request's shard has already exited,
         terminal error delivery is claimed atomically here and the caller must
-        invoke the returned ``retire`` callback outside its own locks.
+        invoke the returned callback outside its own locks to retire mappings
+        before publishing the terminal error.
         """
         shard = self._shards[result.request_id % len(self._shards)]
         with self._lock:
@@ -318,9 +338,17 @@ class FrontendPostprocPool:
             else:
                 return True, None
             claimed = self._claim_final_locked(result, retire, reason=reason)
-            if claimed is not None:
-                self._put_output(result, error)
-            return False, claimed
+            if claimed is None:
+                return False, None
+
+            def _finalize(
+                _retire: Retire = claimed,
+                _result: GenerationResult = result,
+                _error: EngineDeadError = error,
+            ) -> None:
+                self._publish_terminal(_result, _error, _retire)
+
+            return False, _finalize
 
     def discard(self, result: GenerationResult, retire: Retire) -> bool:
         """Claim terminal state for a failed submission and drop any shard state."""
@@ -332,7 +360,12 @@ class FrontendPostprocPool:
             was_pending = self._pending.pop(result, None) is not None
             if was_pending and not self._closed and not shard.dead:
                 shard.queue.put(_DiscardRecord(result.request_id))
-        retire(result.request_id, result)
+        try:
+            retire(result.request_id, result)
+        finally:
+            published = getattr(result, "_postproc_terminal_published", None)
+            if published is not None:
+                published.set()
         return True
 
     def _on_shard_exit(self, shard: _Shard) -> None:
@@ -348,11 +381,10 @@ class FrontendPostprocPool:
                     if result.request_id % num_shards == shard.index:
                         claimed = self._claim_final_locked(result, retire, reason="shard_exit")
                         if claimed is not None:
-                            self._put_output(result, error)
                             retired.append((result, claimed))
         for result, retire in retired:
             self._abort_result_best_effort(result)
-            retire(result.request_id, result)
+            self._publish_terminal(result, error, retire)
         while True:
             try:
                 item = shard.queue.get_nowait()
@@ -367,24 +399,23 @@ class FrontendPostprocPool:
             return
         shard = self._shards[result.request_id % len(self._shards)]
         claimed_retire: Retire | None = None
+        shard_error: EngineDeadError | None = None
         with self._lock:
             if not self._closed and result not in self._finished:
                 if shard.dead:
-                    error = EngineDeadError(
+                    shard_error = EngineDeadError(
                         RuntimeError(
                             f"Frontend postprocessing shard {shard.index} exited unexpectedly"
                         )
                     )
                     claimed_retire = self._claim_final_locked(result, retire, reason="shard_exit")
-                    if claimed_retire is not None:
-                        self._put_output(result, error)
                 else:
                     self._pending[result] = retire
                     shard.queue.put((response, result))
                     return
         if claimed_retire is not None:
             self._abort_result_best_effort(result)
-            claimed_retire(result.request_id, result)
+            self._publish_terminal(result, shard_error, claimed_retire)
         release_undelivered_response(response)
 
     def fail(
@@ -398,10 +429,8 @@ class FrontendPostprocPool:
         """Deliver a terminal error even when this request's formatter is blocked."""
         with self._lock:
             claimed_retire = self._claim_final_locked(result, retire, reason=reason)
-            if claimed_retire is not None:
-                self._put_output(result, error)
         if claimed_retire is not None:
-            claimed_retire(result.request_id, result)
+            self._publish_terminal(result, error, claimed_retire)
 
     def _process(self, shard: _Shard, response: Response, result: GenerationResult) -> None:
         processor = shard.processor
@@ -502,9 +531,7 @@ class FrontendPostprocPool:
                     self._abort_result_best_effort(result)
                 if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                     output = output._replace(abort_sent=True)
-                if output is not None:
-                    self._put_output(result, output)
-                retire(result.request_id, result)
+                self._publish_terminal(result, output, retire)
         else:
             with self._lock:
                 pending = result in self._pending
@@ -543,10 +570,9 @@ class FrontendPostprocPool:
             for result, retire in list(self._pending.items()):
                 claimed = self._claim_final_locked(result, retire, reason="shutdown")
                 if claimed is not None:
-                    self._put_output(result, error)
                     retired.append((result, claimed))
         for result, retire in retired:
-            retire(result.request_id, result)
+            self._publish_terminal(result, error, retire)
 
         # Release any responses still waiting in any shard queue (including a
         # blocked shard or one that exited concurrently with shutdown).

@@ -148,6 +148,10 @@ def split_thinking_budget_processor(
     remaining = []
     for processor in items:
         if type(processor) is ThinkingBudgetLogitsProcessor:
+            if budget is not None:
+                raise ValueError(
+                    "At most one ThinkingBudgetLogitsProcessor may be configured per request"
+                )
             budget = processor
         elif processor is not None:
             remaining.append(processor)

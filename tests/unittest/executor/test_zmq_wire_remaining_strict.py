@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import os
 import pickle
 import threading
@@ -221,11 +222,6 @@ def test_whisper_suppression_round_trip(legacy: bool, monkeypatch: pytest.Monkey
         return orig_tensor_to(self, *args, **kwargs)
 
     monkeypatch.setattr(sampler_mod, "prefer_pinned", lambda: False)
-    monkeypatch.setattr(
-        sampler_mod,
-        "nonfinite_logit_rows",
-        lambda logits: torch.zeros(logits.size(0), dtype=torch.bool),
-    )
     monkeypatch.setattr(torch.Tensor, "to", _cpu_to)
 
     for req_id, first_step in ((11, True), (11, False), (12, True)):
@@ -602,17 +598,24 @@ def _step(
     *,
     score: float | None = None,
     token_scores: list[float] | None = None,
+    simple_log_probs: bool = False,
     prompt_scores: list[float] | None = None,
     prompt_ids: list[int] | None = None,
 ) -> None:
     final = finish != FinishReason.NOT_FINISHED
     ids = list(prompt_ids) if prompt_ids is not None else [28, tokens[0]] if tokens else [1, 28]
     if token_scores is not None:
-        step_log_probs: list[list[float | dict[int, Logprob]]] | None = [
-            [{t: Logprob(logprob=lp, rank=1)} for t, lp in zip(tokens, token_scores)]
-        ]
+        if simple_log_probs:
+            step_log_probs: list[list[float | dict[int, Logprob]]] | None = [list(token_scores)]
+        else:
+            step_log_probs = [
+                [{t: Logprob(logprob=lp, rank=1)} for t, lp in zip(tokens, token_scores)]
+            ]
     elif score is not None:
-        step_log_probs = [[{t: Logprob(logprob=score, rank=1)} for t in tokens]]
+        if simple_log_probs:
+            step_log_probs = [[score for _ in tokens]]
+        else:
+            step_log_probs = [[{t: Logprob(logprob=score, rank=1)} for t in tokens]]
     else:
         step_log_probs = None
     response = ZmqStepResponse(
@@ -729,6 +732,7 @@ def test_thinking_budget_best_of_ranks_without_returning_internal_logprobs(
         [10, 12],
         score=-5.0,
         token_scores=[-1.0, -4.0],
+        simple_log_probs=True,
         prompt_scores=[-0.25, -0.5],
         prompt_ids=[28, 10],
     )
@@ -736,7 +740,15 @@ def test_thinking_budget_best_of_ranks_without_returning_internal_logprobs(
     assert isinstance(cancel, CancellingRequest) and cancel.id == candidates[0].id
     _step(proxy, candidates[0].id, [], FinishReason.CANCELLED)
     continuation = _decode_last_generation_request(frames)
-    _step(proxy, continuation.id, [25], FinishReason.END_ID, score=-1.0, token_scores=[-1.0])
+    _step(
+        proxy,
+        continuation.id,
+        [25],
+        FinishReason.END_ID,
+        score=-1.0,
+        token_scores=[-1.0],
+        simple_log_probs=True,
+    )
     for index, (score, tail_lp) in ((1, (-3.0, -0.625)), (2, (-4.0, -0.75))):
         _step(
             proxy,
@@ -744,6 +756,7 @@ def test_thinking_budget_best_of_ranks_without_returning_internal_logprobs(
             [20 + index],
             FinishReason.END_ID,
             score=score,
+            simple_log_probs=True,
             prompt_scores=[-0.25, tail_lp],
             prompt_ids=[28, 20 + index],
         )
@@ -1003,13 +1016,13 @@ def test_multiseq_prompt_logprobs_preserved_per_candidate_and_tracing_tracks_act
             proxy.result_queue.put(RawServeEngineFrame(raw))
             assert proxy.dispatch_result_task()
         outputs = result.result(timeout=2).outputs
-        tail_keys: list[list[int]] = []
+        tail_entries: list[dict[int, float]] = []
         for out in outputs:
             assert out.prompt_logprobs is not None
             last_entry = out.prompt_logprobs[-1]
             assert isinstance(last_entry, dict)
-            tail_keys.append(list(last_entry.keys()))
-        assert tail_keys == [[20], [21]]
+            tail_entries.append({tok: lp.logprob for tok, lp in last_entry.items()})
+        assert tail_entries == [{20: -0.5}, {21: -1.5}]
         assert traced_indices == [order[-1]]
 
 
@@ -1343,11 +1356,12 @@ def test_thinking_budget_hook_terminate_during_fanout_preserves_filtered_result(
             def _race_second_send(candidate: object) -> bool:
                 if isinstance(candidate, GenerationRequest) and candidate.id != request.id:
                     second_candidate_id.append(candidate.id)
+                    result_obj = proxy._results[request.id]
                     # Let the shard claim terminal state AFTER claim_unavailable()
                     # returned True and BEFORE this send finishes.
                     allow_terminate.set()
                     assert claimed_final.wait(timeout=5)
-                    assert pool.is_finished(proxy._results[request.id])
+                    assert pool.is_finished(result_obj)
                     if race == "during_second_send_rejected":
                         return False
                 return send(candidate)
@@ -1499,4 +1513,488 @@ def test_submit_engine_death_after_registration_preserves_engine_dead_error(
             proxy.submit(request)
         assert not proxy._results
     finally:
+        pool.shutdown()
+
+
+def test_duplicate_thinking_budget_processors_rejected_before_send(
+    proxy: GenerationExecutorProxy,
+) -> None:
+    sp = SamplingParams(
+        end_id=2,
+        n=2,
+        top_k=8,
+        logits_processor=[
+            ThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+            ThinkingBudgetLogitsProcessor(3, [28], [30, 31]),
+        ],
+    )
+    with pytest.raises(ValueError, match="At most one ThinkingBudgetLogitsProcessor"):
+        proxy.submit(GenerationRequest([1, 28], sp))
+    assert not _frames(proxy).frames
+    assert not proxy._results and not proxy._thinking_requests
+
+
+class _CancelOnRollbackHook:
+    def __init__(self) -> None:
+        self.ended: list[tuple[int, str]] = []
+
+    def __call__(self, chunk: Any) -> object:
+        from tensorrt_llm.llmapi.engine_client.postprocessor_hook import emit
+
+        return emit(chunk.text)
+
+    def on_request_end(self, request_id: int, reason: str) -> None:
+        self.ended.append((request_id, reason))
+        if reason == "rollback":
+            raise asyncio.CancelledError("hook cancelled during rollback")
+
+
+def test_postproc_hook_on_request_end_cancelled_error_keeps_shard_alive(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+
+    hook = _CancelOnRollbackHook()
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    monkeypatch.setattr(postproc_worker, "load_post_processor_hook", lambda _: hook)
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(
+            num_postprocess_workers=1,
+            postprocess_tokenizer_dir="tokenizer",
+            post_processor_hook="cancel_on_rollback",
+        )
+    )
+    proxy._frontend_postproc_pool = pool
+    try:
+        req1 = GenerationRequest([1, 2], SamplingParams(end_id=2), streaming=True)
+        res1 = proxy.submit(req1)
+        _step(proxy, req1.id, [65], FinishReason.NOT_FINISHED)
+        res1._result_step(timeout=2)
+        assert pool.discard(res1, proxy._retire_postprocessed_result)
+
+        req2 = GenerationRequest([1, 2], SamplingParams(end_id=2), streaming=False)
+        res2 = proxy.submit(req2)
+        _step(proxy, req2.id, [66], FinishReason.END_ID)
+        final_out = res2.result(timeout=2)
+        assert final_out.outputs[0].token_ids == [66]
+        assert not pool._shards[0].dead and pool._shards[0].thread.is_alive()
+        assert hook.ended == [(req1.id, "rollback")]
+    finally:
+        pool.shutdown()
+
+
+def test_thinking_budget_hook_terminate_before_pre_shutdown_preserves_filtered_result(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+    from tensorrt_llm.llmapi.engine_client.postprocessor_hook import terminate
+
+    class _ImmediateTerminateHook:
+        def __call__(self, _chunk: object) -> object:
+            return terminate("policy_violation")
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    monkeypatch.setattr(
+        postproc_worker, "load_post_processor_hook", lambda _: _ImmediateTerminateHook()
+    )
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(
+            num_postprocess_workers=1,
+            postprocess_tokenizer_dir="tokenizer",
+            post_processor_hook="terminate",
+        )
+    )
+    proxy._frontend_postproc_pool = pool
+    try:
+        frames = _frames(proxy)
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                n=2,
+                top_k=8,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=True,
+        )
+        reached, resume = _pause_after_first_candidate_send(monkeypatch, proxy, frames)
+        retired = _track_retire(monkeypatch, proxy)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(proxy.submit, request)
+            try:
+                assert reached.wait(timeout=5)
+                _step(proxy, request.id, [65], FinishReason.NOT_FINISHED)
+                assert retired.wait(timeout=5)
+                GenerationExecutorFrontendProxy.pre_shutdown(cast(Any, proxy))
+            finally:
+                resume.set()
+            result = future.result(timeout=5)
+
+        final_out = result.result(timeout=2)
+        assert final_out.outputs[0].finish_reason == "stop"
+        assert final_out.outputs[0].stop_reason == "policy_violation"
+        sent_messages = _decode_all_messages(frames)
+        gen_requests = [m for m in sent_messages if isinstance(m, GenerationRequest)]
+        cancels = [m for m in sent_messages if isinstance(m, CancellingRequest)]
+        assert [req.id for req in gen_requests] == [request.id]
+        assert [c.id for c in cancels] == [request.id]
+        assert not proxy._results and not proxy._thinking_requests
+    finally:
+        pool.shutdown()
+
+
+def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1, postprocess_tokenizer_dir="tokenizer")
+    )
+    active_pool: list[FrontendPostprocPool] = [pool]
+    proxy._frontend_postproc_pool = pool
+    try:
+        events: list[tuple[str, bool, bool]] = []
+        orig_retire = proxy._retire_postprocessed_result
+        orig_put = pool._put_output
+
+        def _lock_free() -> bool:
+            lock = active_pool[0]._lock
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+            return acquired
+
+        def _observed_retire(req_id: int, res_obj: object) -> None:
+            events.append(("retire", _lock_free(), True))
+            orig_retire(req_id, cast(Any, res_obj))
+
+        def _observed_put(res_obj: Any, output: object) -> None:
+            mapped_clean = (
+                res_obj.request_id not in proxy._results
+                and res_obj.request_id not in proxy._thinking_requests
+            )
+            events.append(("put", _lock_free(), mapped_clean))
+            orig_put(res_obj, output)
+
+        monkeypatch.setattr(proxy, "_retire_postprocessed_result", _observed_retire)
+        monkeypatch.setattr(pool, "_put_output", _observed_put)
+
+        # Final _process() path.
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=False,
+        )
+        result = proxy.submit(request)
+        _step(proxy, request.id, [65], FinishReason.END_ID)
+        final_out = result.result(timeout=2)
+        assert final_out.outputs[0].token_ids == [65]
+        assert not proxy._results and not proxy._thinking_requests
+        assert events == [("retire", True, True), ("put", True, True)]
+
+        # Explicit fail() path.
+        events.clear()
+        request2 = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=False)
+        result2 = proxy.submit(request2)
+        pool.fail(
+            result2,
+            EngineDeadError(RuntimeError("injected fail")),
+            proxy._retire_postprocessed_result,
+        )
+        with pytest.raises(EngineDeadError, match="injected fail"):
+            result2.result(timeout=2)
+        assert not proxy._results
+        assert events == [("retire", True, True), ("put", True, True)]
+
+        # _on_shard_exit() path.
+        events.clear()
+        request3 = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=True)
+        result3 = proxy.submit(request3)
+        _step(proxy, request3.id, [65], FinishReason.NOT_FINISHED)
+        result3._result_step(timeout=2)
+        events.clear()
+        pool._on_shard_exit(pool._shards[0])
+        with pytest.raises(EngineDeadError, match="shard 0 exited"):
+            result3.result(timeout=2)
+        assert not proxy._results
+        assert events == [("retire", True, True), ("put", True, True)]
+
+        # claim_unavailable() path after shard exit.
+        events.clear()
+        request4 = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=False)
+        result4 = proxy.submit(request4)
+        available, finalize = pool.claim_unavailable(result4, proxy._retire_postprocessed_result)
+        assert not available and finalize is not None
+        assert events == []
+        finalize()
+        with pytest.raises(EngineDeadError, match="shard 0 exited"):
+            result4.result(timeout=2)
+        assert not proxy._results
+        assert events == [("retire", True, True), ("put", True, True)]
+
+        # shutdown() path for pending in-flight result.
+        pool.shutdown()
+        pool2 = FrontendPostprocPool(
+            PostprocWorkerConfig(num_postprocess_workers=1, postprocess_tokenizer_dir="tokenizer")
+        )
+        active_pool[0] = pool2
+        proxy._frontend_postproc_pool = pool2
+        events.clear()
+        orig_put2 = pool2._put_output
+
+        def _observed_put2(res_obj: Any, output: object) -> None:
+            mapped_clean = (
+                res_obj.request_id not in proxy._results
+                and res_obj.request_id not in proxy._thinking_requests
+            )
+            events.append(("put", _lock_free(), mapped_clean))
+            orig_put2(res_obj, output)
+
+        monkeypatch.setattr(pool2, "_put_output", _observed_put2)
+        request5 = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=True)
+        result5 = proxy.submit(request5)
+        _step(proxy, request5.id, [65], FinishReason.NOT_FINISHED)
+        result5._result_step(timeout=2)
+        events.clear()
+        pool2.shutdown()
+        with pytest.raises(EngineDeadError, match="Frontend postprocessing shut down"):
+            result5.result(timeout=2)
+        assert not proxy._results
+        assert events == [("retire", True, True), ("put", True, True)]
+    finally:
+        pool.shutdown()
+        if active_pool[0] is not pool:
+            active_pool[0].shutdown()
+
+
+def test_attached_shutdown_preserves_claimed_claim_unavailable_error(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1, postprocess_tokenizer_dir="tokenizer")
+    )
+    proxy._frontend_postproc_pool = pool
+    proxy.rpc_client = None
+    proxy._worker_process_monitor = None
+    monkeypatch.setattr(proxy, "_close_request_sender", lambda: None)
+    monkeypatch.setattr(proxy, "_abandon_request_queue_if_sender_alive", lambda: False)
+    monkeypatch.setattr(proxy, "_reset_proxy_wire_state", lambda **kw: None)
+    try:
+        request = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=False)
+        result = proxy.submit(request)
+        pool._on_shard_exit(pool._shards[0])
+
+        with proxy._thinking_lock:
+            available, finalize = pool.claim_unavailable(result, proxy._retire_postprocessed_result)
+        assert not available and finalize is not None
+
+        # Simulate attached frontend shutdown completing BEFORE the submit
+        # thread invokes its deferred finalize callback.
+        GenerationExecutorFrontendProxy.shutdown(cast(Any, proxy))
+        finalize()
+
+        queued_items: list[object] = []
+        while not result.queue.empty():
+            queued_items.append(result.queue.get_nowait())
+        assert len(queued_items) == 1
+        assert isinstance(queued_items[0], EngineDeadError)
+        assert "shard 0 exited" in str(queued_items[0])
+        assert not proxy._results and not proxy._thinking_requests
+    finally:
+        pool.shutdown()
+
+
+def test_attached_shutdown_late_dispatch_cannot_bypass_postproc_pool(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1, postprocess_tokenizer_dir="tokenizer")
+    )
+    proxy._frontend_postproc_pool = pool
+    proxy.rpc_client = None
+    proxy._worker_process_monitor = None
+    monkeypatch.setattr(proxy, "_close_request_sender", lambda: None)
+    monkeypatch.setattr(proxy, "_abandon_request_queue_if_sender_alive", lambda: False)
+    monkeypatch.setattr(proxy, "_reset_proxy_wire_state", lambda **kw: None)
+    admin_close_entered = threading.Event()
+    resume_admin_close = threading.Event()
+
+    class _PauseAdminClient:
+        def close(self) -> None:
+            admin_close_entered.set()
+            assert resume_admin_close.wait(timeout=5)
+
+    proxy._proto_admin_client = cast(Any, _PauseAdminClient())
+    try:
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=False,
+        )
+        result = proxy.submit(request)
+        pool._on_shard_exit(pool._shards[0])
+
+        with proxy._thinking_lock:
+            available, finalize = pool.claim_unavailable(result, proxy._retire_postprocessed_result)
+        assert not available and finalize is not None
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            shutdown_future = executor.submit(
+                GenerationExecutorFrontendProxy.shutdown, cast(Any, proxy)
+            )
+            assert admin_close_entered.wait(timeout=5)
+            try:
+                assert proxy._frontend_postproc_pool is None
+                assert request.id not in proxy._results
+                # Inject a late final engine response while attached shutdown is
+                # mid-teardown after detaching the pool; dispatch must drop it.
+                _step(proxy, request.id, [65], FinishReason.END_ID)
+            finally:
+                resume_admin_close.set()
+            shutdown_future.result(timeout=5)
+
+        finalize()
+
+        queued_items: list[object] = []
+        while not result.queue.empty():
+            queued_items.append(result.queue.get_nowait())
+        assert len(queued_items) == 1
+        assert isinstance(queued_items[0], EngineDeadError)
+        assert "shard 0 exited" in str(queued_items[0])
+        assert not proxy._results and not proxy._thinking_requests
+    finally:
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("path", ["dispatch_exit", "mark_engine_dead"])
+def test_shutdown_and_death_sweeps_preserve_claimed_unavailable_error(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1, postprocess_tokenizer_dir="tokenizer")
+    )
+    proxy._frontend_postproc_pool = pool
+    monkeypatch.setattr(proxy, "_cleanup_proxy_pending_shm", lambda: None)
+    try:
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                n=2,
+                top_k=8,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=False,
+        )
+        result = proxy.submit(request)
+        pool._on_shard_exit(pool._shards[0])
+
+        with proxy._thinking_lock:
+            available, finalize = pool.claim_unavailable(result, proxy._retire_postprocessed_result)
+        assert not available and finalize is not None
+
+        if path == "dispatch_exit":
+            proxy.doing_shutdown = True
+            proxy._on_dispatch_thread_exit()
+            proxy._close_frontend_services()
+        else:
+            orig_lock = proxy._get_admission_lock()
+
+            class _DetachPoolOnLockExit:
+                def __enter__(self) -> None:
+                    orig_lock.acquire()
+
+                def __exit__(self, *exc: object) -> None:
+                    orig_lock.release()
+                    proxy._close_frontend_services()
+
+            monkeypatch.setattr(proxy, "_get_admission_lock", lambda: _DetachPoolOnLockExit())
+            proxy._mark_engine_dead(RuntimeError("worker death"))
+
+        finalize()
+
+        queued_items: list[object] = []
+        while not result.queue.empty():
+            queued_items.append(result.queue.get_nowait())
+        assert len(queued_items) == 1
+        assert isinstance(queued_items[0], EngineDeadError)
+        assert "shard 0 exited" in str(queued_items[0])
+        assert not proxy._results and not proxy._thinking_requests
+    finally:
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("wrap_request_output", [False, True])
+def test_wait_first_completed_waits_for_terminal_output_after_retire(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    wrap_request_output: bool,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1, postprocess_tokenizer_dir="tokenizer")
+    )
+    proxy._frontend_postproc_pool = pool
+    retire_done = threading.Event()
+    allow_put = threading.Event()
+    orig_retire = proxy._retire_postprocessed_result
+    orig_put = pool._put_output
+
+    def _paused_retire(req_id: int, res_obj: Any) -> None:
+        orig_retire(req_id, res_obj)
+        retire_done.set()
+
+    def _paused_put(res_obj: Any, output: object) -> None:
+        assert allow_put.wait(timeout=5)
+        orig_put(res_obj, output)
+
+    monkeypatch.setattr(proxy, "_retire_postprocessed_result", _paused_retire)
+    monkeypatch.setattr(pool, "_put_output", _paused_put)
+    try:
+        request = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=False)
+        result = proxy.submit(request)
+        waited = RequestOutput._from_generation_result(result) if wrap_request_output else result
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            wait_future = executor.submit(lambda: next(proxy.wait_first_completed([waited])))
+            _step(proxy, request.id, [65], FinishReason.END_ID)
+            assert retire_done.wait(timeout=5)
+            assert request.id not in proxy._results
+            # Proxy mappings are retired, but _put_output has not run yet;
+            # wait_first_completed() must not yield the future early.
+            with pytest.raises(TimeoutError):
+                wait_future.result(timeout=0.1)
+            allow_put.set()
+            completed = wait_future.result(timeout=5)
+            assert completed is waited
+            assert completed.result(timeout=0.5).outputs[0].token_ids == [65]
+    finally:
+        allow_put.set()
         pool.shutdown()

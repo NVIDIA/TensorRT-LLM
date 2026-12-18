@@ -842,7 +842,9 @@ class GenerationExecutor(ABC):
         # wait remaining active requests
         while len(wait_set) > 0:
             fut = wait_set.pop()
-            if fut.request_id not in self._results:
+            published = getattr(fut, "_postproc_terminal_published", None)
+            if fut.request_id not in self._results and (published is None
+                                                        or published.is_set()):
                 yield fut
             else:
                 wait_set.add(fut)
