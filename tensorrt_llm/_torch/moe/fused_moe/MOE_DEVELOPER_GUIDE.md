@@ -429,14 +429,21 @@ for the actual layer and deployment.
 | `CUTLASS` | `cutlass/` | SM80+ | High throughput, widest quant support, default fallback (`CutlassMoELoraMixin` on `none`/`fp8`; FP8 block scales run DeepGEMM/Triton on SM90 and Triton on SM120/121) | `EXTERNAL_COMM` |
 | `TRTLLM` | `trtllm_gen/` | SM100/SM103/SM107 | Min-latency and high-throughput on Blackwell/Rubin (`fp4_block_scale.py`, `fp8_block_scale.py`, and native BF16 cubins) | `EXTERNAL_COMM` |
 | `DEEPGEMM` | `fused_moe_deepgemm.py` (`DeepgemmCudaFp8BlockScalesImpl`) | SM100/SM103/SM107 | FP8 Block Scales on Blackwell/Rubin | `EXTERNAL_COMM` |
-| `DENSEGEMM` | `cutedsl/dense_gemm.py` | SM100/SM103 | NVFP4 min-latency; packs all experts into one dense GEMM for small token counts | `EXTERNAL_COMM` |
+| `DENSEGEMM` | `cutedsl/dense_gemm.py` | SM100/SM103 | NVFP4 min-latency; packs all experts into one dense GEMM for small token counts. The default FC2 requires `intermediate_size_per_partition % 256 == 0` | `EXTERNAL_COMM` |
 | `CUTEDSL` | `cutedsl/grouped_gemm/`, `cutedsl/fused_fc12/mxfp8.py`, `fused_moe_cute_dsl_b12x.py` | Grouped GEMM: SM100/103/107 (`NVFP4_PLUS` and BF16 SM107 only). MXFP8 fused FC12: SM100/103/107. B12x: SM120/121 | High-throughput NVFP4; Rubin `NVFP4_PLUS` and BF16 SwiGLU; MXFP8 fused FC1+FC2 (`sm_specs` per SM); FlashInfer B12x on SM120/121 (single-GPU-shaped topology, BF16 activations) | `EXTERNAL_COMM` |
-| `CUTEDSL_FC12` | `cutedsl/fused_fc12/nvfp4.py` | SM107 (Rubin) | NVFP4 fused FC1+FC2 persistent kernel (`cute_dsl_nvfp4_fc12_fused_rubin`, SwiGLU/SiTU) keeping intermediate on-chip; shares grouped-GEMM NVFP4 weight layout | `EXTERNAL_COMM` |
+| `CUTEDSL_FC12` | `cutedsl/fused_fc12/nvfp4.py` | SM107 (Rubin) | NVFP4 fused FC1+FC2 persistent kernel (`cute_dsl_nvfp4_fc12_fused_rubin`, SwiGLU/SiTU) keeping intermediate on-chip; shares grouped-GEMM NVFP4 weight layout. V1 requires `hidden_size` and `intermediate_size_per_partition` to be multiples of 256 | `EXTERNAL_COMM` |
 | `MEGAMOE_DEEPGEMM` | `mega_moe/mega_moe_deepgemm.py` | SM100/SM103/SM107 | `W4A8_MXFP4_MXFP8` fused dispatch+GEMM+act+GEMM+combine (`fp8_fp4_mega_moe`, `hidden_size % 512 == 0`) | `FUSED_COMM` |
 | `MEGAMOE_CUTEDSL` | `mega_moe/mega_moe_cute_dsl.py` | SM100/SM103/SM107 | NVFP4 fused dispatch+FC1+act+FC2+combine (`moe/kernels/cutedsl_megamoe/`, optional DeepSeek-V4 `megamoe_fuse_shared_expert` on SM100/103) | `FUSED_COMM` |
 | `MARLIN` | `marlin/` | SM89-SM99 | W4A16 NVFP4 on Ada/Hopper (`marlin_nvfp4_moe_gemm`, BF16 activations, no dynamic EPLB) | `EXTERNAL_COMM` |
 | `TRITON` | `fused_moe_triton.py` (`TritonFusedMoE`) | SM90 only | GPT-OSS on Hopper (`swiglu_gptoss_style=True`) | (legacy standalone) |
 | `VANILLA` | `fused_moe_vanilla.py` (`VanillaMoE`) | All devices | Reference / debugging only (`NO_FALLBACK_BACKENDS`) | (legacy standalone) |
+
+With `TRTLLM_MOE_FUSED_FC2_ALPHA=1`, DenseGEMM folds the per-expert scales
+into FC1 before requantization and uses one FC2 scale. The full `intermediate_size`
+must still be a multiple of 256 and divide evenly across MoE TP ranks.
+The gated FC1 row count must be a multiple of 128, so each rank needs a multiple of 64 columns.
+For example, TP2 with width 768 gives each rank 384 columns.
+Only the scalar-alpha path accepts that shape. The two paths can differ numerically.
 
 ### Quantization Support
 
@@ -609,6 +616,18 @@ Keep siblings on one axis. [`cutedsl/`](cutedsl/) follows
 `dense_gemm.py` by kernel, then split formats within the kernel. In contrast,
 `cutlass/` separates formats directly. The two fused-communication implementations
 live in `mega_moe/` regardless of the language used to write their kernels.
+
+In [`moe/core/cutedsl/`](../core/cutedsl/), put expert computation in
+`experts/<kernel>/<format>.py`. Keep kernel-specific packing there, such as
+the dense GEMM FC2 layout. Use `weights.py` for shared packing and weight views,
+and `autotune/` for profiling inputs, routing tile runners and capture checks.
+The caller owns weight binding and scheduling. Rebind cached weight views
+when the parameter objects or local expert range change.
+
+For NVFP4 fused FC12, V1 and Kimi K3 share operand binding and the MMA tile K.
+V1 calls the torch op and checks the unpadded shard width.
+Kimi K3 pads each FC1 half separately and checks the padded width.
+Its own kernel supports prezeroed counters and die-local scheduling.
 
 ### Tests
 

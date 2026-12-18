@@ -24,7 +24,7 @@ import math
 import os
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +62,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.core.cutedsl.autotune.runners import nvfp4 as nvfp4_runners
 from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
@@ -138,6 +139,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import (
     MoEDep,
+    MoEEnvFlag,
     collect_moe_environment,
     override_moe_environment,
 )
@@ -899,9 +901,7 @@ def test_fp8_block_scale_moe_fallback_tactic_is_explicit_and_deterministic():
 def test_cutedsl_count_native_runner_keeps_both_tactics_and_threads_counts(
     monkeypatch: pytest.MonkeyPatch, use_direct_expert_metadata: bool
 ) -> None:
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.moe.fused_moe.cutedsl.runners.get_sm_version", lambda: 100
-    )
+    monkeypatch.setattr(nvfp4_runners, "get_sm_version", lambda: 100)
     forward_impl = MagicMock(return_value=torch.empty(1))
     runner = CuteDslFusedMoENvfp4Runner(
         forward_impl=forward_impl,
@@ -1543,7 +1543,6 @@ def _setup_cutedsl_nvfp4_fc1_zero_env(
 ) -> _Fc1ZeroEnv:
     """Build a GPU-free TrtllmCutedslGroupedGemmNvfp4Impl with stubbed FC1/FC2/memset ops."""
     import tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm.nvfp4 as nvfp4_mod
-    import tensorrt_llm._torch.moe.fused_moe.cutedsl.runners as runners_mod
 
     class _DummyEvent:
         def record(self, stream: object | None = None) -> None:
@@ -1559,7 +1558,7 @@ def _setup_cutedsl_nvfp4_fc1_zero_env(
     _record_streams(monkeypatch)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _stream: None)
     monkeypatch.setattr(nvfp4_mod, "get_sm_version", lambda: 103)
-    monkeypatch.setattr(runners_mod, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(nvfp4_runners, "get_sm_version", lambda: 103)
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "get", classmethod(lambda cls: tuner))
 
@@ -2929,6 +2928,19 @@ def test_cutedsl_dense_gemm_returns_an_empty_output_for_an_empty_micro_batch():
     )
     assert output.shape == (0, hidden_size)
     assert output.dtype == torch.bfloat16
+
+
+@pytest.fixture
+def _per_expert_fc2_alpha(impl_id: str) -> Iterator[None]:
+    """The general backend reference applies routing after FC1 requantization."""
+    if impl_test_family(impl_id) != MoeTestFamily.DENSEGEMM:
+        yield
+        return
+    env = collect_moe_environment()
+    flags = dict(env.env_flags)
+    flags[MoEEnvFlag.FUSED_FC2_ALPHA.value] = "0"
+    with override_moe_environment(dataclasses.replace(env, env_flags=tuple(sorted(flags.items())))):
+        yield
 
 
 @skip_pre_blackwell
@@ -5254,6 +5266,91 @@ def test_megamoe_cutedsl_quantize_input_applies_pre_quant_scale(
     expected = x * backend.fc31_act_scale if has_pre_quant_scale else x
     torch.testing.assert_close(quantized, expected, rtol=0, atol=0)
     assert global_scale is backend.fc31_input_scale
+
+
+_Nvfp4Leaf = (
+    TrtllmCutedslGroupedGemmNvfp4Impl | TrtllmCutedslGroupedGemmNvfp4PlusImpl | CuteDslFc12FusedMoE
+)
+
+
+def _cpu_cutedsl_nvfp4_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    leaf_cls: type[_Nvfp4Leaf],
+    quant_algo: QuantAlgo,
+    *,
+    top_k: int,
+) -> _Nvfp4Leaf:
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    backend = leaf_cls(
+        routing_method=DefaultMoeRoutingMethod(top_k=top_k),
+        num_experts=2,
+        hidden_size=512,
+        intermediate_size=256,
+        dtype=torch.bfloat16,
+        model_config=ModelConfig(quant_config=QuantConfig(quant_algo=quant_algo)),
+    )
+    backend.post_load_weights()
+    return backend
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "leaf_cls, quant_algo, expert_fn",
+    [
+        (TrtllmCutedslGroupedGemmNvfp4Impl, QuantAlgo.NVFP4, "grouped_gemm_nvfp4_experts"),
+        (
+            TrtllmCutedslGroupedGemmNvfp4PlusImpl,
+            QuantAlgo.NVFP4_PLUS,
+            "grouped_gemm_nvfp4_plus_experts",
+        ),
+        (CuteDslFc12FusedMoE, QuantAlgo.NVFP4, "fused_fc12_nvfp4_experts"),
+    ],
+)
+def test_cutedsl_weight_view_binds_reloaded_parameters(
+    leaf_cls: type[_Nvfp4Leaf],
+    quant_algo: QuantAlgo,
+    expert_fn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first run after replacing packed weights must dispatch the new Parameters."""
+    backend = _cpu_cutedsl_nvfp4_backend(monkeypatch, leaf_cls, quant_algo, top_k=1)
+    tuner = Mock()
+    tuner.choose_one.return_value = (None, 128)
+    monkeypatch.setattr(AutoTuner, "get", Mock(return_value=tuner))
+    tables = tuple(torch.tensor([i], dtype=torch.int32) for i in range(6))
+    monkeypatch.setattr(torch.ops.trtllm, "moe_sort", Mock(return_value=tables), raising=False)
+    monkeypatch.setattr(torch.ops.trtllm, "cute_dsl_nvfp4_fc12_fused_rubin", Mock(), raising=False)
+    launch = Mock(return_value=torch.empty(2, backend.hidden_size, dtype=torch.bfloat16))
+    monkeypatch.setattr(importlib.import_module(leaf_cls.__module__), expert_fn, launch)
+    ctx = dataclasses.replace(
+        _cpu_run_context(),
+        x=torch.zeros(2, backend.hidden_size // 2, dtype=torch.uint8),
+        x_sf=torch.ones(2, backend.hidden_size // backend.scaling_vector_size, dtype=torch.uint8),
+    )
+    backend.run_moe(ctx)
+    launch.assert_called_once()
+    before = dict(backend.named_parameters())
+    backend.pre_reload_weights()
+    state = {name: tensor.clone() for name, tensor in backend.state_dict().items()}
+    backend.load_state_dict(state, assign=True)
+    backend.post_load_weights()
+    backend.run_moe(ctx)
+
+    assert launch.call_count == 2
+    view, fc2_input_scale = launch.call_args.args[2:4]
+    assert fc2_input_scale is backend.fc2_input_scale
+    names = {
+        "w3_w1_weight": "w3_w1_weight",
+        "fc1_weight_scale": "w3_w1_weight_scale",
+        "fc1_global_scale": "fc31_alpha",
+        "w2_weight": "w2_weight",
+        "fc2_weight_scale": "w2_weight_scale",
+        "fc2_global_scale": "fc2_alpha",
+    }
+    for field, name in names.items():
+        assert getattr(view, field) is getattr(backend, name)
+        assert getattr(view, field) is not before[name]
 
 
 def _make_cutedsl_sibling_for_quantize_input_test(
@@ -7901,6 +7998,7 @@ TEST_PARAMS += generate_int8_woq_non_aligned_test_params()
 # - 128-alignment requirements for quantization
 #
 # ======================================================================
+@pytest.mark.usefixtures("_per_expert_fc2_alpha")
 @pytest.mark.parametrize(
     "dtype_activation,impl_id,quant_algo,seq_len,model_config,"
     "routing_method_cls,activation_type,swiglu_alpha,swiglu_beta,swiglu_limit,"
@@ -7932,9 +8030,6 @@ def test_moe_impl(
     4. swiglu_gptoss_style (SwiGlu with custom parameters) works correctly
     """
     backend_type = impl_test_family(impl_id)
-    # DENSEGEMM: disable fused fc2_alpha path for backend-level testing.
-    if backend_type == MoeTestFamily.DENSEGEMM:
-        monkeypatch.setenv("TRTLLM_MOE_FUSED_FC2_ALPHA", "0")
 
     # MEGAMOE_CUTEDSL threads per-expert fc31_alpha / fc2_alpha /
     # fc1_norm_const through the kernel ABI, so NVFP4QuantizeUtil's non-1
@@ -9537,23 +9632,8 @@ def test_cutedsl_fc12_run_moe_sort_tables(
     tuning_dispatch: bool,
 ) -> None:
     """Each forward reuses matching sort tables and skips empty batches."""
-    backend = CuteDslFc12FusedMoE.__new__(CuteDslFc12FusedMoE)
-    torch.nn.Module.__init__(backend)
-    backend._weights_created = True
-    backend.quant_config = SimpleNamespace(layer_quant_mode=SimpleNamespace(has_nvfp4=lambda: True))
-    backend.hidden_size = 16
-    backend.num_slots = 8
-    backend.use_fused_finalize = True
-    backend.activation_type = ActivationType.Swiglu
-    backend.act_clamp = float("inf")
-    backend.fc2_input_scale = torch.ones(1)
-    backend.mapping = SimpleNamespace(moe_ep_size=1)
-    backend._concurrent_sm_reserve = 0
-    backend.apply_router_weight_on_input = False
-    backend.routing_method = None
-    weights = MagicMock(expert_size_per_partition=8, slot_start=0)
-    backend._build_local_weight_view = lambda: weights
-    sort_outputs = (None,) * 6
+    backend = _cpu_cutedsl_nvfp4_backend(monkeypatch, CuteDslFc12FusedMoE, QuantAlgo.NVFP4, top_k=2)
+    sort_outputs = tuple(torch.tensor([i], dtype=torch.int32) for i in range(6))
     sort_tables = (
         MoESortTables(tile_size=sort_tile_size, outputs=sort_outputs)
         if sort_tile_size is not None
@@ -9564,13 +9644,20 @@ def test_cutedsl_fc12_run_moe_sort_tables(
 
     def fused_op(**kwargs) -> None:
         assert kwargs["reserved_sms"] == 0
+        assert kwargs["tile_idx_to_group_idx"] is sort_outputs[0]
+        assert kwargs["tile_idx_to_mn_limit"] is sort_outputs[1]
+        assert kwargs["expanded_idx_to_permuted_idx"] is sort_outputs[2]
+        assert kwargs["permuted_idx_to_expanded_idx"] is sort_outputs[3]
+        assert kwargs["num_non_exiting_tiles"] is sort_outputs[5]
+        assert kwargs["global_sf"] is backend.fc2_input_scale
+        assert kwargs["fc1_alpha"] is backend.fc31_alpha
+        assert kwargs["fc2_alpha"] is backend.fc2_alpha
         calls.append("kernel")
 
     monkeypatch.setattr(torch.ops.trtllm, "moe_sort", sort, raising=False)
     monkeypatch.setattr(
         torch.ops.trtllm, "cute_dsl_nvfp4_fc12_fused_rubin", fused_op, raising=False
     )
-    monkeypatch.setattr(CuteDslFc12FusedMoENvfp4Runner, "get_tuning_config", lambda self: None)
 
     def choose_one(name, runners, config, inputs):
         assert num_tokens > 0, "Empty batches must not enter autotuning"
@@ -9578,12 +9665,8 @@ def test_cutedsl_fc12_run_moe_sort_tables(
             runners[0](inputs, tactic=128)
         return runners[0], 128
 
-    tuner = SimpleNamespace(choose_one=Mock(side_effect=choose_one))
-    monkeypatch.setattr(
-        AutoTuner,
-        "get",
-        (staticmethod(lambda: tuner)),
-    )
+    tuner = Mock(choose_one=Mock(side_effect=choose_one))
+    monkeypatch.setattr(AutoTuner, "get", Mock(return_value=tuner))
     output = torch.empty((num_tokens, backend.hidden_size), dtype=torch.bfloat16)
     for _ in range(2):
         calls.clear()
@@ -9593,7 +9676,7 @@ def test_cutedsl_fc12_run_moe_sort_tables(
                 x=torch.zeros((num_tokens, backend.hidden_size // 2), dtype=torch.uint8),
                 token_selected_experts=torch.zeros((num_tokens, 2), dtype=torch.int32),
                 token_final_scales=torch.ones((num_tokens, 2), dtype=torch.float32),
-                x_sf=torch.ones(1, dtype=torch.uint8),
+                x_sf=torch.ones((num_tokens, backend.hidden_size // 16), dtype=torch.uint8),
                 comm_plan=MoECommPlan(
                     moe_output=output if provided_output else None,
                     enable_alltoall=False,

@@ -568,7 +568,8 @@ class GroupedGemmInputsHelper:
             assert (token_selected_experts >= 0).all().item()
         return token_selected_experts
 
-    def inputs_pre_hook(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+    def inputs_pre_hook(self,
+                        inputs: List[torch.Tensor]) -> Sequence[torch.Tensor]:
         a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, num_non_exiting_tiles, *others = inputs
         num_tokens = self.infer_num_tokens(a.size(0))
         num_tokens_per_expert = self.generate_num_tokens_per_expert(
