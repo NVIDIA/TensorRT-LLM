@@ -928,10 +928,22 @@ def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
         from tensorrt_llm._torch.custom_ops import mxfp8_cute_pinned_tactics
         mxfp8_cute_pinned_tactics.arm()
     # Process-wide, so set from every executor's hooks: a later executor whose
-    # model does not opt in turns it back off.
+    # model does not opt in turns it back off (_disarm_allreduce_size_heuristic).
     from tensorrt_llm._torch.distributed import ops as distributed_ops
     distributed_ops.set_allreduce_size_heuristic(hooks.allreduce_size_heuristic)
     return hooks.late_compile_detect
+
+
+def _disarm_allreduce_size_heuristic() -> None:
+    """Turn the process-wide AllReduce size heuristic off, for an executor whose
+    model opts into none of ``_arm_runtime_opt_ins``'s features.
+
+    The last executor constructed in a process decides it for every model
+    there: a co-resident model's eager AUTO AllReduce follows that executor's
+    model, while CUDA graphs already captured keep the strategy they captured.
+    """
+    from tensorrt_llm._torch.distributed import ops as distributed_ops
+    distributed_ops.set_allreduce_size_heuristic(False)
 
 
 def _request_flag(request, name: str) -> bool:
@@ -1543,7 +1555,12 @@ class PyExecutor:
                 f"first-content emission engaged: emit on decoding iters "
                 f"<= {self.first_content_emit_iters} (stream_interval "
                 f"{self.stream_interval}), rank {self.dist.rank}")
-        self._late_compile_detect = _arm_runtime_opt_ins(model_hooks)
+        self._late_compile_detect = False
+        if (model_hooks.mxfp8_pinned_tactics or model_hooks.late_compile_detect
+                or model_hooks.allreduce_size_heuristic):
+            self._late_compile_detect = _arm_runtime_opt_ins(model_hooks)
+        else:
+            _disarm_allreduce_size_heuristic()
         if model_hooks.ctx_batch_wait_skip:
             self._ctx_batch_wait_skip = _ctx_batch_wait_skip_enabled(
                 model_hooks)

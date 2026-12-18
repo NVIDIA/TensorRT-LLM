@@ -97,7 +97,11 @@ def set_allreduce_size_heuristic(enabled: bool) -> None:
     """Whether every AUTO-strategy AllReduce in this process takes the native size
     and world-size heuristic, as ``TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1`` does, so
     every rank and every start picks the same strategy for a shape. An AllReduce
-    that excludes NCCL_SYMMETRIC keeps the tactic selection either way."""
+    that excludes NCCL_SYMMETRIC keeps the tactic selection either way.
+
+    Every executor sets it from its model's hooks, so with models co-resident in
+    one process the last executor constructed decides the eager AUTO dispatch of
+    all of them."""
     global _ALLREDUCE_SIZE_HEURISTIC
     _ALLREDUCE_SIZE_HEURISTIC = bool(enabled)
 
