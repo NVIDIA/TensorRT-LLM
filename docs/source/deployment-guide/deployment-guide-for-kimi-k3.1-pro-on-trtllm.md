@@ -67,6 +67,7 @@ Routing takes the attention-TP performance target for TEP8 with an FP8 KV cache,
 | Feature | Status |
 | :-- | :-- |
 | DFlash2 speculative decoding | Supported: one-engine DFlash with the DFlash2 drafter and block verification (`use_rejection_sampling: true`). |
+| DSpark speculative decoding | Supported on the general target `kimi_k31_pro_mxfp4__sm_10x__default` with a standalone GQA DSpark drafter. See [DSpark Speculative Decoding](#dspark-speculative-decoding). |
 | Image input | Supported on aggregated servers and through the disaggregated router when the context servers run MoonViT. |
 | KV cache block reuse | Opt-in (`kv_cache_config.enable_block_reuse: true`); it also keeps KDA recurrent-state snapshots. Works with DFlash2. |
 | Chunked prefill | Supported; required when prompts can be longer than `max_num_tokens`. |
@@ -546,6 +547,25 @@ LLM_MODELS_ROOT=/path/to/models pytest \
 | `test_gsm8k` | TEP8 / DEP16, FP8 KV cache | GSM8K 97.94 (`references/gsm8k.yaml`) |
 | `test_gpqa_diamond` | DEP16, FP8 KV cache | GPQA Diamond 91.41 (`references/gpqa_diamond.yaml`) |
 | `test_gsm8k_dflash2` | TEP8 / DEP16, DFlash2 at verify width 5 | GSM8K 97.94 on both layouts. TEP8 also checks a minimum acceptance length of 4.09 (`references/acceptance_length.yaml`) |
+
+## DSpark Speculative Decoding
+
+The MXFP4 checkpoint can also draft with a standalone DSpark drafter, such as [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark): a GQA drafter with a Markov head that decodes with a causal sliding window.
+
+```yaml
+speculative_config:
+  decoding_type: DSpark
+  max_draft_len: 7
+  speculative_model: /path/to/kimi-k3.1-dspark
+```
+
+* **Target.** Every DSpark deployment runs the general target `kimi_k31_pro_mxfp4__sm_10x__default`, including the TEP8 and DEP16 layouts that the performance targets take with DFlash2. The NVFP4 export does not run DSpark.
+* **Layouts.** Attention TP of 1, 2, 4, 8 or 16 (the drafter's 16 KV heads must split over the ranks), attention DP, and Helix context parallelism, as aggregated, context or generation servers. Helix runs any `tensor_parallel_size` x `context_parallel_size` over 2, 4, 8, 16 or 32 GPUs, for example TP 1 x CP 8, TP 2 x CP 4 or TP 4 x CP 2 on eight GPUs; DFlash2 runs Helix at `tensor_parallel_size: 1` only.
+* **Drafter.** The drafter's `config.json` must describe a Qwen3 backbone with plain RoPE in which every layer is a `sliding_attention` layer of one `sliding_window`, and it must state that the window is causal (`sliding_window_non_causal: false` or `is_causal: true`). It must also name its mask token (`mask_token_id`); for a drafter that names none, set `speculative_config.mask_token_id` to a token of the target's vocabulary. The drafter runs the Markov head its checkpoint ships, so a `markov_rank` or `markov_head_type` that differs from the checkpoint's is refused. The speculators format is accepted as it ships. The drafter's confidence head is not used: the target verifies a fixed block of `max_draft_len + 1` tokens on every step, so `enable_confidence_scheduling`, `draft_len_schedule` and the acceptance-rate gate are refused.
+* **Disaggregated serving.** Run the same DSpark configuration with `use_kv_cache_manager_v2: true` on the context and the generation servers. The KV cache transfer carries the last window of the drafter's context, so the generation server drafts from the first token. Helix generation servers shard that context by page over the CP ranks; they require block reuse off, as with DFlash2.
+* **Memory.** Outside Helix, every rank keeps the last window of the drafter's context for each of the `max_batch_size` sequence slots, beside the KV cache: about 43 MB per slot for the drafter above. Set `max_batch_size` explicitly. A batch size whose context takes more than 16 GiB per rank is refused at startup, and the default of 2048 is one.
+* **Block reuse.** On an aggregated server with `enable_block_reuse: true`, a request that reuses a cached prefix starts the drafter's context at its uncached tokens, so its acceptance is lower until the window refills; the output is unaffected. `context_recompute_tail` is refused. Disaggregated and Helix servers keep the drafter's window with the KV blocks.
+* **Sampling.** Sampled requests verify by exact match. `use_rejection_sampling: true` is accepted on aggregated servers without context parallelism only; `use_ancestral_draft_sampling` is refused.
 
 ## Known Limitations
 

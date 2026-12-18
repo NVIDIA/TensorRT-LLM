@@ -156,7 +156,7 @@ def _inputs():
 
 def _placements(slots):
     """Slot -> expert lists: the default, a rotation that moves every expert to another rank, and a shuffle."""
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.moe.megamoe_expert_slots import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_expert_slots import (  # noqa: E501
         megamoe_default_placement,
     )
 
@@ -245,6 +245,7 @@ def _spawn_ranks() -> None:
     command = [
         "mpirun",
         "--oversubscribe",
+        "--allow-run-as-root",
         "-n",
         str(world_size),
         sys.executable,

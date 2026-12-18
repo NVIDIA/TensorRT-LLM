@@ -1049,17 +1049,25 @@ class SamplingSharedPrefixFmha(PhasedFmha):
         self._pool_views: dict[int, torch.Tensor] = {}
         # (pool index, scale, divisor) of this layer; fixed for the manager lifetime.
         self._layout: Optional[tuple[int, int, int]] = None
-        # The KV-cache manager the cached pool views and layout belong to. The
-        # executor replaces the manager after memory estimation, and CUDA graph
-        # warmup runs this library with the estimation manager first.
+        # The KV-cache manager and pool generation the cached pool views and
+        # layout belong to. After memory estimation the executor either replaces
+        # the manager or expands its pools in place, and CUDA graph warmup runs
+        # this library with the estimation pool first.
         self._manager_ref: Optional[weakref.ref] = None
+        self._pool_generation: int = -1
 
     def _bind_manager(self, metadata: "TrtllmAttentionMetadata") -> None:
         manager = metadata.kv_cache_manager
-        if self._manager_ref is None or self._manager_ref() is not manager:
+        generation = getattr(manager, "pool_generation", 0)
+        if (
+            self._manager_ref is None
+            or self._manager_ref() is not manager
+            or self._pool_generation != generation
+        ):
             self._pool_views.clear()
             self._layout = None
             self._manager_ref = weakref.ref(manager)
+            self._pool_generation = generation
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:

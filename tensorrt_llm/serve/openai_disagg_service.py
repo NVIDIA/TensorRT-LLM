@@ -14,7 +14,6 @@
 
 import asyncio
 import json
-import os
 import re
 import time
 from typing import Callable, Optional
@@ -29,6 +28,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     check_output_length_prediction_schedule,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -174,7 +174,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         self,
         config: DisaggServerConfig,
         coordinator: "DisaggCoordinator",
-        client_factory: Callable[[Router, ServerRole], OpenAIClient],
+        client_factory: Callable[[Router, ServerRole, int], OpenAIClient],
         req_timeout_secs: int = 180,
     ):
         # schedule_style may have been overridden (CLI -s, TLLM_DISAGG_SCHEDULE_STYLE) after parsing.
@@ -237,6 +237,11 @@ class OpenAIDisaggregatedService(OpenAIService):
     ) -> UCompletionResponseOrGenerator:
         if not await self.is_ready():
             raise RuntimeError("Cluster is not ready")
+        if getattr(request, "prompt_embeds", None) is not None:
+            # A client error: the generic handler would report a ValueError as 500.
+            raise HTTPException(
+                status_code=400, detail="Disaggregated server does not support prompt_embeds"
+            )
         if not isinstance(request.prompt, str):
             # Reject empty prompt lists explicitly so the router does not
             # index prompt[0] on an empty list.
@@ -639,7 +644,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         return None, True
 
     async def _check_gen_only_disagg(self, request: UCompletionRequest) -> bool:
-        if os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1":
+        if envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:
             # Hard-code first token, ctx_request_id for testing
             request.disaggregated_params = DisaggregatedParams(
                 request_type="generation_only",

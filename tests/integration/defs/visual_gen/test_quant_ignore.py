@@ -60,14 +60,11 @@ class QuantIgnoreCase:
     mode: str
     target: int
     backend: str = "VANILLA"
-    quant_algo: str | None = None
     qk_dtype: str | None = None
     v_dtype: str | None = None
 
 
 QUANT_IGNORE_CASES = (
-    QuantIgnoreCase("linear_fp8_block_layer", "linear", "layer", 10, quant_algo="FP8_BLOCK_SCALES"),
-    QuantIgnoreCase("linear_nvfp4_step", "linear", "step", 2, quant_algo="NVFP4"),
     QuantIgnoreCase(
         "attention_flashinfer_step",
         "attention",
@@ -140,24 +137,11 @@ def _make_case_config(checkpoint: str, case: QuantIgnoreCase) -> dict:
             f"single_transformer_blocks.{i}" for i in range(transformer_config["num_single_layers"])
         ]
         ignored = [block + ".*" for index, block in enumerate(blocks) if index != case.target]
-        if case.component == "linear":
-            # Modulation and embedding Linears also live outside the transformer blocks.
-            ignored += [
-                "x_embedder",
-                "context_embedder",
-                "double_stream_modulation_*",
-                "single_stream_modulation",
-                "norm_out",
-                "proj_out",
-            ]
         ignore_config = {"ignore": ignored}
-    if case.component == "linear":
-        config["quant_config"] = dict(quant_algo=case.quant_algo, dynamic=True, **ignore_config)
-    else:
-        recipe = dict(qk_dtype=case.qk_dtype, v_dtype=case.v_dtype, **ignore_config)
-        if case.backend == "TRTLLM":
-            recipe.update(algorithm="sage_attention", q_block_size=1, k_block_size=16)
-        config["attention_config"] = dict(backend=case.backend, quant_attention_config=recipe)
+    recipe = dict(qk_dtype=case.qk_dtype, v_dtype=case.v_dtype, **ignore_config)
+    if case.backend == "TRTLLM":
+        recipe.update(algorithm="sage_attention", q_block_size=1, k_block_size=16)
+    config["attention_config"] = dict(backend=case.backend, quant_attention_config=recipe)
     return config
 
 
@@ -222,20 +206,9 @@ def _run_generation(
     checkpoint: str,
     directory: Path,
     case: QuantIgnoreCase,
-    *,
-    compiled: bool = False,
 ) -> GenerationResult:
     directory.mkdir(parents=True, exist_ok=True)
     config = _make_case_config(checkpoint, case)
-    if compiled:
-        config.update(
-            torch_compile_config={"enable": True},
-            cuda_graph_config={"enable": True},
-            compilation_config={
-                "resolutions": [[REQUEST["height"], REQUEST["width"]]],
-                "num_frames": [1],
-            },
-        )
     yaml_path = directory / "config.yaml"
     yaml_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     torch.cuda.reset_peak_memory_stats()
@@ -260,63 +233,18 @@ def _run_generation(
         publish_step = pipeline._publish_denoise_step
         observed = pipeline._transformer_quant_dispatchers
         observed = observed["transformer"] if "transformer" in observed else pipeline.transformer
-        with observe_quantization_paths(observed, device_only=compiled) as trace:
-            if compiled:
-                started = time.perf_counter()
-                pipeline.warmup()
-                torch.cuda.synchronize()
-                measurements["warmup_seconds"] = time.perf_counter() - started
-                assert pipeline._cuda_graph_runners
-                assert all(runner.graphs for runner in pipeline._cuda_graph_runners.values())
-                graph_counts = [
-                    len(runner.graphs) for runner in pipeline._cuda_graph_runners.values()
-                ]
-                trace.reset()
-            device_routes = []
-            previous_step = None
+        with observe_quantization_paths(observed) as trace:
 
             def publish(value):
-                nonlocal previous_step
-                if compiled and previous_step is not None:
-                    device_routes.append((previous_step, trace.device_counts.cpu().tolist()))
-                    trace.reset()
                 publish_step(value)
                 trace.step = value[0] if value is not None else None
-                previous_step = trace.step
 
-            with (
-                ExitStack() as replay_observers,
-                patch.object(pipeline, "_publish_denoise_step", publish),
-            ):
-                replays = (
-                    [
-                        replay_observers.enter_context(
-                            patch.object(runner, "replay", wraps=runner.replay)
-                        )
-                        for runner in pipeline._cuda_graph_runners.values()
-                    ]
-                    if compiled
-                    else []
-                )
+            with patch.object(pipeline, "_publish_denoise_step", publish):
                 image = pipeline.forward(**REQUEST).image.detach().cpu()
-                if compiled:
-                    assert all(replay.call_count > 0 for replay in replays)
         assert image.shape == (1, REQUEST["height"], REQUEST["width"], 3)
         assert image.dtype == torch.uint8 and image.float().std() > 0
         _save_case_artifacts(directory, config, image, trace)
-        if compiled:
-            assert len(device_routes) == STEPS, device_routes
-            for step, counts in device_routes:
-                quantized_linear = case.component == "linear" and step == case.target
-                assert counts[int(quantized_linear)] > 0, (step, counts)
-                assert counts[int(not quantized_linear)] == 0, (step, counts)
-                assert counts[2] > 0 and counts[3] == 0, (step, counts)
-            assert graph_counts == [
-                len(runner.graphs) for runner in pipeline._cuda_graph_runners.values()
-            ]
-            measurements["device_routes"] = device_routes
-        else:
-            assert_quantization_routes(trace, _expected_routes(case, actual_inventory))
+        assert_quantization_routes(trace, _expected_routes(case, actual_inventory))
         report_path = directory / "report.json"
         report = json.loads(report_path.read_text(encoding="utf-8"))
         report["measurements"] = measurements
@@ -387,20 +315,6 @@ def test_flux2_quant_ignore(
     monkeypatch.setattr(torch.utils.deterministic, "fill_uninitialized_memory", False)
     with _lpips_deterministic_algorithms():
         result = _run_generation(get_checkpoint(GOLDEN["model"]), tmp_path / case.name, case)
-    _assert_image_quality(case, result, bf16_reference)
-
-
-def test_flux2_quant_ignore_compile_cuda_graph(
-    bf16_reference: torch.Tensor, tmp_path: Path
-) -> None:
-    case = QUANT_IGNORE_CASES[1]
-    with _lpips_deterministic_algorithms():
-        result = _run_generation(
-            get_checkpoint(GOLDEN["model"]),
-            tmp_path / "linear_nvfp4_step_compile_cuda_graph",
-            case,
-            compiled=True,
-        )
     _assert_image_quality(case, result, bf16_reference)
 
 

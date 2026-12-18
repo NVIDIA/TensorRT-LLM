@@ -21,11 +21,11 @@ from torch import nn
 
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.attention.csa2_compress_decode import (  # noqa: E501
-    csa2_compress_decode,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chunk_window import (
     csa2_chunk_window,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compress_decode import (
+    csa2_compress_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_decode import (
     csa2_indexer_topk_decode,
@@ -50,6 +50,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_pr
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_query_gemm_rope import (
     csa2_query_gemm_fp8,
     csa2_query_gemm_rope,
+    csa2_query_gemm_rope_prewarm,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rows_io import (
     csa2_scatter_rows,
@@ -446,6 +447,7 @@ class _Attention(nn.Module):
     def prep_projections(self, dev):
         """At load (the core's `post_load`, after the weights are read): the fused q_a | kv weight, the swizzled scales
         the quantized GEMM reads and the ratio-2 compressor's bf16 value | gate weight."""
+        csa2_indexer_topk_decode.prepare_block_select(self.wq_a.device)
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -465,6 +467,16 @@ class _Attention(nn.Module):
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        if (
+            max_num_tokens < _QUERY_ROPE_GEMM_MIN_ROWS
+            or self.hd != 512
+            or self.rd != 64
+            or not self.wq_b.is_cuda
+        ):
+            return 0
+        return csa2_query_gemm_rope_prewarm(self.wq_b.device)
 
     def _index_desc(self, ctx):
         """The index owner's per-row paged descriptors, built once per step for all the layers that read its keys."""

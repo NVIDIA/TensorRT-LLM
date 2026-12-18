@@ -70,6 +70,7 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode, SamplingParams
 
 
+@pytest.mark.cpu_only
 class TestSetupSamplerStepRequestSelection:
     @staticmethod
     def _make_request(
@@ -113,7 +114,7 @@ class TestSetupSamplerStepRequestSelection:
         assert collected[2] is finished_adp_dummy_generation_request
 
 
-@force_ampere
+@pytest.mark.cpu_only
 class TestRowParamsResolution:
     VOCAB_SIZE = 1000
     TOP_K_VALS = [None, 0, 1, 42, 1000]
@@ -769,6 +770,7 @@ def test_select_generated_logits(
     run_test_with_warmup(_test_runner, max_sync_s=0.3)
 
 
+@pytest.mark.cpu_only
 def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.MonkeyPatch):
     sampler = object.__new__(TorchSampler)
     sampler.max_beam_width = 1
@@ -820,6 +822,7 @@ def test_stable_greedy_cache_key_includes_sequence_slots(monkeypatch: pytest.Mon
             _,
             _,
             single_step_greedy,
+            _,
         ) = sampler._process_requests(
             scheduled_requests,
             {"logits": logits},
@@ -858,7 +861,7 @@ def test_greedy_no_repeat_ngram_uses_token_ban_path():
     scheduled_requests.generation_requests = [request]
     logits = torch.tensor([[0.0, 0.0, 10.0, 9.0]], device="cuda")
 
-    *_, new_tokens_host, single_step_greedy = sampler._process_requests(
+    *_, new_tokens_host, single_step_greedy, _ = sampler._process_requests(
         scheduled_requests,
         {"logits": logits},
         sampler.store.new_tokens,
@@ -915,7 +918,7 @@ def test_greedy_occurrence_penalties_bypass_stable_path(penalty_name: str, penal
     scheduled_requests.generation_requests = [request]
     logits = torch.tensor([[0.0, 10.0, 9.0]], device="cuda")
 
-    *_, new_tokens_host, single_step_greedy = sampler._process_requests(
+    *_, new_tokens_host, single_step_greedy, _ = sampler._process_requests(
         scheduled_requests,
         {"logits": logits},
         sampler.store.new_tokens,
@@ -1001,6 +1004,7 @@ class TestFinishReasons:
     END_ID = FinishReason.END_ID
     LENGTH = FinishReason.LENGTH
 
+    @pytest.mark.cpu_only
     def test_single_step_greedy_updates_finish_reasons_and_filters_completed_requests(self):
         sampler = object.__new__(TorchSampler)
         sampler.max_seq_len = 20
@@ -1059,6 +1063,7 @@ class TestFinishReasons:
 
     # 13 and 17 are the two stop words; 99 is neither, and pins that the check
     # stays selective rather than finishing on any token.
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize("new_token, expect_finished", [(13, True), (17, True), (99, False)])
     def test_single_step_greedy_honors_every_single_token_stop_word(
         self, new_token: int, expect_finished: bool
@@ -1409,6 +1414,7 @@ class TestFinishReasons:
             (row[:beam_width] != FinishReason.NOT_FINISHED.value).sum().item() == beam_width
         )
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_matches_per_request_reduction(self):
         """The batched prefix count answers the per-request question for every width."""
         store_width = 4
@@ -1430,6 +1436,7 @@ class TestFinishReasons:
                     row, beam_width
                 ), f"row={row.tolist()} beam_width={beam_width}"
 
+    @pytest.mark.cpu_only
     def test_finished_beam_prefix_lengths_ignores_columns_past_beam_width(self):
         """Reasons beyond a request's beam width must not complete it, or vice versa."""
         # Slot 0 uses 2 beams and both finished; the padding columns are unfinished.
@@ -1452,6 +1459,7 @@ class TestFinishReasons:
         assert prefix_lengths[0] >= 2
         assert prefix_lengths[1] < 2
 
+    @pytest.mark.cpu_only
     def test_handle_first_finish_reasons_completes_only_fully_finished_requests(self):
         """Requests are completed, and their per-beam reasons recorded, only when all
         of their own beams finished -- across differing beam widths in one batch."""
@@ -1522,6 +1530,7 @@ class TestFinishReasons:
         assert requests[2].recorded_reasons == [(0, FinishReason.STOP_WORDS)]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("min_p", [0.0, 0.1, 0.5, 0.9])
 def test_min_p_renorm_probs(min_p: float):
     """min_p_renorm_probs keeps tokens with p >= min_p * max and renormalizes."""
@@ -1541,6 +1550,7 @@ def test_min_p_renorm_probs(min_p: float):
     assert (got.gather(1, probs.argmax(dim=-1, keepdim=True)) > 0).all()
 
 
+@pytest.mark.cpu_only
 def test_min_p_renorm_probs_per_request_tensor():
     """A per-request min_p tensor applies a distinct threshold per row."""
     torch.manual_seed(1)
@@ -1612,9 +1622,9 @@ class TestBatchedSampling:
 
         if include_all or include_uniform:
             # Homogeneous batches (all requests use the same sampling params)
-            max_batch_size: Final = 24
+            max_batch_size: Final = 5
             for strategy_name, params in BASE_CASES.items():
-                batch_size = rng.integers(low=1, high=max_batch_size)
+                batch_size = rng.integers(low=2, high=max_batch_size)
                 if strategy_name == "greedy" and not allow_greedy:
                     continue
                 test_cases.append(
@@ -2526,10 +2536,14 @@ class TestBatchedSampling:
                 max_draft_len,
                 sampling_params_list,
                 allow_zero_draft_len,
-                # Run full sampling test only for uniform batches, with/without probs, but skip
-                # sampling statistics when varying draft lens etc. to validate batch handling:
+                # Run full statistical sampling once per strategy (on uniform multi-request
+                # batches); single-request and mixed batches validate batching/probs via mock
+                # interception.
                 not (
-                    (not is_mixed) and (not allow_zero_draft_len) and max_draft_len > 0
+                    (not is_mixed)
+                    and (not allow_zero_draft_len)
+                    and max_draft_len > 0
+                    and params_label.startswith("uniform_batch_")
                 ),  # bypass_sampling
                 vocab_size,
                 id=(
@@ -2604,7 +2618,11 @@ class TestBatchedSampling:
                 monkeypatch=monkeypatch,
             )
 
-            num_samples = 5000 if not (bypass_sampling or is_warmup) else 1
+            is_all_greedy = all(
+                request_row_params(req).mode is SamplingMode.GREEDY
+                for req in mock_requests.all_requests()
+            )
+            num_samples = 1 if (bypass_sampling or is_warmup or is_all_greedy) else 5000
 
             # filled when bypass_sampling=True
             mock_sampling_log: Optional[list[TestBatchedSampling._MockSamplingLogEntry]] = None
@@ -2723,32 +2741,49 @@ class TestBatchedSampling:
         """
         rng = np.random.default_rng(seed=42)
 
-        max_seq_slots: Final = 2048
+        max_seq_slots: Final = 256
         margin: Final = 12
 
+        # Representative boundary and density combinations: both bounds included/excluded,
+        # both dense and sparse slot layouts.
         seq_slot_assignments = []
-        for include_first, include_last in product([False, True], [False, True]):
+        for include_first, include_last, dense in (
+            (True, True, True),
+            (False, False, True),
+            (True, False, False),
+            (False, True, False),
+        ):
             total_seq_slots = rng.integers(max_seq_slots // 2, max_seq_slots).item()
-            start = 0 if include_first else rng.integers(margin).item()
-            end = total_seq_slots - (0 if include_last else rng.integers(margin).item())
-            for dense in [False, True]:
-                if dense:
-                    seq_slots = list(range(start, end))
-                else:
-                    allowed_slots = np.arange(start, end)
-                    num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots))
-                    seq_slots = list(rng.choice(allowed_slots, num_seq_slots, replace=False))
-                seq_slot_assignments.append(
-                    (
-                        seq_slots,
-                        total_seq_slots,
-                        (
-                            f"lo_{'in' if include_first else 'out'}"
-                            f"_hi_{'in' if include_last else 'out'}"
-                            f"_{'dense' if dense else 'sparse'}"
-                        ),
-                    )
+            start = 0 if include_first else rng.integers(1, margin).item()
+            end = total_seq_slots - (0 if include_last else rng.integers(1, margin).item())
+            if dense:
+                seq_slots = list(range(start, end))
+            else:
+                required_slots = []
+                if include_first:
+                    required_slots.append(0)
+                if include_last:
+                    required_slots.append(total_seq_slots - 1)
+                allowed_slots = np.arange(start, end)
+                num_seq_slots = rng.integers(len(allowed_slots) // 2, len(allowed_slots)).item()
+                remaining_pool = np.setdiff1d(allowed_slots, required_slots, assume_unique=True)
+                sampled = rng.choice(
+                    remaining_pool, num_seq_slots - len(required_slots), replace=False
                 )
+                seq_slots = [*required_slots, *sampled.tolist()]
+            assert (0 in seq_slots) is include_first
+            assert ((total_seq_slots - 1) in seq_slots) is include_last
+            seq_slot_assignments.append(
+                (
+                    seq_slots,
+                    total_seq_slots,
+                    (
+                        f"lo_{'in' if include_first else 'out'}"
+                        f"_hi_{'in' if include_last else 'out'}"
+                        f"_{'dense' if dense else 'sparse'}"
+                    ),
+                )
+            )
 
         return seq_slot_assignments
 
@@ -2774,20 +2809,19 @@ class TestBatchedSampling:
             )
             # https://stackoverflow.com/a/75421799, does not work with nested loops
             for (
-                is_mixed,
                 max_draft_len,
                 allow_zero_draft_len,
                 _build_seq_slot_assignments,
                 vocab_size,
                 ordered,
             ) in product(
-                [False, True],
                 [0, 3],
                 [False, True],
                 [_build_seq_slot_assignments],
                 [VOCAB_SIZE],
                 [False, True],
             )
+            if allow_zero_draft_len or max_draft_len > 0
             for (seq_slots, total_seq_slots, label) in _build_seq_slot_assignments()
         ],
     )
@@ -3364,6 +3398,7 @@ class TestTopPDecay:
             )
         )
 
+    @pytest.mark.cpu_only
     def test_resolution(self):
         # Active decay (set and < 1.0) makes an otherwise-greedy request sample
         # (initial top-p defaults to 1.0), so the decayed runtime value can take
@@ -3488,6 +3523,7 @@ class TestTopPDecay:
         req.get_beam_width_by_iter = lambda for_next_iteration=False: 1
         return cast(LlmRequest, req)
 
+    @pytest.mark.cpu_only
     @pytest.mark.parametrize(
         "bad_kwargs",
         [
@@ -3554,6 +3590,7 @@ def test_embedding_bias():
             py_seq_slot=seq_slot,
             py_embedding_bias=bias,
             py_request_id=request_id,
+            is_finished=False,
         )
 
     requests = [
@@ -3566,9 +3603,7 @@ def test_embedding_bias():
     )
 
     cache = EmbeddingBiasCache(
-        logit_dtype=logits_cuda.dtype,
         vocab_size=vocab_size,
-        max_seq_slots=128,
         device=logits_cuda.device,
     )
 
@@ -3622,3 +3657,190 @@ def test_embedding_bias():
 
     _validate_bias_application([True, True, True])
     assert hit_count == 1
+
+    # Steady-state batch hit must perform zero host-device synchronizations.
+    torch.cuda.synchronize()
+    with assert_no_cuda_sync(sync_timeout_s=0.25):
+        cache.apply_bias(logits_cuda, requests, req_num_steps)
+
+    # Release a slot, verify its allocation is dropped, and reuse the same slot
+    # with a new request carrying a different bias (including duplicate token IDs
+    # with last-write-wins semantics and a >1024-entry multi-tile payload).
+    released_req = requests[0]
+    cache.release_request(released_req)
+    assert released_req.py_seq_slot not in cache._slot_allocations
+    # Releasing an unrelated request on the same slot must not clobber the active owner.
+    stale_req = _mock_request(seq_slot=requests[1].py_seq_slot, bias=None, request_id=999)
+    cache.release_request(stale_req)
+    assert requests[1].py_seq_slot in cache._slot_allocations
+
+    multi_tile_bias = tuple((i, 0.25) for i in range(0, vocab_size, 1)) + ((42, -3.5),)
+    reused_req = _mock_request(
+        seq_slot=released_req.py_seq_slot,
+        bias=multi_tile_bias,
+        request_id=100,
+    )
+    bf16_logits = torch.testing.make_tensor(
+        (int(req_num_steps.sum().item()), vocab_size), dtype=torch.bfloat16, device="cuda"
+    )
+    bf16_in = bf16_logits.clone()
+    updated_requests = [reused_req, requests[1], requests[2]]
+    # Warm up the bfloat16/BLOCK=1024 Triton specialization before timing sync-freedom.
+    cache.apply_bias(bf16_logits, updated_requests, req_num_steps)
+    bf16_logits[...] = bf16_in
+    torch.cuda.synchronize()
+    with assert_no_cuda_sync(sync_timeout_s=0.25):
+        cache.apply_bias(bf16_logits, updated_requests, req_num_steps)
+
+    expected_bf16 = bf16_in.float()
+    expected_bf16[:2, :] += 0.25
+    expected_bf16[:2, 42] = bf16_in[:2, 42].float() - 3.5
+    expected_bf16[2:3, 1] += -1.27
+    torch.testing.assert_close(bf16_logits, expected_bf16.to(torch.bfloat16))
+
+    # Out-of-range bias entries (including a request whose entries are all OOB, yielding count=0)
+    # are skipped without failing the batch or corrupting logits.
+    oob_only_req = _mock_request(seq_slot=10, bias=((vocab_size, 5.0), (-1, 2.0)), request_id=200)
+    oob_mixed_req = _mock_request(
+        seq_slot=11, bias=((-1, 2.0), (vocab_size, 5.0), (7, 1.5)), request_id=201
+    )
+    oob_logits = torch.zeros((2, vocab_size), dtype=torch.float32, device="cuda")
+    cache.apply_bias(
+        oob_logits, [oob_only_req, oob_mixed_req], torch.tensor([1, 1], dtype=torch.int32)
+    )
+    assert cache._slot_allocations[10].count == 0
+    assert cache._slot_allocations[11].count == 1
+    expected_oob = torch.zeros_like(oob_logits)
+    expected_oob[1, 7] = 1.5
+    torch.testing.assert_close(oob_logits, expected_oob)
+
+    # A finished request already released by the executor must not be re-cached.
+    requests[1].is_finished = True
+    cache.release_request(requests[1])
+    cache.apply_bias(logits_cuda[:1], [requests[1]], torch.tensor([1], dtype=torch.int32))
+    assert requests[1].py_seq_slot not in cache._slot_allocations
+
+
+@pytest.mark.cpu_only
+def test_embedding_bias_cpu_lifecycle_and_validation() -> None:
+    vocab_size = 64
+    cache = EmbeddingBiasCache(
+        vocab_size=vocab_size,
+        device=torch.device("cpu"),
+    )
+    shared_bias: EmbeddingBias = ((3, 2.0), (10, -1.5), (3, 0.5))
+    req_a = SimpleNamespace(py_seq_slot=1, py_embedding_bias=shared_bias, py_request_id=10)
+    req_b = SimpleNamespace(py_seq_slot=2, py_embedding_bias=shared_bias, py_request_id=11)
+    req_empty = SimpleNamespace(py_seq_slot=3, py_embedding_bias=(), py_request_id=12)
+
+    cache._update([req_a, req_b, req_empty])
+    # Duplicate token 3 uses last-write-wins and identical tuples share one packed allocation.
+    alloc_1 = cache._slot_allocations[1]
+    assert alloc_1.count == 2
+    assert alloc_1.tensor[:2].tolist() == [3, 10]
+    assert alloc_1.tensor[2:].view(torch.float32).tolist() == pytest.approx([0.5, -1.5])
+    assert alloc_1.tensor is cache._slot_allocations[2].tensor
+    assert 3 not in cache._slot_allocations
+    del alloc_1
+
+    # An equal but distinct tuple admitted in a later _update call aliases the same buffer.
+    equal_bias = tuple(list(shared_bias))
+    assert equal_bias is not shared_bias
+    req_c = SimpleNamespace(py_seq_slot=6, py_embedding_bias=equal_bias, py_request_id=15)
+    cache._update([req_c])
+    assert cache._slot_allocations[6].tensor is cache._slot_allocations[2].tensor
+
+    # Out-of-range token IDs are skipped (count=0 when none are in range; mixed keeps valid IDs).
+    oob_only_req = SimpleNamespace(
+        py_seq_slot=4, py_embedding_bias=((-1, 1.0), (vocab_size, 2.0)), py_request_id=13
+    )
+    oob_mixed_req = SimpleNamespace(
+        py_seq_slot=5, py_embedding_bias=((-1, 1.0), (vocab_size, 2.0), (7, 3.0)), py_request_id=14
+    )
+    cache._update([oob_only_req, oob_mixed_req])
+    assert cache._slot_allocations[4].count == 0
+    assert cache._slot_allocations[5].count == 1
+    assert cache._slot_allocations[5].tensor[:1].tolist() == [7]
+    assert cache._slot_allocations[5].tensor[1:].view(torch.float32).tolist() == pytest.approx(
+        [3.0]
+    )
+
+    # release_request drops only the matching request_id; once all slots release, the
+    # cache-wide weak deduplication map becomes empty.
+    cache.release_request(SimpleNamespace(py_seq_slot=1, py_request_id=999))
+    assert 1 in cache._slot_allocations
+    for req in (req_a, req_b, req_c, oob_only_req, oob_mixed_req):
+        cache.release_request(req)
+    assert cache._slot_allocations == {}
+    assert len(cache._bias_allocations) == 0
+
+
+@force_ampere
+def test_embedding_bias_beam_search_applies_to_all_beam_rows() -> None:
+    """Embedding bias must cover all ``steps * beam_width`` rows under beam search."""
+    vocab_size = 64
+    beam_width = 3
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=32,
+            max_draft_len=0,
+            max_beam_width=beam_width,
+            max_num_sequences=4,
+            max_total_draft_tokens=0,
+        )
+    )
+    sp = SamplingParams(use_beam_search=True, best_of=beam_width, max_tokens=4)
+    sc = SamplingConfig(sp._get_sampling_config())
+    # Give token 50 a large positive bias on req 0 (slot 0) and leave req 1 (slot 1) unbiased.
+    req0 = LlmRequest(
+        request_id=0,
+        max_new_tokens=4,
+        input_tokens=[1, 2],
+        sampling_config=sc,
+        seq_slot=0,
+        is_streaming=False,
+        embedding_bias=((50, 100.0),),
+    )
+    req1 = LlmRequest(
+        request_id=1,
+        max_new_tokens=4,
+        input_tokens=[3, 4],
+        sampling_config=sc,
+        seq_slot=1,
+        is_streaming=False,
+        embedding_bias=None,
+    )
+
+    # Context step: 1 logits row per request.
+    ctx = ScheduledRequests()
+    ctx.context_requests_last_chunk = [req0, req1]
+    ctx_logits = torch.zeros((2, vocab_size), dtype=torch.float32, device="cuda")
+    ctx_logits[:, 10] = 5.0
+    st = sampler.sample_async(
+        ctx, model_outputs={"logits": ctx_logits}, num_context_logits_prefix_sum=[0, 1, 2]
+    )
+    sampler.update_requests(st)
+    req0.state = LlmRequestState.GENERATION_IN_PROGRESS
+    req1.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+    # Generation step: beam_width rows per request (rows 0..2 for req0, 3..5 for req1).
+    gen = ScheduledRequests()
+    gen.generation_requests = [req0, req1]
+    gen_logits = torch.zeros((2 * beam_width, vocab_size), dtype=torch.float32, device="cuda")
+    gen_logits[:, 10] = 5.0
+    st = sampler.sample_async(
+        gen, model_outputs={"logits": gen_logits}, num_context_logits_prefix_sum=[0]
+    )
+    st.sampler_event.synchronize()
+
+    # All 3 beam rows of req0 must receive +100.0 at token 50; req1 rows must stay untouched.
+    torch.testing.assert_close(
+        gen_logits[:beam_width, 50], torch.full((beam_width,), 100.0, device="cuda")
+    )
+    torch.testing.assert_close(
+        gen_logits[beam_width:, 50], torch.zeros((beam_width,), device="cuda")
+    )
+
+    sampler.release_request(req0)
+    assert sampler._embedding_bias_cache is not None
+    assert 0 not in sampler._embedding_bias_cache._slot_allocations

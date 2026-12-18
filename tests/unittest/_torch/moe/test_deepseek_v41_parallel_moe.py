@@ -97,7 +97,9 @@ def _local_mpi_topology() -> tuple[int, int]:
 
 
 @pytest.fixture(scope="module")
-def parallel_moe_executor(request: pytest.FixtureRequest) -> Iterator[MPIPoolExecutor | None]:
+def parallel_moe_executor(
+    request: pytest.FixtureRequest,
+) -> Iterator[tuple[MPIPoolExecutor, int] | None]:
     world_size = request.param
     if mpi_world_size() > 1:
         if mpi_world_size() != world_size:
@@ -133,9 +135,7 @@ def parallel_moe_executor(request: pytest.FixtureRequest) -> Iterator[MPIPoolExe
     with MPIPoolExecutor(
         max_workers=world_size, initializer=_init_worker, initargs=(sys.path,)
     ) as executor:
-        if not hasattr(executor, "num_workers"):
-            executor.num_workers = world_size
-        yield executor
+        yield executor, getattr(executor, "num_workers", world_size)
 
 
 def _run_native_ep() -> None:
@@ -269,13 +269,11 @@ def _run_native_ep() -> None:
     [pytest.param(2, id="world2"), pytest.param(8, id="world8")],
     indirect=True,
 )
-def test_deepseek_v41_native_ep(parallel_moe_executor: MPIPoolExecutor | None) -> None:
+def test_deepseek_v41_native_ep(parallel_moe_executor: tuple[MPIPoolExecutor, int] | None) -> None:
     """Pure EP on one NVLink fabric, including cross-node MNNVL for eight ranks."""
     if parallel_moe_executor is None:
         _run_native_ep()
         return
-    results = [
-        parallel_moe_executor.submit(_run_native_ep)
-        for _ in range(parallel_moe_executor.num_workers)
-    ]
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_native_ep) for _ in range(world_size)]
     assert all(result.result() is None for result in results)

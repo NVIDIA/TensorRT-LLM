@@ -19,9 +19,10 @@ targets are text-only: they load no vision tower and refuse image input.
 
 MiniMax-M3.1-Flash has the same architecture class and text shape but another
 RoPE base, sparse attention on every layer and another quantization, so the
-MiniMax-M3 checks decline it. ``route`` then checks its own targets (sm107
-only, a standalone MiniMax DSpark drafter or no speculative decoding) before it
-raises; any other checkpoint keeps the MiniMax-M3 message.
+MiniMax-M3 checks decline it. `route` then checks its own targets (sm107, a
+standalone MiniMax DSpark drafter or no speculative decoding; and the sm103 DEP4
+disaggregated context worker) before it raises; any other checkpoint keeps the
+MiniMax-M3 message.
 
 """
 
@@ -32,6 +33,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
+from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -293,55 +295,169 @@ def _m31_speculation_mismatch(spec_config: Optional[Any]) -> Optional[str]:
     return None
 
 
-def _m31_drafter_window(spec_config: Any) -> Optional[int]:
-    """The DSpark drafter's attention window as its ``config.json`` declares it, or None for full attention.
+# The MiniMax-M3.1-Flash DEP4 disaggregated context worker on 4 GB300 GPUs (sm103).
+_M31_SM103_DEP4CTX_WORLD = 4
+_M31_SM103_DEP4CTX_MOE_BACKEND = "MEGAMOE_CUTEDSL"
+# The role trtllm-serve publishes for a disaggregated server (`--server_role`).
+_DISAGG_ROLE_ENV = "TRTLLM_DISAGG_ROLE"
 
-    A window from ``dflash_config`` (``use_swa`` with ``swa_window_size``) or from ``sliding_window`` (unless
-    ``use_sliding_window`` is false or ``layer_types`` names no sliding layer) counts.
-    """
-    path = getattr(spec_config, "speculative_model", None)
-    if path is None:
+
+def _m31_sm103_dep4ctx_topology(m) -> bool:
+    """Attention DP over 4 ranks with EP4 experts."""
+    return _dep(m) and m.world_size == _M31_SM103_DEP4CTX_WORLD
+
+
+# MoE layers the DEP4 context expert placement covers.
+_M31_SM103_DEP4CTX_MOE_LAYERS = tuple(range(3, 60))
+# Attention geometry of the DEP4 context producer and MSA kernels: head and index dims, RoPE dim, and the indexer's
+# top-k with its forced leading / trailing blocks.
+_M31_SM103_DEP4CTX_HEAD_DIM = 128
+_M31_SM103_DEP4CTX_ROPE_DIM = 64
+_M31_SM103_DEP4CTX_TOPK_INIT_LOCAL = (16, 0, 1)
+
+
+def _rope_dim(text_config: Any) -> Optional[int]:
+    """The RoPE dimension `RopeParams.from_config` gives the attention layers, without changing the config."""
+    rope = _field(text_config, "rope_parameters") or {}
+
+    def read(name: str) -> Any:
+        return rope[name] if isinstance(rope, dict) and name in rope else _field(text_config, name)
+
+    head_dim = read("head_dim")
+    if not isinstance(head_dim, int):
+        hidden, heads = read("hidden_size"), read("num_attention_heads")
+        head_dim = hidden // heads if hidden and heads else None
+    explicit = read("rotary_dim") or read("rotary_emb_base") or read("qk_rope_head_dim")
+    if explicit:
+        return int(explicit)
+    if head_dim is None:
         return None
-    try:
-        with open(Path(path) / "config.json") as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        return None
-    text = cfg.get("text_config") or {}
-
-    def field(name):
-        return text.get(name, cfg.get(name))
-
-    def positive_int(value) -> bool:
-        return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-    dflash = field("dflash_config")
-    if (
-        isinstance(dflash, dict)
-        and dflash.get("use_swa")
-        and positive_int(dflash.get("swa_window_size"))
-    ):
-        return dflash["swa_window_size"]
-    window = field("sliding_window")
-    layer_types = field("layer_types")
-    if field("use_sliding_window") is False or not positive_int(window):
-        return None
-    if layer_types and not any("sliding" in str(layer_type).lower() for layer_type in layer_types):
-        return None
-    return window
+    return int(head_dim * (read("rotary_pct") or read("partial_rotary_factor") or 1.0))
 
 
-def _m31_disagg_generation(llm_args: TorchLlmArgs) -> bool:
-    """Whether this worker is a disaggregated generation worker: the generation role, or a KV cache transceiver
-    without the context role."""
-    role = os.environ.get("TRTLLM_DISAGG_ROLE", "").strip().lower()
-    if role.startswith(("generation", "gen")):
-        return True
-    return llm_args.cache_transceiver_config is not None and not role.startswith(("context", "ctx"))
+def _m31_sm103_dep4ctx_checkpoint_refused(text_config: Any) -> List[str]:
+    """What the DEP4 context ModelCore does not run in the text config."""
+    refused = []
+    freq = _field(text_config, "moe_layer_freq")
+    layers = int(_field(text_config, "num_hidden_layers") or 0)
+    if freq is not None and len(freq) != layers:
+        refused.append(f"moe_layer_freq of {len(freq)} entries, not num_hidden_layers {layers}")
+    moe_layers = (
+        tuple(range(layers))
+        if freq is None
+        else tuple(i for i, f in enumerate(freq) if int(f) != 0)
+    )
+    if moe_layers != _M31_SM103_DEP4CTX_MOE_LAYERS:
+        refused.append(
+            "MoE layers other than 3-59 (moe_layer_freq; the expert placement covers layers 3-59)"
+        )
+    if (_field(text_config, "qk_norm_type") or "per_layer") != "per_head":
+        refused.append("a qk_norm_type other than per_head")
+    if not _field(text_config, "use_gemma_norm"):
+        refused.append("Q/K norms other than Gemma RMSNorm (use_gemma_norm)")
+    head_dim = _field(text_config, "head_dim") or (
+        int(_field(text_config, "hidden_size") or 0)
+        // max(int(_field(text_config, "num_attention_heads") or 1), 1)
+    )
+    if head_dim != _M31_SM103_DEP4CTX_HEAD_DIM:
+        refused.append(f"head_dim {head_dim}, not {_M31_SM103_DEP4CTX_HEAD_DIM}")
+    rope_dim = _rope_dim(text_config)
+    if rope_dim != _M31_SM103_DEP4CTX_ROPE_DIM:
+        refused.append(f"RoPE dimension {rope_dim}, not {_M31_SM103_DEP4CTX_ROPE_DIM}")
+    sparse = _field(text_config, "sparse_attention_config") or {}
+    index_dim = _field(sparse, "sparse_index_dim") or _M31_SM103_DEP4CTX_HEAD_DIM
+    if int(index_dim) != _M31_SM103_DEP4CTX_HEAD_DIM:
+        refused.append(
+            f"checkpoint sparse_index_dim {index_dim}, not {_M31_SM103_DEP4CTX_HEAD_DIM}"
+        )
+    index_heads = _field(sparse, "sparse_num_index_heads") or 4
+    if int(index_heads) != int(_field(text_config, "num_key_value_heads") or 0):
+        refused.append(f"checkpoint sparse_num_index_heads {index_heads}, not one per KV head")
+    return refused
+
+
+def _m31_sm103_dep4ctx_sparse_refused(sparse: Any, num_kv_heads: int) -> List[str]:
+    """What the DEP4 context MSA kernels do not run in the deployment's sparse attention config."""
+    refused = []
+    if getattr(sparse, "implementation", None) != "msa":
+        refused.append("a sparse attention implementation other than msa")
+    if getattr(sparse, "indexer_kv_dtype", None) != "nvfp4":
+        refused.append("an index-K cache other than NVFP4 (indexer_kv_dtype)")
+    if not getattr(sparse, "fuse_qkv_index_projection", False):
+        refused.append("no fused QKV and index projection (fuse_qkv_index_projection)")
+    if not getattr(sparse, "sparse_disable_index_value", False):
+        refused.append("index values on (sparse_disable_index_value off)")
+    blocks = tuple(
+        getattr(sparse, name, None)
+        for name in ("sparse_topk_blocks", "sparse_init_blocks", "sparse_local_blocks")
+    )
+    if blocks != _M31_SM103_DEP4CTX_TOPK_INIT_LOCAL:
+        refused.append(
+            "sparse_topk_blocks / sparse_init_blocks / sparse_local_blocks "
+            f"{' / '.join(str(b) for b in blocks)}, not "
+            f"{' / '.join(str(b) for b in _M31_SM103_DEP4CTX_TOPK_INIT_LOCAL)}"
+        )
+    if getattr(sparse, "sparse_index_dim", None) != _M31_SM103_DEP4CTX_HEAD_DIM:
+        refused.append(
+            f"sparse_index_dim {getattr(sparse, 'sparse_index_dim', None)}, not {_M31_SM103_DEP4CTX_HEAD_DIM}"
+        )
+    if getattr(sparse, "sparse_num_index_heads", None) != num_kv_heads:
+        refused.append(
+            f"sparse_num_index_heads {getattr(sparse, 'sparse_num_index_heads', None)}, not one per KV head"
+        )
+    return refused
+
+
+def _m31_disagg_context(llm_args: TorchLlmArgs) -> bool:
+    """Whether this is the context server of a disaggregated deployment (a KV cache transceiver and the CONTEXT
+    server role)."""
+    return (
+        llm_args.cache_transceiver_config is not None
+        and normalize_disagg_role(os.environ.get(_DISAGG_ROLE_ENV)) == "context"
+    )
+
+
+def _m31_sm103_dep4ctx_refused(
+    llm_args: TorchLlmArgs,
+    model_config: ModelConfig,
+    compute_capability: Tuple[int, int],
+    kv_cache_quant_algo: Any,
+    sparse: Any,
+) -> List[str]:
+    """Why the sm103 DEP4 context ModelCore declines this deployment; empty when it is admitted."""
+    mapping = model_config.mapping
+    text_config = getattr(model_config.pretrained_config, "text_config", None)
+    refused = _m31_sm103_dep4ctx_checkpoint_refused(text_config)
+    if compute_capability != _SM:
+        refused.append("not sm103 (GB300)")
+    if not _m31_sm103_dep4ctx_topology(mapping):
+        refused.append("not attention DP over 4 ranks with EP4 experts")
+    backend = str(getattr(model_config, "moe_backend", "") or "").upper()
+    if backend != _M31_SM103_DEP4CTX_MOE_BACKEND:
+        refused.append(f"MoE backend {backend or 'unset'}, not {_M31_SM103_DEP4CTX_MOE_BACKEND}")
+    if getattr(model_config, "moe_load_balancer", None) is not None:
+        refused.append("an expert load balancer (moe_config.load_balancer)")
+    if kv_cache_quant_algo != QuantAlgo.NVFP4:
+        refused.append("a KV cache other than NVFP4")
+    refused += _m31_sm103_dep4ctx_sparse_refused(
+        sparse, int(_field(text_config, "num_key_value_heads") or 0)
+    )
+    if model_config.spec_config is not None:
+        refused.append("speculative decoding, which this context worker does not run")
+    if not _m31_disagg_context(llm_args):
+        refused.append(
+            f"not the context server of a disaggregated deployment (cache_transceiver_config and "
+            f"{_DISAGG_ROLE_ENV}=context)"
+        )
+    return refused
+
+
+# The engine's MSA KV pool zero-initialization switch ("1" = on, the default). The M3.1 targets read page tails no
+# request has written, so they decline a process that turns it off.
+_KV_POOL_ZERO_INIT_ENV = "TRTLLM_M3_KV_POOL_ZERO_INIT"
 
 
 def _m31_refused(
-    llm_args: TorchLlmArgs,
     compute_capability: Tuple[int, int],
     topology: Optional[str],
     kv_cache_quant_algo: Any,
@@ -349,8 +465,6 @@ def _m31_refused(
 ) -> List[str]:
     """What the MiniMax-M3.1-Flash targets do not run for this deployment of the M3.1 checkpoint; empty when one is
     admitted (``topology`` names it)."""
-    from .runtime_hooks_compat import missing_defaults
-
     refused = []
     speculation_miss = _m31_speculation_mismatch(spec_config)
     if speculation_miss is not None:
@@ -361,29 +475,11 @@ def _m31_refused(
         refused.append("a KV cache other than FP8 or NVFP4")
     if topology is None:
         refused.append("a parallel layout no target runs")
-    if spec_config is not None and speculation_miss is None:
-        window = _m31_drafter_window(spec_config)
-        max_seq_len = getattr(llm_args, "max_seq_len", None)
-        windowed = window is not None and (max_seq_len is None or window < max_seq_len)
-        if (
-            windowed
-            and llm_args.enable_chunked_prefill
-            and llm_args.kv_cache_config.host_cache_size in (None, 0)
-        ):
-            refused.append(
-                f"a DSpark drafter with a {window}-token window, chunked prefill and no host KV cache, whose "
-                "separate draft pool needs a history-first resize this engine does not have"
-            )
-        if (
-            windowed
-            and topology in ("tp2", "tp4", "tp8", "dep")
-            and _m31_disagg_generation(llm_args)
-        ):
-            refused.append(
-                f"a disaggregated generation worker with a {window}-token DSpark draft window, which this engine "
-                "does not carry from the context worker"
-            )
-    refused.extend(missing_defaults())
+    zero_init = os.environ.get(_KV_POOL_ZERO_INIT_ENV, "1")
+    if zero_init != "1":
+        refused.append(
+            f"{_KV_POOL_ZERO_INIT_ENV}={zero_init} (the MSA KV pool must be zero-initialized)"
+        )
     return refused
 
 
@@ -516,14 +612,34 @@ def route(
 
         return ModelingV2MiniMaxM3Nvfp4Sm107Tp8
 
-    # MiniMax-M3.1-Flash (the same architecture class and shape, another checkpoint) on Rubin GPUs (sm107): tp2 / tp4 /
+    # MiniMax-M3.1-Flash (the same architecture class and shape, another checkpoint): the sm103 DEP4 context worker,
+    # and on Rubin GPUs (sm107): tp2 / tp4 /
     # tp8 with tensor-parallel attention and experts; the 2-rank context worker with EP2 experts and tensor-parallel
     # (tp2ctx) or attention-DP (dep2ctx) attention; the DEP4/8/16 generation worker (dep, built only when
     # modeling_v2 is set). A standalone MiniMax DSpark drafter or no speculative decoding.
     if shape == _SHAPE and _m31_mismatch(pretrained_config, text_config, quant_algo) is None:
+        # Checked first: the sm107 generation worker has the same attention-DP EP4 layout.
+        if compute_capability == _SM and _m31_sm103_dep4ctx_topology(mapping):
+            sm103_dep4ctx_refused = _m31_sm103_dep4ctx_refused(
+                llm_args, model_config, compute_capability, kv_cache_quant_algo, sparse
+            )
+            if sm103_dep4ctx_refused:
+                raise NoTarget(
+                    f"MiniMax-M3.1-Flash sm103 DEP4 context worker: {'; '.join(sm103_dep4ctx_refused)}; the "
+                    "sm103 (GB300) DEP4 ModelCore serves the context server of a disaggregated deployment with "
+                    "attention DP and EP4 MEGAMOE_CUTEDSL experts over 4 ranks and no expert load balancer, an "
+                    "NVFP4 KV cache, the msa sparse attention with an NVFP4 index-K cache, the fused QKV and index "
+                    "projection, index values off, top-16 blocks with 0 leading and 1 trailing forced block, head "
+                    "and index dims 128 with a RoPE dim of 64, and no speculative decoding"
+                )
+            from .minimax_m3_1_flash_nvfp4__sm_103__dep4ctx.modeling import (
+                ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx,
+            )
+
+            return ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx
         m31_topology = _m31_topology(mapping)
         m31_refused = _m31_refused(
-            llm_args, compute_capability, m31_topology, kv_cache_quant_algo, spec_config
+            compute_capability, m31_topology, kv_cache_quant_algo, spec_config
         )
         if not m31_refused and m31_topology == "tp2":
             # Its sparse layers run under a breakable prefill CUDA graph only with the five-way projection.

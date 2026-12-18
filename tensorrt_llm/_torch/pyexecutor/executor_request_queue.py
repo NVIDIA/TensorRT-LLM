@@ -12,7 +12,7 @@ from typing import Callable, Iterable, List, Literal, Optional
 import numpy as np
 
 from tensorrt_llm.bindings.executor import Request
-from tensorrt_llm.llmapi.disagg_utils import get_local_request_id
+from tensorrt_llm.disaggregated_params import get_local_request_id
 
 from ..distributed import Distributed
 from .llm_request import ExecutorRequest
@@ -76,6 +76,9 @@ class RequestQueueItem:
     # that owns such a request (see RequestBroadcaster).
     num_input_tokens: Optional[int] = None
     prompt_token_ids: Optional[np.ndarray] = None
+    # When the broadcast skips prompt IDs, merge_helix_requests uses
+    # num_input_tokens to reconstruct this rank's positions and placeholders.
+    gen_skip_prompt: bool = False
 
     def __post_init__(self) -> None:
         # Normalize bound inputs before any queue, ADP, or broadcast handoff.
@@ -149,6 +152,9 @@ class ExecutorRequestQueue:
         self._checkpoint_session: Optional[str] = None
         self._checkpoint_validation_token: Optional[str] = None
         self.batch_wait_timeout_ms = batch_wait_timeout_ms
+        # Optional predicate: when it returns True on a non-blocking fetch, the
+        # batch_wait_timeout_ms wait for more requests is skipped.
+        self.skip_batch_wait_when: Optional[Callable[[], bool]] = None
 
     def close_checkpoint_admission(self, session: str) -> None:
         """Latch public admission independently of memory sleep/wakeup.
@@ -565,6 +571,13 @@ class ExecutorRequestQueue:
             pass
 
         if not wait_for_batch or self.batch_wait_timeout_ms == 0:
+            return items
+
+        # A non-blocking fetch returns what the queue holds when the caller
+        # already has work for its next step.
+        if (timeout_secs is not None and timeout_secs <= 0
+                and self.skip_batch_wait_when is not None
+                and self.skip_batch_wait_when()):
             return items
 
         if len(items) >= self.max_batch_size:

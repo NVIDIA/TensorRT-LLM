@@ -448,9 +448,9 @@ def _validate_sparse_attention_runtime_config(
             raise ValueError(
                 "MiniMax-M3 fuse_qkv_index_projection=True requires the 'msa' implementation."
             )
-        if getattr(sparse_config, "indexer_kv_dtype", None) != "fp8":
+        if getattr(sparse_config, "indexer_kv_dtype", None) not in ("fp8", "nvfp4"):
             raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires indexer_kv_dtype='fp8'."
+                "MiniMax-M3 fuse_qkv_index_projection=True requires indexer_kv_dtype='fp8' or 'nvfp4'."
             )
         if (
             quant_config is None

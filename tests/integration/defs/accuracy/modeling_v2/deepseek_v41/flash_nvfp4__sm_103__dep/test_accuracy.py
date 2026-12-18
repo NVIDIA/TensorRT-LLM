@@ -88,3 +88,25 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Dep(_AttentionDpGenerationGate):
             if self.WORLD == 8
             else None,
         )
+
+    @skip_not_sm103
+    @pytest.mark.parametrize(
+        "world,batch",
+        [
+            pytest.param(8, 16, id="dep8", marks=_DEP8),
+            pytest.param(
+                8,
+                16,
+                id="dep8-b300",
+                marks=[
+                    *_DEP8,
+                    pytest.mark.skip_less_device(8),
+                    pytest.mark.skip_device_not_contain(["B300 SXM"]),
+                ],
+            ),
+            pytest.param(32, 25, id="dep32", marks=_DEP32),
+        ],
+    )
+    def test_mmmu(self, world, batch):
+        self.WORLD, self.BATCH = world, batch
+        self._run_mmmu()

@@ -959,6 +959,7 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             "dfc1_m_group": OptionalRequirement(int),
             "defer_consumer_until_full_ready": OptionalRequirement(bool),
             "fuse_ready_probe_and_linear1_claim": OptionalRequirement(bool),
+            "relaxed_poll": OptionalRequirement(bool),
             **_mixed_cga_impl_requirements(),
             "compute_cluster_count": OptionalRequirement(int),
             **shared_expert_impl_requirements(),
@@ -986,6 +987,7 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         self.fuse_ready_probe_and_linear1_claim = impl_desc.get(
             "fuse_ready_probe_and_linear1_claim", False
         )
+        self.relaxed_poll = bool(impl_desc.get("relaxed_poll", False))
         self.non_clc_mixed_cga_config = _make_non_clc_mixed_cga_config(impl_desc)
         self.launch_cluster_cnt_merge_as_preferred = self.non_clc_mixed_cga_config.launch_cluster_cnt_merge_as_preferred
         self.compute_cluster_count = impl_desc.get("compute_cluster_count", self.launch_cluster_cnt_merge_as_preferred)
@@ -1423,7 +1425,11 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             claim_target, stream_ends_before_target = resolve_phase_interleaved_fc1_claim_target(
                 Int32(self.minimum_global_fc1_claims), task_mapping_state
             )
-            spin_wait(fc1_counter_pointer, lambda value: value >= claim_target)
+            spin_wait(
+                fc1_counter_pointer,
+                lambda value: value >= claim_target,
+                relaxed_poll=self.relaxed_poll,
+            )
             # Exhaustion comes from the mapping, not the live counter, so every CTA of a cluster agrees on it.
             if stream_ends_before_target:
                 fc1_exhausted = Boolean(True)
@@ -1586,6 +1592,7 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             "dfc1_m_group",
             "defer_consumer_until_full_ready",
             "fuse_ready_probe_and_linear1_claim",
+            "relaxed_poll",
             "fc2_claims_per_token_block",
             "interleave_fc2_slots",
             "interleave_cycle_length",

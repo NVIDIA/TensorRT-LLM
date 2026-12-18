@@ -151,6 +151,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
                 raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
         self._pool_views: dict[int, torch.Tensor] = {}
         self._pool_manager: Optional[object] = None
+        self._pool_generation: int = -1
         self._logged = False
 
     @classmethod
@@ -267,10 +268,12 @@ class FlashAttn4GenerationFmha(PhasedFmha):
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         manager = metadata.kv_cache_manager
-        if self._pool_manager is not manager:
-            # The executor replaces the manager after memory estimation.
+        generation = getattr(manager, "pool_generation", 0)
+        if self._pool_manager is not manager or self._pool_generation != generation:
+            # The executor replaces or expands the manager in place after memory estimation.
             self._pool_views.clear()
             self._pool_manager = manager
+            self._pool_generation = generation
         layer_idx = self.attn.layer_idx
         pool = self._pool_views.get(layer_idx)
         if pool is None:

@@ -31,6 +31,7 @@ import torch
 from tensorrt_llm.logger import logger
 
 from ..autotuner import AutoTuner
+from ..configs.deepseek_v41 import decoder_pass_buckets
 from ..custom_ops.torch_custom_ops import MXFP8GemmRunner
 from ..modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
 from ..modules.mhc.hyper_connection import HCState
@@ -88,15 +89,6 @@ class PassRows:
             yield
         finally:
             metadata.all_rank_num_tokens = saved
-
-
-def decoder_pass_buckets(window: int, max_rows: int) -> tuple[int, ...]:
-    """Multiples of the replay window at most 1.5x apart, up to ``max_rows``."""
-    buckets, units = [], 1
-    while units * window < max_rows:
-        buckets.append(units * window)
-        units = units + 1 if units < 4 else units * 3 // 2
-    return (*buckets, max_rows)
 
 
 class PassGraphPool:
