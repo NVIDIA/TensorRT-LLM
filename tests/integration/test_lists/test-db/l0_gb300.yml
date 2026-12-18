@@ -41,7 +41,7 @@ l0_gb300:
   # (single GPU).
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_spec_gpu.py
   - unittest/disaggregated/test_mistral_large4_kv_transfer.py
-  - unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py
+  - unittest/_torch/moe/communication/test_nvshmem_ibgda_device_enum.py
   # ------------- PyTorch tests ---------------
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_vision.py::test_qwen4_exp_grouped_tower_matches_independent_items
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_multimodal_model.py::test_qwen4_exp_grouped_tower_matches_independent_items

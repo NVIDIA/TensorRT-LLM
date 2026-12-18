@@ -204,7 +204,7 @@ l0_dgx_b200:
   # - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_nvfp4_4gpus_static_eplb[moe_tactic=trtllm_gen] TIMEOUT (120)
   # - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4FlashBase::test_fp8_4gpus_static_eplb[moe_tactic=deepgemm.grouped_gemm] TIMEOUT (120)
   # ------------- MoE communication unit tests (multi-GPU) ---------------
-  - unittest/_torch/moe/multi_gpu/test_nvlink_one_sided.py TIMEOUT (30)
+  - unittest/_torch/moe/communication/test_nvlink_one_sided.py TIMEOUT (30)
   # ------------- VisualGen multi-GPU tests ---------------
   - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "not (TestTPAttention or test_tp_ulysses_combined)"
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"
