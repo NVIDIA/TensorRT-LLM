@@ -69,12 +69,13 @@ def test_readers_see_the_old_file_until_publication(tmp_path: Path, monkeypatch,
 
 
 class _FakeCaptures:
-    """Simulated devices and CUDA Graph captures: the current device, and the ID of the capture each device's
-    current stream records into (absent outside capture)."""
+    """Simulated devices, streams and CUDA Graph captures: the current device, the ID of the capture each device's
+    current stream records into (absent outside capture), and each device's current stream handle (default 0)."""
 
     def __init__(self):
         self.current = torch.device("cuda", 0)
         self.capture_ids = {}
+        self.streams = {}
         self.queries = 0
 
     @contextlib.contextmanager
@@ -95,12 +96,24 @@ class _FakeCaptures:
         finally:
             del self.capture_ids[device]
 
+    @contextlib.contextmanager
+    def stream(self, handle):
+        """Make stream `handle` current on the current device (in a capture: a stream forked into it)."""
+        previous = self.streams.get(self.current, 0)
+        self.streams[self.current] = handle
+        try:
+            yield
+        finally:
+            self.streams[self.current] = previous
+
     def is_current_stream_capturing(self):
         return self.current in self.capture_ids
 
-    def current_capture_id(self):
+    def current_capture(self):
         self.queries += 1
-        return self.capture_ids.get(self.current)
+        if self.current not in self.capture_ids:
+            return None
+        return self.capture_ids[self.current], self.streams.get(self.current, 0)
 
 
 @pytest.fixture
@@ -108,7 +121,7 @@ def captures(monkeypatch):
     fake = _FakeCaptures()
     monkeypatch.setattr(torch.cuda, "device", fake.device)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake.is_current_stream_capturing)
-    monkeypatch.setattr(plan_module, "_current_capture_id", fake.current_capture_id)
+    monkeypatch.setattr(plan_module, "_current_capture", fake.current_capture)
     monkeypatch.setattr(plan_module, "tvm_ffi", None)
     return fake
 
@@ -158,6 +171,26 @@ def test_each_capture_that_records_an_update_serves_only_its_own_runs(captures):
         plan._require_updated()
     with captures.capture(3):
         _refused(plan)
+
+
+def test_a_run_needs_the_update_on_its_own_stream_of_the_capture(captures):
+    plan = _new_plan()
+    with captures.capture(1):
+        plan.update()
+        plan._require_updated()
+        # A stream forked into the same capture may lack an event edge after the update.
+        with captures.stream(7):
+            _refused(plan)
+            plan.update()
+            plan._require_updated()
+        plan._require_updated()
+
+
+def test_after_an_eager_update_any_stream_may_run(captures):
+    plan = _new_plan()
+    plan.update()
+    with captures.capture(1), captures.stream(7):
+        plan._require_updated()
 
 
 def test_a_captured_update_does_not_ready_eager_runs(captures):

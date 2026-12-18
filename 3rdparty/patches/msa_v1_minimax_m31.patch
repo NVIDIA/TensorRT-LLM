@@ -2539,7 +2539,7 @@ index 37c495e..994c825 100644
 -__all__ = ["BatchDecodeIndexerPlan", "q8kv4", "q8kv8"]
 +__all__ = ["BatchDecodeIndexerPlan", "q8kv4"]
 diff --git a/inference/msa_v1/indexer/decode/plan.py b/inference/msa_v1/indexer/decode/plan.py
-index 345f929..8125806 100644
+index 345f929..1de8f87 100644
 --- a/inference/msa_v1/indexer/decode/plan.py
 +++ b/inference/msa_v1/indexer/decode/plan.py
 @@ -9,10 +9,12 @@ import cutlass.cute as cute  # noqa: PLR0402
@@ -2561,8 +2561,9 @@ index 345f929..8125806 100644
  _COMPILE_CACHE: dict[tuple, object] = {}
  
  
-+def _current_capture_id() -> int | None:
-+    """The ID of the CUDA Graph capture that the current stream records into, None outside capture.
++def _current_capture() -> tuple[int, int] | None:
++    """The ID of the CUDA Graph capture that the current stream records into and the stream's handle,
++    None outside capture.
 +
 +    Streams forked into one capture share its ID; IDs are unique over the lifetime of the process.
 +    """
@@ -2570,42 +2571,54 @@ index 345f929..8125806 100644
 +        return None
 +    from cuda.bindings import runtime as cudart
 +
-+    error, status, capture_id, *_ = cudart.cudaStreamGetCaptureInfo(
-+        torch.cuda.current_stream().cuda_stream
-+    )
++    stream = torch.cuda.current_stream().cuda_stream
++    error, status, capture_id, *_ = cudart.cudaStreamGetCaptureInfo(stream)
 +    if error != cudart.cudaError_t.cudaSuccess:
 +        raise RuntimeError(f"cudaStreamGetCaptureInfo failed: {error}")
 +    if status != cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive:
 +        raise RuntimeError(f"the current stream's capture is not active: {status}")
-+    return int(capture_id)
++    return int(capture_id), int(stream)
 +
 +
  class BatchDecodeIndexerPlan:
      """Own one step's logical schedule, shared read-only by layer wrappers.
  
-@@ -133,7 +154,10 @@ class BatchDecodeIndexerPlan:
+@@ -133,7 +154,11 @@ class BatchDecodeIndexerPlan:
                  )
              logger.info("Compiled decode plan in %.3fs", time.perf_counter() - started)
          self._compiled = _COMPILE_CACHE[key]
-+        # Whether an update ran outside capture. Until one has, run() is allowed only in a CUDA Graph
-+        # capture that recorded an update before it: the IDs of those captures, unique for the process.
++        # Whether an update ran outside capture. Until one has, run() is allowed only on a stream that
++        # recorded an update earlier in the same CUDA Graph capture: the (capture ID, stream handle)
++        # pairs of those updates. Capture IDs are unique for the process.
          self._initialized = False
-+        self._update_captures: set[int] = set()
++        self._update_captures: set[tuple[int, int]] = set()
  
      @staticmethod
      def workspace_size(batch_size, *, num_index_heads=1, query_length=8, device=None):
-@@ -156,11 +180,30 @@ class BatchDecodeIndexerPlan:
+@@ -152,15 +177,44 @@ class BatchDecodeIndexerPlan:
+         ) * 4
+ 
+     def update(self):
+-        """Refresh metadata without allocation, compilation or host synchronization."""
++        """Refresh metadata without allocation, compilation or host synchronization.
++
++        The update is one kernel on the current stream. A wrapper ``run()`` that reads it must be
++        ordered after it on the device: on the same stream, or on another stream that waits on a CUDA
++        event recorded after the update (in a CUDA Graph capture, an event edge between the two forked
++        streams). Sharing a capture is not enough: a ``run()`` on a sibling stream forked into the same
++        capture without such an edge may read the metadata before the update writes it.
++        """
          context = tvm_ffi.use_torch_stream() if tvm_ffi is not None else nullcontext()
          with torch.cuda.device(self.device), context:
              self._compiled(*self._tensors, *self._args)
 -        self._initialized = True
 +            if not self._initialized:
-+                capture_id = _current_capture_id()
-+                if capture_id is None:
++                capture = _current_capture()
++                if capture is None:
 +                    self._initialized = True
 +                    self._update_captures.clear()
 +                else:
-+                    self._update_captures.add(capture_id)
++                    self._update_captures.add(capture)
  
      def _require_updated(self):
 -        if not self._initialized:
@@ -2613,17 +2626,20 @@ index 345f929..8125806 100644
 +        """Refuse a run() that would read scheduler data no update has written before it.
 +
 +        Data is in place after an update that ran outside capture, or, within one CUDA Graph capture,
-+        after an update recorded earlier in that same capture: a graph replays its own update before
-+        its run(), whereas an update recorded in another graph is written only when that graph replays.
++        after an update recorded earlier on the same stream of that capture: a graph replays its own
++        update before its run(), whereas an update recorded in another graph is written only when that
++        graph replays. Before the first update outside capture, a run() on another stream of the capture
++        is refused, because event edges between the streams are not checked. After it, this check
++        passes and the caller keeps the ordering that ``update()`` documents.
 +        """
 +        if self._initialized:
 +            return
 +        with torch.cuda.device(self.device):
-+            capture_id = _current_capture_id()
-+        if capture_id is None or capture_id not in self._update_captures:
++            capture = _current_capture()
++        if capture is None or capture not in self._update_captures:
 +            raise RuntimeError(
 +                "shared_plan.update() must precede run(): run an update outside CUDA Graph capture "
-+                "first, or record one earlier in the same capture"
++                "first, or record one earlier on the same stream of the same capture"
 +            )
  
      def _check_binding(self, seq_lens, *, max_pages, num_index_heads, query_length):
