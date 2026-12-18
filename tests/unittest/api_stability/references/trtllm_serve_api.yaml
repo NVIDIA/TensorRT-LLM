@@ -1762,6 +1762,18 @@ models:
         default: null
         status: prototype
         required: false
+      x264_preset:
+        kind: extension
+        type: Optional[Literal['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo']]
+        default: null
+        status: prototype
+        required: false
+      x264_crf:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
       extra_params:
         kind: extension
         type: Optional[Dict[str, Any]]
