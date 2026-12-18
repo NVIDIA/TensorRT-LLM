@@ -517,6 +517,7 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_t2v_smoke TIMEOUT (20)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_i2v_smoke TIMEOUT (20)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_nano_transfer_auto_multiview_example TIMEOUT (30)
+  - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_nano_sim_auto_multiview_example TIMEOUT (30)
   - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_flashinfer_step] TIMEOUT (20)
   - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_trtllm_sage_layer] TIMEOUT (20)
   - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_cudnn_layer] TIMEOUT (20)

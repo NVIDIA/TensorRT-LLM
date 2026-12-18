@@ -1256,21 +1256,21 @@ def _cosmos3_multiview_sample_dir():
     return sample_dir
 
 
-def test_cosmos3_nano_transfer_auto_multiview_example(_visual_gen_deps, llm_root, llm_venv):
-    """Run the multiview example on the checkpoint's sample cameras.
+def _run_cosmos3_multiview_example(
+    llm_root, llm_venv, *, model_subpath, config_name, output_name, num_frames, extra_args
+):
+    """Run ``cosmos3_multiview.py`` on the Transfer-Auto sample cameras; check every video.
 
-    Smoke tier: one video per camera, at the requested shape, with non-black frames.
+    Smoke tier: one video per camera, at the requested shape, with non-black generated frames.
     """
     import av
     import numpy as np
 
-    model_path = _lpips_model_path(COSMOS3_MULTIVIEW_MODEL_SUBPATH)
-    _require_exists(model_path, "Cosmos3-Nano-Transfer-Auto checkpoint", is_dir=True)
+    model_path = _lpips_model_path(model_subpath)
+    _require_exists(model_path, f"{model_subpath} checkpoint", is_dir=True)
     sample_dir = _cosmos3_multiview_sample_dir()
 
-    out_dir = Path(
-        llm_venv.get_working_directory(), "visual_gen_output", "cosmos3_multiview_example"
-    )
+    out_dir = Path(llm_venv.get_working_directory(), "visual_gen_output", output_name)
     out_dir.mkdir(parents=True, exist_ok=True)
     output_paths = [out_dir / f"{camera}.mp4" for camera in COSMOS3_MULTIVIEW_CAMERAS]
     for stale_path in output_paths:
@@ -1280,9 +1280,7 @@ def test_cosmos3_nano_transfer_auto_multiview_example(_visual_gen_deps, llm_root
     script_path = os.path.join(
         llm_root, "examples", "visual_gen", "models", "cosmos3", "cosmos3_multiview.py"
     )
-    config_path = os.path.join(
-        llm_root, "examples", "visual_gen", "configs", "cosmos3-nano-transfer-auto-1gpu.yaml"
-    )
+    config_path = os.path.join(llm_root, "examples", "visual_gen", "configs", config_name)
     assert os.path.isfile(script_path), f"Example script not found: {script_path}"
     assert os.path.isfile(config_path), f"Config not found: {config_path}"
 
@@ -1302,8 +1300,6 @@ def test_cosmos3_nano_transfer_auto_multiview_example(_visual_gen_deps, llm_root
             *[str(sample_dir / "wsm" / f"{camera}.mp4") for camera in cameras],
             "--vision_videos",
             *[str(sample_dir / "rgb" / f"{camera}.mp4") for camera in cameras],
-            "--negative_prompt_file",
-            str(sample_dir / "captions" / "negative_prompt.txt"),
             "--model_mode",
             "image2video",
             "--height",
@@ -1311,23 +1307,17 @@ def test_cosmos3_nano_transfer_auto_multiview_example(_visual_gen_deps, llm_root
             "--width",
             str(COSMOS3_MULTIVIEW_WIDTH),
             "--num_frames",
-            str(COSMOS3_MULTIVIEW_EXAMPLE_NUM_FRAMES),
-            "--num_inference_steps",
-            str(COSMOS3_MULTIVIEW_EXAMPLE_NUM_INFERENCE_STEPS),
+            str(num_frames),
             "--seed",
             str(COSMOS3_MULTIVIEW_SEED),
             "--output_dir",
             str(out_dir),
+            *extra_args,
         ],
         env={"TRTLLM_DISABLE_COSMOS3_GUARDRAILS": "1"},
     )
 
-    expected_shape = (
-        COSMOS3_MULTIVIEW_EXAMPLE_NUM_FRAMES,
-        COSMOS3_MULTIVIEW_HEIGHT,
-        COSMOS3_MULTIVIEW_WIDTH,
-        3,
-    )
+    expected_shape = (num_frames, COSMOS3_MULTIVIEW_HEIGHT, COSMOS3_MULTIVIEW_WIDTH, 3)
     for path in output_paths:
         assert path.is_file(), f"Example did not produce {path}"
         with av.open(str(path)) as container:
@@ -1335,6 +1325,46 @@ def test_cosmos3_nano_transfer_auto_multiview_example(_visual_gen_deps, llm_root
                 [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
             )
         assert frames.shape == expected_shape, f"{path}: decoded shape {frames.shape}"
-        # Frame 0 is the conditioning frame; frames 1-4 decode from the generated latent.
+        # Frame 0 is the conditioning frame; the later frames decode from generated latents.
         frame_means = frames[1:].mean(axis=(1, 2, 3))
         assert (frame_means > 1.0).all(), f"{path}: black generated frames, means {frame_means}"
+
+
+def test_cosmos3_nano_transfer_auto_multiview_example(_visual_gen_deps, llm_root, llm_venv):
+    """Run the multiview example on the checkpoint's sample cameras (smoke tier)."""
+    sample_dir = _cosmos3_multiview_sample_dir()
+    _run_cosmos3_multiview_example(
+        llm_root,
+        llm_venv,
+        model_subpath=COSMOS3_MULTIVIEW_MODEL_SUBPATH,
+        config_name="cosmos3-nano-transfer-auto-1gpu.yaml",
+        output_name="cosmos3_multiview_example",
+        num_frames=COSMOS3_MULTIVIEW_EXAMPLE_NUM_FRAMES,
+        extra_args=[
+            "--negative_prompt_file",
+            str(sample_dir / "captions" / "negative_prompt.txt"),
+            "--num_inference_steps",
+            str(COSMOS3_MULTIVIEW_EXAMPLE_NUM_INFERENCE_STEPS),
+        ],
+    )
+
+
+# Cosmos3-Nano-Sim-Auto generates the same request chunk by chunk with its fixed 4-step sampler
+# (the pipeline defaults). 29 frames = 8 latent frames: latent 0 is the conditioning frame and
+# latents 1-3 and 4-6 are full chunks and latent 7 a partial one, so the last chunk reads a
+# rolling memory from which a chunk was evicted.
+COSMOS3_SIM_AUTO_MODEL_SUBPATH = "Cosmos3-Nano-Sim-Auto"
+COSMOS3_SIM_AUTO_EXAMPLE_NUM_FRAMES = 29
+
+
+def test_cosmos3_nano_sim_auto_multiview_example(_visual_gen_deps, llm_root, llm_venv):
+    """Run the multiview example with Cosmos3-Nano-Sim-Auto on the Transfer-Auto sample cameras."""
+    _run_cosmos3_multiview_example(
+        llm_root,
+        llm_venv,
+        model_subpath=COSMOS3_SIM_AUTO_MODEL_SUBPATH,
+        config_name="cosmos3-nano-sim-auto-1gpu.yaml",
+        output_name="cosmos3_sim_auto_example",
+        num_frames=COSMOS3_SIM_AUTO_EXAMPLE_NUM_FRAMES,
+        extra_args=[],
+    )

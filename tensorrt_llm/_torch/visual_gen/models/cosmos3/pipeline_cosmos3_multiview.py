@@ -317,6 +317,20 @@ def validate_safetensors_shard_layout(weight_dir: Union[str, Path]) -> None:
             )
 
 
+# The media and caption limits of a multiview request, shared by the multiview pipelines.
+MULTIVIEW_MEDIA_DESCRIPTION = (
+    "control and vision are encoded MP4/AVI video bytes or a uint8 [T, H, W, 3] tensor; over "
+    "trtllm-serve (JSON) send them as plain single-line (unwrapped) base64 strings (no data: "
+    "URI prefix). For video bytes and tensors alike, the size the cover resize to the request "
+    f"height x width scales a frame to may be at most {MAX_CAMERA_RESIZE_PIXELS} pixels. An "
+    f"encoded video's coded frame size (width * height) may be at most {MAX_CAMERA_VIDEO_PIXELS} "
+    f"pixels (3840x2160); it is decoded {CAMERA_DECODE_BATCH_FRAMES} frames at a time, each "
+    "batch resized to the request size before the next. A caption, and "
+    f"per_view_negative_prompt, may take at most {MAX_CAPTION_TOKENS} tokens in the chat "
+    "template with its system prompt; a longer one is rejected, never truncated."
+)
+
+
 @register_pipeline(
     "Cosmos3MultiviewPipeline",
     hf_ids=["nvidia/Cosmos3-Nano-Transfer-Auto"],
@@ -593,18 +607,7 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                     "[{camera_key, caption, control, vision}] (control on every camera or "
                     "none), optional "
                     "per_view_negative_prompt, control_guidance (1.0) and flow_shift "
-                    f"(default {DEFAULT_FLOW_SHIFT}). control and vision are encoded MP4/AVI "
-                    "video bytes or a uint8 [T, H, W, 3] tensor; over trtllm-serve (JSON) send "
-                    "them as plain single-line (unwrapped) base64 strings (no data: URI "
-                    "prefix). For video bytes and tensors alike, the size the cover resize to "
-                    "the request height x width scales a frame to may be at most "
-                    f"{MAX_CAMERA_RESIZE_PIXELS} pixels. An encoded video's coded frame size "
-                    f"(width * height) may be at most {MAX_CAMERA_VIDEO_PIXELS} pixels "
-                    "(3840x2160); it is decoded "
-                    f"{CAMERA_DECODE_BATCH_FRAMES} frames at a time, each batch resized to the "
-                    "request size before the next. A caption, and per_view_negative_prompt, "
-                    f"may take at most {MAX_CAPTION_TOKENS} tokens in the chat template with "
-                    "its system prompt; a longer one is rejected, never truncated."
+                    f"(default {DEFAULT_FLOW_SHIFT}). " + MULTIVIEW_MEDIA_DESCRIPTION
                 ),
                 validator=functools.partial(
                     validate_multiview_extra_param,
