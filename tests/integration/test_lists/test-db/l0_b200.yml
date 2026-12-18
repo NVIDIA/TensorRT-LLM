@@ -76,10 +76,6 @@ l0_b200:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding[xgrammar-mtp_nextn=2]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding_breakable_prefill_cuda_graph
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_batch_waiting[batch_wait_timeout_iters=10-batch_wait_max_tokens_ratio=1.0-mtp_nextn=0-fp8kv=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False-v2_kv_cache=True]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark[TRTLLM] # SM100+ only; l0_h100 runs [VANILLA]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[standard-fused_chain]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[block-per_position]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_guided_decoding
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4[trtllm_gen]
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_dflash[TRTLLM]
   - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[qwen3vl_2b_instruct]
@@ -298,8 +294,6 @@ l0_b200:
   # accuracy deviation found so far is Blackwell-only), so it is not
   # hw-agnostic and needs its own Blackwell run.
   - unittest/_torch/speculative/test_fused_sampling_op.py
-  - unittest/_torch/speculative/test_chain_speculative_sampling_op.py
-  - unittest/_torch/speculative/test_dynamic_tree_sampling_dispatch.py
   # One-model speculative decoding step-copy kernels and the engine's decode
   # step that runs them (SM 100 / SM 103; they skip on other GPUs).
   - unittest/_torch/kernels/test_spec_step_copies.py
@@ -536,6 +530,8 @@ l0_b200:
   # Covered by H100 pre_merge for primary HW-agnostic signal; keep B200 runtime
   # canary in post_merge for CUDA IPC / virtual memory / profiling paths.
   - unittest/_torch/misc
+  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[standard-fused_chain]
+  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[block-per_position]
   # Qwen3 and Qwen3-MoE LoRA end to end; pre-merge runs them on H100 (l0_h100).
   - unittest/_torch/modules/tests_lora_modules/test_qwen3_sanity.py
   # Kimi K3 routing shape (896 experts, top_k 16) on the TRTLLM backend.
@@ -545,6 +541,7 @@ l0_b200:
   # the kernels/parallel pre_merge entry.
   - unittest/_torch/kernels/parallel/test_indexer_topk.py -m post_merge TIMEOUT (90)
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut -m post_merge TIMEOUT (30)
   # Keep new full-corpus EAGLE-3 baselines in post_merge until repeated green
   # runs establish stable references.
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=0-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False]

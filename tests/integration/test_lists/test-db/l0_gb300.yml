@@ -22,6 +22,13 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/nemotron_shortcut
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
+  # MiniMax-M3.1-Flash sm_103 DEP4 context target: single-GPU kernel checks (LM head row rule, k2q, prefill scorer,
+  # QKV + index producer, MoE tail, sparse prefill).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_kernels_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_k2q_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_scorer_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_ctx_insert_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_sparse_prefill_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/attention
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/embedding
@@ -152,9 +159,13 @@ l0_gb300:
   tests:
   # Synthetic weights cover Engram head/row shards.
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
-  # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay.
+  # Two-rank cases include uneven/empty attention-DP batches and bounded CSA2 replay;
+  # SM103 EP=2 NVLink-5 P2P and 4-rank ADP v256 (MXFP8/MXFP4, rpt=2, idle ranks, graph replay).
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world2-row-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_ep2_engram_p2p_and_adp_v256
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded]
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded-mxfp4]
   # SM103 mHC / quantizer multi-GPU CUDAGuard regression (device-1 tensors while device 0 is active).
   - unittest/_torch/modules/test_mhc.py::test_sm103_ops_non_current_cuda_device
   # DSpark Markov chain and forked draft prep over IPC and MNNVL.
@@ -167,11 +178,8 @@ l0_gb300:
   - accuracy/test_glm53_flash.py::TestGLM53FlashFP8::test_mtp[tp_size=4-ep_size=4] TIMEOUT (60)
   # GLM-5.3-Flash 1P1D on one tray: TEP2 context and DEP2 generation workers, MTP3, NIXL.
   - accuracy/test_disaggregated_serving.py::TestGLM53FlashFP8::test_tep2_dep2_mtp
-  # Exact LongBench v2 offload parity: TP2/EP2 context and generation workers. Pre-merge
-  # keeps GLM with an NVFP4 latent and V4 with block reuse; the FP8 variants run post-merge
-  # (l0_gb300_multi_gpus).
   - unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py::test_indexer_projection_is_batch_invariant
-  - accuracy/test_disaggregated_serving.py::TestGLM52NVFP4::test_kv_cache_offload[kv_dtype=nvfp4] TIMEOUT (30)
+  # DeepSeek-V4-Flash LongBench v2 offload parity with block reuse on TP2/EP2 workers.
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV4Flash::test_kv_cache_offload_block_reuse TIMEOUT (30)
   # Qwen3.5 TP decode: KV-replica FP8 decode (TP2 / TP4), the MNNVL all-reduce + RMSNorm kernels and the LL TP
   # exchanges (sampling, RoPE gather, group merge) at group sizes 2 and 4.

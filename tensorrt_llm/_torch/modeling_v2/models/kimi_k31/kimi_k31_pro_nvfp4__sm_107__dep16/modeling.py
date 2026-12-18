@@ -3742,7 +3742,7 @@ class DFlashWorker(RubinDFlash2WorkerMixin, UnifiedDraftCacheWorkerMixin, _Engin
         if spec_metadata is not None and spec_metadata.is_cuda_graph and not capturing:
             return  # graph warmup: the engine forced nothing
         gen = out[num_contexts:]
-        forced = self._forced_rows(gen.shape[0])
+        forced = self._forced_rows(gen.shape[0], spec_metadata)
         if forced is None:
             self._forced[0].add_(gen.shape[0])
             self._forced[1].add_(gen.sum())
