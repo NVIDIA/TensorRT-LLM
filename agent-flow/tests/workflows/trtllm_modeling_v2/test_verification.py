@@ -172,7 +172,7 @@ def test_a_run_whose_e2e_runs_pytest_delivers_that_test_as_its_ci_test(tmp_path)
     assert feature == "core" and set(nodes) == {LONG.format(member=m) for m in ("tep4", "dep4")}
     # Delivery holds the pytest test to the CI registration, not the e2e test the run never writes.
     workflow = _workflow(tmp_path, data)
-    workflow._gate_env = lambda: _environment(world_size=4)
+    workflow.gate_env = lambda: _environment(world_size=4)
     workflow._git = lambda *_a, **_k: ""
     found = {c.name: c for c in completion.delivery_report(workflow).checks}
     assert found["tests:accuracy-file"].detail == "missing: tests/x/test_a.py"
@@ -258,6 +258,35 @@ def test_a_changed_entry_changes_the_check_and_its_purpose_does_not(tmp_path):
     assert first["core:long_ctx@tep4"].inputs != second["core:long_ctx@tep4"].inputs
     # The flow's own checks keep their verdicts.
     assert first["core:e2e@tep4"].inputs == second["core:e2e@tep4"].inputs
+
+
+def test_transport_and_cache_env_settings_do_not_invalidate_check_inputs(tmp_path):
+    base_spec = _spec(tmp_path)
+    first = _contract(_load(tmp_path, base_spec))
+
+    infra_spec = _spec(tmp_path)
+    infra_spec["environment"]["env"].update(
+        {
+            "OMPI_MCA_btl_tcp_if_include": "bond0",
+            "PRTE_ALLOW_RUN_AS_ROOT": "1",
+            "PMIX_MCA_gds": "hash",
+            "TMPDIR": "/var/tmp/run",
+            "PIP_CACHE_DIR": "/scratch/pip",
+            "NCCL_SOCKET_IFNAME": "bond0",
+        }
+    )
+    with_infra = _contract(_load(tmp_path, infra_spec))
+    assert with_infra["core:e2e@tep4"].inputs == first["core:e2e@tep4"].inputs
+
+    for key, val in (
+        ("TRTLLM_MODEL_CUSTOM_SWITCH", "rank"),
+        ("LLM_MODELS_ROOT", "/alt/models"),
+        ("NCCL_ALGO", "Ring"),
+    ):
+        semantic_spec = _spec(tmp_path)
+        semantic_spec["environment"]["env"][key] = val
+        with_semantic = _contract(_load(tmp_path, semantic_spec))
+        assert with_semantic["core:e2e@tep4"].inputs != first["core:e2e@tep4"].inputs, key
 
 
 def test_the_bring_up_holds_the_flows_own_engine_checks_only(tmp_path):
@@ -533,10 +562,8 @@ def test_a_speculators_benchmark_needs_the_row_its_engine_is_matched_to(tmp_path
     rows = [{"accuracy": 80.0}, {"spec_dec_algo": "MTP", "accuracy": 79.0}]
     (repo / e2e.REFERENCES_DIR / "gsm8k.yaml").write_text(yaml.safe_dump({"Qwen/Qwen3-8B": rows}))
     preflight.check_accuracy_anchors(data)
-    # The check reads the same row its runner is judged by.
-    runner = CheckRunner(_workflow(tmp_path, data))
-    assert runner._reference_row("mtp", data, "gsm8k") == 79.0
-    assert runner._reference_row("core", data, "gsm8k") == 80.0
+    assert accuracy_checks.lookup_reference_row(data, "mtp", "gsm8k").score == 79.0
+    assert accuracy_checks.lookup_reference_row(data, "core", "gsm8k").score == 80.0
     # A spec that names another spec_dec_algo than the engine runs is refused.
     spec["accuracy"]["discriminators"] = {"mtp": {"spec_dec_algo": "Eagle3"}}
     with pytest.raises(preflight.PreflightError, match="but its engine runs 'MTP'"):
@@ -703,6 +730,20 @@ def _tree_runner(repo: Path = Path(__file__).resolve().parents[4]):
     return module
 
 
+def test_a_case_scores_gsm8k_under_the_inferencex_protocol_when_its_test_names_it(tmp_path):
+    # A model that reasons first is scored as InferenceX does: the chat template, a 12288-token
+    # budget and strict-match, which accuracy_core's GSM8KInferenceX task carries itself.
+    tests = {"core": {"e2e": {"datasets": ["generate", "gsm8k_inferencex"]}}}
+    data = _load(tmp_path, _spec(tmp_path, tests))
+    case = e2e.build_case(_environment(), data, _test(data, "core", "e2e"), "dep4", [])
+    [benchmark] = [d for d in case["datasets"] if d["kind"] == "benchmark"]
+    assert (benchmark["name"], benchmark["task"]) == ("gsm8k_inferencex", "GSM8KInferenceX")
+    parsed = _tree_runner().parse_cases(e2e.build_cases(data, "Qwen/Qwen3-8B", [case]))[0]
+    assert [d["task"] for d in parsed["datasets"] if d["kind"] == "benchmark"] == [
+        "GSM8KInferenceX"
+    ]
+
+
 @pytest.mark.parametrize(
     "acceptance",
     [
@@ -734,9 +775,9 @@ def test_e2e_cases_carry_per_unit_model_key_and_tree_runner_reads_each(tmp_path)
     contract = contract_mod.compile_contract(data, world_size=4)
     workflow = SimpleNamespace(
         task_data=data,
-        _contract=contract,
-        _preflight=SimpleNamespace(family="qwen", target_rel="qwen3_8b__sm_103__default"),
-        _gate_env=lambda: _environment(),
+        contract=contract,
+        preflight=SimpleNamespace(family="qwen", target_rel="qwen3_8b__sm_103__default"),
+        gate_env=lambda: _environment(),
         workspace=tmp_path / "ws",
     )
     document = e2e_tests.cases(workflow)
@@ -1323,7 +1364,6 @@ def test_gate_cli_disagg_receives_staged_dataset(tmp_path, monkeypatch):
     data = _load(tmp_path, spec)
     task_file = ws / "task.yaml"
     task_file.write_text(yaml.safe_dump(spec), encoding="utf-8")
-    monkeypatch.setattr(datasets_mod, "status", lambda _ws: {"gsm8k": {"status": "ready"}})
     monkeypatch.setattr(datasets_mod, "wait", lambda _ws, _name: "/staged/gsm8k")
 
     seen: list[dict] = []
@@ -1369,8 +1409,8 @@ def _workflow(tmp_path, data):
     workflow = TrtllmModelingV2Workflow(workspace=tmp_path / "ws")
     workflow.environment = _environment()
     workflow.task_data = data
-    workflow._contract = contract_mod.compile_contract(data, world_size=4)
-    workflow._preflight = SimpleNamespace(family=FAMILY, target_rel=TARGET)
+    workflow.contract = contract_mod.compile_contract(data, world_size=4)
+    workflow.preflight = SimpleNamespace(family=FAMILY, target_rel=TARGET)
     return workflow
 
 
@@ -1381,7 +1421,7 @@ def test_a_checkpoint_outside_the_models_root_is_said_when_the_test_is_written(t
 
     def written(spec) -> str:
         workflow = _workflow(tmp_path, _load(tmp_path, spec))
-        workflow._gate_env = lambda: _environment(world_size=4)
+        workflow.gate_env = lambda: _environment(world_size=4)
         workflow.dry_run = True
         console = Console(record=True, width=300)
         assert e2e_tests.write(workflow, console) == []
@@ -1447,6 +1487,20 @@ def test_a_failing_dataset_fails_the_check_and_says_which(tmp_path):
     )
     assert not result.passed and "gsm8k FAILED (40" in result.detail
     assert result.floor == 81.7 and "accuracy_core" in result.floor_rule
+
+
+def test_an_explicit_corpus_does_not_bind_an_unused_missing_default(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import datasets
+
+    spec = _spec(tmp_path)
+    spec["accuracy"]["dataset_path"] = str(tmp_path / "missing")
+    spec["verification"] = {"core": {"e2e": {"evaluator_kwargs": {"dataset_path": "/other/gsm8k"}}}}
+    data = _load(tmp_path, spec)
+    workflow = _workflow(tmp_path, data)
+    check = _contract(data)["core:e2e@tep4"]
+    assert not datasets.benchmarks(data)
+    result = CheckRunner(workflow)._gate_call(check)(lambda cmd, *_: e2e_answer(cmd))
+    assert result.passed, result.detail
 
 
 def test_a_check_with_no_result_lines_says_what_pytest_said(tmp_path):
@@ -1638,6 +1692,7 @@ def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path, suffix):
 
     def shell(command, env, timeout):
         assert "test_long[tep4]" in command and "MV2FLOW_MEMBER" in command
+        assert "-s" in shlex.split(command)
         model_core_records(command, TARGET + suffix, 4)
         _report(gates, "long_ctx", "core", "tep4").write_text(PASS)
         return CommandResult(returncode=0)
@@ -1646,22 +1701,6 @@ def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path, suffix):
     assert result.name == "long_ctx" and result.passed == (not suffix), result.detail
     if suffix:
         assert TARGET.replace("/", ".") + suffix in result.detail
-
-
-def test_a_second_cell_on_the_same_commit_updates_the_best_count(tmp_path, monkeypatch):
-    workflow = _workflow(tmp_path, _load(tmp_path, _spec(tmp_path)))
-    first, second = (
-        contract_mod.Check("core", "e2e", member, "delivery") for member in ("tep4", "dep4")
-    )
-    workflow._contract = contract_mod.Contract((first, second))
-    monkeypatch.setattr(workflow, "_milestone_commit", lambda *args: "abc")
-    pointed = []
-    monkeypatch.setattr(workflow, "_point_branch", lambda *args: pointed.append(args) or "best")
-    for count in (1, 2):
-        holding = (first, second)[:count]
-        workflow._mark_cells("tree", contract_mod.Evaluation(holding, (), ()))
-        assert contract_mod.load_cells(workflow.workspace)["best"]["cells"] == count
-    assert len(pointed) == 1
 
 
 def test_dry_run_reports_the_selected_pytest_parameter_ids(tmp_path):
@@ -1689,7 +1728,7 @@ def test_dry_run_reports_the_selected_pytest_parameter_ids(tmp_path):
         'def test_routing(arch):\n    raise AssertionError("test body executed")\n'
     )
     workflow = _workflow(tmp_path, data)
-    workflow._shell_runner_override = default_shell_runner
+    workflow.shell_runner_override = default_shell_runner
     state = SimpleNamespace(
         environment=RunEnvironment(kind="local", python=sys.executable), world_size=4, notes=[]
     )
@@ -1710,7 +1749,7 @@ def test_what_a_test_reads_counts_as_a_check_input(tmp_path):
     other = e2e.generated_paths(FAMILY, "other")[1]
     (repo / other).parent.mkdir(parents=True)
     (repo / other).write_text("cases: []")
-    keep = _workflow(tmp_path, data)._gate_inputs(repo)
+    keep = _workflow(tmp_path, data).gate_inputs_of(repo)
     assert not gate_relevant(other, keep=keep)
     # Under tests/, which no check reads otherwise: a change to one changes what a test measures.
     assert {"tests/x/test_a.py", "tests/x/test_b.py", e2e.RUNNER_MODULE} <= keep
@@ -1899,8 +1938,8 @@ def test_a_check_reads_its_own_results_not_a_workers_run_of_the_same_test(tmp_pa
 # ----------------------------------------------------------------------------- landing budget
 
 
-def test_every_catalog_dataset_has_a_positive_reference_timing():
-    assert set(verification_mod.DATASET_REF_MINUTES) == set(verification_mod.DATASETS)
+def test_reference_timings_only_cover_datasets_with_an_estimate():
+    assert set(verification_mod.DATASET_REF_MINUTES) <= set(verification_mod.DATASETS)
     assert all(m > 0 for m in verification_mod.DATASET_REF_MINUTES.values())
     assert verification_mod.HEAVY_DATASETS <= set(verification_mod.BENCHMARKS)
     assert verification_mod.LONG_OUTPUT_BENCHMARKS <= verification_mod.HEAVY_DATASETS
@@ -1939,6 +1978,8 @@ def test_estimate_run_minutes_scales_thinking_without_double_counting_long_cot()
     thinking = {"chat_template_kwargs": {"enable_thinking": True}}
     no_thinking = {"chat_template_kwargs": {"enable_thinking": False}}
 
+    inferencex = replace(gsm, datasets=("generate", "gsm8k_inferencex"))
+    assert verification_mod.estimate_run_minutes(inferencex, evaluator_kwargs=thinking) is None
     assert verification_mod.estimate_run_minutes(gsm) == 6.5
     assert verification_mod.estimate_run_minutes(gsm, evaluator_kwargs=no_thinking) == 6.5
     assert verification_mod.estimate_run_minutes(gsm, evaluator_kwargs=thinking) == 30.5
@@ -2054,13 +2095,12 @@ def test_bootstrap_prints_and_journals_landing_budget(tmp_path):
     }
     data = _load(tmp_path, _spec(tmp_path, tests))
     workflow = _workflow(tmp_path, data)
-    workflow._gate_env = lambda: _environment(world_size=4)
+    workflow.gate_env = lambda: _environment(world_size=4)
     sections: list[tuple[str, str]] = []
     workflow.journal = SimpleNamespace(section=lambda title, body: sections.append((title, body)))
     console = Console(record=True, width=200)
 
-    bootstrap._note_coverage(workflow, console)
-    bootstrap._write_contract(workflow)
+    bootstrap._write_contract(workflow, console)
 
     printed = console.export_text()
     assert "3 landing (~45 min est. run time" in printed
@@ -2264,7 +2304,6 @@ def test_custom_reference_reaches_generated_case(tmp_path: Path, external: bool)
     assert "81.092" in preflight.check_accuracy_anchors(data)[0]
     checked = delivery.check_accuracy_reference(repo, None, model, task_data=data)[0]
     assert checked.passed and "81.092" in checked.detail
-    assert CheckRunner(wf)._reference_row("core", data, "gsm8k") == 81.092
     case = next(c for c in _tree_runner().parse_cases(e2e_tests.cases(wf)) if c["test"] == "e2e")
     benchmark = next(x for x in case["datasets"] if x["kind"] == "benchmark")
     if external:
@@ -2394,6 +2433,11 @@ def test_an_acceptance_test_that_scores_no_benchmark_stages_the_default_one(tmp_
     data = _load(tmp_path, _spec(tmp_path, tests, features=["mtp"]))
     # Its workload is drawn from the default benchmark's dataset, so that one is staged.
     assert datasets.benchmarks(data) == [verification_mod.DEFAULT_BENCHMARK]
+    tests["mtp"]["accept"]["datasets"] = ["mmlu", "acceptance"]
+    data = _load(tmp_path, _spec(tmp_path, tests, features=["mtp"]))
+    assert datasets.benchmarks(data) == [verification_mod.DEFAULT_BENCHMARK]
+    data["accuracy"]["acceptance"] = {"prompts": ["Count to ten."]}
+    assert not datasets.benchmarks(data)
 
 
 def test_same_basename_model_roots_stage_separately(tmp_path: Path) -> None:
@@ -2539,6 +2583,57 @@ def test_build_case_forwards_model_name_to_external_reference_lookup_and_dataset
         model_name="org/override-model",
     )
     assert explicit["datasets"][0]["evaluator_kwargs"]["dataset_path"] == "/custom/mmlu"
+
+    # A host-local `accuracy.dataset_path` outside `LLM_MODELS_ROOT` for a known benchmark
+    # (`gsm8k`) is served through `staged_models_root_env` and omitted from `e2e_cases.yaml`.
+    local_spec = _spec(tmp_path, members=["tp1"])
+    local_spec["features"] = ["dflash"]
+    local_spec["accuracy"]["dataset_path"] = "/scratch/user/run/datasets/gsm8k"
+    local_data = _load(tmp_path, local_spec)
+    dflash_case = e2e.build_case(
+        _environment(),
+        local_data,
+        _test(local_data, "dflash", "e2e"),
+        "tp1",
+        ["dflash"],
+    )
+    by_name = {d["name"]: d for d in dflash_case["datasets"]}
+    assert "dataset_path" not in by_name["gsm8k"]["evaluator_kwargs"]
+    assert by_name["acceptance"]["workload"]["dataset"]["source"] == (
+        "${LLM_MODELS_ROOT}/datasets/openai/gsm8k"
+    )
+    assert by_name["acceptance"]["workload"]["dataset"]["config"] == "main"
+
+    # Even with no `LLM_MODELS_ROOT` declared in `environment.env`, known-benchmark
+    # `accuracy.dataset_path` stays out of committed `e2e_cases.yaml` and mounts at runtime.
+    from agent_flow.workflows.trtllm_modeling_v2.checks import gate_cli
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import RunEnvironment
+
+    ds_dir = tmp_path / "offline-gsm8k"
+    ds_dir.mkdir()
+    (ds_dir / "main.parquet").write_text("ok", encoding="utf-8")
+    rootless_spec = _spec(tmp_path, members=["tp1"])
+    rootless_spec["environment"].pop("env", None)
+    rootless_spec["accuracy"]["dataset_path"] = str(ds_dir)
+    rootless_data = _load(tmp_path, rootless_spec)
+    rootless_case = e2e.build_case(
+        RunEnvironment(kind="local", python="/p", env={}),
+        rootless_data,
+        _test(rootless_data, "core", "e2e"),
+        "tp1",
+        [],
+    )
+    rootless_by_name = {d["name"]: d for d in rootless_case["datasets"]}
+    assert "dataset_path" not in rootless_by_name["gsm8k"]["evaluator_kwargs"]
+    mounted = gate_cli.staged_models_root_env(
+        None, rootless_data, ["gsm8k"], overlay_dir=tmp_path / "ov"
+    )
+    assert (
+        Path(mounted["LLM_MODELS_ROOT"]) / "datasets/openai/gsm8k"
+    ).resolve() == ds_dir.resolve()
+    rootless_data["accuracy"]["dataset_path"] = str(tmp_path / "missing-gsm8k")
+    with pytest.raises(ValueError, match="accuracy.dataset_path does not exist"):
+        gate_cli.staged_models_root_env(tmp_path / "ws", rootless_data, ["gsm8k"])
 
 
 def test_named_serve_tests_use_unique_workdirs_and_apply_test_env(tmp_path: Path) -> None:

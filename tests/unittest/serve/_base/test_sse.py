@@ -15,8 +15,8 @@
 """The chat SSE generator (``tensorrt_llm/serve/_base/sse.py``), driven with fakes.
 
 The server and the engine promise are local stand-ins: the generator reads
-three things from the server (``postproc_worker_enabled``, the adjusted clock
-and ``_extract_metrics``) and iterates the promise, and nothing else.
+three things from the server (``_postproc``, the adjusted clock and
+``_extract_metrics``) and iterates the promise, and nothing else.
 """
 
 import asyncio
@@ -29,6 +29,7 @@ import pytest
 from tensorrt_llm.executor.request import PostprocParams
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._base.sse import chat_stream_generator
+from tensorrt_llm.serve.postprocess_handlers import select_postproc_strategy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -53,12 +54,12 @@ class _Promise:
 
 def _result(frames):
     """One engine result whose post-processing worker output is ``frames``."""
-    return SimpleNamespace(outputs=[SimpleNamespace(_postprocess_result=frames)])
+    return SimpleNamespace(outputs=[SimpleNamespace(postprocess_result=frames)])
 
 
 def _server(*, postproc_worker_enabled):
     return SimpleNamespace(
-        postproc_worker_enabled=postproc_worker_enabled,
+        _postproc=select_postproc_strategy(postproc_worker_enabled),
         _adjusted_steady_clock=SimpleNamespace(now=lambda: 7.0),
         _extract_metrics=AsyncMock(),
     )

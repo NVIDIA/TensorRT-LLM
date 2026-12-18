@@ -43,6 +43,7 @@ from torch.cuda import device_count
 
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
@@ -83,6 +84,7 @@ from tensorrt_llm.llmapi.reasoning_parser import (
     ReasoningParserFactory, detect_auto_reasoning_parser)
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
+from tensorrt_llm.media.encoding import _x264_preset
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
@@ -1230,14 +1232,16 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
-    # Refuse a misconfigured path-response switch before the model loads.
+    # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
+    _x264_preset()
 
     # Only global rank 0 serves HTTP; in external multi-rank launch ranks > 0
     # must become workers before binding, else every rank on a multi-GPU node
     # races the same port and all but one die EADDRINUSE. VisualGen() on a
     # worker rank never returns (sys.exit in __init__).
-    from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
+    from tensorrt_llm._torch.visual_gen.executor import (
+        _detect_external_launch, visual_gen_args_log_record)
     from tensorrt_llm.visual_gen import VisualGen
     ext = _detect_external_launch()
     if ext is not None and ext[0] != 0:
@@ -1261,6 +1265,10 @@ def launch_visual_gen_server(
             visual_gen_model = VisualGen(model=model, args=visual_gen_args)
 
             n_workers = visual_gen_model.args.parallel_config.n_workers
+            logger.info(
+                work_log.format_work_record(
+                    work_log.ARGS_TAG,
+                    visual_gen_args_log_record(visual_gen_model.args)))
             logger.info(f"World size: {n_workers}")
             logger.info(
                 f"CFG size: {visual_gen_model.args.parallel_config.cfg_size}")

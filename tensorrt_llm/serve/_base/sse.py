@@ -16,20 +16,13 @@ from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 async def chat_stream_generator(promise: RequestOutput,
                                 postproc_params: PostprocParams, *, server,
                                 ctx) -> AsyncGenerator[str, None]:
-
-    def frames(result):
-        if server.postproc_worker_enabled:
-            return result.outputs[0]._postprocess_result
-        return postproc_params.post_processor(result,
-                                              postproc_params.postproc_args)
-
     try:
         res = await anext(promise)
         ctx.state.server_first_token_time = server._adjusted_steady_clock.now()
-        for frame in frames(res):
+        for frame in server._postproc.apply(res, postproc_params):
             yield frame
         async for res in promise:
-            for frame in frames(res):
+            for frame in server._postproc.apply(res, postproc_params):
                 yield frame
         yield "data: [DONE]\n\n"
         await server._extract_metrics(res, ctx)

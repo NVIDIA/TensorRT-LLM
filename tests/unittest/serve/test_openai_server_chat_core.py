@@ -119,7 +119,7 @@ class _StreamedGeneration:
     """Engine output already post-processed into SSE frames.
 
     This is what the post-processing worker delivers: each step carries its
-    frames in ``outputs[0]._postprocess_result``.
+    frames in ``outputs[0].postprocess_result``.
     """
 
     def __init__(self, steps, *, then=None):
@@ -135,7 +135,7 @@ class _StreamedGeneration:
             frames = self._steps.pop(0)
             return SimpleNamespace(
                 finished=not self._steps,
-                outputs=[SimpleNamespace(_postprocess_result=frames)],
+                outputs=[SimpleNamespace(postprocess_result=frames)],
                 candidate_metrics=None,
                 metrics_dict=None,
             )

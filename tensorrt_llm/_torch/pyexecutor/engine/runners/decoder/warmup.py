@@ -1668,7 +1668,7 @@ class DecoderWarmup:
                 (capture_tokens,) = self._config.prefill_cuda_graph_num_tokens
                 configs.append((capture_tokens, 0, True))
             with self._graphs.no_cuda_graph(), autotune_context, contextlib.ExitStack() as scopes:
-                if synchronize_trtllm_cache and enable_megamoe_autotune:
+                if synchronize_trtllm_cache:
                     from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
                         MEGAMOE_TUNING_OP_PREFIX,
                     )
@@ -1681,7 +1681,8 @@ class DecoderWarmup:
                     AutoTuner.get().post_tune_merge_tactics(
                         custom_op_prefix=MEGAMOE_TUNING_OP_PREFIX
                     )
-                    scopes.enter_context(tune_megamoe_adaptive_buckets())
+                    if enable_megamoe_autotune:
+                        scopes.enter_context(tune_megamoe_adaptive_buckets())
                 for num_tokens, batch_gen_requests, parent_moe_graph in configs:
                     warmup_request = self._dummy_requests.create_warmup_request(
                         resource_manager, num_tokens, batch_gen_requests

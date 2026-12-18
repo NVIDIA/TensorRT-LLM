@@ -168,7 +168,7 @@ class _StreamedGeneration:
         frames = self._steps.pop(0)
         return SimpleNamespace(
             finished=not self._steps,
-            outputs=[SimpleNamespace(_postprocess_result=frames)],
+            outputs=[SimpleNamespace(postprocess_result=frames)],
         )
 
 

@@ -396,6 +396,8 @@ def test_the_engine_tokenizes_the_text_unless_the_native_renderers_ids_are_the_p
     ("modality", "option", "value"),
     [
         ("audio", "device", "cpu"),
+        ("video", "select_video_frames", None),
+        ("video", "decoded_memory_reserver", None),
         # Only the server can enable a seek, since a crafted file makes it slow.
         ("video", "enable_fast_seek", True),
         ("video", "enable_fast_seek", False),
