@@ -74,10 +74,17 @@ def test_build_positions(
         ([1, 2], [[0.0] * HIDDEN] * 2, None, TypeError, "torch.Tensor"),
         ([], torch.empty(0, HIDDEN), None, ValueError, "at least one row"),
         # Views larger than their storage: rows expanded, the hidden axis
-        # expanded, and overlapping rows with no stride 0.
+        # expanded, overlapping rows with no stride 0, and one element over.
         (None, _rows(1).expand(2, HIDDEN), None, ValueError, r"expand\(\).*\.contiguous\(\)"),
         (None, _rows(1)[:, :1].clone().expand(1, HIDDEN), None, ValueError, "backing storage"),
         (None, torch.ones(HIDDEN + 1).unfold(0, HIDDEN, 1), None, ValueError, "backing storage"),
+        (
+            None,
+            torch.ones(2 * HIDDEN - 1).as_strided((2, HIDDEN), (HIDDEN - 1, 1)),
+            None,
+            ValueError,
+            "backing storage",
+        ),
         (
             [1, 2],
             _rows(2).index_fill(1, torch.tensor([3]), float("nan")),
