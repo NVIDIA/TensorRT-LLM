@@ -41,6 +41,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.TunableRunner",
     f"{_TORCH}.autotuner.TuningConfig",
     f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_AVAILABLE",
+    f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE",
     f"{_TORCH}.distributed.AllReduce",
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
@@ -80,6 +81,12 @@ _H3_PROVIDERS = {
     "components/linear_strategies.py": {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
+    },
+    "kernels/qkv_qk_rope_cute.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
+    },
+    "ops/ffn_swiglu.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
     },
     "ops/quantized_gemm.py": {
         f"{_TORCH}.kernels.blackwell.fp8_block_scale_low_m_gemm.max_m_for",

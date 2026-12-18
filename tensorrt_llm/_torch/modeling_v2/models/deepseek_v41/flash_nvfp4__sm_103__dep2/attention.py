@@ -21,11 +21,11 @@ from torch import nn
 
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.attention.csa2_compress_decode import (  # noqa: E501
-    csa2_compress_decode,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chunk_window import (
     csa2_chunk_window,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compress_decode import (
+    csa2_compress_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_decode import (
     csa2_indexer_topk_decode,
@@ -447,6 +447,7 @@ class _Attention(nn.Module):
     def prep_projections(self, dev):
         """At load (the core's `post_load`, after the weights are read): the fused q_a | kv weight, the swizzled scales
         the quantized GEMM reads and the ratio-2 compressor's bf16 value | gate weight."""
+        csa2_indexer_topk_decode.prepare_block_select(self.wq_a.device)
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]

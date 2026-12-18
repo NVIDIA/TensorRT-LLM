@@ -612,11 +612,13 @@ def test_anthropic_messages(llm_root, llm_venv):
     ])
 
 
-def test_openai_responses(llm_root, llm_venv):
+@pytest.mark.parametrize("markexpr", ["not post_merge", "post_merge"],
+                         ids=["pre_merge", "post_merge"])
+def test_openai_responses(llm_root, llm_venv, markexpr: str):
     test_root = unittest_path() / "llmapi" / "apps"
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_responses.py")
+        str(test_root / "_test_openai_responses.py"), "-m", markexpr
     ])
 
 
