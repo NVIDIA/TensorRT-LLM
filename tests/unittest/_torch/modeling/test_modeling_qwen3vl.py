@@ -56,6 +56,7 @@ from tensorrt_llm._torch.models.modeling_qwen3vl import (
     _triton_pos_embed_interpolate,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl_moe import Qwen3MoeVLModel
+from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     mm_item_scheduling_enabled,
@@ -2947,19 +2948,20 @@ def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() ->
     assert cache.stats()["uncached"] == {"decoded by the caller": 4}
 
 
-# Every input processor class that overrides `split_mm_item_fields`, with a
-# checkpoint whose processor files the conformance test runs it on, the
-# prompt for a number of images, and `mm_processor_kwargs` that set the
-# options of its step that take a list. A class that is added here gets its
-# own run.
-_MM_PREPROCESSOR_CACHE_PROCESSORS = {
-    Qwen3VLInputProcessorBase: (
-        ("Qwen3", "Qwen3-VL-8B-Instruct"),
+def _qwen_vl_cache_case(*checkpoint: str) -> tuple:
+    return (
+        checkpoint,
         lambda count: "<|vision_start|><|image_pad|><|vision_end|>" * count,
         # One value per channel. With three images a reading per image
         # would be well formed.
         {"image_mean": [0.1, 0.5, 0.9], "image_std": [0.2, 0.5, 0.8]},
-    ),
+    )
+
+
+# Check each processor that uses the cache with its checkpoint, prompt and list options.
+_MM_PREPROCESSOR_CACHE_PROCESSORS = {
+    Qwen3VLInputProcessorBase: _qwen_vl_cache_case("Qwen3", "Qwen3-VL-8B-Instruct"),
+    Qwen4ExpInputProcessor: _qwen_vl_cache_case("Qwen3.8-Flash-Next-FP8"),
 }
 
 
@@ -2992,7 +2994,6 @@ def test_mm_preprocessor_cache_processors_are_checked() -> None:
     assert {cls.__name__ for cls in uncached} == {
         "Cosmos3InputProcessor",
         "Cosmos3EdgeInputProcessor",
-        "Qwen4ExpInputProcessor",
     }
 
 

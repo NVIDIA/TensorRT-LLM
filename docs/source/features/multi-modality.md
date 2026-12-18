@@ -114,7 +114,7 @@ multimodal_config:
 
 The flag and the LLM API arguments also accept size strings such as `4GiB` (binary units). The example gives bytes because the YAML schema of `--config` types the field as an integer, as it does for `encoder_cache_max_bytes`.
 
-The cache covers the image inputs of Qwen3-VL and Qwen3.5 models. Other models, other modalities and the standalone multimodal encoder are not affected at any capacity.
+The cache covers images for Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 and Qwen4-Exp (including Qwen3.8-Flash-Next). Other models, other modalities and the standalone multimodal encoder are not affected at any capacity.
 
 - The request that reaches the model is the same with the cache on and off. Only the host preprocessing time changes.
 - An image is reused when its item digest, the options of the image step and the `cache_salt` of the request are the same. The digest is the one that keys the KV cache and the encoder cache: it covers the encoded bytes, a UUID if the request gives one, the processor configuration of the checkpoint and the `mm_processor_kwargs` of the request.
@@ -125,7 +125,7 @@ The cache covers the image inputs of Qwen3-VL and Qwen3.5 models. Other models, 
 - The capacity bounds what the cache keeps. A request in flight holds its own copy of its images, and memory that the allocator keeps after a copy is released is not counted, so the process can grow by more than the capacity.
 - With the metrics options on, `/prometheus/metrics` exposes the hits, misses, evictions, bytes, items and capacity of the cache as `trtllm_multimodal_preprocessor_cache_*`; see [Input processing and encoder metrics](#input-processing-and-encoder-metrics). The time it saves shows in `trtllm_input_processing_seconds{stage="processor"}` on the routes that record that stage. With or without the metrics options, a frontend also logs its hit rate, items and bytes at INFO level, at most once every 30 seconds: a lookup writes the line, so a frontend without lookups logs nothing.
 
-Measured on CPU with 1080p screenshots and a capacity of 4 GiB (host preprocessing time; no GPU A/B of time to first token was run):
+Measured on CPU with Qwen3-VL-8B-Instruct, 1080p screenshots and a capacity of 4 GiB (host preprocessing time; no GPU A/B of time to first token was run):
 
 - One frontend, sessions that keep their last 3 screenshots: the median preprocessing time of a request was 0.758 / 0.688 / 0.776 of the time without the cache at 1 / 8 / 64 concurrent sessions, with a hit rate of about 0.72.
 - Several frontends: a connection stays on one frontend, so the gain depends on whether a session keeps its connection. This case was replayed, not measured on a server: with the recorded sessions sent through eight independent 4 GiB caches and the last three screenshots kept, the hit rate was about 0.72 with each session on one frontend and about 0.19 with a uniformly random frontend per request. Sharing one cache between the frontends is a planned follow-up.
