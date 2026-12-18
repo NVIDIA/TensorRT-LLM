@@ -8,19 +8,60 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import torch
 from safetensors.torch import save_file
 
 # Importing models applies the pipeline registration decorators.
 from tensorrt_llm._torch.visual_gen import models  # noqa: F401
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 import LTX2_FORCE_ONE_STAGE_ENV
 from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
 from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23_retake import LTX23RetakePipeline
+from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23_two_stages import (
+    LTX23TwoStagesPipeline,
+)
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_ltx23_rejects_runtime_lora_with_cache_dit(ltx23_checkpoint: str, tmp_path: Path) -> None:
+    adapter = tmp_path / "adapter.safetensors"
+    save_file({}, str(adapter))
+    args = VisualGenArgs(
+        model=ltx23_checkpoint,
+        cache_config={"cache_backend": "cache_dit"},
+        runtime_lora_config={"path": str(adapter)},
+    )
+    config = DiffusionPipelineConfig.from_pretrained(ltx23_checkpoint, args=args, device="cpu")
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        with pytest.raises(NotImplementedError, match="Cache-DiT does not support runtime LoRA"):
+            LTX23Pipeline(config)
+        initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("key", ["spatial_upsampler_path", "distilled_lora_path"])
+@pytest.mark.parametrize("reason", ["missing", "empty_directory"])
+def test_ltx23_auxiliary_paths_fail_before_model_initialization(
+    tmp_path: Path, key: str, reason: str
+) -> None:
+    auxiliary = {}
+    for name in ("spatial_upsampler_path", "distilled_lora_path"):
+        path = tmp_path / f"{name}.safetensors"
+        save_file({}, str(path))
+        auxiliary[name] = str(path)
+    invalid = tmp_path / reason
+    if reason == "empty_directory":
+        invalid.mkdir()
+    auxiliary[key] = str(invalid)
+    config = DiffusionPipelineConfig(extra_attrs=auxiliary)
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        with pytest.raises((FileNotFoundError, ValueError), match=key):
+            LTX23TwoStagesPipeline(config)
+        initialize.assert_not_called()
 
 
 @pytest.fixture
@@ -41,7 +82,26 @@ def ltx23_checkpoint(tmp_path: Path) -> str:
     return str(checkpoint)
 
 
+def test_ltx23_teacache_requires_coefficients(ltx23_checkpoint: str) -> None:
+    args = VisualGenArgs(model=ltx23_checkpoint, cache_config={"cache_backend": "teacache"})
+    pipeline = object.__new__(LTX23Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = DiffusionPipelineConfig.from_pretrained(
+        ltx23_checkpoint, args=args, device="cpu"
+    )
+    with (
+        patch.object(BasePipeline, "post_load_weights"),
+        patch(
+            "tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23.register_extractor"
+        ) as register,
+    ):
+        with pytest.raises(ValueError, match="coefficients"):
+            pipeline.post_load_weights()
+        register.assert_not_called()
+
+
 def test_ltx23_pipeline_config_defaults(ltx23_checkpoint: str) -> None:
+    """Expose unset auxiliary paths without modifying the caller's pipeline config."""
     args = VisualGenArgs(model=ltx23_checkpoint)
     resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(ltx23_checkpoint)
 
@@ -49,17 +109,77 @@ def test_ltx23_pipeline_config_defaults(ltx23_checkpoint: str) -> None:
     assert resolved == {
         "workflow": "generation",
         "text_encoder_path": "google/gemma-3-12b-it-qat-q4_0-unquantized",
+        "spatial_upsampler_path": None,
+        "distilled_lora_path": None,
     }
     assert args.pipeline_config == {}
 
 
 def test_ltx23_pipeline_config_user_overrides(ltx23_checkpoint: str) -> None:
+    """Retain supplied workflow/text-encoder options alongside auxiliary defaults."""
     overrides = {"workflow": "retake", "text_encoder_path": "/local/gemma"}
     args = VisualGenArgs(model=ltx23_checkpoint, pipeline_config=overrides)
 
-    assert (
-        PipelineLoader(args, device="cpu")._resolve_pipeline_config(ltx23_checkpoint) == overrides
+    resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(ltx23_checkpoint)
+    assert resolved == {
+        **overrides,
+        "spatial_upsampler_path": None,
+        "distilled_lora_path": None,
+    }
+
+
+def test_ltx23_two_stage_manifest_uses_native_family_schema(
+    tmp_path: Path, ltx23_checkpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
+    manifest = json.dumps({"_class_name": "LTX23TwoStagesPipeline"})
+    (tmp_path / "model_index.json").write_text(manifest, encoding="utf-8")
+    model = str(Path(ltx23_checkpoint).parent)
+    assert AutoPipeline._detect_from_checkpoint(model) == "LTX23Pipeline"
+    paths = {"distilled_lora_path": "/lora", "spatial_upsampler_path": "/upsampler"}
+    options = {"workflow": "generation", "text_encoder_path": "/gemma"}
+    for auxiliary, expected in [({}, LTX23Pipeline), (paths, LTX23TwoStagesPipeline)]:
+        args = VisualGenArgs(model=model, pipeline_config={**options, **auxiliary})
+        resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(model)
+        assert resolved.items() >= args.pipeline_config.items()
+        config = DiffusionPipelineConfig(extra_attrs=resolved)
+        assert LTX23Pipeline.resolve_variant(config) is expected
+    args = VisualGenArgs(model=model, pipeline_config={"unknown_option": True})
+    with pytest.raises(ValueError, match="unknown_option"):
+        PipelineLoader(args, device="cpu")._resolve_pipeline_config(model)
+
+    empty = tmp_path / "manifest_only"
+    empty.mkdir()
+    (empty / "model_index.json").write_text(manifest, encoding="utf-8")
+    with pytest.raises(ValueError, match="Cannot detect pipeline type"):
+        AutoPipeline._detect_from_checkpoint(str(empty))
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_ltx23_explicit_auxiliary_config_selects_two_stage(
+    ltx23_checkpoint: str, tmp_path: Path, sharded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
+    auxiliary = {}
+    for key in ("spatial_upsampler_path", "distilled_lora_path"):
+        path = tmp_path / key
+        if sharded:
+            path.mkdir()
+            save_file({}, str(path / "weights-00001-of-00001.safetensors"))
+        else:
+            path = path.with_suffix(".safetensors")
+            save_file({}, str(path))
+        auxiliary[key] = str(path)
+    args = VisualGenArgs(model=ltx23_checkpoint, pipeline_config=auxiliary)
+    resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(ltx23_checkpoint)
+    config = DiffusionPipelineConfig.from_pretrained(
+        ltx23_checkpoint, args=args, pipeline_config=resolved, device="cpu"
     )
+    assert LTX23Pipeline.resolve_variant(config) is LTX23TwoStagesPipeline
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        LTX23TwoStagesPipeline(config)
+        initialize.assert_called_once_with(config)
+    assert args.pipeline_config == auxiliary
 
 
 @pytest.mark.parametrize(
@@ -129,12 +249,78 @@ def test_ltx23_config_requires_cfg_size_one(
             initialize.assert_not_called()
 
 
+@pytest.mark.parametrize("enable_cuda_graph", [False, True])
+def test_ltx23_cache_dit_uses_base_graph_policy(
+    ltx23_checkpoint: str, enable_cuda_graph: bool
+) -> None:
+    """Leave graph compatibility to BasePipeline's accelerator capability policy."""
+    args = VisualGenArgs(
+        model=ltx23_checkpoint,
+        cache_config={"cache_backend": "cache_dit"},
+        cuda_graph_config={"enable": enable_cuda_graph},
+    )
+    config = DiffusionPipelineConfig.from_pretrained(ltx23_checkpoint, args=args, device="cpu")
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        LTX23Pipeline(config)
+        initialize.assert_called_once_with(config)
+
+
+@pytest.mark.parametrize(
+    "overrides, error, message",
+    [
+        ({"extra_attrs": {"workflow": "retake"}}, ValueError, "generation only"),
+        ({"quant_config": {"quant_algo": "W8A16"}}, NotImplementedError, "BF16, FP8, or NVFP4"),
+        ({"cache": {"cache_backend": "cache_dit"}}, NotImplementedError, "cache acceleration"),
+        ({"runtime_lora": {"path": "adapter.safetensors"}}, NotImplementedError, "runtime LoRA"),
+        ({"cpu_offload_config": {"enable": True}}, NotImplementedError, "CPU offloading"),
+    ],
+)
+def test_ltx23_two_stage_rejects_unsupported_options(
+    ltx23_checkpoint: str, overrides: dict, error: type[Exception], message: str
+) -> None:
+    """Check the constructor directly, independently of automatic pipeline selection."""
+    config = DiffusionPipelineConfig.model_validate(overrides)
+    config.extra_attrs.update(
+        spatial_upsampler_path=ltx23_checkpoint, distilled_lora_path=ltx23_checkpoint
+    )
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        with pytest.raises(error, match=message):
+            LTX23TwoStagesPipeline(config)
+        initialize.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "quant_algo", [None, "FP8", "FP8_BLOCK_SCALES", "FP8_PER_CHANNEL_PER_TOKEN", "NVFP4"]
+)
+def test_ltx23_two_stage_accepts_weight_quantization(
+    ltx23_checkpoint: str, quant_algo: str | None, tmp_path: Path
+) -> None:
+    """Supported weight quantization keeps BF16 activations and the two-stage class."""
+    upsampler, lora = tmp_path / "upscaler.safetensors", tmp_path / "lora.safetensors"
+    save_file({}, str(upsampler))
+    save_file({}, str(lora))
+    args = VisualGenArgs(
+        model=ltx23_checkpoint,
+        quant_config={"quant_algo": quant_algo, "dynamic": True},
+        pipeline_config={
+            "spatial_upsampler_path": str(upsampler),
+            "distilled_lora_path": str(lora),
+        },
+    )
+    config = DiffusionPipelineConfig.from_pretrained(ltx23_checkpoint, args=args, device="cpu")
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        LTX23TwoStagesPipeline(config)
+        initialize.assert_called_once_with(config)
+
+
 @pytest.mark.parametrize(
     "recipe, workflow, quant_algo",
     [
         ("ltx23-t2v-bf16-1gpu.yaml", "generation", None),
         ("ltx23-t2v-fp8-1gpu.yaml", "generation", "FP8_BLOCK_SCALES"),
         ("ltx23-t2v-fp4-1gpu.yaml", "generation", "NVFP4"),
+        ("ltx23-t2v-two-stage-fp8-1gpu.yaml", "generation", "FP8_BLOCK_SCALES"),
+        ("ltx23-t2v-two-stage-fp4-1gpu.yaml", "generation", "NVFP4"),
         ("ltx23-retake-bf16-1gpu.yaml", "retake", None),
         ("ltx23-t2v-bf16-2gpu.yaml", "generation", None),
         ("ltx23-retake-bf16-2gpu.yaml", "retake", None),
@@ -143,8 +329,13 @@ def test_ltx23_config_requires_cfg_size_one(
     ],
 )
 def test_ltx23_example_recipe_config(
-    ltx23_checkpoint: str, recipe: str, workflow: str, quant_algo: str | None
+    ltx23_checkpoint: str,
+    recipe: str,
+    workflow: str,
+    quant_algo: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
     config_dir = Path(__file__).resolve().parents[4] / "examples" / "visual_gen" / "configs"
     args = VisualGenArgs.from_yaml(config_dir / recipe, model=ltx23_checkpoint)
     resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(ltx23_checkpoint)
@@ -160,9 +351,10 @@ def test_ltx23_example_recipe_config(
     if recipe.endswith("2gpu.yaml"):
         assert args.parallel_config.cfg_size == 1
         assert args.parallel_config.ulysses_size == 2
-        assert args.parallel_config.parallel_vae_size == 2
+        assert args.parallel_config.parallel_vae_size == 1
         assert args.attention_config.backend == "VANILLA"
-    if quant_algo is not None:
+    two_stage = "two-stage" in recipe
+    if quant_algo is not None and not two_stage:
         assert args.attention_config.backend == "FLASHINFER"
         expected_qk = "nvfp4" if quant_algo == "NVFP4" else "mxfp8"
         assert args.attention_config.quant_attention_config.qk_dtype == expected_qk
@@ -175,7 +367,14 @@ def test_ltx23_example_recipe_config(
     assert config.quant_config.quant_algo == quant_algo
     assert config.dynamic_weight_quant is (quant_algo is not None)
     assert config.extra_attrs["workflow"] == workflow
-    if workflow == "retake":
+    if two_stage:
+        assert args.attention_config.backend == "VANILLA"
+        assert args.attention_config.quant_attention_config is None
+        excluded = config.quant_config.is_module_excluded_from_quantization
+        assert excluded("transformer_blocks.10.attn1.qkv_proj")
+        assert not excluded("transformer_blocks.10.audio_attn2.to_q")
+        assert LTX23Pipeline.resolve_variant(config) is LTX23TwoStagesPipeline
+    elif workflow == "retake":
         assert LTX23Pipeline.resolve_variant(config) is LTX23RetakePipeline
         assert (
             config.attention.quant_attention_config == args.attention_config.quant_attention_config

@@ -461,6 +461,8 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_fused_gemm_example[fp8r]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_lpips_against_golden[klein]
+  - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_example[teacache]
+  - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_example[cache_dit]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_example[nano-1gpu]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_policy_droid_example TIMEOUT (20)
   - unittest/_torch/visual_gen/test_cosmos3_edge.py
@@ -587,6 +589,9 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_lpips_against_golden[bf16]
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_lpips_against_golden[fp8]
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_lpips_against_golden[nvfp4]
+  - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_two_stage_lpips_against_golden[bf16]
+  - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_two_stage_lpips_against_golden[fp8]
+  - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_two_stage_lpips_against_golden[nvfp4]
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_retake_lpips_against_golden[bf16]
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_retake_lpips_against_golden[fp8]
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_retake_lpips_against_golden[nvfp4]
@@ -658,7 +663,7 @@ l0_b200:
   - unittest/_torch/visual_gen/test_flux2_image_conditioning.py
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_example
   - unittest/_torch/visual_gen/test_cache_dit.py -k "not test_qwen_image_cache_dit_skips_blocks_after_forward"
-  - unittest/_torch/visual_gen/test_ltx2_pipeline.py
+  - unittest/_torch/visual_gen/test_ltx_pipeline.py
   - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_reference_image_example

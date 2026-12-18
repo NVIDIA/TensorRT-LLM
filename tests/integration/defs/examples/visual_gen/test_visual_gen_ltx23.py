@@ -12,21 +12,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""LTX-2.3 video and audio quality tests against upstream golden media.
+"""LTX-2.3 video and audio quality tests.
 
-BF16 on one/two GPUs, FP8, and NVFP4 share the same golden comparisons and
-strict deterministic execution. Override paths with
+Two-stage Ulysses uses a one-GPU TRT-LLM BF16 reference. The other
+golden comparisons use upstream media. Override paths with
 LTX23_MODEL_PATH (generation checkpoint), LTX23_RETAKE_CHECKPOINT,
 LTX23_TEXT_ENCODER_PATH, and LTX23_GOLDEN_DIR.
 """
 
+import json
 import os
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
+from unittest.mock import patch
 
 import librosa
 import numpy as np
 import pytest
 import soundfile as sf
 import torch
+from defs.common import venv_check_call
 from defs.examples.visual_gen.visual_gen_test_utils import (
     REPO_ROOT,
     _assert_lpips_below_threshold,
@@ -43,6 +48,10 @@ from defs.examples.visual_gen.visual_gen_test_utils import (
     _visual_gen_output_path,
 )
 
+if TYPE_CHECKING:
+    from defs.examples.visual_gen.visual_gen_test_utils import ReusableLPIPSScorer
+    from defs.local_venv import PythonVenvRunnerImpl
+
 LTX23_GOLDEN_DIR = os.environ.get("LTX23_GOLDEN_DIR")
 
 LTX23_LPIPS_PROMPT = (
@@ -57,6 +66,12 @@ LTX23_LPIPS_NUM_INFERENCE_STEPS = 8
 LTX23_LPIPS_GUIDANCE_SCALE = 5.0
 LTX23_LPIPS_FRAME_RATE = 24.0
 LTX23_LPIPS_SEED = 42
+LTX23_TWO_STAGE_METADATA_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "golden",
+    "visual_gen_lpips",
+    "ltx23_two_stage_lpips_golden_video.json",
+)
 
 LTX23_ACCURACY_CASES = (
     pytest.param("bf16-1gpu", id="bf16"),
@@ -70,13 +85,13 @@ LTX23_LPIPS_THRESHOLDS = {
     "fp8-1gpu": 0.20,
     "fp4-1gpu": 0.40,
 }
+LTX23_AUDIO_SAMPLE_RATE = 48_000
 LTX23_AUDIO_LOG_STFT_THRESHOLD = 0.10
 
 LTX23_RETAKE_EXPECTED_FRAMES = 121
 LTX23_RETAKE_EXPECTED_HEIGHT = 544
 LTX23_RETAKE_EXPECTED_WIDTH = 960
 LTX23_RETAKE_EXPECTED_FPS = 24.0
-LTX23_RETAKE_EXPECTED_AUDIO_RATE = 48000
 LTX23_RETAKE_AUDIO_SAMPLES = 240480
 LTX23_RETAKE_CHECKPOINT_ENV = "LTX23_RETAKE_CHECKPOINT"
 LTX23_RETAKE_LPIPS_FRAME_START = 48
@@ -154,7 +169,7 @@ def _save_ltx23_retake_audio(
     from tensorrt_llm._torch.visual_gen.models.ltx23.media_io import decode_audio_from_file
 
     reference = sf.info(str(reference_path))
-    assert reference.samplerate == LTX23_RETAKE_EXPECTED_AUDIO_RATE
+    assert reference.samplerate == LTX23_AUDIO_SAMPLE_RATE
     assert reference.channels == 1
     assert reference.frames == LTX23_RETAKE_AUDIO_SAMPLES
     with av.open(str(video_path)) as container:
@@ -190,8 +205,18 @@ def _save_ltx23_retake_audio(
     _save_wav(audio.samples[..., : reference.frames], audio_path, audio.sample_rate)
 
 
-def _generate_ltx23_av(rank, world_size, *, video_out_path, audio_out_path, config_name):
-    """Render a configured golden-test candidate; only rank zero writes media."""
+def _generate_ltx23_av(
+    rank: int,
+    world_size: int,
+    *,
+    video_out_path: str,
+    audio_out_path: str,
+    config_name: str,
+    prompt: str = LTX23_LPIPS_PROMPT,
+    num_frames: int = LTX23_LPIPS_NUM_FRAMES,
+) -> None:
+    """Render configured generation output; only rank zero writes media."""
+    from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 import LTX2_FORCE_ONE_STAGE_ENV
     from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
     from tensorrt_llm.visual_gen.args import VisualGenArgs
 
@@ -200,7 +225,16 @@ def _generate_ltx23_av(rank, world_size, *, video_out_path, audio_out_path, conf
     _require_exists(text_encoder_path, "LTX-2.3 text encoder (Gemma QAT-unquantized)", is_dir=True)
 
     video = audio = audio_rate = None
-    with _lpips_deterministic_algorithms():
+    two_stage = config_name.startswith("two-stage-")
+    if config_name.startswith("two-stage-bf16-"):
+        config_name = config_name.removeprefix("two-stage-")
+    with (
+        _lpips_deterministic_algorithms(),
+        patch.dict(
+            os.environ,
+            {LTX2_FORCE_ONE_STAGE_ENV: "0" if two_stage else "1"},
+        ),
+    ):
         config_path = os.path.join(
             REPO_ROOT, "examples", "visual_gen", "configs", f"ltx23-t2v-{config_name}.yaml"
         )
@@ -212,21 +246,67 @@ def _generate_ltx23_av(rank, world_size, *, video_out_path, audio_out_path, conf
             "text_encoder_path": text_encoder_path,
         }
         args.compilation_config.resolutions = [(LTX23_LPIPS_HEIGHT, LTX23_LPIPS_WIDTH)]
-        args.compilation_config.num_frames = [LTX23_LPIPS_NUM_FRAMES]
+        args.compilation_config.num_frames = [num_frames]
+        if two_stage:
+            with open(LTX23_TWO_STAGE_METADATA_PATH) as handle:
+                reference = json.load(handle)
+            for key, asset in (
+                ("spatial_upsampler_path", "spatial_upsampler"),
+                ("distilled_lora_path", "distilled_lora"),
+            ):
+                if key in args.pipeline_config:
+                    assert args.pipeline_config[key] == reference[asset]
+                path = os.path.join(os.path.dirname(model_path), reference[asset])
+                _require_exists(path, f"LTX-2.3 two-stage {asset}")
+                args.pipeline_config[key] = path
         pipeline = PipelineLoader(args, device=f"cuda:{rank}").load()
         try:
+            from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23_two_stages import (
+                LTX23TwoStagesPipeline,
+            )
+
+            assert isinstance(pipeline, LTX23TwoStagesPipeline) is two_stage
             with torch.no_grad():
                 out = pipeline.forward(
-                    prompt=LTX23_LPIPS_PROMPT,
+                    prompt=prompt,
                     negative_prompt=LTX23_LPIPS_NEGATIVE_PROMPT,
                     seed=LTX23_LPIPS_SEED,
                     height=LTX23_LPIPS_HEIGHT,
                     width=LTX23_LPIPS_WIDTH,
-                    num_frames=LTX23_LPIPS_NUM_FRAMES,
+                    num_frames=num_frames,
                     frame_rate=LTX23_LPIPS_FRAME_RATE,
                     num_inference_steps=LTX23_LPIPS_NUM_INFERENCE_STEPS,
                     guidance_scale=LTX23_LPIPS_GUIDANCE_SCALE,
                 )
+            if two_stage:
+                if pipeline.pipeline_config.torch_compile.enable:
+                    assert all(
+                        model is not None
+                        and all(
+                            isinstance(block, torch._dynamo.OptimizedModule)
+                            for block in model.transformer_blocks
+                        )
+                        for _, model in pipeline.transformer_quant_models()
+                    )
+                    assert torch._dynamo.utils.counters["frames"]["ok"] > 0
+                if pipeline.pipeline_config.cuda_graph.enable:
+                    assert pipeline._cuda_graph_runners
+                    assert all(
+                        runner.enabled and runner.graphs
+                        for runner in pipeline._cuda_graph_runners.values()
+                    )
+                    states = {
+                        value
+                        for runner in pipeline._cuda_graph_runners.values()
+                        for key in runner.graphs
+                        for name, value in key
+                        if name == "ltx23_two_stage_lora_state"
+                    }
+                    assert states == {"original", "merged"}
+                    print(
+                        f"[LTX23 execution] rank={rank}, LoRA graph states={sorted(states)}, "
+                        f"peak_allocated_MiB={torch.cuda.max_memory_allocated() / 2**20:.1f}"
+                    )
             if rank == 0:
                 video = out.video.detach().cpu()
                 audio = out.audio.detach().cpu() if out.audio is not None else None
@@ -238,7 +318,7 @@ def _generate_ltx23_av(rank, world_size, *, video_out_path, audio_out_path, conf
     if rank == 0:
         assert video.shape == (
             1,
-            LTX23_LPIPS_NUM_FRAMES,
+            num_frames,
             LTX23_LPIPS_HEIGHT,
             LTX23_LPIPS_WIDTH,
             3,
@@ -246,8 +326,65 @@ def _generate_ltx23_av(rank, world_size, *, video_out_path, audio_out_path, conf
         _save_lpips_video_mp4(video, video_out_path, frame_rate=LTX23_LPIPS_FRAME_RATE)
         assert audio is not None, "LTX-2.3 render returned no audio"
         assert torch.isfinite(audio).all(), "LTX-2.3 render returned non-finite audio"
-        assert audio_rate == 48000
+        assert audio_rate == LTX23_AUDIO_SAMPLE_RATE
         _save_wav(audio, audio_out_path, audio_rate)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("cache_backend", ["teacache", "cache_dit"])
+def test_ltx23_example(
+    cache_backend: str,
+    tmp_path: Path,
+    llm_root: str,
+    llm_venv: "PythonVenvRunnerImpl",
+    _visual_gen_deps: None,
+) -> None:
+    """Exercise the public example/YAML/generate/save chain, without cache LPIPS."""
+    import av
+    import yaml
+
+    model_path, text_encoder_path = _ltx23_model_paths()
+    config_path = os.path.join(
+        llm_root, "examples", "visual_gen", "configs", "ltx23-t2v-bf16-1gpu.yaml"
+    )
+    with open(config_path) as handle:
+        config = yaml.safe_load(handle)
+    config["cache_config"] = {
+        "cache_backend": cache_backend,
+        **({"coefficients": [0.0]} if cache_backend == "teacache" else {"max_warmup_steps": 0}),
+    }
+    config["cuda_graph_config"] = {"enable": False}
+    config["torch_compile_config"] = {"enable": False}
+    config.setdefault("compilation_config", {})["skip_warmup"] = True
+    config.get("pipeline_config", {}).pop("spatial_upsampler_path", None)
+    config.get("pipeline_config", {}).pop("distilled_lora_path", None)
+    temporary_config = tmp_path / f"ltx23-{cache_backend}.yaml"
+    temporary_config.write_text(yaml.safe_dump(config), encoding="utf-8")
+    video_path = _visual_gen_output_path(llm_venv, f"ltx23_cache_{cache_backend}")
+    venv_check_call(
+        llm_venv,
+        [
+            os.path.join(llm_root, "examples", "visual_gen", "models", "ltx23.py"),
+            "--visual_gen_args",
+            str(temporary_config),
+            "--model",
+            model_path,
+            "--text_encoder_path",
+            text_encoder_path,
+            "--output_path",
+            video_path,
+        ],
+    )
+    with av.open(video_path) as container:
+        assert len(container.streams.video) == len(container.streams.audio) == 1
+        assert container.streams.video[0].average_rate == LTX23_LPIPS_FRAME_RATE
+        frames = list(container.decode(video=0))
+    assert len(frames) == LTX23_LPIPS_NUM_FRAMES
+    assert all(
+        (frame.height, frame.width) == (LTX23_LPIPS_HEIGHT, LTX23_LPIPS_WIDTH) for frame in frames
+    )
+    with av.open(video_path) as container:
+        assert any(frame.samples > 0 for frame in container.decode(audio=0))
 
 
 @pytest.fixture(scope="session", params=LTX23_ACCURACY_CASES)
@@ -297,6 +434,113 @@ def test_ltx23_lpips_against_golden(request, tmp_path, ltx23_av_candidate):
     assert distance < LTX23_AUDIO_LOG_STFT_THRESHOLD, (
         f"LTX-2.3 audio log-STFT too high: {distance:.6f} "
         f"(expected < {LTX23_AUDIO_LOG_STFT_THRESHOLD:.6f})"
+    )
+
+
+class _TwoStageCandidate(NamedTuple):
+    config_name: str
+    video_path: str
+    audio_path: str
+    media: dict
+    lpips_threshold: float
+    audio_log_stft_threshold: float
+
+
+@pytest.fixture(
+    scope="session",
+    params=[
+        pytest.param("bf16-1gpu", id="bf16"),
+        pytest.param("bf16-2gpu", id="bf16-2gpu", marks=pytest.mark.skip_less_device(2)),
+        pytest.param("fp8-1gpu", id="fp8"),
+        pytest.param("fp4-1gpu", id="nvfp4"),
+    ],
+)
+def ltx23_two_stage_candidate(
+    request: pytest.FixtureRequest, llm_venv: "PythonVenvRunnerImpl", _visual_gen_deps: None
+) -> _TwoStageCandidate:
+    """Keep 49 frames on one GPU; 33 frames give two equal shards of 17 audio tokens."""
+    from defs.examples.visual_gen.test_visual_gen_multi_gpu import run_test_in_distributed
+
+    config_name = request.param
+    num_gpus = _ltx23_required_gpus(config_name)
+    with open(LTX23_TWO_STAGE_METADATA_PATH) as handle:
+        reference = json.load(handle)
+    media = reference["ulysses"] if config_name == "bf16-2gpu" else reference
+    assert media["num_frames"] == (33 if num_gpus == 2 else LTX23_LPIPS_NUM_FRAMES)
+    video_path = _visual_gen_output_path(llm_venv, f"ltx23_two_stage_{config_name}")
+    candidate = _TwoStageCandidate(
+        config_name=config_name,
+        video_path=video_path,
+        audio_path=os.path.splitext(video_path)[0] + ".wav",
+        media=media,
+        lpips_threshold=reference["lpips_thresholds"][config_name],
+        audio_log_stft_threshold=reference["audio_log_stft_threshold"],
+    )
+    with _lpips_deterministic_algorithms():
+        run_test_in_distributed(
+            num_gpus,
+            _generate_ltx23_av,
+            video_out_path=video_path,
+            audio_out_path=candidate.audio_path,
+            config_name=f"two-stage-{config_name}",
+            prompt=media["prompt"],
+            num_frames=media["num_frames"],
+        )
+    return candidate
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_ltx23_two_stage_lpips_against_golden(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    ltx23_two_stage_candidate: _TwoStageCandidate,
+    _visual_gen_lpips_scorer: "ReusableLPIPSScorer",
+) -> None:
+    """Use the single-GPU TRT-LLM BF16 baseline for Ulysses and upstream for other cases."""
+    import av
+
+    candidate = ltx23_two_stage_candidate
+    config_name, media = candidate.config_name, candidate.media
+    video_path, audio_path = candidate.video_path, candidate.audio_path
+    video_reference = _ltx23_golden_media_path(
+        tmp_path, media["video"], "LTX-2.3 two-stage golden video"
+    )
+    audio_reference = _ltx23_golden_media_path(
+        tmp_path, media["audio"], "LTX-2.3 two-stage golden audio"
+    )
+    for path in (video_path, video_reference):
+        with av.open(path) as container:
+            assert container.streams.video[0].average_rate == LTX23_LPIPS_FRAME_RATE
+            frames = list(container.decode(video=0))
+        assert len(frames) == media["num_frames"]
+        assert all(
+            (frame.height, frame.width) == (LTX23_LPIPS_HEIGHT, LTX23_LPIPS_WIDTH)
+            for frame in frames
+        )
+    info, reference_info = sf.info(audio_path), sf.info(audio_reference)
+    assert info.samplerate == reference_info.samplerate == LTX23_AUDIO_SAMPLE_RATE
+    assert info.channels == reference_info.channels == 1
+    assert info.subtype == reference_info.subtype == "PCM_16"
+    assert info.frames == reference_info.frames == media["audio_samples"]
+    score = _run_reusable_video_lpips_eval(
+        f"ltx23-two-stage-{config_name}",
+        video_reference,
+        video_path,
+        _visual_gen_lpips_scorer,
+    )
+    distance = _audio_log_stft_distance(audio_path, audio_reference)
+    threshold = candidate.lpips_threshold
+    audio_threshold = candidate.audio_log_stft_threshold
+    request.node.user_properties.extend(
+        [("lpips", float(score)), ("audio_log_stft", float(distance))]
+    )
+    _preserve_lpips_candidate_on_failure(
+        request, score, threshold, video_path, f"ltx23_two_stage_{config_name}_generated.mp4"
+    )
+    _assert_lpips_below_threshold(score, threshold)
+    assert distance < audio_threshold, (
+        f"LTX-2.3 two-stage audio log-STFT: {distance:.6f}, "
+        f"expected < {audio_threshold:.6f}; candidate: {audio_path}"
     )
 
 
@@ -420,7 +664,7 @@ def _assert_ltx23_retake_output(video_path):
     try:
         audio_streams = list(container.streams.audio)
         assert len(audio_streams) == 1
-        assert audio_streams[0].rate == LTX23_RETAKE_EXPECTED_AUDIO_RATE
+        assert audio_streams[0].rate == LTX23_AUDIO_SAMPLE_RATE
         assert audio_streams[0].codec_context.channels == 2
     finally:
         container.close()

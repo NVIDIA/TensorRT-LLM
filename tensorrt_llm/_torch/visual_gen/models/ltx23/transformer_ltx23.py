@@ -18,6 +18,7 @@ import torch.nn as nn
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 
 from ..ltx2.ltx2_core.adaln import AdaLayerNormSingle
+from ..ltx2.ltx2_core.perturbations import BatchedPerturbationConfig
 from ..ltx2.ltx2_core.utils_ltx2 import (
     apply_fused_gate_resid,
     apply_fused_gate_resid_rmsnorm_shift_scale,
@@ -358,6 +359,22 @@ class LTX23Model(LTXModel):
     _transformer_block_class = LTX23TransformerBlock
     _cache_text_kv = False
 
+    def _cache_dit_block_kwargs(
+        self,
+        index: int,
+        *,
+        perturbations: BatchedPerturbationConfig | None = None,
+        video_prompt_timestep: torch.Tensor | None = None,
+        audio_prompt_timestep: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Forward only LTX-2.3's step-dependent prompt modulation to its blocks."""
+        if perturbations is not None:
+            raise NotImplementedError("LTX-2.3 Cache-DiT does not support perturbations.")
+        return {
+            "video_prompt_timestep": video_prompt_timestep,
+            "audio_prompt_timestep": audio_prompt_timestep,
+        }
+
     @property
     def _audio_shard_mode(self) -> AudioShardMode:
         """Replicate the short audio stream and shard its v2a attention queries."""
@@ -391,10 +408,6 @@ class LTX23Model(LTXModel):
         self._init_stream(
             self.audio_inner_dim, in_channels, out_channels, norm_eps, prefix="audio_"
         )
-
-    def _uses_cache_dit(self) -> bool:
-        # The LTX-2 Cache-DiT wrapper does not accept prompt timestep inputs.
-        return False
 
     def _compute_prompt_timestep(self, adaln, sigma, batch_size, dtype):
         """prompt_timestep from the global sigma (drives context K/V modulation)."""
@@ -476,13 +489,34 @@ class LTX23Model(LTXModel):
         if audio_args is not None and audio_padding_mask is not None:
             audio_args = replace(audio_args, audio_padding_mask=audio_padding_mask)
 
-        for block in self.transformer_blocks:
-            video_args, audio_args = block(
-                video_args,
-                audio_args,
-                video_prompt_timestep=video_prompt_ts,
-                audio_prompt_timestep=audio_prompt_ts,
-            )
+        if self._uses_cache_dit():
+            self._cache_dit_video_args = video_args
+            self._cache_dit_audio_args = audio_args
+            vx = video_args.x if video_args is not None else None
+            ax = audio_args.x if audio_args is not None else None
+            try:
+                for block in self.transformer_blocks:
+                    vx, ax = block(
+                        vx,
+                        ax,
+                        video_prompt_timestep=video_prompt_ts,
+                        audio_prompt_timestep=audio_prompt_ts,
+                    )
+            finally:
+                self._cache_dit_video_args = None
+                self._cache_dit_audio_args = None
+            if video_args is not None:
+                video_args = replace(video_args, x=vx)
+            if audio_args is not None:
+                audio_args = replace(audio_args, x=ax)
+        else:
+            for block in self.transformer_blocks:
+                video_args, audio_args = block(
+                    video_args,
+                    audio_args,
+                    video_prompt_timestep=video_prompt_ts,
+                    audio_prompt_timestep=audio_prompt_ts,
+                )
 
         video_output = self._stream_output(video_args, is_audio=False)
         audio_output = self._stream_output(audio_args, is_audio=True)
