@@ -6422,8 +6422,7 @@ def create_py_executor_resources(
                                     and _disagg_role(llm_args) == "context"
                                     and not mapping.enable_attention_dp),
             whole_prompt_context=helix_agg_dsa_whole_prompts(
-                mapping,
-                model_engine.model.model_config.sparse_attention_config),
+                mapping, model_engine.model),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
