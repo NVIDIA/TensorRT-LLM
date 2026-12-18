@@ -18,7 +18,7 @@ KV cache manager V2, SM90 or SM100).
 The grouping and the cost model run on the host; the planner and the FlashAttention-4 kernels need
 an SM90 or SM100 GPU and are checked against float64 references; the end-to-end tests run EAGLE-3 n-sampling
 with and without the library on Qwen3-8B and on Qwen2.5-7B-Instruct, each with an EAGLE-3 draft
-trained for it, loaded from ``llm_models_root()`` (a model skips when its checkpoints are not staged
+trained for it, loaded from ``llm_models_root()`` (a test fails when its checkpoints are not staged
 there).
 """
 
@@ -1587,29 +1587,16 @@ EAGLE3_MODELS = {
 def _eagle3_paths(model):
     """(target, draft) checkpoints of ``EAGLE3_MODELS[model]`` under ``llm_models_root()``."""
     root = llm_models_root()
-    if root is None:
-        return None
+    assert root is not None, "LLM_MODELS_ROOT is not set"
     target, draft = (root / path for path in EAGLE3_MODELS[model])
-    if target.is_dir() and draft.is_dir():
-        return str(target), str(draft)
-    return None
+    for checkpoint in (target, draft):
+        assert checkpoint.is_dir(), f"{checkpoint} is not staged under llm_models_root()"
+    return str(target), str(draft)
 
 
 def _eagle3_models(*models):
-    """Parametrize a test over ``models``; each skips when its checkpoints are not staged."""
-    return pytest.mark.parametrize(
-        "model",
-        [
-            pytest.param(
-                model,
-                marks=pytest.mark.skipif(
-                    _eagle3_paths(model) is None,
-                    reason=f"needs {' and '.join(EAGLE3_MODELS[model])} under llm_models_root()",
-                ),
-            )
-            for model in models
-        ],
-    )
+    """Parametrize a test over ``models``."""
+    return pytest.mark.parametrize("model", list(models))
 
 
 _LIBRARY_ENV = {
