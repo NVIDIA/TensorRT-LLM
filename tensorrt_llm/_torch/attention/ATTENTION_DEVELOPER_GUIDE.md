@@ -1260,6 +1260,16 @@ Working rules:
   abstraction.
 - Treat cache-manager mismatch as a real blocker.
 
+### CuTe DSL profiler names
+
+TensorRT-LLM registers a kernel name callback when CuTe DSL supports it and no callback is active.
+It selects TensorRT-LLM and FlashInfer functions by their Python module.
+For example, a kernel method appears as ``Attention_reduce_cutlass_<arguments>_<ordinal>``.
+For standalone functions named ``kernel``, the callback adds the module name to distinguish implementations.
+
+CuTe DSL keeps explicit per-kernel naming options. An existing compiled object keeps its original name.
+Profiler filters must accept both the qualified name and the legacy ``kernel_cutlass_<function>_<arguments>_<ordinal>`` format.
+
 ## 5. Key File Map
 
 | File | Role |

@@ -24,6 +24,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Optional, Union
 
 from ..logger import logger
+from ._cute_dsl_kernel_name import install_kernel_name_mangler
 from .cute_dsl_file_cache import install_cute_dsl_file_cache
 
 if TYPE_CHECKING:
@@ -128,6 +129,7 @@ if platform.system() != "Windows":
         pass
 
 if IS_CUTLASS_DSL_AVAILABLE:
+    install_kernel_name_mangler()
     install_cute_dsl_file_cache()
 
 _cute_dsl_process_target: str | None = None

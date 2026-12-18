@@ -1,10 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FP4 MLA CuTe DSL backend selection."""
+"""FP4 MLA CuTe DSL compatibility."""
+
+import sys
+from types import SimpleNamespace
 
 import pytest
 
 import tensorrt_llm._torch.attention.backends.fp4_mla.config as fp4_mla_config
+from tensorrt_llm._torch._cute_dsl_kernel_name import install_kernel_name_mangler
 
 pytestmark = pytest.mark.cpu_only
 
@@ -39,3 +43,24 @@ def test_default_backend_selection(monkeypatch, sm, available, expected):
     monkeypatch.setattr(fp4_mla_config, "_cutedsl_backend_available", lambda: available)
 
     assert fp4_mla_config._fp4_mla_attention_backend() == expected
+
+
+def test_fp4_mla_profiler_names(monkeypatch):
+    cute = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "cutlass", SimpleNamespace(cute=cute))
+    install_kernel_name_mangler()  # Older CuTe releases have no naming API.
+
+    registrations = []
+    cute.get_kernel_name_mangler = lambda: registrations[-1] if registrations else None
+    cute.set_kernel_name_mangler = registrations.append
+    install_kernel_name_mangler()
+    (mangler,) = registrations
+
+    assert mangler("other_package.ops", "kernel") is None
+    module = "tensorrt_llm._torch.attention.backends.fp4_mla.fp4_mla_cutedsl_mufu16"
+    assert mangler(module, "kernel") == "fp4_mla_cutedsl_mufu16_kernel"
+    assert mangler("flashinfer.attention", "build.<locals>.Attention.reduce") == "Attention_reduce"
+
+    cute.set_kernel_name_mangler(str)
+    install_kernel_name_mangler()
+    assert cute.get_kernel_name_mangler() is str

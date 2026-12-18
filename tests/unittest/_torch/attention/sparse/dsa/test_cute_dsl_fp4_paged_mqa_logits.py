@@ -1168,22 +1168,12 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
 # ---------------------------------------------------------------------------
 
 
-def _bench_kineto(fn, kernel_names, num_tests: int = 30, flush_l2: bool = True):
-    """Verbatim port of DeepGEMM's ``bench_kineto`` (suppress + barrier removed).
-
-    See study-deepseek-v4/DeepGEMM/deep_gemm/testing/bench.py. Whitelist semantics:
-    only events whose name contains ``kernel_names`` (str or tuple of str) are
-    summed. Returns average kernel time in **seconds** (single value if
-    ``kernel_names`` is a str, tuple if it's a tuple).
-    """
+def _bench_kineto(fn, marker: str, num_tests: int = 30, flush_l2: bool = True) -> float:
+    """Return the mean CUDA time in seconds for the single kernel matching the marker."""
     import os as _os
 
-    assert isinstance(kernel_names, str) or isinstance(kernel_names, tuple)
-    is_tuple = isinstance(kernel_names, tuple)
-
-    # Skip when running under nsys / ncu / compute-sanitizer.
     if int(_os.environ.get("DG_USE_NVIDIA_TOOLS", 0)):
-        return (1,) * len(kernel_names) if is_tuple else 1
+        return 1.0
 
     flush_l2_size = int(8e9 // 4)  # 8 GB / sizeof(int32)
 
@@ -1205,34 +1195,18 @@ def _bench_kineto(fn, kernel_names, num_tests: int = 30, flush_l2: bool = True):
             torch.cuda.synchronize()
             profiler.step()
 
-    prof_lines = (
-        profiler.key_averages()
-        .table(sort_by="cuda_time_total", max_name_column_width=100)
-        .split("\n")
-    )
-    name_tuple = (kernel_names,) if isinstance(kernel_names, str) else kernel_names
-    for name in name_tuple:
-        assert sum(name in line for line in prof_lines) <= 1, (
-            f"Multiple matches for kernel '{name}' in profiler table:\n{prof_lines}"
-        )
-
-    units = {"ms": 1e3, "us": 1e6}
-    kernel_times = []
-    for name in name_tuple:
-        total_time = 0.0
-        total_num = 0
-        for line in prof_lines:
-            if name in line:
-                time_str = line.split()[-2]
-                num_str = line.split()[-1]
-                for unit, scale in units.items():
-                    if unit in time_str:
-                        total_time += float(time_str.replace(unit, "")) / scale * int(num_str)
-                        total_num += int(num_str)
-                        break
-        kernel_times.append(total_time / total_num if total_num > 0 else 0)
-
-    return tuple(kernel_times) if is_tuple else kernel_times[0]
+    matches = [
+        event
+        for event in profiler.events()
+        if event.device_type == torch.autograd.DeviceType.CUDA and marker in event.name
+    ]
+    names = {event.name for event in matches}
+    if len(names) != 1:
+        raise RuntimeError(f"Expected one CUDA kernel matching {marker!r}, got {names}")
+    mean_us = sum(event.device_time_total for event in matches) / len(matches)
+    if mean_us <= 0:
+        raise RuntimeError(f"Expected positive CUDA time for {names}, got {mean_us} us")
+    return mean_us * 1e-6
 
 
 def _generate_bench_data(
@@ -1505,7 +1479,7 @@ def benchmark_fp4_paged_mqa_logits(
                 base_us = (
                     _bench_kineto(
                         _make_dsl_fn(base_t, dsl_schedule_meta_base),
-                        "kernel_cutlass_kernel",
+                        "_cutlass_",
                         num_iterations,
                     )
                     * 1e6
@@ -1514,7 +1488,7 @@ def benchmark_fp4_paged_mqa_logits(
                     exp_us = (
                         _bench_kineto(
                             _make_dsl_fn(exp_t, dsl_schedule_meta_exp),
-                            "kernel_cutlass_kernel",
+                            "_cutlass_",
                             num_iterations,
                         )
                         * 1e6

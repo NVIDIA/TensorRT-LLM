@@ -84,6 +84,10 @@ def _plan(payload: dict[str, Any]) -> None:
 
     device = torch.device("cuda", payload["device_index"])
     torch.cuda.set_device(device)
+
+    from tensorrt_llm._torch._cute_dsl_kernel_name import install_kernel_name_mangler
+
+    install_kernel_name_mangler()
     try:
         cached = _PLANNERS[payload.get("kind", "mla_decode")](device, payload)
     except Exception as error:
