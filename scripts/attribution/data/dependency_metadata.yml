@@ -6,6 +6,7 @@ address-sorting/v1.80.0:
   license: a8cf95f2e752bd51127345058faa2c55
   source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/address_sorting
 c-ares/v1.34.9:
+  attribution: 789f6e34dda1b65d9cad7d2afbbd37ba
   license: 5c808fdd59a9bb9d47de779cf72f96c9
   source: https://github.com/c-ares/c-ares/tree/v1.34.9
 cppzmq/v4.10.0:
