@@ -128,6 +128,7 @@ See `examples/visual_gen/configs/`:
   - `kv_cache_free_gpu_memory_fraction` — the share of the GPU memory left after the warmup requests' peak that the K/V cache takes. With `skip_warmup`, the share of the memory free when the first request starts.
   - `kv_cache_inference_size: 64` with `attention_sink_size: 8` — the history window the cosmos-framework example runs this checkpoint with: a chunk being denoised sees the first 8 latent frames of the video, the 55 finished frames before the chunk, and every frame of the chunk itself. Remove both keys to run what the checkpoint declares. With a window, the cache does not limit how long a request may be, but the window has to fit the cache at the request's frame size, or the request is refused. With full history it does: a request whose frames do not fit the cache is refused.
   - `vae_decode_device` (commented out in the file) — a second GPU, such as `cuda:1`, that decodes each finished chunk while the rollout continues; the generator's GPU then holds the VAE's encoder alone. Without it, the chunk is decoded on the generator's GPU before the next one denoises. Either way the decode happens during the rollout, so the request metrics count it under `denoise`; `post_denoise` is left with the video guardrail when guardrails are on. With component offloading or parallel VAE decode, chunks are not decoded during the rollout: the whole video is decoded after it, under `post_denoise`. Component offloading needs `cuda_graph_config.enable: false`; the two are refused together.
+- `cosmos3-nano-transfer-auto-1gpu.yaml` — 1 GPU, multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
@@ -372,3 +373,32 @@ Distilled 4-step checkpoints sample a fixed schedule from the checkpoint and
 reject `sigma_grid`; omit both `sigma_grid` and `flow_shift` for them. A
 `flow_shift` sent without `sigma_grid` to a mode that samples the Karras grid has
 no effect, and the server logs a warning.
+
+## Multiview transfer (`cosmos3_multiview.py`)
+
+[`nvidia/Cosmos3-Nano-Transfer-Auto`](https://huggingface.co/nvidia/Cosmos3-Nano-Transfer-Auto)
+generates one video per camera of a driving rig in a single pass. The request has no prompt:
+each camera carries its own caption, WSM control video and (for `image2video` /
+`video2video`) conditioning video, sent in `extra_params["multiview"]`. `cosmos3_multiview.py`
+takes one caption, control video and vision video per camera (same order as `--cameras`) and
+writes `<output_dir>/<camera>.mp4` per camera. With the checkpoint's own sample data:
+
+```bash
+SAMPLE=/path/to/Cosmos3-Nano-Transfer-Auto/assets/sample_data/daytime_scene
+CAMERAS="camera_cross_right_120fov camera_front_wide_120fov camera_cross_left_120fov"
+python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Transfer-Auto \
+    --visual_gen_args ../../configs/cosmos3-nano-transfer-auto-1gpu.yaml \
+    --cameras $CAMERAS \
+    --captions $(for c in $CAMERAS; do echo $SAMPLE/captions/$c.json; done) \
+    --control_videos $(for c in $CAMERAS; do echo $SAMPLE/wsm/$c.mp4; done) \
+    --vision_videos $(for c in $CAMERAS; do echo $SAMPLE/rgb/$c.mp4; done) \
+    --negative_prompt_file $SAMPLE/captions/negative_prompt.txt \
+    --model_mode image2video --height 480 --width 832 --num_frames 61 --seed 0 \
+    --guidance_scale 3 --output_dir multiview_output
+```
+
+A caption file is plain text or a structured caption JSON, whose first chunk is used. Flags
+not given fall back to the pipeline defaults (`VisualGen.default_params`). The
+[Sampling schedule](#sampling-schedule) parameters above (`sigma_grid`, top-level
+`flow_shift`) do not apply to this pipeline: it samples flow UniPC with the shift given as
+`flow_shift` inside `extra_params["multiview"]`.
