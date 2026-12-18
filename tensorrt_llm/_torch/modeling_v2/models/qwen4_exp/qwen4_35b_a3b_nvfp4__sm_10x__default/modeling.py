@@ -10,10 +10,11 @@ holds this rank's share of the weights, the derived operands and the per-manager
 it.
 
 The checkpoint uses ModelOpt `MIXED_PRECISION` (`nvidia/Qwen4-35B-A3B-NVFP4`). The 40 trunk
-layers store NVFP4 routed experts (`group_size=16`, static activation scales) executed via
-`ops/moe/fp4_block_scale_moe_renorm_routed`. The PLE n-gram table uses per-tensor FP8 E4M3 with
-one shared `weight_scale`. MTP layer 0 routed experts and all remaining modules stay BF16, with
-MTP experts executed via `ops/moe/bf16_moe_runner`. Per rank:
+layers store NVFP4 routed experts (`group_size=16`, static activation scales). Decode and
+attention-DP prefill use `ops/moe/fp4_block_scale_moe_renorm_routed`; attention-TP prefill routes
+via `renorm_moe_routing_op` and runs `catalog/moe/fp4_block_scale_moe_runner`. The PLE n-gram
+table uses per-tensor FP8 E4M3 with one shared `weight_scale`. MTP layer 0 routed experts and all
+remaining modules stay BF16, with MTP experts executed via `ops/moe/bf16_moe_runner`. Per rank:
 
 * **Attention and Gated-DeltaNet heads** are split over attention TP `t` (1 at tp1 and under
   attention DP; `weights.rank_dims`, `pool.pool_geometry`): 16 / t q heads, 16 / t GDN key and
@@ -2230,7 +2231,11 @@ def _nvfp4_routed_chunk(
     logits: torch.Tensor,
     pad_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run this rank's NVFP4 whole-expert window on one chunk of rows."""
+    """Run this rank's NVFP4 whole-expert window on one chunk of rows.
+
+    A non-None `pad_mask` (attention-TP prefill) routes via `renorm_moe_routing_op`, masks padding
+    rows to `_NO_EXPERT`, and runs `fp4_block_scale_moe_runner`. `None` (decode and attention-DP
+    prefill) uses the fused `fp4_block_scale_moe_renorm_routed` op."""
     xq, xsf = fp4_quantize(chunk.contiguous(), experts.moe_gscale, _weights.SF_VEC, False, False)
     xsf_flat = torch.reshape(xsf, [-1]).view(torch.float8_e4m3fn)
     if pad_mask is not None:
@@ -2297,8 +2302,8 @@ def _routed_experts(
 ) -> torch.Tensor:
     """Return this rank's partial of a MoE layer's routed experts over every row of `x`.
 
-    Trunk layers pass `Nvfp4ExpertWindow` (quantized to NVFP4 and run through
-    `fp4_block_scale_moe_renorm_routed`); MTP layer 0 passes `Bf16ExpertWindow` (unquantized fused
+    Trunk layers pass `Nvfp4ExpertWindow`, routed via `_nvfp4_routed_chunk` (pre-routed when
+    `pad_mask` is given, fused otherwise). MTP layer 0 passes `Bf16ExpertWindow` (unquantized fused
     3D BF16 run through `bf16_moe_runner`)."""
     mm = mm or cublas_mm
     rows = x.shape[0]
@@ -2647,16 +2652,20 @@ def _routed_experts_sp(
     router,
     experts: _weights.Nvfp4ExpertWindow,
     gather,
-    pad_mask=None,
+    step_pad_mask: torch.Tensor | None = None,
     after_first=None,
 ):
-    """This rank's NVFP4 window partial `[T, hidden]` over every row of a sequence-parallel step."""
-    src_rows = x_rows if pad_mask is None else x_rows.masked_fill(pad_mask, 0)
-    every_row = gather(src_rows.contiguous())
+    """This rank's NVFP4 window partial `[T, hidden]` over every row of a sequence-parallel step.
+
+    `step_pad_mask` is the whole-step `[T, 1]` padding mask matching `gather(x_rows)` in step
+    order."""
+    every_row = gather(x_rows.contiguous())
     total = every_row.shape[0]
     step = _MOE_MAX_ROWS
     if total <= step:
-        out = _nvfp4_routed_chunk(core, experts, every_row, cublas_mm(every_row, router))
+        out = _nvfp4_routed_chunk(
+            core, experts, every_row, cublas_mm(every_row, router), step_pad_mask
+        )
     else:
         parts = [
             _nvfp4_routed_chunk(
@@ -2664,6 +2673,7 @@ def _routed_experts_sp(
                 experts,
                 every_row[lo : lo + step],
                 cublas_mm(every_row[lo : lo + step], router),
+                None if step_pad_mask is None else step_pad_mask[lo : lo + step],
             )
             for lo in range(0, total, step)
         ]
@@ -2674,12 +2684,19 @@ def _routed_experts_sp(
 
 
 def _moe_block_sp(
-    core, x_rows, L: _LayerWeights, gather, scatter, pad_mask=None, split=None
+    core,
+    x_rows,
+    L: _LayerWeights,
+    gather,
+    scatter,
+    step_pad_mask: torch.Tensor | None = None,
+    split=None,
 ) -> tuple:
     """`_moe_block` under SP, returning `(routed, gate_logits, shared)` over this rank's rows.
 
-    The shared expert runs on the side stream, overlapping the routed path's gathers. `split`
-    is `_sp_split`'s split of the reduce-scatter around its producer, or None."""
+    The shared expert runs on the side stream, overlapping the routed path's gathers.
+    `step_pad_mask` is the whole-step `[T, 1]` padding mask, and `split` is `_sp_split`'s split of
+    the reduce-scatter around its producer, or None."""
     main = torch.cuda.current_stream()
     side = core._side_stream
     core._side_fork.record(main)
@@ -2692,10 +2709,12 @@ def _moe_block_sp(
         # Two ranks: the peer's rows are sent while this rank's are summed.
         start, finish, _ = split
         routed = finish(
-            _routed_experts_sp(core, x_rows, L.router, L.experts, gather, pad_mask, start)
+            _routed_experts_sp(core, x_rows, L.router, L.experts, gather, step_pad_mask, start)
         )
     else:
-        routed = scatter(_routed_experts_sp(core, x_rows, L.router, L.experts, gather, pad_mask))
+        routed = scatter(
+            _routed_experts_sp(core, x_rows, L.router, L.experts, gather, step_pad_mask)
+        )
     core._side_join.record(side)
     main.wait_event(core._side_join)
     return routed, gate_logits, shared
@@ -4970,14 +4989,10 @@ class PrefillTarget:
 
     def _pad_mask(self, physical_tokens: int, device) -> torch.Tensor | None:
         """`[T, 1]` bool, True at a graph bucket's padding rows (past `_live_rows`), which the MoE
-        blocks keep out of the expert window. Computed on device, so a replay recomputes it; None
-        for an eager step and under attention DP (whose round trip drops padding itself)."""
+        blocks keep out of the expert window. Computed on device on every attention-TP step (all
+        False when eager) so warmup and captured buckets tune the same pre-routed MoE key; None
+        under attention DP (whose round trip drops padding itself)."""
         if self.core.dp_size != 1:
-            return None
-        if (
-            physical_tokens == self._step.num_tokens
-            and not torch.cuda.is_current_stream_capturing()
-        ):
             return None
         rows = torch.arange(physical_tokens, dtype=torch.int32, device=device)
         return torch.unsqueeze(rows >= self._live_rows, 1)
@@ -5081,7 +5096,7 @@ class PrefillTarget:
                     L,
                     gather,
                     sp[3],
-                    None if pad_mask is None else pad_mask[lo:hi],
+                    pad_mask,
                     sp[4],
                 )
             if by_rstd:
