@@ -557,6 +557,17 @@ class EngramHashProvider:
         if row is not None:
             self._history_free_rows.append(row)
 
+    @torch.inference_mode()
+    def reset_drained_history(self) -> int | None:
+        """Clear released rows without changing the storage used by CUDA graphs."""
+        if self._history_row_of or self._pending_history_seeds:
+            raise RuntimeError("Engram requests or pending history seeds remain.")
+        self._decode_row_map = None
+        if self._history is None:
+            return None
+        self._history.fill_(self._DEAD)
+        return self._history.data_ptr()
+
     def _upload_history_tensor(self, key: str, value: torch.Tensor) -> torch.Tensor:
         result = torch.empty_like(value, device=self._history.device)
         copy_host_to_device(self._history_host_staging, (key, result.device), result, value)

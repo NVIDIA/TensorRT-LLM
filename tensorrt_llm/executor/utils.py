@@ -335,7 +335,8 @@ def get_metrics_dict(
 # full mode gathers the other ranks' reports over its own communicator.
 _MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({
     "get_memory_report", "get_memory_status", "sleep", "wakeup",
-    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed"
+    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed",
+    "configure_worker_profiles", "switch_worker_profile"
 })
 
 

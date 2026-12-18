@@ -163,6 +163,15 @@ class RelayedChatCompletionResponse(ChatCompletionResponse):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
 
+def bind_worker_profile(request, info: dict) -> None:
+    """Pin the assignment at selection, before a retry or a second placement."""
+    profile = (info or {}).get("server_info", {}).get("worker_profiles")
+    if profile:
+        request._worker_profile = f"{profile['worker_id']}/{profile['profile_epoch']}"
+    elif getattr(request, "_worker_profile", None) is not None:
+        request._worker_profile = None
+
+
 class OpenAIClient(ABC):
     async def send_request(
         self,
@@ -505,6 +514,9 @@ class OpenAIHttpClient(OpenAIClient):
         headers = build_subagent_affinity_headers(
             self._internal_disagg_auth_key, request, self._role
         )
+        assignment = getattr(request, "_worker_profile", None)
+        if assignment:
+            headers["x-trtllm-worker-profile"] = assignment
         if self._role == ServerRole.GENERATION and request_requires_internal_disagg_auth(request):
             headers.update(
                 build_internal_disagg_auth_headers(self._internal_disagg_auth_key, request)
@@ -590,9 +602,10 @@ class OpenAIHttpClient(OpenAIClient):
                 raise RuntimeError("OpenAIHttpClient is shutting down")
             placement_started_at = _monotonic()
             if req_id is None:
-                server, _ = await self._router.get_next_server(request)
+                server, info = await self._router.get_next_server(request)
             else:
-                server, _ = await self._router.get_next_server(request, req_id=req_id)
+                server, info = await self._router.get_next_server(request, req_id=req_id)
+            bind_worker_profile(request, info)
         # A retry below re-issues disagg_request_id, but the router keyed this
         # request's reservation by the id it was routed with. Pin that id here so
         # every later renew/finish still addresses the original reservation --

@@ -150,6 +150,10 @@ class CoordinatorServer:
             self.app.add_middleware(
                 CoordinatorAuthMiddleware, internal_request_auth_key=effective_auth_key
             )
+        from tensorrt_llm.serve import envs
+        from tensorrt_llm.serve.api.ops.worker_profiles.api_router import attach_coordinator
+
+        attach_coordinator(self.app, coordinator, envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         self.app.add_api_route("/select", self.select, methods=["POST"])
         self.app.add_api_route("/finish", self.finish, methods=["POST"])
         self.app.add_api_route("/renew", self.renew, methods=["POST"])

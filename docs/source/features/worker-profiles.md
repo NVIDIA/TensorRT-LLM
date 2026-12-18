@@ -1,0 +1,147 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Switch worker profiles during disaggregated serving
+
+A profile names a configuration that one worker can activate without reloading the model.
+A worker includes all the ranks behind one HTTP endpoint.
+The coordinator can change that worker's scheduler batch limit or move it between the context and generation pools.
+
+For example, start with one context worker and two generation workers.
+Move one generation worker to context when more requests need prefill.
+The other generation worker can continue to serve requests during the switch.
+
+## Requirements
+
+- Use the [native disaggregated server](disagg-serving.md) with static worker addresses and one HTTP frontend per worker.
+- Use DeepSeek-V4.1 with two ranks, attention data parallelism, a complete decoder and a KV cache transceiver.
+- Keep the model, tokenizer, parallel layout, token budget, KV configuration and CUDA graph settings identical across profiles.
+  The current implementation cannot switch between attention tensor parallelism and data parallelism.
+- Use the KV cache V2 scheduler to change `max_batch_size`. The initial limit sets the upper bound.
+- Keep checkpoint mode, strict ZMQ wire mode and dynamic discovery disabled.
+
+## Define profiles
+
+Start with a working DEP2 configuration in `dep2.yaml`. Include only LLM arguments in this file.
+For this example, set `max_batch_size` to 8 and enable `kv_cache_config.use_kv_cache_manager_v2`.
+
+The following script creates a generation worker configuration.
+The initial profile is `gen`. The alternative `gen-small` keeps the initial role and limits the batch to four requests.
+The alternative `ctx` changes the role and loads the original LLM arguments from a file.
+
+```python
+from pathlib import Path
+
+import yaml
+
+base = yaml.safe_load(Path("dep2.yaml").read_text())
+worker = {
+    **base,
+    "profile_name": "gen",
+    "alternative": [
+        {"profile_name": "gen-small", "llm_args": {**base, "max_batch_size": 4}},
+        {"profile_name": "ctx", "role": "CONTEXT", "config_path": "./dep2.yaml"},
+    ],
+}
+Path("gen.yaml").write_text(yaml.safe_dump(worker))
+```
+
+Use a unique name for each profile on a worker. Each alternative requires exactly one of `config_path` and `llm_args`.
+Supply a complete configuration. Omitted fields use the LLM defaults.
+The worker resolves relative paths from the directory of the worker YAML file at startup.
+Keep the model path, network settings, credentials and profile declarations outside each alternative's LLM arguments.
+
+The optional `role` accepts `CONTEXT` or `GENERATION`. If you omit it, the worker uses its startup role.
+The initial profile remains available for the return switch.
+
+## Start the workers and coordinator
+
+Set `TRTLLM_RUNTIME_CONTROL_API_KEY` to the same secret for all processes, including the control client.
+Keep the secret outside the YAML files. Set `MODEL` to the checkpoint path.
+Start each command in a separate shell with these environment variables.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 trtllm-serve serve "$MODEL" --host 127.0.0.1 --port 18111 --server_role CONTEXT --config dep2.yaml
+CUDA_VISIBLE_DEVICES=2,3 trtllm-serve serve "$MODEL" --host 127.0.0.1 --port 18112 --server_role GENERATION --num_serve_frontends 1 --config gen.yaml
+CUDA_VISIBLE_DEVICES=4,5 trtllm-serve serve "$MODEL" --host 127.0.0.1 --port 18113 --server_role GENERATION --num_serve_frontends 1 --config gen.yaml
+```
+
+Save this configuration as `router.yaml`. Replace `/path/to/model` with the value of `MODEL`.
+
+```yaml
+hostname: 127.0.0.1
+port: 18120
+model: /path/to/model
+context_servers:
+  urls: ["127.0.0.1:18111"]
+generation_servers:
+  num_instances: 2
+  urls: ["127.0.0.1:18112", "127.0.0.1:18113"]
+```
+
+After all workers are ready, start the coordinator.
+
+```bash
+trtllm-serve disaggregated -c router.yaml
+```
+
+## Switch one worker
+
+Send inference and control requests through the coordinator.
+Read the current worker identity and epoch from `GET /cluster_info` before each new operation.
+Sign the exact bytes that you send to `POST /switch_worker_profile`.
+
+```python
+import json
+import os
+import uuid
+
+import requests
+
+from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
+
+url = "http://127.0.0.1:18120"
+address = "127.0.0.1:18112"
+path = "/switch_worker_profile"
+key = os.environ["TRTLLM_RUNTIME_CONTROL_API_KEY"]
+
+
+def switch(target):
+    cluster = requests.get(url + "/cluster_info", timeout=5)
+    cluster.raise_for_status()
+    worker = cluster.json()["worker_profiles"][address]
+    command = {
+        "operation_id": uuid.uuid4().hex,
+        "worker_id": worker["worker_id"],
+        "expected_epoch": worker["profile_epoch"],
+        "target_profile": target,
+    }
+    body = json.dumps(command).encode()
+    headers = build_runtime_control_auth_headers(key, "POST", path, body)
+    headers["Content-Type"] = "application/json"
+    result = requests.post(url + path, data=body, headers=headers, timeout=75)
+    result.raise_for_status()
+    return result.json()
+
+
+for name in ("gen-small", "gen", "ctx", "gen"):
+    state = switch(name)
+    print(state["active_profile"], state["role"], state["profile_epoch"])
+```
+
+## Check the result
+
+The coordinator removes the target address from routing before the worker drains requests and KV transfers.
+All ranks must confirm the new profile. The coordinator verifies the worker identity, role and epoch before it restores routing.
+A completed change increments `profile_epoch` once. The response includes the rank receipts.
+Check `server_lists` and `worker_profiles` in `GET /cluster_info` after the switch.
+
+- **HTTP 409.** Check the response and refresh the cluster state. The coordinator rejects stale epochs and moves that remove the last worker of a role.
+  The worker also rejects inference requests with stale assignments.
+- **Lost response.** Retry the same command with the same operation ID and a fresh signature.
+  Reusing an operation ID for a different command causes a conflict.
+- **Drain timeout.** A confirmed timeout keeps the previous profile and epoch.
+- **Unconfirmed activation.** The coordinator keeps the worker out of routing. Inspect the worker's `GET /server_info` and rank logs before recovery.
+  A restarted worker has a new identity.

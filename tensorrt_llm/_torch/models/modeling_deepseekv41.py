@@ -4840,6 +4840,23 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 refresh=True,
             )
 
+    def prepare_role_switch(self) -> dict:
+        """Keep the full decoder and the host embedding tables resident across roles."""
+        core = self.model
+        if core.disagg_context_only or core.disagg_remote_tail_replay:
+            raise RuntimeError("Role switching requires the full decoder.")
+        provider = core.engram_hash_provider
+        if provider is None:
+            raise RuntimeError("Role switching requires the V4.1 Engram provider.")
+        return {
+            "history": provider.reset_drained_history(),
+            "engram_tables": [
+                [tensor.data_ptr() for tensor in layer.engram.multi_head_embedding.storage()]
+                for layer in core.layers
+                if isinstance(getattr(layer, "engram", None), DeepseekV41Engram)
+            ],
+        }
+
     def prepare_request_inputs(
         self, scheduled_requests, attn_metadata, promoted_context_request_ids=frozenset()
     ) -> None:

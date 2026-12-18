@@ -477,6 +477,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
         disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
         if disaggregated_params is not None:
             compact["server_info"] = {"disaggregated_params": disaggregated_params}
+        profile = info.get("server_info", {}).get("worker_profiles")
+        if profile:
+            compact.setdefault("server_info", {})["worker_profiles"] = {
+                key: profile[key] for key in ("worker_id", "profile_epoch")
+            }
         return compact
 
     async def get_disagg_request_id(self) -> int:
@@ -858,6 +863,14 @@ class DisaggCoordinatorService(DisaggCoordinator):
             }
             for role, router in (("context", self._ctx_router), ("generation", self._gen_router))
         }
+        profiles = {
+            server: data["worker_profiles"]
+            for router in (self._ctx_router, self._gen_router)
+            for server, data in (getattr(router, "_server_info", None) or {}).items()
+            if "worker_profiles" in data
+        }
+        if profiles:
+            info["worker_profiles"] = profiles
         if self._disagg_cluster_manager:
             info.update(await self._disagg_cluster_manager.cluster_info())
         return info

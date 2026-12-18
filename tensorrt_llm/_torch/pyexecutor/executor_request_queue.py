@@ -11,8 +11,9 @@ from typing import Callable, Iterable, List, Literal, Optional
 
 import numpy as np
 
-from tensorrt_llm.bindings.executor import Request
+from tensorrt_llm.bindings.executor import Request, RequestType
 from tensorrt_llm.disaggregated_params import get_local_request_id
+from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
 
 from ..distributed import Distributed
 from .llm_request import ExecutorRequest
@@ -59,6 +60,7 @@ class RequestQueueItem:
     # See ``PyExecutor.control_action``.
     control_requires_drain: bool = True
     control_id: Optional[str] = None
+    role_switch: tuple[ExecutionProfile, int, bool] | None = None
     # Payload for profile-control items. Populated only when
     # ``is_profile_start_request`` is true; contains the ``output_dir``,
     # ``num_steps``, ``start_step``, and ``activities`` that every rank
@@ -140,6 +142,10 @@ class ExecutorRequestQueue:
         self.enable_iter_perf_stats = enable_iter_perf_stats
         self.start_times = {}
         self.active = True
+        self._role_switch_pending = False
+        self._role_request_type: RequestType | None = None
+        self._role_epoch = 0
+        self._profile_worker_id: str | None = None
         self.admission_state = RequestAdmissionState.RUNNING
         self._admission_failure_reason: Literal["checkpoint",
                                                 "sleep_wakeup"] | None = None
@@ -169,6 +175,8 @@ class ExecutorRequestQueue:
             if self.admission_state is not RequestAdmissionState.RUNNING:
                 raise RuntimeError(
                     "Checkpoint requires resident, running memory.")
+            if self._role_switch_pending:
+                raise RuntimeError("Worker is changing role.")
             if self._checkpoint_session not in (None, session):
                 raise RuntimeError("Another checkpoint session owns admission.")
             self._checkpoint_session = session
@@ -392,6 +400,19 @@ class ExecutorRequestQueue:
                     raise RuntimeError("Checkpoint lifecycle has closed "
                                        "public request admission.")
                 self._checkpoint_validation_token = None
+            if self._role_switch_pending:
+                raise RuntimeError("Worker is draining for a role switch.")
+            if self._role_request_type is not None:
+                requests = list(requests)
+                if any(r.request_type != self._role_request_type
+                       for r in requests):
+                    raise RuntimeError(
+                        "Request does not match the active worker role.")
+                assignment = f"{self._profile_worker_id}/{self._role_epoch}"
+                if any(
+                        getattr(r.py_disaggregated_params, "worker_assignment",
+                                None) != assignment for r in requests):
+                    raise RuntimeError("Stale worker profile assignment.")
             start_time = time.time()
             for request in requests:
                 req_id = self._get_request_id(request)
@@ -457,6 +478,49 @@ class ExecutorRequestQueue:
         with self.request_queue.mutex:
             return any(not item.is_canceled_request
                        for item in self.request_queue.queue)
+
+    def set_initial_role(self, role: str, worker_id: str) -> None:
+        with self.enqueue_lock:
+            if self._role_request_type is not None or not self.request_queue.empty(
+            ):
+                raise RuntimeError("Worker must be configured before serving.")
+            self._role_request_type = self._request_type_for_role(role)
+            self._profile_worker_id = worker_id
+
+    @staticmethod
+    def _request_type_for_role(role: str) -> RequestType:
+        return {
+            "CONTEXT": RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+            "GENERATION": RequestType.REQUEST_TYPE_GENERATION_ONLY,
+        }[role]
+
+    def begin_role_switch(self,
+                          target: ExecutionProfile,
+                          epoch: int,
+                          update_cap: bool = False) -> None:
+        """Close admission and order the switch after every accepted request."""
+        with self.enqueue_lock:
+            if (not self.active or self._role_switch_pending
+                    or self.admission_state is not RequestAdmissionState.RUNNING
+                    or self._checkpoint_session is not None):
+                raise RuntimeError(
+                    "Worker cannot change role in its current state.")
+            if epoch != self._role_epoch + 1:
+                raise ValueError(f"Expected role epoch {self._role_epoch + 1}.")
+            self._role_switch_pending = True
+            self.request_queue.put(
+                RequestQueueItem(id=CONTROL_REQUEST_ID,
+                                 role_switch=(target, epoch, update_cap)))
+
+    def finish_role_switch(self, role: str | None, epoch: int) -> None:
+        """Publish a confirmed role, or resume the source after a drain timeout."""
+        with self.enqueue_lock:
+            if not self._role_switch_pending or epoch != self._role_epoch + 1:
+                raise RuntimeError("No matching role switch.")
+            if role is not None:
+                self._role_request_type = self._request_type_for_role(role)
+                self._role_epoch = epoch
+            self._role_switch_pending = False
 
     def enqueue_control_request(
             self,

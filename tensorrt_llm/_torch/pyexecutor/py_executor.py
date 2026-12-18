@@ -2253,6 +2253,8 @@ class PyExecutor:
         # boundary, which a checkpoint can retain across multiple RPC calls.
         self._sleep_wakeup_lock = threading.Lock()
         self._control_action_lock = threading.Lock()
+        self._role_switch_result: Future | None = None
+        self._role_switch_deadline = 0.0
         self.checkpoint: Optional["NativeCheckpoint"] = None
 
         # enable_packed_sync: pack the per-iteration attention-DP votes of
@@ -9286,6 +9288,129 @@ class PyExecutor:
         self._control_drain_transfer_deadline = None
         return False
 
+    def configure_worker_profiles(self, profiles, worker_id: str) -> None:
+        """Bind the validated catalog to this engine before accepting traffic."""
+        model = getattr(self.model_engine.model, "_orig_mod",
+                        self.model_engine.model)
+        if (self.dist.rank != 0 or self.dist.world_size != self.dist.tp_size
+                or self.dist.tp_size != 2 or not self.enable_attention_dp
+                or self.kv_cache_transceiver is None
+                or self.kv_connector_manager is not None
+                or not callable(getattr(model, "prepare_role_switch", None))):
+            raise RuntimeError(
+                "Worker profiles require a resident DSV4.1 DEP2 transceiver.")
+        initial = profiles[0]
+        for profile in profiles:
+            if (profile.enable_attention_dp != self.enable_attention_dp
+                    or profile.max_num_tokens != initial.max_num_tokens or
+                    not 0 < profile.max_batch_size <= initial.max_batch_size):
+                raise ValueError(
+                    f"Profile {profile.name} exceeds resident resources")
+            if (profile.max_batch_size != initial.max_batch_size and
+                (not isinstance(self.scheduler, KVCacheV2Scheduler)
+                 or self.scheduler.max_num_requests != initial.max_batch_size)):
+                raise ValueError(
+                    "Batch cap profiles require a matching KVCacheV2Scheduler")
+        self.executor_request_queue.set_initial_role(initial.role, worker_id)
+        self._worker_profiles = {profile.name: profile for profile in profiles}
+        self._switch_batch_cap = any(p.max_batch_size != initial.max_batch_size
+                                     for p in profiles)
+
+    def switch_worker_profile(self, name: str, epoch: int, timeout: float):
+        if type(epoch) is not int or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(
+                "Expected integer epoch and finite positive drain timeout.")
+        target = self._worker_profiles[name]
+        with self._sleep_wakeup_lock, self._control_action_lock:
+            if self._role_switch_result is not None:
+                raise RuntimeError("A prior switch has not completed safely.")
+            result = Future()
+            self._role_switch_deadline = time.monotonic() + timeout
+            self._role_switch_result = result
+            try:
+                self.executor_request_queue.begin_role_switch(
+                    target, epoch, self._switch_batch_cap)
+            except Exception:
+                self._role_switch_result = None
+                raise
+            # Only a confirmed all-rank drain timeout can reopen the source.
+            receipts = result.result(timeout=timeout + 5)
+            self.executor_request_queue.finish_role_switch(
+                target.role if receipts is not None else None, epoch)
+            self._role_switch_result = None
+            return receipts
+
+    def _progress_role_switch(self, target, epoch: int,
+                              update_cap: bool) -> None:
+        """Vote on every rank at the same scheduler boundary. Never expire a KV hold."""
+        ready = (not self._num_inflight_kv_transfers()
+                 and not self._has_scheduler_transfer_holds()
+                 and self._control_drain_ready(
+                     0, self._has_pending_connector_transfers()))
+        expired = self.dist.rank == 0 and time.monotonic(
+        ) >= self._role_switch_deadline
+        votes = self.dist.tp_allgather((ready, expired))
+        if any(timeout for _, timeout in votes):
+            self.control_requests.pop(0)
+            if self.dist.rank == 0:
+                self._role_switch_result.set_result(None)
+            return
+        if not all(drained for drained, _ in votes):
+            return
+
+        torch.cuda.synchronize()
+        self._retire_inflight_batch_for_control()
+        # Retirement can start a new asynchronous send.
+        if any(
+                self.dist.tp_allgather(
+                    bool(self._num_inflight_kv_transfers()
+                         or self._has_scheduler_transfer_holds()
+                         or not self._control_drain_ready(
+                             0, self._has_pending_connector_transfers())))):
+            return
+
+        model = getattr(self.model_engine.model, "_orig_mod",
+                        self.model_engine.model)
+        receipt = dict(rank=self.dist.rank,
+                       role=target.role,
+                       profile_name=target.name,
+                       epoch=epoch,
+                       pid=os.getpid())
+        try:
+            if target.enable_attention_dp != self.enable_attention_dp:
+                raise RuntimeError("Attention layout is not resident")
+            receipt.update(model.prepare_role_switch())
+            if update_cap:
+                if not isinstance(self.scheduler, KVCacheV2Scheduler):
+                    raise RuntimeError("Missing KVCacheV2Scheduler")
+                self.scheduler.max_num_requests = target.max_batch_size
+                receipt["max_batch_size"] = self.scheduler.max_num_requests
+            torch.cuda.synchronize()
+            receipt["gpu"] = str(
+                torch.cuda.get_device_properties(
+                    torch.cuda.current_device()).uuid)
+            receipt["visible_devices"] = os.environ.get("CUDA_VISIBLE_DEVICES")
+        except Exception as exc:
+            receipt["error"] = str(exc)
+        receipts = self.dist.tp_allgather(receipt)
+        self.control_requests.pop(0)
+        if self.dist.rank == 0:
+            if (len(receipts) != self.dist.world_size
+                    or {r["rank"]
+                        for r in receipts} != set(range(self.dist.world_size))
+                    or any(
+                        "error" in r or r["role"] != target.role or r["epoch"]
+                        != epoch or r["profile_name"] != target.name or
+                        (update_cap
+                         and r.get("max_batch_size") != target.max_batch_size)
+                        for r in receipts)):
+                self._role_switch_result.set_exception(
+                    RuntimeError(
+                        f"Inconsistent role switch. Admission closed: {receipts}"
+                    ))
+            else:
+                self._role_switch_result.set_result(receipts)
+
     def _handle_control_request(self):
         """Fire the next pending control action at the next step boundary.
 
@@ -9307,6 +9432,9 @@ class PyExecutor:
         )
 
         pending = self.control_requests[0]
+        if getattr(pending, "role_switch", None) is not None:
+            self._progress_role_switch(*pending.role_switch)
+            return
 
         # Under disaggregated serving a context-only request leaves both queues
         # the moment its forward ends: start_transfer() frees its scheduler slot
