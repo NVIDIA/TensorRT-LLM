@@ -10,6 +10,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.deco_attention
     DECO_MIN_SEQ_LEN,
     deco_attention,
 )
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 
@@ -58,7 +59,8 @@ def test_deco_attention(spec, require_deco_kernels):
             basis=basis,
             qk_smoothing=qk_smoothing,
             **sampling,
-        )
+        ),
+        token_tags=Modality.VISUAL,
     )
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
@@ -81,7 +83,7 @@ def test_deco_attention(spec, require_deco_kernels):
         assert prepare.call_args.kwargs["qk_smoothing"] is qk_smoothing
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
-        if "token_tags" in kwargs:
+        if isinstance(kwargs["token_tags"], torch.Tensor):
             assert prepare.call_args.kwargs["rows"] is None
             assert prepare.call_args.kwargs["grams"] is not None
             assert (prepare.call_args.kwargs["k_mean"] is not None) is qk_smoothing

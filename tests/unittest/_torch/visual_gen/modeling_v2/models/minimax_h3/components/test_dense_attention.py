@@ -705,7 +705,12 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
     # Layer-boundary filter strips broadcast context and rejects undeclared active inputs.
     assert filter_adapter_inputs(
         vanilla,
-        {"key_padding_mask": mask, "timestep": torch.tensor([0.5]), "discard_padded_queries": True},
+        {
+            "key_padding_mask": mask,
+            "timestep": torch.tensor([0.5]),
+            "discard_padded_queries": True,
+            "token_tags": tags,
+        },
     ) == {"key_padding_mask": mask}
     assert filter_adapter_inputs(
         context, {"valid_seq_len": 4, "discard_padded_queries": True, "timestep": 0.5}
@@ -720,7 +725,6 @@ def test_layer_boundary_and_adapter_signatures_reject_unaccepted_inputs(monkeypa
         (dense, {"routes": routes}),
         (dense, {"valid_seq_len": 4}),
         (vanilla, {"routes": routes}),
-        (vanilla, {"token_tags": tags}),
         (vanilla, {"encoder_k": q}),
         (block_sparse, {"key_padding_mask": mask}),
     ):

@@ -17,7 +17,7 @@ import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable, ContextManager, Optional, Sequence, Tuple
+from typing import Any, Callable, ContextManager, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -47,7 +47,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.step_precision import (
 )
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm._utils import async_tensor_h2d
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -116,6 +116,14 @@ def _resolve_cosmos3_cross_attention_backend(
             "VANILLA or FA4."
         )
     return _cosmos3_cute_dsl_backend(quant_attention_config)
+
+
+def _run_tags(*runs: Tuple[Modality, int], device: torch.device) -> Union[Modality, torch.Tensor]:
+    """Return the tags of the (modality, count) runs: a Modality for a single run."""
+    runs = tuple(run for run in runs if run[1])
+    if len(runs) == 1:
+        return runs[0][0]
+    return modality_tags(*runs, device=device)
 
 
 def _noop_offload_context(_tower_name: str) -> ContextManager:
@@ -778,6 +786,7 @@ class Cosmos3CausalAttention(Attention):
             v,
             attention_mask=PredefinedAttentionMask.CAUSAL,
             timestep=timestep,
+            token_tags=Modality.TEXT,
         )
 
         return self.to_out[0](out), k_for_gen, v
@@ -887,6 +896,7 @@ class Cosmos3CrossAttention(Attention):
         v_und: torch.Tensor,
         real_text_lens: list[int],
         timestep: Optional[torch.Tensor],
+        gen_runs: Tuple[Tuple[Modality, int], ...],
     ) -> torch.Tensor:
         """Run the unsharded batch with each sample's exact text prefix."""
         if len(real_text_lens) != q.shape[0]:
@@ -907,6 +917,8 @@ class Cosmos3CrossAttention(Attention):
                 torch.cat([v_und[:, :text_len], v], dim=1),
                 attention_mask=PredefinedAttentionMask.FULL,
                 timestep=timestep,
+                token_tags=_run_tags(*gen_runs, device=q.device),
+                kv_token_tags=_run_tags((Modality.TEXT, text_len), *gen_runs, device=q.device),
             )
 
         outputs = []
@@ -937,6 +949,8 @@ class Cosmos3CrossAttention(Attention):
                     ),
                     attention_mask=PredefinedAttentionMask.FULL,
                     timestep=timestep_batch,
+                    token_tags=_run_tags(*gen_runs, device=q.device),
+                    kv_token_tags=_run_tags((Modality.TEXT, text_len), *gen_runs, device=q.device),
                 )
             )
         return torch.cat(outputs, dim=0)
@@ -951,14 +965,17 @@ class Cosmos3CrossAttention(Attention):
         timestep=None,
         real_text_lens: Optional[torch.Tensor | list[int]] = None,
         global_generated_seq_len: Optional[int] = None,
+        *,
+        gen_runs: Tuple[Tuple[Modality, int], ...],
     ) -> torch.Tensor:
         """
         Args:
-            hidden_states: [B, S_gen, hidden_size] visual tokens
+            hidden_states: [B, S_gen, hidden_size] generated tokens
             k_und: [B, S_und, H_kv, D] pre-computed und keys (post-norm, post-RoPE)
             v_und: [B, S_und, H_kv, D] pre-computed und values
             freqs_cos: [B, S_gen, 1, D] cosine part of RoPE
             freqs_sin: [B, S_gen, 1, D] sine part of RoPE
+            gen_runs: (modality, count) runs of the S_gen rows
 
         Returns:
             [B, S_gen, hidden_size] cross-attention output
@@ -1005,6 +1022,7 @@ class Cosmos3CrossAttention(Attention):
                 v_und,
                 real_text_lens,
                 timestep,
+                gen_runs,
             )
         else:
             k_all = torch.cat([k_und, k], dim=1).contiguous()
@@ -1016,6 +1034,10 @@ class Cosmos3CrossAttention(Attention):
                 v_all,
                 attention_mask=PredefinedAttentionMask.FULL,
                 timestep=timestep,
+                token_tags=_run_tags(*gen_runs, device=q.device),
+                kv_token_tags=_run_tags(
+                    (Modality.TEXT, k_und.shape[1]), *gen_runs, device=q.device
+                ),
             )
 
         return self.to_out[0](out)
@@ -1204,6 +1226,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
         timestep=None,
         real_text_lens: Optional[torch.Tensor | list[int]] = None,
         global_generated_seq_len: Optional[int] = None,
+        *,
+        gen_runs: Tuple[Tuple[Modality, int], ...],
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -1218,6 +1242,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             timestep=timestep,
             real_text_lens=real_text_lens,
             global_generated_seq_len=global_generated_seq_len,
+            gen_runs=gen_runs,
         )
         hidden_states = residual + hidden_states
 
@@ -1887,6 +1912,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         timestep: torch.Tensor,
         layer_text_lens: Any,
         offload_context: Callable[[str], ContextManager],
+        gen_runs: Tuple[Tuple[Modality, int], ...],
     ) -> torch.Tensor:
         """Run the generator decoder stack and its final norm on the packed sequence.
 
@@ -1895,7 +1921,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         the same shape that the output projections read. Sequence-parallel
         sharding and gathering happen inside, so input and output are always
         the full sequence. Step-caching accelerators replace this method on the
-        instance to skip the stack.
+        instance to skip the stack. ``gen_runs`` gives the (modality, count) runs
+        of the ``S_gen`` rows.
         """
         S_gen = hidden_gen.shape[1]
         hidden_gen = self.sharder.shard(hidden_gen, dim=1, pad_to_multiple=True)
@@ -1915,6 +1942,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         sharded_freqs_gen,
                         timestep=timestep,
                         real_text_lens=layer_text_lens,
+                        gen_runs=gen_runs,
                     )
                 else:
                     hidden_gen = layer(
@@ -1925,6 +1953,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         timestep=timestep,
                         real_text_lens=layer_text_lens,
                         global_generated_seq_len=S_gen,
+                        gen_runs=gen_runs,
                     )
 
         hidden_gen = self.sharder.gather(hidden_gen, dim=1, unpad_to=S_gen)
@@ -2489,6 +2518,11 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             timestep=timestep,
             layer_text_lens=layer_text_lens,
             offload_context=offload_context,
+            gen_runs=(
+                (Modality.VISUAL, T_control + T_vid_tokens),
+                (Modality.ACTION, T_action),
+                (Modality.AUDIO, T_audio),
+            ),
         )
 
         # --- Decode video velocity ------------------------------------------------

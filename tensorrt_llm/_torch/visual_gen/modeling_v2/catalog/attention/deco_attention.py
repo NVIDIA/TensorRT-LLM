@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm.logger import logger
 
+from ....utils import Modality
 from ._key_padding import KeyPadding
 
 if TYPE_CHECKING:
@@ -164,11 +165,12 @@ class DeCoAttention(OpWrapper):
     score quantization error, with V smoothed over key blocks and quantized to ``recipe.v_dtype``.
 
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
-    get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
-    or audio, negative padding), the compensation bases and the K mean of ``recipe.qk_smoothing``
-    are estimated from sampled video rows and all valid text and audio rows. Video gets weight 0.7
-    when both groups are present. ``recipe`` gives the compensation channels, the shared or
-    separate bases, the Q/K smoothing switch and the sampling budgets.
+    get no attention weight and return zero. ``token_tags`` is a ``Modality`` or ``[S]`` tags
+    (0 video, positive text or audio, negative padding). With ``[S]`` tags, the compensation bases
+    and the K mean of ``recipe.qk_smoothing`` are estimated from sampled video rows and all valid
+    text and audio rows. Video gets weight 0.7 when both groups are present. ``recipe`` gives the
+    compensation channels, the shared or separate bases, the Q/K smoothing switch and the sampling
+    budgets.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """
@@ -216,10 +218,13 @@ class DeCoAttention(OpWrapper):
         *,
         recipe: "DeCoQuantAttentionConfig",
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | None = None,
+        token_tags: torch.Tensor | Modality | None = None,
     ) -> torch.Tensor:
         if not q.shape == k.shape == v.shape:
             raise ValueError("DeCo-Attention takes self-attention: q, k and v of one shape.")
+        token_tags, _ = _kernels().kernel_tags(
+            token_tags, None, q.shape[1], k.shape[1], q.device, cross_attention=False
+        )
         reason = deco_attention_ineligible_reason(q, k, v)
         if reason is None:
             return _launch(q, k, v, recipe, key_padding_mask, token_tags)
@@ -246,7 +251,7 @@ class DeCoAttention(OpWrapper):
         *,
         recipe: "DeCoQuantAttentionConfig",
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | None = None,
+        token_tags: torch.Tensor | Modality | None = None,
     ) -> torch.Tensor:
         tokens = None
         if key_padding_mask is not None:
@@ -273,7 +278,7 @@ class DeCoAttention(OpWrapper):
         *,
         recipe: "DeCoQuantAttentionConfig",
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | None = None,
+        token_tags: torch.Tensor | Modality | None = None,
     ) -> None:
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         if deco_attention_ineligible_reason(q, k, v) is None:
@@ -285,8 +290,7 @@ class DeCoAttention(OpWrapper):
             positions = torch.arange(q.shape[1], device=key_padding_mask.device)
             # Interior padding would be attended as if the tokens came first.
             assert torch.equal(key_padding_mask, positions[None] < counts[:, None])
-        if token_tags is not None:
-            assert token_tags.shape == (q.shape[1],)
+        assert isinstance(token_tags, Modality) or token_tags.shape == (q.shape[1],)
 
 
 deco_attention = DeCoAttention()

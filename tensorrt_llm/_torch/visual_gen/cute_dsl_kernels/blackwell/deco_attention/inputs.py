@@ -27,6 +27,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
+
 from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
 from .runtime import Basis, not_under_capture
@@ -40,6 +42,10 @@ _MIN_PRIORITIES = 1 << 16
 # Two are kept: the rows of Q and the rows of K of a call may be draws of two rates.
 _KEPT_DRAWS = 2
 _token_draws = []
+# Recent row orders, newest first. Each entry is (key, order, event).
+# Four entries hold the Q and K orders of two cross-attention calls.
+_KEPT_ORDERS = 4
+_row_orders = []
 
 
 class Compensation(NamedTuple):
@@ -355,7 +361,43 @@ _Selection = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def _ordered_rows(
     tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
 ) -> _Selection:
-    """Pack all valid text/audio in sequence order, then valid visuals in priority order."""
+    """Pack all valid text/audio in sequence order, then valid visuals in priority order.
+
+    Outside capture, reuse a recent order if the tags and tokens tensors and versions match."""
+    tags_version, tokens_version = _version(tags), _version(tokens)
+    key = None
+    if (
+        capture_graph(device) is None
+        and tags_version is not None
+        and (tokens is None or tokens_version is not None)
+    ):
+        key = (tags, tags_version, tokens, tokens_version, device)
+        for kept, order, ordered in _row_orders:
+            if (
+                kept[0] is tags
+                and kept[2] is tokens
+                and (kept[1], kept[3], kept[4]) == (tags_version, tokens_version, device)
+            ):
+                if ordered is not None:
+                    # Wait for the order and keep the storage alive on this stream.
+                    stream = torch.cuda.current_stream(device)
+                    stream.wait_event(ordered)
+                    for tensor in order:
+                        tensor.record_stream(stream)
+                return order
+    order = _order_rows(tags, tokens, device)
+    if key is not None:
+        ordered = (
+            torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+        )
+        _row_orders.insert(0, (key, order, ordered))
+        del _row_orders[_KEPT_ORDERS:]
+    return order
+
+
+def _order_rows(
+    tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
+) -> _Selection:
     seq_len = tags.numel()
     tags = tags.to(device).reshape(-1)
     capacity = max(_MIN_PRIORITIES, 1 << (seq_len - 1).bit_length())
@@ -765,6 +807,53 @@ def modality_grams_and_k_mean(
         grams = _launch_modality_grams(q, k, *selections, q_rows, k_rows, visual_weight)
         k_mean = _launch_modality_k_mean(k, selections[1], k_rows, visual_weight, heads)
         return grams, k_mean
+
+
+def kernel_tags(
+    token_tags: Modality | torch.Tensor | None,
+    kv_token_tags: Modality | torch.Tensor | None,
+    seq_len: int,
+    seq_len_kv: int,
+    device: torch.device,
+    *,
+    cross_attention: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Check the tags of a DeCo-Attention call. Return the kernel tags for Q and K/V.
+
+    Return ``(None, None)`` when each side has one modality.
+    """
+    if not isinstance(token_tags, (Modality, torch.Tensor)):
+        raise ValueError(f"DeCo-Attention requires token_tags. Got {token_tags!r}.")
+    if (cross_attention or kv_token_tags is not None) and not isinstance(
+        kv_token_tags, (Modality, torch.Tensor)
+    ):
+        raise ValueError(
+            f"DeCo-Attention requires kv_token_tags as a Modality or a tensor. Got {kv_token_tags!r}."
+        )
+    _check_tags("token_tags", token_tags, seq_len)
+    if kv_token_tags is None:
+        if isinstance(token_tags, Modality):
+            return None, None
+        if seq_len != seq_len_kv:
+            raise ValueError("Q and K/V of different lengths need kv_token_tags.")
+        return token_tags, None
+    _check_tags("kv_token_tags", kv_token_tags, seq_len_kv)
+    if isinstance(token_tags, Modality) and isinstance(kv_token_tags, Modality):
+        return None, None
+    return _tag_tensor(token_tags, seq_len, device), _tag_tensor(kv_token_tags, seq_len_kv, device)
+
+
+def _check_tags(name: str, tags: Modality | torch.Tensor, length: int) -> None:
+    if tags is Modality.NONE:
+        raise ValueError(f"{name} cannot be Modality.NONE.")
+    if isinstance(tags, torch.Tensor) and tags.shape != (length,):
+        raise ValueError(f"{name} must hold {length} tags. Got shape {tuple(tags.shape)}.")
+
+
+def _tag_tensor(tags: Modality | torch.Tensor, length: int, device: torch.device) -> torch.Tensor:
+    if isinstance(tags, Modality):
+        return modality_tags((Modality.VISUAL, length), device=device)
+    return tags
 
 
 def smoothing_basis_inputs(

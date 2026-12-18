@@ -23,6 +23,7 @@ from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
     create_attention_metadata_state,
 )
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.visual_gen.args import AttentionConfig
@@ -172,6 +173,7 @@ class TestLTX2SelfAttention(unittest.TestCase):
                 dim_head=head_dim,
                 config=config,
                 layer_idx=0,
+                modality=Modality.VISUAL,
             )
             .to(self.DEVICE, dtype=dtype)
             .eval()
@@ -209,6 +211,7 @@ class TestLTX2SelfAttention(unittest.TestCase):
                 dim_head=head_dim,
                 config=config,
                 layer_idx=0,
+                modality=Modality.VISUAL,
             )
             .to(self.DEVICE, dtype=dtype)
             .eval()
@@ -253,6 +256,8 @@ class TestLTX2CrossAttention(unittest.TestCase):
                 dim_head=head_dim,
                 config=config,
                 layer_idx=0,
+                modality=Modality.VISUAL,
+                kv_modality=Modality.TEXT,
             )
             .to(self.DEVICE, dtype=dtype)
             .eval()
@@ -264,11 +269,24 @@ class TestLTX2CrossAttention(unittest.TestCase):
         # Cross-attn must use the cached pattern: project K/V upstream, then
         # call forward with pre_projected_kv (production text cross-attn does
         # this via prepare_text_cache; AV cross-attn does it inline).
+        calls = []
+        attn_impl = attn._attn_impl
+
+        def record_attn_impl(q, k, v, **kwargs):
+            calls.append((k, kwargs))
+            return attn_impl(q, k, v, **kwargs)
+
+        attn._attn_impl = record_attn_impl
         with torch.no_grad():
             k, v = attn.project_kv(ctx, pe=None)
             output = attn(x, pre_projected_kv=(k, v), pe=None)
 
         self.assertEqual(output.shape, (batch_size, q_seq, query_dim))
+        self.assertEqual(len(calls), 1)
+        call_k, call_kwargs = calls[0]
+        self.assertIs(call_k, k)
+        self.assertIs(call_kwargs["token_tags"], Modality.VISUAL)
+        self.assertIs(call_kwargs["kv_token_tags"], Modality.TEXT)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_cross_attention_different_dims(self):
@@ -295,6 +313,8 @@ class TestLTX2CrossAttention(unittest.TestCase):
                 dim_head=head_dim,
                 config=config,
                 layer_idx=0,
+                modality=Modality.VISUAL,
+                kv_modality=Modality.TEXT,
             )
             .to(self.DEVICE, dtype=dtype)
             .eval()
@@ -339,6 +359,7 @@ class TestLTX2GatedAttention(unittest.TestCase):
                 apply_gated_attention=True,
                 config=config,
                 layer_idx=0,
+                modality=Modality.VISUAL,
             )
             .to(self.DEVICE, dtype=dtype)
             .eval()
@@ -384,6 +405,7 @@ class TestLTX2BackendEquivalence(unittest.TestCase):
                 dim_head=head_dim,
                 config=config_vanilla,
                 layer_idx=0,
+                modality=Modality.VISUAL,
             )
             .to(self.DEVICE, dtype=dtype)
             .eval()
@@ -401,6 +423,7 @@ class TestLTX2BackendEquivalence(unittest.TestCase):
                 dim_head=head_dim,
                 config=config_trtllm,
                 layer_idx=0,
+                modality=Modality.VISUAL,
             )
             .to(self.DEVICE, dtype=dtype)
             .eval()

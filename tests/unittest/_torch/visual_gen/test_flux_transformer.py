@@ -583,6 +583,19 @@ def test_flux2_mlp_fp4_guard_requires_static_output_quant(monkeypatch):
     assert not attn._can_project_mlp_out_from_fp4()
 
 
+def _record_token_tags(tags: list):
+    """Patch VANILLA to record the token tags of each call."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
+
+    forward = VanillaAttention.forward
+
+    def record(self, q, k, v, **kwargs):
+        tags.append(kwargs["token_tags"].tolist())
+        return forward(self, q, k, v, **kwargs)
+
+    return mock.patch.object(VanillaAttention, "forward", record)
+
+
 class TestFluxTransformer(unittest.TestCase):
     """Unit tests for FLUX transformer models."""
 
@@ -803,7 +816,8 @@ class TestFluxTransformer(unittest.TestCase):
         img_ids = torch.zeros(batch_size, seq_len, 3, device=self.DEVICE)
         txt_ids = torch.zeros(batch_size, text_seq_len, 3, device=self.DEVICE)
 
-        with torch.no_grad():
+        tags = []
+        with torch.no_grad(), _record_token_tags(tags):
             output = model(
                 hidden_states=hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
@@ -813,6 +827,8 @@ class TestFluxTransformer(unittest.TestCase):
                 img_ids=img_ids,
                 txt_ids=txt_ids,
             )
+        # Each block attends over the text rows, then the image rows.
+        self.assertEqual(tags, [[1] * text_seq_len + [0] * seq_len] * 2)
 
         # Model returns {"sample": tensor}
         if isinstance(output, dict):
@@ -857,7 +873,8 @@ class TestFluxTransformer(unittest.TestCase):
         img_ids = torch.zeros(seq_len, 4, device=self.DEVICE)
         txt_ids = torch.zeros(text_seq_len, 4, device=self.DEVICE)
 
-        with torch.no_grad():
+        tags = []
+        with torch.no_grad(), _record_token_tags(tags):
             output = model(
                 hidden_states=hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
@@ -866,6 +883,8 @@ class TestFluxTransformer(unittest.TestCase):
                 img_ids=img_ids,
                 txt_ids=txt_ids,
             )
+        # Each block attends over the text rows, then the image rows.
+        self.assertEqual(tags, [[1] * text_seq_len + [0] * seq_len] * 2)
 
         # Model returns {"sample": tensor}
         if isinstance(output, dict):

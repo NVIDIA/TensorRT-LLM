@@ -18,7 +18,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig
 from .....catalog.attention import KeyPadding
 from .runtime import H3AttentionRuntime
 
-_BROADCAST_INPUTS = frozenset({"timestep", "discard_padded_queries"})
+_BROADCAST_INPUTS = frozenset({"timestep", "discard_padded_queries", "token_tags"})
 
 
 class H3PaddingDelivery(str, Enum):
@@ -104,8 +104,8 @@ def filter_adapter_inputs(
     """Validate optional layer inputs against ``adapter.accepted_inputs`` and drop unused ones.
 
     Active (non-``None``) inputs not declared in ``adapter.accepted_inputs`` raise ``ValueError``,
-    except layer-broadcast context (``timestep`` and ``discard_padded_queries``), which is omitted
-    for adapters that do not consume it.
+    except layer-broadcast context (``timestep``, ``discard_padded_queries`` and ``token_tags``),
+    which is omitted for adapters that do not consume it.
     """
     accepted = getattr(adapter, "accepted_inputs", None)
     if accepted is None:

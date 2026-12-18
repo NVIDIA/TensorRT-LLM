@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+from tensorrt_llm._torch.visual_gen.utils import Modality
 from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig
 
 from .....catalog.attention import KeyPadding
@@ -75,7 +76,7 @@ class H3DeCoAttention(H3AdapterBase):
         seq_len: int | None = None,
         seq_len_kv: int | None = None,
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | None = None,
+        token_tags: torch.Tensor | Modality | None = None,
     ) -> torch.Tensor:
         del batch_size, seq_len, seq_len_kv
         from .....catalog.attention.deco_attention import deco_attention

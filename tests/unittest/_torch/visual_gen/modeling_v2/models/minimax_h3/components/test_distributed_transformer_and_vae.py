@@ -249,8 +249,11 @@ def _logic_h3_ulysses_and_parallel_vae(
 
             with (
                 patch.object(deco_attention, "prepare", recording),
+                # The default recipe builds the Grams and the K mean in one call.
                 patch.object(
-                    deco_attention.inputs, "modality_grams", wraps=deco_attention.modality_grams
+                    deco_attention.inputs,
+                    "modality_grams_and_k_mean",
+                    wraps=deco_attention.modality_grams_and_k_mean,
                 ) as build_grams,
             ):
                 actual = candidate(**inputs)

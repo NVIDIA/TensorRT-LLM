@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import functools
 import os
+from enum import IntEnum
 from typing import List, Optional, Tuple
 
 import torch
@@ -24,6 +26,52 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+
+
+class Modality(IntEnum):
+    """Row modality of an attention call. The values are the DeCo-Attention kernel tags."""
+
+    NONE = -1  # Padding.
+    VISUAL = 0
+    TEXT = 1
+    AUDIO = 2
+    ACTION = 3
+
+
+def modality_tags(*runs: tuple[Modality, int], device: torch.device) -> torch.Tensor:
+    """Return cached int32 tags [S] for the (modality, count) runs. Do not write to the result."""
+    runs = tuple((Modality(modality), count) for modality, count in runs)
+    for _, count in runs:
+        if type(count) is not int or count < 0:
+            raise ValueError(f"Each run must have a nonnegative integer row count. Got {count!r}.")
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        # The cache key must name one GPU.
+        device = torch.device("cuda", torch.cuda.current_device())
+    if device.type == "cuda" and torch.cuda.current_stream(device).is_capturing():
+        # Build the tags in the graph during capture.
+        return _build_tags(runs, device)
+    return _cached_tags(runs, device)
+
+
+def _build_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device) -> torch.Tensor:
+    parts = [
+        torch.full((count,), int(modality), dtype=torch.int32, device=device)
+        for modality, count in runs
+        if count
+    ]
+    return torch.cat(parts) if parts else torch.empty(0, dtype=torch.int32, device=device)
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device) -> torch.Tensor:
+    # The row-order cache needs a version counter. Inference tensors do not have one.
+    with torch.inference_mode(False):
+        tags = _build_tags(runs, device)
+    if device.type == "cuda":
+        # Other streams can read the cached tags.
+        torch.cuda.current_stream(device).synchronize()
+    return tags
 
 
 def make_noise_generator(seed: int, device: torch.device | str) -> torch.Generator:

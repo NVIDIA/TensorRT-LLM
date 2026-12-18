@@ -512,7 +512,7 @@
           "type": "string"
         },
         "qk_smoothing": {
-          "default": false,
+          "default": true,
           "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization.",
           "status": "prototype",
           "title": "Qk Smoothing",
