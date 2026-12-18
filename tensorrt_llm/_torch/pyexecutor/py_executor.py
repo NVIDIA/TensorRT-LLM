@@ -11302,7 +11302,7 @@ class PyExecutor:
         # so validation also works on executors that do not define it.
         PyExecutor._validate_context_only_connector(self, request)
 
-        if getattr(request, "py_apply_batched_logits_processor", False):
+        if getattr(request, "py_apply_batched_logits_processor", False) is True:
             # LLM refuses both up front; a request submitted to the executor
             # directly (GenerationExecutor.generate_async) fails here alone.
             if self.llm_args.batched_logits_processor is None:
