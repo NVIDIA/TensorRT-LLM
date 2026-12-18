@@ -1580,6 +1580,32 @@ def test_load_balancer_schema_defaults_match_runtime(
         ({"output_length_prediction": {"predictor": "ema"}}, False),
         ({"output_length_prediction": {"unknown": 1}}, False),
         ({"output_length_prediction": {}, "schedule_style": "generation_first"}, False),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "queue_order": "priority",
+                    }
+                },
+            },
+            True,
+        ),
+        (
+            {
+                "output_length_prediction": {},
+                "generation_servers": {
+                    "router": {
+                        "type": "load_balancing",
+                        "max_requests_per_server": 1,
+                        "queue_order": "shortest_previous_turn",
+                    }
+                },
+            },
+            False,
+        ),
     ],
 )
 def test_output_length_prediction_schema_matches_runtime(
@@ -3038,6 +3064,45 @@ _LB = "load_balancing"
         ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
         ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
         ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "priority"},
+            True,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": None},
+            True,
+        ),
+        ("generation_servers", {"type": "round_robin", "queue_order": None}, True),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "fifo"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": "SHORTEST_PREVIOUS_TURN"},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 2, "queue_order": 1},
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        ("context_servers", {"type": _LB, "queue_order": "priority"}, False),
     ],
 )
 def test_pooled_router_keys_match_runtime(

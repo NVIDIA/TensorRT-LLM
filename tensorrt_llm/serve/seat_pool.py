@@ -22,6 +22,12 @@ they joined this queue. With ``max_wait_s``, a request that has waited that long
 arrival goes ahead of every request that has not, earliest arrival first (``(arrival, seq)``,
 the order of the generation server's ``AgingPriorityWaitingQueue``).
 
+With ``order="shortest_previous_turn"`` the request priority is not used. Each request of a
+conversation (its routing id) is sized by the seconds the conversation's previous request held a
+seat, from its placement to its finish, and the waiters that are not aged go shortest first, ties
+in arrival order. A request without such a size (the first of its conversation, or one without a
+conversation) keeps its arrival position: no request that arrived after it goes ahead of it.
+
 A request that comes from a finished context phase carries ``orig_elapsed_s``, its time since it
 reached the orchestrator: its wait counts from that arrival. With ``kv_transfer_timeout_s`` (the
 context servers' ``kv_transfer_timeout_ms``) every waiter fails once it has been in this queue
@@ -41,6 +47,7 @@ import heapq
 import itertools
 import math
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -52,6 +59,13 @@ STATS_LOG_PERIOD_S = 30.0
 KV_DEADLINE_MARGIN = 0.05
 # A heap is rebuilt from its live waiters once its removed entries outnumber them by this much.
 _COMPACT_SLACK = 64
+# Queue orders: by request priority, or by the length of the conversation's previous request.
+ORDER_PRIORITY = "priority"
+ORDER_SHORTEST_PREVIOUS_TURN = "shortest_previous_turn"
+QUEUE_ORDERS = (ORDER_PRIORITY, ORDER_SHORTEST_PREVIOUS_TURN)
+# Conversations whose previous request length ``shortest_previous_turn`` remembers (least recent
+# dropped first).
+MAX_SIZED_CONVERSATIONS = 100000
 
 
 class NoGenerationSeatError(ValueError):
@@ -87,20 +101,35 @@ class Waiter:
     entered: float = 0.0
     # False once it left the queue; its heap entries are then skipped.
     queued: bool = True
+    # Its conversation (routing id), and with ``shortest_previous_turn`` the seconds that
+    # conversation's previous request held a seat (None: unknown, it keeps its arrival position).
+    conversation_id: Optional[str] = None
+    size_s: Optional[float] = None
 
 
 class _Bucket:
-    """The waiters that exclude one server: by (-priority, seq) and by (arrival, seq)."""
+    """The waiters that exclude one server: by (-priority, seq) and by (arrival, seq).
 
-    __slots__ = ("by_priority", "by_arrival", "live")
+    With ``by_size`` the waiters with a size are ordered by ((size, arrival), seq) in
+    ``by_priority`` and those without one by (arrival, seq) in ``unsized``.
+    """
 
-    def __init__(self) -> None:
-        self.by_priority: List[Tuple[float, int, Waiter]] = []
+    __slots__ = ("by_priority", "by_arrival", "unsized", "by_size", "live")
+
+    def __init__(self, by_size: bool = False) -> None:
+        self.by_priority: List[Tuple[Any, int, Waiter]] = []
         self.by_arrival: List[Tuple[float, int, Waiter]] = []
+        self.unsized: List[Tuple[float, int, Waiter]] = []
+        self.by_size = by_size
         self.live = 0
 
     def push(self, waiter: Waiter) -> None:
-        heapq.heappush(self.by_priority, (-waiter.priority, waiter.seq, waiter))
+        if not self.by_size:
+            heapq.heappush(self.by_priority, (-waiter.priority, waiter.seq, waiter))
+        elif waiter.size_s is None:
+            heapq.heappush(self.unsized, (waiter.arrival, waiter.seq, waiter))
+        else:
+            heapq.heappush(self.by_priority, ((waiter.size_s, waiter.arrival), waiter.seq, waiter))
         heapq.heappush(self.by_arrival, (waiter.arrival, waiter.seq, waiter))
         self.live += 1
 
@@ -111,11 +140,14 @@ class _Bucket:
         ``by_arrival`` is popped only with a wait cap.
         """
         self.live -= 1
-        if max(len(self.by_priority), len(self.by_arrival)) > 2 * self.live + _COMPACT_SLACK:
-            self.by_priority = [e for e in self.by_priority if e[2].queued]
-            heapq.heapify(self.by_priority)
-            self.by_arrival = [e for e in self.by_arrival if e[2].queued]
-            heapq.heapify(self.by_arrival)
+        if (
+            max(len(self.by_priority) + len(self.unsized), len(self.by_arrival))
+            > 2 * self.live + _COMPACT_SLACK
+        ):
+            for name in ("by_priority", "by_arrival", "unsized"):
+                heap = [e for e in getattr(self, name) if e[2].queued]
+                heapq.heapify(heap)
+                setattr(self, name, heap)
 
     @staticmethod
     def _top(heap: List[Tuple[float, int, Waiter]]) -> Optional[Waiter]:
@@ -123,13 +155,24 @@ class _Bucket:
             heapq.heappop(heap)
         return heap[0][2] if heap else None
 
-    def first(self, now: float, max_wait_s: Optional[float]) -> Optional[Waiter]:
-        """Its first waiter: the earliest arrival if that one is aged, else the highest priority."""
+    def aged(self, now: float, max_wait_s: Optional[float]) -> Optional[Waiter]:
+        """Its earliest arrival, if that one is aged."""
         if max_wait_s is not None:
             oldest = self._top(self.by_arrival)
             if oldest is not None and now - oldest.arrival >= max_wait_s:
                 return oldest
+        return None
+
+    def first(self, now: float, max_wait_s: Optional[float]) -> Optional[Waiter]:
+        """Its first waiter: the earliest arrival if that one is aged, else the highest priority."""
+        oldest = self.aged(now, max_wait_s)
+        if oldest is not None:
+            return oldest
         return self._top(self.by_priority)
+
+    def shortest(self) -> Tuple[Optional[Waiter], Optional[Waiter]]:
+        """With ``by_size``: its shortest sized waiter and its earliest unsized one."""
+        return self._top(self.by_priority), self._top(self.unsized)
 
 
 def _pct(values: List[float], q: float) -> float:
@@ -145,12 +188,21 @@ class SeatPool:
         max_wait_s: Optional[float] = None,
         clock: Callable[[], float] = time.monotonic,
         kv_transfer_timeout_s: Optional[float] = None,
+        order: str = ORDER_PRIORITY,
     ) -> None:
         if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1:
             raise ValueError(f"max_requests_per_server={seats!r} must be an integer >= 1")
         if max_wait_s is not None and not (math.isfinite(max_wait_s) and max_wait_s > 0.0):
             raise ValueError(f"max_queue_wait_s={max_wait_s!r} must be a positive number or None")
+        if order not in QUEUE_ORDERS:
+            raise ValueError(f"queue_order={order!r} must be one of {', '.join(QUEUE_ORDERS)}")
         self.seats = seats
+        self.order = order
+        self._by_size = order == ORDER_SHORTEST_PREVIOUS_TURN
+        # shortest_previous_turn: conversation -> seconds its previous request held a seat, and
+        # request id -> (conversation, placement time) of the seated requests of a conversation.
+        self._sizes: "OrderedDict[str, float]" = OrderedDict()
+        self._seated: Dict[int, Tuple[str, float]] = {}
         self.max_wait_s = max_wait_s
         self.kv_transfer_timeout_s = kv_transfer_timeout_s
         self._clock = clock
@@ -193,10 +245,15 @@ class SeatPool:
             if self.kv_transfer_timeout_s is not None
             else "no KV transfer bound"
         )
+        order = (
+            "shortest previous request of the conversation first, a request without one at its "
+            "arrival position"
+            if self._by_size
+            else "highest request priority first, ties in arrival order"
+        )
         return (
             f"generation requests wait in one queue for a free seat ({self.seats} per server, "
-            f"{num_servers} servers), highest request priority first, ties in arrival order; "
-            f"{cap}; {bound}"
+            f"{num_servers} servers), {order}; {cap}; {bound}"
         )
 
     def __len__(self) -> int:
@@ -216,6 +273,7 @@ class SeatPool:
         exclude: Optional[str],
         future: Optional["asyncio.Future[str]"],
         orig_elapsed_s: Any = None,
+        conversation_id: Optional[str] = None,
     ) -> Waiter:
         """A new waiter: it arrived ``orig_elapsed_s`` ago (a context phase has run), else now."""
         if rid in self._waiters:
@@ -238,10 +296,13 @@ class SeatPool:
             deadline=deadline,
             entered=now,
         )
+        if self._by_size and isinstance(conversation_id, str):
+            waiter.conversation_id = conversation_id
+            waiter.size_s = self._sizes.get(conversation_id)
         self._waiters[rid] = waiter
         bucket = self._buckets.get(exclude)
         if bucket is None:
-            bucket = self._buckets[exclude] = _Bucket()
+            bucket = self._buckets[exclude] = _Bucket(self._by_size)
         bucket.push(waiter)
         if deadline is not None:
             heapq.heappush(self._deadlines, (deadline, waiter.seq, waiter))
@@ -311,6 +372,8 @@ class SeatPool:
         if not self._waiters or not free_servers:
             return None
         now = self._pick_now = self._clock()
+        if self._by_size:
+            return self._pick_shortest(free_servers, now)
         best, best_key, best_servers = None, None, None
         for exclude, bucket in self._buckets.items():
             servers = (
@@ -328,10 +391,60 @@ class SeatPool:
             return None
         return best, best_servers
 
+    def _pick_shortest(
+        self, free_servers: Sequence[str], now: float
+    ) -> Optional[Tuple[Waiter, List[str]]]:
+        """:meth:`pick` for ``shortest_previous_turn``.
+
+        Aged waiters go first, earliest arrival first. Otherwise the shortest sized waiter goes,
+        unless an unsized waiter arrived no later than it: the earliest such one goes then.
+        """
+        aged, sized, unsized = [], [], []
+        for exclude, bucket in self._buckets.items():
+            servers = (
+                list(free_servers) if exclude is None else [s for s in free_servers if s != exclude]
+            )
+            if not servers:
+                continue
+            oldest = bucket.aged(now, self.max_wait_s)
+            if oldest is not None:
+                aged.append(((oldest.arrival, oldest.seq), oldest, servers))
+                continue
+            shortest, earliest = bucket.shortest()
+            if shortest is not None:
+                sized.append(((shortest.size_s, shortest.arrival, shortest.seq), shortest, servers))
+            if earliest is not None:
+                unsized.append(((earliest.arrival, earliest.seq), earliest, servers))
+        if aged:
+            _, waiter, servers = min(aged, key=lambda c: c[0])
+            return waiter, servers
+        best_sized = min(sized, key=lambda c: c[0]) if sized else None
+        best_unsized = min(unsized, key=lambda c: c[0]) if unsized else None
+        if best_unsized is not None and (
+            best_sized is None or best_unsized[1].arrival <= best_sized[1].arrival
+        ):
+            return best_unsized[1], best_unsized[2]
+        if best_sized is not None:
+            return best_sized[1], best_sized[2]
+        return None
+
+    def release(self, rid: int, success: bool) -> None:
+        """A seated request finished; if it succeeded, its seat time sizes its conversation."""
+        seated = self._seated.pop(rid, None)
+        if seated is None or not success:
+            return
+        conversation_id, placed_at = seated
+        self._sizes[conversation_id] = max(0.0, self._clock() - placed_at)
+        self._sizes.move_to_end(conversation_id)
+        while len(self._sizes) > MAX_SIZED_CONVERSATIONS:
+            self._sizes.popitem(last=False)
+
     def record_grant(self, waiter: Waiter) -> None:
         """``waiter`` (from :meth:`pick`) took a seat; it leaves the queue."""
         now = self._pick_now if self._pick_now is not None else self._clock()
         self._pick_now = None
+        if self._by_size and waiter.conversation_id is not None:
+            self._seated[waiter.rid] = (waiter.conversation_id, now)
         first_seq = next(iter(self._waiters.values())).seq
         if waiter.queued:
             self._discard(waiter)
