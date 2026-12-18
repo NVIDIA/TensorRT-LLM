@@ -234,6 +234,18 @@ def _hp_pages(manager: Fp4MlaKVCacheManagerV2, request_id: int, prompt_len: int)
     return list(pages) + [-1] * (num_blocks - len(pages))
 
 
+def _hp_rows(
+    manager: Fp4MlaKVCacheManagerV2, compact_layer: int, pages: list[int], positions: range
+) -> torch.Tensor:
+    """Read each position from its block's HP page and this worker's ring slot."""
+    page_ids = [pages[p // TOKENS_PER_BLOCK] for p in positions]
+    assert all(page >= 0 for page in page_ids), (positions, pages)
+    slots = manager.fp4_mla_layout.fp4_mla_hp_pool_size
+    pool = manager.fp4_mla_layout.get_fp4_mla_hp_pool().view(torch.uint8)
+    rings = pool[:, compact_layer, 0].view(pool.shape[0], slots, -1)
+    return rings[page_ids, [p % slots for p in positions]]
+
+
 def _v_scale_pages(
     manager: Fp4MlaKVCacheManagerV2, compact_layer: int, pages: list[int]
 ) -> torch.Tensor:
@@ -362,25 +374,14 @@ def _verify_cache(
                     assert not gen_v_packed.any()
 
                 ctx_hp_pages = _hp_pages(ctx_manager, ctx_request_ids[req_idx], prompt_len)
-                # The HP window always covers the last prompt block.
-                assert gen_hp_pages[-1] >= 0 and ctx_hp_pages[-1] >= 0
-                # Each ring holds global position p at slot p % ring_size of the
-                # page holding p; the two sides may size their rings
-                # differently, so compare the positions both retain.
+                # The positions both workers retain can span two HP pages.
                 gen_slots = gen_manager.fp4_mla_layout.fp4_mla_hp_pool_size
                 ctx_slots = ctx_manager.fp4_mla_layout.fp4_mla_hp_pool_size
-                gen_hp = gen_manager.fp4_mla_layout.get_fp4_mla_hp_pool().view(torch.uint8)
-                ctx_hp = ctx_manager.fp4_mla_layout.get_fp4_mla_hp_pool().view(torch.uint8)
-                gen_ring = gen_hp[gen_hp_pages[-1], gen_layer, 0].view(gen_slots, -1)
-                ctx_ring = ctx_hp[ctx_hp_pages[-1], ctx_layer, 0].view(ctx_slots, -1)
-                last_page_start = (prompt_len - 1) // TOKENS_PER_BLOCK * TOKENS_PER_BLOCK
-                retained = range(
-                    max(last_page_start, prompt_len - min(gen_slots, ctx_slots)), prompt_len
-                )
+                retained = range(max(0, prompt_len - min(gen_slots, ctx_slots)), prompt_len)
                 assert len(retained) > 0
                 assert torch.equal(
-                    gen_ring[[p % gen_slots for p in retained]],
-                    ctx_ring[[p % ctx_slots for p in retained]],
+                    _hp_rows(gen_manager, gen_layer, gen_hp_pages, retained),
+                    _hp_rows(ctx_manager, ctx_layer, ctx_hp_pages, retained),
                 )
 
     # Rebuilding the sidecars from the imported K and K scales reproduces what
