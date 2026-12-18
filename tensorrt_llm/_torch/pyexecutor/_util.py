@@ -1621,12 +1621,27 @@ class KvCacheCreator:
             raise ValueError(
                 "Layer-wise KV cache cannot fall back from KVCacheManagerV2.")
 
+        if any(spec.attention_window is not None
+               for spec in _get_kv_cache_layer_specs(model_config) or ()):
+            raise ValueError(
+                "Layer-wise KV cache requires full-context attention.")
+
         specs = {}
-        for layer_ref in model_config.extra_attrs["attn_layers"].values():
+        for layer_ref in model_config.extra_attrs.get("attn_layers",
+                                                      {}).values():
             layer = layer_ref()
             if layer is None or layer.layer_idx in specs:
                 raise ValueError(
                     "Could not uniquely identify all layer-wise KV-cache layers."
+                )
+            # Attention resolves the head dimension and partitions heads across TP ranks.
+            if (layer.head_dim != 128 or layer.num_heads <= 0
+                    or layer.num_key_value_heads <= 0
+                    or layer.num_heads % layer.num_key_value_heads
+                    or layer.attention_chunk_size is not None):
+                raise ValueError(
+                    f"Layer {layer.layer_idx} requires full-context attention with "
+                    "head dimension 128 and evenly grouped query heads per KV head."
                 )
             quant_mode = layer.attn.quant_mode
             if quant_mode.has_fp4_kv_cache():
