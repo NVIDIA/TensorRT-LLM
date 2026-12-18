@@ -357,7 +357,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         )
         _assert_other_roles_untouched(cell.spec, pool)
     finally:
-        # Release 47 GiB cell allocations even when an assertion fails so subsequent cells do not OOM.
+        # Release 47 GB cell allocations even when an assertion fails so subsequent cells do not OOM.
         args = pool = ref = out = None
         if cell.spec.get("large"):
             torch.cuda.empty_cache()
