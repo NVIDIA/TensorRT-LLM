@@ -1262,12 +1262,13 @@ class CUDAGraphRunner:
             return None, None, None
         if is_mixed_encoder_decoder:
             key = self._get_compatible_mixed_encoder_decoder_key(key)
-        if key.variants:
+        graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is None and key.variants and not self._capture_allowed:
             key = self._get_compatible_variant_key(key)
-
-        if key in self.graph_metadata:
-            return self.graph_metadata[key][
-                "attn_metadata"], self.graph_metadata[key]["spec_metadata"], key
+            graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is not None:
+            return graph_metadata["attn_metadata"], graph_metadata[
+                "spec_metadata"], key
 
         # Capturing a mixed graph on a live batch would execute its KV-cache
         # writes during graph warmup/capture and could resize shared attention

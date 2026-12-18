@@ -1540,23 +1540,18 @@ class DecoderInputPreparer:
             is_dummy,
         )
         if steady_mode is not None:
-            return self._finish_prepared(
-                self._apply_steady_mtp_fast_prepare(
-                    steady_mtp,
-                    scheduled_requests,
-                    kv_cache_manager,
-                    attn_metadata,
-                    spec_metadata,
-                    new_tensors_device,
-                    resource_manager,
-                    runtime_draft_len,
-                    gather_context_logits,
-                    admit=steady_mode == "admit",
-                    dynamic=steady_mode if isinstance(steady_mode, DynamicBatch) else None,
-                ),
+            return self._apply_steady_mtp_fast_prepare(
+                steady_mtp,
                 scheduled_requests,
                 kv_cache_manager,
+                attn_metadata,
+                spec_metadata,
+                new_tensors_device,
+                resource_manager,
                 runtime_draft_len,
+                gather_context_logits,
+                admit=steady_mode == "admit",
+                dynamic=steady_mode if isinstance(steady_mode, DynamicBatch) else None,
             )
         if stores_ready is not None:
             # A full pass gathers from the stores, which the sampler's side stream updates.

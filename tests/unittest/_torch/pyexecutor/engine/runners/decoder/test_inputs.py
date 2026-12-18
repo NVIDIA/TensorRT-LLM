@@ -520,8 +520,10 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                         is_dummy=True,
                     )
 
+                    self.assertIsNot(result, fast_inputs)
                     self.assertIs(result.kwargs, fast_inputs.kwargs)
                     self.assertEqual(result.runtime_draft_len, 3)
+                    self.assertEqual(fast_inputs.runtime_draft_len, 0)
                     inputs.guided_decoder.add_batch.assert_called_once_with(
                         batch, new_tokens=new_tokens, runtime_draft_len=3, is_cuda_graph=maybe_graph
                     )
@@ -549,7 +551,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                     is_dummy=True,
                 )
 
-                self.assertIs(result.kwargs, fast_inputs.kwargs)
+                self.assertIs(result, fast_inputs)
 
     def test_prepare_inputs_rejects_unsupported_cp_type_with_context_parallelism(self) -> None:
         inputs = _input_preparer()
