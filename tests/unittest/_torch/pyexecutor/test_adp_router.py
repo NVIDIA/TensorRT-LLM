@@ -2767,6 +2767,55 @@ class TestWorkAwareADPRouter:
         assert self._ranks(assigned) == {1: 0, 2: 1}
         assert expected == 3
 
+    def test_a_relaxed_explicit_request_keeps_its_rank_only_if_every_sequence_fits(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        first = self._item(1, 1_000, target_dp_rank=0, child_req_ids=[11, 12])
+        second = self._item(2, 1_000, target_dp_rank=0, child_req_ids=[21, 22])
+        # Rank 0 is busier, so balanced placement alone would start on rank 1.
+        assigned, expected = self._route(
+            router,
+            [first, second],
+            states=self._states((0, 5_000), (0, 0)),
+            max_num_active_requests=3,
+        )
+        # The first keeps its rank and fills it; the second would make it 6 sequences.
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+        assert expected == 3
+
+    def test_a_relaxed_explicit_request_spills_when_a_strict_one_fills_its_rank(self):
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        strict = self._item(
+            1, 1_000, target_dp_rank=0, attention_dp_relax=False, child_req_ids=[11, 12]
+        )
+        relaxed = self._item(2, 100, target_dp_rank=0)
+        assigned, _ = self._route(
+            router,
+            [relaxed, strict],
+            states=self._states((0, 0), (0, 0)),
+            max_num_active_requests=3,
+        )
+        assert self._ranks(assigned) == {1: 0, 2: 1}
+
+    def test_strict_requests_stay_on_their_rank(self):
+        """Admission reserves one slot per strict request, so routing must not move one."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        first = self._item(
+            1, 1_000, target_dp_rank=0, attention_dp_relax=False, child_req_ids=[11, 12]
+        )
+        second = self._item(2, 1_000, target_dp_rank=0, attention_dp_relax=False)
+        assigned, _ = self._route(
+            router, [first, second], states=self._states((0, 0), (0, 0)), max_num_active_requests=3
+        )
+        assert self._ranks(assigned) == {1: 0, 2: 0}
+
+    def test_history_is_recorded_in_queue_order(self):
+        """Strict requests are placed first, but the history keeps the order requests came in."""
+        router = WorkAwareADPRouter(_mock_dist(tp_size=2))
+        relaxed = self._item(1, 1_000, "c")
+        strict = self._item(2, 2_000, "c", target_dp_rank=0, attention_dp_relax=False)
+        self._route(router, [relaxed, strict])
+        assert router._conv_prompt_lens["c"] == (1_000, 2_000)
+
     def test_estimate_published_only_when_enabled(self):
         router = WorkAwareADPRouter(_mock_dist(tp_size=2))
         first = self._item(1, 1_000, "a")

@@ -2034,6 +2034,57 @@ class WorkAwareADPRouter(ADPRouter):
             req_item.request.py_uncached_prefill_tokens = work
         return work
 
+    @staticmethod
+    def _place_explicit_ranks(
+        ordered: List[RequestQueueItem],
+        all_ranks_new_requests: Dict[int, List[RequestQueueItem]],
+        counts: List[int],
+        loads: List[int],
+        work: Dict[int, int],
+        max_num_active_requests: int,
+    ) -> List[RequestQueueItem]:
+        """Place requests that carry an explicit `attention_dp_rank`, charging every sequence.
+
+        A strict request (`attention_dp_relax=False`) is checked as admission and
+        the shared `_assign_explicit_dp_ranks` count, one slot per request, so a
+        request admission let through stays on its rank. A relaxed request keeps
+        its preferred rank only while all of its sequences fit there. The others
+        go to balanced placement. Mutates the accumulators in place.
+
+        Args:
+            ordered: The new requests, strict ones first.
+            all_ranks_new_requests: Per-rank placements, appended to.
+            counts: Per-rank active requests, counting every sequence.
+            loads: Per-rank estimated prefill tokens.
+            work: Estimated prefill tokens per request id.
+            max_num_active_requests: The per-rank cap.
+
+        Returns:
+            The requests left for balanced placement, in order.
+        """
+        # One slot per request, as admission counts them.
+        request_counts = list(counts)
+        remaining: List[RequestQueueItem] = []
+        for req_item in ordered:
+            scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
+            target = None if scheduling_params is None else scheduling_params.attention_dp_rank
+            if target is None:
+                remaining.append(req_item)
+                continue
+            sequences = _num_sequences(req_item)
+            if _attention_dp_relax(req_item):
+                fits = counts[target] + sequences <= max_num_active_requests
+            else:
+                fits = request_counts[target] < max_num_active_requests
+            if not fits:
+                remaining.append(req_item)
+                continue
+            all_ranks_new_requests[target].append(req_item)
+            request_counts[target] += 1
+            counts[target] += sequences
+            loads[target] += sequences * work[req_item.id]
+        return remaining
+
     def _record_prompt_len(self, req_item: RequestQueueItem) -> None:
         """Add a routed request's prompt length to its conversation's history."""
         conv_id = self._conversation_id(req_item)
@@ -2081,22 +2132,20 @@ class WorkAwareADPRouter(ADPRouter):
         }
         counts = [s.num_active_requests for s in all_rank_states]
         loads = [s.num_active_tokens for s in all_rank_states]
-        ordered = sorted(new_requests, key=_attention_dp_relax)
-        # Every request is estimated once, in this order, identically on every
-        # rank, against the conversation history from before this pass.
-        work = {req_item.id: self._estimate_prefill_tokens(req_item) for req_item in ordered}
-        for req_item in ordered:
+        # Every request is estimated once and recorded in queue order, which is
+        # identical on every rank, against the conversation history from before
+        # this pass.
+        work = {req_item.id: self._estimate_prefill_tokens(req_item) for req_item in new_requests}
+        for req_item in new_requests:
             self._record_prompt_len(req_item)
-        remaining = self._assign_explicit_dp_ranks(
-            ordered, all_ranks_new_requests, counts, max_num_active_requests
+        remaining = self._place_explicit_ranks(
+            sorted(new_requests, key=_attention_dp_relax),
+            all_ranks_new_requests,
+            counts,
+            loads,
+            work,
+            max_num_active_requests,
         )
-        for rank, assigned in all_ranks_new_requests.items():
-            for req_item in assigned:
-                sequences = _num_sequences(req_item)
-                # The shared helper counted the parent; each child is an active
-                # request of its own at the next gather, with the same estimate.
-                counts[rank] += sequences - 1
-                loads[rank] += sequences * work[req_item.id]
         # Largest first, so big prefills spread before small ones fill in (stable sort).
         for req_item in sorted(remaining, key=lambda item: work[item.id], reverse=True):
             sequences = _num_sequences(req_item)

@@ -611,14 +611,18 @@ def _ranks_recorded_since(run_dir: str, stamps: dict) -> set:
     return {rank for rank, _ in _records_since(run_dir, stamps)}
 
 
-def _rank0_rows(stats) -> list:
-    """Rank 0's iteration statistics.
+def _owner_rows(stats, owner: int) -> list:
+    """One attention-DP owner's iteration statistics.
 
     Under attention DP rank 0 reports one row per owner, each tagged with
-    `attentionDpRank`. Connector and KV cache counters ride on rank 0's rows
-    only.
+    `attentionDpRank` and carrying that owner's batch counters.
     """
-    return [entry for entry in stats if entry.get("attentionDpRank", 0) == 0]
+    return [entry for entry in stats if entry.get("attentionDpRank", 0) == owner]
+
+
+def _rank0_rows(stats) -> list:
+    """Rank 0's iteration statistics; connector and KV cache counters ride on these only."""
+    return _owner_rows(stats, 0)
 
 
 def _connector_cached_tokens(stats) -> int:
@@ -706,8 +710,8 @@ def test_mooncake_e2e_work_aware_routing_under_attention_dp(mooncake_pool: Simpl
     test_work_aware_routing_follows_the_worker_through_the_manager pins that
     decision, which this test cannot observe). Four copies of one prompt go
     to an engine with one request slot per owner: every copy must finish with the
-    tokens of the first, and rank 0 must have prefilled one, so the router placed
-    requests on both owners rather than stalling or crashing the fetch.
+    tokens of the first, and each owner must have prefilled one, so the router
+    placed requests on both owners rather than stalling or crashing the fetch.
     The pool starts empty and the consumer role prevents unsupported aggregated
     ADP writes; this exercises routing and prefill, not a pool-hit speedup.
     """
@@ -752,13 +756,15 @@ def test_mooncake_e2e_work_aware_routing_under_attention_dp(mooncake_pool: Simpl
         assert_tokens_agree(
             token_ids[0], replayed, context=f"Copy {index} routed by the work-aware router"
         )
-    rank0_context_tokens = sum(
-        entry.get("inflightBatchingStats", {}).get("numCtxTokens", 0)
-        for entry in _rank0_rows(stats)
-    )
-    assert rank0_context_tokens > 0, (
-        "Rank 0 prefilled nothing, so the work-aware router sent all four copies to owner 1."
-    )
+    for owner in (0, 1):
+        context_tokens = sum(
+            entry.get("inflightBatchingStats", {}).get("numCtxTokens", 0)
+            for entry in _owner_rows(stats, owner)
+        )
+        assert context_tokens > 0, (
+            f"Owner {owner} prefilled nothing, so the work-aware router did not "
+            "place a copy on every owner."
+        )
 
 
 @pytest.mark.threadleak(enabled=False)
