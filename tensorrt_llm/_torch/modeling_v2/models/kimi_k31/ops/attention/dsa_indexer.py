@@ -81,6 +81,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.convert_req_i
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.cute_dsl_fp8_paged_mqa_logits import (
     cute_dsl_fp8_paged_mqa_logits,
+    cute_dsl_fp8_paged_mqa_logits_dual,
     cute_dsl_fp8_paged_mqa_logits_pdl,
     logits_row_stride,
 )
@@ -158,6 +159,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.bf16_linear import
     K31Linear,
     bf16_linear,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.deep_gemm import fp8_fp4_mqa_logits as _deep_gemm_fp8_fp4_mqa_logits
@@ -840,18 +842,36 @@ class K31Indexer(nn.Module):
                 torch.full((kv_len,), req_idx, dtype=torch.int64, device=block_offsets.device)
             )
 
-        (
-            metadata.slot_mapping_fp8_fullkv,
-            metadata.slot_mapping_scale_fullkv,
-        ) = _compute_slot_mappings(
-            torch.cat(kv_positions),
+        kv_pos_cat = torch.cat(kv_positions)
+        req_idx_cat = torch.cat(req_indices)
+        fp8_flat_indices, scale_flat_indices = _compute_slot_mappings(
+            kv_pos_cat,
             block_offsets,
-            torch.cat(req_indices),
+            req_idx_cat,
             indexer_params.head_dim,
             indexer_params.tokens_per_block,
             indexer_params.quant_block_size,
             use_fp4=indexer_params.use_fp4,
         )
+        cache_levels = cache_levels_of(metadata)
+        if cache_levels is not None:
+            fp8_flat_indices, scale_flat_indices = cache_levels.split_context_key_mappings(
+                metadata,
+                kv_pos_cat,
+                req_idx_cat,
+                fp8_flat_indices,
+                scale_flat_indices,
+                lambda table1: _compute_slot_mappings(
+                    kv_pos_cat,
+                    table1.to(block_offsets.device),
+                    req_idx_cat,
+                    indexer_params.head_dim,
+                    indexer_params.tokens_per_block,
+                    indexer_params.quant_block_size,
+                ),
+            )
+        metadata.slot_mapping_fp8_fullkv = fp8_flat_indices
+        metadata.slot_mapping_scale_fullkv = scale_flat_indices
 
     @staticmethod
     def prepare_for_chunked_prefill(
@@ -1159,8 +1179,10 @@ class K31Indexer(nn.Module):
         k_cache_4d = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
         head_bytes = self.head_dim // 2 if self.use_fp4 else self.head_dim
 
+        cache_levels = cache_levels_of(metadata)
+
         def gather(k_token_start: int, num_keys: int) -> Tuple[torch.Tensor, torch.Tensor]:
-            return k31_gather_k_cache_paged(
+            k_fp8, k_scale = k31_gather_k_cache_paged(
                 k_cache_4d,
                 metadata.slot_mapping_fp8_fullkv,
                 metadata.slot_mapping_scale_fullkv,
@@ -1168,6 +1190,17 @@ class K31Indexer(nn.Module):
                 num_keys,
                 head_bytes,
             )
+            if cache_levels is not None:
+                k_fp8, k_scale = cache_levels.merge_context_keys(
+                    self,
+                    metadata,
+                    k_fp8,
+                    k_scale,
+                    k_token_start,
+                    num_keys,
+                    head_bytes,
+                )
+            return k_fp8, k_scale
 
         return gather
 
@@ -1904,8 +1937,10 @@ class K31Indexer(nn.Module):
                     logits_out = logits_storage[:, :indexer_max_seq_len]
                     # The perf targets launch a native tile as a programmatic dependent launch.
                     native_tile = not dsl_atom_split and not dsl_kernel_split
+                    cache_levels = cache_levels_of(metadata)
                     if (
-                        native_tile
+                        cache_levels is None
+                        and native_tile
                         and self._dep_long_indexer
                         and self._k31_perf
                         and is_generation
@@ -1933,18 +1968,50 @@ class K31Indexer(nn.Module):
                         if self._k31_perf and self._k31_logits_pdl and native_tile
                         else cute_dsl_fp8_paged_mqa_logits
                     )
-                    logits_decode = logits_op(
-                        dsl_q,
-                        k_cache,
-                        weights_decode,
-                        fp8_ctx_lens,
-                        fp8_block_table,
-                        fp8_schedule_meta,
-                        indexer_max_seq_len,
-                        dsl_split_kwargs.get("num_next_n_atoms", 1),
-                        dsl_split_kwargs.get("atom"),
-                        logits_out,
-                    )
+
+                    def _run_dsl_logits(kc, bt):
+                        return logits_op(
+                            dsl_q,
+                            kc,
+                            weights_decode,
+                            fp8_ctx_lens,
+                            bt,
+                            fp8_schedule_meta,
+                            indexer_max_seq_len,
+                            dsl_split_kwargs.get("num_next_n_atoms", 1),
+                            dsl_split_kwargs.get("atom"),
+                            logits_out,
+                        )
+
+                    use_pdl = bool(self._k31_perf and self._k31_logits_pdl and native_tile)
+
+                    def _run_dual_dsl_logits(kc_hi, kc_lo, merged_bt):
+                        return cute_dsl_fp8_paged_mqa_logits_dual(
+                            dsl_q,
+                            kc_hi,
+                            kc_lo,
+                            weights_decode,
+                            fp8_ctx_lens,
+                            merged_bt,
+                            fp8_schedule_meta,
+                            indexer_max_seq_len,
+                            dsl_split_kwargs.get("num_next_n_atoms", 1),
+                            dsl_split_kwargs.get("atom"),
+                            logits_out,
+                            pdl=use_pdl,
+                        )
+
+                    if cache_levels is None:
+                        logits_decode = _run_dsl_logits(k_cache, fp8_block_table)
+                    else:
+                        logits_decode = cache_levels.decode_logits(
+                            self,
+                            metadata,
+                            _run_dsl_logits,
+                            k_cache,
+                            fp8_block_table,
+                            run_dual_logits=_run_dual_dsl_logits,
+                        )
             else:
                 # 2D context_lens from the pre-allocated buffer, in q_decode's (batch, next_n) layout.
                 context_lens = metadata.kv_lens_cuda_2d[:num_generations, :next_n].contiguous()
@@ -1955,16 +2022,26 @@ class K31Indexer(nn.Module):
                     if self.use_fp4
                     else None
                 )
-                logits_decode = self._call_paged_mqa_logits(
-                    q_decode,
-                    k_cache,
-                    weights_decode,
-                    context_lens,
-                    block_table,
-                    scheduler_metadata_buffer,
-                    indexer_max_seq_len,
-                    q_scale=decode_q_scale,
-                )
+
+                def _run_dg_logits(kc, bt):
+                    return self._call_paged_mqa_logits(
+                        q_decode,
+                        kc,
+                        weights_decode,
+                        context_lens,
+                        bt,
+                        scheduler_metadata_buffer,
+                        indexer_max_seq_len,
+                        q_scale=decode_q_scale,
+                    )
+
+                cache_levels = cache_levels_of(metadata)
+                if cache_levels is None:
+                    logits_decode = _run_dg_logits(k_cache, block_table)
+                else:
+                    logits_decode = cache_levels.decode_logits(
+                        self, metadata, _run_dg_logits, k_cache, block_table
+                    )
 
             # Native uses logical lengths; radix uses score-column lengths.
             gen_kv_lens_cuda = metadata.kv_lens_cuda_runtime[

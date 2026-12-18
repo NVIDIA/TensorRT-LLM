@@ -268,6 +268,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them, and
     # under GUARANTEED_NO_EVICT those that can never fit; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
+    # Cache levels only (None otherwise): the longest request the KV cache manager serves, as read at
+    # construction (for the log and for tests); see _cache_levels_refused.
+    _cache_levels_request_limit: Optional[int] = None
     # Whether the scheduler runs GUARANTEED_NO_EVICT; see __init__.
     _guarantees_completion: bool = False
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
@@ -502,6 +505,17 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_enabled = True
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
+        limit_of = getattr(kv_cache_manager, "cache_levels_request_limit", None)
+        if limit_of is not None:
+            # Cache levels (the manager says whether it runs them): a request longer than the GPU levels hold of one
+            # request is refused directly; see _cache_levels_refused.
+            self._cache_levels_request_limit = limit_of()
+            if self._cache_levels_request_limit is not None:
+                logger.info(
+                    "KVCacheV2Scheduler: cache-levels refuses a request longer than "
+                    f"{self._cache_levels_request_limit} tokens (prompt and generated tokens), what the GPU "
+                    "cache levels hold of one request"
+                )
 
         self._ctx_req_chunk_cap = (
             context_chunk_cap.max_tokens_per_request
@@ -2415,6 +2429,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # under disagg keep their layers in that manager (MTP/Eagle fold them
         # in; DFlash uses explicit draft layer specs). A separate draft manager
         # gets no transfer and no paired-reuse path here.
+        if self._cache_levels_request_limit is not None and self._cache_levels_refused(req):
+            return ScheduleAction.SKIP, 0
         from ..kv_cache.kv_cache_manager_v2 import CompletionCapacityError
 
         try:
@@ -2460,6 +2476,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         rollback below also drops its bound.
         """
         first_chunk = req.is_first_context_chunk
+        if self._cache_levels_request_limit is not None and self._cache_levels_refused(req):
+            return ScheduleAction.SKIP, 0, False
         gate = False
         if self.chunking_enabled:
             if (
@@ -3404,6 +3422,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
+        if self._cache_levels_request_limit is not None and self._cache_levels_refused(req):
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+        was_active_before = self.kv_cache_manager.is_request_active(req.py_request_id)
         if failed_allocation_tokens is not None:
             # Prefix admission already checked the budget and attempted allocation.
             # Preserve the manager and any lost-KV error for the recovery steps below.
@@ -3514,7 +3535,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"(state={req.state.name}) to free GPU pages"
             )
             self._suspend_request(req)
-            evicted.append(req)
+            if was_active_before:
+                evicted.append(req)
 
         return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
 
@@ -3613,6 +3635,20 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         lost, self._lost_kv_requests = self._lost_kv_requests, ()
         return list(lost)
+
+    def _cache_levels_refused(self, req: LlmRequest) -> bool:
+        """Cache levels: fail ``req`` now when the GPU cache levels can never hold it."""
+        message = self.kv_cache_manager.cache_levels_refusal(req, self._cache_levels_request_limit)
+        if message is None:
+            return False
+        logger.warning_once(
+            f"[V2Scheduler] Refusing request {req.py_request_id}: {message}",
+            key=f"cache_levels_refused_{id(self)}_{req.py_request_id}",
+        )
+        self._clear_request_runtime_state(req)
+        if all(refused is not req for refused, _ in self._lost_kv_requests):
+            self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
+        return True
 
     # ---- Eviction ----
 

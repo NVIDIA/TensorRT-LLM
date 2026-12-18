@@ -988,7 +988,7 @@ def encode_result_handoff(
     ctx_dp_rank = getattr(cpp, "ctx_dp_rank", None)
     if ctx_dp_rank is not None:
         handoff.ctx_dp_rank = int(ctx_dp_rank)
-    opaque_state = getattr(cpp, "opaque_state", None)
+    opaque_state = getattr(cpp, "opaque_state", None) or getattr(res, "kv_level_list", None)
     if opaque_state:
         handoff.opaque_state = bytes(opaque_state)
     first_gen_tokens = [int(t) for t in getattr(cpp, "first_gen_tokens", None) or ()]

@@ -10673,6 +10673,8 @@ class K31TepHybridCacheManager(KimiK3DSAHybridCacheManager):
     slice of an evicted MLA latent or index-key page in the host and disk tiers.
     """
 
+    cache_levels_modeling_v2_reader = "gather"
+
     def __init__(
         self,
         *,

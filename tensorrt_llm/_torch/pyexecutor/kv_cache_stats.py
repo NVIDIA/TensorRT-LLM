@@ -111,6 +111,9 @@ class KVCacheV2PoolGroupIterationStats:
     slot_size: tuple[int, ...]
     window_sizes: tuple[int, ...]
     stats: Any
+    # Cache levels: the cache level a row of the cold view is about, where that view has one row per level (a hardware
+    # of the manager holds a high- and a low-precision level; pool_group_id is then that level's own).
+    cache_level: int | None = None
 
 
 @dataclass(slots=True)
@@ -181,6 +184,11 @@ class KVCacheV2IterationStatsReport:
     # Readable tier name per cache level, in level order. Lets consumers label the level-indexed
     # counters above without hard-coding a gpu/host/disk split.
     cache_level_tiers: list[str] = field(default_factory=list)
+    # The precision ("high" / "low") per cache level, in level order: which of two levels that share a tier name is
+    # which.
+    cache_level_precisions: list[str] = field(default_factory=list)
+    # The bytes each cache level was given, in level order. Empty under the same condition.
+    allocated_bytes_by_level: list[int] = field(default_factory=list)
     # Prompt tokens a KV connector loaded from an external store for requests admitted during
     # this iteration. They sit on no cache level, so cached_tokens_by_level does not count them.
     # None when no connector can serve tokens.
@@ -286,6 +294,10 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
     stats_dict["iterCachedTokensByLevel"] = list(kv_iter_stats.cached_tokens_by_level)
     if kv_iter_stats.cache_level_tiers:
         stats_dict["kvCacheLevelTiers"] = list(kv_iter_stats.cache_level_tiers)
+    if kv_iter_stats.cache_level_precisions:
+        stats_dict["kvCacheLevelPrecisions"] = list(kv_iter_stats.cache_level_precisions)
+    if kv_iter_stats.allocated_bytes_by_level:
+        stats_dict["kvCacheAllocatedBytesByLevel"] = list(kv_iter_stats.allocated_bytes_by_level)
     if kv_iter_stats.storage_stats:
         stats_dict["kvCacheStorageStats"] = [
             {**row, "slotSize": list(cast(tuple[int, ...], row["slotSize"]))}
@@ -318,6 +330,7 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
         stats_dict["kvCacheIterationStatsByColdPoolGroup"] = {
             str(cold_pool_group_id): {
                 "coldPoolGroupId": stats.pool_group_id,
+                **({"cacheLevel": stats.cache_level} if stats.cache_level is not None else {}),
                 "slotSize": list(stats.slot_size),
                 "windowSizes": list(stats.window_sizes),
                 **serialize_kv_cache_iteration_stats(

@@ -333,6 +333,9 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     # For other attention types, block size is tokens_per_block.
     compressed_block_sizes: List[int]
 
+    # Cache levels: FP8 level 0 uses 288-byte ``dsv4_records`` read in gpu.lo.
+    cache_levels_sparse_record_format = "dsv4_records"
+
     def _get_typical_seq_len(self, kv_cache_config: KvCacheConfig) -> int:
         """Retain DeepSeek-V4's max-length pool-sizing model by default."""
         return (

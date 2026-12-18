@@ -44,6 +44,8 @@ _RANK_FIELDS = frozenset(
         "kvCacheIterationStatsByColdPoolGroup",
         "kvCacheStorageStats",
         "kvCacheLevelTiers",
+        "kvCacheLevelPrecisions",
+        "kvCacheAllocatedBytesByLevel",
         "iterSuspendedRequests",
         "iterResumedRequests",
         "iterDiskPrefetchBlocks",

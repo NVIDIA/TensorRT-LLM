@@ -79,6 +79,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.get_paged_mqa
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.paged_mqa_schedule import (
     paged_mqa_schedule,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
@@ -151,6 +152,10 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         self._dep_long_indexer_step = False
         self._dep_long_indexer_variant: Optional[int] = None
         self._radix_rows_per_sequence = 1
+        self.nvfp4_mla_fp8_scratch = None
+        self.nvfp4_mla_compact_indices = None
+        self.nvfp4_mla_context_fp8_scratch = None
+        self.cache_levels = None
         self._dev_vec_h2d_slab = None
         self._host_vec_h2d_slab = None
         self._vec_slab_layout = None
@@ -215,6 +220,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
 
         self.create_buffers_for_mla_rope_append(capture_graph=capture_graph)
         self.create_buffers_for_indexer(capture_graph=capture_graph)
+        self._init_cache_levels(capture_graph=capture_graph)
         # The attention-TP perf target's key-sharded decode Top-K (None elsewhere).
         self._k31_key_shard_variant = None
         self._k31_key_shard = KeyShardDecode.create(self) if self._k31_perf else None
@@ -1254,6 +1260,12 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
             int(getattr(self, "_draft_alloc_cap", 0) or 0),
         )
         capture_graph = self.is_cuda_graph
+        max_gen_tokens = self.max_num_sequences * (1 + self.max_draft_tokens)
+        if (
+            self.nvfp4_mla_fp8_scratch is not None
+            and self.nvfp4_mla_fp8_scratch.shape[0] != max_gen_tokens
+        ):
+            self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
         previous_cap = int(getattr(self, "_expanded_alloc_draft_cap", -1))
         allocation_cap = max(self._draft_sizing_cap, previous_cap)
         if allocation_cap > previous_cap:
@@ -1306,6 +1318,7 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         _ensure_pool_view_cached() recomputes them for the new batch.
         """
         self._pool_cache_valid = False
+        self.nvfp4_mla_context_fp8_scratch = None
 
     def _ensure_pool_view_cached(self):
         """Compute and cache values used by
@@ -1518,6 +1531,9 @@ class K31DSAtrtllmAttentionMetadata(_EngineDSAtrtllmAttentionMetadata):
         host_block_table.masked_fill_(
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
+        cache_levels = cache_levels_of(self)
+        if cache_levels is not None:
+            cache_levels.prepare(self, kv_lens, host_block_table)
         self.block_table[: self.num_seqs, :max_blocks_used].copy_(
             host_block_table, non_blocking=True
         )

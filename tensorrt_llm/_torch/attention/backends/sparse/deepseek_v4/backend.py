@@ -27,6 +27,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     merge_attention_forward_args,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantMode
@@ -434,6 +435,15 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         if self.use_fp8_ds_mla:
             return result
         global_indices = result
+
+        cache_levels = cache_levels_of(metadata)
+        if cache_levels is not None and self.compress_ratio > 1:
+            # Every selected compressed row is read from the GPU cache level its block is in into FP8
+            # scratch rows (prefill, and generation on a kernel that reads one compressed pool).
+            cache_levels.gather_rows(
+                self, metadata, compressed_local_indices, req_id, global_indices, forward_args
+            )
+            return global_indices, None
 
         if (
             self.compress_ratio > 1

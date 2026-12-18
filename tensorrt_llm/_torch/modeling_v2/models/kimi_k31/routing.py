@@ -1106,6 +1106,17 @@ def _kv_cache_quant_algo_name(model_config: ModelConfig, llm_args: TorchLlmArgs)
     return algo.name if isinstance(algo, QuantAlgo) else algo
 
 
+def _is_mixed_fp8_kv_levels(llm_args: TorchLlmArgs, kv_algo: object) -> bool:
+    kv_cfg = llm_args.kv_cache_config
+    return (
+        isinstance(kv_algo, str)
+        and kv_algo.startswith("mixed_")
+        and getattr(kv_cfg, "use_kv_cache_manager_v2", True) is True
+        and getattr(kv_cfg, "mixed_precision_kv", None) is not None
+        and str(kv_cfg.mixed_precision_kv.high).lower() == "fp8"
+    )
+
+
 def server_role() -> str:
     """``context`` on a disaggregated context server, else ``generation``: the role the runtime
     published for this server's ranks (``ops/attention/dsa_prefill_share.disagg_role``). An
@@ -1519,7 +1530,8 @@ def _nvfp4_default_mismatch(
 
     kv_dtype = llm_args.kv_cache_config.dtype
     kv_algo = _kv_cache_quant_algo_name(model_config, llm_args)
-    if kv_dtype != "fp8" or kv_algo != QuantAlgo.FP8.name:
+    is_mixed_fp8 = _is_mixed_fp8_kv_levels(llm_args, kv_algo)
+    if (kv_dtype != "fp8" or kv_algo != QuantAlgo.FP8.name) and not is_mixed_fp8:
         return (
             f"kv_cache_config.dtype {kv_dtype!r} (KV cache {kv_algo}): {_NOT_VALIDATED_ON_DEFAULT}; "
             f"{_NVFP4_DEFAULT_RECIPE}"
@@ -1784,6 +1796,8 @@ def route(
         )
     kv_dtype = llm_args.kv_cache_config.dtype
     kv_algo = engine_kv_cache_quant_algo(model_config, llm_args)
+    if _is_mixed_fp8_kv_levels(llm_args, kv_algo):
+        kv_algo = QuantAlgo.FP8
     # 'auto' over a checkpoint that declares no KV-cache scheme keeps the checkpoint's BF16 latents, which only the
     # general target serves.
     bf16_latents = kv_dtype == "auto" and kv_algo is None

@@ -3131,6 +3131,11 @@ class KVCacheCompressionManager(BaseResourceManager):
         """``(first_n, last_n)`` tokens per sequence left unquantized in cold tiers, else None."""
         return None
 
+    def level_shares(self,
+                     manager: "KVCacheManagerV2") -> Optional[dict[str, float]]:
+        """Optional split of each hardware's KV budget between its two cache levels."""
+        return None
+
     def create_cold_page_codec(
         self,
         cache_config: object,

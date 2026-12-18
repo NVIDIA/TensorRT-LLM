@@ -1,0 +1,341 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Runtime controller for multi-level KV cache transfers and mixed-precision window demotion."""
+
+from __future__ import annotations
+
+from collections import Counter
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+    GPU_LO,
+    MIXED_DTYPE,
+    native_levels,
+    read_in_place_layer_groups,
+    window_blocks,
+)
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+
+def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
+    """Whether only a request's window and current chunk need to fit level 0."""
+    choice = getattr(manager, "_cache_levels_choice", None)
+    level1 = getattr(manager, "_encoded_gpu_level", None)
+    if (
+        choice is None
+        or choice.feature != MIXED_DTYPE
+        or not choice.chunked_prefill
+        or level1 is None
+    ):
+        return False
+    kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
+    if kv_cfg is not None:
+        if getattr(kv_cfg, "enable_block_reuse", True) is False:
+            return False
+        policy = getattr(getattr(kv_cfg, "block_reuse_config", None), "policy", None)
+        if (
+            policy is not None
+            and str(policy).lower() != "all_reusable"
+            and not str(policy).lower().endswith(".all_reusable")
+        ):
+            return False
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import plan_layer_groups
+
+    native = manager.impl
+    rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
+    per_block = int(manager.tokens_per_block)
+    needed = (
+        window_blocks(choice.window, per_block, rewind) * per_block
+        + int(manager.max_num_tokens)
+        + int(manager._kv_alloc_extra_tokens)
+    )
+    in_place = read_in_place_layer_groups(native)
+    return int(native.clamp_max_seq_len_for_mem(1, needed)) >= needed and all(
+        (not info.full_history) or (g in in_place)
+        for g, info in enumerate(plan_layer_groups(native.init_config))
+    )
+
+
+def longest_request(manager: "KVCacheManagerV2", upper: int, held: int) -> int:
+    """Longest request (prompt + generated, bounded by ``upper``) served across GPU levels."""
+    if not chunked_window_rule(manager):
+        return held
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+    native, level1 = manager.impl, CacheLevel(int(manager._encoded_gpu_level))
+    pools = native.get_life_cycle_pool_group_indices(level1)
+    stats = native.get_storage_statistics(level1)
+    in_place = read_in_place_layer_groups(native)
+    counts = Counter(int(pools[g]) for g in range(len(pools)) if g in in_place)
+    if not counts:
+        return held
+    low_blocks = min(int(stats[p].total) // c for p, c in counts.items())
+    return min(upper, held + low_blocks * int(manager.tokens_per_block))
+
+
+class CacheLevelsRuntime:
+    """Runtime driver for one ``KVCacheManagerV2`` with multi-level cache tiers."""
+
+    def __init__(self, manager: "KVCacheManagerV2", codec_provider: Optional[object]) -> None:
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+        self.manager = manager
+        self.choice = manager._cache_levels_choice
+        level_configs = native_levels(manager.impl)
+        self.level_names = tuple(
+            f"{t}.{'lo' if (0 < i < len(level_configs) and level_configs[i].codec_index is not None) else 'hi'}"
+            for i, t in enumerate(manager._stats_cache_level_tier_names())
+        )
+        self.tokens_per_block = int(manager.tokens_per_block)
+        self.rewind_tail_tokens = int(manager.max_draft_len or 0) + int(
+            manager.num_extra_kv_tokens or 0
+        )
+        self.reader = None
+        groups: Tuple[int, ...] = ()
+        if GPU_LO in self.level_names:
+            self.reader = manager.attach_cache_levels_reader(codec_provider)
+            if self.reader is None:
+                raise NotImplementedError(
+                    f"{self.choice.configuration}: {type(manager).__name__} attached no reader for "
+                    f"encoded GPU level (format {self.choice.low_format!r})"
+                )
+            groups = tuple(
+                int(g)
+                for g in (
+                    getattr(self.reader, "layer_group_ids", None)
+                    or (self.reader.layout.layer_group_id,)
+                )
+            )
+        self.reader_layer_groups = groups
+        self.method = manager._level_method
+        self._level_by_name: Dict[str, Tuple[int, object]] = {
+            name: (idx, CacheLevel(idx)) for idx, name in enumerate(self.level_names)
+        }
+        self.window = self.choice.window if self.choice.feature == MIXED_DTYPE else None
+        kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
+        self._strict_reuse = self.window is not None and (
+            getattr(kv_cfg, "mixed_precision_reuse", "default") == "strict"
+            or int(self.window[0]) == 0
+        )
+        if self.window is not None:
+            self.first_block = -(-self.window[0] // self.tokens_per_block)
+            self.keep_last = max(1, self.window[1] + self.rewind_tail_tokens)
+        self._covered_end: Dict[int, int] = {}
+        self._retry: Dict[int, Tuple[int, int]] = {}
+        self.window_steps = 0
+
+    def is_running(self, request: object) -> bool:
+        req_id = request if isinstance(request, int) else int(request.py_request_id)
+        kv_cache = self.manager.kv_cache_map.get(req_id)
+        held = self.manager._cache_levels_handover
+        return kv_cache is not None and bool(kv_cache.is_active) and not (held and req_id in held)
+
+    def transfer(
+        self,
+        request_id: int,
+        blocks: Sequence[int],
+        level: str,
+        *,
+        owner_info: Optional[dict] = None,
+        peer_cache: Optional[Dict[int, Tuple[np.ndarray, np.ndarray]]] = None,
+    ) -> Tuple[List[int], bool]:
+        """Move ``blocks`` of a running request to ``level``; returns ``(moved_blocks, retry_needed)``."""
+        if not blocks:
+            return [], False
+        manager = self.manager
+        kv_cache = manager.kv_cache_map[request_id]
+        groups = self.reader_layer_groups or (0,)
+        group = groups[0]
+        info = owner_info if owner_info is not None else kv_cache.get_page_info(group)
+        num_lockers = info["num_lockers"]
+        shared_set = {b for b in blocks if int(num_lockers[b]) > 1}
+        for extra_group in groups[1:]:
+            extra_lockers = kv_cache.get_page_info(extra_group)["num_lockers"]
+            shared_set.update(b for b in blocks if int(extra_lockers[b]) > 1)
+        check_suspended_strict = self._strict_reuse and level == GPU_LO
+        if check_suspended_strict and any(
+            oid != request_id and not o.is_active for oid, o in manager.kv_cache_map.items()
+        ):
+            shared_set.update(blocks)
+        shared = sorted(shared_set)
+        dst_idx, dst_level = self._level_by_name[level]
+
+        def _update_peer_cache(rid: int, moved_blocks: Sequence[int]) -> None:
+            if peer_cache is None or not moved_blocks or rid not in peer_cache:
+                return
+            if dst_idx == 0:
+                peer_cache.pop(rid, None)
+            else:
+                cached_levels, cached_slots = peer_cache[rid]
+                cached_levels[moved_blocks] = dst_idx
+                cached_slots[moved_blocks] = -1
+
+        if not shared:
+            moved, retry = manager.impl.transfer_blocks([kv_cache], [list(blocks)], dst_level)[0]
+            _update_peer_cache(request_id, moved)
+            return list(moved), bool(retry)
+
+        own_lv, own_slot = np.asarray(info["level"]), np.asarray(info["slot"])
+        if peer_cache is not None and request_id not in peer_cache:
+            peer_cache[request_id] = (own_lv.copy(), own_slot.copy())
+        shared_arr = np.asarray(shared, dtype=np.intp)
+        shared_levels, shared_slots = own_lv[shared_arr], own_slot[shared_arr]
+        shared_min = int(shared_arr.min())
+        busy: set = set()
+        others: Dict[int, List[int]] = {}
+        held = manager._cache_levels_handover or set()
+        for other_id, other in manager.kv_cache_map.items():
+            if other_id == request_id:
+                continue
+            other_active = bool(other.is_active)
+            if not other_active and not check_suspended_strict:
+                continue
+            cached = peer_cache.get(other_id) if peer_cache is not None else None
+            if cached is None:
+                theirs = other.get_page_info(group)
+                peer_levels = np.array(theirs["level"], copy=True)
+                peer_slots = np.array(theirs["slot"], copy=True)
+                if peer_cache is not None:
+                    peer_cache[other_id] = (peer_levels, peer_slots)
+            else:
+                peer_levels, peer_slots = cached
+            peer_block_count = len(peer_levels)
+            if peer_block_count <= shared_min:
+                continue
+            in_bounds = shared_arr < peer_block_count
+            shared_blocks = shared_arr[in_bounds]
+            matched = shared_blocks[
+                (peer_levels[shared_blocks] == shared_levels[in_bounds])
+                & (peer_slots[shared_blocks] == shared_slots[in_bounds])
+            ]
+            if matched.size:
+                if other_id in held:
+                    busy.update(matched.tolist())
+                elif self.window is not None and level == GPU_LO:
+                    other_end = (
+                        int(other.num_committed_tokens) - self.keep_last
+                    ) // self.tokens_per_block
+                    other_protected = (matched < self.first_block) | (matched >= other_end)
+                    if other_protected.any():
+                        busy.update(matched[other_protected].tolist())
+                    other_movable = matched[~other_protected]
+                    if other_active and other_movable.size:
+                        others[int(other_id)] = other_movable.tolist()
+                elif other_active:
+                    others[int(other_id)] = matched.tolist()
+        movable_blocks = [b for b in blocks if b not in busy]
+        if not movable_blocks:
+            return [], True
+        caches, cache_ids, lists = [kv_cache], [request_id], [movable_blocks]
+        for other_id, peer_blocks in others.items():
+            unblocked_blocks = [b for b in peer_blocks if b not in busy] if busy else peer_blocks
+            if unblocked_blocks:
+                caches.append(manager.kv_cache_map[other_id])
+                cache_ids.append(other_id)
+                lists.append(unblocked_blocks)
+        all_results = manager.impl.transfer_blocks(caches, lists, dst_level)
+        owner_moves, owner_retry = all_results[0]
+        if peer_cache is not None:
+            for rid, (moved_r, _) in zip(cache_ids, all_results):
+                _update_peer_cache(rid, moved_r)
+        return list(owner_moves), bool(owner_retry or busy)
+
+    def set_pressure_target(
+        self, request: object, blocks: Sequence[int], level: Optional[str], layer_groups
+    ) -> int:
+        req_id = request if isinstance(request, int) else int(request.py_request_id)
+        kv_cache = self.manager.kv_cache_map.get(req_id)
+        if kv_cache is None:
+            return 0
+        target = None if level is None else self._level_by_name[level][0]
+        return int(
+            kv_cache.set_block_eviction_target([int(b) for b in blocks], target, list(layer_groups))
+        )
+
+    def _move_window(self, requests: Iterable[object]) -> None:
+        groups = self.reader_layer_groups
+        group = groups[0]
+        peer_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+        for req in requests:
+            if getattr(req, "is_dummy_request", False) or not self.is_running(req):
+                continue
+            req_id = int(req.py_request_id)
+            kv_cache = self.manager.kv_cache_map[req_id]
+            end = (int(kv_cache.num_committed_tokens) - self.keep_last) // self.tokens_per_block
+            if end <= self.first_block:
+                continue
+            covered, retry = self._covered_end.get(req_id, 0), self._retry.get(req_id)
+            if end <= covered and (retry is None or self.window_steps < retry[0]):
+                continue
+            info = kv_cache.get_page_info(group)
+            own_lv = np.asarray(info["level"])
+            if peer_cache:
+                peer_cache[req_id] = (own_lv.copy(), np.array(info["slot"], copy=True))
+            in_level0 = own_lv[self.first_block : end] == 0
+            for g in groups[1:]:
+                in_level0 |= (
+                    np.asarray(kv_cache.get_page_info(g)["level"])[self.first_block : end] == 0
+                )
+            blocks = (self.first_block + np.flatnonzero(in_level0)).tolist()
+            moved, retry_needed = (
+                self.transfer(req_id, blocks, GPU_LO, owner_info=info, peer_cache=peer_cache)
+                if blocks
+                else ([], False)
+            )
+            self._covered_end[req_id] = end
+            if not retry_needed:
+                self._retry.pop(req_id, None)
+                continue
+            pause = 2 if end > covered or retry is None or bool(moved) else min(64, 2 * retry[1])
+            self._retry[req_id] = (self.window_steps + pause, pause)
+        self.window_steps += 1
+
+    def after_step(self, requests: Sequence[object]) -> None:
+        if self.window is not None:
+            self._move_window(requests)
+
+    def request_freed(self, request: object) -> None:
+        if (
+            self.window is None
+            or getattr(request, "is_dummy_request", False)
+            or not self.is_running(request)
+        ):
+            return
+        if request.is_disagg_context_complete_state or (
+            request.is_generation_complete_state
+            and (request.is_finished_without_error or request.is_finished_due_to_cancellation)
+        ):
+            self._move_window([request])
+
+    def wake_retries(self) -> None:
+        if self._retry:
+            self._retry = {rid: (self.window_steps, 2) for rid in self._retry}
+
+    def forget_request(self, request_id: int) -> None:
+        req_id = int(request_id)
+        self._covered_end.pop(req_id, None)
+        self._retry.pop(req_id, None)
+        self.wake_retries()
+        if self.method is not None and hasattr(self.method, "forget_request"):
+            self.method.forget_request(req_id)
+
+    def on_request_resumed(self, request_id: int) -> None:
+        req_id = int(request_id)
+        self._covered_end.pop(req_id, None)
+        self._retry.pop(req_id, None)
+        if self.method is not None and hasattr(self.method, "on_request_resumed"):
+            self.method.on_request_resumed(req_id)
+
+    def on_request_suspended(self, request: object) -> None:
+        self.wake_retries()
+        if self.method is not None and hasattr(self.method, "on_request_suspended"):
+            self.method.on_request_suspended(request)
+
+    def close(self) -> None:
+        if self.reader is not None:
+            self.reader.release()
+            self.reader = None

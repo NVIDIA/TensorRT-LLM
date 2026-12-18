@@ -506,3 +506,45 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
 
 
 cute_dsl_fp8_paged_mqa_logits_pdl = CuteDslFp8PagedMqaLogitsPdl()
+
+
+def cute_dsl_fp8_paged_mqa_logits_dual(
+    q: torch.Tensor,
+    kv_cache_hi: torch.Tensor,
+    kv_cache_lo: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_meta: torch.Tensor,
+    max_context_len: int,
+    num_next_n_atoms: int,
+    atom: Optional[int],
+    out: torch.Tensor,
+    *,
+    pdl: bool = False,
+) -> torch.Tensor:
+    """Single-pass dual-pool FP8 paged MQA logits writing directly into ``out``."""
+    _, next_n, num_heads, _ = q.shape
+    resolved_atom = validate_atom_split(
+        next_n, num_heads, num_next_n_atoms, atom, legal_atoms(num_heads, MAX_N_TILE, 8)
+    )
+    use_pdl = (
+        pdl
+        and num_next_n_atoms == 1
+        and resolved_atom == next_n
+        and next_n * num_heads <= MAX_N_TILE
+    )
+    return _dsl_ops.CuteDSLPagedMQALogitsRunner.forward(
+        q,
+        kv_cache_hi,
+        weights,
+        context_lens,
+        block_table,
+        schedule_meta,
+        max_context_len,
+        num_next_n_atoms=num_next_n_atoms,
+        atom=None if use_pdl else resolved_atom,
+        kv_fused_lo=kv_cache_lo,
+        out=out,
+        pdl=use_pdl,
+    )

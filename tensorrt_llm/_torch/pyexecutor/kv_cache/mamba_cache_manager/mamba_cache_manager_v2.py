@@ -65,6 +65,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BatchDesc,
     BufferConfig,
     DataRole,
+    GpuCacheTierConfig,
     KVCacheDesc,
     LayerId,
     PageIndexMode,
@@ -206,6 +207,59 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     _attention_cache_layout_policy = None
     # Set per instance once a helix ledger snapshot move has been logged.
     _helix_snapshot_realignment_logged = False
+
+    cache_levels_attention_enters_staging = False
+    _cache_levels_level0_attention_share = 1.0
+
+    @classmethod
+    @override
+    def cache_levels_low_formats(cls, facts: object) -> tuple:
+        from dataclasses import replace as replace_format
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
+            attention_enters_staging,
+            dense_staging_unsupported_reasons,
+        )
+
+        formats = list(super().cache_levels_low_formats(facts))
+        if not attention_enters_staging(cls):
+            reasons = [f"{cls.__name__} does not declare cache_levels_attention_enters_staging"]
+        else:
+            reasons = dense_staging_unsupported_reasons(facts)
+            if facts.spec_config is not None:
+                reasons.append(
+                    "speculative decoding unsupported on hybrid manager with encoded GPU level"
+                )
+        return tuple(
+            replace_format(
+                fmt, unsupported_reason=fmt.unsupported_reason or "; ".join(reasons) or None
+            )
+            if fmt.readable_on_gpu
+            else fmt
+            for fmt in formats
+        )
+
+    def _cache_levels_split_gpu_levels(
+        self, config: KVCacheManagerConfigPy
+    ) -> KVCacheManagerConfigPy:
+        if not self._cache_levels_active or not self.local_num_mamba_layers:
+            return config
+        low_level = next(
+            (
+                i
+                for i, t in enumerate(config.cache_tiers)
+                if i > 0 and isinstance(t, GpuCacheTierConfig) and t.codec_index is not None
+            ),
+            None,
+        )
+        if low_level is None:
+            return config
+        total_gpu = int(config.cache_tiers[0].quota) + int(config.cache_tiers[low_level].quota)
+        self._cache_levels_level0_attention_share = max(
+            0.0, 1.0 - int(config.cache_tiers[low_level].quota) / float(max(1, total_gpu))
+        )
+        return config
+
     # Construction and cache configuration
 
     @override
@@ -1209,7 +1263,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
         kv_cache_config = self.kv_cache_config
-        gpu_quota = config.cache_tiers[0].quota
+        # Cache levels with a low-precision GPU level: what only level 0 can hold stays in level 0.
+        config = self._cache_levels_split_gpu_levels(config)
+        gpu_quota = sum(
+            int(tier.quota) for tier in config.cache_tiers if isinstance(tier, GpuCacheTierConfig)
+        )
         minimum_live_quota = self._minimum_live_gpu_quota()
         if minimum_live_quota > gpu_quota:
             raise ValueError(
@@ -1263,12 +1321,22 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         ]
 
         typical_step = config.typical_step
+        level0_typical_step = None
         if config.initial_pool_ratio is None:
             typical_capacity = self._get_typical_request_capacity(kv_cache_config)
             request_descs = self._typical_request_descs(typical_capacity, kv_cache_config)
             typical_step = BatchDesc(
                 request_descs * self._max_resident_sequences() + dummy_requests
             )
+            if self._cache_levels_level0_attention_share < 1.0:
+                count = len(request_descs)
+                capacity = max(
+                    count, int(typical_capacity * self._cache_levels_level0_attention_share)
+                )
+                level0_typical_step = BatchDesc(
+                    _equal_state_slices(capacity, count) * self._max_resident_sequences()
+                    + dummy_requests
+                )
         # The recurrent (SSM) state pool must hold one slot per resident
         # sequence plus every reserved dummy slot. Unlike attention pages, a
         # Mamba state is fixed-size per sequence, so this floor is independent
@@ -1286,11 +1354,18 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     [KVCacheDesc(capacity=0, history_length=0) for _ in range(ssm_floor_slots)]
                 ),
             ]
+        cold_typical_step = self._cold_typical_step(kv_cache_config, len(config.cache_tiers))
+        if level0_typical_step is not None:
+            # Cache levels: the levels below level 0 keep the split of the whole typical step (the low GPU level
+            # has the attention pages alone when the state layer group holds no slots there).
+            if cold_typical_step is None:
+                cold_typical_step = typical_step
+            typical_step = level0_typical_step
         result = replace(
             config,
             layers=layers,
             typical_step=typical_step,
-            cold_typical_step=self._cold_typical_step(kv_cache_config, len(config.cache_tiers)),
+            cold_typical_step=cold_typical_step,
             constraints=constraints,
             # SSM lifecycles require minimum-snapshot commit semantics. The
             # flag is harmless when reuse is disabled because no commits are
@@ -1343,6 +1418,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self.ssm_layer_group_id = self.impl.get_buffer_group_id(
                 LayerId(first_mamba_local_layer), self._state_anchor_role
             )
+            self._cache_levels_warn_state_in_low_gpu_level()
             self._ssm_page_index_scale = self.impl.get_page_index_scale(
                 LayerId(first_mamba_local_layer), self._state_anchor_role
             )
@@ -1368,6 +1444,23 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self._state_layout = self._state_layout.with_slot_capacity(0)
 
         self._setup_model_state()
+
+    def _cache_levels_warn_state_in_low_gpu_level(self) -> None:
+        if not self._cache_levels_active:
+            return
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+            first_read_in_place_level,
+            holds_layer_group,
+        )
+
+        encoded_level = first_read_in_place_level(self.impl)
+        if encoded_level is not None and holds_layer_group(
+            self.impl, int(encoded_level), int(self.ssm_layer_group_id)
+        ):
+            logger.warning(
+                "[MambaHybridCacheManagerV2] recurrent-state slots reside in encoded GPU level "
+                "(no host tier configured)."
+            )
 
     def _get_state_buffer(
         self, local_layer_idx: int, role, dtype: torch.dtype, state_shape: List[int]

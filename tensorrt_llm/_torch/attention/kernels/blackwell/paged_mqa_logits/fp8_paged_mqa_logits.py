@@ -317,6 +317,7 @@ class FP8MQALogitsKernel:
         fused_weight_scale: bool = False,
         pdl: bool = False,
         early_prologue: bool = False,
+        dual_pool: bool = False,
     ):
         if (acc_dtype, epi_dtype) not in (
             (cutlass.Float32, cutlass.Float32),
@@ -420,7 +421,12 @@ class FP8MQALogitsKernel:
                 "fused_weight_scale reproduces I8's FP32 arithmetic and requires "
                 f"epi_dtype=Float32; got {epi_dtype}"
             )
+        if dual_pool and fused_weight_scale:
+            raise ValueError(
+                "FP8MQALogitsKernel does not support dual_pool=True with fused_weight_scale=True"
+            )
         self.fused_weight_scale = bool(fused_weight_scale)
+        self.dual_pool = bool(dual_pool)
         self.pdl = bool(pdl)
         # Opt-in early-TMA prologue (module docstring, "early_prologue"): the
         # TMA warps init their own mbarriers and issue the first copies before
@@ -858,9 +864,14 @@ class FP8MQALogitsKernel:
                 "fused_weight_scale=True must be launched through "
                 "FP8MQALogitsFusedWeightScaleKernel (raw weights + Q scale ABI)"
             )
+        if cutlass.const_expr(self.dual_pool):
+            raise ValueError(
+                "dual_pool=True must be launched through FP8MQALogitsDualPoolKernel (dual-pool ABI)"
+            )
         # ``weights`` doubles as the (never read) Q-scale placeholder so the
         # shared launch body has one static signature.
         self._launch_body(
+            kv_fused,
             kv_fused,
             b,
             weights,
@@ -870,6 +881,7 @@ class FP8MQALogitsKernel:
             context_lens,
             schedule_meta,
             num_phys_blocks,
+            num_phys_blocks,
             batch_size,
             cutlass.Float32(1.0),
             stream,
@@ -878,7 +890,8 @@ class FP8MQALogitsKernel:
     @cute.jit
     def _launch_body(
         self,
-        kv_fused: cute.Tensor,  # Fused KV: [num_phys_blocks, block_bytes] FP8
+        kv_fused: cute.Tensor,  # Fused KV pool 0 (gpu.hi): [num_phys_blocks, block_bytes] FP8
+        kv_fused_lo: cute.Tensor,  # Fused KV pool 1 (gpu.lo, dual_pool only; aliases kv_fused when off)
         b: cute.Tensor,  # Q: [N, head_dim, batch_size]
         weights: cute.Tensor,  # [N, batch_size] (transposed for TMA); raw if fused
         q_scales: cute.Tensor,  # [N, batch_size] FP32 Q scale (fused only)
@@ -887,6 +900,7 @@ class FP8MQALogitsKernel:
         context_lens: cute.Tensor,  # [batch_size]
         schedule_meta: cute.Tensor,  # [num_sms+1, 2] int32
         num_phys_blocks: cutlass.Int32,
+        num_phys_blocks_lo: cutlass.Int32,
         batch_size: cutlass.Int32,
         weight_scale_factor: cutlass.Float32,  # fused only
         stream: cuda.CUstream,
@@ -960,6 +974,31 @@ class FP8MQALogitsKernel:
             self.a_tma_view_layout[0],  # atom SMEM = single-tile (mode 0)
             (self.phys_block_kv, self.head_dim),
         )
+        if cutlass.const_expr(self.dual_pool):
+            kv_lo_fp8 = cute.recast_tensor(kv_fused_lo, cutlass.Float8E4M3FN)
+            kv_lo_block_stride = kv_fused_lo.layout.stride[0]
+            kv_lo_layout = cute.make_layout(
+                (phys_block_kv, self.head_dim, num_phys_blocks_lo),
+                stride=(self.head_dim, 1, kv_lo_block_stride),
+            )
+            a_lo = cute.make_tensor(kv_lo_fp8.iterator, kv_lo_layout)
+            tma_atom_a_lo, tma_tensor_a_lo = cpasync.make_tiled_tma_atom(
+                tma_load_op,
+                a_lo,
+                self.a_tma_view_layout[0],
+                (self.phys_block_kv, self.head_dim),
+            )
+            scale_lo_fp8_layout = cute.make_layout(
+                (phys_block_kv * 4, num_phys_blocks_lo),
+                stride=(1, kv_lo_block_stride),
+            )
+            scale_lo_fp8 = cute.make_tensor(
+                kv_lo_fp8.iterator + scale_offset_elems, scale_lo_fp8_layout
+            )
+            scales_lo = cute.recast_tensor(scale_lo_fp8, cutlass.Float32)
+        else:
+            tma_atom_a_lo, tma_tensor_a_lo = tma_atom_a, tma_tensor_a
+            scales_lo = scales
 
         # TMA for Q (B) — full K=128, L dim = batch_size (unchanged)
         b_op = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma.thr_id)
@@ -1048,6 +1087,15 @@ class FP8MQALogitsKernel:
             s_smem_per_subblock,
             (phys_block_kv,),
         )
+        if cutlass.const_expr(self.dual_pool):
+            tma_atom_s_lo, tma_tensor_s_lo = cpasync.make_tiled_tma_atom(
+                tma_load_op,
+                scales_lo,
+                s_smem_per_subblock,
+                (phys_block_kv,),
+            )
+        else:
+            tma_atom_s_lo, tma_tensor_s_lo = tma_atom_s, tma_tensor_s
 
         b_copy_size = cute.size_in_bytes(b_dtype, b_smem_layout)
         w_copy_size = self.N * self.epi_bytes
@@ -1079,6 +1127,8 @@ class FP8MQALogitsKernel:
             tiled_mma,
             tma_atom_a,
             tma_tensor_a,
+            tma_atom_a_lo,
+            tma_tensor_a_lo,
             tma_atom_b,
             tma_tensor_b,
             tma_atom_w,
@@ -1087,6 +1137,8 @@ class FP8MQALogitsKernel:
             tma_tensor_qscale,
             tma_atom_s,
             tma_tensor_s,
+            tma_atom_s_lo,
+            tma_tensor_s_lo,
             logits,
             block_table,
             context_lens,
@@ -1114,12 +1166,67 @@ class FP8MQALogitsKernel:
             min_blocks_per_mp=1,
         )
 
+    @cute.jit
+    def _issue_kv_tma_block(
+        self,
+        blk_raw,
+        i,
+        stage,
+        bar,
+        a_mcast_mask,
+        tma_atom_a,
+        tma_atom_s,
+        tAgA,
+        tSgS,
+        tAsA,
+        tSsS,
+        tma_atom_a_lo,
+        tma_atom_s_lo,
+        tAgA_lo,
+        tSgS_lo,
+    ):
+        if cutlass.const_expr(self.dual_pool):
+            slot = blk_raw & cutlass.Int32(0x3FFFFFFF)
+            if (blk_raw & cutlass.Int32(0x40000000)) != 0:
+                cute.copy(
+                    tma_atom_a_lo,
+                    tAgA_lo[(None, 0, 0, slot)],
+                    tAsA[(None, i, stage)],
+                    tma_bar_ptr=bar,
+                    mcast_mask=a_mcast_mask,
+                )
+                cute.copy(
+                    tma_atom_s_lo, tSgS_lo[(None, 0, slot)], tSsS[(None, i, stage)], tma_bar_ptr=bar
+                )
+            else:
+                cute.copy(
+                    tma_atom_a,
+                    tAgA[(None, 0, 0, slot)],
+                    tAsA[(None, i, stage)],
+                    tma_bar_ptr=bar,
+                    mcast_mask=a_mcast_mask,
+                )
+                cute.copy(
+                    tma_atom_s, tSgS[(None, 0, slot)], tSsS[(None, i, stage)], tma_bar_ptr=bar
+                )
+        else:
+            cute.copy(
+                tma_atom_a,
+                tAgA[(None, 0, 0, blk_raw)],
+                tAsA[(None, i, stage)],
+                tma_bar_ptr=bar,
+                mcast_mask=a_mcast_mask,
+            )
+            cute.copy(tma_atom_s, tSgS[(None, 0, blk_raw)], tSsS[(None, i, stage)], tma_bar_ptr=bar)
+
     @cute.kernel
     def kernel(
         self,
         tiled_mma: cute.TiledMma,
         tma_atom_a: cute.CopyAtom,
-        mA_mkl: cute.Tensor,  # KV pool
+        mA_mkl: cute.Tensor,  # KV pool 0 (gpu.hi)
+        tma_atom_a_lo: cute.CopyAtom,  # Dual-pool: KV pool 1 (gpu.lo); aliases tma_atom_a when off
+        mA_lo_mkl: cute.Tensor,
         tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,  # Q (L dim = batch_size; batch*next_n tokens if rem>0)
         tma_atom_w: cute.CopyAtom,
@@ -1128,6 +1235,8 @@ class FP8MQALogitsKernel:
         mQScale_tma: cute.Tensor,  # Q-scale TMA coord tensor [N, batch_size]
         tma_atom_s: cute.CopyAtom,
         mS_tma: cute.Tensor,  # Scales TMA coord tensor [block_kv, num_phys_blocks]
+        tma_atom_s_lo: cute.CopyAtom,  # Dual-pool: scales pool 1; aliases tma_atom_s when off
+        mS_lo_tma: cute.Tensor,
         mLogits: cute.Tensor,  # [batch_size * next_n, max_context_len]
         mBlockTable: cute.Tensor,  # [batch_size, max_blocks_per_seq]
         mContextLens: cute.Tensor,  # [batch_size]
@@ -1193,6 +1302,9 @@ class FP8MQALogitsKernel:
             cpasync.prefetch_descriptor(tma_atom_b)
             cpasync.prefetch_descriptor(tma_atom_w)
             cpasync.prefetch_descriptor(tma_atom_s)
+            if cutlass.const_expr(self.dual_pool):
+                cpasync.prefetch_descriptor(tma_atom_a_lo)
+                cpasync.prefetch_descriptor(tma_atom_s_lo)
             if cutlass.const_expr(self.fused_weight_scale):
                 cpasync.prefetch_descriptor(tma_atom_qscale)
 
@@ -1451,6 +1563,28 @@ class FP8MQALogitsKernel:
             sKV_1_for_tma,
             cute.group_modes(gA, 0, 2),
         )
+        if cutlass.const_expr(self.dual_pool):
+            gA_lo = cute.local_tile(
+                mA_lo_mkl,
+                (self.phys_block_kv, self.head_dim),
+                coord=(None, None, None),
+            )
+            _, tAgA_lo_0 = cpasync.tma_partition(
+                tma_atom_a_lo,
+                0,
+                cute.make_layout(1),
+                sKV_0_for_tma,
+                cute.group_modes(gA_lo, 0, 2),
+            )
+            _, tAgA_lo_1 = cpasync.tma_partition(
+                tma_atom_a_lo,
+                0,
+                cute.make_layout(1),
+                sKV_1_for_tma,
+                cute.group_modes(gA_lo, 0, 2),
+            )
+        else:
+            tAgA_lo_0, tAgA_lo_1 = tAgA_0, tAgA_1
 
         # Partition Q (B): shared SMEM, L dim = batch_size
         gB_nkl = cute.local_tile(
@@ -1511,6 +1645,24 @@ class FP8MQALogitsKernel:
             sScales_1_for_tma,
             gS,
         )
+        if cutlass.const_expr(self.dual_pool):
+            gS_lo = cute.local_tile(mS_lo_tma, (self.phys_block_kv,), coord=(None, None))
+            _, tSgS_lo_0 = cpasync.tma_partition(
+                tma_atom_s_lo,
+                0,
+                cute.make_layout(1),
+                sScales_0_for_tma,
+                gS_lo,
+            )
+            _, tSgS_lo_1 = cpasync.tma_partition(
+                tma_atom_s_lo,
+                0,
+                cute.make_layout(1),
+                sScales_1_for_tma,
+                gS_lo,
+            )
+        else:
+            tSgS_lo_0, tSgS_lo_1 = tSgS_0, tSgS_1
 
         # MMA fragments
         tCrA_0 = tiled_mma.make_fragment_A(sKV_0)
@@ -1646,18 +1798,22 @@ class FP8MQALogitsKernel:
                     early_bar_0 = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                     early_stage_0 = kv_prod_state_0.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._issue_kv_tma_block(
+                            early_blks_0[i],
+                            i,
+                            early_stage_0,
+                            early_bar_0,
+                            a_mcast_mask,
                             tma_atom_a,
-                            tAgA_0[(None, 0, 0, early_blks_0[i])],
-                            tAsA_0[(None, i, early_stage_0)],
-                            tma_bar_ptr=early_bar_0,
-                            mcast_mask=a_mcast_mask,
-                        )
-                        cute.copy(
                             tma_atom_s,
-                            tSgS_0[(None, 0, early_blks_0[i])],
-                            tSsS_0[(None, i, early_stage_0)],
-                            tma_bar_ptr=early_bar_0,
+                            tAgA_0,
+                            tSgS_0,
+                            tAsA_0,
+                            tSsS_0,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_0,
+                            tSgS_lo_0,
                         )
                     kv_prod_state_0.advance()
             if is_tma_warp_1:
@@ -1670,18 +1826,22 @@ class FP8MQALogitsKernel:
                     early_bar_1 = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                     early_stage_1 = kv_prod_state_1.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._issue_kv_tma_block(
+                            early_blks_1[i],
+                            i,
+                            early_stage_1,
+                            early_bar_1,
+                            a_mcast_mask,
                             tma_atom_a,
-                            tAgA_1[(None, 0, 0, early_blks_1[i])],
-                            tAsA_1[(None, i, early_stage_1)],
-                            tma_bar_ptr=early_bar_1,
-                            mcast_mask=a_mcast_mask,
-                        )
-                        cute.copy(
                             tma_atom_s,
-                            tSgS_1[(None, 0, early_blks_1[i])],
-                            tSsS_1[(None, i, early_stage_1)],
-                            tma_bar_ptr=early_bar_1,
+                            tAgA_1,
+                            tSgS_1,
+                            tAsA_1,
+                            tSsS_1,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_1,
+                            tSgS_lo_1,
                         )
                     kv_prod_state_1.advance()
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
@@ -1865,18 +2025,22 @@ class FP8MQALogitsKernel:
                         bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                         stage = kv_prod_state_0.index
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cute.copy(
+                            self._issue_kv_tma_block(
+                                phys_blks[i],
+                                i,
+                                stage,
+                                bar,
+                                a_mcast_mask,
                                 tma_atom_a,
-                                tAgA_0[(None, 0, 0, phys_blks[i])],
-                                tAsA_0[(None, i, stage)],
-                                tma_bar_ptr=bar,
-                                mcast_mask=a_mcast_mask,
-                            )
-                            cute.copy(
                                 tma_atom_s,
-                                tSgS_0[(None, 0, phys_blks[i])],
-                                tSsS_0[(None, i, stage)],
-                                tma_bar_ptr=bar,
+                                tAgA_0,
+                                tSgS_0,
+                                tAsA_0,
+                                tSsS_0,
+                                tma_atom_a_lo,
+                                tma_atom_s_lo,
+                                tAgA_lo_0,
+                                tSgS_lo_0,
                             )
                         kv_prod_state_0.advance()
                 else:
@@ -1884,18 +2048,22 @@ class FP8MQALogitsKernel:
                     bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                     stage = kv_prod_state_0.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._issue_kv_tma_block(
+                            phys_blks[i],
+                            i,
+                            stage,
+                            bar,
+                            a_mcast_mask,
                             tma_atom_a,
-                            tAgA_0[(None, 0, 0, phys_blks[i])],
-                            tAsA_0[(None, i, stage)],
-                            tma_bar_ptr=bar,
-                            mcast_mask=a_mcast_mask,
-                        )
-                        cute.copy(
                             tma_atom_s,
-                            tSgS_0[(None, 0, phys_blks[i])],
-                            tSsS_0[(None, i, stage)],
-                            tma_bar_ptr=bar,
+                            tAgA_0,
+                            tSgS_0,
+                            tAsA_0,
+                            tSsS_0,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_0,
+                            tSgS_lo_0,
                         )
                     kv_prod_state_0.advance()
 
@@ -1995,18 +2163,22 @@ class FP8MQALogitsKernel:
                         bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                         stage = kv_prod_state_1.index
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cute.copy(
+                            self._issue_kv_tma_block(
+                                phys_blks[i],
+                                i,
+                                stage,
+                                bar,
+                                a_mcast_mask,
                                 tma_atom_a,
-                                tAgA_1[(None, 0, 0, phys_blks[i])],
-                                tAsA_1[(None, i, stage)],
-                                tma_bar_ptr=bar,
-                                mcast_mask=a_mcast_mask,
-                            )
-                            cute.copy(
                                 tma_atom_s,
-                                tSgS_1[(None, 0, phys_blks[i])],
-                                tSsS_1[(None, i, stage)],
-                                tma_bar_ptr=bar,
+                                tAgA_1,
+                                tSgS_1,
+                                tAsA_1,
+                                tSsS_1,
+                                tma_atom_a_lo,
+                                tma_atom_s_lo,
+                                tAgA_lo_1,
+                                tSgS_lo_1,
                             )
                         kv_prod_state_1.advance()
                 else:
@@ -2014,18 +2186,22 @@ class FP8MQALogitsKernel:
                     bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                     stage = kv_prod_state_1.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._issue_kv_tma_block(
+                            phys_blks[i],
+                            i,
+                            stage,
+                            bar,
+                            a_mcast_mask,
                             tma_atom_a,
-                            tAgA_1[(None, 0, 0, phys_blks[i])],
-                            tAsA_1[(None, i, stage)],
-                            tma_bar_ptr=bar,
-                            mcast_mask=a_mcast_mask,
-                        )
-                        cute.copy(
                             tma_atom_s,
-                            tSgS_1[(None, 0, phys_blks[i])],
-                            tSsS_1[(None, i, stage)],
-                            tma_bar_ptr=bar,
+                            tAgA_1,
+                            tSgS_1,
+                            tAsA_1,
+                            tSsS_1,
+                            tma_atom_a_lo,
+                            tma_atom_s_lo,
+                            tAgA_lo_1,
+                            tSgS_lo_1,
                         )
                     kv_prod_state_1.advance()
 
@@ -2802,6 +2978,7 @@ class FP8MQALogitsFusedWeightScaleKernel(FP8MQALogitsKernel):
     ):
         self._launch_body(
             kv_fused,
+            kv_fused,
             b,
             raw_weights,
             q_scales,
@@ -2810,8 +2987,59 @@ class FP8MQALogitsFusedWeightScaleKernel(FP8MQALogitsKernel):
             context_lens,
             schedule_meta,
             num_phys_blocks,
+            num_phys_blocks,
             batch_size,
             weight_scale_factor,
+            stream,
+        )
+
+
+class FP8MQALogitsDualPoolKernel(FP8MQALogitsKernel):
+    """Dual-pool single-pass ABI for Virtual Cache Levels (gpu.hi + gpu.lo).
+
+    Bit 30 (``0x40000000``) of each ``block_table`` entry selects pool 1 (``kv_fused_lo``);
+    bits ``[29:0]`` hold the physical slot index in the selected pool. Only the TMA load warps
+    dispatch between the two pools; UMMA, epilogue, TMEM, and SMEM layouts are identical to
+    :class:`FP8MQALogitsKernel`.
+    """
+
+    POOL1_BIT = 0x40000000
+    SLOT_MASK = 0x3FFFFFFF
+
+    def __init__(self, *args, **kwargs):
+        kwargs["dual_pool"] = True
+        super().__init__(*args, **kwargs)
+
+    @cute.jit
+    def __call__(
+        self,
+        kv_fused: cute.Tensor,  # Pool 0 (gpu.hi): [num_phys_blocks, block_bytes] FP8 (strided dim 0)
+        kv_fused_lo: cute.Tensor,  # Pool 1 (gpu.lo): [num_phys_blocks_lo, block_bytes] FP8 (strided dim 0)
+        b: cute.Tensor,  # Q: [N, head_dim, batch_size]
+        weights: cute.Tensor,  # [N, batch_size]
+        logits: cute.Tensor,  # [batch_size * next_n, max_context_len]
+        block_table: cute.Tensor,  # [batch_size, max_blocks_per_seq] (bit 30 selects pool 1)
+        context_lens: cute.Tensor,  # [batch_size]
+        schedule_meta: cute.Tensor,  # [num_sms+1, 2] int32
+        num_phys_blocks: cutlass.Int32,
+        num_phys_blocks_lo: cutlass.Int32,
+        batch_size: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self._launch_body(
+            kv_fused,
+            kv_fused_lo,
+            b,
+            weights,
+            weights,
+            logits,
+            block_table,
+            context_lens,
+            schedule_meta,
+            num_phys_blocks,
+            num_phys_blocks_lo,
+            batch_size,
+            cutlass.Float32(1.0),
             stream,
         )
 

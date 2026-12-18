@@ -18,6 +18,7 @@
 #pragma once
 
 #include "kv_cache_manager_v2/common.h"
+#include "kv_cache_manager_v2/virtualLevels.h"
 
 #include "tensorrt_llm/common/assert.h"
 #include <cmath>
@@ -42,6 +43,16 @@ struct GpuCacheTierConfig
     size_t quota = 0; // bytes
     // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
     bool enableLocalityDomains = false;
+    // Optional upper bound on level-0 slots for history groups read in place at compressed GPU levels;
+    // excess level-0 granules are redistributed to compressed GPU levels before allocating pools.
+    std::optional<int64_t> maxHistorySlots;
+    // Declarative multi-level attributes (all default empty -> legacy tier behavior).
+    std::optional<int> codecIndex; //!< nullopt = native format; 0..K-1 = index into cold_page_codecs
+    std::vector<int> evict;        //!< evict[0] = default successor; evict[1..] = alternate targets
+    std::vector<int> transfer;     //!< destinations permitted for explicit transferBlocks() / prefetch()
+    std::vector<int> restore;      //!< ordered destinations permitted on resume() / prefix reuse
+    std::vector<int> skipGroups;   //!< layer groups that allocate no slots at this tier
+    bool readInPlace = true;       //!< whether GPU kernels read compressed pages directly (false = decode to level 0)
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -52,6 +63,8 @@ struct GpuCacheTierConfig
     {
         if (quota == 0)
             throw std::invalid_argument("GpuCacheTierConfig: quota must be > 0");
+        if (maxHistorySlots.has_value() && *maxHistorySlots <= 0)
+            throw std::invalid_argument("GpuCacheTierConfig: max_history_slots must be > 0 when set");
     }
 };
 
@@ -72,6 +85,13 @@ struct HostCacheTierConfig
     //! Deprecated: set KVCacheManagerConfig::hostMemBacking instead. False here still makes the
     //! host memory's placement strict; the tier itself does not read it.
     bool allowRemoteNumaFallback = true;
+
+    // Declarative multi-level attributes (all default empty -> legacy tier behavior).
+    std::optional<int> codecIndex; //!< nullopt = native format; 0..K-1 = index into cold_page_codecs
+    std::vector<int> evict;        //!< evict[0] = default successor; evict[1..] = alternate targets
+    std::vector<int> transfer;     //!< destinations permitted for explicit transferBlocks() / prefetch()
+    std::vector<int> restore;      //!< ordered destinations permitted on resume() / prefix reuse
+    std::vector<int> skipGroups;   //!< layer groups that allocate no slots at this tier
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -113,6 +133,13 @@ struct DiskCacheTierConfig
     //! released only for what evicting those pages cannot cover. 1 favors saving writes (write-bound deployments); a
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
+
+    // Declarative multi-level attributes (all default empty -> legacy tier behavior).
+    std::optional<int> codecIndex; //!< nullopt = native format; 0..K-1 = index into cold_page_codecs
+    std::vector<int> evict;        //!< evict[0] = default successor; evict[1..] = alternate targets
+    std::vector<int> transfer;     //!< destinations permitted for explicit transferBlocks() / prefetch()
+    std::vector<int> restore;      //!< ordered destinations permitted on resume() / prefix reuse
+    std::vector<int> skipGroups;   //!< layer groups that allocate no slots at this tier
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -180,6 +207,50 @@ using CacheTierConfig
 inline CacheTier cacheTierOf(CacheTierConfig const& cfg)
 {
     return std::visit([](auto const& c) { return c.tier(); }, cfg);
+}
+
+//! Extract per-tier multi-level attributes directly from CacheTierConfig.
+[[nodiscard]] inline TierLevelSpec tierLevelSpecOf(CacheTierConfig const& cfg)
+{
+    return std::visit(
+        [](auto const& c) -> TierLevelSpec
+        {
+            using T = std::decay_t<decltype(c)>;
+            if constexpr (std::is_same_v<T, RemoteCacheTierConfig>)
+            {
+                return TierLevelSpec{.tier = c.tier()};
+            }
+            else
+            {
+                bool readInPlace = false;
+                if constexpr (std::is_same_v<T, GpuCacheTierConfig>)
+                {
+                    readInPlace = c.readInPlace;
+                }
+                return TierLevelSpec{
+                    .tier = c.tier(),
+                    .codecIndex = c.codecIndex,
+                    .evict = c.evict,
+                    .transfer = c.transfer,
+                    .restore = c.restore,
+                    .skipGroups = c.skipGroups,
+                    .readInPlace = readInPlace,
+                };
+            }
+        },
+        cfg);
+}
+
+template <typename TierList>
+[[nodiscard]] inline std::vector<TierLevelSpec> extractTierLevelSpecs(TierList const& tiers)
+{
+    std::vector<TierLevelSpec> specs;
+    specs.reserve(static_cast<size_t>(std::distance(tiers.begin(), tiers.end())));
+    for (auto const& tier : tiers)
+    {
+        specs.push_back(tierLevelSpecOf(tier));
+    }
+    return specs;
 }
 
 inline size_t cacheTierQuota(CacheTierConfig const& cfg)

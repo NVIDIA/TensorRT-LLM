@@ -93,7 +93,22 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
     # Read by ``is_dsa_cache_manager``: the DSA backend and metadata may use
     # this manager's indexer K-cache and primary-pool page mapping.
     provides_dsa_indexer_k_cache = True
+    # Virtual cache levels: 24 FP8 MLA+DSA layers use 352-byte ``fp8rope`` records read in gpu.lo via gather;
+    # 69 KDA recurrent-state layers and DFlash2 sliding-window draft layers remain on gpu.hi.
+    cache_levels_sparse_record_format = "fp8rope"
+    cache_levels_modeling_v2_reader = "gather"
     _supports_periodic_conversation_snapshots = True
+
+    @classmethod
+    @override
+    def cache_levels_low_formats(cls, facts: object) -> tuple:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import sparse_record_low_formats
+
+        return sparse_record_low_formats(
+            facts,
+            cls.cache_levels_sparse_record_format,
+            lambda f: super(KimiK3DSAHybridCacheManager, cls).cache_levels_low_formats(f),
+        )
 
     @override
     def __init__(
