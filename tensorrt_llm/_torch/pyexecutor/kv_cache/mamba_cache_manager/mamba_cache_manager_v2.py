@@ -204,8 +204,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # subclass selects one (see _configure_attention_cache_layout); the
     # manager forwards attention-layout operations to it.
     _attention_cache_layout_policy = None
-    # Set per instance once a helix ledger snapshot move has been logged.
-    _helix_snapshot_realignment_logged = False
+    _snapshot_realignment_logged = False
     # Construction and cache configuration
 
     @override
@@ -2035,8 +2034,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return self._add_waiter_snapshot_point(owner, num_tokens)
 
     def _snapshot_alignment_block(self) -> Optional[int]:
-        """Helix ledger-block granularity that snapshot points are moved down to, if any."""
-        return self._ledger_tokens_per_block if self._has_cp_helix else None
+        """Return the logical block size for a sharded cache."""
+        return self._ledger_tokens_per_block if self._has_cp_helix or self.dkv is not None else None
 
     def _align_snapshot_points_to_attention_layout(self, request: LlmRequest) -> None:
         """Let the attention cache layout policy move the request's snapshot points."""
@@ -2047,16 +2046,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _align_snapshot_points(self, request: LlmRequest) -> None:
         """Move recurrent-state snapshots down onto the blocks a reused prefix ends on.
 
-        Under helix context parallelism, a reused prefix ends on a whole ledger
-        block (tokens_per_block * cp_size global tokens), since partial-block
-        reuse is off. A snapshot inside a block would restore the recurrent
-        state of a later token than the reused prefix ends at; one below the
-        first block can never be reused. A ledger block is a whole number of
-        cache blocks, so it also meets a layout policy that aligns to cache
-        blocks. Without helix, the attention cache layout policy, if any, moves
-        the points (``align_snapshot_points``).
+        Helix and DKV share one logical block across ranks. A snapshot
+        inside the block could restore state beyond the reusable prefix.
+        Unsharded layouts can keep an exact endpoint inside a block.
         """
-        if not self._has_cp_helix:
+        if not self._has_cp_helix and self.dkv is None:
             self._align_snapshot_points_to_attention_layout(request)
             return
         block = self._ledger_tokens_per_block
@@ -2067,10 +2061,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             floored = point - point % block
             if floored and (not aligned or floored != aligned[-1]):
                 aligned.append(floored)
-        if not self._helix_snapshot_realignment_logged and aligned != points:
-            self._helix_snapshot_realignment_logged = True
+        if not self._snapshot_realignment_logged and aligned != points:
+            self._snapshot_realignment_logged = True
             logger.info(
-                f"Moving Mamba snapshot points down to {block}-token helix "
+                f"Moving Mamba snapshot points down to {block}-token "
                 f"ledger blocks and dropping points below the first block "
                 f"(logged once; request {request.py_request_id}: "
                 f"{points} -> {aligned})."
@@ -2130,7 +2124,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         # Align down: tokens past a block boundary come from a partial-match
         # child rather than a confirmed shared prefix, and an unaligned commit
         # takes the partial-block snapshot path.
-        point = (divergence // self.tokens_per_block) * self.tokens_per_block
+        point = divergence - divergence % self._ledger_tokens_per_block
         if point == 0:
             self._skip_branch_snapshot("aligned_to_zero")
             return

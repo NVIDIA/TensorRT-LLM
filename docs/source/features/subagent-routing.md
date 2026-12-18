@@ -95,6 +95,44 @@ enabled, the scheduler selects candidates without reordering arrivals for prefet
 Use `/v1/chat/completions` for both instance and ADP-rank affinity. The
 `/v1/completions` endpoint supports instance affinity only.
 
+## Active KV placement
+
+The conversation router can estimate how many prompt tokens each worker still
+holds. Set these options directly in the router mapping for the desired role.
+
+```yaml
+context_servers:
+  router:
+    type: conversation
+    active_kv_ttl_s: 60
+    active_kv_inflight_weight: 0.5
+```
+
+`active_kv_ttl_s` sets the maximum idle time in seconds since the last placement.
+Its default of `0` disables tracking. Both options accept finite nonnegative
+numbers. Sticky sessions keep their worker, and qualifying prefix matches
+keep their priority. When the router needs a least-loaded worker, it chooses
+the lowest score. The score adds normalized resident tokens to normalized
+in-flight requests multiplied by `active_kv_inflight_weight` (default `0.5`).
+Each count is divided by its average across eligible workers, with a minimum
+divisor of one. A weight of zero uses only the resident token estimate.
+
+Each child contributes its own resident tokens even when it follows a parent.
+A shorter turn on the same worker retains the previous peak until the entry
+expires. A failed turn does not contribute to that peak.
+
+The router keeps up to `max_sessions` sessions (default `100000`). Evicting
+the least recently used session also drops the resident token estimates of
+conversations last routed through it, including children pinned to a parent.
+Setting `max_sessions` to `0` disables resident token tracking. In-flight
+requests still count toward the score when `active_kv_ttl_s` is positive.
+
+For requests without a conversation or routing ID, a standalone router uses
+the session found by prefix matching or creates an implicit session. The
+coordinator counts each anonymous request separately and keeps up to
+`max_sessions` such entries. It drops the oldest anonymous entry at capacity
+without evicting a named session.
+
 ## Request headers
 
 Send a stable, distinct `x-session-id` for each agent. On sub-agent requests, also

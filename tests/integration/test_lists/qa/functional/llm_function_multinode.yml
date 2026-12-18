@@ -19,6 +19,12 @@ tests:
       nodes: 2
       tasks_per_node: 1
       gpus_per_node: 4
+  - case: stress_test/disaggregated/test_multinode.py::test_mistral_large4_1p1d_tep4
+    launch:
+      mode: per_node
+      nodes: 2
+      tasks_per_node: 1
+      gpus_per_node: 4
   - case: stress_test/disaggregated/test_multinode.py::test_glm_53_flash_1p1d_dep4
     launch:
       mode: per_node

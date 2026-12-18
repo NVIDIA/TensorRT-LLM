@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -25,6 +26,7 @@ from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_1
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..params import csa2_indexer_logits_budget
 from .compute import CSA2ComputeCapabilities
 from .indexer import CSA2Indexer
 from .metadata import CSA2TrtllmMetadata
@@ -218,19 +220,28 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if enable_cuda_graph:
             reserve += arena_bytes(query_capacity, pages)
         if layout.index_head_dim == 128:
-            from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET
-
-            # Eager prefill holds one indexer group's FP32 logits at a time, plus
-            # the candidate source's block maxima. A group spans at most the
-            # step's query rows and the MQA logits element budget (or one row).
             columns = -(-max_positions // 256) * 256
-            elements = min(max(_INDEXER_MQA_LOGITS_ELEM_BUDGET, columns), max_num_tokens * columns)
-            reserve += 4 * (elements + -(-elements // layout.candidate_block_size))
+            rows = -(-max_num_tokens // 16) * 16
+            prefill = min(
+                max(csa2_indexer_logits_budget(model_config), 16 * columns), rows * columns
+            )
+            block = layout.candidate_block_size
+            reserve += 4 * (prefill + -(-prefill // block))
+            # Pruned caches reject generation and skip decode warmup.
+            pruned = getattr(model_config, "extra_attrs", {}).get("csa2_context_swa_layer_limit")
+            full_width_decode = pruned is None and (
+                enable_cuda_graph
+                or getattr(model_config, "modeling_v2_target", None) is not None
+                or os.environ.get("TRTLLM_DISAGG_ROLE") != "context"
+            )
+            if full_width_decode and 1 <= layout.index_heads <= 64:
+                # The private prefill pool can stay resident during paged decode.
+                decode = min(max_num_tokens, query_capacity) * columns
+                reserve += 4 * (decode + -(-decode // min(block, 32)))
             candidate = layout.candidate_source_layer_id
             if candidate is not None:
                 # The candidate source publishes, for each of up to max_num_tokens decoder rows,
                 # its candidate positions, selected blocks and sparse blocks for its consumers.
-                block = layout.candidate_block_size
                 sparse = next((b for b in (16, 8) if block % b == 0), 0)
                 positions = max(1, max_seq_len // layout.compress_ratios[candidate])
                 width = min(layout.candidate_topk_blocks, -(-positions // block)) * block

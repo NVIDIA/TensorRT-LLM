@@ -335,8 +335,8 @@ def test_dedup_never_reaches_a_kernel_without_the_option(
     op: types.ModuleType, sm_version: int, capacity: int
 ) -> None:
     common = _kernel_common(capacity, combine_dedup=True)
-    # A gen-phase bucket and the Blackwell kernel would drop the undeclared option.
-    with pytest.raises(ValueError, match="SM107 generic MegaMoE kernel only"):
+    # A gen-phase bucket and SM100 do not support the undeclared option.
+    with pytest.raises(ValueError, match="SM103 or SM107 generic MegaMoE kernel"):
         op._construct_megamoe_kernel(sm_version=sm_version, common=common, combine_format="bf16")
 
 
@@ -583,6 +583,72 @@ def test_large_prefill_preserves_measured_and_out_of_range_defaults(op: types.Mo
     assert op._default_megamoe_tactic_for_key(
         key, num_tokens=12288, combine_dedup=False
     ) == op.default_megamoe_tactic(12288)
+
+
+def test_sm103_flash_dedup_candidate_and_workspace(
+    op: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(op, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 148 // size)
+    problem = _problem(
+        hidden_size=5120,
+        intermediate_size_per_partition=2304,
+        expand_intermediate_size_per_partition=4608,
+        max_tokens_per_rank=768,
+        gate_up_clamp=10.0,
+    )
+    inputs = [SimpleNamespace(shape=(768, 5120))]
+    runner = op.Sm100MegaMoENvfp4Runner(**problem)
+    baseline, dedup = runner.get_valid_tactics(inputs, None)
+    assert baseline == runner._default_tactic(768)
+    assert not runner._build_kernel_once(baseline).implementation["sm103_flash"]
+    sweep = op.Sm100MegaMoENvfp4Runner(**problem, tactic_autotune=True)
+    assert sweep.tactic_space_key() != runner.tactic_space_key()
+    assert dedup not in sweep.get_valid_tactics(inputs, None)
+    kernel = runner._build_kernel_once(dedup)
+    assert kernel.implementation["combine_dedup"]
+    assert not kernel.implementation["sm103_flash"]
+    key = runner._tactic_lookup_key()
+    query = {k: v for k, v in problem.items() if k not in {"local_rank", "output_dtype"}}
+    props = op.query_megamoe_kernel_properties(**query)
+    assert props.supports_sm103_combine_tuning and props.shared_workspace_bytes == 1024
+    for rows in (511, 512, 1536, 1537):
+        assert bool(op._sm103_schedules((*key[:7], rows, *key[8:]))) == (512 <= rows <= 1536)
+    mid = problem | dict(world_size=32, num_experts_per_rank=13, max_tokens_per_rank=256)
+    fused = op.Sm100MegaMoENvfp4Runner(**mid, shared_intermediate_size=2304)
+    a, b = fused.get_valid_tactics(inputs, None)
+    assert fused._tactic_cache_key(a) != fused._tactic_cache_key(b)
+    assert not fused._build_kernel_once(a).implementation["sm103_flash"]
+    assert fused._build_kernel_once(b).implementation["sm103_flash"]
+    restored = (*b[:3], list(b[3]), *b[4:])
+    assert fused._build_kernel_once(restored).implementation["sm103_flash"]
+    for ep in (4, 16, 32):
+        high = (103, ep, 6, 384 // ep, *key[4:])
+        assert op._sm103_schedules(high, shared=True) is None
+        assert op._sm103_schedules(high) == (baseline, dedup)
+    for rows in (1024, 1536):
+        assert op._sm103_schedules((103, 16, 6, 27, *key[4:7], rows, *key[8:])) is None
+    with pytest.raises(ValueError, match="eligible Flash bucket"):
+        runner._build_kernel_once(b)
+    for option in (
+        dict(num_experts_per_rank=97),
+        dict(shared_intermediate_size=2304),
+        dict(adaptive_route_experts=384),
+        dict(helper_expert_count=1),
+        dict(max_tokens_per_rank=256),
+        dict(max_tokens_per_rank=2048),
+    ):
+        other = op.Sm100MegaMoENvfp4Runner(**(problem | option))
+        assert not any(op._unpack_tactic(t)[11] for t in other.get_valid_tactics(inputs, None))
+
+    for option in (dict(helper_expert_count=1), dict(in_kernel_fc2_reduce=True)):
+        with pytest.raises(ValueError, match="separate reduction and no helpers"):
+            op.Sm100MegaMoENvfp4Runner(**problem, **option)._build_kernel_once(dedup)
+
+    # A stale or externally selected tactic must also fail at construction.
+    for conflict in (dict(shared_intermediate_size=2304), dict(adaptive_route_experts=384)):
+        with pytest.raises(ValueError, match="cannot fuse shared experts or adaptive routing"):
+            op.Sm100MegaMoENvfp4Runner(**problem, **conflict)._build_kernel_once(dedup)
 
 
 # Staging and launch order
@@ -1135,11 +1201,7 @@ def test_the_enqueue_hook_runs_only_inside_its_scope_and_thread():
 
 
 def test_the_megamoe_runner_calls_the_enqueue_hook_right_before_its_kernel():
-    """The hook is the launch's last host step: ``Sm100MegaMoENvfp4Runner.forward`` calls
-    ``megamoe_reached_enqueue()`` right before ``self._launch_compiled(...)`` (whose body ends with
-    ``compiled(**runtime_kwargs)``), after the runner build and the compile on a cache miss, with
-    only the barrier-reset fence of a fresh workspace pairing (``if _fence:``, the launch's other
-    collective) between them (read from the source: the op needs a GPU)."""
+    """Calibration fences after the hook. Coordinated profiling also votes before launch."""
     import ast
     from pathlib import Path
 
@@ -1166,20 +1228,21 @@ def test_the_megamoe_runner_calls_the_enqueue_hook_right_before_its_kernel():
     def is_launch(statement: ast.stmt) -> bool:
         return ast.unparse(statement).startswith("self._launch_compiled(")
 
-    before = [
-        [ast.unparse(s).split("\n")[0] for s in block[max(i - 2, 0) : i]]
+    [(hook, fence, vote)] = [
+        block[i - 3 : i]
         for block in blocks
         for i, statement in enumerate(block)
         if is_launch(statement)
     ]
-    assert before == [["megamoe_reached_enqueue()", "if _fence:"]]
-    # The fence's barriers are its only collective, and they come after the hook.
+    assert ast.unparse(hook) == "megamoe_reached_enqueue()"
+    assert isinstance(fence, ast.If) and ast.unparse(fence.test) == "_fence"
+    assert ast.unparse(vote) == "if profile_vote:\n    profile_vote('enqueue')"
+    # Only the uncoordinated fence uses process-group barriers.
     barriers = [
         n
         for n in ast.walk(forward)
         if isinstance(n, ast.Call) and ast.unparse(n) == "_dist.barrier()"
     ]
-    fence = next(b[i - 1] for b in blocks for i, s in enumerate(b) if is_launch(s))
     assert len(barriers) == 2 and all(b in list(ast.walk(fence)) for b in barriers)
 
 
