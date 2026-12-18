@@ -429,7 +429,12 @@ class StandbyInstance:
                 return self._finish_command()
         finally:
             if self.thread.watchdog is not None:
-                self.thread.watchdog.cancel()
+                if time.monotonic() >= deadline:
+                    # Memory work can return before the expired timer runs.
+                    # Let its single callback own termination, including MPI_Abort.
+                    self.thread.watchdog.join()
+                else:
+                    self.thread.watchdog.cancel()
             self.thread.communicator = None
             self.thread.authorized = False
             self.thread.deadline = None

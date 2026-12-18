@@ -257,25 +257,40 @@ def test_watchdog_covers_managed_memory_mutation(
     assert not queue.can_enqueue_request()
 
 
-def test_late_sleep_completion_fails_closed(group: StandbyGroup, monkeypatch) -> None:
+@pytest.mark.parametrize("action", ["sleep", "wake"])
+def test_late_memory_completion_fails_closed(
+    group: StandbyGroup, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import hang_detector
     from tensorrt_llm.executor import standby
 
-    queue, _, worker, cmd = group
+    queue, owner, worker, cmd = group
     cmd("bind")
     cmd("drain")
-    sleep = worker.sleep
+    if action == "wake":
+        cmd("sleep", tags=["model"])
     clock = Mock(return_value=0.0)
     monkeypatch.setattr(standby, "time", SimpleNamespace(monotonic=clock))
+    kill = Mock()
+    monkeypatch.setattr(hang_detector, "propagate_hard_kill", kill)
+    sleep = worker.sleep
 
-    def late_sleep(tags: list[str]) -> None:
-        sleep(tags)
+    def late_mutation(tags: list[str]) -> None:
+        owner.begin_mutation()
+        # Advance the command clock ahead of the real watchdog thread.
         clock.return_value = 2.0
+        if action == "wake":
+            queue.begin_wakeup_transition(tags)
+            queue.fail_sleep_wakeup_transition()
+            raise TimeoutError("Standby wake deadline expired")
+        sleep(tags)
 
-    worker.sleep = late_sleep
-    result = cmd("sleep", tags=["model"], timeout_seconds=1)
+    setattr(worker, "wakeup" if action == "wake" else "sleep", late_mutation)
+    result = cmd(action, tags=["model"], timeout_seconds=0.05)
     assert result["phase"] == result["memory_state"].upper() == "FAILED"
-    assert "deadline expired during execution" in result["last_error"]
+    assert "deadline expired" in result["last_error"]
     assert not queue.can_enqueue_request()
+    kill.assert_called_once_with(diagnostics=False, communicator=None)
 
 
 def test_failed_rank_commit_stays_closed(group: StandbyGroup) -> None:
