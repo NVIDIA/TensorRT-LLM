@@ -259,6 +259,17 @@ def test_draft_autotune(monkeypatch: pytest.MonkeyPatch) -> None:
             return 0.5 if prefer_native else 2.0
         return 1.0
 
+    # A cache miss can also launch the native op. Check the actual lookup result.
+    choose_one: Callable[..., tuple] = tuner.choose_one
+    choices = []
+
+    def record_choice(*inputs: object, **kwargs: object) -> tuple:
+        runner, tactic = choose_one(*inputs, **kwargs)
+        if isinstance(runner, MxE4m3MxE2m1BlockScaleMoERunner) and not runner.do_finalize:
+            choices.append(tactic)
+        return runner, tactic
+
+    monkeypatch.setattr(tuner, "choose_one", record_choice)
     monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
     for prefer_native in (True, False):
         tuner.clear_cache()
@@ -270,12 +281,19 @@ def test_draft_autotune(monkeypatch: pytest.MonkeyPatch) -> None:
         run(True)
         ref = run(False, opt_in=False)
         assert not calls
+        choices.clear()
         result = run(False)
         assert calls == ([False] if prefer_native else [])
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             replay = run(False)
         assert calls == ([False, False] if prefer_native else [])
+        eager_tactic, capture_tactic = choices
+        assert eager_tactic == capture_tactic
+        if prefer_native:
+            assert eager_tactic == MxE4m3MxE2m1BlockScaleMoERunner.DRAFT_TACTIC
+        else:
+            assert isinstance(eager_tactic, list) and eager_tactic[1] >= 0
         graph.replay()
         for out in (result, replay):
             torch.testing.assert_close(out[0][out[2].long()], ref[0][ref[2].long()])
@@ -419,7 +437,13 @@ def test_draft_graph_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     fallback = Mock()
     fallback.run_moe_ext = projection("fallback")
     monkeypatch.setattr(torch.ops.trtllm, "dsv4_draft_moe_sm103", projection("native"))
-    for local, rows, captured in ((4, 8, "fallback"), (128, 7, "fallback"), (128, 8, "native")):
+    for local, rows, captured in (
+        (4, 8, "fallback"),
+        (128, 7, "fallback"),
+        (128, 8, "native"),
+        (128, 40, "native"),
+        (128, 41, "fallback"),
+    ):
         runner = MxE4m3MxE2m1BlockScaleMoERunner(
             128, 3, None, None, 640, 5120, 576, 0, local, None, 0, 0, do_finalize=False
         )
