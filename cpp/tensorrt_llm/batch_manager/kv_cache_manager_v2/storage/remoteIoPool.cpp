@@ -16,6 +16,7 @@
  */
 
 #include "kv_cache_manager_v2/storage/remoteIoPool.h"
+#include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -38,6 +39,7 @@ namespace
 using SteadyClock = std::chrono::steady_clock;
 
 thread_local BackgroundRemoteWrites* tBackgroundRemoteWrites = nullptr;
+thread_local bool tInjectCallbackError = false;
 thread_local bool tInRemoteIoHelperThread = false;
 std::atomic<bool> gForceHostWaitFallbackForTesting{false};
 
@@ -84,25 +86,20 @@ std::atomic_ref<uint64_t> flagWord(RemoteCompletionFlags const& flags, uint64_t 
     return std::atomic_ref<uint64_t>(flags.host[ticket % kNumCompletionFlags]);
 }
 
-RemoteCompletionFlags* getRemoteCompletionFlags() noexcept
+RemoteCompletionFlags& getRemoteCompletionFlags()
 {
-    static RemoteCompletionFlags* const sFlags = []() -> RemoteCompletionFlags*
+    // A throwing initializer lets the next manager retry. The ring outlives all streams and managers.
+    static auto* const sFlags = []()
     {
-        auto* flags = new RemoteCompletionFlags();
+        auto flags = std::make_unique<RemoteCompletionFlags>();
         void* raw = nullptr;
-        CUresult const allocRes = cuMemHostAlloc(
-            &raw, kNumCompletionFlags * sizeof(uint64_t), CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
-        if (allocRes != CUDA_SUCCESS)
-        {
-            TLLM_LOG_ERROR("RemoteIoPool: cuMemHostAlloc for completion flags failed (%d)", static_cast<int>(allocRes));
-            delete flags;
-            return nullptr;
-        }
+        cuCheck(cuMemHostAlloc(
+            &raw, kNumCompletionFlags * sizeof(uint64_t), CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP));
         flags->host = static_cast<uint64_t*>(raw);
         std::fill_n(flags->host, kNumCompletionFlags, uint64_t{0});
-        return flags;
+        return flags.release();
     }();
-    return sFlags;
+    return *sFlags;
 }
 
 ContextWaitInfo queryContextWaitInfo(RemoteCompletionFlags const& flags, CUcontext targetCtx) noexcept
@@ -227,11 +224,14 @@ struct FallbackHostWaitData
     uint64_t ticket;
 };
 
-void CUDA_CB fallbackHostWaitCallback(void* userData)
+void CUDA_CB fallbackHostWaitCallback(CUstream, CUresult status, void* userData) noexcept
 {
     ScopedHelperThreadGuard const helperGuard;
     std::unique_ptr<FallbackHostWaitData> data(static_cast<FallbackHostWaitData*>(userData));
-    waitForTicket(*data->flags, data->ticket);
+    if (status == CUDA_SUCCESS)
+    {
+        waitForTicket(*data->flags, data->ticket);
+    }
 }
 
 void cpuSpinPause() noexcept
@@ -257,7 +257,8 @@ struct RemoteIoTask
     std::shared_ptr<AsyncRemoteStagingHandle> stagingHandle;
     RemoteCompletionFlags* flags{nullptr};
     uint64_t ticket{0};
-    std::shared_ptr<std::atomic<bool>> succeeded;
+    CUresult cudaStatus{CUDA_SUCCESS};
+    std::shared_ptr<std::atomic<RemoteIoResult>> result;
     size_t backgroundBytes{0};
     uint64_t launchGeneration{0};
     SteadyClock::time_point enqueuedAt{};
@@ -272,6 +273,7 @@ namespace
 
 struct SubmitCallbackData
 {
+    bool injectError{false};
     // Preallocated 1-element list node spliced directly into RemoteIoPool's queue inside hostSubmitCallback.
     std::list<std::shared_ptr<RemoteIoTask>> node;
 };
@@ -330,9 +332,33 @@ bool RemoteIoPool::inBackgroundWriteScope() noexcept
     return tBackgroundRemoteWrites != nullptr;
 }
 
+void RemoteIoResult::check(RemoteMemClient const& client, char const* message) const
+{
+    cuCheck(cudaStatus);
+    if (!succeeded || client.failed())
+    {
+        client.checkUsable();
+        throw RemoteMemError(message);
+    }
+}
+
+bool RemoteIoPool::completionFlagsAvailable()
+{
+    try
+    {
+        static_cast<void>(getRemoteCompletionFlags());
+        return true;
+    }
+    catch (CuOOMError const&)
+    {
+        return false;
+    }
+}
+
 RemoteIoPool::RemoteIoPool(int numWorkers)
 {
     TLLM_CHECK_WITH_INFO(numWorkers > 0, "RemoteIoPool: numWorkers must be positive, got %d", numWorkers);
+    static_cast<void>(getRemoteCompletionFlags());
     mLoggerConfig = common::Logger::captureCurrentThreadConfig();
     mWorkers.reserve(static_cast<size_t>(numWorkers));
     try
@@ -363,16 +389,12 @@ CUresult RemoteIoPool::enqueueOnStream(RemoteMemClient& client, bool write, std:
     {
         return CUDA_SUCCESS;
     }
-    auto* const flags = getRemoteCompletionFlags();
-    if (flags == nullptr)
-    {
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
+    auto* const flags = &getRemoteCompletionFlags();
 
     // Perform every allocation and container reservation BEFORE reserving a process-global ticket or mutating active
     // counters, so std::bad_alloc can never strand a ring slot or leak accounting.
     bool const isBackground = write && (tBackgroundRemoteWrites != nullptr);
-    auto succeeded = std::make_shared<std::atomic<bool>>(false);
+    auto result = std::make_shared<std::atomic<RemoteIoResult>>(RemoteIoResult{.succeeded = false});
     auto task = std::make_shared<RemoteIoTask>();
     task->reapNode.emplace_back();
     task->unquiescedNode.emplace_back();
@@ -392,8 +414,8 @@ CUresult RemoteIoPool::enqueueOnStream(RemoteMemClient& client, bool write, std:
         waitForTicket(*flags, ticket - kNumCompletionFlags);
     }
 
-    // From this point on, no throwing operations occur except cuLaunchHostFunc returning an error code, and the
-    // rollback guard guarantees that `ticket` is always published and every counter is restored on any failure.
+    // If callback registration fails, roll back admission and publish the ticket here.
+    // After successful registration, the worker owns completion even if the stream fails.
     bool recordedBackground = false;
     bool incrementedStagingOwner = false;
     bool incrementedActiveTasks = false;
@@ -433,7 +455,7 @@ CUresult RemoteIoPool::enqueueOnStream(RemoteMemClient& client, bool write, std:
     task->stagingHandle = std::move(stagingHandle);
     task->flags = flags;
     task->ticket = ticket;
-    task->succeeded = succeeded;
+    task->result = result;
 
     if (isBackground)
     {
@@ -441,7 +463,7 @@ CUresult RemoteIoPool::enqueueOnStream(RemoteMemClient& client, bool write, std:
         task->launchGeneration = mPromoteAllGeneration.load(std::memory_order_acquire);
         mBackgroundWriteBytes.fetch_add(task->backgroundBytes, std::memory_order_relaxed);
         tBackgroundRemoteWrites->tasks.emplace_back(task);
-        tBackgroundRemoteWrites->tickets.push_back(RemoteIoTicket{ticket, succeeded});
+        tBackgroundRemoteWrites->tickets.push_back(RemoteIoTicket{ticket, result});
         recordedBackground = true;
     }
 
@@ -456,9 +478,10 @@ CUresult RemoteIoPool::enqueueOnStream(RemoteMemClient& client, bool write, std:
     }
     incrementedActiveTasks = true;
 
+    submitData->injectError = std::exchange(tInjectCallbackError, false);
     CUresult const submitRes = consumeInjectedAdmissionFailure()
         ? CUDA_ERROR_LAUNCH_FAILED
-        : cuLaunchHostFunc(stream, &RemoteIoPool::hostSubmitCallback, submitData.get());
+        : cuStreamAddCallback(stream, &RemoteIoPool::hostSubmitCallback, submitData.get(), 0);
     if (submitRes != CUDA_SUCCESS)
     {
         return submitRes;
@@ -466,7 +489,7 @@ CUresult RemoteIoPool::enqueueOnStream(RemoteMemClient& client, bool write, std:
 
     submitData.release();
     rollback.cancel();
-    outTicket = RemoteIoTicket{ticket, std::move(succeeded)};
+    outTicket = RemoteIoTicket{ticket, std::move(result)};
     return CUDA_SUCCESS;
 }
 
@@ -480,11 +503,7 @@ CUresult RemoteIoPool::waitOnStream(CUstream stream, uint64_t ticket) const
     {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    auto* const flags = getRemoteCompletionFlags();
-    if (flags == nullptr)
-    {
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
+    auto* const flags = &getRemoteCompletionFlags();
     CUresult waitRes = CUDA_ERROR_NOT_SUPPORTED;
     if (!gForceHostWaitFallbackForTesting.load(std::memory_order_relaxed))
     {
@@ -498,7 +517,7 @@ CUresult RemoteIoPool::waitOnStream(CUstream stream, uint64_t ticket) const
     if (waitRes != CUDA_SUCCESS)
     {
         auto waitData = std::make_unique<FallbackHostWaitData>(FallbackHostWaitData{flags, ticket});
-        waitRes = cuLaunchHostFunc(stream, &fallbackHostWaitCallback, waitData.get());
+        waitRes = cuStreamAddCallback(stream, &fallbackHostWaitCallback, waitData.get(), 0);
         if (waitRes != CUDA_SUCCESS)
         {
             return waitRes;
@@ -514,40 +533,34 @@ void RemoteIoPool::waitOnHost(uint64_t ticket) const noexcept
     {
         return;
     }
-    if (auto* const flags = getRemoteCompletionFlags())
-    {
-        waitForTicket(*flags, ticket);
-    }
+    waitForTicket(getRemoteCompletionFlags(), ticket);
 }
 
-bool RemoteIoPool::waitOnHostAndCheckSucceeded(RemoteIoTicket const& sub) const noexcept
+RemoteIoResult RemoteIoPool::waitForResult(RemoteIoTicket const& sub) const noexcept
 {
     if (!sub.valid())
     {
-        return true;
+        return {};
     }
     waitOnHost(sub.ticket);
-    return sub.succeeded != nullptr && sub.succeeded->load(std::memory_order_acquire);
+    return sub.result ? sub.result->load(std::memory_order_acquire) : RemoteIoResult{.succeeded = false};
 }
 
-bool RemoteIoPool::waitForWritesAndCheckSucceeded(BackgroundRemoteWrites const& writes) const noexcept
+RemoteIoResult RemoteIoPool::waitForAll(std::span<RemoteIoTicket const> tickets) const noexcept
 {
-    bool ok = true;
-    for (auto const& sub : writes.tickets)
+    RemoteIoResult result;
+    for (auto const& sub : tickets)
     {
-        if (!waitOnHostAndCheckSucceeded(sub))
-        {
-            ok = false;
-        }
+        result.merge(waitForResult(sub));
     }
-    return ok;
+    return result;
 }
 
 bool RemoteIoPool::allSucceeded(BackgroundRemoteWrites const& writes) const noexcept
 {
     for (auto const& sub : writes.tickets)
     {
-        if (sub.valid() && (sub.succeeded == nullptr || !sub.succeeded->load(std::memory_order_acquire)))
+        if (sub.valid() && (sub.result == nullptr || !sub.result->load(std::memory_order_acquire).succeeded))
         {
             return false;
         }
@@ -586,11 +599,13 @@ CUresult RemoteIoPool::launch(RemoteMemClient& client, bool write, std::vector<R
     }
 }
 
-void CUDA_CB RemoteIoPool::hostSubmitCallback(void* userData)
+void CUDA_CB RemoteIoPool::hostSubmitCallback(CUstream, CUresult status, void* userData) noexcept
 {
     ScopedHelperThreadGuard const helperGuard;
     std::unique_ptr<SubmitCallbackData> data(static_cast<SubmitCallbackData*>(userData));
-    RemoteIoPool* const pool = data->node.front()->pool;
+    auto& task = *data->node.front();
+    task.cudaStatus = data->injectError && status == CUDA_SUCCESS ? CUDA_ERROR_ILLEGAL_ADDRESS : status;
+    RemoteIoPool* const pool = task.pool;
     pool->enqueueNode(data->node);
 }
 
@@ -600,7 +615,7 @@ void RemoteIoPool::enqueueNode(std::list<std::shared_ptr<RemoteIoTask>>& node) n
         std::lock_guard<std::mutex> lock(mMutex);
         auto& task = *node.front();
         task.enqueuedAt = SteadyClock::now();
-        if (!task.write)
+        if (task.cudaStatus != CUDA_SUCCESS || !task.write)
         {
             mReads.splice(mReads.end(), node);
         }
@@ -613,8 +628,9 @@ void RemoteIoPool::enqueueNode(std::list<std::shared_ptr<RemoteIoTask>>& node) n
         {
             mWrites.splice(mWrites.end(), node);
         }
+        // A worker can finish the last task and allow pool destruction as soon as we unlock.
+        mCv.notify_one();
     }
-    mCv.notify_one();
 }
 
 void RemoteIoPool::promote(BackgroundRemoteWrites const& writes) noexcept
@@ -759,6 +775,11 @@ void RemoteIoPool::injectAdmissionFailuresForTesting(size_t count, size_t skip) 
 {
     mInjectedAdmissionSkips.store(skip, std::memory_order_release);
     mInjectedAdmissionFailures.store(count, std::memory_order_release);
+}
+
+void RemoteIoPool::injectCallbackErrorForTesting() noexcept
+{
+    tInjectCallbackError = true;
 }
 
 void RemoteIoPool::injectWaitFailuresForTesting(size_t count, size_t skip) noexcept
@@ -916,20 +937,22 @@ void RemoteIoPool::executeTask(std::shared_ptr<RemoteIoTask> const& task, bool w
     bool quiesced = true;
     bool succeeded = false;
 
+    // A failed stream cannot supply valid staging data. Skip the transport without failing the donor.
+    bool const streamReady = task->cudaStatus == CUDA_SUCCESS;
     if (task->stagingHandle && task->stagingHandle->quarantined.load(std::memory_order_acquire))
     {
         mQuarantinedSkips.fetch_add(1, std::memory_order_relaxed);
     }
-    else if (workerLoggerInitFailed)
+    else if (streamReady && workerLoggerInitFailed)
     {
         client.recordFailure(
             "KVCM2 remote level: helper thread logger initialization failed", /*logImmediately=*/false);
     }
-    else if (task->write && consumeInjectedWriteFailure())
+    else if (streamReady && task->write && consumeInjectedWriteFailure())
     {
         client.recordFailure("KVCM2 remote level: injected remote write failure for testing", /*logImmediately=*/false);
     }
-    else if (!client.failed())
+    else if (streamReady && !client.failed())
     {
         try
         {
@@ -1039,13 +1062,8 @@ void RemoteIoPool::executeTask(std::shared_ptr<RemoteIoTask> const& task, bool w
         }
     }
 
-    // Publish per-leg success BEFORE publishing the stream ticket (acquire on ticket synchronizes-with this store).
-    if (task->succeeded != nullptr)
-    {
-        task->succeeded->store(succeeded, std::memory_order_release);
-    }
-
-    // Always publish the stream ticket — even on failure or timeout — so cuStreamWaitValue64 never deadlocks.
+    // Publish the outcome before releasing stream and host waiters, including on device errors.
+    task->result->store(RemoteIoResult{task->cudaStatus, succeeded}, std::memory_order_release);
     publishTicket(*task->flags, task->ticket);
 
     if (task->backgroundBytes > 0)

@@ -33,6 +33,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -108,13 +109,30 @@ private:
     bool mEventRecorded{false};
 };
 
-//! Per-leg completion ticket and outcome returned by RemoteIoPool::enqueueOnStream().
-//! `succeeded` is published with release semantics before `ticket` is published, so callers that wait on `ticket`
-//! observe whether this specific leg succeeded independently of quiescence or other legs.
+//! Preserve the first CUDA error while waiting for all transfers in a batch.
+struct RemoteIoResult
+{
+    CUresult cudaStatus{CUDA_SUCCESS};
+    bool succeeded{true};
+
+    void merge(RemoteIoResult const& other) noexcept
+    {
+        if (cudaStatus == CUDA_SUCCESS)
+        {
+            cudaStatus = other.cudaStatus;
+        }
+        succeeded = succeeded && other.succeeded;
+    }
+
+    //! Report CUDA errors before transport failures, after the caller has released its staging guards.
+    void check(RemoteMemClient const& client, char const* message) const;
+};
+
+//! The worker publishes the per-leg result before the ticket. Background writes share the same result.
 struct RemoteIoTicket
 {
     uint64_t ticket{0};
-    std::shared_ptr<std::atomic<bool>> succeeded;
+    std::shared_ptr<std::atomic<RemoteIoResult>> result;
 
     [[nodiscard]] bool valid() const noexcept
     {
@@ -162,8 +180,8 @@ private:
 //! Per-StorageManager asynchronous worker pool for host-concluded (NIXL) remote cache transfers.
 //!
 //! Preserves CUDA stream ordering without stalling the caller thread:
-//!   1. `cuLaunchHostFunc` enqueues the transfer onto the pool only after prior stream work completes (no allocations
-//!      and no CUDA API calls in the callback).
+//!   1. `cuStreamAddCallback` queues the task with the stream status, even on a device error.
+//!      The callback does not allocate or call CUDA. The migration stream must be outside graph capture.
 //!   2. `cuStreamWaitValue64` (with host-wait fallback, resolved per CUDA context) stalls downstream GPU work on the
 //!      same stream until the worker concludes the transfer, executes an outer-shareable memory barrier on aarch64,
 //!      and publishes the ticket.
@@ -172,12 +190,14 @@ private:
 //!   4. Helper and CUDA callback threads call zero CUDA APIs (including indirect logger/destructor paths): logger
 //!      configuration is initialized without CUDA at worker startup, our own logs are deferred to the main thread, and
 //!      StagingBuffer destruction is deferred to StorageManager's main-thread reap paths.
-//!   5. Transfer failures mark `RemoteMemClient::recordFailure(..., false)` atomically, record per-leg `succeeded =
-//!      false`, and always publish the stream ticket so `cuStreamWaitValue64` can never deadlock. Unquiesced timeouts
-//!      quarantine the staging lease until StorageManager reaps or leaks it during teardown.
+//!   5. Workers publish the ticket on CUDA and transfer failures. Device errors do not fail the client.
+//!      A timed-out transfer keeps its staging lease until it quiesces or the manager abandons it.
 class RemoteIoPool
 {
 public:
+    //! Initialize the shared ticket ring. Return false on pinned memory exhaustion and retry on the next call.
+    [[nodiscard]] static bool completionFlagsAvailable();
+
     explicit RemoteIoPool(int numWorkers);
     ~RemoteIoPool();
 
@@ -200,7 +220,7 @@ public:
         return mBackgroundWriteBytes.load(std::memory_order_relaxed);
     }
 
-    //! Enqueue an asynchronous remote transfer onto the pool via cuLaunchHostFunc on \p stream, returning its
+    //! Enqueue an asynchronous remote transfer onto the pool via cuStreamAddCallback on \p stream, returning its
     //! completion ticket and per-leg success handle in \p outTicket without emitting the stream wait yet.
     //! All allocations and queue/reap node preallocations occur before reserving the process-global ticket, and any
     //! post-admission failure rolls back and publishes the ticket so ring wraparound can never stall.
@@ -215,11 +235,11 @@ public:
     //! Block the caller thread until \p ticket has been published by its worker.
     void waitOnHost(uint64_t ticket) const noexcept;
 
-    //! Block the caller thread until \p sub has been published and return whether that leg succeeded.
-    [[nodiscard]] bool waitOnHostAndCheckSucceeded(RemoteIoTicket const& sub) const noexcept;
+    //! Wait for one transfer without throwing during staging cleanup.
+    [[nodiscard]] RemoteIoResult waitForResult(RemoteIoTicket const& sub) const noexcept;
 
-    //! Block the caller thread until every leg in \p writes has been published and return whether all legs succeeded.
-    [[nodiscard]] bool waitForWritesAndCheckSucceeded(BackgroundRemoteWrites const& writes) const noexcept;
+    //! Wait for every transfer, including those after the first error.
+    [[nodiscard]] RemoteIoResult waitForAll(std::span<RemoteIoTicket const> tickets) const noexcept;
 
     //! Non-blocking check that every leg in \p writes recorded success (call after its readyEvent completed).
     [[nodiscard]] bool allSucceeded(BackgroundRemoteWrites const& writes) const noexcept;
@@ -254,7 +274,7 @@ public:
     //! Wait for all launched tasks to finish, then stop and join worker threads.
     void drainAndStop();
 
-    //! Bounded variant for poisoned destructors where a dead CUDA context may prevent stream callbacks from firing.
+    //! Bounded variant for poisoned destructors when the transport may still block.
     //! Returns true if all workers were cleanly joined; false if tasks remained stuck past \p timeout (caller must
     //! leak the pool and any memory workers may still reference).
     [[nodiscard]] bool tryDrainAndStop(std::chrono::milliseconds timeout);
@@ -266,8 +286,11 @@ public:
     void injectWriteFailuresForTesting(size_t count) noexcept;
 
     //! Test hook: force the next \p count enqueueOnStream() calls (after \p skip successful calls) to fail at
-    //! cuLaunchHostFunc after ticket admission.
+    //! cuStreamAddCallback after ticket admission.
     void injectAdmissionFailuresForTesting(size_t count, size_t skip = 0) noexcept;
+
+    //! Simulate a device fault after successful callback registration on the next submission from this thread.
+    static void injectCallbackErrorForTesting() noexcept;
 
     //! Test hook: force the next \p count waitOnStream() calls (after \p skip successful calls) to fail.
     void injectWaitFailuresForTesting(size_t count, size_t skip = 0) noexcept;
@@ -276,7 +299,7 @@ public:
     static void setForceHostWaitFallbackForTesting(bool force) noexcept;
 
 private:
-    static void CUDA_CB hostSubmitCallback(void* userData);
+    static void CUDA_CB hostSubmitCallback(CUstream stream, CUresult status, void* userData) noexcept;
     void enqueueNode(std::list<std::shared_ptr<RemoteIoTask>>& node) noexcept;
     void workerLoop();
     void executeTask(std::shared_ptr<RemoteIoTask> const& task, bool workerLoggerInitFailed) noexcept;

@@ -705,7 +705,13 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
         client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
     }
-    if (remoteIoThreads > 0)
+    if (remoteIoThreads > 0 && !RemoteIoPool::completionFlagsAvailable())
+    {
+        TLLM_LOG_WARNING(
+            "[kvCacheManagerV2] Cannot pin completion flags for remote NIXL tiers. "
+            "Using synchronous remote I/O for this manager.");
+    }
+    else if (remoteIoThreads > 0)
     {
         mRemoteIoPool = std::make_unique<RemoteIoPool>(remoteIoThreads);
         TLLM_LOG_INFO("[kvCacheManagerV2] async remote NIXL I/O pool enabled: num_io_threads=%d staging_bytes=%zu",
@@ -982,9 +988,11 @@ void StorageManager::destroy()
     }
     // A transfer that missed its deadline gets one more transfer timeout to quiesce. One that still has not may yet
     // access its staging lease, its chunks and its client's registrations: all of them are leaked rather than reused.
+    // Concurrent transfers share the same grace period, even when we check them sequentially.
+    auto const drainStart = std::chrono::steady_clock::now();
     for (auto& transfer : *mUnquiescedRemoteTransfers)
     {
-        auto const deadline = remoteDeadlineAfter(transfer.client->transferConfig().timeoutMs);
+        auto const deadline = remoteDeadlineAfter(transfer.client->transferConfig().timeoutMs, drainStart);
         while (!queryQuiescedSafe(*transfer.attempt) && std::chrono::steady_clock::now() < deadline)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2355,20 +2363,9 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
             if (requireRemoteWriteConfirm)
             {
                 finalizePendingWritesOnUnwind.cancel();
-                bool allSucceeded = true;
-                for (auto const& sub : pendingTickets)
-                {
-                    if (!mRemoteIoPool->waitOnHostAndCheckSucceeded(sub))
-                    {
-                        allSucceeded = false;
-                    }
-                }
+                auto const result = mRemoteIoPool->waitForAll(pendingTickets);
                 reapQuiescedRemoteTransfers();
-                if (!allSucceeded || client.failed())
-                {
-                    client.checkUsable();
-                    throw RemoteMemError("KVCM2 remote level: asynchronous remote write failed");
-                }
+                result.check(client, "KVCM2 remote level: asynchronous remote write failed");
             }
             else
             {
@@ -2467,16 +2464,13 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
                     offset += batchSize;
                     remaining -= batchSize;
                 }
-                bool allSucceeded = true;
+                RemoteIoResult result;
                 for (auto const& batch : wave)
                 {
-                    if (!mRemoteIoPool->waitOnHostAndCheckSucceeded(batch.ticket))
-                    {
-                        allSucceeded = false;
-                    }
+                    result.merge(mRemoteIoPool->waitForResult(batch.ticket));
                 }
                 abortWaveOnUnwind.cancel();
-                if (!allSucceeded || client.failed())
+                if (!result.succeeded || client.failed())
                 {
                     for (auto& batch : wave)
                     {
@@ -2484,8 +2478,7 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
                     }
                     wave.clear();
                     reapQuiescedRemoteTransfers();
-                    client.checkUsable();
-                    throw RemoteMemError("KVCM2 remote level: asynchronous remote read failed");
+                    result.check(client, "KVCM2 remote level: asynchronous remote read failed");
                 }
                 // Every READ leg in this wave has concluded, passed its memory barrier (dmb oshst + release/acquire),
                 // and succeeded; it is now safe to schedule GPU decodeBatch consumers against staging.
@@ -2729,20 +2722,9 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 if (requireRemoteWriteConfirm)
                 {
                     finalizePendingWritesOnUnwind.cancel();
-                    bool allSucceeded = true;
-                    for (auto const& sub : pendingTickets)
-                    {
-                        if (!mRemoteIoPool->waitOnHostAndCheckSucceeded(sub))
-                        {
-                            allSucceeded = false;
-                        }
-                    }
+                    auto const result = mRemoteIoPool->waitForAll(pendingTickets);
                     reapQuiescedRemoteTransfers();
-                    if (!allSucceeded || dstClient.failed())
-                    {
-                        dstClient.checkUsable();
-                        throw RemoteMemError("KVCM2 remote level: asynchronous remote write failed");
-                    }
+                    result.check(dstClient, "KVCM2 remote level: asynchronous remote write failed");
                 }
                 else
                 {
@@ -2843,16 +2825,13 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                         offset += batchSize;
                         remaining -= batchSize;
                     }
-                    bool allSucceeded = true;
+                    RemoteIoResult result;
                     for (auto const& batch : wave)
                     {
-                        if (!mRemoteIoPool->waitOnHostAndCheckSucceeded(batch.ticket))
-                        {
-                            allSucceeded = false;
-                        }
+                        result.merge(mRemoteIoPool->waitForResult(batch.ticket));
                     }
                     abortWaveOnUnwind.cancel();
-                    if (!allSucceeded || srcClient.failed())
+                    if (!result.succeeded || srcClient.failed())
                     {
                         for (auto& batch : wave)
                         {
@@ -2860,8 +2839,7 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                         }
                         wave.clear();
                         reapQuiescedRemoteTransfers();
-                        srcClient.checkUsable();
-                        throw RemoteMemError("KVCM2 remote level: asynchronous remote read failed");
+                        result.check(srcClient, "KVCM2 remote level: asynchronous remote read failed");
                     }
                     for (auto& batch : wave)
                     {
@@ -2915,26 +2893,21 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                     RemoteIoTicket readSub;
                     cuCheck(mRemoteIoPool->enqueueOnStream(srcClient, /*write=*/false, std::move(srcIos), pageBytes,
                         srcClient.transferConfig().timeoutMs, stream, handle, readSub));
-                    bool const readOk = mRemoteIoPool->waitOnHostAndCheckSucceeded(readSub);
-                    if (!readOk || srcClient.failed())
+                    auto const readResult = mRemoteIoPool->waitForResult(readSub);
+                    if (!readResult.succeeded || srcClient.failed())
                     {
                         guard.markNoPostTransferGpuUse();
                         reapQuiescedRemoteTransfers();
-                        srcClient.checkUsable();
-                        throw RemoteMemError("KVCM2 remote level: asynchronous remote-to-remote read failed");
+                        readResult.check(srcClient, "KVCM2 remote level: asynchronous remote-to-remote read failed");
                     }
 
                     RemoteIoTicket writeSub;
                     cuCheck(mRemoteIoPool->enqueueOnStream(dstClient, /*write=*/true, std::move(dstIos), pageBytes,
                         dstClient.transferConfig().timeoutMs, stream, handle, writeSub));
-                    bool const writeOk = mRemoteIoPool->waitOnHostAndCheckSucceeded(writeSub);
+                    auto const writeResult = mRemoteIoPool->waitForResult(writeSub);
                     guard.markNoPostTransferGpuUse();
                     reapQuiescedRemoteTransfers();
-                    if (!writeOk || dstClient.failed())
-                    {
-                        dstClient.checkUsable();
-                        throw RemoteMemError("KVCM2 remote level: asynchronous remote-to-remote write failed");
-                    }
+                    writeResult.check(dstClient, "KVCM2 remote level: asynchronous remote-to-remote write failed");
                     offset += batchSize;
                     remaining -= batchSize;
                 }
@@ -4407,12 +4380,13 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                     bool const wasPending = !(copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete());
                     auto const remoteWrites = *remoteWritesPtr;
                     mRemoteIoPool->promote(*remoteWrites);
-                    bool const ok = mRemoteIoPool->waitForWritesAndCheckSucceeded(*remoteWrites);
+                    auto const result = mRemoteIoPool->waitForAll(remoteWrites->tickets);
                     reapQuiescedRemoteTransfers();
-                    if (!ok || remoteLevelFailed(dstLevel))
+                    if (!result.succeeded || remoteLevelFailed(dstLevel))
                     {
                         eraseRetainedCopy(it->second);
                         ++mDiskCopyCounters.reclaimed;
+                        cuCheck(result.cudaStatus);
                         if (auto* const dstRemote = remoteLevel(dstLevel))
                         {
                             dstRemote->remoteRange(dstPgIdx, PoolIndex{0}).client().checkUsable();

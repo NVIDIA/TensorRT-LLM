@@ -1690,11 +1690,8 @@ class TestRemoteNixlAsyncIo(_Transport, base.TestKVCacheManagerV2):
         _introspection.wait_remote_io_idle(self.manager)
         self.manager.clear_reusable_blocks()
 
-    def test_remote_write_through_promote_pending_copy(self) -> None:
-        # Hold background remote writes with a 10 s delay so write-through copies stay in flight.
-        # Pushing their pages host -> remote takes back those retained copies and calls
-        # RemoteIoPool::promote() to move them to required writes; other work queued behind an
-        # unpromoted write waits at most the delay, matching DiskIoPool's write-through contract.
+    def test_remote_write_through_reuses_pending_copy(self) -> None:
+        # Keep copies pending during eviction and check reuse accounting and restored KV.
         self._prepare_remote(
             32 << 20,
             32 << 20,

@@ -44,6 +44,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -616,7 +617,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, MultiWorkerParallelExecution)
     releaseFlag->store(true, std::memory_order_release);
     for (auto const& t : tickets)
     {
-        EXPECT_TRUE(pool.waitOnHostAndCheckSucceeded(t));
+        EXPECT_TRUE(pool.waitForResult(t).succeeded);
     }
     pool.waitIdle();
     EXPECT_FALSE(client->failed());
@@ -724,12 +725,12 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, PriorityOrderPromoteAndBackgroundDelayCan
                   nullptr, tFastRead),
         CUDA_SUCCESS);
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
-    EXPECT_TRUE(pool.waitOnHostAndCheckSucceeded(tFastRead));
+    EXPECT_TRUE(pool.waitForResult(tFastRead).succeeded);
     EXPECT_LT(std::chrono::steady_clock::now() - tReadStart, std::chrono::seconds(2));
 
     auto const t0 = std::chrono::steady_clock::now();
     pool.promoteAllBackground();
-    EXPECT_TRUE(pool.waitOnHostAndCheckSucceeded(tDelayed));
+    EXPECT_TRUE(pool.waitForResult(tDelayed).succeeded);
     auto const elapsed = std::chrono::steady_clock::now() - t0;
     EXPECT_LT(elapsed, std::chrono::seconds(2));
 
@@ -745,7 +746,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, PriorityOrderPromoteAndBackgroundDelayCan
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     auto const tClearStart = std::chrono::steady_clock::now();
     pool.setBackgroundWriteDelayForTesting(std::chrono::nanoseconds(0));
-    EXPECT_TRUE(pool.waitOnHostAndCheckSucceeded(tClearDelay));
+    EXPECT_TRUE(pool.waitForResult(tClearDelay).succeeded);
     EXPECT_LT(std::chrono::steady_clock::now() - tClearStart, std::chrono::seconds(2));
     EXPECT_TRUE(pool.tryDrainAndStop(std::chrono::seconds(2)));
 }
@@ -779,7 +780,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailurePublishesTicketAndDoesNotDeadlockS
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
     pool.waitIdle();
 
-    EXPECT_FALSE(pool.waitOnHostAndCheckSucceeded(ticket));
+    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
     EXPECT_TRUE(client->failed());
     client->logPendingFailure();
     EXPECT_THROW(client->checkUsable(), RemoteMemError);
@@ -791,6 +792,44 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailurePublishesTicketAndDoesNotDeadlockS
     {
         h->staging.reset();
     }
+}
+
+TEST(KvCacheManagerV2RemoteIoPoolTest, BackgroundTicketsPreserveCudaFailureAcrossSuccessfulWrite)
+{
+    TempDir dir;
+    CudaStreamGuard guard;
+    std::atomic<int> submits{0};
+    auto client = makeFakeClient(dir,
+        [&](bool, std::vector<RemoteIo> const&, size_t)
+        {
+            ++submits;
+            return std::make_unique<ImmediateAttempt>();
+        });
+    RemoteIoPool pool(1);
+    BackgroundRemoteWrites writes;
+    RemoteIoTicket failed;
+    RemoteIoTicket successful;
+    {
+        BackgroundRemoteWriteScope scope(writes);
+        RemoteIoPool::injectCallbackErrorForTesting();
+        ASSERT_EQ(
+            pool.enqueueOnStream(*client, true, {RemoteIo{0U, 0U, 0U}}, 4096, 5000, guard.stream, nullptr, failed),
+            CUDA_SUCCESS);
+        ASSERT_EQ(pool.enqueueOnStream(
+                      *client, true, {RemoteIo{0U, 0U, 4096U}}, 4096, 5000, guard.stream, nullptr, successful),
+            CUDA_SUCCESS);
+    }
+    ASSERT_TRUE(pool.tryDrainAndStop(std::chrono::seconds(2)));
+    ASSERT_EQ(writes.tickets.size(), 2U);
+    auto const result = pool.waitForAll(writes.tickets);
+    EXPECT_EQ(result.cudaStatus, CUDA_ERROR_ILLEGAL_ADDRESS);
+    EXPECT_FALSE(result.succeeded);
+    EXPECT_FALSE(pool.allSucceeded(writes));
+    EXPECT_EQ(pool.waitForResult(failed).cudaStatus, CUDA_ERROR_ILLEGAL_ADDRESS);
+    EXPECT_TRUE(pool.waitForResult(successful).succeeded);
+    EXPECT_EQ(submits.load(), 1);
+    EXPECT_FALSE(client->failed());
+    EXPECT_EQ(pool.backgroundWriteBytes(), 0U);
 }
 
 TEST(KvCacheManagerV2RemoteIoPoolTest, UnquiescedTimeoutQuarantinesStagingWithoutDeadlockingStream)
@@ -825,7 +864,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, UnquiescedTimeoutQuarantinesStagingWithou
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
     pool.waitIdle();
 
-    EXPECT_FALSE(pool.waitOnHostAndCheckSucceeded(ticket));
+    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
     EXPECT_TRUE(client->failed());
     EXPECT_TRUE(observedHandle->quarantined.load(std::memory_order_acquire));
     EXPECT_TRUE(pool.takeReapableStaging().empty());
@@ -874,7 +913,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, InjectedWriteFailureMarksClientFailed)
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
     pool.waitIdle();
 
-    EXPECT_FALSE(pool.waitOnHostAndCheckSucceeded(ticket));
+    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
     EXPECT_TRUE(client->failed());
     EXPECT_EQ(submitCalls.load(std::memory_order_relaxed), 0);
 }
@@ -903,8 +942,8 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, PerLegResultTracksSuccessAndFailureIndepe
         CUDA_SUCCESS);
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
 
-    EXPECT_TRUE(pool.waitOnHostAndCheckSucceeded(tOk));
-    EXPECT_FALSE(pool.waitOnHostAndCheckSucceeded(tFail));
+    EXPECT_TRUE(pool.waitForResult(tOk).succeeded);
+    EXPECT_FALSE(pool.waitForResult(tFail).succeeded);
     EXPECT_FALSE(clientOk->failed());
     EXPECT_TRUE(clientFail->failed());
     clientFail->logPendingFailure();
@@ -955,7 +994,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, AdmissionFailureRollbackPreservesRingSlot
     }
     ASSERT_EQ(pool.waitOnStream(guard.stream, lastTicket.ticket), CUDA_SUCCESS);
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
-    EXPECT_TRUE(pool.waitOnHostAndCheckSucceeded(lastTicket));
+    EXPECT_TRUE(pool.waitForResult(lastTicket).succeeded);
     pool.waitIdle();
     EXPECT_FALSE(client->failed());
 }
@@ -1169,9 +1208,16 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, LockFreeAbandonDoesNotDeadlockWhileSubmit
 
 TEST(KvCacheManagerV2RemoteIoPoolTest, FailedAsyncRemoteReadNeverCallsColdPageCodecDecode)
 {
-    for (bool unquiescedTimeout : {false, true})
+    enum class Fault
     {
-        SCOPED_TRACE(unquiescedTimeout ? "unquiesced_timeout" : "immediate_fault");
+        kTransport,
+        kTimeout,
+        kCuda
+    };
+    for (auto const fault : {Fault::kTransport, Fault::kTimeout, Fault::kCuda})
+    {
+        SCOPED_TRACE(static_cast<int>(fault));
+        bool const unquiescedTimeout = fault == Fault::kTimeout;
         TempDir dir;
         publishFakeDonor(dir, "fake0", 16ULL << 20U, 2U);
         CudaStreamGuard guard;
@@ -1258,9 +1304,19 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailedAsyncRemoteReadNeverCallsColdPageCo
         // Fail the READ and try to restore: decode() MUST NOT be invoked before read validation succeeds.
         failNextRead.store(true, std::memory_order_release);
         auto dst = manager->createKvCache({}, span, 1);
-        EXPECT_THROW(static_cast<void>(dst->resume(guard.stream)), RemoteMemError);
+        if (fault == Fault::kCuda)
+        {
+            RemoteIoPool::injectCallbackErrorForTesting();
+            EXPECT_THROW(static_cast<void>(dst->resume(guard.stream)), CuError);
+            EXPECT_EQ(readSubmits.load(), 0);
+            EXPECT_FALSE(storage.anyRemoteLevelFailed());
+        }
+        else
+        {
+            EXPECT_THROW(static_cast<void>(dst->resume(guard.stream)), RemoteMemError);
+            EXPECT_GT(readSubmits.load(), 0);
+        }
         ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
-        EXPECT_GT(readSubmits.load(std::memory_order_relaxed), 0);
         EXPECT_EQ(spy->decodeCalls.load(std::memory_order_relaxed), 0);
         dst->close();
 
@@ -1663,6 +1719,98 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, HeldPagesSurviveFailedAsyncRemoteEviction
     }
 }
 
+KVCacheManagerConfig makeWriteThroughConfig(TempDir const& dir)
+{
+    KVCacheManagerConfig config;
+    constexpr size_t kPageBytes = 512ULL << 10U;
+    config.tokensPerBlock = 4;
+    // 8 GPU slots and 8 HOST slots of 512 KiB; 4 MiB staging with 2 workers yields batchCap = 1 MiB (2 pages/batch)
+    // and background budget = 2 MiB (4 pages), so a 4-page write-through splits cleanly into Batch 1 + Batch 2.
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{4ULL << 20U});
+    config.cacheTiers.emplace_back(HostCacheTierConfig{4ULL << 20U});
+    RemoteCacheTierConfig remoteCfg;
+    remoteCfg.quota = 16ULL << 20U;
+    remoteCfg.path = dir.path.string();
+    remoteCfg.transfer.transport = RemoteTransport::kNixl;
+    remoteCfg.numIoThreads = 2;
+    remoteCfg.writeThrough = true;
+    remoteCfg.stagingBufferBytes = 4ULL << 20U;
+    config.cacheTiers.emplace_back(remoteCfg);
+    AttentionLayerConfig layer;
+    layer.layerId = 0;
+    layer.buffers.push_back(BufferConfig{"key", static_cast<int>(kPageBytes), std::nullopt});
+    config.layers.emplace_back(std::move(layer));
+    config.enableStats = true;
+    return config;
+}
+
+TEST(KvCacheManagerV2RemoteIoPoolTest, EvictionPromotesPendingRemoteWriteOfClosedPage)
+{
+    TempDir dir;
+    publishFakeDonor(dir, "fake0", 16ULL << 20U, 2U);
+    CudaStreamGuard guard;
+    std::atomic<size_t> writtenPages{0};
+    std::promise<void> firstWrite;
+    auto submitted = firstWrite.get_future();
+    ScopedRemoteTransferBackendFactoryForTesting factory(
+        [&](RemoteTransferConfig const&, std::string const&)
+        {
+            return std::make_unique<FakeRemoteTransferBackend>(
+                [&](bool write, std::vector<RemoteIo> const& ios, size_t)
+                {
+                    if (write && writtenPages.fetch_add(ios.size()) == 0)
+                    {
+                        firstWrite.set_value();
+                    }
+                    return std::make_unique<ImmediateAttempt>();
+                });
+        });
+
+    auto manager = std::make_shared<KvCacheManager>(makeWriteThroughConfig(dir));
+    auto& storage = manager->storage();
+    auto const evict = [&](CacheLevel level)
+    {
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage.numPoolGroups(level), SlotCount{0});
+        for (PoolGroupIndex pg{0}; pg < goals.size(); ++pg)
+        {
+            goals[pg] = storage.getStatistics(level, pg).total;
+        }
+        storage.prepareFreeSlots(level, goals);
+    };
+
+    // Close a full page so the HELD pre-pass cannot promote it. A single page leaves ample staging space.
+    auto cache = manager->createKvCache({}, {}, 1);
+    ASSERT_TRUE(cache->resume(guard.stream));
+    ASSERT_TRUE(cache->resize(4));
+    std::vector<TokenIdExt> tokens;
+    for (int i = 0; i < 4; ++i)
+    {
+        tokens.emplace_back(TokenId{i});
+    }
+    cache->commit(TokenSpan{tokens.data(), 4});
+    cache->close();
+
+    storage.setBackgroundRemoteWriteDelayForTesting(std::chrono::seconds(10));
+    auto resetDelay = FuncGuard([&]() { storage.setBackgroundRemoteWriteDelayForTesting(std::chrono::seconds(0)); });
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    evict(kHotLevel);
+    auto const before = storage.diskCopyCounters();
+    ASSERT_EQ(before.writeThroughPages, 1U);
+    ASSERT_EQ(writtenPages.load(), 0U);
+
+    evict(CacheLevel{1});
+    auto const after = storage.diskCopyCounters();
+    EXPECT_EQ(after.reused, before.reused + 1);
+    EXPECT_EQ(after.reusedPending, before.reusedPending + 1);
+    // Only promotion can submit this write before the background delay expires.
+    EXPECT_EQ(submitted.wait_until(deadline), std::future_status::ready);
+    EXPECT_LT(std::chrono::steady_clock::now(), deadline);
+    resetDelay.run();
+    storage.waitRemoteIoIdle();
+    EXPECT_EQ(writtenPages.load(), 1U);
+    manager->shutdown();
+}
+
 TEST(KvCacheManagerV2RemoteIoPoolTest, WriteThroughBatch2FailureFencesUntrackedHostSourcesBeforeChurn)
 {
     TempDir dir;
@@ -1717,26 +1865,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, WriteThroughBatch2FailureFencesUntrackedH
                 });
         });
 
-    KVCacheManagerConfig config;
-    config.tokensPerBlock = 4;
-    // 8 GPU slots and 8 HOST slots of 512 KiB; 4 MiB staging with 2 workers yields batchCap = 1 MiB (2 pages/batch)
-    // and background budget = 2 MiB (4 pages), so a 4-page write-through splits cleanly into Batch 1 + Batch 2.
-    config.cacheTiers.emplace_back(GpuCacheTierConfig{4ULL << 20U});
-    config.cacheTiers.emplace_back(HostCacheTierConfig{4ULL << 20U});
-    RemoteCacheTierConfig remoteCfg;
-    remoteCfg.quota = 16ULL << 20U;
-    remoteCfg.path = dir.path.string();
-    remoteCfg.transfer.transport = RemoteTransport::kNixl;
-    remoteCfg.numIoThreads = 2;
-    remoteCfg.writeThrough = true;
-    remoteCfg.stagingBufferBytes = 4ULL << 20U;
-    config.cacheTiers.emplace_back(remoteCfg);
-    AttentionLayerConfig layer;
-    layer.layerId = 0;
-    layer.buffers.push_back(BufferConfig{"key", static_cast<int>(kPageBytes), std::nullopt});
-    config.layers.emplace_back(std::move(layer));
-    config.enableStats = true;
-
+    auto const config = makeWriteThroughConfig(dir);
     auto manager = std::make_shared<KvCacheManager>(config);
     auto& storage = manager->storage();
     auto const gpuBase = manager->getMemPoolBaseAddress(LayerId{0}, DataRole{"key"});
@@ -2450,7 +2579,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, ThrowingQuiescedQuarantinesStagingClearsS
     }
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
     // Ticket must still publish cleanly (no stream deadlock), but report failure even though poll() returned ok().
-    EXPECT_FALSE(pool.waitOnHostAndCheckSucceeded(ticket));
+    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
     pool.waitIdle();
 
     EXPECT_TRUE(client->failed());
@@ -2491,7 +2620,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, BlockingAttemptDestructorStaysInsideActiv
                   buf.size(), /*timeoutMs=*/5000, guard.stream, nullptr, &ticket),
         CUDA_SUCCESS);
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
-    EXPECT_TRUE(pool.waitOnHostAndCheckSucceeded(ticket));
+    EXPECT_TRUE(pool.waitForResult(ticket).succeeded);
 
     auto const waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!enteredDtor->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < waitDeadline)
@@ -2548,7 +2677,7 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, PrepareHelperThreadFailureFailsClosedBefo
         setupGuard.markNoPostTransferGpuUse();
     }
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
-    EXPECT_FALSE(pool.waitOnHostAndCheckSucceeded(ticket));
+    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
     pool.waitIdle();
 
     EXPECT_EQ(submitCalls.load(std::memory_order_relaxed), 0);
