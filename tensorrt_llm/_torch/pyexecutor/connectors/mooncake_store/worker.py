@@ -39,7 +39,10 @@ batch instead, and `async_load_workers` background threads per rank move its
 pages: each waits for the KV cache manager's allocation fence on its own
 thread, then fetches, and `get_finished` releases the request once its pages
 landed. A missing page is handed back or fails the executor as above. Any
-exception on a load thread is fatal at the next executor call, and stays so.
+exception on a load thread is fatal, and stays so: at the next executor call
+on a single rank or under attention DP, and under tensor parallelism at the
+next `get_finished`, which gathers every rank's status so all ranks stop
+together.
 
 Saves are asynchronous and gated on a CUDA event, since the pages are complete
 only once the forward pass that wrote them has retired and blocking the
@@ -569,6 +572,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: chosen only after the final batch, so on a disaggregated server the
     #: pages each admitted request needs to finish have to stay free.
     requires_completion_reservation = True
+    # Set in `__init__`; see there.
+    _tensor_parallel_peers = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -609,6 +614,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._attention_rank, self._attention_world_size = 0, 1
         else:
             self._attention_rank, self._attention_world_size = self._rank, self._world_size
+        # Tensor-parallel peers wait for this rank in collectives, so an error it
+        # raises outside a failure vote would leave them stuck there.
+        self._tensor_parallel_peers = not enable_attention_dp and self._world_size > 1
         self._model_key = self._config.resolve_model_key(llm_args.model)
         attn_backend = str(getattr(llm_args, "attn_backend", "") or "").upper()
         sparse_algo = getattr(getattr(llm_args, "sparse_attention_config", None), "algorithm", None)
@@ -694,8 +702,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # `take_failed_async_load_requests`.
         self._failed_async_load_requests: Set[int] = set()
         # The first exception on a load thread, or the first load this rank
-        # could not queue. Sticky: every later executor call raises it, until
-        # shutdown; see `_reraise_background_error`.
+        # could not queue. Sticky until shutdown: every later `get_finished`
+        # raises it, and so does `start_load_kv` except under tensor
+        # parallelism; see `_reraise_background_error`.
         self._load_error: Optional[BaseException] = None
         # Set by a load that failed with a result that does not rule out an
         # in-flight native write (see `_QUIESCENT_GET_FAILURES`), or that raised
@@ -1545,12 +1554,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             RuntimeError: When a page is missing on a tensor-parallel rank, a
                 zero-copy load has no allocation fence to wait on, a staged
                 synchronous load arrives on a rank whose loads all go through
-                the load threads, or a background load failed.
+                the load threads, or, under attention DP or on a single rank, a
+                background load failed.
         """
         # First, and before the empty-metadata return: under attention DP this
         # runs inside the executor's failure vote, and without it the error
-        # stops the executor loop.
-        self._reraise_background_error()
+        # stops the executor loop. Under tensor parallelism nothing votes here,
+        # so a rank that raised alone would leave its peers in their next
+        # collective; `get_finished` raises the error instead, once
+        # `KvCacheConnectorManager.get_finished` has every rank's status.
+        if not self._tensor_parallel_peers:
+            self._reraise_background_error()
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         if metadata is None or not metadata.loads:
             return
@@ -2007,7 +2021,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         Never raises: it runs outside the executor's attention-DP failure vote,
         so what cannot be queued is kept for the next `start_load_kv` or
-        `get_finished` to raise.
+        `get_finished` to raise (only `get_finished` under tensor parallelism;
+        see `start_load_kv`).
 
         Args:
             metadata: This iteration's `MooncakeStoreMetadata`.
@@ -2766,7 +2781,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         Raises:
             KvCacheConnectorShutdownIncomplete: When the host-tier chain did
-                not stop, so its buffers and the store handle stay in place.
+                not stop, so its buffers and the store handle stay in place, or
+                when `store.close()` failed, so the store keeps its
+                registrations over the staging buffers kept here. The executor
+                then keeps this worker, and with it those buffers; only
+                `__del__` at interpreter teardown retries the close.
         """
         # The chain is created with the layout, independently of the transfer state below.
         chain = getattr(self, "_chain", None)
@@ -2889,6 +2908,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if _LOCAL_WORKER is self:
             _LOCAL_WORKER = None
             _LOCAL_WORKER_READY.clear()
+        if self._store is not None:
+            # Last, after the cleanup above. The staging buffers kept above
+            # live only as long as this worker, so the executor must keep it.
+            raise KvCacheConnectorShutdownIncomplete(
+                f"mooncake-store rank {self._rank}: store.close() failed, so the store keeps "
+                "its registrations over the staging buffers, which are kept with it"
+            )
         return True
 
     def _close_staging(self) -> None:
