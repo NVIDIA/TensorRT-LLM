@@ -2340,6 +2340,8 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         result = None
         submitted = False
+        send_rejected = False
+        frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
         try:
             result = GenerationResult(
                 request,
@@ -2381,10 +2383,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                 for candidate in wire_requests:
                     candidate._prompt_tail_tokens = tail
 
+            retire_unavailable = None
             with nvtx_range_debug("request_queue.put"):
                 for candidate in wire_requests:
                     if thinking is None:
                         if self._send_request(candidate) is False:
+                            send_rejected = True
                             break
                     else:
                         with self._thinking_lock:
@@ -2392,8 +2396,24 @@ class GenerationExecutorProxy(GenerationExecutor):
                             if self.doing_shutdown:
                                 raise EngineDeadError(
                                     RuntimeError("Frontend is shutting down"))
-                            if budget is None:
-                                # Dispatch already retired the remaining candidates.
+                            if frontend_postproc is not None:
+                                available, retire_unavailable = (
+                                    frontend_postproc.claim_unavailable(
+                                        result,
+                                        self._retire_postprocessed_result))
+                                if not available:
+                                    # Postprocessing already finalized this
+                                    # request (hook termination, shutdown, or
+                                    # shard exit); cancel any still-running
+                                    # siblings and return the result.
+                                    self._abort_thinking_candidates(thinking)
+                                    submitted = True
+                                    break
+                            if (budget is None or self._results.get(
+                                    candidate.id) is not result):
+                                # Dispatch or postprocessing already retired
+                                # the remaining candidates.
+                                self._abort_thinking_candidates(thinking)
                                 submitted = True
                                 break
                             if budget.aborted:
@@ -2402,19 +2422,40 @@ class GenerationExecutorProxy(GenerationExecutor):
                                         "Thinking-budget submission was aborted"
                                     ))
                             if self._send_request(candidate) is False:
+                                send_rejected = True
                                 break
                             budget.submitted = True
+                            if frontend_postproc is not None:
+                                available, retire_unavailable = (
+                                    frontend_postproc.claim_unavailable(
+                                        result,
+                                        self._retire_postprocessed_result))
+                                if not available:
+                                    self._abort_thinking_candidates(thinking)
+                                    submitted = True
+                                    break
                 else:
                     submitted = True
+            if retire_unavailable is not None:
+                retire_unavailable(request.id, result)
         finally:
             # A failed send can leave an earlier candidate or continuation active.
             if not submitted:
+                already_finished = False
                 if thinking is not None:
                     with self._thinking_lock:
                         self._abort_thinking_candidates(thinking)
                 if result is not None:
-                    self._retire_postprocessed_result(request.id, result)
-                if hasattr(request, "_wire_generated_only"):
+                    if frontend_postproc is not None:
+                        already_finished = not frontend_postproc.discard(
+                            result, self._retire_postprocessed_result)
+                    else:
+                        self._retire_postprocessed_result(request.id, result)
+                if already_finished and send_rejected:
+                    # Postprocessing already delivered a terminal result while
+                    # this send failed; preserve it instead of raising.
+                    submitted = True
+                elif hasattr(request, "_wire_generated_only"):
                     request._wire_generated_only = prev_wire_generated_only
 
         self._handle_background_error()
@@ -2659,9 +2700,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         from ...executor.zmq_wire import control as _zmq_control
         from ...executor.zmq_wire.transport import FrameFormatError
 
-        if self._proto_control_client is not None:
+        client = self._proto_control_client
+        if client is not None:
             try:
-                response = self._proto_control_client.call(
+                response = client.call(
                     _zmq_control.ControlMethod.GET_RUNTIME_METADATA,
                     control_pb2.GetRuntimeMetadataRequest(kind=kind),
                     timeout=timeout)
@@ -2678,8 +2720,14 @@ class GenerationExecutorProxy(GenerationExecutor):
                         f"Error fetching runtime metadata via control RPC: {exc}"
                     )
                     return None
-            except (TimeoutError, zmq.ZMQError, DecodeError, ValueError,
-                    FrameFormatError, RequestError) as exc:
+            except (OSError, TimeoutError, zmq.ZMQError, DecodeError,
+                    ValueError, FrameFormatError, RequestError) as exc:
+                logger.debug(
+                    f"Error fetching runtime metadata via control RPC: {exc}")
+                return None
+            except RuntimeError as exc:
+                if str(exc) != "Control client is closed":
+                    raise
                 logger.debug(
                     f"Error fetching runtime metadata via control RPC: {exc}")
                 return None

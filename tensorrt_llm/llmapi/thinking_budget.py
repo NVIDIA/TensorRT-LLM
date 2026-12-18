@@ -147,7 +147,7 @@ def split_thinking_budget_processor(
     budget = None
     remaining = []
     for processor in items:
-        if isinstance(processor, ThinkingBudgetLogitsProcessor):
+        if type(processor) is ThinkingBudgetLogitsProcessor:
             budget = processor
         elif processor is not None:
             remaining.append(processor)

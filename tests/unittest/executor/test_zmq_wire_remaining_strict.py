@@ -16,13 +16,15 @@ from io import BytesIO
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import pytest
 import torch
 from google.protobuf.message import Message
 
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+from tensorrt_llm._torch.pyexecutor.sampler import sampler as sampler_mod
+from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -46,6 +48,7 @@ from tensorrt_llm.executor.zmq_wire.codec import (
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
     ChannelTag,
+    FrameFormatError,
     StrictProtoWireError,
     pack_raw_frame,
     unpack_raw_frame,
@@ -75,6 +78,35 @@ class _Frames:
 
     def decode(self, worker: object = None) -> list[object]:
         return worker_decode_raw_frame(self.frames[-1], self.hmac_key, worker=worker, strict=True)
+
+
+def _frames(proxy: GenerationExecutorProxy) -> _Frames:
+    assert isinstance(proxy.request_queue, _Frames)
+    return proxy.request_queue
+
+
+def _decode_generation_requests(frames: _Frames, start: int = 0) -> list[GenerationRequest]:
+    decoded = [
+        worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0]
+        for raw in frames.frames[start:]
+    ]
+    assert all(isinstance(item, GenerationRequest) for item in decoded)
+    return [item for item in decoded if isinstance(item, GenerationRequest)]
+
+
+def _decode_last_generation_request(frames: _Frames) -> GenerationRequest:
+    (item,) = frames.decode()
+    assert isinstance(item, GenerationRequest)
+    return item
+
+
+def _decode_cancels(frames: _Frames, start: int = 0) -> list[CancellingRequest]:
+    decoded = [
+        worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0]
+        for raw in frames.frames[start:]
+    ]
+    assert all(isinstance(item, CancellingRequest) for item in decoded)
+    return [item for item in decoded if isinstance(item, CancellingRequest)]
 
 
 @pytest.fixture
@@ -130,7 +162,7 @@ def proxy() -> Iterator[GenerationExecutorProxy]:
 
 
 @pytest.mark.parametrize("legacy", [False, True], ids=["whisper_defaults", "legacy_callback"])
-def test_whisper_suppression_round_trip(legacy: bool) -> None:
+def test_whisper_suppression_round_trip(legacy: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     original = _WhisperSuppressTokensLogitsProcessor(
         suppress_token_ids=[3, 5], begin_suppress_token_ids=[7]
     )
@@ -170,16 +202,153 @@ def test_whisper_suppression_round_trip(legacy: bool) -> None:
         cast(BaseWorker, SimpleNamespace()), rebuilt.sampling_params
     )
     history = [[0, 1]]
-    native_request = SimpleNamespace(py_request_id=11)
+    runner = object.__new__(DecoderRunner)
+    runner._mapping = cast(Any, SimpleNamespace(is_last_pp_rank=lambda: True))
+
+    # Exercise the real TorchSampler._sample_batched raw-logprobs snapshot and
+    # restore path on CPU without needing a GPU device.
+    orig_tensor_to = torch.Tensor.to
+
+    def _cpu_to(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if args and (
+            args[0] == "cuda" or (isinstance(args[0], torch.device) and args[0].type == "cuda")
+        ):
+            args = (torch.device("cpu"), *args[1:])
+        if kwargs.get("device") == "cuda" or (
+            isinstance(kwargs.get("device"), torch.device) and kwargs["device"].type == "cuda"
+        ):
+            kwargs = {**kwargs, "device": torch.device("cpu")}
+        return orig_tensor_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(sampler_mod, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(
+        sampler_mod,
+        "nonfinite_logit_rows",
+        lambda logits: torch.zeros(logits.size(0), dtype=torch.bool),
+    )
+    monkeypatch.setattr(torch.Tensor, "to", _cpu_to)
+
     for req_id, first_step in ((11, True), (11, False), (12, True)):
-        native_request.py_request_id = req_id
-        logits = torch.arange(10, dtype=torch.float32).unsqueeze(0)
-        DecoderRunner._apply_logits_processors(native_request, callbacks, logits, 1, history, 0)
-        # The decoder calls these callbacks before the sampler snapshots raw logits.
-        raw_logprobs = logits.log_softmax(dim=-1)
+        native_request = SimpleNamespace(
+            py_request_id=req_id,
+            py_seq_slot=0,
+            is_dummy=False,
+            py_return_log_probs=True,
+            max_beam_num_tokens=len(history[0]),
+            py_logits_post_processors=callbacks,
+            py_beam_width=1,
+            py_draft_tokens=None,
+            py_verify_len=None,
+            py_embedding_bias=None,
+            py_bad_words=rebuilt.sampling_params._get_bad_words(),
+            py_no_repeat_ngram_size=None,
+            py_min_length=0,
+            py_frequency_penalty=0.0,
+            py_presence_penalty=0.0,
+            py_repetition_penalty=1.0,
+            is_last_context_chunk=True,
+            get_tokens=lambda _beam, h=history[0]: list(h),
+            get_beam_width_by_iter=lambda **_kw: 1,
+            context_chunk_size=len(history[0]),
+            py_return_context_logits=False,
+        )
+        outputs = {"logits": torch.arange(10, dtype=torch.float32).unsqueeze(0)}
+        scheduled = SimpleNamespace(
+            context_requests=[native_request] if first_step else [],
+            generation_requests=[] if first_step else [native_request],
+            num_context_requests=1 if first_step else 0,
+            all_requests=lambda r=native_request: [r],
+        )
+        # 1. DecoderRunner executes logits post-processors in place during forward().
+        DecoderRunner._execute_logit_post_processors(runner, cast(object, scheduled), outputs)
+
+        # 2. TorchSampler._process_requests snapshots raw logits ahead of bad-word
+        #    rewrites, samples from the banned logits, and restores raw_rows_cuda
+        #    before handing logits_cuda to _log_probs._process_logprobs.
+        captured_sampling_logits: list[torch.Tensor] = []
+        captured_logprobs_logits: list[torch.Tensor] = []
+
+        def _apply_ban_list(logits: torch.Tensor, bans: list[list[int]], **_kw: object) -> None:
+            for row_idx, banned_ids in enumerate(bans):
+                for tok in banned_ids:
+                    logits[row_idx, tok] = float("-inf")
+
+        def _sample_by_strategy(logits: torch.Tensor, *_args: object, **_kw: object) -> object:
+            captured_sampling_logits.append(logits.clone())
+            return SimpleNamespace()
+
+        def _process_logprobs(_res: object, *, logits_cuda: torch.Tensor, **_kw: object) -> None:
+            captured_logprobs_logits.append(logits_cuda.clone())
+
+        sampler = object.__new__(TorchSampler)
+        sampler.max_beam_width = 1
+        sampler.max_num_sequences = 1
+        sampler._current_sample_type = sampler_mod.SampleType.FULL
+        sampler._stable_greedy_request_ids = []
+        sampler._stable_greedy_seq_slots = []
+        sampler.store = cast(Any, SimpleNamespace(beam_search_store=None))
+        sampler._slot_params = cast(Any, SimpleNamespace(need_raw_logprobs=[True]))
+        sampler._embedding_bias_cache = None
+        sampler._penalty_handler = cast(Any, SimpleNamespace(apply=lambda *_a, **_kw: None))
+        sampler._token_ban_handler = cast(
+            Any,
+            SimpleNamespace(
+                generate_ban_list=lambda reqs, *_a, **_kw: [
+                    [seq[0] for seq in r.py_bad_words] for r in reqs
+                ],
+                apply_ban_list=_apply_ban_list,
+            ),
+        )
+        sampler._log_probs = cast(
+            Any,
+            SimpleNamespace(
+                _return_log_probs=lambda _reqs: True,
+                _prepare_log_probs=lambda _reqs: None,
+                _process_logprobs=_process_logprobs,
+            ),
+        )
+        sampler._select_generated_logits = cast(  # type: ignore[method-assign]
+            Any,
+            lambda _sched, raw, **_kw: (
+                [native_request],
+                SimpleNamespace(
+                    req_offsets=torch.tensor([0], dtype=torch.int64),
+                    req_num_generated_tokens=torch.tensor([1], dtype=torch.int64),
+                    req_num_generated_tokens_output=torch.tensor([1], dtype=torch.int64),
+                    req_num_steps=torch.tensor([1], dtype=torch.int64),
+                    req_num_beams=torch.tensor([1], dtype=torch.int64),
+                ),
+                raw,
+            ),
+        )
+        sampler._compute_stale_by_one = cast(Any, lambda _reqs: [False])  # type: ignore[method-assign]
+        sampler._can_use_fast_greedy_path = cast(Any, lambda _reqs: False)  # type: ignore[method-assign]
+        sampler._copy_to_host = cast(Any, lambda tensor: tensor)  # type: ignore[method-assign]
+        sampler._sample_batched_by_strategy = cast(Any, _sample_by_strategy)  # type: ignore[method-assign]
+        sampler._unbatch_sampling_results = cast(  # type: ignore[method-assign]
+            Any, lambda _res, *, new_tokens_cuda, **_kw: new_tokens_cuda
+        )
+
+        new_tokens = torch.zeros((1, 1, 1), dtype=torch.int32)
+        TorchSampler._process_requests(
+            sampler,
+            cast(Any, scheduled),
+            outputs,
+            new_tokens,
+            [0, 1],
+        )
+        assert len(captured_sampling_logits) == 1
+        assert len(captured_logprobs_logits) == 1
+        # During sampling, both Whisper suppressions and bad_words (token 4) are banned.
+        for tok in ([3, 5, 7] if first_step else [3, 5]) + [4]:
+            assert captured_sampling_logits[0][0, tok] == float("-inf")
+        # In raw logprobs, Whisper suppressions remain -inf while bad token 4 is restored.
+        raw_logprobs = captured_logprobs_logits[0].log_softmax(dim=-1)
         expected = torch.arange(10, dtype=torch.float32).unsqueeze(0)
         expected[..., [3, 5, 7] if first_step else [3, 5]] = float("-inf")
         torch.testing.assert_close(raw_logprobs, expected.log_softmax(dim=-1))
+        for tok in [3, 5, 7] if first_step else [3, 5]:
+            assert raw_logprobs[0, tok] == float("-inf")
         assert torch.isfinite(raw_logprobs[0, 4])
 
 
@@ -217,7 +386,7 @@ def test_v13_whisper_pickle_fallback_preserves_positional_layout(
     proxy._request_sender = SimpleNamespace(send=legacy_messages.append, close=lambda **_: False)
     request = GenerationRequest([1, 2], sp).set_id(14)
     proxy._send_request(request)
-    assert not proxy.request_queue.frames
+    assert not _frames(proxy).frames
     (payload,) = legacy_messages
     rebuilt = _V13RequestUnpickler(BytesIO(payload)).load()
     assert rebuilt.id == 14
@@ -432,11 +601,20 @@ def _step(
     finish: FinishReason = FinishReason.NOT_FINISHED,
     *,
     score: float | None = None,
+    token_scores: list[float] | None = None,
     prompt_scores: list[float] | None = None,
     prompt_ids: list[int] | None = None,
 ) -> None:
     final = finish != FinishReason.NOT_FINISHED
     ids = list(prompt_ids) if prompt_ids is not None else [28, tokens[0]] if tokens else [1, 28]
+    if token_scores is not None:
+        step_log_probs: list[list[float | dict[int, Logprob]]] | None = [
+            [{t: Logprob(logprob=lp, rank=1)} for t, lp in zip(tokens, token_scores)]
+        ]
+    elif score is not None:
+        step_log_probs = [[{t: Logprob(logprob=score, rank=1)} for t in tokens]]
+    else:
+        step_log_probs = None
     response = ZmqStepResponse(
         client_id=request_id,
         request_id=request_id,
@@ -446,9 +624,7 @@ def _step(
             is_request_done=final,
             finish_reasons=[finish],
             cum_log_probs=[score] if score is not None else None,
-            log_probs=[[{t: Logprob(logprob=score, rank=1)} for t in tokens]]
-            if score is not None
-            else None,
+            log_probs=step_log_probs,
             prompt_logprobs={
                 "entries": [{t: Logprob(logprob=lp, rank=1)} for t, lp in zip(ids, prompt_scores)],
                 "ids": ids,
@@ -460,7 +636,7 @@ def _step(
     )
     message = encode_step_responses([response], frame_seq=1)
     raw = pack_raw_frame(
-        ChannelTag.SERVER_MESSAGE, 0, message.SerializeToString(), proxy.request_queue.hmac_key
+        ChannelTag.SERVER_MESSAGE, 0, message.SerializeToString(), _frames(proxy).hmac_key
     )
     proxy.result_queue.put(RawServeEngineFrame(raw))
     assert proxy.dispatch_result_task()
@@ -492,9 +668,8 @@ def test_multi_sequence_thinking_budget_continues_independently(
         ),
     )
     result = proxy.submit(request)
-    frames = proxy.request_queue
-    key = frames.hmac_key
-    first, second = [worker_decode_raw_frame(raw, key, strict=True)[0] for raw in frames.frames]
+    frames = _frames(proxy)
+    first, second = _decode_generation_requests(frames)
     assert first.id == request.id and first.id != second.id
     assert [candidate.sampling_params.seed for candidate in (first, second)] == [41, 42]
     assert all(
@@ -506,10 +681,12 @@ def test_multi_sequence_thinking_budget_continues_independently(
     assert isinstance(cancel, CancellingRequest) and cancel.id == first.id
     _step(proxy, second.id, [30, 31, 21], FinishReason.END_ID)
     _step(proxy, first.id, [], FinishReason.CANCELLED)
-    (continuation,) = frames.decode()
+    continuation = _decode_last_generation_request(frames)
     assert continuation.prompt_token_ids == [1, 28, 10, 30, 31]
     assert continuation.sampling_params.max_tokens == 2
+    assert isinstance(continuation.sampling_params.logits_processor, list)
     (callback,) = continuation.sampling_params.logits_processor
+    assert isinstance(callback, _WhisperSuppressTokensLogitsProcessor)
     assert callback.suppress_token_ids == (7,)
     assert callback.begin_suppress_token_ids == ()
     _step(proxy, continuation.id, [20], FinishReason.END_ID)
@@ -533,10 +710,8 @@ def test_thinking_budget_best_of_ranks_without_returning_internal_logprobs(
         logits_processor=ThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
     )
     result = proxy.submit(GenerationRequest([1, 28], sp))
-    frames = proxy.request_queue
-    candidates = [
-        worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames
-    ]
+    frames = _frames(proxy)
+    candidates = _decode_generation_requests(frames)
     assert all(
         candidate.sampling_params.logprobs == 0
         and candidate.sampling_params.logprobs_simple_format
@@ -545,7 +720,24 @@ def test_thinking_budget_best_of_ranks_without_returning_internal_logprobs(
     )
     assert sp.logprobs is None and not sp.logprobs_simple_format
 
-    for index, (score, tail_lp) in enumerate(((-3.0, -0.5), (-4.0, -0.625), (-1.0, -0.75))):
+    # Candidate 0 hits thinking cutoff with cumulative score -5.0 including a
+    # discarded token scored -4.0 (kept score -1.0); its continuation adds -1.0
+    # (final score -2.0), beating siblings at -3.0 and -4.0.
+    _step(
+        proxy,
+        candidates[0].id,
+        [10, 12],
+        score=-5.0,
+        token_scores=[-1.0, -4.0],
+        prompt_scores=[-0.25, -0.5],
+        prompt_ids=[28, 10],
+    )
+    (cancel,) = frames.decode()
+    assert isinstance(cancel, CancellingRequest) and cancel.id == candidates[0].id
+    _step(proxy, candidates[0].id, [], FinishReason.CANCELLED)
+    continuation = _decode_last_generation_request(frames)
+    _step(proxy, continuation.id, [25], FinishReason.END_ID, score=-1.0, token_scores=[-1.0])
+    for index, (score, tail_lp) in ((1, (-3.0, -0.625)), (2, (-4.0, -0.75))):
         _step(
             proxy,
             candidates[index].id,
@@ -556,12 +748,12 @@ def test_thinking_budget_best_of_ranks_without_returning_internal_logprobs(
             prompt_ids=[28, 20 + index],
         )
     (winner,) = result.result(timeout=2).outputs
-    assert winner.token_ids == [22]
-    assert winner.cumulative_logprob == -1.0
+    assert winner.token_ids == [10, 30, 31, 25]
+    assert winner.cumulative_logprob == -2.0
     assert winner.logprobs == []
     assert winner.prompt_logprobs == [
         {28: Logprob(logprob=-0.25, rank=1)},
-        {22: Logprob(logprob=-0.75, rank=1)},
+        {10: Logprob(logprob=-0.5, rank=1)},
     ]
 
 
@@ -588,10 +780,8 @@ def test_thinking_budget_preserves_sequence_and_per_candidate_prompt_logprobs(
             streaming=True,
         )
         result = proxy.submit(request)
-        frames = proxy.request_queue
-        first, second = [
-            worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames
-        ]
+        frames = _frames(proxy)
+        first, second = _decode_generation_requests(frames)
         assert first.sampling_params.prompt_logprobs == 0
         assert second.sampling_params.prompt_logprobs == 0
         assert first.sampling_params.prompt_logprobs_simple_format is True
@@ -631,7 +821,7 @@ def test_attached_pre_shutdown_interrupts_thinking_fanout(
             logits_processor=ThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
         ),
     )
-    frames = proxy.request_queue
+    frames = _frames(proxy)
     reached = threading.Event()
     resume = threading.Event()
     lock = threading.Lock()
@@ -692,7 +882,7 @@ def test_rejected_thinking_budget_candidate_cancels_submitted_sibling(
     with pytest.raises(RuntimeError, match="rejected submission during shutdown"):
         proxy.submit(request)
 
-    frames = proxy.request_queue
+    frames = _frames(proxy)
     first, cancel = [
         worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames
     ]
@@ -713,15 +903,10 @@ def test_abort_cancels_each_thinking_budget_candidate(proxy: GenerationExecutorP
         streaming=True,
     )
     result = proxy.submit(request)
-    frames = proxy.request_queue
-    candidates = [
-        worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames
-    ]
+    frames = _frames(proxy)
+    candidates = _decode_generation_requests(frames)
     result.abort()
-    cancels = [
-        worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames[2:]
-    ]
-    assert all(isinstance(cancel, CancellingRequest) for cancel in cancels)
+    cancels = _decode_cancels(frames, start=2)
     assert [cancel.id for cancel in cancels] == [candidate.id for candidate in candidates]
     _step(proxy, candidates[0].id, [], FinishReason.CANCELLED)
     _step(proxy, candidates[1].id, [], FinishReason.CANCELLED)
@@ -761,7 +946,7 @@ def test_unsupported_thinking_budget_combinations(
     )
     with pytest.raises(StrictProtoWireError, match=message):
         proxy.submit(GenerationRequest([1, 28], sp, **request_kwargs))
-    assert not proxy.request_queue.frames
+    assert not _frames(proxy).frames
     assert not proxy._results and not proxy._thinking_requests
 
 
@@ -813,12 +998,18 @@ def test_multiseq_prompt_logprobs_preserved_per_candidate_and_tracing_tracks_act
                 ChannelTag.SERVER_MESSAGE,
                 0,
                 message.SerializeToString(),
-                proxy.request_queue.hmac_key,
+                _frames(proxy).hmac_key,
             )
             proxy.result_queue.put(RawServeEngineFrame(raw))
             assert proxy.dispatch_result_task()
         outputs = result.result(timeout=2).outputs
-        assert [list(out.prompt_logprobs[-1].keys()) for out in outputs] == [[20], [21]]
+        tail_keys: list[list[int]] = []
+        for out in outputs:
+            assert out.prompt_logprobs is not None
+            last_entry = out.prompt_logprobs[-1]
+            assert isinstance(last_entry, dict)
+            tail_keys.append(list(last_entry.keys()))
+        assert tail_keys == [[20], [21]]
         assert traced_indices == [order[-1]]
 
 
@@ -858,3 +1049,454 @@ def test_malformed_runtime_metadata_raises_value_error_and_returns_none(
         close=lambda: None,
     )
     assert proxy.get_startup_metrics() is None
+
+
+def test_get_startup_metrics_handles_closed_proto_control_client(
+    proxy: GenerationExecutorProxy,
+) -> None:
+    def raise_closed(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("Control client is closed")
+
+    def raise_request_error(*_args: object, **_kwargs: object) -> object:
+        raise RequestError("failed precondition")
+
+    def raise_frame_format_error(*_args: object, **_kwargs: object) -> object:
+        raise FrameFormatError("bad control frame")
+
+    def raise_os_error(*_args: object, **_kwargs: object) -> object:
+        raise OSError("control transport broken")
+
+    def raise_other(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("unexpected control failure")
+
+    for err_fn in (raise_closed, raise_request_error, raise_frame_format_error, raise_os_error):
+        proxy._proto_control_client = cast(
+            control.ZmqControlClient, SimpleNamespace(call=err_fn, close=lambda: None)
+        )
+        assert proxy.get_startup_metrics() is None
+
+    proxy._proto_control_client = cast(
+        control.ZmqControlClient, SimpleNamespace(call=raise_other, close=lambda: None)
+    )
+    with pytest.raises(RuntimeError, match="unexpected control failure"):
+        proxy.get_startup_metrics()
+
+    # Verify _get_runtime_metadata captures _proto_control_client once so a
+    # concurrent close clearing the attribute between the None check and call()
+    # cannot raise AttributeError.
+    reads = 0
+    one_shot_client = SimpleNamespace(
+        call=lambda *_a, **_kw: pb.control_pb2.GetRuntimeMetadataResponse(json=b'{"ok": 1}'),
+        close=lambda: None,
+    )
+
+    class _OneShotClientProxy(GenerationExecutorProxy):
+        @property
+        def _proto_control_client(self) -> control.ZmqControlClient | None:  # type: ignore[override]
+            nonlocal reads
+            reads += 1
+            return cast(control.ZmqControlClient, one_shot_client) if reads == 1 else None
+
+        @_proto_control_client.setter
+        def _proto_control_client(self, _value: control.ZmqControlClient | None) -> None:
+            pass
+
+    racy_proxy = _OneShotClientProxy.__new__(_OneShotClientProxy)
+    racy_proxy._serve_engine_wire_mode = "strict"
+    racy_proxy.rpc_client = None
+    assert racy_proxy.get_startup_metrics() == {"ok": 1}
+    assert reads == 1
+
+
+def test_thinking_budget_subclass_rejected_in_strict_mode(
+    proxy: GenerationExecutorProxy,
+) -> None:
+    class _CustomThinkingBudget(ThinkingBudgetLogitsProcessor):
+        def __call__(
+            self,
+            req_id: int,
+            logits: torch.Tensor,
+            token_ids: list[list[int]],
+            stream_ptr: int | None,
+            client_id: int | None,
+        ) -> None:
+            logits[..., 0] = float("-inf")
+
+    custom = _CustomThinkingBudget(1, [28], [30, 31])
+    with pytest.raises(StrictProtoWireError):
+        proxy.submit(
+            GenerationRequest(
+                [1, 28],
+                SamplingParams(end_id=2, top_k=8, logits_processor=[custom]),
+            )
+        )
+    assert not _frames(proxy).frames
+    assert not proxy._results and not proxy._thinking_requests
+
+
+class _SimpleTokenizer:
+    eos_token_id = 2
+    pad_token_id = 0
+
+    def encode(self, text: str, **_kwargs: object) -> list[int]:
+        return [ord(ch) for ch in text]
+
+    def decode(self, ids: list[int], **_kwargs: object) -> str:
+        return "".join(chr(token) for token in ids)
+
+
+def _pause_after_first_candidate_send(
+    monkeypatch: pytest.MonkeyPatch,
+    proxy: GenerationExecutorProxy,
+    frames: _Frames,
+) -> tuple[threading.Event, threading.Event]:
+    reached = threading.Event()
+    resume = threading.Event()
+    lock = threading.Lock()
+
+    class _PauseAfterFirstSend:
+        def __enter__(self) -> None:
+            lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            lock.release()
+            if not reached.is_set() and len(frames.frames) == 1:
+                reached.set()
+                assert resume.wait(timeout=10)
+
+    monkeypatch.setattr(proxy, "_thinking_lock", _PauseAfterFirstSend())
+    return reached, resume
+
+
+def _track_retire(
+    monkeypatch: pytest.MonkeyPatch,
+    proxy: GenerationExecutorProxy,
+) -> threading.Event:
+    retired = threading.Event()
+    orig_retire = proxy._retire_postprocessed_result
+
+    def _wrapped(client_id: int, result: object) -> None:
+        orig_retire(client_id, cast(Any, result))
+        retired.set()
+
+    monkeypatch.setattr(proxy, "_retire_postprocessed_result", _wrapped)
+    return retired
+
+
+def _decode_all_messages(frames: _Frames) -> list[object]:
+    return [worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames]
+
+
+@pytest.mark.parametrize("rollback_stage", ["in_hook", "after_hook"])
+def test_thinking_budget_rollback_clears_postproc_pool_and_hook_state(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    rollback_stage: str,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+    from tensorrt_llm.llmapi.engine_client.postprocessor_hook import emit
+
+    hook_entered = threading.Event()
+    release_hook = threading.Event()
+    if rollback_stage == "after_hook":
+        release_hook.set()
+    ended: list[tuple[int, str]] = []
+    ended_event = threading.Event()
+
+    class _TrackingHook:
+        def __call__(self, chunk: object) -> object:
+            hook_entered.set()
+            assert release_hook.wait(timeout=5)
+            return emit(getattr(chunk, "text_diff", ""))
+
+        def on_request_end(self, request_id: int, reason: str) -> None:
+            ended.append((request_id, reason))
+            ended_event.set()
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    monkeypatch.setattr(postproc_worker, "load_post_processor_hook", lambda _: _TrackingHook())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(
+            num_postprocess_workers=1,
+            postprocess_tokenizer_dir="tokenizer",
+            post_processor_hook="tracking",
+        )
+    )
+    proxy._frontend_postproc_pool = pool
+    try:
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                n=2,
+                top_k=8,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=True,
+        )
+        frames = _frames(proxy)
+        send = proxy._send_request
+        reached, resume = _pause_after_first_candidate_send(monkeypatch, proxy, frames)
+        post_chunk_delivered = threading.Event()
+        if rollback_stage == "after_hook":
+            orig_put = pool._put_output
+
+            def _notify_put(result: object, output: object) -> None:
+                orig_put(cast(Any, result), cast(Any, output))
+                post_chunk_delivered.set()
+
+            monkeypatch.setattr(pool, "_put_output", _notify_put)
+
+        def fail_second(candidate: object) -> bool:
+            if isinstance(candidate, GenerationRequest) and candidate.id != request.id:
+                return False
+            return send(candidate)
+
+        monkeypatch.setattr(proxy, "_send_request", fail_second)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(proxy.submit, request)
+            try:
+                assert reached.wait(timeout=5)
+                _step(proxy, request.id, [65], FinishReason.NOT_FINISHED)
+                assert hook_entered.wait(timeout=5)
+                if rollback_stage == "after_hook":
+                    assert post_chunk_delivered.wait(timeout=5)
+            finally:
+                resume.set()
+            with pytest.raises(RuntimeError, match="rejected submission during shutdown"):
+                future.result(timeout=5)
+            release_hook.set()
+
+        assert ended_event.wait(timeout=5)
+        assert ended == [(request.id, "rollback")]
+        assert not pool._pending
+        assert not pool._shards[0].processor._records
+        assert not proxy._results and not proxy._thinking_requests
+        sent_messages = _decode_all_messages(frames)
+        cancels = [m for m in sent_messages if isinstance(m, CancellingRequest)]
+        assert [c.id for c in cancels] == [request.id]
+    finally:
+        release_hook.set()
+        pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "race",
+    ["before_second_check", "during_second_send_ok", "during_second_send_rejected"],
+)
+def test_thinking_budget_hook_terminate_during_fanout_preserves_filtered_result(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    race: str,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+    from tensorrt_llm.llmapi.engine_client.postprocessor_hook import terminate
+
+    hook_started = threading.Event()
+    allow_terminate = threading.Event()
+    if race == "before_second_check":
+        allow_terminate.set()
+
+    class _TerminateHook:
+        def __call__(self, _chunk: object) -> object:
+            hook_started.set()
+            assert allow_terminate.wait(timeout=5)
+            return terminate("policy_violation")
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    monkeypatch.setattr(postproc_worker, "load_post_processor_hook", lambda _: _TerminateHook())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(
+            num_postprocess_workers=1,
+            postprocess_tokenizer_dir="tokenizer",
+            post_processor_hook="terminate",
+        )
+    )
+    proxy._frontend_postproc_pool = pool
+    try:
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                n=2,
+                top_k=8,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=True,
+        )
+        frames = _frames(proxy)
+        reached, resume = _pause_after_first_candidate_send(monkeypatch, proxy, frames)
+        retired = _track_retire(monkeypatch, proxy)
+        send = proxy._send_request
+        second_candidate_id: list[int] = []
+
+        if race != "before_second_check":
+            claimed_final = threading.Event()
+            orig_abort = pool._abort_result_best_effort
+
+            def _notify_abort(res_obj: object) -> None:
+                claimed_final.set()
+                orig_abort(cast(Any, res_obj))
+
+            monkeypatch.setattr(pool, "_abort_result_best_effort", _notify_abort)
+
+            def _race_second_send(candidate: object) -> bool:
+                if isinstance(candidate, GenerationRequest) and candidate.id != request.id:
+                    second_candidate_id.append(candidate.id)
+                    # Let the shard claim terminal state AFTER claim_unavailable()
+                    # returned True and BEFORE this send finishes.
+                    allow_terminate.set()
+                    assert claimed_final.wait(timeout=5)
+                    assert pool.is_finished(proxy._results[request.id])
+                    if race == "during_second_send_rejected":
+                        return False
+                return send(candidate)
+
+            monkeypatch.setattr(proxy, "_send_request", _race_second_send)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(proxy.submit, request)
+            try:
+                assert reached.wait(timeout=5)
+                _step(proxy, request.id, [65], FinishReason.NOT_FINISHED)
+                assert hook_started.wait(timeout=5)
+                if race == "before_second_check":
+                    assert retired.wait(timeout=5)
+            finally:
+                resume.set()
+            result = future.result(timeout=5)
+
+        assert retired.wait(timeout=5)
+        output = result.result(timeout=2)
+        assert output.outputs[0].finish_reason == "stop"
+        assert output.outputs[0].stop_reason == "policy_violation"
+        sent_messages = _decode_all_messages(frames)
+        gen_requests = [m for m in sent_messages if isinstance(m, GenerationRequest)]
+        cancels = [m for m in sent_messages if isinstance(m, CancellingRequest)]
+        if race == "before_second_check":
+            assert [req.id for req in gen_requests] == [request.id]
+            assert [c.id for c in cancels] == [request.id]
+        elif race == "during_second_send_ok":
+            assert [req.id for req in gen_requests] == [request.id, second_candidate_id[0]]
+            assert set(c.id for c in cancels) == {request.id, second_candidate_id[0]}
+        else:
+            assert [req.id for req in gen_requests] == [request.id]
+            assert [c.id for c in cancels] == [request.id]
+        assert not proxy._results and not proxy._thinking_requests
+        assert not pool._pending and not pool._shards[0].processor._records
+    finally:
+        allow_terminate.set()
+        pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["in_pending", "before_first_response", "during_second_send"],
+)
+def test_thinking_budget_postproc_shard_exit_stops_unsent_candidates(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    pool = FrontendPostprocPool(PostprocWorkerConfig(num_postprocess_workers=1))
+    proxy._frontend_postproc_pool = pool
+    try:
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                n=2,
+                top_k=8,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=True,
+        )
+        frames = _frames(proxy)
+        reached, resume = _pause_after_first_candidate_send(monkeypatch, proxy, frames)
+        retired = _track_retire(monkeypatch, proxy)
+        send = proxy._send_request
+        second_candidate_id: list[int] = []
+
+        def _kill_shard_0() -> None:
+            shard = pool._shards[0]
+            shard.queue.put(None)
+            shard.thread.join(timeout=5)
+            assert shard.dead and not shard.thread.is_alive()
+
+        if scenario == "during_second_send":
+
+            def _race_second_send(candidate: object) -> bool:
+                if isinstance(candidate, GenerationRequest) and candidate.id != request.id:
+                    second_candidate_id.append(candidate.id)
+                    ok = send(candidate)
+                    # Kill shard 0 AFTER claim_unavailable() returned True and
+                    # BEFORE the second candidate's post-send availability check,
+                    # with no response ever enqueued to _pending.
+                    _kill_shard_0()
+                    return ok
+                return send(candidate)
+
+            monkeypatch.setattr(proxy, "_send_request", _race_second_send)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(proxy.submit, request)
+            try:
+                assert reached.wait(timeout=5)
+                if scenario == "in_pending":
+                    _step(proxy, request.id, [65], FinishReason.NOT_FINISHED)
+                    _kill_shard_0()
+                    assert retired.wait(timeout=5)
+                elif scenario == "before_first_response":
+                    _kill_shard_0()
+            finally:
+                resume.set()
+            result = future.result(timeout=5)
+
+        assert retired.wait(timeout=5)
+        with pytest.raises(EngineDeadError, match="shard 0 exited"):
+            result.result(timeout=2)
+        sent_messages = _decode_all_messages(frames)
+        gen_requests = [m for m in sent_messages if isinstance(m, GenerationRequest)]
+        cancels = [m for m in sent_messages if isinstance(m, CancellingRequest)]
+        if scenario == "during_second_send":
+            assert [req.id for req in gen_requests] == [request.id, second_candidate_id[0]]
+            assert {c.id for c in cancels} == {request.id, second_candidate_id[0]}
+        else:
+            assert [req.id for req in gen_requests] == [request.id]
+            assert [c.id for c in cancels] == [request.id]
+        assert not proxy._results and not proxy._thinking_requests
+        assert not pool._pending and not pool._shards[0].processor._records
+    finally:
+        pool.shutdown()
+
+
+def test_submit_engine_death_after_registration_preserves_engine_dead_error(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = FrontendPostprocPool(PostprocWorkerConfig(num_postprocess_workers=1))
+    proxy._frontend_postproc_pool = pool
+    try:
+        request = GenerationRequest([1, 2], SamplingParams(end_id=2), streaming=True)
+        orig_lock = proxy._get_admission_lock()
+
+        class _DieOnAdmissionExit:
+            def __enter__(self) -> None:
+                orig_lock.acquire()
+
+            def __exit__(self, *exc: object) -> None:
+                orig_lock.release()
+                # Simulate engine death immediately after _results registration
+                # while pool.fail() has already claimed the terminal state.
+                result_obj = proxy._results[request.id]
+                err = EngineDeadError(RuntimeError("worker crashed after registration"))
+                proxy._fatal_error = err
+                proxy._engine_dead = True
+                pool.fail(result_obj, err, proxy._retire_postprocessed_result)
+
+        monkeypatch.setattr(proxy, "_get_admission_lock", lambda: _DieOnAdmissionExit())
+        with pytest.raises(EngineDeadError, match="worker crashed after registration"):
+            proxy.submit(request)
+        assert not proxy._results
+    finally:
+        pool.shutdown()
