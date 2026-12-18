@@ -19,6 +19,7 @@
 // head dimension per K/V stage: a precompiled stage-KV kernel when one matches the selected config; otherwise the op
 // declines (NVRTC only with the test-only allow_nvrtc).
 
+#include "tensorrt_llm/common/attentionWorkspace.h"
 #include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunner.h"
 #include "tensorrt_llm/thop/thUtils.h"
@@ -182,7 +183,7 @@ bool fmha_paged_context_fp8(torch::Tensor const& q, torch::Tensor const& kv_pool
 // A single page id addresses all three. Decode and context use the shipped P32 cubins.
 void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages, torch::Tensor const& table,
     torch::Tensor const& lens, torch::Tensor const& cuQ, torch::Tensor const& cuKv, torch::Tensor& out, int64_t maxQLen,
-    double qkScale)
+    double qkScale, torch::Tensor& workspace)
 {
     TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.scalar_type() == c10::ScalarType::Float8_e4m3fn && q.is_contiguous()
             && q.numel() > 0 && q.size(0) <= INT_MAX,
@@ -222,6 +223,19 @@ void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages
     {
         p.mKernelType = tk::FmhaKernelType::Generation;
         p.mMaskType = tk::TrtllmGenAttentionMaskType::Dense;
+        // The autotuner can select a global-memory reduction even for single-token decode.
+        // Borrow the backend's graph-stable workspace, which other kernels may have dirtied.
+        using Workspace = tensorrt_llm::common::op::AttentionWorkspaceManager;
+        auto const scratch = Workspace::multiCtasKvScratchBytes(d, p.mMultiProcessorCount);
+        auto const counters = Workspace::multiCtasKvCounterBytes(p.mNumHeadsQ, p.mBatchSize, p.mMultiProcessorCount);
+        TORCH_CHECK(workspace.device() == q.device() && workspace.scalar_type() == at::kByte
+                && workspace.is_contiguous() && workspace.nbytes() >= scratch + counters
+                && reinterpret_cast<uintptr_t>(workspace.data_ptr()) % 16 == 0,
+            "Mixed KV decode requires an aligned contiguous CUDA byte workspace of at least ", scratch + counters,
+            " bytes on the query device");
+        p.multiCtasKvScratchPtr = workspace.data_ptr();
+        p.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(workspace.data_ptr<uint8_t>() + scratch);
+        TLLM_CUDA_CHECK(cudaMemsetAsync(p.multiCtasKvCounterPtr, 0, counters, p.stream));
     }
     auto& runner = runnerFor<true>(q.get_device());
     TORCH_CHECK(!runner.usesNvrtc(p), "No precompiled TRTLLM-Gen FP8-K/NVFP4-V P32 kernel for this shape");
@@ -236,7 +250,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def(
         "fmha_paged_fp8_k_nvfp4_v(Tensor q, Tensor pages, Tensor table, Tensor lens, Tensor cu_q, "
-        "Tensor cu_kv, Tensor(a!) out, int max_q_len, float qk_scale) -> ()");
+        "Tensor cu_kv, Tensor(a!) out, int max_q_len, float qk_scale, Tensor(b!) workspace) -> ()");
     m.def(
         "fmha_paged_context_fp8(Tensor q, Tensor kv_pool, Tensor block_tables, Tensor seq_lens_kv, "
         "Tensor cu_seqlens_q, Tensor cu_seqlens_kv, Tensor(a!) out, Tensor scale_bmm1, Tensor scale_out, "

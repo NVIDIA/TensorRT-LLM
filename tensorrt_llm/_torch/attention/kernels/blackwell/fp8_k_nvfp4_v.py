@@ -85,6 +85,7 @@ def append_and_attend(
     max_q_len: int,
     out: torch.Tensor,
     qk_scale: float,
+    workspace: torch.Tensor,
 ) -> None:
     """Use unit global scales and a shared table for the three page planes."""
     tokens, _, dim = q.shape
@@ -133,4 +134,5 @@ def append_and_attend(
             out,
             max_q_len,
             qk_scale,
+            workspace,
         )
