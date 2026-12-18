@@ -56,7 +56,7 @@ _IMAGE_PROBE_QUESTIONS = (
     "Where could this picture have been taken?",
 )
 # Image prompts are a few hundred tokens each. Every role uses these same
-# limits, but request arrival still determines the executor batches.
+# limits; with `--exact-token-comparison` every role also runs one prompt at a time.
 _IMAGE_MAX_SEQ_LEN = 1024
 _IMAGE_MAX_NUM_TOKENS = 4096
 _PROBES = ("text", "image")
@@ -372,6 +372,9 @@ def main() -> None:
         prompts = _probe_prompts(llm, args)
         generate_started = time.perf_counter()
         if args.exact_token_comparison:
+            # One request at a time gives every role the same batch shapes, which exact
+            # token comparison needs. One call for all prompts leaves the batches to
+            # request arrival, which can differ between roles.
             results = [
                 result
                 for prompt in prompts
