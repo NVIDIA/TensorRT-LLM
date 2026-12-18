@@ -128,7 +128,9 @@ class TokensPrompt(TypedDict):
     """Length-``len(prompt_token_ids)`` bools, True where the next ``prompt_embeds``
     row replaces the token embedding; optional when there is one row per token.
     With ``multi_modal_data`` it is required and indexes ``prompt_token_ids``
-    before placeholder expansion; it must not select a placeholder.
+    before placeholder expansion; it must not select a placeholder. Without
+    ``multi_modal_data``, a request whose ids input processing changes (for
+    example with ``truncate_prompt_tokens``) is refused; pass the final ids.
     """
 
 
