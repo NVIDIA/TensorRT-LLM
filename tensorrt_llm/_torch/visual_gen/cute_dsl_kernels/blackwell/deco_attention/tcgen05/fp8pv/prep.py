@@ -225,15 +225,17 @@ def _launch_chain(
         page_size,
         bool(page_size and qk_dtype == "nvfp4"),
     )
+    # Paged V needs more registers for row addresses and unrolled loads.
+    v_residency = 2 if page_size else V_CTAS_PER_SM
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
-        min_blocks_per_mp=V_CTAS_PER_SM,
+        min_blocks_per_mp=v_residency,
         use_pdl=pdl and eig,
         stream=stream,
     )
     ve.launch(
-        grid=(v_grid, 1, 1), block=(V_THREADS, 1, 1), min_blocks_per_mp=V_CTAS_PER_SM, stream=stream
+        grid=(v_grid, 1, 1), block=(V_THREADS, 1, 1), min_blocks_per_mp=v_residency, stream=stream
     )
     tiled_mma = sm100_utils.make_trivial_tiled_mma(
         BFloat16,
@@ -522,9 +524,9 @@ def run(
         if lens is None
         else (eig and compensated and rows_q.dim() == 2, eig and compensated and map_rows)
     )
-    # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
-    # free SM is launched on the SMs that the eigensolver launch leaves free (at least V_SMALL_PASS_MIN_SMS, at most
-    # the device's); a larger one on every SM.
+    # V_CTAS_PER_SM caps both V grids even when paged launches request two resident CTAs per SM.
+    # The scan can overlap the eigensolver. For at most V_SMALL_PASS_BYTES per free SM, size the grid
+    # for the free SMs (clamped between V_SMALL_PASS_MIN_SMS and nsm). Larger passes use all SMs.
     eig_ctas = BH * (2 if separate else 1) if eig else 0
     free = min(nsm, max(nsm - eig_ctas, V_SMALL_PASS_MIN_SMS))
     v_sms = free if eig_ctas < nsm and B * SK * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
@@ -534,7 +536,9 @@ def run(
     qgrid = min(nsm, BH * (NB + NBK))
     egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * max(NB, NBK))
     if grouped:
-        qgrid = (qgrid + BH - 1) // BH
+        # Aim for one Q/K wave, but keep at least two CTAs per (batch, KV head) row when
+        # there are fewer rows than SMs. A long prefix cannot borrow idle CTAs from shorter rows.
+        qgrid = max(2, qgrid // BH) if BH < nsm else 1
         egrid = (egrid + BH - 1) // BH
     q_sfv = buffers["q_sfv"] if qk == "nvfp4" else gmax
     k_sfv = buffers["k_sfv"] if qk == "nvfp4" else gmax

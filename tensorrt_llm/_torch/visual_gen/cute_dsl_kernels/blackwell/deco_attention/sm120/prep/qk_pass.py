@@ -62,7 +62,7 @@ from ..ptx.shared import (
 )
 from ..valid_len import valid_len
 from .basis import of_side
-from .kv import kv_rows, row_addr, tok_addr
+from .kv import kv_rows, live_key_tiles, row_addr, tok_addr
 
 QK_THREADS = 256
 # most Q heads per K/V head for which the Q'/K' pass scores the keys (register limit)
@@ -239,16 +239,19 @@ def _body_block(bo, x, side, proj, uts, stg, sst, g, t):
     return cute.arch.fmax(sc0, sc1)
 
 
-def _group_range(cta, ncta, bh, T, TK):
+def _group_range(cta, ncta, bh, T, TK, H, k_lens):
     # Group consecutive CTA maxima by (batch, head). Each CTA covers either Q or K,
     # so its run stays contiguous in the side-major provisional scale buffer.
     count = ncta // bh
     group = cta // count
     local = cta % count
-    q_ctas = cutlass.max(count - TK, cutlass.min(T, count // 2))
+    live_k = live_key_tiles(k_lens, group // H, TK)
+    # Give each operand at least one CTA, then split in proportion to live tiles.
+    total = T + live_k
+    q_ctas = cutlass.max(Int32(1), cutlass.min(count - 1, (T * count + total // 2) // total))
     on_k = local >= q_ctas
     first = Int32(cutlass.select_(on_k, bh * T + group * TK, group * T))
-    tiles = Int32(cutlass.select_(on_k, TK, T))
+    tiles = Int32(cutlass.select_(on_k, live_k, T))
     idx = Int32(cutlass.select_(on_k, local - q_ctas, local))
     units = Int32(cutlass.select_(on_k, count - q_ctas, q_ctas))
     return first + (idx * tiles) // units, first + ((idx + 1) * tiles) // units
@@ -499,7 +502,8 @@ def qk_kernel(
     gm = cute.make_rmem_tensor((6,), Float32)
     gm.fill(0.0)
     if cutlass.const_expr(grouped):
-        item_lo, item_hi = _group_range(cta, ncta, B * H, T, TK)
+        k_lens = lens.keys if cutlass.const_expr(pages is not None) else None
+        item_lo, item_hi = _group_range(cta, ncta, B * H, T, TK, H, k_lens)
     else:
         item_lo = (cta * nitems) // ncta
         item_hi = ((cta + 1) * nitems) // ncta

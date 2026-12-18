@@ -400,7 +400,7 @@ def v_kernel(
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     cta, nspare, vmax_p, v8s_p, item_lo, item_hi = v_partition(
-        cta, ncta, nitems, TK, nspare, vmax_p, v8s_p, grouped
+        cta, ncta, nitems, TK, nspare, vmax_p, v8s_p, grouped, lens_p, H
     )
     smem = SmemAllocator()
     buf = smem.allocate_array(Uint32, 64, byte_alignment=128)

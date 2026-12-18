@@ -32,6 +32,7 @@ from .api import (
     Operands,
     _basis_tensors,
     _check,
+    _copy_grouped,
     _family,
     _grouped_view,
     _read_in_place,
@@ -311,7 +312,7 @@ def prepare_paged(
     folded = scratch.get("folded", q)
     if "folded" in scratch:
         rows = _grouped_view(folded, shape)
-        rows.copy_(q.view_as(rows))
+        _copy_grouped(rows, q.view_as(rows))
     if "q_lens" in scratch:
         folded[:, seq_len * group :].zero_()
         scratch["q_lens"].fill_(seq_len * group)

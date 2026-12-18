@@ -18,6 +18,8 @@ import cutlass
 from cutlass import Int32, Int64
 
 from ...common.mem import load_invariant
+from ...constants import KEY_TILE, key_tiles
+from ..valid_len import valid_len
 
 
 def tok_addr(p, bb, row, hh, S, pitch):
@@ -52,6 +54,11 @@ def kv_rows(p, bb, row, hh, sk, pitch, offset, pages, page_size):
     return base, base8, valid, valid8
 
 
+def live_key_tiles(lens, batch, tiles):
+    """Count tiles in a visible key prefix. The storage stride per head stays at full capacity."""
+    return key_tiles(valid_len(lens, batch, tiles * KEY_TILE))
+
+
 def v_scan_partition(cta, ncta, batch, heads, tiles, grouped):
     """Assign one scan grid per (batch, head) when each group has its own V scale."""
     if grouped:
@@ -68,7 +75,7 @@ def v_scan_coords(index, tiles, heads, group):
     return tile // tiles, index % heads, tile % tiles
 
 
-def v_partition(cta, ncta, nitems, tk, nspare, vmax_p, scale_p, grouped):
+def v_partition(cta, ncta, nitems, tk, nspare, vmax_p, scale_p, grouped, lens, heads):
     """Local CTA index, scan slots, scale and tile range of one V-pass CTA."""
     start = Int32(0)
     if grouped:
@@ -79,7 +86,7 @@ def v_partition(cta, ncta, nitems, tk, nspare, vmax_p, scale_p, grouped):
         nspare = nspare // bh
         vmax_p = vmax_p + Int64(group * nspare) * 4
         scale_p = scale_p + Int64(group) * 4
-        nitems = tk
+        nitems = live_key_tiles(lens, group // heads, tk)
         start = group * tk
     lo = start + (cta * nitems) // ncta
     hi = start + ((cta + 1) * nitems) // ncta
