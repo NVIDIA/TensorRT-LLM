@@ -236,6 +236,9 @@ def create_attention(
     max_seq_len: int = 4096,
     attention_config: Optional[AttentionConfig] = None,
     attention_metadata_state: Optional[dict] = None,
+    *,
+    is_cross_attention: bool = False,
+    skip_quantization: bool = False,
     **kwargs,
 ) -> AttentionBackend:
     """
@@ -261,6 +264,8 @@ def create_attention(
         attention_metadata_state: Optional per-component VisualGen attention state.
             It keeps shape-stable attention metadata alive across layers and
             CUDA Graph captures. Required for TRTLLM and shared by FlashInfer layers.
+        is_cross_attention: The layer can attend to a different sequence, even at equal lengths.
+        skip_quantization: Build the BF16 backend for an excluded layer or step.
         **kwargs: Additional backend-specific arguments
 
     Returns:
@@ -273,11 +278,19 @@ def create_attention(
     is_vsa = sparse_algorithm == "vsa"
     is_sol = sparse_algorithm == "sol_attn"
 
-    recipe = getattr(attention_config, "quant_attention_config", None)
     backend_name = backend.upper()
-    attn_cls = get_visual_gen_attention_backend(
-        backend_name, sparse_algorithm, get_quant_algorithm(recipe)
-    )
+    recipe = getattr(attention_config, "quant_attention_config", None)
+    quant_algorithm = get_quant_algorithm(recipe)
+    is_deco = backend_name == "CUTEDSL" and quant_algorithm == "deco_attention"
+    if skip_quantization:
+        recipe = None
+        quant_algorithm = None
+        if is_deco and is_cross_attention:
+            # Dense BF16 CuTe DSL ignores key padding masks.
+            backend_name = "VANILLA"
+    elif is_deco:
+        kwargs["is_cross_attention"] = is_cross_attention
+    attn_cls = get_visual_gen_attention_backend(backend_name, sparse_algorithm, quant_algorithm)
 
     if is_vsa:
         sparse_params = kwargs.pop("sparse_params", None)

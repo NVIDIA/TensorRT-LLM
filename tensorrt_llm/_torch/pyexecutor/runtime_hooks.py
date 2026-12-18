@@ -200,17 +200,21 @@ class SparseAttentionClasses:
 
 @dataclass(frozen=True)
 class DFlashRuntimePolicy:
-    """DFlash capabilities declared by the target."""
+    """DFlash capabilities that the target declares.
+
+    Before model construction, the loader reads only class attributes.
+    Targets with an instance property use the default policy at that stage.
+    """
 
     # Whether the standalone MLA drafter stores context in KV pages for this mapping and disaggregation mode.
     uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
     # The target worker can do rejection sampling over the flattened Helix TP group.
     supports_helix_rejection_sampling: bool = False
-    # The target keeps a standalone DSpark drafter's context in its worker's buffers or in the target KV cache
-    # manager's draft layers, so the engine builds no separate draft KV cache manager for it. The model loader
-    # reads this off the routed target class before the model is built, so it takes effect only where
-    # ``runtime_hooks`` is a class attribute.
+    # The target stores the standalone DSpark context in worker buffers or draft layers.
+    # The engine skips the separate draft KV cache manager.
     standalone_dspark_owns_context: bool = False
+    # A standalone DSpark context drafter projects captures and transfers its draft pages.
+    supports_context_kv_only: bool = False
 
 
 class KvBalancedAdmissionPlanner(Protocol):
@@ -328,6 +332,10 @@ class RuntimeHooks:
     # Under multi-rank MPI attention DP, rank 0 sends each admitted request's prompt only to the rank
     # that owns it instead of broadcasting every prompt to every rank (RequestBroadcaster).
     prompts_to_owners: bool = False
+    # With TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS=1, Helix generation can replace prompt IDs with zeros.
+    # The forward pass, prepare_disagg_generation_request and any embedded drafter must ignore those IDs.
+    # A separate draft model must make the same guarantee.
+    supports_disagg_gen_skip_prompt_tokens: bool = field(default=False, kw_only=True)
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
@@ -498,6 +506,10 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
     # page counts are unchanged; admission retries are the scheduler's.
     ctx_oop_retry_gate: bool = False
+    # TLLM_V2_GEN_HOST_CPP overrides the model default at scheduler construction.
+    # MV2-EXCEPTION(modelcore): engine scheduler - native_generation_admission: the V2 scheduler
+    # admits a prefix of single-beam generation requests within its token and request budgets.
+    native_generation_admission: bool = field(default=False, kw_only=True)
     # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
     # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
     # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.
@@ -585,6 +597,12 @@ class RuntimeHooks:
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()
+
+
+def class_runtime_hooks(target: Optional[type]) -> RuntimeHooks:
+    """Return the hooks available before the loader creates a target instance."""
+    hooks = getattr(target, "runtime_hooks", None)
+    return hooks if isinstance(hooks, RuntimeHooks) else DEFAULT_RUNTIME_HOOKS
 
 
 def runtime_hooks_of(model: object) -> RuntimeHooks:
