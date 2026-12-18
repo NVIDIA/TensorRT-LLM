@@ -7,6 +7,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.inkling2.kernels.residual_mix import BLOCK_H
 from tensorrt_llm._torch.modeling_v2.models.inkling2.ops.residual.inkling2_residual_mix import (
     inkling2_residual_mix as op,
 )
@@ -23,19 +24,19 @@ HIDDEN = 4608
 EPS = 1e-6
 
 
-def _build(spec, seed):
+def _build(spec, seed, hidden=HIDDEN):
     g = torch.Generator(device="cuda").manual_seed(seed)
     t, s, q = spec["tokens"], spec["blocks"], spec["queries"]
     # Block states at different scales: the normalization, not the raw scale, sets their weight.
-    raw = torch.randn(s, t, HIDDEN, generator=g, device="cuda") * torch.logspace(
+    raw = torch.randn(s, t, hidden, generator=g, device="cuda") * torch.logspace(
         -1, 1, s, device="cuda"
     ).view(s, 1, 1)
     blocks = torch.stack([normalize_block(raw[i].to(torch.bfloat16)) for i in range(s)])
-    partial = (3.0 * torch.randn(t, HIDDEN, generator=g, device="cuda")).to(torch.bfloat16)
+    partial = (3.0 * torch.randn(t, hidden, generator=g, device="cuda")).to(torch.bfloat16)
     # Queries with norms like the checkpoint's, so the softmax is neither flat nor one-hot.
-    queries = 0.05 * torch.randn(q, HIDDEN, generator=g, device="cuda")
+    queries = 0.05 * torch.randn(q, hidden, generator=g, device="cuda")
     weights = tuple(
-        (1.0 + 0.2 * torch.randn(HIDDEN, generator=g, device="cuda")).to(torch.bfloat16)
+        (1.0 + 0.2 * torch.randn(hidden, generator=g, device="cuda")).to(torch.bfloat16)
         for _ in range(q)
     )
     return blocks, partial, queries, weights, EPS
@@ -51,6 +52,22 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     # fp32 against fp64, one bf16 rounding at the end: at most one bf16 ulp per element.
     assert_within_ulp(
         out.reshape(-1, HIDDEN), ref.reshape(-1, HIDDEN), element_ulp=1.0, rms_ulp=0.1
+    )
+
+
+@pytest.mark.parametrize(
+    "hidden", [100, 300], ids=["a_partial_chunk_alone", "a_whole_chunk_then_a_partial_one"]
+)
+def test_a_width_that_ends_in_a_partial_chunk(hidden) -> None:
+    """The kernel walks the width in chunks of `BLOCK_H` and masks the last one. The model's
+    width is a whole number of chunks, so only these widths read and write a masked chunk."""
+    assert hidden % BLOCK_H, "the width must leave a partial chunk"
+    args = _build(dict(blocks=5, queries=3, tokens=9), 5, hidden=hidden)
+    out = op(*args)
+    ref = op.reference(*args)
+    assert out.shape == (3, 9, hidden)
+    assert_within_ulp(
+        out.reshape(-1, hidden), ref.reshape(-1, hidden), element_ulp=1.0, rms_ulp=0.1
     )
 
 

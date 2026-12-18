@@ -122,10 +122,20 @@ class Inkling2SmallCore(DecoderModel):
         self._layers: Optional[list] = None
         self._allreduce: Optional[dict] = None
         self._fc2_scale: Optional[torch.Tensor] = None
+        self._final_norms: Optional[torch.Tensor] = None
 
     def post_load_weights(self) -> None:
-        """Per-layer weight views and the TP communicator, once the weights are real."""
+        """Per-layer weight views and the TP communicator, once the weights are real. A layer's
+        view also holds the norm weights of its residual mixes stacked `[Q, H]`, as the mix takes
+        them: `attn_norms` (q, k and v on a global layer) and `mlp_norms`."""
         self._layers = [_weights.layer_view(self.w, layer) for layer in range(self.dims.num_layers)]
+        for layer, lw in enumerate(self._layers):
+            if self.dims.is_global(layer):
+                lw.attn_norms = torch.stack((lw.q_norm, lw.k_norm, lw.v_norm))
+            else:
+                lw.attn_norms = lw.attn_norm.unsqueeze(0)
+            lw.mlp_norms = lw.mlp_norm.unsqueeze(0)
+        self._final_norms = self.w["final_norm"].unsqueeze(0)
         self._allreduce = allreduce_group_args(self.model_config.mapping)
         self._fc2_scale = fc2_input_scale(self.w["embed"].device)
 
@@ -341,12 +351,11 @@ class Inkling2SmallCore(DecoderModel):
         num_blocks = 0
         for layer in range(d.num_layers):
             lw = self._layers[layer]
-            norms = (lw.q_norm, lw.k_norm, lw.v_norm) if d.is_global(layer) else (lw.attn_norm,)
             if layer == 0:
-                inputs = [rmsnorm_to_bf16(partial, n, self.eps) for n in norms]
+                inputs = [rmsnorm_to_bf16(partial, n, self.eps) for n in lw.attn_norms]
             else:
                 inputs = inkling2_residual_mix(
-                    blocks[:num_blocks], partial, lw.attn_query, norms, self.eps
+                    blocks[:num_blocks], partial, lw.attn_query, lw.attn_norms, self.eps
                 )
             a = self._attention(layer, inputs, step, attn_metadata)
             if d.is_block_boundary(layer):
@@ -356,12 +365,12 @@ class Inkling2SmallCore(DecoderModel):
             else:
                 residual = partial.float() + a.float()
             x = inkling2_residual_mix(
-                blocks[:num_blocks], residual, lw.mlp_query, (lw.mlp_norm,), self.eps
+                blocks[:num_blocks], residual, lw.mlp_query, lw.mlp_norms, self.eps
             )[0]
             m = self._moe(layer, x, step, attn_metadata)
             partial = (residual + m.float()).to(torch.bfloat16)
         assert num_blocks == d.num_block_states
-        return inkling2_residual_mix(blocks, partial, w.final_query, (w.final_norm,), self.eps)[0]
+        return inkling2_residual_mix(blocks, partial, w.final_query, self._final_norms, self.eps)[0]
 
 
 @KvCacheBlockReuse.unsupported()
