@@ -508,6 +508,16 @@ def _register_fake():
         # Writes ``output`` (and ``output_scale``) in place and uses ``workspace`` as scratch.
         return None
 
+    @torch.library.register_fake(
+        "trtllm::csa2_fp4_paged_sparse_mqa_logits_sm103")
+    def _(q: torch.Tensor, scales: torch.Tensor, pages: torch.Tensor,
+          weights: torch.Tensor, schedule: torch.Tensor, blocks: int,
+          num_sms: int, enable_pdl: bool) -> torch.Tensor:
+        width = blocks * 8
+        stride = ((width + 511) // 512) * 512
+        return q.new_empty((q.shape[0], stride),
+                           dtype=torch.bfloat16)[:, :width]
+
     @torch.library.register_fake("trtllm::csa2_gather_rmsnorm_bf16_d512_sm103")
     def _(src: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor,
           eps: float) -> torch.Tensor:
