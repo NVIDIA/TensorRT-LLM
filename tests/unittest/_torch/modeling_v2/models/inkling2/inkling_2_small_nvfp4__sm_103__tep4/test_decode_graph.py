@@ -167,19 +167,18 @@ def test_padding_rows_leave_the_real_rows_alone(eager_runs):
 def test_the_comparison_sees_padding_rows_in_a_real_requests_slot(model, batch, eager_runs):
     """Negative control: padding rows staged with the first row's slot overwrite its windows."""
     prompts, tokens = batch
-    slots = model.manager._conv_slots
-    lookup = slots.lookup
+    state_slots = model.manager.state_slots
 
     def padding_takes_the_first_rows_slot(request_ids):
         request_ids = list(request_ids)
-        found = lookup(request_ids)
+        found = state_slots(request_ids)
         return [
             found[0] if request_id == CUDA_GRAPH_DUMMY_REQUEST_ID else slot
             for request_id, slot in zip(request_ids, found)
         ]
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(slots, "lookup", padding_takes_the_first_rows_slot)
+        patch.setattr(model.manager, "state_slots", padding_takes_the_first_rows_slot)
         shared = _decode_steps(model, prompts, tokens, **SCHEDULES[2])
     mean = (_first_rows(shared) - _first_rows(eager_runs[0])).abs().mean().item()
     assert mean > PADDING_MEAN_DIFFERENCE, f"mean logit difference {mean:.3f}"

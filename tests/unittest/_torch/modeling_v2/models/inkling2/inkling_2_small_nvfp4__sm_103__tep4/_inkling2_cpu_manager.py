@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """An `Inkling2KVCacheManager` on the CPU for tests of its own logic.
 
-`cpu_manager` builds one over a stubbed `KVCacheManagerV2` (no pools are allocated): the windows
-and step buffers it allocates on the current CUDA device are allocated on the CPU instead. The
-base manager's `prepare_resources` does nothing, and the manager stages its steps from pageable
-host tensors (`prefer_pinned`). `stub_pages` gives it the page indices the base manager would
-return for a step's requests.
+`cpu_manager` builds one over a stubbed `MambaHybridCacheManagerV2` (no pools are allocated),
+which records the arguments the manager passed it in `base_args` and keeps the deployment facts
+that `KVCacheManagerV2` keeps. The step buffers the manager
+allocates on the current CUDA device are allocated on the CPU instead, and the manager stages its
+steps from pageable host tensors (`prefer_pinned`). `stub_pages` gives it the page indices the base
+manager would return for a step's requests, and `give_slots` the state slots the base manager
+would have given them.
 """
 
 from __future__ import annotations
@@ -18,7 +20,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     cache,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
 
 
 def small_text_config(**overrides) -> SimpleNamespace:
@@ -56,35 +60,53 @@ def small_text_config(**overrides) -> SimpleNamespace:
 def cpu_manager(
     monkeypatch,
     *,
-    admissible: int = 8,
     max_batch_size: int = 4,
     tokens_per_block: int = 4,
     max_seq_len: int = 64,
     mapping=None,
+    num_kv_heads=None,
+    deployment: dict | None = None,
     **text_overrides,
 ) -> cache.Inkling2KVCacheManager:
-    """The manager over a stubbed base: block reuse off, `admissible` resident sequences, and a
-    `prepare_resources` that only takes the requests' convolution slots."""
+    """The manager over a stubbed base, built as the engine builds it: block reuse off, the
+    text config's layers and KV heads (or `num_kv_heads`). `deployment` holds the engine's other
+    keywords: `is_disagg`, `disable_overlap_scheduler`, `gen_preemption_headroom`."""
 
     def base_init(self, *args, **kwargs):
-        self.enable_block_reuse = False
-        self.max_admissible_sequences = admissible
+        self.base_args = (args, kwargs)
         self.tokens_per_block = tokens_per_block
         self.max_seq_len = max_seq_len
+        self.max_batch_size = kwargs["max_batch_size"]
+        self.mapping = kwargs["mapping"]
+        # `KVCacheManagerV2`'s defaults.
+        self.is_disagg = kwargs.get("is_disagg", False)
+        self._disable_overlap_scheduler = kwargs.get("disable_overlap_scheduler", False)
+        self.gen_preemption_headroom = kwargs.get("gen_preemption_headroom", 0)
+        self._request_id_to_state_index = {}
 
-    monkeypatch.setattr(KVCacheManagerV2, "__init__", base_init)
-    monkeypatch.setattr(KVCacheManagerV2, "prepare_resources", lambda self, batch: None)
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", base_init)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     for name in ("zeros", "full", "arange"):
         real = getattr(torch, name)
         monkeypatch.setattr(torch, name, lambda *a, _real=real, device=None, **kw: _real(*a, **kw))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(cache, "prefer_pinned", lambda: False)
+    text_config = small_text_config(**text_overrides)
     return cache.Inkling2KVCacheManager(
-        pretrained_config=SimpleNamespace(text_config=small_text_config(**text_overrides)),
-        mapping=mapping,
+        KvCacheConfig(enable_block_reuse=False),
+        "SELF",
+        num_layers=text_config.num_hidden_layers,
+        num_kv_heads=text_config.num_key_value_heads if num_kv_heads is None else num_kv_heads,
+        pretrained_config=SimpleNamespace(text_config=text_config),
+        mapping=mapping if mapping is not None else Mapping(world_size=1, tp_size=1, rank=0),
         max_batch_size=max_batch_size,
+        **(deployment or {}),
     )
+
+
+def give_slots(manager, slots: dict) -> None:
+    """Have the base manager hold state slot `slots[r]` for request `r`."""
+    manager._request_id_to_state_index.update(slots)
 
 
 def stub_pages(manager, sliding, full) -> None:

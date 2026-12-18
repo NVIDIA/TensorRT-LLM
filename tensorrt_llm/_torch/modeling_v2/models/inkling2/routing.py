@@ -161,8 +161,6 @@ def route(
     formats_fact = "the released expert formats (NVFP4 in layers 0-39, MXFP8 in 40-47)"
     if formats_error is not None:
         formats_fact += f" (reading them failed: {formats_error})"
-    pool_ratio = kv_cache_config.pool_ratio
-    window_kinds = len(set(cache_windows if cache_windows is not None else _SMALL_WINDOWS))
     encoder_options = _encoder_options_set(llm_args.multimodal_config)
     encoder_fact = f"no multimodal_config option of {', '.join(_ENCODER_OPTIONS_OFF)}"
     if encoder_options:
@@ -187,11 +185,17 @@ def route(
         "KV cache manager V2 (use_kv_cache_manager_v2 true or auto)": (
             kv_cache_config.use_kv_cache_manager_v2 is not False
         ),
+        # The manager binds its views of the convolution windows once, when it builds its pools.
+        "no KV cache pool rebalancing (enable_kv_pool_rebalance off)": not (
+            kv_cache_config.enable_kv_pool_rebalance
+        ),
         "no SWA scratch reuse (the page tables do not map scratch slots)": not kv_cache_config.enable_swa_scratch_reuse,
         windows_fact: released_windows,
-        # Otherwise the manager keeps the whole context on every layer instead of the windows.
-        f"a kv_cache_config.pool_ratio with one entry per attention window ({window_kinds}), if set": (
-            pool_ratio is None or len(pool_ratio) == window_kinds
+        # The convolution windows take a pool group of their own beside the attention windows'
+        # two, but the engine keeps the attention windows only for a ratio with one entry per
+        # window: no ratio fits both.
+        "no kv_cache_config.pool_ratio (the convolution windows take a pool group of their own)": (
+            kv_cache_config.pool_ratio is None
         ),
         # The context rank would hand over KV pages without the windows.
         "no disaggregated serving (the convolution windows are not transferred)": not is_disagg_enabled(

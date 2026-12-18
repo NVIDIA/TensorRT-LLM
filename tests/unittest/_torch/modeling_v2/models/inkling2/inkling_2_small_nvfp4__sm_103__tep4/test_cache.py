@@ -1,22 +1,31 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests of the Inkling 2 KV cache manager: block reuse refused, convolution slot ownership,
-the step buffers against the KV cache's retention, and the check that a window kind's layers share
-their pages."""
+"""CPU tests of the Inkling 2 KV cache manager: block reuse refused, the decoder layers' recurrent
+twins and their windows, the slots of windows the manager keeps and their share of the KV cache
+budget, the step buffers against the KV cache's retention, and the check that a window kind's
+layers share their pages."""
 
 import re
 from types import SimpleNamespace
 
 import pytest
-from _inkling2_cpu_manager import cpu_manager, stub_pages
+from _inkling2_cpu_manager import cpu_manager, give_slots, small_text_config, stub_pages
 
+from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     cache,
 )
+from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import (
+    DISABLE_ENV,
+    DISAGG_GEN_PREFETCH_REQUESTS_ENV,
+    PRIORITIZE_FIRST_TOKEN_ENV,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2,
-    _max_admissible_sequences,
+    _compute_index_mapper_capacity,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -24,128 +33,210 @@ pytestmark = pytest.mark.cpu_only
 #: The managers below slide layer 0 over 8 tokens; layer 1 is global; 4 tokens per block.
 _WINDOW = 8
 _TOKENS_PER_BLOCK = 4
-
-
-def _batch(*request_ids):
-    return SimpleNamespace(
-        all_requests=lambda: [SimpleNamespace(py_request_id=r) for r in request_ids]
-    )
+_TP4 = Mapping(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4)
 
 
 def test_block_reuse_is_refused_before_any_allocation(monkeypatch):
     def base_init(self, *args, **kwargs):
-        self.enable_block_reuse = True
-        self.gen_preemption_headroom = 0
+        raise AssertionError("the base manager was built")
 
-    monkeypatch.setattr(KVCacheManagerV2, "__init__", base_init)
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", base_init)
     # Anything past the refusal would read the config or allocate on the GPU.
     with pytest.raises(ValueError, match="enable_block_reuse"):
         cache.Inkling2KVCacheManager(
-            pretrained_config=SimpleNamespace(), mapping=None, max_batch_size=4
+            KvCacheConfig(enable_block_reuse=True),
+            "SELF",
+            num_layers=2,
+            num_kv_heads=4,
+            pretrained_config=SimpleNamespace(),
+            mapping=_TP4,
         )
 
 
 @pytest.mark.parametrize(
-    "disable_overlap_scheduler, admissible",
-    [(True, 23 + 9), (False, 2 * 23 + 9)],
-    ids=["overlap_off", "overlap_on"],
+    "num_layers, layer_mask", [(1, None), (2, [True, False])], ids=["fewer_layers", "a_layer_mask"]
 )
-def test_conv_slots_cover_every_sequence_the_manager_admits(
-    monkeypatch, disable_overlap_scheduler, admissible
+def test_the_manager_keeps_the_models_own_layers(monkeypatch, num_layers, layer_mask):
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", lambda self, *a, **kw: None)
+    with pytest.raises(ValueError, match="keeps the 2 decoder layers of the model"):
+        cache.Inkling2KVCacheManager(
+            KvCacheConfig(enable_block_reuse=False),
+            "SELF",
+            num_layers=num_layers,
+            num_kv_heads=4,
+            layer_mask=layer_mask,
+            pretrained_config=SimpleNamespace(text_config=small_text_config()),
+            mapping=_TP4,
+        )
+
+
+@pytest.mark.parametrize("num_kv_heads", [4, [4, 4]], ids=["one_count", "per_layer"])
+def test_every_decoder_layer_gets_a_recurrent_twin_after_the_decoder_layers(
+    monkeypatch, num_kv_heads
 ):
-    """Paused requests (GEN preemption headroom 9) and, under the overlap scheduler, retiring ones
-    hold their windows too: the pool is the base manager's admission count plus the spares."""
-    mapping = Mapping(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4)
+    manager = cpu_manager(monkeypatch, mapping=_TP4, num_kv_heads=num_kv_heads)
+    args, kwargs = manager.base_args
+    # The base manager takes keywords only, and derives its layers from the masks.
+    assert args == () and "num_layers" not in kwargs and "layer_mask" not in kwargs
+    params = kwargs["mamba_params"]
+    assert params.mamba_layer_mask == [False, False, True, True]
+    assert params.target_full_attention_layer_mask == [True, True, False, False]
+    assert params.num_mamba_layers == 2 and params.num_draft_layers == 0
+    # A twin keeps no attention pages.
+    assert kwargs["num_kv_heads"] == (4 if isinstance(num_kv_heads, int) else [4, 4, 0, 0])
+    # The geometry the base manager checks splits evenly over the 4 ranks.
+    assert params.num_heads % 4 == 0 and params.n_groups % 4 == 0
+
+
+def test_a_twin_keeps_a_window_of_each_stream_for_this_ranks_channels(monkeypatch):
+    manager = cpu_manager(monkeypatch, mapping=_TP4)
+    # 4 KV heads of 16 split over 4 ranks; the attention and MoE outputs are 64 wide on every one.
+    widths = {"k": 16, "v": 16, "attn": 64, "mlp": 64}
+    buffers = manager._get_recurrent_buffer_configs(3)
+    assert [buffer.role for buffer in buffers] == [cache.CONV_ROLES[name] for name in widths]
+    assert [buffer.size for buffer in buffers] == [3 * w * 2 for w in widths.values()]
+    assert manager._state_anchor_role == cache.CONV_ROLES["k"]
+    dims = InklingDims.from_config(small_text_config())
+    assert cache.window_bytes_per_slot(dims, 4) == 2 * sum(b.size for b in buffers)
+
+
+#: Deployments of 23 requests a step: the engine's keywords, the mapping, and the requests that
+#: hold a KV cache at once, as batches of `max_batch_size` and requests beyond them.
+_RESIDENTS = [
+    pytest.param(dict(disable_overlap_scheduler=True), _TP4, 1, 0, id="overlap_off"),
+    # A request that retires keeps its cache while the request that replaces it starts.
+    pytest.param(dict(disable_overlap_scheduler=False), _TP4, 2, 0, id="overlap_on"),
+    pytest.param({}, _TP4, 2, 0, id="no_keywords_is_overlap_on"),
+    pytest.param(
+        dict(disable_overlap_scheduler=True, gen_preemption_headroom=9),
+        _TP4,
+        1,
+        9,
+        id="overlap_off_gen_preemption_headroom",
+    ),
+    pytest.param(
+        dict(disable_overlap_scheduler=False, gen_preemption_headroom=9),
+        _TP4,
+        2,
+        9,
+        id="overlap_on_gen_preemption_headroom",
+    ),
+    pytest.param(dict(disable_overlap_scheduler=True, is_disagg=True), _TP4, 2, 0, id="disagg"),
+    pytest.param(
+        dict(disable_overlap_scheduler=True),
+        Mapping(world_size=1, tp_size=1, rank=0),
+        1,
+        0,
+        id="tp1_overlap_off",
+    ),
+]
+
+
+@pytest.fixture
+def no_prefetch(monkeypatch):
+    """A generation server prefetches no request, whatever a model loaded earlier asked for."""
+    monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "0")
+
+
+@pytest.mark.parametrize("deployment, mapping, batches, beyond", _RESIDENTS)
+def test_the_manager_keeps_a_slot_for_every_sequence_the_index_pool_admits(
+    monkeypatch, no_prefetch, deployment, mapping, batches, beyond
+):
+    """The base manager sizes the slot pool, its floor and its quota from
+    `_max_resident_sequences`. The count is the one `KVCacheManagerV2` sizes its index pool from."""
+    manager = cpu_manager(monkeypatch, max_batch_size=23, mapping=mapping, deployment=deployment)
+    assert manager._max_resident_sequences() == batches * 23 + beyond
+    admitted, _ = _compute_index_mapper_capacity(
+        23,
+        mapping,
+        is_disagg=manager.is_disagg,
+        disable_overlap_scheduler=manager._disable_overlap_scheduler,
+        num_reserved_index_slots=0,
+        has_guard_page=False,
+        gen_preemption_headroom=manager.gen_preemption_headroom,
+    )
+    assert manager._max_resident_sequences() == admitted
+    # The base manager lowers `max_batch_size` while it searches for the largest one a quota holds.
+    manager.max_batch_size = 5
+    assert manager._max_resident_sequences() == batches * 5 + beyond
+
+
+def test_a_generation_server_keeps_slots_for_the_requests_it_prefetches(monkeypatch):
+    monkeypatch.delenv(DISABLE_ENV, raising=False)
+    monkeypatch.delenv(PRIORITIZE_FIRST_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "3")
     manager = cpu_manager(
         monkeypatch,
-        admissible=_max_admissible_sequences(
-            23,
-            mapping,
-            is_disagg=False,
-            disable_overlap_scheduler=disable_overlap_scheduler,
-            gen_preemption_headroom=9,
-        ),
         max_batch_size=23,
-        mapping=mapping,
+        mapping=_TP4,
+        deployment=dict(is_disagg=True, disable_overlap_scheduler=True),
     )
-    slots_total = admissible + cache.SPARE_SLOTS
-    assert manager.num_conv_slots == slots_total
-    assert all(t.shape[0] == slots_total for t in manager.conv_state(1).values())
-
-    resident = [f"request-{i}" for i in range(admissible)]
-    manager.prepare_resources(_batch(*resident))
-    slots = manager._conv_slots.lookup(resident)
-    assert len(set(slots)) == admissible
-    # The earliest owners keep their slots while the rest are resident.
-    manager.prepare_resources(_batch(*resident[:3]))
-    assert manager._conv_slots.lookup(resident[:3]) == slots[:3]
-    # The spare slots (CUDA-graph padding, warmup) are still there.
-    spares = [f"spare-{i}" for i in range(cache.SPARE_SLOTS)]
-    manager.prepare_resources(_batch(*spares))
-    assert len(set(manager._conv_slots.lookup(spares))) == cache.SPARE_SLOTS
-    with pytest.raises(RuntimeError, match=f"all {slots_total} short-convolution slots are in use"):
-        manager.prepare_resources(_batch("one-too-many"))
+    assert manager._max_resident_sequences() == 2 * 23 + 3
 
 
-def test_slots_are_taken_when_resources_are_prepared_and_released_with_the_cache(monkeypatch):
+@pytest.mark.parametrize("deployment, mapping, batches, beyond", _RESIDENTS)
+def test_the_windows_count_against_the_kv_cache_budget(
+    monkeypatch, no_prefetch, deployment, mapping, batches, beyond
+):
+    """Every resident request and every reserved dummy slot (the CUDA-graph padding request's)
+    holds windows: fixed bytes on top of the attention pages' cost. The estimate charges the
+    residents the manager keeps slots for."""
+    manager = cpu_manager(monkeypatch, max_batch_size=23, mapping=mapping, deployment=deployment)
+    charged = _window_slots_charged(monkeypatch, mapping, deployment)
+    assert charged == manager._max_resident_sequences() + 1 == batches * 23 + beyond + 1
+
+
+def test_attention_dp_reserves_one_more_dummy_slot_of_windows(monkeypatch, no_prefetch):
+    mapping = Mapping(world_size=4, tp_size=4, enable_attention_dp=True)
+    charged = _window_slots_charged(monkeypatch, mapping, dict(disable_overlap_scheduler=True))
+    assert charged == 23 + 1 + 1
+
+
+def _window_slots_charged(monkeypatch, mapping, deployment) -> int:
+    """The slots of windows `get_cache_size_per_token` adds to the attention pages' fixed bytes,
+    for 23 requests a step and the keywords the engine passes."""
+    monkeypatch.setattr(
+        KVCacheManagerV2,
+        "get_cache_size_per_token",
+        classmethod(lambda cls, model_config, mapping, **kwargs: (100, 7)),
+    )
+    text_config = small_text_config()
+    slope, fixed = cache.Inkling2KVCacheManager.get_cache_size_per_token(
+        SimpleNamespace(pretrained_config=SimpleNamespace(text_config=text_config)),
+        mapping,
+        max_batch_size=23,
+        kv_cache_config=KvCacheConfig(),
+        tokens_per_block=_TOKENS_PER_BLOCK,
+        spec_config=None,
+        **deployment,
+    )
+    assert slope == 100
+    per_slot = cache.window_bytes_per_slot(InklingDims.from_config(text_config), mapping.tp_size)
+    slots, rest = divmod(fixed - 7, per_slot)
+    assert rest == 0
+    return slots
+
+
+@pytest.mark.parametrize(
+    "avg_seq_len, max_seq_len, tokens",
+    [(None, 4096, 2049), (None, 1000, 1000), (300, 4096, 300)],
+    ids=["fallback", "fallback_capped_at_max_seq_len", "avg_seq_len"],
+)
+def test_the_pools_are_split_for_the_typical_request_kv_cache_manager_v2_uses(
+    monkeypatch, avg_seq_len, max_seq_len, tokens
+):
+    """Not the hybrid manager's half of `max_seq_len`: the windows take a slot per request, and
+    the attention pools keep the split they have on `KVCacheManagerV2`."""
+    manager = cpu_manager(monkeypatch, max_seq_len=max_seq_len)
+    assert manager._get_typical_request_capacity(KvCacheConfig(avg_seq_len=avg_seq_len)) == tokens
+
+
+def test_a_request_without_a_slot_is_an_error(monkeypatch):
     manager = cpu_manager(monkeypatch)
-    monkeypatch.setattr(KVCacheManagerV2, "free_resources", lambda self, request, pin: None)
-    with pytest.raises(RuntimeError, match="request 7 holds no short-convolution slot"):
-        manager._conv_slots.lookup([7])
-    manager.prepare_resources(_batch(7, 8))
-    a, b = manager._conv_slots.lookup([7, 8])
-    assert a != b
-    manager.free_resources(SimpleNamespace(py_request_id=7))
-    with pytest.raises(RuntimeError, match="request 7 holds no short-convolution slot"):
-        manager._conv_slots.lookup([7])
-    manager.prepare_resources(_batch(9))
-    assert manager._conv_slots.lookup([9]) == [a]
-
-
-def test_dummy_requests_take_slots_and_padding_rows_share_one(monkeypatch):
-    """Warmup and CUDA-graph padding requests come from `add_dummy_requests` and never pass
-    `prepare_resources`; a padded batch repeats the padding request, so its rows share a slot."""
-    manager = cpu_manager(monkeypatch)
-
-    def base_add(self, request_ids, *args, **kwargs):
-        if kwargs.get("fail"):
-            return None
-        return [SimpleNamespace(py_request_id=r) for r in request_ids]
-
-    monkeypatch.setattr(KVCacheManagerV2, "add_dummy_requests", base_add)
-    assert manager.add_dummy_requests([0, 1], token_nums=[4, 4]) is not None
-    assert manager.add_dummy_requests([5], fail=True) is None
-    padding = 2**64 - 1
-    manager.add_dummy_requests([padding], is_gen=True)
-    slots = manager._conv_slots.lookup([0, 1, padding, padding])
-    assert len(set(slots[:3])) == 3 and slots[2] == slots[3]
-    with pytest.raises(RuntimeError, match="request 5 holds no short-convolution slot"):
-        manager._conv_slots.lookup([5])
-
-
-def test_a_released_slot_goes_to_the_next_request_and_others_keep_theirs():
-    slots = cache.ConvSlots(3)
-    a, b = slots.acquire(["a", "b"])
-    assert a != b
-    # A live request, paused or not, keeps its slot from step to step.
-    assert slots.acquire(["b", "a"]) == [b, a]
-    slots.release("a")
-    (c,) = slots.acquire(["c"])
-    assert c == a
-    assert slots.acquire(["b", "c"]) == [b, c]
-    # Releasing a request that holds no slot changes nothing.
-    slots.release("never-seen")
-    slots.release("a")
-    assert slots.acquire(["b", "c"]) == [b, c]
-
-
-def test_slots_run_out_only_when_every_one_is_held():
-    slots = cache.ConvSlots(2)
-    slots.acquire(["a", "b"])
-    with pytest.raises(RuntimeError, match="all 2 short-convolution slots are in use"):
-        slots.acquire(["c"])
-    slots.release("b")
-    assert slots.acquire(["c"]) == [1]
+    give_slots(manager, {7: 3, 8: 0})
+    assert manager.state_slots([8, 7]) == [0, 3]
+    with pytest.raises(RuntimeError, match="request 9 holds no short-convolution slot"):
+        manager.state_slots([7, 9])
 
 
 # ------------------------------------------------------------------------------- step buffers
@@ -159,7 +250,7 @@ def _staged(monkeypatch, sliding, full, cached, new):
     )
     stub_pages(manager, sliding, full)
     request_ids = list(range(len(cached)))
-    manager.prepare_resources(_batch(*request_ids))
+    give_slots(manager, {r: 5 - r for r in request_ids})
     manager.stage_step(request_ids, cached, new)
     width = max(-(-(c + n) // _TOKENS_PER_BLOCK) for c, n in zip(cached, new))
     rows = len(cached)
@@ -183,7 +274,7 @@ def test_pages_recycled_before_the_window_are_not_read(monkeypatch, history):
     # A table is as wide as the step's longest read; a shorter request's row ends in -1.
     assert sliding_table == [sliding, [10, 11, -1, -1, -1, -1]]
     assert full_table == [list(range(6)), [10, 11, -1, -1, -1, -1]]
-    assert slots == manager._conv_slots.lookup([0, 1])
+    assert slots == [5, 4]
 
 
 @pytest.mark.parametrize(
@@ -247,10 +338,21 @@ def test_the_first_step_checks_that_a_window_kinds_layers_share_pages(monkeypatc
         return [[p + 10 for p in row] for row in rows] if moved and layer_idx == 1 else rows
 
     manager.get_batch_cache_indices = pages
-    manager.prepare_resources(_batch(0))
+    give_slots(manager, {0: 0})
     if moved:
         with pytest.raises(RuntimeError, match="layer 1's KV cache pages differ from layer 0's"):
             manager.stage_step([0], [8], [1])
     else:
         manager.stage_step([0], [8], [1])
         assert manager.step_tables[:, 0, :3].tolist() == [[0, 1, 2], [3, 4, 5]]
+
+
+def test_a_step_beyond_the_buffers_is_an_error(monkeypatch):
+    manager = cpu_manager(monkeypatch, max_batch_size=2)
+    rows = manager.step_slots.shape[0]
+    with pytest.raises(RuntimeError, match=f"exceeds the {rows} rows"):
+        manager.stage_step(list(range(rows + 1)), [0] * (rows + 1), [1] * (rows + 1))
+    stub_pages(manager, [list(range(17))], [list(range(17))])
+    give_slots(manager, {0: 0})
+    with pytest.raises(RuntimeError, match="reads 17 KV cache blocks; the step tables hold 16"):
+        manager.stage_step([0], [64], [1])

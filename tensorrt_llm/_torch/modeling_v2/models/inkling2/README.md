@@ -17,7 +17,8 @@ DSpark drafter it ships with is not used.
   relative states are L2-clipped; v is RMS-normalized without a weight.
 * **Short convolutions.** Width-4 causal convolutions with a residual run on k and v (dynamic
   per-token taps on the global layers) and on each sublayer's output. Their windows are
-  per-request state.
+  per-request state, which the KV cache manager keeps as the recurrent state of a twin of each
+  layer.
 * **Block attention residuals.** Every 6 layers the residual stream closes a block; each
   sublayer reads a learned softmax mix of the normalized blocks and the current partial block.
 * **Experts.** fp32 sigmoid router with a selection bias; SiTU activation
@@ -44,7 +45,7 @@ inkling2/
     ├── weights.py          # weight table: TP4 heads, EP4 experts, kernel layouts, the ViT
     ├── modeling.py         # the 48-layer forward and the engine shell
     ├── vision.py           # the ViT and merger, and the engine's image bookkeeping
-    └── cache.py            # KVCacheManagerV2 with the convolution windows
+    └── cache.py            # MambaHybridCacheManagerV2: attention pages and convolution windows
 ```
 
 ## Target `inkling_2_small_nvfp4__sm_103__tep4`
