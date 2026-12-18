@@ -341,7 +341,7 @@ def _fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.
 # heads: the keys are the queries and 300 text tokens.
 COSMOS3_SUPER_SIZES = [(2760, 3060), (11040, 11340)]
 # Largest relative L2 error of the whole output against FP32 attention on normal operands.
-COSMOS3_SUPER_ERROR_BOUND = 0.09
+FP32_ERROR_BOUND = 0.09
 
 
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)
@@ -355,7 +355,63 @@ def test_plp_backend_matches_fp32_attention_at_cosmos3_sizes(
     want = _fp32_attention(q, k, v)
     assert torch.isfinite(out).all()
     error = ((out - want).norm() / want.norm()).item()
-    assert error <= COSMOS3_SUPER_ERROR_BOUND, error
+    assert error <= FP32_ERROR_BOUND, error
+
+
+@pytest.mark.parametrize(
+    "qk_dtype, helpers",
+    [("nvfp4", False), ("nvfp4", True), ("fp6", False), ("fp8", False), ("fp8", True)],
+    ids=["nvfp4-slices", "nvfp4-helpers", "fp6-slices", "fp8-slices", "fp8-helpers"],
+)
+def test_plp_backend_matches_fp32_attention_with_a_split_last_wave(
+    monkeypatch: pytest.MonkeyPatch, qk_dtype: str, helpers: bool
+) -> None:
+    """The output stays within the bound of FP32 attention when the kernel splits the last wave
+    of its work tiles among the CTAs and merges their partial rows, in each way of splitting
+    the kernel has. The number of queries follows the SMs of the GPU, so that the kernel splits
+    on any of them."""
+    device = _require_blackwell()
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.kernels import (
+        fp6,
+        fp8,
+        nvfp4_attention,
+    )
+    from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.kernels.tail_plan import (
+        TailMode,
+        tail_config,
+    )
+
+    heads, keys = 16, 2880
+    limits, key_tile, launcher = {
+        "nvfp4": (nvfp4_attention.TAIL_LIMITS, nvfp4_attention.TILE, nvfp4),
+        "fp6": (fp6.TAIL_LIMITS, fp6.KEY_TILE, fp6_fp8),
+        "fp8": (fp8.TAIL_LIMITS, fp8.KEY_TILE, fp6_fp8),
+    }[qk_dtype]
+    mode = TailMode.HELPERS if helpers else TailMode.SLICES
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    key_tiles = -(-keys // key_tile)
+    query_tiles = next(
+        tiles
+        for tiles in range(1, 257)
+        if (plan := tail_config(limits, sms, 1, tiles, heads, heads, key_tiles, False)) is not None
+        and plan.mode is mode
+    )
+    plans = []
+
+    def recording(*args):
+        plans.append(tail_config(*args))
+        return plans[-1]
+
+    monkeypatch.setattr(launcher, "tail_config", recording)
+    q, k, v = _random_qkv(
+        256 * query_tiles, keys, num_heads=heads, num_kv_heads=heads, device=device
+    )
+    out = _backend(qk_dtype, num_heads=heads, num_kv_heads=heads).forward(q, k, v).float()
+    want = _fp32_attention(q, k, v)
+    assert [plan.mode for plan in plans] == [mode]
+    assert torch.isfinite(out).all()
+    error = ((out - want).norm() / want.norm()).item()
+    assert error <= FP32_ERROR_BOUND, error
 
 
 def test_plp_backend_delegates_causal_attention() -> None:
