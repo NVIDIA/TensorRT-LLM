@@ -207,6 +207,7 @@ def test_request_broadcaster_prompt_delta_cache_exact_and_shrinks_wire_payload(
     monkeypatch.setenv("TRTLLM_BROADCAST_PROMPT_DELTA_CACHE", "1")
     wire: dict[str, bytes] = {}
     sent_sizes: list[int] = []
+    cpu_probe_flags: list[bool] = []
 
     class _DeltaWireDist:
         world_size = 2
@@ -229,6 +230,7 @@ def test_request_broadcaster_prompt_delta_cache_exact_and_shrinks_wire_payload(
 
         def broadcast_int64(self, value: list[int], root: int = 0, prefer_cpu: bool = False):
             if self.rank == root:
+                cpu_probe_flags.append(prefer_cpu)
                 wire["header"] = pickle.dumps(value)
                 return value
             return pickle.loads(wire["header"])
@@ -266,12 +268,35 @@ def test_request_broadcaster_prompt_delta_cache_exact_and_shrinks_wire_payload(
         RequestQueueItem(idx, trtllm.Request(input_token_ids=prompt, max_tokens=4))
         for idx, prompt in enumerate((third, fourth), 14)
     ]
-    assert root.broadcast(items) is items
-    received = peer.broadcast([])
+    assert root.broadcast(items, coordinate_idle=True) is items
+    received = peer.broadcast([], coordinate_idle=True)
     assert [item.id for item in received] == [14, 15]
     assert sent_sizes[-1] < 8_000
     for item, expected in zip(received, (third, fourth), strict=True):
         np.testing.assert_array_equal(item.request.get_input_token_ids_array(), expected)
+
+    if single_round:
+        for cache_enabled in (True, False):
+            if not cache_enabled:
+                root._prompt_delta_cache = None
+                peer._prompt_delta_cache = None
+            assert not root.prefer_cpu_next and not peer.prefer_cpu_next
+            assert root.broadcast([], coordinate_idle=True, idle_after_fetch=True) == []
+            assert peer.broadcast([], coordinate_idle=True, idle_after_fetch=True) == []
+            assert root.prefer_cpu_next and peer.prefer_cpu_next
+
+            request_id = 16 if cache_enabled else 17
+            prompt = np.arange(32, dtype=np.int32)
+            items = [
+                RequestQueueItem(request_id, trtllm.Request(input_token_ids=prompt, max_tokens=4))
+            ]
+            prior_cpu_probes = len(cpu_probe_flags)
+            assert root.broadcast(items, prefer_cpu=True, coordinate_idle=True) is items
+            received = peer.broadcast([], prefer_cpu=True, coordinate_idle=True)
+            assert [item.id for item in received] == [request_id]
+            np.testing.assert_array_equal(received[0].request.get_input_token_ids_array(), prompt)
+            assert cpu_probe_flags[prior_cpu_probes:] == [True]
+            assert not root.prefer_cpu_next and not peer.prefer_cpu_next
 
 
 def _conversation_probe_exchange(dist, manager, request_ids, depths):
