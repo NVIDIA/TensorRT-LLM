@@ -450,11 +450,28 @@ Checklist for adding an LLM API config capture field inside `llmApiConfigJson`:
 8. **Update this README** — Add a common-key row above when the field is
    important enough for dashboard users to know by name.
 
-Dashboard note: payloads carry `capture_version` and `field_policy_version` in
-`llmApiConfigMetaJson`. During release adoption, v1 (opt-in), v2 (initial
-type-driven), and v3 (composed branch-policy) payloads coexist in the same index
-— **bucket by these before aggregating**
-`captured_field_count` or any `llmApiConfigJson.<field>`.
+### LLM API capture versions
+
+The dashboard can read payloads from field policies v1 through v4 in the same
+index. Field coverage can differ across versions. For example, v4 added
+support for fields inside lists of configuration models.
+
+Before aggregating `captured_field_count` or individual configuration values,
+group payloads by `capture_version`, `field_policy_version`, and `args_class`
+from `llmApiConfigMetaJson`. Older payloads may use `policy_version` for
+`field_policy_version`. To compare field or allowlist coverage, also group by
+`capture_manifest_digest` when available.
+
+#### When to update versions in `llmapi_config.py`
+
+- Increment `CAPTURE_VERSION` when the overall capture method changes.
+  One example is a switch from explicit opt-in to automatic selection by type.
+- Increment `FIELD_POLICY_VERSION` when the rules for selecting or sanitizing
+  a class of fields change. For example, v3 changed how the collector
+  sanitizes each branch of a union.
+- Keep both versions unchanged when only the allowed values of an existing
+  field change. Regenerate and review the golden manifest. The manifest
+  digest reflects the updated allowlist.
 
 ### Conventions
 
