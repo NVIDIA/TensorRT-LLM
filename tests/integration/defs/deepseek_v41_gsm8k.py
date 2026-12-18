@@ -5,6 +5,7 @@
 
 import json
 import math
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,9 +133,26 @@ def evaluate_gsm8k(
 
 
 def evaluate_gsm8k_server(
-    server_url: str, model_path: str, tokenizer: "TokenizerBase", output_dir: Path
+    server_url: str,
+    model_path: str,
+    tokenizer: "TokenizerBase",
+    output_dir: Path,
+    *,
+    timeout: float | None = None,
 ) -> None:
-    """Check GSM8K accuracy and DSpark AL over non-retrying HTTP completions."""
+    """Check GSM8K accuracy and DSpark AL over non-retrying HTTP completions.
+
+    Args:
+        server_url: Running OpenAI-compatible server URL.
+        model_path: Model checkpoint path sent with each completion.
+        tokenizer: Loaded tokenizer used to validate prompt token counts.
+        output_dir: Directory for evaluation evidence.
+        timeout: Optional overall evaluation budget in seconds. Each request
+            also has a 600-second limit, capped by the remaining overall budget.
+    """
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("GSM8K evaluation timeout must be finite and positive")
+    deadline = time.monotonic() + timeout if timeout is not None else None
     from openai import OpenAI
 
     with OpenAI(
@@ -144,6 +162,12 @@ def evaluate_gsm8k_server(
         generation_stats: list[tuple[int, int]] = []
 
         def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
+            request_options = {}
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
+                request_options["timeout"] = min(600, remaining)
             response = client.completions.create(
                 model=model_path,
                 prompt=prompt,
@@ -155,6 +179,7 @@ def evaluate_gsm8k_server(
                 n=1,
                 stream=False,
                 extra_body={"add_special_tokens": False},
+                **request_options,
             )
             assert len(response.choices) == 1
             choice = response.choices[0]
@@ -186,6 +211,8 @@ def evaluate_gsm8k_server(
             evaluate_gsm8k(
                 SimpleNamespace(tokenizer=tokenizer, generate_async=generate_async), output_dir
             )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
             assert generation_stats
             acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
                 iterations for _, iterations in generation_stats

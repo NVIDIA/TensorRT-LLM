@@ -98,11 +98,13 @@ from tensorrt_llm._torch.custom_ops import BufferKind
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE, sm_reserve
 from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     megamoe_activation_sf_bytes_per_row,
 )
@@ -121,6 +123,7 @@ from tensorrt_llm._torch.utils import (
 )
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -686,7 +689,7 @@ class K3MegaMoE(nn.Module):
             )
         b = self.backend
         for max_t in self._buckets:
-            shared_workspace_bytes, direct_inputs = op.query_megamoe_kernel_properties(
+            properties = op.query_megamoe_kernel_properties(
                 world_size=self.ep_size,
                 num_topk=self.top_k,
                 num_experts_per_rank=b.expert_size_per_partition,
@@ -703,7 +706,7 @@ class K3MegaMoE(nn.Module):
                 in_kernel_fc2_reduce=False,
                 combine_format=COMBINE_FORMAT,
             )
-            if direct_inputs:
+            if properties.supports_direct_inputs:
                 self._direct_input_buckets.add(max_t)
             self._symm_providers[max_t] = op.get_megamoe_symm_provider(
                 process_group=self._ep_pg,
@@ -714,7 +717,7 @@ class K3MegaMoE(nn.Module):
                 num_topk=self.top_k,
                 output_dtype=self.dtype,
                 combine_format=COMBINE_FORMAT,
-                shared_workspace_bytes=shared_workspace_bytes,
+                shared_workspace_bytes=properties.shared_workspace_bytes,
             )
         if len(self._buckets) > 1 and self.ep_rank == 0:
             logger.info(
@@ -1651,9 +1654,16 @@ def _extract_kda_extra_attrs(layer_idx: str):
 
 
 def kda_core_inplace(hidden_states: torch.Tensor, layer_idx: str, output: torch.Tensor) -> None:
-    """Run the metadata-dependent KDA core and write it into ``output``."""
+    """Run the metadata-dependent KDA core and write it into ``output``.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     metadata, kda_layer = _extract_kda_extra_attrs(layer_idx)
     kda_layer._forward_impl(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 maybe_bcg_kda_core_inplace = eager_on_graph(kda_core_inplace)
@@ -1785,6 +1795,13 @@ class K3KDALinearAttention(nn.Module):
                 suffix += 1
             kda_layers[self.layer_idx_str] = weakref.ref(self)
             self.register_to_config = True
+
+    def validate_breakable_cuda_graph(self) -> None:
+        """Check, before the breakable CUDA graph captures, what its KDA core break needs
+        (ModelEngine calls it on every registered KDA layer). The constructor admits only the
+        layer shape the kernels run, so the fused projections and kernel constants of
+        ``finalize_decode_weights`` are what remains."""
+        self._require_finalized()
 
     # ------------------------------------------------------------------
     # Post-load weight preparation.
@@ -2019,7 +2036,7 @@ class K3KDALinearAttention(nn.Module):
         inputs whenever prefill or plain decode advances it. No-op without replay caches (no
         speculative decoding, or a context-only server).
         """
-        if not bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache is None or layer_cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
             return
         layer_cache.commit_conv_window(slot_indices, conv_pool)
 
@@ -2401,7 +2418,7 @@ class K3KDALinearAttention(nn.Module):
         ``forward_verify_context_only`` instead (the manager marks such a server with
         ``kda_context_only``, passed in as ``context_only``).
         """
-        if bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             return self.forward_verify_fused(
                 x2d,
                 num_steps,
@@ -5496,6 +5513,12 @@ class KimiK3DefaultForCausalLM(
 _KV_BALANCED_ADMISSION = K3Dep16KvBalancedAdmission()
 
 
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """Breakable prefill CUDA graphs (``eager_on_graph`` around KDA and MLA cores)."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class ModelingV2KimiK3Nvfp4Sm107Dep16(KimiK3DefaultWeights, PreTrainedModel):
     """Kimi K3 NVFP4 on SM107, dep16.
 
@@ -5599,6 +5622,8 @@ class ModelingV2KimiK3Nvfp4Sm107Dep16(KimiK3DefaultWeights, PreTrainedModel):
         model_config._frozen = False
         model_config.pretrained_config = self.llm.config
         model_config._frozen = True
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     # Forward spec-dec / weight-loading attrs to self.llm: this wrapper is not
     # itself a spec-dec model but is the outer model that those paths see.

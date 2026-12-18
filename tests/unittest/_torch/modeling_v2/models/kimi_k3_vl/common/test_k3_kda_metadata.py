@@ -38,8 +38,11 @@ class _Manager:
     """A cache manager stub that plans the given snapshots for the given request ids."""
 
     def __init__(self, plans):
+        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
         self.plans = plans
         self.calls = []
+        self.kda_verify_mode = KDAVerifyMode.INTERMEDIATE
 
     def get_kda_midchunk_snapshots(self, request_ids):
         self.calls.append(list(request_ids))
@@ -151,11 +154,15 @@ def test_inforward_split():
 
 
 def _fake_mamba_prepare(self, attn_metadata):
-    """``Mamba2Metadata.prepare``'s part the KDA metadata reads: slots aliasing a manager buffer."""
+    """``Mamba2Metadata.prepare``'s part the KDA metadata reads: slots aliasing a manager buffer and
+    the int64 cumulative sequence lengths."""
     n = attn_metadata.seq_lens.shape[0]
     self.state_indices = attn_metadata.slots[:n]
     self.state_indices_cpu = attn_metadata.slots.cpu()
     self._state_indices_aliased_ptr = self.state_indices.data_ptr()
+    self.query_start_loc_long = torch.nn.functional.pad(
+        attn_metadata.seq_lens_cuda[:n].long().cumsum(0), (1, 0)
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the metadata buffers live on the GPU")

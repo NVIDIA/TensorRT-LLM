@@ -24,6 +24,7 @@ import warnings
 from enum import Enum, auto
 from typing import List, Optional, Tuple, Union
 
+import numpy as _np
 import torch
 import torch.nn as nn
 from einops import rearrange
@@ -159,10 +160,17 @@ def process_image(image: Union[Image.Image, torch.Tensor],
                   dtype=None):
 
     image_aspect_ratio = model_config.image_aspect_ratio
+    crop_size = None
     if hasattr(image_processor, "size"):
         crop_size = image_processor.size  # SIGLIP vision tower
     elif hasattr(image_processor, "crop_size"):
         crop_size = image_processor.crop_size  # CLIP vision tower
+    if crop_size is None and (
+            image_aspect_ratio == "resize" or
+        (image_aspect_ratio == "dynamic" and enable_dynamic_res) or
+        (image_aspect_ratio == "dynamic_s2" and enable_dynamic_s2)):
+        raise ValueError(
+            f"The {image_aspect_ratio} image transform requires a crop size")
 
     if image_aspect_ratio == "dynamic" and enable_dynamic_res:
         # VILA 2.0
@@ -924,8 +932,9 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
         self.mm_projector = init_mm_projector(mm_projector_path, self.config)
 
         # must be fp16
-        self.vision_tower.to(device=self.device, dtype=torch.float16)
-        self.mm_projector.to(device=self.device, dtype=torch.float16)
+        modules: tuple[nn.Module, ...] = (self.vision_tower, self.mm_projector)
+        for module in modules:
+            module.to(device=self.device, dtype=torch.float16)
 
     @property
     def config(self) -> PretrainedConfig:
@@ -983,6 +992,11 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
             mm_tensors = []
             block_sizes = []
             for video in videos:
+                if isinstance(video, _np.ndarray):
+                    if video.dtype != _np.uint8:
+                        raise ValueError("Expected uint8 video frames")
+                    video = torch.from_numpy(video.astype(_np.float32)).permute(
+                        0, 3, 1, 2).mul_(1.0 / 255.0)
                 mm_tensor, block_sizes = process_images(
                     video,
                     self.image_processor,

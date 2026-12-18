@@ -91,7 +91,7 @@ def create_dataset_from_stream(
     model_dir: str = None,
     model_type: str = None,
     modality: str = None,
-    image_data_format: str = "pt",
+    image_data_format: str | None = None,
     data_device: str = "cpu",
     max_input_seq_len_for_multimodal: int = 4096,
 ) -> Tuple[DatasetMetadata, List[InferenceRequest]]:
@@ -139,7 +139,7 @@ def create_dataset_from_stream(
     all_turns = []
     all_categories = []
     all_question_ids = []
-    while (line := stream.readline()) and len(task_ids) < max_requests:
+    while len(task_ids) < max_requests and (line := stream.readline()):
         # We support two JSONL formats:
         #
         # 1. Standard single-turn format:

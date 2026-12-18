@@ -19,7 +19,6 @@ Not a pytest module: the `check_*` bodies are one ordered sequence inside one jo
 
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -488,15 +487,18 @@ def _spawn_ranks() -> None:
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     assert visible, "set CUDA_VISIBLE_DEVICES to the 4 devices this run owns"
     world_size = len([d for d in visible.split(",") if d.strip()])
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
         WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
     print(f"[launcher] spawning {world_size} ranks, rendezvous on :{port}", flush=True)

@@ -138,26 +138,6 @@ class Journal:
         self.event(f"dispatch {ordinal:02d} · {agent}", what)
         return path
 
-    def _reports(self, agent: str, what: str) -> list[Path]:
-        """The reports :meth:`record_dispatch` wrote for this agent and subject, oldest first."""
-        if not self.reports_dir.is_dir():
-            return []
-        name = f"{agent}-{_slugify(what)}.md"
-        found = sorted(
-            (int(match.group(1)), entry)
-            for entry in self.reports_dir.iterdir()
-            if (match := _REPORT_NAME.match(entry.name)) and entry.name[match.end() :] == name
-        )
-        return [entry for _, entry in found]
-
-    def returned_reports(self, agent: str, what: str) -> list[Path]:
-        """Every report for this agent and subject whose agent returned, oldest first."""
-        return [
-            entry
-            for entry in self._reports(agent, what)
-            if "## Result\n\n_pending_\n" not in entry.read_text(encoding="utf-8")
-        ]
-
     def record_result(self, report_path: Path, result: str) -> None:
         """Replace a dispatch report's pending result with the agent's final message."""
         text = report_path.read_text(encoding="utf-8")

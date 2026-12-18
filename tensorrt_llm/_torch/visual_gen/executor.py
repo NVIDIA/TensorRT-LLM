@@ -9,18 +9,36 @@ import socket
 import threading
 import time
 import traceback
+import types
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
+from enum import Enum
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+    get_args,
+    get_origin,
+)
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import zmq
+from pydantic import BaseModel
 from torch.distributed.constants import default_pg_timeout
 
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.visual_gen.batching import (
@@ -28,7 +46,7 @@ from tensorrt_llm._torch.visual_gen.batching import (
     DynamicBatchScheduler,
     split_batch_output,
 )
-from tensorrt_llm._torch.visual_gen.memory_monitor import WorkerMemoryMonitor
+from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
@@ -300,6 +318,113 @@ def get_ip_address() -> str:
         s.close()
 
 
+# VisualGenArgs fields that the startup line records. ``model``, ``revision`` and the
+# LoRA adapter location stay out of it.
+_LOGGED_ARGS_FIELDS = (
+    "attention_config",
+    "batching_config",
+    "cache_config",
+    "compilation_config",
+    "cpu_offload_config",
+    "cuda_graph_config",
+    "enable_layerwise_nvtx_marker",
+    "parallel_config",
+    "pipeline_config",
+    "quant_config",
+    "torch_compile_config",
+    "vae_config",
+)
+
+
+# What the startup line shows in place of a value that is not from a fixed set.
+_LOG_HIDDEN = "<hidden>"
+
+
+def _is_closed(annotation: Any) -> bool:
+    """Whether every value of ``annotation`` comes from a fixed set: a ``Literal``, an ``Enum``,
+    or a number or ``bool``, also inside ``Optional`` or ``Union``."""
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return True
+    if origin is Annotated:
+        return _is_closed(get_args(annotation)[0])
+    if origin in (Union, types.UnionType):
+        return all(_is_closed(arg) for arg in get_args(annotation) if arg is not type(None))
+    return isinstance(annotation, type) and issubclass(annotation, (Enum, bool, int, float))
+
+
+def _is_numeric(value: Any) -> bool:
+    """Whether ``value`` holds only numbers, ``bool`` and ``None``, also in nested lists."""
+    if isinstance(value, (list, tuple)):
+        return all(_is_numeric(item) for item in value)
+    return value is None or isinstance(value, (bool, int, float))
+
+
+def _log_value(value: Any, annotation: Any) -> Any:
+    """The startup line's JSON value of one setting.
+
+    A typed model shows field by field. A number, ``bool``, ``None`` or a list of them shows as
+    it is, and so does a value of a ``Literal`` or an ``Enum``. A dict or any other list shows
+    as its number of entries, and any other value as ``_LOG_HIDDEN``: those can hold paths and
+    other free-form text.
+    """
+    if isinstance(value, BaseModel):
+        return {
+            name: _log_value(getattr(value, name), info.annotation)
+            for name, info in type(value).model_fields.items()
+        }
+    if isinstance(value, dict):
+        return len(value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        if not _is_numeric(list(value)):
+            return len(value)
+        return [_log_value(item, None) for item in value]
+    if isinstance(value, Enum) and isinstance(value.value, (str, int, float)):
+        return value.value
+    if isinstance(value, str) and _is_closed(annotation):
+        return value
+    if _is_numeric(value):
+        return value
+    return _LOG_HIDDEN
+
+
+def visual_gen_args_log_record(args: VisualGenArgs) -> Dict[str, Any]:
+    """The settings that the ``visual_gen_args`` startup line records.
+
+    The record holds the fields in ``_LOGGED_ARGS_FIELDS``, each shown as ``_log_value`` gives
+    it. Free-form text does not appear at any depth. A LoRA adapter shows as enabled, without
+    its location.
+    """
+    fields = type(args).model_fields
+    record = {
+        name: _log_value(getattr(args, name), fields[name].annotation)
+        for name in _LOGGED_ARGS_FIELDS
+    }
+    record["runtime_lora_enabled"] = args.runtime_lora_config is not None
+    return record
+
+
+def _output_media_record(output: PipelineOutput) -> Dict[str, Any]:
+    """The size, frame count and frame rate of the media one request gets back.
+
+    A pipeline can change what a request asked for (Wan I2V rounds the frame count and sets
+    its own frame rate), so the denoise line reads them from the output.
+    """
+    video = output.video
+    if isinstance(video, torch.Tensor) and video.dim() == 5:
+        _, num_frames, height, width, _ = video.shape
+        record = {"width": width, "height": height, "num_frames": num_frames}
+        # Without a rate of its own, the output is saved at the requested one.
+        if output.frame_rate is not None:
+            record["fps"] = output.frame_rate
+        return record
+    image = output.image
+    if isinstance(image, torch.Tensor) and image.dim() == 4:
+        _, height, width, _ = image.shape
+        return {"width": width, "height": height}
+    return {}
+
+
 def _detect_external_launch() -> Optional[Tuple[int, int, int, str, int]]:
     """Detect whether the process was launched by an external distributed launcher.
 
@@ -461,6 +586,10 @@ class DiffusionResponse:
 class DiffusionExecutor:
     """Execution engine for diffusion models running in worker processes."""
 
+    # Rank 0: what each request of the current pipeline call got back, by request id, for its
+    # denoise line. None outside a request.
+    _output_media: Optional[Dict[int, Dict[str, Any]]] = None
+
     def __init__(
         self,
         request_queue_addr: str,
@@ -470,6 +599,8 @@ class DiffusionExecutor:
         req_hmac_key: Optional[bytes] = None,
         resp_hmac_key: Optional[bytes] = None,
         in_client_process: bool = False,
+        report_addr: Optional[str] = None,
+        report_hmac_key: Optional[bytes] = None,
     ):
         self.request_queue_addr = request_queue_addr
         self.response_queue_addr = response_queue_addr
@@ -484,7 +615,17 @@ class DiffusionExecutor:
         self.world_size = dist.get_world_size()
         self.response_queue = queue.Queue()
         self.sender_thread = None
-        self.memory_monitor = WorkerMemoryMonitor(device_id, self.rank, self.world_size)
+        if self.world_size > 1:
+            report_info = [(report_addr, report_hmac_key) if self.rank == 0 else (None, None)]
+            dist.broadcast_object_list(report_info, src=0)
+            report_addr, report_hmac_key = report_info[0]
+        self.memory_monitor = WorkerMemoryMonitor(
+            device_id,
+            self.rank,
+            self.world_size,
+            report_addr=report_addr,
+            report_hmac_key=report_hmac_key,
+        )
 
         # Only rank 0 handles IPC
         if self.rank == 0:
@@ -543,27 +684,38 @@ class DiffusionExecutor:
             logger.error(f"Worker {self.device_id}: Failed to load pipeline: {e}")
             raise
 
-        self.memory_monitor.arm()
-        logger.info(f"Worker {self.device_id}: Pipeline ready")
+        try:
+            self.memory_monitor.arm()
+            logger.info(f"Worker {self.device_id}: Pipeline ready")
+            if self.rank == 0:
+                # The record describes the load; failing to write it must not fail the load.
+                try:
+                    self._log_engine()
+                except Exception as e:
+                    logger.warning(f"Worker {self.device_id}: visual_gen_engine not written: {e!r}")
 
-        # Sync all workers
-        dist.barrier()
+            # Sync all workers
+            dist.barrier()
 
-        # Send READY signal with pipeline metadata for the client.
-        if self.rank == 0:
-            logger.info(f"Worker {self.device_id}: Sending READY")
-            self.response_queue.put(
-                DiffusionResponse(
-                    request_id=-1,
-                    output={
-                        "status": "READY",
-                        "default_generation_params": self.pipeline.default_generation_params,
-                        "extra_param_specs": self.pipeline.extra_param_specs,
-                        "supports_image_edit": self.pipeline.supports_image_edit,
-                        "ref_slot_specs": self.pipeline.ref_slot_specs,
-                    },
+            # Send READY signal with pipeline metadata for the client.
+            if self.rank == 0:
+                logger.info(f"Worker {self.device_id}: Sending READY")
+                self.response_queue.put(
+                    DiffusionResponse(request_id=-1, output=self._ready_payload())
                 )
-            )
+        except BaseException:
+            self.memory_monitor.release()
+            raise
+
+    def _ready_payload(self) -> Dict[str, Any]:
+        """What the READY signal tells the client about the loaded pipeline."""
+        return {
+            "status": "READY",
+            "default_generation_params": self.pipeline.default_generation_params,
+            "extra_param_specs": self.pipeline.extra_param_specs,
+            "supports_image_edit": self.pipeline.supports_image_edit,
+            "ref_slot_specs": self.pipeline.ref_slot_specs,
+        }
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
         """Send one request from rank0 to every rank.
@@ -658,7 +810,114 @@ class DiffusionExecutor:
                     f"Dynamic batch: requests={req.batch_info.request_ids}, "
                     f"images={sum(req.batch_info.sample_counts)}"
                 )
+            self._run_request(req)
+
+    def _run_request(self, req: DiffusionRequest) -> None:
+        """Run one pipeline call, then log what it did for each of its requests."""
+        self.pipeline.denoise_progress = []
+        self._output_media = {}
+        try:
             self.process_request(req)
+        finally:
+            try:
+                if self.rank == 0:
+                    self._log_denoise(req)
+            except Exception as e:
+                # The record describes the request; failing to write it must not stop the loop.
+                logger.warning(f"Worker {self.device_id}: visual_gen_denoise not written: {e!r}")
+            finally:
+                self.pipeline.denoise_progress = None
+                self._output_media = None
+
+    def _log_engine(self) -> None:
+        """One ``visual_gen_engine`` line: the settings the loaded pipeline runs with.
+
+        ``dit_dtypes`` are the dtypes of the transformers' floating-point parameters as loaded.
+        For a quantized or cast checkpoint, they can differ from the dtype the config requests.
+        ``quant_algo``, ``quant_algos`` and the attention fields come from the loaded pipeline's
+        configs. These include the values that a checkpoint or pipeline sets at load when the
+        server config leaves them unset.
+        """
+        args = self.visual_gen_args
+        pipeline = self.pipeline
+        pipeline_config = pipeline.pipeline_config
+        attention = pipeline_config.attention
+        components = list(getattr(pipeline, "transformer_components", None) or ())
+        quant_algos = {}
+        for name in components:
+            model_config = pipeline_config.model_configs.get(name)
+            quant = (model_config or pipeline_config).quant_config
+            quant_algos[name] = _log_value(quant.quant_algo, None)
+        dtypes = set()
+        for name in components:
+            module = getattr(pipeline, name, None)
+            if isinstance(module, torch.nn.Module):
+                dtypes.update(
+                    str(p.dtype).removeprefix("torch.")
+                    for p in module.parameters()
+                    if p.is_floating_point()
+                )
+        engine = {
+            "pipeline": type(pipeline).__name__,
+            "world_size": self.world_size,
+            "ulysses_size": args.parallel_config.ulysses_size,
+            "tp_size": args.parallel_config.tp_size,
+            "cfg_size": args.parallel_config.cfg_size,
+            "dit_dtypes": sorted(dtypes),
+            "attention_backend": attention.backend,
+            "quant_algo": _log_value(pipeline_config.quant_config.quant_algo, None),
+            "quant_algos": quant_algos,
+            "quant_attention": attention.quant_attention_config is not None,
+            "sparse_attention": attention.sparse_attention_config is not None,
+            "step_cache": args.cache_config is not None,
+            "lora": args.runtime_lora_config is not None,
+            "cpu_offload": bool(args.cpu_offload_config.enable),
+            "torch_compile": bool(args.torch_compile_config.enable),
+            "cuda_graphs": bool(args.cuda_graph_config.enable),
+        }
+        logger.info(work_log.format_work_record(work_log.ENGINE_TAG, engine))
+
+    def _log_denoise(self, req: DiffusionRequest) -> None:
+        """Write one ``visual_gen_denoise`` line for each request of the pipeline call.
+
+        Each line gives the request's parameters and completed denoise steps. Its
+        ``request_id`` is the id that the server logged for the job.
+        Size, frame count and frame rate come from the request's output when it has one
+        (``from_output``), so they match the media that the client receives.
+        Otherwise, as after a failure, they are the request's values after defaults.
+        """
+        params = req.params
+        loops = self.pipeline.denoise_progress or []
+        requested = {
+            "width": params.width,
+            "height": params.height,
+            "num_frames": params.num_frames,
+            "fps": params.frame_rate,
+        }
+        steps = {
+            "num_inference_steps": params.num_inference_steps,
+            "completed": sum(completed for completed, _ in loops),
+            # Unknown (null) when a loop over steps without a length stopped early.
+            "total": None if any(t is None for _, t in loops) else sum(t for _, t in loops),
+            "loops": len(loops),
+        }
+        output_media = self._output_media or {}
+        # A merged batch runs the first request's params, but each request keeps its own seed.
+        if req.batch_info:
+            seeds = zip(req.batch_info.request_ids, req.batch_info.seeds, strict=True)
+        else:
+            seeds = ((req.request_id, params.seed),)
+        for request_id, seed in seeds:
+            media = output_media.get(request_id, {})
+            record = {
+                "request_id": request_id,
+                "seed": seed,
+                **requested,
+                **media,
+                "from_output": bool(media),
+                **steps,
+            }
+            logger.info(work_log.format_work_record(work_log.DENOISE_TAG, record))
 
     def _merge_defaults(self, req: DiffusionRequest):
         """Fill ``None`` fields in *req.params* with pipeline-specific defaults.
@@ -716,10 +975,19 @@ class DiffusionExecutor:
                 and self.pipeline._warmed_up_shapes
                 and cache_key not in self.pipeline._warmed_up_shapes
             ):
+                if self.pipeline._uses_blockwise_cuda_graphs():
+                    # Block graphs are captured only during warmup.
+                    slower = (
+                        "It runs without CUDA graphs, and its first request is also slower "
+                        "due to torch.compile recompilation."
+                    )
+                else:
+                    slower = (
+                        "First request with this shape will be slower due to "
+                        "torch.compile recompilation or CUDA graph capture."
+                    )
                 logger.warning(
-                    f"Requested shape {cache_key} was not warmed up. "
-                    f"First request with this shape will be slower due to "
-                    f"torch.compile recompilation or CUDA graph capture. "
+                    f"Requested shape {cache_key} was not warmed up. {slower} "
                     f"Warmed-up shapes: {self.pipeline._warmed_up_shapes}"
                 )
             output = self.pipeline.run_inference(req)
@@ -732,6 +1000,9 @@ class DiffusionExecutor:
                 # CUDA IPC handles are invalid within the producing process, so
                 # a same-process client takes the media via in-process handoff.
                 for request_id, request_output in zip(request_ids, outputs, strict=True):
+                    # Read before the handoff, which replaces the tensors with handles; kept
+                    # only if the request gets its output.
+                    media = _output_media_record(request_output)
                     try:
                         request_output.to_handle(local=self.in_client_process)
                     except Exception as e:
@@ -742,6 +1013,8 @@ class DiffusionExecutor:
                             error_type=self.pipeline.classify_request_failure(e),
                         )
                     else:
+                        if self._output_media is not None:
+                            self._output_media[request_id] = media
                         response = DiffusionResponse(
                             request_id=request_id,
                             output=request_output,
@@ -812,6 +1085,9 @@ def run_diffusion_worker(
     in_client_process: bool = False,
     parent_pid: Optional[int] = None,
     use_client_store: bool = False,
+    report_addr: Optional[str] = None,
+    report_hmac_key: Optional[bytes] = None,
+    executor_factory: Optional[Callable[..., DiffusionExecutor]] = None,
 ):
     """Entry point for worker process.
 
@@ -821,6 +1097,14 @@ def run_diffusion_worker(
 
     ``use_client_store``: Connect to a coordinator-owned TCPStore at
     ``master_addr:master_port`` that stays alive until this worker exits.
+
+    ``report_addr`` / ``report_hmac_key``: Coordinator ZMQ ROUTER endpoint and
+    32-byte HMAC key for on-demand GPU memory reports. Rank 0 receives them from
+    ``DiffusionRemoteClient`` and broadcasts them to non-zero ranks when
+    ``world_size > 1``.
+
+    ``executor_factory``: Builds the executor this worker runs; called with
+    ``DiffusionExecutor``'s arguments. ``None`` builds a ``DiffusionExecutor``.
     """
     # This native watchdog starts before CUDA, distributed, or model
     # initialization and does not depend on the Python GIL. It follows the
@@ -884,7 +1168,9 @@ def run_diffusion_worker(
             device_id=torch.device(f"cuda:{device_id}") if torch.cuda.is_available() else None,
         )
 
-        executor = DiffusionExecutor(
+        if executor_factory is None:
+            executor_factory = DiffusionExecutor
+        executor = executor_factory(
             request_queue_addr=request_queue_addr,
             response_queue_addr=response_queue_addr,
             device_id=device_id,
@@ -892,6 +1178,8 @@ def run_diffusion_worker(
             req_hmac_key=req_hmac_key,
             resp_hmac_key=resp_hmac_key,
             in_client_process=in_client_process,
+            report_addr=report_addr,
+            report_hmac_key=report_hmac_key,
         )
         try:
             executor.serve_forever()
@@ -956,6 +1244,19 @@ class DiffusionRemoteClient:
         ext = _detect_external_launch()
 
         try:
+            # Generate shared HMAC keys for IPC authentication and bind the
+            # on-demand report gatherer before drawing inference ports so
+            # find_free_port() cannot return the gatherer's bound port.
+            # Single-node workers all live on loopback; multi-node external
+            # launchers connect from sibling nodes over the cluster network.
+            self.req_hmac_key = os.urandom(32)
+            self.resp_hmac_key = os.urandom(32)
+            self.report_hmac_key = os.urandom(32)
+            report_bind = "tcp://127.0.0.1:*" if ext is None else "tcp://0.0.0.0:*"
+            self._memory_report_gatherer: Optional[MemoryReportGatherer] = MemoryReportGatherer(
+                report_bind, self.report_hmac_key, self.n_workers
+            )
+
             if ext is None:
                 # Single-node: coordinator spawns all workers locally
                 # Setup distributed env
@@ -981,7 +1282,7 @@ class DiffusionRemoteClient:
 
             else:
                 # rank == 0 guaranteed — ranks 1..N-1 exited in VisualGen.__init__
-                rank, local_rank, world_size, master_addr, master_port = ext
+                _, _, _, master_addr, master_port = ext
                 req_port = find_free_port()
                 resp_port = find_free_port()
                 self.master_addr = master_addr
@@ -991,9 +1292,8 @@ class DiffusionRemoteClient:
                 self.req_addr_connect = f"tcp://{master_addr}:{req_port}"
                 self.resp_addr_connect = f"tcp://{master_addr}:{resp_port}"
 
-            # Generate shared HMAC keys for IPC authentication
-            self.req_hmac_key = os.urandom(32)
-            self.resp_hmac_key = os.urandom(32)
+            report_host = "127.0.0.1" if ext is None else self.master_addr
+            self.report_addr_connect = f"tcp://{report_host}:{self._memory_report_gatherer.port}"
 
             # IPC setup
             self.requests_ipc = None
@@ -1044,6 +1344,7 @@ class DiffusionRemoteClient:
             # and before startup can block or fail.
             _register_atexit(DiffusionRemoteClient._atexit_shutdown, weakref.ref(self))
         except BaseException:
+            self._close_memory_report_gatherer()
             self._rendezvous_store = None
             raise
 
@@ -1068,10 +1369,13 @@ class DiffusionRemoteClient:
                             "visual_gen_args": self.args,
                             "req_hmac_key": self.req_hmac_key,
                             "resp_hmac_key": self.resp_hmac_key,
+                            "report_addr": self.report_addr_connect,
+                            "report_hmac_key": self.report_hmac_key,
                             "log_level": logger.level,
                             "local_rank": rank,
                             "parent_pid": parent_pid,
                             "use_client_store": True,
+                            "executor_factory": self._executor_factory(),
                         },
                     )
                     self.worker_processes.append(p)
@@ -1089,6 +1393,7 @@ class DiffusionRemoteClient:
                 # External launch: rank 0 runs its own worker in a background thread.
                 # Other nodes' workers are already running (they were launched by the
                 # external launcher and will connect to our ZMQ server once it binds).
+                rank, local_rank, _, master_addr, master_port = ext
                 self._ext_worker_thread = _Thread(
                     target=run_diffusion_worker,
                     kwargs={
@@ -1101,12 +1406,19 @@ class DiffusionRemoteClient:
                         "visual_gen_args": self.args,
                         "req_hmac_key": self.req_hmac_key,
                         "resp_hmac_key": self.resp_hmac_key,
+                        "report_addr": self.report_addr_connect,
+                        "report_hmac_key": self.report_hmac_key,
                         "log_level": logger.level,
                         "local_rank": local_rank,
                         "in_client_process": True,
+                        "executor_factory": self._executor_factory(),
                     },
                     daemon=True,
                 )
+                # The in-process worker and an MP4 encode share this process's GPU work: select
+                # the serial feed unless the operator exported a value (see
+                # tensorrt_llm/media/encoding.py).
+                os.environ.setdefault("TRTLLM_VIDEO_ENCODING_PIPE", "serial")
                 self._ext_worker_thread.start()
                 self._monitor_worker_liveness = True
 
@@ -1114,6 +1426,14 @@ class DiffusionRemoteClient:
         except BaseException:
             self.shutdown()
             raise
+
+    # The executor a worker of this client runs.
+    executor_class = DiffusionExecutor
+
+    def _executor_factory(self) -> Callable[..., DiffusionExecutor]:
+        """What a worker calls, with ``DiffusionExecutor``'s arguments, to build
+        its executor. Picklable: it crosses to a spawned worker process."""
+        return self.executor_class
 
     @staticmethod
     def _atexit_shutdown(
@@ -1371,6 +1691,31 @@ class DiffusionRemoteClient:
         """Return a single snapshot of the current state (no buffering)."""
         return self._iter_stats.current_snapshot(self.pending_requests.qsize())
 
+    def _close_memory_report_gatherer(
+        self, reason: str = MemoryReportGatherer.SHUTTING_DOWN
+    ) -> None:
+        gatherer = getattr(self, "_memory_report_gatherer", None)
+        if gatherer is not None:
+            self._memory_report_gatherer = None
+            gatherer.close(reason=reason)
+
+    def get_memory_report(self, timeout: float = 30.0) -> list[dict]:
+        """Gather one structured GPU memory report per worker rank, rank 0 first."""
+        from tensorrt_llm._torch.memory.monitor.triggers import unavailable_report
+
+        timeout = MemoryReportGatherer.validate_timeout(timeout)
+        if self._worker_failure is not None:
+            return [
+                unavailable_report(rank, self._worker_failure) for rank in range(self.n_workers)
+            ]
+        gatherer = getattr(self, "_memory_report_gatherer", None)
+        if gatherer is None:
+            return [
+                unavailable_report(rank, MemoryReportGatherer.SHUTTING_DOWN)
+                for rank in range(self.n_workers)
+            ]
+        return gatherer.gather(timeout=timeout)
+
     async def abandon_request_id(self, request_id: int):
         """Mark a request id as abandoned and drop any cached response.
 
@@ -1476,6 +1821,7 @@ class DiffusionRemoteClient:
         logger.error(self._worker_failure)
         self.shutdown_event.set()
         self.response_event.set()
+        self._close_memory_report_gatherer(reason=worker_failure)
 
         try:
             # A surviving rank may be blocked in a collective that can never
@@ -1543,6 +1889,7 @@ class DiffusionRemoteClient:
         shutdown_error = None
         try:
             logger.info("DiffusionClient: Shutting down")
+            self._close_memory_report_gatherer()
 
             worker_spawner = getattr(self, "_worker_spawner", None)
             if worker_spawner is not None:
@@ -1600,6 +1947,7 @@ class DiffusionRemoteClient:
                 shutdown_error = e
             logger.error(f"DiffusionClient: Error stopping workers: {e}")
         finally:
+            self._close_memory_report_gatherer()
             self._rendezvous_store = None
             self._shutdown_error = shutdown_error
             self._shutdown_complete.set()

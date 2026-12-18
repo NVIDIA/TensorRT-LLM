@@ -31,6 +31,9 @@ Pool isolation and reuse rules:
                               Manager assumes one Engine per process
 - use-count cap            -> pool retired after N handouts (default 16),
                               bounding worker state accumulation
+- a test failed while the pool was checked out -> retired when returned, never
+  cached again (the failure fence in ``session_reuse_hooks`` drains only
+  cached pools; a fixture's LLM still holds its pool then)
 
 Between eligible handouts every worker runs a health probe and defensive
 torch.compile/Dynamo reset (exactly once per worker, barrier-pinned:
@@ -62,18 +65,21 @@ from test_common.grouped_test_utils import reset_worker_torch_compile_state, sub
 # The only places in the library that construct MpiPoolSession for a bare
 # LLM(...); tests passing their own _mpi_session never reach these lines.
 _PATCH_TARGETS = (
-    "tensorrt_llm.executor.proxy",
+    "tensorrt_llm.llmapi.engine_client.proxy",
     "tensorrt_llm.llmapi.llm",
 )
 # RPC executors that construct their own pool use a drain-then-build factory.
 # LLM creates its pool earlier and needs the per-test opt-out described above
 # to avoid carrying IPC thread-local state into RPC engine setup.
-_RPC_PATCH_TARGET = "tensorrt_llm.executor.rpc_proxy"
+_RPC_PATCH_TARGET = "tensorrt_llm.llmapi.engine_client.rpc_proxy"
 _ALL_PATCH_TARGETS = _PATCH_TARGETS + (_RPC_PATCH_TARGET,)
 
 
 _RETIRE_THREADS: list[threading.Thread] = []
 _RETIRE_LOCK = threading.Lock()
+# Graceful-shutdown bound of a retired pool, as drain()'s default timeout is
+# for a cached one: past it, the pool's recorded workers are SIGKILLed.
+_RETIRE_TIMEOUT_S = 60.0
 
 
 class _PoolSession(Protocol):
@@ -84,7 +90,12 @@ class _PoolSession(Protocol):
     def release_exit_joins(self) -> None: ...
 
 
-def _reap_retires(timeout: float = 60.0) -> None:
+def _escalation_windows(timeout: float) -> tuple[float, float]:
+    """The SIGKILL reap window and the exit-join release window after ``timeout``."""
+    return min(max(timeout, 1.0), 5.0), min(max(timeout, 1.0), 30.0)
+
+
+def _reap_retires(timeout: float | None = None) -> None:
     """Join in-flight retire threads (bounded); no-op when none are running.
 
     A retired pool's workers hold their (full-model) GPU memory until they
@@ -95,21 +106,27 @@ def _reap_retires(timeout: float = 60.0) -> None:
     retired by ``_release`` moments earlier); every other path spawns fresh
     (~50s), which outlasts the release naturally. Also called at drain
     rendezvous points so disposals cannot leak past the session.
+
+    Each retire bounds its own shutdown (``_escalate_pool_shutdowns``), so the
+    default join outlasts that whole escalation: a handover cannot race
+    workers that a retire was still about to kill.
     """
+    if timeout is None:
+        timeout = _RETIRE_TIMEOUT_S + sum(_escalation_windows(_RETIRE_TIMEOUT_S)) + 5.0
     with _RETIRE_LOCK:
         in_flight, _RETIRE_THREADS[:] = list(_RETIRE_THREADS), []
     for t in in_flight:
         t.join(timeout=timeout)
         if t.is_alive():
             print(
-                "[session-reuse] WARNING: pool retirement did not finish within 60s",
+                f"[session-reuse] WARNING: pool retirement did not finish within {timeout:g}s",
                 flush=True,
             )
 
 
 def _worker_start_time(pid: int) -> bytes | None:
     """Read a worker's kernel start time without loading TRT-LLM eagerly."""
-    from tensorrt_llm.llmapi.mpi_session import _process_start_time
+    from tensorrt_llm.executor.mpi_session import _process_start_time
 
     return _process_start_time(pid)
 
@@ -159,6 +176,95 @@ def _kill_recorded_workers(real: _PoolSession) -> int:
     return killed
 
 
+def _recorded_workers_exited(real: _PoolSession, deadline: float) -> bool:
+    """Wait until ``deadline`` for this pool's recorded workers to exit."""
+    for pid, start_time in getattr(real, "_reuse_worker_pids", ()):
+        if start_time is None:
+            continue
+        while _worker_start_time(pid) == start_time:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+    return True
+
+
+def _escalate_pool_shutdowns(
+    pools: list[_PoolSession], threads: list[threading.Thread], timeout: float
+) -> list[_PoolSession]:
+    """Bound graceful shutdowns already running on ``threads``, one per pool.
+
+    A shutdown that returns within ``timeout`` with its recorded workers gone
+    stays graceful. Past ``timeout`` the recorded workers are SIGKILLed in two
+    cases: the shutdown is still running, or it returned while they are still
+    alive. The second is the dead-engine case: the pool was marked dead
+    (``release_exit_joins``), so its shutdown only queues the stop and skips
+    the executor join, the stop never reaches workers whose tasks never
+    return, and the library stops waiting for their exit after 30s. Workers
+    slower than that to exit land there too. Never starts a second
+    ``shutdown()``.
+
+    Returns the pools whose shutdown thread is still running at the end.
+    """
+    deadline = time.monotonic() + timeout
+    for t in threads:
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
+
+    wedged, lingering = [], []
+    for pool, thread in zip(pools, threads):
+        if thread.is_alive():
+            wedged.append((pool, thread))
+        elif not _recorded_workers_exited(pool, deadline):
+            lingering.append(pool)
+    for pool, _ in wedged:
+        killed = _kill_recorded_workers(pool)
+        print(
+            "[session-reuse] WARNING: pool shutdown did not finish within "
+            f"{timeout:g}s; sent SIGKILL to {killed} recorded worker(s)",
+            flush=True,
+        )
+    for pool in lingering:
+        killed = _kill_recorded_workers(pool)
+        print(
+            "[session-reuse] WARNING: pool shut down but its workers were still "
+            f"alive after {timeout:g}s; sent SIGKILL to {killed} recorded worker(s)",
+            flush=True,
+        )
+
+    # Killing a wedged worker releases its GPU allocation, and lets the
+    # already-running shutdown return if MPI reports the dead peers. Give
+    # that original thread a short bounded reap window; never start a
+    # concurrent second shutdown.
+    # A lingering pool's shutdown already returned, so nothing else waits
+    # for its killed workers to exit: wait here, so that the next pool does
+    # not race their GPU-memory release.
+    reap_window, release_window = _escalation_windows(timeout)
+    reap_deadline = time.monotonic() + reap_window
+    for _, t in wedged:
+        t.join(timeout=max(0.0, reap_deadline - time.monotonic()))
+    for pool in lingering:
+        _recorded_workers_exited(pool, reap_deadline)
+
+    still_alive = [(pool, thread) for pool, thread in wedged if thread.is_alive()]
+    for pool, _ in still_alive:
+        pool.release_exit_joins()
+
+    # release_exit_joins() marks the pool dead. It cannot unpark a thread
+    # already inside MPIPoolExecutor.shutdown(wait=True), which joins the
+    # executor's manager thread directly, and by then the executor no
+    # longer exposes that thread for the exit-join release either: the
+    # thread finishes only if MPI reports the killed peers. Give it this
+    # last bounded chance instead of returning immediately: drain runs
+    # inside a test (RPC construction seam, opt-out setup, failure fence),
+    # so a thread that terminates a moment later takes its transport
+    # threads with it across the test boundary, and pytest-threadleak
+    # charges the leak to whatever test happens to be running next.
+    release_deadline = time.monotonic() + release_window
+    for _, t in still_alive:
+        t.join(timeout=max(0.0, release_deadline - time.monotonic()))
+
+    return [pool for pool, thread in still_alive if thread.is_alive()]
+
+
 def _prefetcher():
     """The session-prefetch singleton when that layer is wired, else None.
 
@@ -193,6 +299,11 @@ class _ReusableSession:
 
     Everything else delegates to the real ``MpiPoolSession``. ``shutdown_abort``
     marks the pool dead so a crashed pool is never handed out again.
+
+    ``shutdown()`` retires the pool instead when a test failed while it was
+    checked out: a class- or module-scoped LLM holds its pool across tests and
+    returns it only at the scope's last teardown, after the failure fence in
+    ``session_reuse_hooks`` has run, so the fence cannot reach it.
     """
 
     def __init__(self, real, cache):
@@ -200,6 +311,7 @@ class _ReusableSession:
         self._cache = cache
         self._dead = False
         self._released = False
+        self._failed_items_at_acquire = cache.failed_items
 
     def __getattr__(self, name):
         # Only fires for names NOT set on the wrapper (plain attribute reads
@@ -212,6 +324,15 @@ class _ReusableSession:
         if self._dead or self._released:
             return
         self._released = True
+        if self._cache.failed_items > self._failed_items_at_acquire:
+            # The pool may carry worker-side state the health probe cannot
+            # see (the failure fence's reason): never hand it out again.
+            print(
+                "[session-reuse] retiring pool: a test failed while it was checked out",
+                flush=True,
+            )
+            self._cache._retire(self._real)
+            return
         self._cache._release(self._real)
 
     def shutdown_abort(self, *args, **kwargs):
@@ -230,6 +351,9 @@ class SessionReuseCache:
         self._pools = {}  # n_workers -> MpiPoolSession
         self._patched = set()
         self._suspended = False
+        # Failed test reports so far (session_reuse_hooks counts them): a pool
+        # checked out across a failure is retired at shutdown, not cached.
+        self.failed_items = 0
 
     @property
     def enabled(self) -> bool:
@@ -261,10 +385,15 @@ class SessionReuseCache:
     def _retire(real: _PoolSession, broken: bool = False) -> None:
         """Dispose of a pool in the background without blocking the test.
 
-        Healthy retires (lifetime cap, stale env snapshot, duplicate cache
-        slot) use a graceful ``shutdown()``: the workers are idle and exit
-        cleanly, and killing MPI-spawned children abnormally can upset the
-        MPI runtime in the parent process.
+        Other retires (lifetime cap, stale env snapshot, duplicate cache
+        slot, a test failed while the pool was checked out) use a graceful
+        ``shutdown()``: idle workers exit cleanly, and killing MPI-spawned
+        children abnormally can upset the MPI runtime in the parent process.
+        A pool checked out across a failed test may belong to a dead engine
+        whose workers never stop, and a retired pool is no longer cached, so
+        no later ``drain()`` reaches it: the retire bounds that shutdown
+        itself, as drain() does, and SIGKILLs the recorded workers only once
+        ``_RETIRE_TIMEOUT_S`` has passed without them exiting.
 
         ``broken=True`` (failed health probe) means the workers may be wedged
         in a collective: a graceful shutdown would block forever and leak
@@ -272,16 +401,35 @@ class SessionReuseCache:
         ``MPI_COMM_WORLD.Abort``, which kills the parent test process too.
         Instead SIGKILL the worker PIDs recorded at spawn (a discarded pool
         needs no graceful stop; the driver reclaims GPU memory on process
-        death) and then reap the client side.
+        death) and then reap the client side without joining the killed
+        worker world, which would never complete: the pool is marked dead
+        first (``release_exit_joins``, as ``MpiSession.abandon()`` does), so
+        its shutdown skips the executor join and only waits for the exit.
         """
+        timeout = _RETIRE_TIMEOUT_S
 
-        def _dispose() -> None:
-            if broken:
-                _kill_recorded_workers(real)
+        def _shutdown() -> None:
             try:
                 real.shutdown()
             except Exception:
                 pass
+
+        def _dispose() -> None:
+            if broken:
+                _kill_recorded_workers(real)
+                real.release_exit_joins()
+            # The one shutdown runs on its own thread so that this thread can
+            # bound it; daemon for the same reason as drain()'s threads.
+            shutdown = threading.Thread(
+                target=_shutdown, name="session-reuse-shutdown", daemon=True
+            )
+            shutdown.start()
+            if _escalate_pool_shutdowns([real], [shutdown], timeout):
+                print(
+                    "[session-reuse] WARNING: a retired pool's shutdown thread "
+                    "remains after worker termination",
+                    flush=True,
+                )
 
         t = threading.Thread(target=_dispose, daemon=True, name="session-reuse-retire")
         t.start()
@@ -308,7 +456,7 @@ class SessionReuseCache:
         pending = [n for n in _ALL_PATCH_TARGETS if n in sys.modules and n not in self._patched]
         if not pending:
             return
-        from tensorrt_llm.llmapi.mpi_session import MpiPoolSession as real_cls
+        from tensorrt_llm.executor.mpi_session import MpiPoolSession as real_cls
 
         cache = self
 
@@ -490,43 +638,7 @@ class SessionReuseCache:
 
         # Bound the whole parallel drain, rather than waiting ``timeout`` for
         # every pool in sequence. A healthy shutdown remains graceful.
-        deadline = time.monotonic() + timeout
-        for t in threads:
-            t.join(timeout=max(0.0, deadline - time.monotonic()))
-
-        wedged = [(pool, thread) for pool, thread in zip(pools, threads) if thread.is_alive()]
-        for pool, _ in wedged:
-            killed = _kill_recorded_workers(pool)
-            print(
-                "[session-reuse] WARNING: pool shutdown did not finish within "
-                f"{timeout:g}s; sent SIGKILL to {killed} recorded worker(s)",
-                flush=True,
-            )
-
-        # Killing a wedged worker should release its GPU allocation and let
-        # the already-running shutdown return. Give that original thread a
-        # short bounded reap window; never start a concurrent second shutdown.
-        reap_deadline = time.monotonic() + min(max(timeout, 1.0), 5.0)
-        for _, t in wedged:
-            t.join(timeout=max(0.0, reap_deadline - time.monotonic()))
-
-        still_alive = [(pool, thread) for pool, thread in wedged if thread.is_alive()]
-        for pool, _ in still_alive:
-            pool.release_exit_joins()
-
-        # release_exit_joins() *unblocks* the wedged shutdown (it drops the
-        # exit joins the thread is parked on) rather than merely marking it
-        # abandoned, so the thread normally finishes just after. Join it here
-        # instead of returning immediately: drain runs inside a test (RPC
-        # construction seam, opt-out setup, failure fence), so a thread that
-        # terminates a moment later takes its transport threads with it across
-        # the test boundary, and pytest-threadleak charges the leak to whatever
-        # test happens to be running next.
-        release_deadline = time.monotonic() + min(max(timeout, 1.0), 30.0)
-        for _, t in still_alive:
-            t.join(timeout=max(0.0, release_deadline - time.monotonic()))
-
-        leaked = [pool for pool, thread in still_alive if thread.is_alive()]
+        leaked = _escalate_pool_shutdowns(pools, threads, timeout)
         if leaked:
             print(
                 f"[session-reuse] WARNING: {len(leaked)} pool shutdown thread(s) "

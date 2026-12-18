@@ -14,15 +14,18 @@
 # limitations under the License.
 """CPU checks for the locality-domain partition helpers of the TRTLLM backend."""
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import trtllm as trtllm_backend
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
+    PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 
@@ -31,6 +34,8 @@ pytestmark = pytest.mark.cpu_only
 
 class _Metadata:
     """Stand-in exposing the fields the partition helpers touch."""
+
+    locality_domain_enabled: bool
 
     def __init__(self, num_ctx, num_gen, ctx_tokens=(), gen_tokens=(), use_spec_decoding=False):
         self._num_contexts = num_ctx
@@ -60,7 +65,6 @@ class _Metadata:
         self.spec_bl_tree_first_sparse_mask_offset_kv = None
         self.spec_decoding_bl_tree_mask = None
         self.spec_decoding_position_offsets = None
-        self.spec_decoding_position_offsets_cpp = None
         self.spec_decoding_position_offsets_for_cpp = None
 
     @property
@@ -216,6 +220,119 @@ def test_scoped_metadata_restores_after_exception():
         assert getattr(metadata, name) is value or getattr(metadata, name) == value
 
 
+def test_forward_closes_locality_partition_generator_before_except_handler():
+    """On dispatch failure, metadata restoration and runtime.join() complete before except runs."""
+    events: list[str] = []
+
+    class _FakeRuntime:
+        def fork(self) -> None:
+            events.append("fork")
+
+        def join(self) -> None:
+            events.append("join")
+
+        @contextlib.contextmanager
+        def partition_context(self, _domain_id: int):
+            events.append("enter_ctx")
+            try:
+                yield
+            finally:
+                events.append("exit_ctx")
+
+    runtime = _FakeRuntime()
+    metadata = trtllm_backend.TrtllmAttentionMetadata.__new__(
+        trtllm_backend.TrtllmAttentionMetadata
+    )
+    metadata._num_contexts = 1
+    metadata._num_generations = 1
+    metadata._num_ctx_tokens = 2
+    metadata._num_tokens = 3
+    metadata.locality_domain_enabled = True
+    metadata.max_context_q_len_override = None
+    metadata.is_cuda_graph = False
+    metadata.enable_ragged_verification = False
+    metadata.ragged_verify_lens = None
+    metadata.kv_lens_cuda_runtime = torch.tensor([2, 4], dtype=torch.int32)
+    metadata.kv_lens_runtime = torch.tensor([2, 4], dtype=torch.int32)
+    metadata.prompt_lens_cuda_runtime = torch.tensor([2, 1], dtype=torch.int32)
+    metadata.prompt_lens_cpu_runtime = torch.tensor([2, 1], dtype=torch.int32)
+    metadata.host_request_types_runtime = torch.tensor([0, 1], dtype=torch.int32)
+    metadata.host_total_kv_lens = torch.tensor([2, 4], dtype=torch.int64)
+    metadata.kv_cache_block_offsets = torch.zeros((1, 2, 2, 4), dtype=torch.int32)
+    metadata.workspace = torch.empty(0, dtype=torch.int8)
+    metadata.cuda_graph_workspace = None
+    metadata.workspace_reclaimable = True
+    metadata.enable_flash_mla = False
+    metadata.enable_helix = False
+    metadata.cross = None
+    metadata.beam_width = 1
+    metadata.use_spec_decoding = False
+    metadata.kv_cache_manager = None
+    metadata._max_seq_len_storage = 16
+
+    attn = trtllm_backend.TrtllmAttention.__new__(trtllm_backend.TrtllmAttention)
+    attn.layer_idx = 0
+    attn.local_layer_idx = 0
+    attn.num_heads = 2
+    attn.num_kv_heads = 1
+    attn.head_dim = 2
+    attn.v_head_dim = 2
+    attn.pos_embd_params = None
+    attn.sinks = None
+    attn.predicted_tokens_per_seq = 1
+    attn.is_mla_enable = False
+    attn.sparse_params = None
+    attn.has_fp8_kv_cache = False
+    attn.has_fp4_kv_cache = False
+    attn.has_fp8_qdq = False
+    attn.has_nvfp4 = False
+    attn.q_scaling = 1.0
+    attn.kv_scale_orig_quant = None
+    attn.kv_scale_quant_orig = None
+    attn.print_skip_softmax_stat = False
+    attn._quantize_sage_inputs = lambda *a, **k: None
+    attn._ensure_rope_table_size = lambda *a, **k: None
+
+    def _fake_partitions(q, k, v, md, fwd):
+        runtime.fork()
+        try:
+            saved_ctx = md._num_contexts
+            md._num_contexts = 0
+            try:
+                with runtime.partition_context(0):
+                    yield (q, k, v, fwd)
+            finally:
+                md._num_contexts = saved_ctx
+        finally:
+            runtime.join()
+
+    attn._attention_partitions = _fake_partitions
+
+    class _BoomFmha:
+        supports_workspace_reclamation = True
+
+        def forward(self, *args, **kwargs):
+            raise RuntimeError("workspace OOM")
+
+    attn._fmha_manager = SimpleNamespace(select=lambda *a, **k: _BoomFmha())
+    q = torch.empty((3, 8))
+    fwd = AttentionForwardArgs(
+        output=torch.empty((3, 4)),
+        attention_input_type=AttentionInputType.mixed,
+    )
+
+    caught = False
+    try:
+        attn.forward(q, None, None, metadata, forward_args=fwd)
+    except RuntimeError as exc:
+        caught = True
+        assert "workspace OOM" in str(exc)
+        # While exc (and its traceback) is still live, the partition generator must already be closed.
+        assert metadata._num_contexts == 1
+        assert events == ["fork", "enter_ctx", "exit_ctx", "join"]
+    assert caught
+
+
 def test_scoped_metadata_slices_generation_indexed_spec_inputs():
     num_ctx, num_gen = 1, 6
     metadata = _Metadata(
@@ -248,13 +365,76 @@ def test_scoped_metadata_slices_generation_indexed_spec_inputs():
         torch.testing.assert_close(
             metadata.spec_decoding_position_offsets, torch.arange(6, 18).view(4, 3)
         )
-        assert (
-            metadata.spec_decoding_position_offsets_cpp is metadata.spec_decoding_position_offsets
-        )
         assert metadata.spec_decoding_bl_tree_mask is domain1_mask
     assert metadata.spec_decoding_generation_lengths.numel() == num_gen
     assert metadata.spec_decoding_position_offsets.dim() == 1
     assert metadata.spec_decoding_bl_tree_mask is not domain1_mask
+
+
+def test_trtllm_metadata_spec_offsets_for_cpp_and_token_major_gen_view(monkeypatch):
+    """Real ``TrtllmAttentionMetadata`` exposes ``spec_decoding_position_offsets_for_cpp``,
+    slices ``spec_decoding_position_offsets`` cleanly under ``_locality_domain_metadata``,
+    and accepts ``token_sparse`` on ``token_major_gen_view``."""
+    from tensorrt_llm._torch.attention.backends.fmha import phased as phased_mod
+
+    num_ctx, num_gen = 1, 6
+    max_num_requests = 10
+    md = object.__new__(trtllm_backend.TrtllmAttentionMetadata)
+    md.max_num_requests = max_num_requests
+    md._num_contexts = num_ctx
+    md._num_generations = num_gen
+    md._num_ctx_tokens = 2
+    md._num_tokens = 2 + num_gen * 3
+    md._seq_lens = torch.tensor([2] + [3] * num_gen, dtype=torch.int32)
+    md._seq_lens_cuda = md._seq_lens.clone()
+    md.kv_lens_runtime = torch.tensor([2] + [8] * num_gen, dtype=torch.int32)
+    md.kv_lens_cuda_runtime = md.kv_lens_runtime.clone()
+    md.prompt_lens_cpu_runtime = torch.tensor([2] + [5] * num_gen, dtype=torch.int32)
+    md.prompt_lens_cuda_runtime = md.prompt_lens_cpu_runtime.clone()
+    md.host_request_types_runtime = torch.tensor([0] + [1] * num_gen, dtype=torch.int32)
+    md.host_total_kv_lens = torch.tensor([2, 48], dtype=torch.int64)
+    md.kv_cache_block_offsets = torch.arange(14).view(1, 7, 2)
+    md.block_ids_per_seq = None
+    md.is_spec_decoding_enabled = True
+    md.use_spec_decoding = True
+    md.is_spec_dec_dynamic_tree = True
+    md.spec_decoding_query_len = 3
+    md.spec_decoding_generation_lengths = torch.arange(num_gen)
+    md.spec_decoding_packed_mask = torch.arange(num_gen * 6).view(num_gen, 3, 2)
+    md.spec_decoding_bl_tree_mask_offset = torch.arange(num_gen) * 10
+    md.spec_bl_tree_first_sparse_mask_offset_kv = torch.arange(num_gen) * 100
+    md.spec_decoding_bl_tree_mask = torch.zeros(16, dtype=torch.int)
+    # Allocate oversized 1-D dynamic-tree capacity (max_num_requests=10 > num_gen=6,
+    # buf_dim=5 > query_len=3) with tail sentinels (-999) so reshaping by allocated
+    # capacity would mis-index domain 1.
+    buf_dim = 5
+    raw_offsets = torch.full((max_num_requests * buf_dim,), -999, dtype=torch.int32)
+    raw_offsets[: num_gen * 3] = torch.arange(num_gen * 3, dtype=torch.int32)
+    md.spec_decoding_position_offsets = raw_offsets
+    md.locality_domain_spec_decoding_bl_tree_masks = [None, torch.ones(16, dtype=torch.int)]
+    md.locality_domain_workspaces = None
+    md.locality_domain_cuda_graph_workspaces = None
+    md.locality_domain_cute_dsl_mla_split_plans = None
+    md.ragged_verify_lens = None
+    md._attn_num_rows = 0
+
+    monkeypatch.setattr(phased_mod, "get_sm_version", lambda: 107)
+    offsets_2d = md.spec_decoding_position_offsets_for_cpp
+    assert offsets_2d is not None and offsets_2d.shape == (max_num_requests, buf_dim)
+
+    # token_major_gen_view accepts optional token_sparse kwarg cleanly on the base class.
+    assert md.token_major_gen_view() is None
+    assert md.token_major_gen_view(token_sparse=False) is None
+    assert md.token_major_gen_view(token_sparse=True) is None
+
+    # Domain 1 owns generation requests 2..5 (batch rows 3..6) and must read compact rows 6..17,
+    # never striding by buf_dim=5 into the -999 tail.
+    ld_slice = _slice(ctx_req=(1, 1), gen_req=(3, 7), gen_tok=(6, 18), n=4)
+    with trtllm_backend._locality_domain_metadata(md, ld_slice, 1):
+        torch.testing.assert_close(
+            md.spec_decoding_position_offsets, torch.arange(6, 18, dtype=torch.int32).view(4, 3)
+        )
+    assert md.spec_decoding_position_offsets.dim() == 1
 
 
 def test_scoped_metadata_gives_each_domain_its_own_cute_dsl_mla_split_plan():
@@ -421,6 +601,60 @@ def test_mrope_overrides_follow_kernel_indexing():
 
     with pytest.raises(RuntimeError, match="cannot slice"):
         trtllm_backend._locality_domain_mrope_overrides(forward_args, ld_slice, num_ctx, 5)
+
+
+@pytest.mark.parametrize(
+    "num_live, ld_slice",
+    [
+        # Domain 1 holds context tokens [64, 127) of 127 live tokens.
+        (127, _slice(ctx_req=(1, 2), ctx_tok=(64, 127))),
+        # Domain 1 holds context tokens [32, 64) of 64 live tokens.
+        (64, _slice(ctx_req=(1, 2), ctx_tok=(32, 64))),
+    ],
+)
+def test_padded_mrope_table_slices_on_live_rows(num_live, ld_slice):
+    """A padded prefill graph packs a cos/sin row for every bucket row; attention trims it with q."""
+    bucket, row_width = 128, 128
+    cos_sin = torch.arange(bucket * row_width, dtype=torch.float).view(1, -1)
+    recorded = {}
+
+    def backend_forward(q, k, v, metadata, forward_args):
+        recorded["forward_args"] = forward_args
+        return forward_args.output
+
+    module = SimpleNamespace(
+        attn=SimpleNamespace(forward=backend_forward, layer_idx=0),
+        mapping=SimpleNamespace(has_cp_helix=lambda: False),
+        offers_gated_fp8_out=False,
+        _get_output_quant_flags=lambda: (False, False),
+    )
+    metadata = SimpleNamespace(
+        num_tokens=num_live,
+        mixed_precision_kv_staging=lambda layer_idx: contextlib.nullcontext(),
+    )
+    Attention._attn_impl(
+        module,
+        torch.zeros(bucket, 8),
+        None,
+        None,
+        metadata,
+        PredefinedAttentionMask.CAUSAL,
+        cos_sin,
+        None,
+        None,
+        None,
+        output=torch.zeros(bucket, 8),
+    )
+    forward_args = recorded["forward_args"]
+    # A view of the packed table, so a graph keeps reading it in place.
+    assert forward_args.mrope_rotary_cos_sin.data_ptr() == cos_sin.data_ptr()
+    assert forward_args.mrope_rotary_cos_sin.numel() == num_live * row_width
+
+    overrides = trtllm_backend._locality_domain_mrope_overrides(forward_args, ld_slice, 2, num_live)
+    start, end = ld_slice["ctx_token_start"], ld_slice["ctx_token_end"]
+    torch.testing.assert_close(
+        overrides["mrope_rotary_cos_sin"], cos_sin[:, start * row_width : end * row_width]
+    )
 
 
 def test_draft_context_without_manager_disables_partitioning():

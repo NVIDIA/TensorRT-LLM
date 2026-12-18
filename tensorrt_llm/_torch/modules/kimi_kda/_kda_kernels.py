@@ -214,7 +214,13 @@ _PREFILL_MODULE: Optional[ModuleType] = None
 _PREFILL_IMPORT_ERROR: Optional[Exception] = None
 
 
-@triton.jit(do_not_specialize=["num_requests"])
+# The per-request vectors are the generation rows of whole-batch tensors, sliced
+# from row ``num_contexts`` (``update_mamba_states``), so their alignment follows
+# the batch, as ``num_requests`` does; neither is part of the compile key.
+@triton.jit(
+    do_not_specialize=["num_requests"],
+    do_not_specialize_on_alignment=["state_indices_ptr", "num_accepted_ptr", "is_dummy_ptr"],
+)
 def _record_kda_replay_acceptance_kernel(
     prev_num_accepted_ptr,
     prev_num_accepted_stride,
@@ -341,6 +347,110 @@ def record_kda_replay_acceptance(
         )
 
 
+# The slot vectors are the generation rows of whole-batch tensors, sliced from
+# row ``num_contexts``, so their alignment follows the batch, as
+# ``num_requests`` does; neither is part of the compile key.
+@triton.jit(
+    do_not_specialize=["num_requests"],
+    do_not_specialize_on_alignment=["state_indices_ptr", "replay_indices_ptr"],
+)
+def _build_kda_mtp_replay_work_items_kernel(
+    work_items_ptr,
+    state_indices_ptr,
+    replay_indices_ptr,
+    history_len_ptr,
+    history_len_stride,
+    num_requests,
+    POSITION: tl.constexpr,
+    CACHE_SLOT: tl.constexpr,
+    HISTORY_LEN: tl.constexpr,
+    UNUSED: tl.constexpr,
+    REPLAY_SLOT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = rows < num_requests
+    slots = tl.load(state_indices_ptr + rows, mask=mask, other=0).to(tl.int32)
+    replay_slots = tl.load(replay_indices_ptr + rows, mask=mask, other=0).to(tl.int32)
+    lengths = tl.load(
+        history_len_ptr + replay_slots.to(tl.int64) * history_len_stride, mask=mask, other=0
+    )
+    row = work_items_ptr + rows * WIDTH
+    tl.store(row + POSITION, rows, mask=mask)
+    tl.store(row + CACHE_SLOT, slots, mask=mask)
+    tl.store(row + HISTORY_LEN, lengths, mask=mask)
+    tl.store(row + UNUSED, tl.zeros_like(rows), mask=mask)
+    tl.store(row + REPLAY_SLOT, replay_slots, mask=mask)
+
+
+def build_kda_mtp_replay_work_items(
+    state_indices: torch.Tensor,
+    replay_indices: torch.Tensor,
+    history_len: torch.Tensor,
+    work_items: torch.Tensor,
+) -> None:
+    """Snapshot the rows the KDA MTP commit processes, in one launch.
+
+    Row ``i`` of ``work_items`` becomes (decode position ``i``, recurrent-state
+    slot, accepted history length at replay, 0, replay slot), the ``WI_*``
+    columns of the KDA MTP commit. The launch shape depends only on the
+    host-side length, so the call is CUDA-graph capturable.
+
+    Args:
+        state_indices: ``[batch]`` int32/int64 recurrent-state slots, contiguous.
+        replay_indices: ``[batch]`` int32/int64 replay slots, contiguous.
+        history_len: ``[replay_slots]`` int32, may be strided (a column of the
+            per-slot replay count rows).
+        work_items: ``[>= batch, WI_MIN_WIDTH]`` contiguous int32.
+    """
+    from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_kda_mtp_commit import (
+        WI_HISTORY_LEN,
+        WI_MIN_WIDTH,
+        WI_POSITION,
+        WI_REPLAY_SLOT,
+        WI_STATE_SLOT,
+        WI_UNUSED,
+    )
+
+    device = history_len.device
+    num_requests = state_indices.numel()
+    if not (
+        _is_dense_vector(state_indices, device, _KDA_ACCEPTANCE_INDEX_DTYPES)
+        and _is_dense_vector(replay_indices, device, _KDA_ACCEPTANCE_INDEX_DTYPES)
+        and replay_indices.numel() == num_requests
+        and history_len.dtype == torch.int32
+        and history_len.dim() == 1
+        and work_items.device == device
+        and work_items.dtype == torch.int32
+        and work_items.dim() == 2
+        and work_items.shape[0] >= num_requests
+        and work_items.shape[1] == WI_MIN_WIDTH
+        and work_items.is_contiguous()
+    ):
+        raise ValueError("build_kda_mtp_replay_work_items: unsupported tensor layout")
+    if num_requests == 0:
+        return
+    with torch.cuda.device(device.index):
+        _build_kda_mtp_replay_work_items_kernel[
+            (triton.cdiv(num_requests, _KDA_ACCEPTANCE_BLOCK),)
+        ](
+            work_items,
+            state_indices,
+            replay_indices,
+            history_len,
+            history_len.stride(0),
+            num_requests,
+            POSITION=WI_POSITION,
+            CACHE_SLOT=WI_STATE_SLOT,
+            HISTORY_LEN=WI_HISTORY_LEN,
+            UNUSED=WI_UNUSED,
+            REPLAY_SLOT=WI_REPLAY_SLOT,
+            WIDTH=WI_MIN_WIDTH,
+            BLOCK=_KDA_ACCEPTANCE_BLOCK,
+        )
+
+
 def _load_prefill_module() -> ModuleType:
     """Import the in-tree prefill custom-op module (registers the op)."""
     global _PREFILL_MODULE, _PREFILL_IMPORT_ERROR
@@ -426,13 +536,35 @@ def kda_mtp_max_num_spec() -> int:
     return MAX_NUM_SPEC
 
 
-def kda_mtp_replay_num_spec(num_spec: int) -> Optional[int]:
+def is_kda_verify_shape_supported(
+    head_k_dim: int, head_dim: int, conv_kernel: Optional[int] = None
+) -> bool:
+    """Whether the optimized KDA verify kernels support this shape."""
+    return head_k_dim == 128 and head_dim == 128 and (conv_kernel is None or conv_kernel == 4)
+
+
+def kda_mtp_replay_num_spec(
+    num_spec: int,
+    *,
+    head_k_dim: Optional[int] = None,
+    head_dim: Optional[int] = None,
+    conv_kernel: Optional[int] = None,
+) -> Optional[int]:
     """Draft count to size the KDA replay caches for, or ``None``.
 
     ``None`` keeps the legacy intermediate verification buffers, so the
     module runs the sequential FLA verify: either the fused kernel cannot
-    run here, or ``num_spec`` exceeds what it supports.
+    run here, the head or convolution geometry is unsupported, or ``num_spec``
+    exceeds what it supports.
     """
+    if conv_kernel is not None and conv_kernel != 4:
+        return None
+    if (
+        head_k_dim is not None
+        and head_dim is not None
+        and not is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel=conv_kernel)
+    ):
+        return None
     if not is_kda_mtp_verify_available():
         return None
     max_num_spec = kda_mtp_max_num_spec()

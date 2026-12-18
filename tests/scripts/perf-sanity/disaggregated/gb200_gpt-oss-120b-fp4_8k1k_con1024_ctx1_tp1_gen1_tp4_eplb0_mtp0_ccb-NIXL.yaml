@@ -91,9 +91,7 @@ worker_config:
     max_num_tokens: 20000
     max_seq_len: 9000
     trust_remote_code: true
-    cuda_graph_config:
-      enable_padding: true
-      max_batch_size: 30
+    cuda_graph_config: null
     kv_cache_config:
       enable_block_reuse: false
       free_gpu_memory_fraction: 0.8

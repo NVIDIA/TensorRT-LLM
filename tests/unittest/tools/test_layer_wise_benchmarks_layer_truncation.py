@@ -1,0 +1,127 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU tests for the layer-wise benchmark's first-N-layers truncation."""
+
+import json
+import types
+
+import pytest
+
+from tensorrt_llm.tools.layer_wise_benchmarks import layer_truncation as lt
+
+pytestmark = pytest.mark.cpu_only
+
+
+def _config(n, **extra):
+    return types.SimpleNamespace(num_hidden_layers=n, architectures=["X"] * n, **extra)
+
+
+def test_truncates_top_level_and_text_config():
+    text = _config(10, layer_types=tuple(range(10)), full_attn_layers=[4, 8], sizes=[1, 2])
+    cfg = _config(10, text_config=text, layer_types=list("abcdefghij"))
+    assert lt.truncate_config(cfg, 4) == [
+        "num_hidden_layers",
+        "layer_types",
+        "text_config.num_hidden_layers",
+        "text_config.layer_types",
+    ]
+    assert cfg.num_hidden_layers == 4 and cfg.layer_types == list("abcd")
+    assert text.num_hidden_layers == 4 and text.layer_types == (0, 1, 2, 3)
+    # Index lists and lists of another length stay; models filter indices themselves.
+    assert text.full_attn_layers == [4, 8] and text.sizes == [1, 2]
+    assert cfg.architectures == ["X"] * 10
+
+
+def test_text_config_only():
+    text = _config(10)
+    cfg = types.SimpleNamespace(text_config=text)
+    assert lt.truncate_config(cfg, 3)
+    assert text.num_hidden_layers == 3
+
+
+def test_cuts_per_layer_lists_inside_dicts_and_restores():
+    sparse = {"sparse_attention_freq": [1, 0] * 5, "block_size": 64, "heads": [8, 8]}
+    cfg = _config(10, sparse_attention_config=sparse, layer_types=list("abcdefghij"))
+    assert lt.truncate_config(cfg, 4)
+    assert cfg.sparse_attention_config == {
+        "sparse_attention_freq": [1, 0, 1, 0],
+        "block_size": 64,
+        "heads": [8, 8],
+    }
+    assert sparse["sparse_attention_freq"] == [1, 0] * 5  # the caller's dict is not mutated
+    with lt.untruncated(cfg):
+        assert cfg.num_hidden_layers == 10 and cfg.sparse_attention_config is sparse
+        assert cfg.layer_types == list("abcdefghij")
+    assert cfg.num_hidden_layers == 4 and cfg.layer_types == list("abcd")
+    assert cfg.sparse_attention_config["sparse_attention_freq"] == [1, 0, 1, 0]
+
+
+def test_renumber_layer_patterns():
+    patterns = ["lm_head", "model.layers.78*", "model.layers.2.mlp.gate", "*layers.79.eh_proj"]
+    assert lt.renumber_layer_patterns(patterns, 4, 78) == [
+        "lm_head",
+        "model.layers.4*",
+        "model.layers.2.mlp.gate",
+        "*layers.5.eh_proj",
+    ]
+
+
+def test_smaller_model_untouched():
+    cfg = _config(5, layer_types=["a"] * 5)
+    assert not lt.truncate_config(cfg, 8)
+    assert cfg.num_hidden_layers == 5
+
+
+def test_filter_keeps_moves_and_drops():
+    entries = {
+        "language_model.model.layers.0.w": 0,
+        "language_model.model.layers.1.w": 1,
+        "language_model.model.layers.3.w": 3,
+        "model.language_model.layers.1.w": "glm1",  # GLM-5.3 spelling
+        "model.language_model.layers.2.w": "glm2",
+        "model.layers.4.mtp.w": 4,  # stored past the 4 layers: an MTP module
+        "layers.1.experts": "q1",  # ModelOpt quantized_layers spelling
+        "layers.2.experts": "q2",
+        "language_model.model.embed_tokens.weight": "e",
+        "vision_tower.encoder.layers.7.w": "v",
+    }
+    assert lt.filter_layer_keys(entries, 2, 4) == (3, 1)
+    assert entries == {
+        "language_model.model.layers.0.w": 0,
+        "language_model.model.layers.1.w": 1,
+        "model.language_model.layers.1.w": "glm1",
+        "model.layers.2.mtp.w": 4,
+        "layers.1.experts": "q1",
+        "language_model.model.embed_tokens.weight": "e",
+        "vision_tower.encoder.layers.7.w": "v",
+    }
+
+
+def test_filter_moves_onto_a_dropped_name_in_any_order():
+    # The MTP layer comes first and takes the name of dropped layer 2.
+    entries = {"model.layers.4.w": "mtp", "model.layers.2.w": "dropped", "model.layers.0.w": 0}
+    assert lt.filter_layer_keys(entries, 2, 4) == (1, 1)
+    assert entries == {"model.layers.2.w": "mtp", "model.layers.0.w": 0}
+
+
+def test_filter_moves_onto_another_moved_name():
+    # Two next-n layers past 4 layers, cut to 3: layer 5 lands on 4, the name layer 4 leaves.
+    entries = {
+        "model.layers.5.w": "mtp1",
+        "model.layers.4.w": "mtp0",
+        "model.layers.3.w": "dropped",
+    }
+    assert lt.filter_layer_keys(entries, 3, 4) == (1, 2)
+    assert entries == {"model.layers.3.w": "mtp0", "model.layers.4.w": "mtp1"}
+
+
+def test_filter_no_op_when_not_smaller():
+    entries = {"model.layers.5.w": 5}
+    assert lt.filter_layer_keys(entries, 8, 6) == (0, 0)
+    assert entries == {"model.layers.5.w": 5}
+
+
+def test_checkpoint_num_layers(tmp_path):
+    assert lt.checkpoint_num_layers(str(tmp_path)) is None
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {"num_hidden_layers": 93}}))
+    assert lt.checkpoint_num_layers(str(tmp_path)) == 93

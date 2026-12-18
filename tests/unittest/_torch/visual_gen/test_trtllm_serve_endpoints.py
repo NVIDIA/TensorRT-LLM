@@ -18,16 +18,26 @@ in OpenAIServer.register_visual_gen_routes():
 
 import asyncio
 import base64
+import contextlib
+import errno
+import gc
 import json
 import os
+import re
+import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import time
+import weakref
+from collections.abc import Callable, Generator
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
-from unittest.mock import patch
+from typing import TYPE_CHECKING, Any, Literal, Optional
+from unittest.mock import MagicMock, create_autospec, patch
 
 import httpx
 import pytest
@@ -35,16 +45,46 @@ import pytest_asyncio
 import torch
 from fastapi.testclient import TestClient
 from PIL import Image
+from pydantic import ValidationError
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._utils import AdjustedSteadyClock
-from tensorrt_llm.serve.openai_protocol import VideoJob
-from tensorrt_llm.serve.openai_server import _normalize_image_output
+from tensorrt_llm.media import encoding as media_encoding
+from tensorrt_llm.serve.openai_protocol import ImageGenerationRequest, VideoJob
+from tensorrt_llm.serve.openai_server import OpenAIServer, _normalize_image_output
 from tensorrt_llm.serve.visual_gen_metrics import SERVER_TIMING_HEADER
 from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
 from tensorrt_llm.visual_gen.output import VisualGenMetrics, VisualGenOutput
-from tensorrt_llm.visual_gen.params import prepare_reference_slots, validate_visual_gen_params
+from tensorrt_llm.visual_gen.params import (
+    VisualGenParams,
+    prepare_reference_slots,
+    validate_visual_gen_params,
+)
+
+if TYPE_CHECKING:
+    from tensorrt_llm.serve.openai_protocol import ImageEditRequest, VideoGenerationRequest
 
 pytestmark = pytest.mark.cpu_only
+
+# The real encoder entry points, taken before the autouse fixture replaces them, for the one
+# test that encodes an MP4.
+_REAL_SAVE_ENCODED_VIDEO = media_encoding._save_encoded_video
+_REAL_CHECK_FFMPEG_AVAILABLE = media_encoding._check_ffmpeg_available
+
+
+def _ffmpeg_with_libx264() -> Optional[str]:
+    """The path of an ffmpeg that has the libx264 encoder, or None."""
+    if not _REAL_CHECK_FFMPEG_AVAILABLE():
+        return None
+    ffmpeg = media_encoding._get_ffmpeg_path()
+    encoders = subprocess.run(
+        [ffmpeg, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    return ffmpeg if "libx264" in encoders.stdout else None
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +210,15 @@ def _drive_job_to_completion(client, video_id, timeout: float = 5.0):
     return None
 
 
+def _work_records(info, prefix: str) -> list[dict]:
+    """The JSON objects of the logged lines that start with ``prefix``."""
+    return [
+        json.loads(call.args[0][len(prefix) :])
+        for call in info.call_args_list
+        if call.args and isinstance(call.args[0], str) and call.args[0].startswith(prefix)
+    ]
+
+
 async def _adrive_job_to_completion(client, video_id, timeout: float = 10.0):
     """Async counterpart of :func:`_drive_job_to_completion` for the httpx
     ``AsyncClient`` — awaits polls on the live loop so the background task's
@@ -237,7 +286,7 @@ class MockVisualGen:
         # ``last_params`` is the engine's snapshot; ``last_route_params`` is the
         # object the route passed in, which the route may change afterwards.
         self.last_inputs = None
-        self.last_params = None
+        self.last_params: Optional[VisualGenParams] = None
         self.last_route_params = None
         # Resolved reference bytes per slot, recorded at generation time.
         self.last_ref_bytes = {}
@@ -440,6 +489,8 @@ class _ThreadSettlingTestClient(TestClient):
     deadline is a guard, not an expected wait.
     """
 
+    mock_gen: MockVisualGen
+
     def request(self, *args, **kwargs):
         response = super().request(*args, **kwargs)
         deadline = time.monotonic() + 10.0
@@ -452,7 +503,7 @@ class _ThreadSettlingTestClient(TestClient):
 def _create_server(
     generator: MockVisualGen,
     model_name: str = "test-model",
-) -> TestClient:
+) -> _ThreadSettlingTestClient:
     """Instantiate an OpenAIServer for VISUAL_GEN with a mocked generator.
 
     The server detects VisualGen generators via ``_is_visual_gen_instance``
@@ -480,15 +531,10 @@ def _create_server(
     return client
 
 
-def _create_async_client(generator: MockVisualGen, model_name: str = "test-model", **server_kwargs):
-    """Build the VISUAL_GEN server and return an ``httpx.AsyncClient`` over its
-    ASGI app.
-
-    The sync ``TestClient`` drives each request through a portal and does not run
-    the event loop between requests, so a detached ``/v1/videos`` background task
-    (and its offloaded encode) never progresses. Exercising the app on the
-    caller's live loop lets the background task run to completion.
-    """
+def _create_async_server(
+    generator: MockVisualGen, model_name: str = "test-model", **server_kwargs
+) -> tuple[OpenAIServer, httpx.AsyncClient]:
+    """Build the supported server and client so tests can enter its lifespan."""
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
     from tensorrt_llm.serve.openai_server import OpenAIServer
 
@@ -504,9 +550,17 @@ def _create_async_client(generator: MockVisualGen, model_name: str = "test-model
             metadata_server_cfg=None,
             **server_kwargs,
         )
-    return httpx.AsyncClient(
+    client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=server.app), base_url="http://testserver"
     )
+    return server, client
+
+
+def _create_async_client(
+    generator: MockVisualGen, model_name: str = "test-model", **server_kwargs
+) -> httpx.AsyncClient:
+    """Run requests on the caller's live loop so background tasks can progress."""
+    return _create_async_server(generator, model_name, **server_kwargs)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +681,13 @@ def _mock_video_encoding():
     ffmpeg availability so ``resolve_video_format`` always resolves to mp4.
     """
 
-    def _dummy_save_encoded_video(video, audio, output_path, frame_rate, audio_sample_rate=24000):
+    def _dummy_save_encoded_video(
+        video: torch.Tensor,
+        audio: torch.Tensor | None,
+        output_path: str,
+        frame_rate: float,
+        audio_sample_rate: int = 24000,
+    ) -> str:
         os.makedirs(os.path.dirname(str(output_path)) or ".", exist_ok=True)
         with open(str(output_path), "wb") as f:
             f.write(b"\x00\x00\x00\x1cftypisom" + b"\x00" * 32)
@@ -727,7 +787,7 @@ def test_a_server_starts_from_a_working_directory_it_cannot_write_to(tmp_path, m
     # The fallback creates a real directory, so point it inside tmp_path for
     # pytest to remove. Setting TMPDIR would not reach it: tempfile caches the
     # directory on first use, and this process has already used it.
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", (str(tmp_path)))
     read_only = tmp_path / "read_only"
     read_only.mkdir()
     read_only.chmod(0o555)
@@ -1121,20 +1181,18 @@ class TestImageGeneration:
 class TestImageEdit:
     """``/v1/images/edits`` support is gated by the loaded visual model."""
 
-    def _client(
+    def _generator(
         self,
-        tmp_path,
-        monkeypatch,
         *,
         image_output: Optional[torch.Tensor] = None,
         extra_param_specs: Optional[dict] = None,
         model: str = "Qwen/Qwen-Image-Layered",
         should_fail: bool = False,
         supports_image_edit: bool = True,
-    ):
+    ) -> MockVisualGen:
         from tensorrt_llm._torch.visual_gen.pipeline import RefSlotSpec, RoleSpec
 
-        gen = MockVisualGen(
+        return MockVisualGen(
             image_output=image_output if image_output is not None else _make_dummy_image_tensor(),
             extra_param_specs=extra_param_specs,
             model=model,
@@ -1148,8 +1206,16 @@ class TestImageEdit:
                 ),
             },
         )
+
+    def _client(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        **generator_kwargs: Any,
+    ) -> tuple[TestClient, MockVisualGen]:
+        gen = self._generator(**generator_kwargs)
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
-        return _create_server(gen, model_name=model), gen
+        return _create_server(gen, model_name=gen._model), gen
 
     @pytest.mark.parametrize(
         ("model", "supports_image_edit", "expected_status"),
@@ -1204,6 +1270,8 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 200
+        assert gen.last_params is not None
+        assert isinstance(gen.last_params.image_reference, list)
         assert gen.last_params.image_reference[0].format == "bytes"
         assert isinstance(gen.last_params.image_reference[0].content, bytes)
         assert gen.last_params.num_images_per_prompt == 2
@@ -1235,6 +1303,7 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 200
+        assert gen.last_params is not None
         assert (gen.last_params.width, gen.last_params.height) == expected_dimensions
 
     @pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads
@@ -1254,6 +1323,8 @@ class TestImageEdit:
         body = resp.json()
         url = body["data"][0]["url"]
         assert "/v1/images/" in url and "/content" in url
+        assert gen.last_params is not None
+        assert isinstance(gen.last_params.image_reference, list)
         assert gen.last_params.image_reference[0].format == "bytes"
         assert isinstance(gen.last_params.image_reference[0].content, bytes)
 
@@ -1477,6 +1548,8 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 200
+        assert gen.last_params is not None
+        assert isinstance(gen.last_params.image_reference, list)
         assert len(gen.last_params.image_reference) == 16
         assert len(resp.json()["data"]) == 1
         assert list(tmp_path.iterdir()) == []
@@ -1518,7 +1591,7 @@ class TestImageEdit:
         monkeypatch.setattr(
             visual_gen_utils.base64,
             "b64decode",
-            lambda *args, **kwargs: pytest.fail("oversized payload was decoded"),
+            (lambda *args, **kwargs: pytest.fail("oversized payload was decoded")),
         )
 
         resp = client.post(
@@ -1579,6 +1652,472 @@ class TestImageEdit:
 
         assert resp.status_code == 400
         assert gen.last_params is None
+
+    async def _probe_health_during_edit(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        gen: MockVisualGen,
+        reached: threading.Event,
+        release: threading.Event,
+        still_pending: Callable[[asyncio.Task[httpx.Response]], bool],
+        reach_failure_msg: str,
+    ) -> tuple[httpx.Response, httpx.Response, bool]:
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        client = _create_async_client(gen, model_name=gen._model)
+        try:
+            edit_task = asyncio.create_task(
+                client.post(
+                    "/v1/images/edits",
+                    json={
+                        "prompt": "split layers",
+                        "image": _b64_white_png_1x1(),
+                        "response_format": "b64_json",
+                    },
+                )
+            )
+            try:
+                assert await asyncio.to_thread(reached.wait, 5), reach_failure_msg
+                health = await asyncio.wait_for(client.get("/health"), timeout=5)
+                answered_while_pending = still_pending(edit_task)
+            finally:
+                release.set()
+                resp = await edit_task
+        finally:
+            await client.aclose()
+        return health, resp, answered_while_pending
+
+    @pytest.mark.threadleak(enabled=False)  # generate_async runs on a worker thread
+    @pytest.mark.asyncio
+    async def test_image_edit_does_not_block_the_event_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """While an edit generates, the loop still answers other requests.
+
+        The handler must submit the edit off the event loop and await the
+        handle, as image generation does; calling the blocking ``generate()``
+        on the loop would serialize every other request of the process
+        (``/health``, video polling, other edits) behind the running edit.
+        """
+        gen = self._generator()
+        entered = threading.Event()
+        release = threading.Event()
+        returned = threading.Event()
+        original = gen.generate_async
+
+        def _blocking_generate_async(
+            inputs: str | None = None, params: VisualGenParams | None = None
+        ) -> MockVisualGenResult:
+            entered.set()
+            try:
+                # Models a long generation; self-releases so a failure cannot
+                # hang the test. 5 s stalls the loop long enough for /health
+                # to observe the block without slowing the passing path.
+                release.wait(timeout=5)
+                return original(inputs=inputs, params=params)
+            finally:
+                returned.set()
+
+        monkeypatch.setattr(gen, "generate_async", _blocking_generate_async)
+        health, resp, answered_while_generating = await self._probe_health_during_edit(
+            tmp_path,
+            monkeypatch,
+            gen,
+            entered,
+            release,
+            lambda _edit_task: not returned.is_set(),
+            "the edit request never reached generate_async",
+        )
+
+        assert health.status_code == 200
+        assert resp.status_code == 200
+        assert answered_while_generating, (
+            "GET /health was answered only after the image edit's generation "
+            "returned: openai_image_edit blocks the event loop. Submit with "
+            "await asyncio.to_thread(self.generator.generate_async, ...) and "
+            "await handle.aresult(), as openai_image_generation does."
+        )
+
+    @pytest.mark.threadleak(enabled=False)  # the gated result waits on a worker thread
+    @pytest.mark.asyncio
+    async def test_image_edit_waits_for_its_result_without_blocking_the_event_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """While an edit waits for its result, the loop still answers other requests.
+
+        Submission returns at once here, and the handle resolves only after
+        ``/health`` has been answered. A handler that waits with the blocking
+        ``handle.result()`` (or ``generate()``) on the loop holds the loop
+        until that wait gives up, so ``/health`` is answered only afterwards.
+        """
+        gen = self._generator()
+        waiting = threading.Event()
+        health_answered = threading.Event()
+        resolved = threading.Event()
+        original = gen.generate_async
+
+        class _GatedResult:
+            """Result handle whose generation finishes once ``/health`` has answered."""
+
+            def __init__(self, inner: MockVisualGenResult) -> None:
+                self.request_id = inner.request_id
+                self._inner = inner
+
+            def __await__(self) -> Generator[object, None, VisualGenOutput]:
+                return self.aresult().__await__()
+
+            async def aresult(self, timeout: float | None = None) -> VisualGenOutput:
+                waiting.set()
+                try:
+                    await asyncio.to_thread(health_answered.wait, 5)
+                    return await self._inner.aresult()
+                finally:
+                    resolved.set()
+
+            def result(self, timeout: float | None = None) -> VisualGenOutput:
+                waiting.set()
+                try:
+                    # Self-releases so a handler that blocks the loop here
+                    # cannot hang the test.
+                    health_answered.wait(5)
+                    return self._inner.result()
+                finally:
+                    resolved.set()
+
+        def _gated_generate_async(
+            inputs: str | None = None, params: VisualGenParams | None = None
+        ) -> _GatedResult:
+            return _GatedResult(original(inputs=inputs, params=params))
+
+        monkeypatch.setattr(gen, "generate_async", _gated_generate_async)
+        health, resp, answered_while_waiting = await self._probe_health_during_edit(
+            tmp_path,
+            monkeypatch,
+            gen,
+            waiting,
+            health_answered,
+            lambda edit_task: not resolved.is_set() and not edit_task.done(),
+            "the edit request never waited for its generation result",
+        )
+
+        assert health.status_code == 200
+        assert resp.status_code == 200
+        assert answered_while_waiting, (
+            "GET /health was answered only after the image edit's result "
+            "resolved: openai_image_edit waits for generation on the event "
+            "loop. Await handle.aresult() instead of calling handle.result()."
+        )
+
+    @pytest.mark.threadleak(enabled=False)  # edit submission uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel_at", ["submit", "aresult", "timeout", None])
+    @pytest.mark.parametrize("fails", [False, True], ids=["success", "result-error"])
+    async def test_image_edit_consumes_result_after_cancellation(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cancel_at: Literal["submit", "aresult", "timeout"] | None,
+        fails: bool,
+    ) -> None:
+        """A cancelled edit still owns its submission and eventual result.
+
+        Only weak references escape the pending result: forcing GC while it
+        waits also checks that the server retains the generation task. Both a
+        late output and a late failure must be consumed without an unobserved
+        task exception, and the completed task must not stay on the server.
+        """
+        gen = self._generator(should_fail=fails)
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        entered = threading.Event()
+        release_submit = threading.Event()
+        waiting = asyncio.Event()
+        consumed = asyncio.Event()
+        futures: list[weakref.ReferenceType[asyncio.Future[None]]] = []
+        tasks: list[weakref.ReferenceType[asyncio.Task[VisualGenOutput]]] = []
+        original = gen.generate_async
+
+        class _PendingResult:
+            def __init__(self, inner: MockVisualGenResult) -> None:
+                self._inner = inner
+
+            async def aresult(self, timeout: float | None = None) -> VisualGenOutput:
+                future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                task = asyncio.current_task()
+                assert task is not None
+                futures.append(weakref.ref(future))
+                tasks.append(weakref.ref(task))
+                waiting.set()
+                await future
+                consumed.set()
+                return await self._inner.aresult(timeout=timeout)
+
+        def _submit(
+            inputs: str | None = None, params: VisualGenParams | None = None
+        ) -> _PendingResult:
+            entered.set()
+            if cancel_at == "submit":
+                assert release_submit.wait(5), "submission gate was never released"
+            return _PendingResult(original(inputs=inputs, params=params))
+
+        monkeypatch.setattr(gen, "generate_async", _submit)
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        unobserved: list[dict[str, object]] = []
+
+        def _exception_handler(
+            _loop: asyncio.AbstractEventLoop, context: dict[str, object]
+        ) -> None:
+            unobserved.append(context)
+
+        loop.set_exception_handler(_exception_handler)
+        client = _create_async_client(gen, model_name="Qwen/Qwen-Image-Layered")
+        request_task = asyncio.create_task(
+            client.post(
+                "/v1/images/edits",
+                json={
+                    "prompt": "split layers",
+                    "image": _b64_white_png_1x1(),
+                    "response_format": "b64_json",
+                },
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            if cancel_at != "submit":
+                await asyncio.wait_for(waiting.wait(), 5)
+            if cancel_at == "timeout":
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(request_task, timeout=0.01)
+            elif cancel_at is not None:
+                request_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(request_task, 5)
+            release_submit.set()
+            await asyncio.wait_for(waiting.wait(), 5)
+            gc.collect()
+            future = futures[0]()
+            assert future is not None and not future.cancelled(), (
+                "cancelling the edit lost or cancelled its result waiter"
+            )
+            future.set_result(None)
+            del future
+            await asyncio.wait_for(consumed.wait(), 5)
+            if cancel_at is None:
+                response = await asyncio.wait_for(request_task, 5)
+                assert response.status_code == (500 if fails else 200)
+            # Flush the task's completion callbacks before checking lifetime.
+            for _ in range(3):
+                await asyncio.sleep(0)
+            gc.collect()
+            generation_task = tasks[0]()
+            if cancel_at is not None:
+                assert generation_task is None, "server retained a completed edit task"
+            del generation_task
+            assert not unobserved, unobserved
+        finally:
+            release_submit.set()
+            for reference in futures:
+                future = reference()
+                if future is not None and not future.done():
+                    future.set_result(None)
+            if not request_task.done():
+                request_task.cancel()
+            await asyncio.gather(request_task, return_exceptions=True)
+            await client.aclose()
+            loop.set_exception_handler(previous_handler)
+
+    @pytest.mark.threadleak(enabled=False)  # finite off-loop submit and fake executor
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case",
+        ["cancelled-aresult", "normal", "no-edits", "finite-submit", "finite-submit-failure"],
+    )
+    async def test_image_edit_lifespan_settles_owned_tasks(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: Literal[
+            "cancelled-aresult", "normal", "no-edits", "finite-submit", "finite-submit-failure"
+        ],
+    ) -> None:
+        """Lifespan settles the edit owner before closing its result loop."""
+        from tensorrt_llm._torch.visual_gen.executor import DiffusionResponse
+        from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+        from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+
+        class _ResultExecutor:
+            def __init__(self) -> None:
+                self._event_loop = asyncio.new_event_loop()
+                self._stop = threading.Event()
+                self._ready = threading.Event()
+                self.waiting = threading.Event()
+                self.result_ready = asyncio.Event()
+                self.waiters: list[weakref.ReferenceType[asyncio.Task]] = []
+                self.response: DiffusionResponse | None = None
+                self.pending_at_close = -1
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+                assert self._ready.wait(5)
+
+            async def _serve(self) -> None:
+                self._ready.set()
+                while not self._stop.is_set():
+                    # Match the executor's poll cadence, not a cancellation ack.
+                    await asyncio.sleep(0.001)
+
+            def _run(self) -> None:
+                asyncio.set_event_loop(self._event_loop)
+                try:
+                    self._event_loop.run_until_complete(self._serve())
+                finally:
+                    self.pending_at_close = sum(
+                        (waiter := ref()) is not None and not waiter.done() for ref in self.waiters
+                    )
+                    self._event_loop.close()
+
+            async def await_responses(
+                self, request_id: int, timeout: float | None = None
+            ) -> DiffusionResponse:
+                task = asyncio.current_task()
+                assert task is not None
+                self.waiters.append(weakref.ref(task))
+                self.waiting.set()
+                await self.result_ready.wait()
+                assert self.response is not None
+                return self.response
+
+            async def wait_for_waiters_done(self) -> None:
+                async def _wait_for_done() -> None:
+                    waiters = [task for ref in self.waiters if (task := ref()) is not None]
+                    if not waiters:
+                        return
+                    await asyncio.wait(waiters)
+
+                future = asyncio.run_coroutine_threadsafe(_wait_for_done(), self._event_loop)
+                done, _ = await asyncio.wait((asyncio.wrap_future(future),), timeout=5)
+                assert done, "result waiters did not finish before executor shutdown"
+                future.result()
+
+            def shutdown(self) -> None:
+                self._stop.set()
+                self.thread.join(5)
+                assert not self.thread.is_alive()
+
+        gen = self._generator()
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        executor = _ResultExecutor()
+        submit_entered = threading.Event()
+        submit_finished = threading.Event()
+        release_submit = threading.Event()
+        finite_submit = case in {"finite-submit", "finite-submit-failure"}
+        errors: list[str] = []
+        monkeypatch.setattr("tensorrt_llm.serve.openai_server.logger.error", errors.append)
+        original = gen.generate_async
+
+        def _submit(
+            inputs: str | None = None, params: VisualGenParams | None = None
+        ) -> VisualGenResult:
+            submit_entered.set()
+            try:
+                if finite_submit:
+                    assert release_submit.wait(5), "submission gate was never released"
+                if case == "finite-submit-failure":
+                    raise ValueError("synthetic submission failure")
+                inner = original(inputs=inputs, params=params)
+                executor.response = DiffusionResponse(
+                    request_id=inner.request_id,
+                    output=PipelineOutput(image=inner.result().image),
+                )
+                return VisualGenResult(inner.request_id, executor)
+            finally:
+                submit_finished.set()
+
+        monkeypatch.setattr(gen, "generate_async", _submit)
+        server, client = _create_async_server(gen, model_name="Qwen/Qwen-Image-Layered")
+        edits_at_generator_shutdown: list[int] = []
+        cleanup_entered = asyncio.Event()
+        cleanup = server._shutdown_image_edit_tasks
+
+        async def _observe_cleanup() -> None:
+            cleanup_entered.set()
+            await cleanup()
+            await executor.wait_for_waiters_done()
+
+        monkeypatch.setattr(server, "_shutdown_image_edit_tasks", _observe_cleanup)
+
+        def _shutdown() -> None:
+            if case != "no-edits":
+                assert submit_finished.is_set(), "executor released before submission settled"
+            assert not server._image_edit_submissions
+            edits_at_generator_shutdown.append(len(server._image_edit_tasks))
+            executor.shutdown()
+
+        monkeypatch.setattr(gen, "shutdown", _shutdown)
+        request_task: asyncio.Task[httpx.Response] | None = None
+        exit_task: asyncio.Task[bool | None] | None = None
+        lifespan = server.app.router.lifespan_context(server.app)
+        entered = False
+        exited = False
+        try:
+            await lifespan.__aenter__()
+            entered = True
+            if case != "no-edits":
+                request_task = asyncio.create_task(
+                    client.post(
+                        "/v1/images/edits",
+                        json={
+                            "prompt": "split layers",
+                            "image": _b64_white_png_1x1(),
+                            "response_format": "b64_json",
+                        },
+                    )
+                )
+                assert await asyncio.to_thread(submit_entered.wait, 5)
+                if not finite_submit:
+                    assert await asyncio.to_thread(executor.waiting.wait, 5)
+                if case == "normal":
+                    executor._event_loop.call_soon_threadsafe(executor.result_ready.set)
+                    assert (await asyncio.wait_for(request_task, 5)).status_code == 200
+                else:
+                    request_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(request_task, 5)
+            exit_task = asyncio.create_task(lifespan.__aexit__(None, None, None))
+            if finite_submit:
+                await asyncio.wait_for(cleanup_entered.wait(), 5)
+                await asyncio.sleep(0)
+                assert not exit_task.done()
+                assert not edits_at_generator_shutdown
+                assert not submit_finished.is_set()
+                release_submit.set()
+            await asyncio.wait_for(exit_task, 5)
+            exited = True
+            assert edits_at_generator_shutdown == [0]
+            assert not server._image_edit_tasks
+            assert not server._image_edit_submissions
+            assert executor.pending_at_close == 0
+            if case == "finite-submit-failure":
+                assert any("synthetic submission failure" in message for message in errors), errors
+        finally:
+            release_submit.set()
+            try:
+                if entered and not exited:
+                    if exit_task is None:
+                        exit_task = asyncio.create_task(lifespan.__aexit__(None, None, None))
+                    await asyncio.wait_for(exit_task, 5)
+            finally:
+                try:
+                    if request_task is not None:
+                        if not request_task.done():
+                            request_task.cancel()
+                        await asyncio.gather(request_task, return_exceptions=True)
+                    if submit_entered.is_set():
+                        assert await asyncio.to_thread(submit_finished.wait, 5)
+                finally:
+                    try:
+                        executor.shutdown()
+                    finally:
+                        await client.aclose()
 
 
 # =========================================================================
@@ -2058,7 +2597,7 @@ class TestVideoGenerationAsync:
 
         Cancelling the task does not stop a callable the executor has already
         started, so the delete has to outwait it: ``output_paths`` is still
-        unset at that point and the route's cleanup would find nothing.
+        empty at that point and the route's cleanup would find nothing.
         """
         import threading
 
@@ -2402,33 +2941,67 @@ class TestGetVideoContent:
 
 
 class TestDeleteVideo:
-    def test_delete_video_success(self, tmp_path):
-        gen = MockVisualGen(video_output=_make_dummy_video_tensor())
-        os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
-        client = _create_server(gen)
+    _BODY = {"prompt": "Delete me", "size": "64x64", "seconds": 1.0, "fps": 8}
+    _HEADERS = {"content-type": "application/json"}
 
-        create_resp = client.post(
-            "/v1/videos",
-            json={"prompt": "Delete me", "size": "64x64", "seconds": 1.0, "fps": 8},
-            headers={"content-type": "application/json"},
-        )
-        video_id = create_resp.json()["id"]
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_delete_video_success(self, async_video_client, tmp_path):
+        resp = await async_video_client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+        video_id = resp.json()["id"]
+        assert await _adrive_job_to_completion(async_video_client, video_id) == "completed"
+        assert list(tmp_path.glob(f"{video_id}*"))  # the job wrote its output
 
-        # Write a dummy video file matching the batch naming convention.
-        (tmp_path / f"{video_id}_0.mp4").write_bytes(b"\x00" * 32)
-
-        resp = client.delete(f"/v1/videos/{video_id}")
+        resp = await async_video_client.delete(f"/v1/videos/{video_id}")
         assert resp.status_code == 200
-        data = resp.json()
-        assert data["deleted"] is True
+        assert resp.json()["deleted"] is True
 
-        # Verify it's gone from the store
-        resp = client.get(f"/v1/videos/{video_id}")
+        resp = await async_video_client.get(f"/v1/videos/{video_id}")
         assert resp.status_code == 404
+        assert list(tmp_path.glob(f"{video_id}*")) == []
 
-        # Verify file is deleted
-        assert not (tmp_path / f"{video_id}_0.mp4").exists()
-        os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_a_failed_delete_names_no_server_path(
+        self, async_video_client, tmp_path, monkeypatch
+    ):
+        resp = await async_video_client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+        video_id = resp.json()["id"]
+        assert await _adrive_job_to_completion(async_video_client, video_id) == "completed"
+
+        def remove(path):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+        monkeypatch.setattr(os, "remove", remove)
+        resp = await async_video_client.delete(f"/v1/videos/{video_id}")
+        assert resp.status_code == 500
+        assert "could not be deleted" in resp.text
+        assert str(tmp_path) not in resp.text
+
+    @pytest.mark.asyncio
+    async def test_delete_during_generation_keeps_a_file_the_job_did_not_write(
+        self, async_video_client, tmp_path, monkeypatch
+    ):
+        generating, finish = asyncio.Event(), asyncio.Event()
+        resolve = MockVisualGenResult.aresult
+
+        async def held_aresult(self, timeout=None):
+            generating.set()
+            await finish.wait()
+            return await resolve(self, timeout)
+
+        monkeypatch.setattr(MockVisualGenResult, "aresult", held_aresult)
+        resp = await async_video_client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 202, resp.text
+        video_id = resp.json()["id"]
+        await asyncio.wait_for(generating.wait(), 30)
+        # A file at the job's default name that the job never wrote.
+        earlier = tmp_path / f"{video_id}_0.mp4"
+        earlier.write_bytes(b"earlier")
+
+        resp = await async_video_client.delete(f"/v1/videos/{video_id}")
+        assert resp.status_code == 200 and resp.json() == {"deleted": True}
+        assert earlier.read_bytes() == b"earlier"
 
     def test_delete_video_not_found(self, video_client):
         resp = video_client.delete("/v1/videos/video_nonexistent")
@@ -2644,88 +3217,119 @@ class TestRouteEngineValidationError:
 
 
 # =========================================================================
-# Non-visual-gen routes keep FastAPI's default validation response
+# The visual-gen validation-error envelope (both entry points)
 # =========================================================================
 
 
-class TestNonVisualGenValidationResponse:
-    """Validation failures on non-visual-gen roles use the shared
-    ``OpenAIServer`` response shape (HTTP 400 + ``{"error": ...}``)
-    that existing integration coverage and clients expect (e.g.
-    ``test_malformed_json_request``). Only the visual-gen role swaps
-    in the LLM envelope.
+class TestVisualGenValidationErrorRendering:
+    """Characterize the visual-gen 422 envelope at both entry points.
 
-    The assertion is checked at the handler-closure level: rebuild
-    the exact dispatch installed in :meth:`OpenAIServer.__init__`
-    against a minimal FastAPI app so the assertion stays narrow and
-    the test doesn't need to spin up a full LLM-role server."""
+    Routes with a declared request model fail with FastAPI's
+    ``RequestValidationError``; handlers that build their own request
+    model (video sync/async, image edit, multipart) fail with pydantic's
+    ``ValidationError``. Every path must render the same JSON body.
+    These tests pin the full JSON body across both entry points.
+    """
 
-    def _build_app_with_dispatch(self, role):
-        """Return a FastAPI app wired with the production handler
-        dispatch, where ``role`` controls the branch the handler takes
-        on a ``RequestValidationError``."""
-        from fastapi import FastAPI
-        from fastapi.exceptions import RequestValidationError
-        from fastapi.responses import JSONResponse
-        from pydantic import BaseModel
+    # The exact envelope every unknown-field request below must produce.
+    _UNKNOWN_FIELD_BODY = {
+        "object": "error",
+        "message": "Unknown request field 'not_a_field'. Pass model-specific "
+        "parameters via 'extra_params' instead.",
+        "type": "BadRequestError",
+        "param": None,
+        "code": 422,
+    }
 
-        app = FastAPI()
+    def test_route_level_unknown_field_body_is_exact(self, image_client):
+        """``POST /v1/images/generations`` declares its request model, so an
+        unknown field arrives as a ``RequestValidationError``; the body is
+        pinned in full."""
+        resp = image_client.post(
+            "/v1/images/generations",
+            json={"prompt": "a cat", "not_a_field": 1},
+        )
+        assert resp.status_code == 422
+        assert resp.json() == self._UNKNOWN_FIELD_BODY
 
-        class _Body(BaseModel):
-            messages: list
+    def test_route_level_type_error_names_the_field(self, image_client: TestClient) -> None:
+        """Name the field without hard-coding Pydantic's type-error wording."""
+        payload = {"prompt": "a cat", "seed": "abc"}
+        with pytest.raises(ValidationError) as exc_info:
+            ImageGenerationRequest.model_validate(payload)
+        expected_msg = exc_info.value.errors()[0]["msg"]
 
-        @app.post("/route")
-        async def _route(body: _Body):
-            return {"ok": True}
-
-        @app.exception_handler(RequestValidationError)
-        async def _handler(_, exc):
-            if role == "VISUAL_GEN":
-                return _llm_envelope_branch(exc)
-            return JSONResponse(status_code=400, content={"error": str(exc)})
-
-        # Mirror :meth:`OpenAIServer._create_visual_gen_validation_error_response`
-        # inline so the test does not depend on instance state.
-        def _llm_envelope_branch(exc):
-            from http import HTTPStatus
-
-            from tensorrt_llm.serve.openai_protocol import ErrorResponse
-
-            error = ErrorResponse(
-                message="Validation failed",
-                type="BadRequestError",
-                code=HTTPStatus.UNPROCESSABLE_ENTITY.value,
-            )
-            return JSONResponse(
-                content=error.model_dump(),
-                status_code=HTTPStatus.UNPROCESSABLE_ENTITY.value,
-            )
-
-        return app
-
-    def test_non_visual_gen_role_returns_shared_400_error_body(self):
-        """Non-visual-gen roles return HTTP 400 with the shared
-        ``{"error": str(exc)}`` body that ``test_malformed_json_request``
-        and existing clients depend on."""
-        client = TestClient(self._build_app_with_dispatch(role="CONTEXT"))
-        resp = client.post("/route", json={"not_messages": []})
-        assert resp.status_code == 400
-        body = resp.json()
-        assert "error" in body
-        assert isinstance(body["error"], str)
-        # The visual-gen LLM envelope must not leak into non-VG paths.
-        assert "object" not in body
-        assert "type" not in body
-        assert "code" not in body
-
-    def test_visual_gen_role_uses_llm_envelope(self):
-        client = TestClient(self._build_app_with_dispatch(role="VISUAL_GEN"))
-        resp = client.post("/route", json={"not_messages": []})
+        resp = image_client.post("/v1/images/generations", json=payload)
         assert resp.status_code == 422
         body = resp.json()
-        assert body["type"] == "BadRequestError"
-        assert body["code"] == 422
-        assert "message" in body
+        _assert_llm_envelope(body, code=422)
+        assert body["message"] == f"seed: {expected_msg}"
+
+    def test_route_level_multiple_errors_are_joined(self, image_client: TestClient) -> None:
+        """Join every error with a semicolon and a space."""
+        payload = {"prompt": "a cat", "seed": "abc", "not_a_field": 1}
+        with pytest.raises(ValidationError) as exc_info:
+            ImageGenerationRequest.model_validate(payload)
+        errors = exc_info.value.errors()
+        assert [error["loc"] for error in errors] == [("seed",), ("not_a_field",)]
+        expected_message = f"seed: {errors[0]['msg']}; {self._UNKNOWN_FIELD_BODY['message']}"
+
+        resp = image_client.post("/v1/images/generations", json=payload)
+        assert resp.status_code == 422
+        assert resp.json() == {**self._UNKNOWN_FIELD_BODY, "message": expected_message}
+
+    def test_route_level_model_error_has_no_location_prefix(self, image_client: TestClient) -> None:
+        """Render a model-validator error without an empty location prefix."""
+        payload = {"prompt": "a cat", "width": 64}
+        with pytest.raises(ValidationError) as exc_info:
+            ImageGenerationRequest.model_validate(payload)
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        assert errors[0]["loc"] == ()
+
+        resp = image_client.post("/v1/images/generations", json=payload)
+        assert resp.status_code == 422
+        assert resp.json() == {**self._UNKNOWN_FIELD_BODY, "message": errors[0]["msg"]}
+
+    @pytest.mark.parametrize("url", ("/v1/videos/sync", "/v1/videos"))
+    def test_video_handler_level_body_matches_route_level(
+        self, video_client: TestClient, url: str
+    ) -> None:
+        """Both video handlers return the route-level 422 JSON body."""
+        resp = video_client.post(url, json={"prompt": "a cat", "not_a_field": 1})
+        assert resp.status_code == 422, resp.text
+        assert resp.json() == self._UNKNOWN_FIELD_BODY
+
+    def test_image_edit_handler_level_body_matches_route_level(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Image-edit validation returns the route-level 422 JSON body."""
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        edit_client = _create_server(
+            MockVisualGen(
+                image_output=_make_dummy_image_tensor(),
+                supports_image_edit=True,
+            )
+        )
+        resp = edit_client.post(
+            "/v1/images/edits",
+            json={"prompt": "a cat", "image": _b64_white_png_1x1(), "not_a_field": 1},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json() == self._UNKNOWN_FIELD_BODY
+
+    def test_multipart_handler_level_body_is_exact(self, video_client):
+        """The multipart path funnels through the same pydantic model and
+        renders the same envelope. The unknown field is sent as a plain
+        multipart text part (no filename) so it is the only validation
+        error and the JSON body matches the route-level one."""
+        resp = video_client.post(
+            "/v1/videos/sync",
+            data={"prompt": "a cat"},
+            files={"not_a_field": (None, "1")},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json() == self._UNKNOWN_FIELD_BODY
 
 
 # =========================================================================
@@ -2874,6 +3478,1452 @@ class TestVideoEncoderResponse:
         assert resp.status_code == 200
         # FileResponse for an AVI carries ``video/x-msvideo``.
         assert resp.headers["content-type"] == "video/x-msvideo"
+
+
+class TestVideoRequestX264:
+    """``x264_preset`` / ``x264_crf`` on a video request reach the MP4 save of
+    both video routes; unset fields leave the server's settings, and a request
+    whose output is not an MP4 is rejected."""
+
+    @pytest.fixture
+    def saves(self, monkeypatch, tmp_path):
+        """Record each save's keywords."""
+        calls = []
+
+        @mock_target("tensorrt_llm.visual_gen.output:VisualGenOutput.save")
+        def save(
+            self: VisualGenOutput,
+            path: "str | Path | list[str | Path]",
+            *,
+            format: Optional[str] = None,
+            frame_rate: Optional[float] = None,
+            audio_sample_rate: Optional[int] = None,
+            quality: int = 95,
+            x264_preset: Optional[media_encoding.X264Preset] = None,
+            x264_crf: Optional[int] = None,
+        ) -> "Path | list[Path]":
+            calls.append({"format": format, "x264_preset": x264_preset, "x264_crf": x264_crf})
+            paths = [Path(f"{p}.mp4") for p in path] if isinstance(path, list) else [Path(path)]
+            for written in paths:
+                written.write_bytes(b"mp4")
+            return paths if isinstance(path, list) else paths[0]
+
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        return calls
+
+    @staticmethod
+    def _body(**fields):
+        return {"prompt": "x264", "size": "32x32", "seconds": 1.0, "fps": 8, **fields}
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({}, (None, None)),
+            ({"x264_preset": "ultrafast", "x264_crf": 18}, ("ultrafast", 18)),
+            ({"x264_crf": 0}, (None, 0)),
+        ],
+        ids=["unset", "both", "crf-only"],
+    )
+    def test_sync_route_passes_the_request_settings_to_save(
+        self, video_client, saves, fields, expected
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        with patch.object(openai_video_routes.logger, "info") as info:
+            resp = video_client.post(
+                "/v1/videos/sync",
+                json=self._body(format="mp4", response_format="path", **fields),
+                headers={"content-type": "application/json"},
+            )
+        [record] = _work_records(info, "visual_gen_request: ")
+        assert record["job_id"].startswith("video_") and isinstance(record["request_id"], int)
+        assert resp.status_code == 200, resp.text
+        assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
+            ("mp4", *expected)
+        ]
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_async_route_passes_the_request_settings_to_save(self, async_video_client, saves):
+        from tensorrt_llm.serve import openai_video_routes
+
+        # The background job needs a live loop; see async_video_client.
+        with patch.object(openai_video_routes.logger, "info") as info:
+            resp = await async_video_client.post(
+                "/v1/videos",
+                json=self._body(format="mp4", x264_preset="veryfast", x264_crf=30),
+                headers={"content-type": "application/json"},
+            )
+        assert resp.status_code == 202, resp.text
+        [record] = _work_records(info, "visual_gen_request: ")
+        assert record["job_id"] == resp.json()["id"] and isinstance(record["request_id"], int)
+        status = await _adrive_job_to_completion(async_video_client, resp.json()["id"])
+        assert status == "completed"
+        assert [(c["format"], c["x264_preset"], c["x264_crf"]) for c in saves] == [
+            ("mp4", "veryfast", 30)
+        ]
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_async_route_encodes_an_mp4_with_the_request_settings(
+        self, tmp_path, monkeypatch
+    ):
+        """A real encode: the request's preset and CRF reach ffmpeg, and the downloaded MP4
+        decodes to the frames the pipeline returned."""
+        ffmpeg = _ffmpeg_with_libx264()
+        if ffmpeg is None:
+            pytest.skip("needs ffmpeg with the libx264 encoder")
+        num_frames, height, width = 6, 32, 48
+        levels = [16 + 32 * i for i in range(num_frames)]
+        video = torch.stack(
+            [torch.full((height, width, 3), level, dtype=torch.uint8) for level in levels]
+        )
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        client = _create_async_client(MockVisualGen(video_output=video))
+        try:
+            with (
+                patch.object(media_encoding, "_save_encoded_video", _REAL_SAVE_ENCODED_VIDEO),
+                patch.object(
+                    media_encoding, "_check_ffmpeg_available", _REAL_CHECK_FFMPEG_AVAILABLE
+                ),
+                patch.object(media_encoding.subprocess, "Popen", wraps=subprocess.Popen) as popen,
+            ):
+                resp = await client.post(
+                    "/v1/videos",
+                    json=self._body(
+                        size=f"{width}x{height}", format="mp4", x264_preset="ultrafast", x264_crf=0
+                    ),
+                    headers={"content-type": "application/json"},
+                )
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert (
+                    await _adrive_job_to_completion(client, video_id, timeout=60.0) == "completed"
+                )
+                content = await client.get(f"/v1/videos/{video_id}/content")
+        finally:
+            await client.aclose()
+        assert content.status_code == 200
+        assert content.headers["content-type"] == "video/mp4"
+
+        [cmd] = [call.args[0] for call in popen.call_args_list if "-crf" in call.args[0]]
+        assert (cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]) == ("ultrafast", "0")
+
+        downloaded = tmp_path / "downloaded.mp4"
+        downloaded.write_bytes(content.content)
+        decode = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-i",
+                str(downloaded),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=120,
+        )
+        # The stream's own size, as ffmpeg reports the input: "Video: h264 (...), ..., 48x32".
+        stream = re.search(r"Input #0.*?Video: h264.*?, (\d+)x(\d+)", decode.stderr.decode(), re.S)
+        assert stream is not None, decode.stderr.decode()
+        assert (int(stream.group(1)), int(stream.group(2))) == (width, height)
+        frames = torch.frombuffer(bytearray(decode.stdout), dtype=torch.uint8).reshape(
+            -1, height, width, 3
+        )
+        assert frames.shape[0] == num_frames
+        # CRF 0 is lossless in YUV; the RGB round trip moves a flat level by a step or two.
+        means = frames.float().mean(dim=(1, 2, 3))
+        assert torch.allclose(means, torch.tensor(levels, dtype=torch.float32), atol=2.0)
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fields", "env", "expected"),
+        [
+            ({"x264_preset": "veryfast", "x264_crf": 30}, None, ("veryfast", "30")),
+            ({}, "ultrafast", ("ultrafast", "23")),
+        ],
+        ids=["request", "server-variable"],
+    )
+    async def test_async_route_hands_the_settings_to_the_ffmpeg_command(
+        self, tmp_path, monkeypatch, fields, env, expected
+    ):
+        """Without an ffmpeg: the request's or the server's settings reach the libx264
+        command the real save and encoder build."""
+        if env is None:
+            monkeypatch.delenv("TRTLLM_VIDEO_ENCODING_X264_PRESET", raising=False)
+        else:
+            monkeypatch.setenv("TRTLLM_VIDEO_ENCODING_X264_PRESET", env)
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setenv(media_encoding._PIPE_MODE_ENV, "serial")
+        commands = []
+
+        def popen(cmd, **_kwargs):
+            commands.append(cmd)
+            Path(cmd[-1]).write_bytes(b"")  # the output file ffmpeg would write, for publication
+            process = MagicMock(returncode=0)
+            process.communicate.return_value = (b"", b"")
+            return process
+
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            with (
+                patch.object(media_encoding, "_save_encoded_video", _REAL_SAVE_ENCODED_VIDEO),
+                patch.object(
+                    media_encoding,
+                    "_get_video_encoder",
+                    return_value=media_encoding._FfmpegCliEncoder(),
+                ),
+                patch.object(media_encoding, "_get_ffmpeg_path", return_value="ffmpeg"),
+                patch.object(media_encoding.subprocess, "Popen", side_effect=popen),
+            ):
+                resp = await client.post(
+                    "/v1/videos",
+                    json=self._body(format="mp4", **fields),
+                    headers={"content-type": "application/json"},
+                )
+                assert resp.status_code == 202, resp.text
+                status = await _adrive_job_to_completion(client, resp.json()["id"])
+        finally:
+            await client.aclose()
+        assert status == "completed"
+        [cmd] = commands
+        assert (cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]) == expected
+
+    @staticmethod
+    def _multipart(**fields):
+        # (None, text) parts make a multipart form without a file upload.
+        return {
+            key: (None, str(value)) for key, value in TestVideoRequestX264._body(**fields).items()
+        }
+
+    def test_multipart_integer_text_crf_is_accepted(self, video_client, saves):
+        resp = video_client.post(
+            "/v1/videos/sync",
+            files=self._multipart(
+                format="mp4", response_format="path", x264_preset="slow", x264_crf="28"
+            ),
+        )
+        assert resp.status_code == 200, resp.text
+        assert [(c["x264_preset"], c["x264_crf"]) for c in saves] == [("slow", 28)]
+
+    @pytest.mark.parametrize("crf", ["18.0", "18.5", "abc", "52"])
+    def test_multipart_crf_that_is_not_an_integer_in_range_is_rejected(
+        self, video_client, saves, crf
+    ):
+        resp = video_client.post(
+            "/v1/videos/sync", files=self._multipart(format="mp4", x264_crf=crf)
+        )
+        assert resp.status_code == 422, resp.text
+        _assert_llm_envelope(resp.json(), code=422, message_contains="x264_crf")
+        assert saves == []
+
+    @pytest.mark.parametrize("route", ["/v1/videos/sync", "/v1/videos"])
+    @pytest.mark.parametrize("fmt", ["avi", "safetensors"])
+    def test_settings_on_a_non_mp4_output_are_rejected(self, video_client, route, fmt):
+        resp = video_client.post(
+            route,
+            json=self._body(format=fmt, x264_crf=18),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="MP4 output only")
+
+    @pytest.mark.parametrize("route", ["/v1/videos/sync", "/v1/videos"])
+    def test_the_refusal_names_the_tensor_format_an_auto_request_resolves_to(
+        self, action_video_client, route
+    ):
+        # format "auto" with a tensor-only parameter resolves to safetensors.
+        resp = action_video_client.post(
+            route,
+            json=self._body(x264_crf=18, extra_params={"action_mode": "policy"}),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="output is 'safetensors'")
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"x264_preset": "turbo"},
+            {"x264_crf": 52},
+            {"x264_crf": -1},
+            {"x264_crf": True},
+            {"x264_crf": 1.5},
+            {"x264_crf": 18.0},
+            {"x264_crf": "18"},
+            {"x264_crf": "18.0"},
+        ],
+        ids=[
+            "preset",
+            "crf-high",
+            "crf-low",
+            "crf-bool",
+            "crf-float",
+            "crf-whole-float",
+            "crf-string",
+            "crf-float-string",
+        ],
+    )
+    def test_invalid_settings_are_rejected(self, video_client, fields):
+        resp = video_client.post(
+            "/v1/videos/sync",
+            json=self._body(format="mp4", **fields),
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 422
+        _assert_llm_envelope(resp.json(), code=422, message_contains=next(iter(fields)))
+
+
+class TestFailedEncodeLeavesNoFiles:
+    """An encode that fails after writing bytes (ffmpeg exits nonzero once its input is fed)
+    leaves none of the request's files behind on either video route; other files stay."""
+
+    @pytest.fixture
+    def encodes(self):
+        """Every encode writes its file; the call numbered ``fail_on`` then raises."""
+        state = {"fail_on": None, "calls": 0}
+
+        def encode(video, audio, output_path, frame_rate, audio_sample_rate=24000):
+            state["calls"] += 1
+            with open(output_path, "wb") as f:
+                f.write(b"\x00\x00\x00\x1cftypisom partial")
+            if state["calls"] == state["fail_on"]:
+                raise RuntimeError("ffmpeg encoding failed: No space left on device")
+            return output_path
+
+        with patch.object(media_encoding, "_save_encoded_video", encode):
+            yield state
+
+    _BODY = {"prompt": "cleanup", "size": "64x64", "seconds": 1.0, "fps": 8}
+    _HEADERS = {"content-type": "application/json"}
+    # (videos the pipeline returns, encode call that fails)
+    _CASES = pytest.mark.parametrize(
+        ("batch", "fail_on"), [(1, 1), (2, 2)], ids=["only_file", "second_file"]
+    )
+
+    @staticmethod
+    def _generator(batch):
+        # A (B, T, H, W, C) tensor as returned, so a batch of two needs no request field.
+        return MockVisualGen(
+            video_output=_make_dummy_video_tensor().repeat(batch, 1, 1, 1, 1), batch_aware=False
+        )
+
+    @_CASES
+    def test_sync_route(self, tmp_path, monkeypatch, encodes, batch, fail_on):
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        (tmp_path / "unrelated.mp4").write_bytes(b"keep")
+        client = _create_server(self._generator(batch))
+        encodes["fail_on"] = fail_on
+        resp = client.post("/v1/videos/sync", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 500, resp.text
+        assert encodes["calls"] == fail_on
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["unrelated.mp4"]
+
+        encodes["fail_on"] = None
+        resp = client.post("/v1/videos/sync", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 200, resp.text
+        assert resp.content.startswith(b"\x00\x00\x00\x1cftypisom")
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @_CASES
+    async def test_async_route(self, tmp_path, monkeypatch, encodes, batch, fail_on):
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        (tmp_path / "unrelated.mp4").write_bytes(b"keep")
+        client = _create_async_client(self._generator(batch))
+        try:
+            encodes["fail_on"] = fail_on
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            assert resp.status_code == 202, resp.text
+            assert await _adrive_job_to_completion(client, resp.json()["id"]) == "failed"
+            assert encodes["calls"] == fail_on
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["unrelated.mp4"]
+
+            encodes["fail_on"] = None
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            video_id = resp.json()["id"]
+            assert await _adrive_job_to_completion(client, video_id) == "completed"
+            content = await client.get(f"/v1/videos/{video_id}/content")
+        finally:
+            await client.aclose()
+        assert content.status_code == 200
+        assert content.content.startswith(b"\x00\x00\x00\x1cftypisom")
+
+    @pytest.mark.parametrize("entry", ["file", "symlink", "dangling_symlink"])
+    def test_an_occupied_request_path_is_refused_before_any_encode(
+        self, tmp_path, monkeypatch, encodes, entry
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+        from tensorrt_llm.serve.openai_video_routes import _save_video_files
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+
+        target = tmp_path / "target.bin"
+        occupied = tmp_path / "vid_1.mp4"
+        if entry == "file":
+            occupied.write_bytes(b"earlier")
+        else:
+            if entry == "symlink":
+                target.write_bytes(b"earlier")
+            occupied.symlink_to(target)
+        before = sorted(p.name for p in tmp_path.iterdir())
+        output = VisualGenOutput(
+            video=_make_dummy_video_tensor().repeat(2, 1, 1, 1, 1), frame_rate=8
+        )
+        with pytest.raises(FileExistsError, match="already exists") as refused:
+            _save_video_files(output, [tmp_path / "vid_0", tmp_path / "vid_1"], {"format": "mp4"})
+        assert "vid_1" not in str(refused.value)  # the path goes to the server log only
+        assert any(str(occupied) in str(c.args[0]) for c in logged.error.call_args_list)
+        assert encodes["calls"] == 0
+        assert sorted(p.name for p in tmp_path.iterdir()) == before
+        if entry == "file":
+            assert occupied.read_bytes() == b"earlier"
+        elif entry == "symlink":
+            assert occupied.is_symlink() and target.read_bytes() == b"earlier"
+        else:
+            assert occupied.is_symlink() and not target.exists()
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("when", ["after_the_job_failed", "while_the_save_refuses"])
+    async def test_deleting_a_job_refused_for_an_occupied_path_keeps_that_file(
+        self, tmp_path, monkeypatch, encodes, when
+    ):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(
+            openai_video_routes,
+            "uuid",
+            SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed")),
+        )
+        occupied = tmp_path / "video_fixed_0.mp4"
+        occupied.write_bytes(b"earlier")
+        # "while_the_save_refuses": the save thread waits until a DELETE has cancelled the job,
+        # then refuses the occupied path, so the refusal reaches the job's cancellation drain.
+        entered, release = threading.Event(), threading.Event()
+        cancelled = asyncio.Event()
+        statuses = []
+        if when == "while_the_save_refuses":
+            save = openai_video_routes._save_video_files
+
+            def held_save(*args):
+                entered.set()
+                assert release.wait(30)
+                return save(*args)
+
+            monkeypatch.setattr(openai_video_routes, "_save_video_files", held_save)
+
+            async def signalling_shield(inner):
+                # The job awaits the save through this shield, so the DELETE's
+                # cancellation reaching the job raises here.
+                try:
+                    return await asyncio.shield(inner)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            routes_asyncio = SimpleNamespace(**{**vars(asyncio), "shield": signalling_shield})
+            monkeypatch.setattr(openai_video_routes, "asyncio", routes_asyncio)
+            upsert = VIDEO_STORE.upsert
+
+            async def recording_upsert(video_id, job):
+                statuses.append(job.status)
+                return await upsert(video_id, job)
+
+            monkeypatch.setattr(VIDEO_STORE, "upsert", recording_upsert)
+        client = _create_async_client(self._generator(1))
+        try:
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            assert resp.status_code == 202, resp.text
+            video_id = resp.json()["id"]
+            assert video_id == "video_fixed"
+            if when == "after_the_job_failed":
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                deleted = await client.delete(f"/v1/videos/{video_id}")
+            else:
+                assert await asyncio.to_thread(entered.wait, 30)
+                delete = asyncio.create_task(client.delete(f"/v1/videos/{video_id}"))
+                await asyncio.wait_for(cancelled.wait(), 30)
+                assert not delete.done()  # the DELETE waits on the cancelled job's held save
+                release.set()
+                deleted = await delete
+                # The refusal reached the cancellation drain, not the failure path.
+                assert "failed" not in statuses
+            after = await client.get(f"/v1/videos/{video_id}")
+        finally:
+            release.set()
+            await client.aclose()
+        assert deleted.status_code == 200 and deleted.json() == {"deleted": True}
+        assert after.status_code == 404
+        assert encodes["calls"] == 0
+        assert occupied.read_bytes() == b"earlier"
+
+
+class TestTensorSaveKeepsOtherFiles:
+    """A tensor-format save refuses an occupied path and removes what it wrote when it fails,
+    on either video route; other files stay."""
+
+    _BODY = {"prompt": "tensor", "size": "64x64", "seconds": 1.0, "fps": 8, "format": "pt"}
+    _HEADERS = {"content-type": "application/json"}
+    _CASES = pytest.mark.parametrize("case", ["failed_save", "occupied_path"])
+
+    @pytest.fixture
+    def saves(self, tmp_path, monkeypatch):
+        """Every save writes each of its files; with ``fail`` set it then raises."""
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(
+            openai_video_routes,
+            "uuid",
+            SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed")),
+        )
+        state = {"fail": False, "calls": 0}
+
+        def save(output, path, format=None, **kwargs):
+            state["calls"] += 1
+            for p in path:
+                Path(p).write_bytes(b"partial")
+            if state["fail"]:
+                raise RuntimeError("tensor save failed")
+            return [Path(p) for p in path]
+
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        return state
+
+    @staticmethod
+    def _arrange(tmp_path, saves, case):
+        """Set up the case; return the files the directory must hold afterwards."""
+        expected = {"unrelated.pt": b"keep"}
+        if case == "occupied_path":
+            # The second item's path, so the check covers every path of the batch.
+            expected["video_fixed_1.pt"] = b"earlier"
+        else:
+            saves["fail"] = True
+        for name, data in expected.items():
+            (tmp_path / name).write_bytes(data)
+        return expected
+
+    @staticmethod
+    def _generator():
+        return MockVisualGen(
+            video_output=_make_dummy_video_tensor().repeat(2, 1, 1, 1, 1), batch_aware=False
+        )
+
+    @_CASES
+    def test_sync_route(self, tmp_path, saves, case):
+        expected = self._arrange(tmp_path, saves, case)
+        client = _create_server(self._generator())
+        resp = client.post("/v1/videos/sync", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 500, resp.text
+        assert saves["calls"] == (1 if case == "failed_save" else 0)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == expected
+
+    @pytest.mark.asyncio
+    @_CASES
+    async def test_async_route(self, tmp_path, saves, case):
+        expected = self._arrange(tmp_path, saves, case)
+        client = _create_async_client(self._generator())
+        try:
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            assert resp.status_code == 202, resp.text
+            video_id = resp.json()["id"]
+            assert await _adrive_job_to_completion(client, video_id) == "failed"
+            deleted = await client.delete(f"/v1/videos/{video_id}")
+        finally:
+            await client.aclose()
+        assert deleted.status_code == 200
+        assert saves["calls"] == (1 if case == "failed_save" else 0)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == expected
+
+
+@pytest.mark.parametrize("kind", ["mp4", "pt"], ids=["encoded", "tensor"])
+class TestStagedSave:
+    """Route saves are staged privately and published without replacing any entry."""
+
+    @staticmethod
+    def _save(kind, tmp_path, save, n=2):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve.openai_video_routes import _save_tensor_files, _save_video_files
+
+        output = SimpleNamespace(save=lambda paths, **_: save(paths))
+        if kind == "mp4":
+            paths = [tmp_path / f"vid_{i}" for i in range(n)]
+            return _save_video_files(output, paths, {"format": "mp4"})
+        return _save_tensor_files(output, [tmp_path / f"vid_{i}.pt" for i in range(n)], "pt")
+
+    @staticmethod
+    def _temporary_directory(monkeypatch, path):
+        """Point only the routes module's temporary-directory lookup at ``path``, which exists."""
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        assert os.path.isdir(path)
+        monkeypatch.setattr(
+            openai_video_routes,
+            "tempfile",
+            SimpleNamespace(gettempdir=lambda: str(path), mkdtemp=tempfile.mkdtemp),
+        )
+
+    @staticmethod
+    def _write(paths, kind):
+        written = [Path(f"{p}.mp4") if kind == "mp4" else Path(p) for p in paths]
+        for path in written:
+            path.write_bytes(b"ours")
+        return written
+
+    def test_a_save_publishes_its_files_and_leaves_no_staging(self, tmp_path, kind):
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert [(p.parent, p.name) for p in saved] == [(tmp_path, n) for n in names]
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == dict.fromkeys(names, b"ours")
+
+    def test_a_failed_save_keeps_a_file_another_writer_created(self, tmp_path, kind):
+        other = tmp_path / f"vid_1.{kind}"
+
+        def save(paths):
+            self._write(paths[:1], kind)
+            other.write_bytes(b"other")  # after the pre-check, while item 0 fails
+            raise RuntimeError("encode failed")
+
+        with pytest.raises(RuntimeError, match="encode failed"):
+            self._save(kind, tmp_path, save)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {other.name: b"other"}
+
+    def test_a_name_taken_after_an_earlier_item_published_is_refused(
+        self, tmp_path, monkeypatch, kind
+    ):
+        other = tmp_path / f"vid_1.{kind}"
+        link, item0_published = os.link, []
+
+        def linking(src, dst):
+            if Path(dst) == other:
+                item0_published.append((tmp_path / f"vid_0.{kind}").exists())
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", linking)
+
+        def save(paths):
+            written = self._write(paths, kind)
+            other.write_bytes(b"other")
+            return written
+
+        with pytest.raises(FileExistsError, match="already exists") as refused:
+            self._save(kind, tmp_path, save)
+        assert str(tmp_path) not in str(refused.value)
+        # Item 0 was published before item 1 collided; only item 0 is withdrawn.
+        assert item0_published == [True]
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {other.name: b"other"}
+
+    def test_a_staging_directory_that_cannot_be_made_names_no_path(
+        self, tmp_path, monkeypatch, kind
+    ):
+        def mkdtemp(prefix, dir):
+            raise PermissionError(errno.EACCES, "Permission denied", f"{dir}/{prefix}x")
+
+        monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+        calls = []
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: calls.append(paths) or [])
+        assert str(tmp_path) not in str(failed.value) and calls == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_output_directory_removed_after_startup_is_made_again(self, tmp_path, kind):
+        gone = tmp_path / "removed"
+        saved = self._save(kind, gone, lambda paths: self._write(paths, kind))
+        assert [p.parent for p in saved] == [gone, gone]
+        assert sorted(p.name for p in gone.iterdir()) == [f"vid_0.{kind}", f"vid_1.{kind}"]
+
+    def test_a_staging_directory_left_behind_is_logged(self, tmp_path, monkeypatch, kind):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        monkeypatch.setattr(shutil, "rmtree", lambda path, ignore_errors=False: None)
+        self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert any("left behind" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_a_failed_staged_write_names_no_path(self, tmp_path, kind):
+        def save(paths):
+            raise PermissionError(errno.EACCES, "Permission denied", str(paths[0]))
+
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, save)
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_ffmpeg_failure_keeps_its_reason_without_the_staging_directory(self, tmp_path, kind):
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(f"ffmpeg encoding failed: {target}: Is a directory")
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path, save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: Is a directory"
+        )
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_failed_staged_write_logs_its_traceback(self, tmp_path, monkeypatch, kind):
+        from tensorrt_llm.serve import openai_video_routes
+
+        # The autospec keeps the logger's own signature, so a keyword it does not take fails.
+        logged = create_autospec(openai_video_routes.logger, spec_set=True)
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+
+        def save(paths):
+            raise PermissionError(errno.EACCES, "Permission denied", str(paths[0]))
+
+        with pytest.raises(OSError, match="could not be written"):
+            self._save(kind, tmp_path, save)
+        [message] = [c.args[0] for c in logged.error.call_args_list]
+        assert "Traceback" in message and "PermissionError" in message
+
+    def test_an_ffmpeg_failure_keeps_no_temporary_directory(self, tmp_path, monkeypatch, kind):
+        real = tmp_path / "real-tmp"
+        real.mkdir()
+        (tmp_path / "tmp").symlink_to(real)
+        self._temporary_directory(monkeypatch, tmp_path / "tmp")
+        out = tmp_path / "out"
+
+        def save(paths):
+            raise RuntimeError(
+                f"ffmpeg encoding failed: {tmp_path}/tmp/tmpa/audio.wav: No space left on device"
+                f" ({os.path.realpath(real)}/tmpa/audio.wav)"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, out, save)
+        assert str(failed.value) == (
+            "ffmpeg encoding failed: <temp-dir>/tmpa/audio.wav: No space left on device"
+            " (<temp-dir>/tmpa/audio.wav)"
+        )
+
+    @pytest.mark.parametrize("temp", ["root", "sibling"])
+    def test_an_ffmpeg_failure_masks_whole_directories_only(
+        self, tmp_path, monkeypatch, kind, temp
+    ):
+        root = tmp_path / "tmp"
+        root.mkdir()
+        self._temporary_directory(monkeypatch, "/" if temp == "root" else root)
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(
+                f"ffmpeg encoding failed: {target}: I/O error ({root}-other/x /srv{root}/y)"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: I/O error ({root}-other/x /srv{root}/y)"
+        )
+
+    def test_an_ffmpeg_failure_masks_the_default_temporary_directory_once(
+        self, tmp_path, monkeypatch, kind
+    ):
+        self._temporary_directory(monkeypatch, "/tmp")
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(
+                f"ffmpeg encoding failed: {target}: /tmp/tmpabc/audio.wav: I/O error"
+                " (/tmp-other/preset)"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: <temp-dir>/tmpabc/audio.wav:"
+            " I/O error (/tmp-other/preset)"
+        )
+
+    def test_an_ffmpeg_failure_naming_the_staging_directory_in_another_form_is_withheld(
+        self, tmp_path, kind
+    ):
+        # ffmpeg prints a control character in a path as "?", so the literal path does not match.
+        out = tmp_path / "stable-\atenant"
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else str(paths[0])
+            raise RuntimeError(f"ffmpeg encoding failed: {target.replace(chr(7), '?')}: too large")
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, out, save)
+        assert str(failed.value) == "ffmpeg encoding failed; the reason is in the server log."
+
+    def test_an_ffmpeg_failure_masks_directories_with_pattern_characters(
+        self, tmp_path, monkeypatch, kind
+    ):
+        temp = tmp_path / "tmp.*+?"
+        temp.mkdir()
+        self._temporary_directory(monkeypatch, temp)
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(f"ffmpeg encoding failed: {target}: {temp}/a.wav: I/O error")
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out[1]^$", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: <output-dir>/vid_0.{kind}: <temp-dir>/a.wav: I/O error"
+        )
+
+    def test_an_ffmpeg_failure_masks_directories_after_brackets_and_marks(
+        self, tmp_path, monkeypatch, kind
+    ):
+        temp = tmp_path / "tmp"
+        temp.mkdir()
+        self._temporary_directory(monkeypatch, temp)
+
+        def save(paths):
+            target = f"{paths[0]}.mp4" if kind == "mp4" else paths[0]
+            raise RuntimeError(
+                f"ffmpeg encoding failed: [{target}] <{temp}/a> `{temp}/b` |{temp}/c @{temp}/d"
+            )
+
+        with pytest.raises(RuntimeError) as failed:
+            self._save(kind, tmp_path / "out", save)
+        assert str(failed.value) == (
+            f"ffmpeg encoding failed: [<output-dir>/vid_0.{kind}] <<temp-dir>/a>"
+            " `<temp-dir>/b` |<temp-dir>/c @<temp-dir>/d"
+        )
+
+    def test_another_save_error_is_unchanged(self, tmp_path, kind):
+        def save(paths):
+            raise RuntimeError("Async generation intentionally failed")
+
+        with pytest.raises(RuntimeError, match="^Async generation intentionally failed$"):
+            self._save(kind, tmp_path, save)
+
+    def test_a_failed_link_rolls_back_and_names_no_path(self, tmp_path, monkeypatch, kind):
+        link = os.link
+
+        def failing_second_link(src, dst):
+            if Path(dst).name.startswith("vid_1"):
+                raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", failing_second_link)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []  # item 0 withdrawn, no staging left
+
+    @staticmethod
+    def _without_hard_links(monkeypatch):
+        def no_link(src, dst):
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(src), None, str(dst))
+
+        monkeypatch.setattr(os, "link", no_link)
+
+    @staticmethod
+    def _track_descriptors(monkeypatch):
+        """Return the descriptors ``os.open`` hands out from now on and ``os.close`` has not closed."""
+        open_, close = os.open, os.close
+        held = set()
+
+        def opening(*args, **kwargs):
+            fd = open_(*args, **kwargs)
+            held.add(fd)
+            return fd
+
+        def closing(fd):
+            held.discard(fd)
+            return close(fd)
+
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "close", closing)
+        return held
+
+    def test_without_hard_links_a_save_publishes_its_files(self, tmp_path, monkeypatch, kind):
+        self._without_hard_links(monkeypatch)
+        held = self._track_descriptors(monkeypatch)
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert [(p.parent, p.name) for p in saved] == [(tmp_path, n) for n in names]
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == dict.fromkeys(names, b"ours")
+        assert held == set()
+
+    def test_without_hard_links_a_name_taken_during_the_save_is_refused(
+        self, tmp_path, monkeypatch, kind
+    ):
+        self._without_hard_links(monkeypatch)
+        other = tmp_path / f"vid_1.{kind}"
+
+        def save(paths):
+            written = self._write(paths, kind)
+            other.write_bytes(b"other")
+            return written
+
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, save)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {other.name: b"other"}
+
+    def test_without_hard_links_the_staging_is_removed_with_no_descriptor_held(
+        self, tmp_path, monkeypatch, kind
+    ):
+        # Item 1's reservation fails as it would when descriptors run out. The batch rolls
+        # back, and every descriptor the save opened is closed before the staging directory
+        # is removed, so its removal does not compete with them.
+        open_, rmtree = os.open, shutil.rmtree
+        opened, open_at_removal = [], []
+
+        def opening(path, flags, *args, **kwargs):
+            if flags & os.O_EXCL and Path(path).name.startswith("vid_1"):
+                raise OSError(errno.EMFILE, "Too many open files", str(path))
+            fd = open_(path, flags, *args, **kwargs)
+            if not kwargs:
+                opened.append(fd)
+            return fd
+
+        def removing(path, ignore_errors=False):
+            for fd in opened:
+                with contextlib.suppress(OSError):
+                    os.fstat(fd)
+                    open_at_removal.append(fd)
+            return rmtree(path, ignore_errors=ignore_errors)
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(shutil, "rmtree", removing)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert open_at_removal == []
+        assert list(tmp_path.iterdir()) == []
+
+    def test_without_hard_links_a_batch_out_of_descriptors_leaves_nothing(self, tmp_path, kind):
+        # A real descriptor limit in a child process: five files, four free descriptors, so a
+        # reservation fails with EMFILE part way through the batch.
+        script = textwrap.dedent(
+            """
+            import errno, os, resource, sys
+            from pathlib import Path
+            from types import SimpleNamespace
+
+            from tensorrt_llm.serve.openai_video_routes import (
+                _save_tensor_files,
+                _save_video_files,
+            )
+
+
+            def no_link(src, dst):
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+
+
+            os.link = no_link
+            out, kind = Path(sys.argv[1]), sys.argv[2]
+
+
+            def save(paths, **_):
+                written = [Path(f"{p}.mp4") if kind == "mp4" else Path(p) for p in paths]
+                for path in written:
+                    path.write_bytes(b"ours")
+                return written
+
+
+            output = SimpleNamespace(save=save)
+            held = set()
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    os.fstat(int(name))
+                except OSError:
+                    continue  # the descriptor listdir itself used
+                held.add(int(name))
+            limit = free = 0
+            while free < 4:  # the limit bounds descriptor numbers, not their count
+                free += limit not in held
+                limit += 1
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+            probe = [os.open(os.devnull, os.O_RDONLY) for _ in range(4)]
+            try:
+                os.open(os.devnull, os.O_RDONLY)
+            except OSError as e:
+                assert e.errno == errno.EMFILE, e
+            else:
+                raise AssertionError("more than four descriptors are free")
+            for fd in probe:
+                os.close(fd)
+            try:
+                if kind == "mp4":
+                    paths = [out / f"vid_{i}" for i in range(5)]
+                    _save_video_files(output, paths, {"format": "mp4"})
+                else:
+                    _save_tensor_files(output, [out / f"vid_{i}.pt" for i in range(5)], "pt")
+            except OSError as e:
+                print("refused:", e)
+            else:
+                print("published")
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path), kind],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "refused: The video output could not be written." in result.stdout
+        assert list(tmp_path.iterdir()) == []
+
+    def test_without_hard_links_a_failed_close_after_a_failed_replace_keeps_the_error(
+        self, tmp_path, monkeypatch, kind
+    ):
+        open_, close = os.open, os.close
+        reservations = []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                reservations.append(fd)
+            return fd
+
+        def closing(fd):
+            close(fd)
+            if fd in reservations:
+                raise OSError(errno.EIO, "Input/output error")
+
+        def failing_replace(src, dst):
+            raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "close", closing)
+        monkeypatch.setattr(os, "replace", failing_replace)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_without_hard_links_a_failed_close_after_publication_is_logged(
+        self, tmp_path, monkeypatch, kind
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        open_, close = os.open, os.close
+        reservations = []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                reservations.append(fd)
+            return fd
+
+        def closing(fd):
+            close(fd)
+            if fd in reservations:
+                raise OSError(errno.EIO, "Input/output error")
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "close", closing)
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert [p.name for p in saved] == names
+        assert sorted(p.name for p in tmp_path.iterdir()) == names
+        assert any("close failed" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_without_hard_links_a_failed_replace_publishes_nothing(
+        self, tmp_path, monkeypatch, kind
+    ):
+        def failing_replace(src, dst):
+            raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "replace", failing_replace)
+        held = self._track_descriptors(monkeypatch)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []  # the reservation is removed after both tries
+        assert held == set()
+
+    def test_without_hard_links_a_replace_refused_while_reserved_is_retried_closed(
+        self, tmp_path, monkeypatch, kind
+    ):
+        # A file system that refuses to replace an open file: the first replace of each name
+        # fails with EBUSY, and the retry, with the reservation closed, publishes it.
+        replace, open_ = os.replace, os.open
+        reservations, refused = {}, []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags & os.O_EXCL:
+                reservations[Path(path)] = fd
+            return fd
+
+        def replacing(src, dst):
+            fd = reservations[Path(dst)]
+            try:
+                os.fstat(fd)
+            except OSError:
+                return replace(src, dst)  # the reservation is closed
+            refused.append(Path(dst).name)
+            raise OSError(errno.EBUSY, "Device or resource busy", str(src), None, str(dst))
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "replace", replacing)
+        held = self._track_descriptors(monkeypatch)
+        saved = self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        names = [f"vid_0.{kind}", f"vid_1.{kind}"]
+        assert refused == names
+        assert [p.name for p in saved] == names
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == dict.fromkeys(names, b"ours")
+        assert held == set()
+
+    def test_without_hard_links_rollback_keeps_a_file_that_replaced_a_published_one(
+        self, tmp_path, monkeypatch, kind
+    ):
+        # Another writer replaces published item 0 and then takes item 1's name, so item 1
+        # collides and the batch rolls back. The rollback must keep the other writer's item 0,
+        # even where the file system hands it the inode the published item 0 had.
+        replace, open_ = os.replace, os.open
+        item0, item1 = tmp_path / f"vid_0.{kind}", tmp_path / f"vid_1.{kind}"
+        pins = []
+
+        def opening(path, flags, *args, **kwargs):
+            fd = open_(path, flags, *args, **kwargs)
+            if flags == os.O_RDONLY and not kwargs:
+                pins.append(fd)
+            return fd
+
+        def replacing(src, dst):
+            replace(src, dst)
+            if Path(dst) == item0:
+                # The save still holds published item 0 open, so its inode cannot be reused.
+                assert any(os.path.samestat(os.fstat(fd), os.lstat(item0)) for fd in pins)
+                item0.unlink()
+                item0.write_bytes(b"other 0")
+                item1.write_bytes(b"other 1")
+
+        self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, "open", opening)
+        monkeypatch.setattr(os, "replace", replacing)
+        held = self._track_descriptors(monkeypatch)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            item0.name: b"other 0",
+            item1.name: b"other 1",
+        }
+        assert held == set()
+
+    @pytest.mark.parametrize("item", [0, 1, 2])
+    @pytest.mark.parametrize("hard_links", [True, False], ids=["link", "no-link"])
+    def test_a_publication_that_took_effect_before_its_error_is_withdrawn(
+        self, tmp_path, monkeypatch, kind, item, hard_links
+    ):
+        # A lost reply on network storage: the call takes effect on disk, then raises.
+        name = f"vid_{item}.{kind}"
+        call = "link" if hard_links else "replace"
+        effective = getattr(os, call)
+
+        def took_effect_then_failed(src, dst):
+            effective(src, dst)
+            if Path(dst).name == name:
+                raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+        if not hard_links:
+            self._without_hard_links(monkeypatch)
+        monkeypatch.setattr(os, call, took_effect_then_failed)
+        with pytest.raises(OSError, match="could not be written") as failed:
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind), n=3)
+        assert str(tmp_path) not in str(failed.value)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("item", [0, 1, 2])
+    def test_a_replayed_link_that_finds_its_own_entry_is_withdrawn(
+        self, tmp_path, monkeypatch, kind, item
+    ):
+        # A lost success reply and a retry: the link takes effect, and the retry finds the entry.
+        name, link = f"vid_{item}.{kind}", os.link
+
+        def replayed(src, dst):
+            link(src, dst)
+            if Path(dst).name == name:
+                link(src, dst)
+
+        monkeypatch.setattr(os, "link", replayed)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind), n=3)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_rollback_that_cannot_find_a_staged_file_is_a_warning(
+        self, tmp_path, monkeypatch, kind
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        link, item1 = os.link, tmp_path / f"vid_1.{kind}"
+
+        def linking(src, dst):
+            if Path(dst) == item1:
+                for staged in Path(src).parent.iterdir():
+                    staged.unlink()  # the staged files are gone before the rollback
+                raise FileExistsError(errno.EEXIST, "File exists", str(src), None, str(dst))
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", linking)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        # Item 0 cannot be told apart from another writer's file, so it is kept and reported.
+        assert [p.name for p in tmp_path.iterdir()] == [f"vid_0.{kind}"]
+        assert any("rollback left" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_a_published_file_already_gone_at_rollback_is_not_a_warning(
+        self, tmp_path, monkeypatch, kind
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        link, item0, item1 = os.link, tmp_path / f"vid_0.{kind}", tmp_path / f"vid_1.{kind}"
+
+        def linking(src, dst):
+            if Path(dst) == item1:
+                item0.unlink()  # another writer removes published item 0
+                item1.write_bytes(b"other")
+            return link(src, dst)
+
+        monkeypatch.setattr(os, "link", linking)
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, lambda paths: self._write(paths, kind))
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {item1.name: b"other"}
+        assert not any("rollback left" in str(c.args[0]) for c in logged.warning.call_args_list)
+
+    def test_a_link_placed_at_a_name_during_the_save_is_not_followed(self, tmp_path, kind):
+        target = tmp_path / "target.bin"
+        target.write_bytes(b"target")
+        link = tmp_path / f"vid_0.{kind}"
+
+        def save(paths):
+            link.symlink_to(target)
+            return self._write(paths, kind)
+
+        with pytest.raises(FileExistsError, match="already exists"):
+            self._save(kind, tmp_path, save)
+        assert link.is_symlink() and target.read_bytes() == b"target"
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted([target.name, link.name])
+
+
+class TestStagingErrorsNameNoPath:
+    """An OS error of a route save's staging, its write or its publication is logged with its
+    paths; the client, the job's error, status and list get a message without them."""
+
+    @staticmethod
+    def _inject(monkeypatch, failure):
+        if failure == "staging_directory":
+
+            def mkdtemp(prefix, dir):
+                raise PermissionError(errno.EACCES, "Permission denied", f"{dir}/{prefix}x")
+
+            monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+        elif failure == "staged_write":
+
+            def save(output, path, **kwargs):
+                raise OSError(errno.ENOSPC, "No space left on device", str(path[0]))
+
+            monkeypatch.setattr(VisualGenOutput, "save", save)
+        else:
+
+            def link(src, dst):
+                raise OSError(errno.EIO, "Input/output error", str(src), None, str(dst))
+
+            monkeypatch.setattr(os, "link", link)
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["staging_directory", "staged_write", "publication"])
+    @pytest.mark.parametrize("fmt", ["mp4", "pt"], ids=["encoded", "tensor"])
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error_names_no_server_path(
+        self, tmp_path, monkeypatch, route, fmt, failure
+    ):
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        self._inject(monkeypatch, failure)
+        body = {"prompt": "staging", "size": "64x64", "seconds": 1.0, "fps": 8, "format": fmt}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                listed = await client.get("/v1/videos")
+                assert status.status_code == 200 and listed.status_code == 200
+                seen = [job.error, status.text, listed.text]
+        finally:
+            await client.aclose()
+        assert all("could not be written" in text for text in seen)
+        assert all(str(tmp_path) not in text for text in seen)
+        assert any(str(tmp_path) in str(c.args[0]) for c in logged.error.call_args_list)
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestFfmpegFailureNamesNoStagingDirectory:
+    """An ffmpeg failure keeps its file name and reason but not the staging or temporary directory."""
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error(self, tmp_path, monkeypatch, route):
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(openai_video_routes, "logger", MagicMock())
+
+        def save(output, path, **kwargs):
+            raise RuntimeError(f"ffmpeg encoding failed: {path[0]}.mp4: Is a directory")
+
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        body = {"prompt": "ffmpeg", "size": "64x64", "seconds": 1.0, "fps": 8, "format": "mp4"}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                assert status.status_code == 200
+                seen = [job.error, status.text]
+        finally:
+            await client.aclose()
+        assert all(
+            "<output-dir>/video_" in text and "_0.mp4: Is a directory" in text for text in seen
+        )
+        assert all(str(tmp_path) not in text for text in seen)
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error_names_no_temporary_directory(
+        self, tmp_path, monkeypatch, route
+    ):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        temp = tmp_path / "tmp"
+        temp.mkdir()
+        # Only the routes module's lookup moves; the process's temporary directory stays.
+        monkeypatch.setattr(
+            openai_video_routes,
+            "tempfile",
+            SimpleNamespace(gettempdir=lambda: str(temp), mkdtemp=tempfile.mkdtemp),
+        )
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path / "media"))
+        monkeypatch.setattr(openai_video_routes, "logger", MagicMock())
+
+        def save(output, path, **kwargs):
+            raise RuntimeError(f"ffmpeg encoding failed: {temp}/tmpa/audio.wav: No space left")
+
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        body = {"prompt": "ffmpeg", "size": "64x64", "seconds": 1.0, "fps": 8, "format": "mp4"}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                assert status.status_code == 200
+                seen = [job.error, status.text]
+        finally:
+            await client.aclose()
+        assert all("<temp-dir>/tmpa/audio.wav: No space left" in text for text in seen)
+        assert all(str(tmp_path) not in text for text in seen)
+
+
+class TestOccupiedOutputPath:
+    """A refused occupied output path is named in the server log, never to the client."""
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fmt", ["mp4", "pt"], ids=["encoded", "tensor"])
+    @pytest.mark.parametrize("route", ["sync", "async"])
+    async def test_the_client_error_names_no_server_path(self, tmp_path, monkeypatch, route, fmt):
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(
+            openai_video_routes,
+            "uuid",
+            SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed")),
+        )
+        logged = MagicMock()
+        monkeypatch.setattr(openai_video_routes, "logger", logged)
+        occupied = tmp_path / f"video_fixed_0.{fmt}"
+        occupied.write_bytes(b"earlier")
+        body = {"prompt": "occupied", "size": "64x64", "seconds": 1.0, "fps": 8, "format": fmt}
+        headers = {"content-type": "application/json"}
+        client = _create_async_client(MockVisualGen(video_output=_make_dummy_video_tensor()))
+        try:
+            if route == "sync":
+                resp = await client.post("/v1/videos/sync", json=body, headers=headers)
+                assert resp.status_code == 500, resp.text
+                seen = [resp.text]
+            else:
+                resp = await client.post("/v1/videos", json=body, headers=headers)
+                assert resp.status_code == 202, resp.text
+                video_id = resp.json()["id"]
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                job = await VIDEO_STORE.get(video_id)
+                status = await client.get(f"/v1/videos/{video_id}")
+                listed = await client.get("/v1/videos")
+                assert status.status_code == 200 and listed.status_code == 200
+                seen = [job.error, status.text, listed.text]
+        finally:
+            await client.aclose()
+        assert all("already exists" in text for text in seen)
+        assert all(str(tmp_path) not in text and "video_fixed_0" not in text for text in seen)
+        assert any(str(occupied) in str(c.args[0]) for c in logged.error.call_args_list)
+        assert occupied.read_bytes() == b"earlier"
 
 
 class TestVideoTimingValidation:
@@ -3159,7 +5209,11 @@ class TestVideoEncoderFailsFast:
     def test_sync_route_fails_before_generate(self, video_client, monkeypatch, raiser):
         from tensorrt_llm.serve import openai_video_routes as routes
 
-        monkeypatch.setattr(routes, "resolve_video_format", raiser)
+        monkeypatch.setattr(
+            routes,
+            "resolve_video_format",
+            (raiser),
+        )
         # Record whether the generator was called so the assertion
         # locks in the fail-fast contract.
         video_client.mock_gen.last_inputs = None
@@ -3187,7 +5241,11 @@ class TestVideoEncoderFailsFast:
     def test_async_route_fails_before_queue(self, video_client, monkeypatch, raiser):
         from tensorrt_llm.serve import openai_video_routes as routes
 
-        monkeypatch.setattr(routes, "resolve_video_format", raiser)
+        monkeypatch.setattr(
+            routes,
+            "resolve_video_format",
+            (raiser),
+        )
         video_client.mock_gen.last_inputs = None
         resp = video_client.post(
             "/v1/videos",
@@ -3485,9 +5543,7 @@ def omni_generator(request):
     from tensorrt_llm._torch.visual_gen.pipeline import RefSlotSpec, RoleSpec
 
     if request.param == "minimax-h3-ref2va":
-        from tensorrt_llm._torch.visual_gen.models.minimax_h3.pipeline_minimax_h3 import (
-            MiniMaxH3Pipeline,
-        )
+        from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3 import MiniMaxH3Pipeline
 
         pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
         pipeline.workflow = "ref2va"
@@ -3699,7 +5755,11 @@ async def test_a_cancelled_request_keeps_its_parse_worker_until_the_parse_ends(
     release = threading.Event()
     submitted, started = [], []
 
-    async def counting_submit(self, request):
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._parse_visual_gen_params")
+    async def counting_submit(
+        self: "OpenAIServer",
+        request: "ImageGenerationRequest | ImageEditRequest | VideoGenerationRequest",
+    ) -> "VisualGenParams":
         # Hands the parse to the pool before its first await.
         submitted.append(request)
         return await submit(self, request)
@@ -3813,7 +5873,8 @@ class TestPathResponseStartupCheck:
         class _ReachedLlmInit(Exception):
             pass
 
-        def _init_llm(self, chat_template=None):
+        @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._init_llm")
+        def _init_llm(self: "OpenAIServer", chat_template: str | None = None) -> None:
             raise _ReachedLlmInit
 
         monkeypatch.setattr(BaseMediaIO, "_executor", None)

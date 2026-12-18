@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from queue import Empty, Queue
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import zmq
@@ -24,9 +24,10 @@ from tensorrt_llm.executor import (DetokenizedGenerationResultBase,
                                    GenerationRequest, GenerationResult,
                                    GenerationResultBase, PostprocWorker)
 from tensorrt_llm.executor.ipc import FusedIpcQueue, ZeroMqQueue
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.llmapi.utils import AsyncQueue
 from tensorrt_llm.metrics import MetricNames
@@ -45,6 +46,30 @@ WORLD_SIZE = mpi_world_size()
 @pytest.fixture(scope="module")
 def engine_path():
     return Path(tempfile.tempdir) / "llm_engine"
+
+
+def test_wait_first_completed_keeps_pending_result_after_duplicate():
+    done = Mock(spec=GenerationResult, request_id=1, _done=True)
+    pending = Mock(spec=GenerationResult, request_id=2, _done=False)
+    executor = MagicMock(spec=GenerationExecutor)
+    executor._results = MagicMock()
+
+    def active(request_id):
+        assert request_id == pending.request_id
+        # Complete the request between the first and second polls.
+        if executor._results.__contains__.call_count == 1:
+            return True
+        pending._done = True
+        return False
+
+    executor._results.__contains__.side_effect = active
+    results = GenerationExecutor.wait_first_completed(executor,
+                                                      [done, done, pending])
+    assert next(results) is done
+    assert not pending._done
+    assert next(results) is pending
+    assert pending._done
+    assert list(results) == []
 
 
 def test_invalid_sampling_params():
@@ -124,8 +149,9 @@ def test_result_stream_sequence_alignment(pytorch: bool, beam_search: bool,
                                           postproc: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
                                                             LlmResult, PyResult)
-    from tensorrt_llm.executor.result import (Logprob, LogProbsResult,
-                                              ResponseWrapper)
+    from tensorrt_llm.llmapi.engine_client.result import (Logprob,
+                                                          LogProbsResult,
+                                                          ResponseWrapper)
 
     result = GenerationResultBase(id=0,
                                   sampling_params=SamplingParams(
@@ -474,8 +500,8 @@ def test_handle_response_postproc_adds_prompt_tokens():
     the Prometheus prefix hit rate has no denominator.
     """
     sampling_params = SamplingParams(max_tokens=10)
-    result = GenerationResultBase(id=1, sampling_params=sampling_params)
-    result.prompt_token_ids = list(range(300))
+    request = GenerationRequest(list(range(300)), sampling_params).set_id(1)
+    result = GenerationResult(request)
 
     result._handle_response(
         PostprocWorker.Output(client_id=1,

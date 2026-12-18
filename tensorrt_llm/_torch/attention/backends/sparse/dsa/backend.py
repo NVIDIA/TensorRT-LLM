@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import torch
 
@@ -52,6 +52,14 @@ _NVFP4_MAX_BLOCK_SCALE = 448.0
 _NVFP4_MAX_VALUE = 6.0
 _NVFP4_MLA_KV_CACHE_AMAX_ENV = "TRTLLM_NVFP4_MLA_KV_CACHE_AMAX"
 _NVFP4_MLA_KV_CACHE_DEFAULT_AMAX = 100.0
+
+
+def _layer_uses_nvfp4_kv_cache(kv_cache_manager: Any, local_layer_idx: int) -> bool:
+    """Return whether ``local_layer_idx`` stores packed NVFP4 latent KV."""
+    get_primary_pool = getattr(kv_cache_manager, "get_primary_pool", None)
+    if callable(get_primary_pool):
+        return get_primary_pool(local_layer_idx).dtype == torch.int8
+    return getattr(kv_cache_manager, "dtype", None) == tensorrt_llm.bindings.DataType.NVFP4
 
 
 def _get_nvfp4_mla_kv_cache_amax() -> float:
@@ -185,7 +193,18 @@ class DSATrtllmAttention(TrtllmAttention):
                 is_generation=is_generation,
             )
             preserve_mtp_topk = metadata.in_mtp_draft_loop and self.indexer.mtp_index_share
-            if shared_topk_indices is not None and not preserve_mtp_topk:
+            if (
+                shared_topk_indices is not None
+                and not preserve_mtp_topk
+                and not (
+                    is_generation
+                    and metadata.skip_shared_topk_copy(
+                        self.get_local_layer_idx(metadata),
+                        topk_indices.shape,
+                        group_remap=_GROUP_REMAP,
+                    )
+                )
+            ):
                 shared_topk_indices[
                     phase_start : phase_start + topk_indices.shape[0],
                     : topk_indices.shape[1],
@@ -200,9 +219,9 @@ class DSATrtllmAttention(TrtllmAttention):
             return self._sparse_offload_arena_indices(topk_indices, metadata, forward_args), None
 
         local_layer_idx = self.get_local_layer_idx(metadata)
-        kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4 and not is_generation:
-            metadata._ensure_pool_view_cached()
+        is_nvfp4_layer = _layer_uses_nvfp4_kv_cache(metadata.kv_cache_manager, local_layer_idx)
+        if is_nvfp4_layer and not is_generation:
+            metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
             page_index_scale, layer_offset = (
                 metadata.kv_cache_manager.get_primary_pool_page_index_params(local_layer_idx)
             )
@@ -279,7 +298,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 None,
             )
 
-        if kv_cache_dtype == tensorrt_llm.bindings.DataType.NVFP4:
+        if is_nvfp4_layer:
             if prims_ts_reads_nvfp4_mla_records(metadata, self):
                 # PrimTS dequantizes the selected records itself; it takes the global rows.
                 return topk_indices_global, None
@@ -323,6 +342,7 @@ class DSATrtllmAttention(TrtllmAttention):
             return compact_indices, None
 
         if metadata.has_mixed_precision_high_rows:
+            kv_cache_dtype = getattr(metadata.kv_cache_manager, "dtype", None)
             raise NotImplementedError(
                 f"No DSA read path for mixed-precision high rows with a {kv_cache_dtype} pool"
             )
@@ -530,6 +550,8 @@ class DSATrtllmAttention(TrtllmAttention):
             if grouped is not None:
                 return grouped
 
+        if is_generation and self.indexer is None:
+            metadata.check_shared_topk_fallback(local_layer_idx)
         topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(
             topk_indices, metadata, local_layer_idx, is_generation
         )
@@ -570,15 +592,14 @@ class DSATrtllmAttention(TrtllmAttention):
                 struct["group_layer_ids"][leader],
                 struct["group_scale"][leader],
                 is_generation,
+                local_layer_idx=local_layer_idx,
             )
             metadata._group_remap_batched[leader] = batched
         else:
             # Shared layer: read the leader's precomputed batch. The batch is
             # cleared at every step boundary, so a present entry is from this
             # forward; still require it to match this layer's group slot and
-            # top-k shape, and otherwise fall back to the per-layer path. This
-            # makes any leader/follower ordering or shape mismatch a safe
-            # per-layer fallback rather than a stale/out-of-bounds read.
+            # top-k shape. A fallback is valid only if the leader published local TopK.
             batched = metadata._group_remap_batched.get(leader, None)
             if (
                 batched is None
@@ -586,6 +607,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 or batched.shape[1:] != topk_indices.shape
             ):
                 return None
+            metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
 
         return batched[slot]
 
@@ -641,7 +663,7 @@ class DSATrtllmAttention(TrtllmAttention):
             metadata.kv_cache_manager.kv_cache_pool_pointers,
             metadata.kv_cache_manager.kv_cache_pool_mapping,
             self._nvfp4_mla_kv_scale_orig_quant
-            if metadata.kv_cache_manager.dtype == tensorrt_llm.bindings.DataType.NVFP4
+            if _layer_uses_nvfp4_kv_cache(metadata.kv_cache_manager, local_layer_idx)
             else None,
             metadata.kv_cache_manager.mla_kv_cache_residual_dim,
             local_layer_idx,
