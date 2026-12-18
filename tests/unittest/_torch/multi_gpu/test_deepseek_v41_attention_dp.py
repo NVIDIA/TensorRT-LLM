@@ -1694,8 +1694,13 @@ def _run_engram_posted_flags() -> None:
     from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
 
     rank = tensorrt_llm.mpi_rank()
-    torch.cuda.set_device(rank)
-    mapping = Mapping(world_size=2, rank=rank, tp_size=2, gpus_per_node=2, enable_attention_dp=True)
+    local_rank, local_size = _local_mpi_topology()
+    torch.cuda.set_device(local_rank)
+    main = torch.cuda.current_stream()
+    push_stream = torch.cuda.Stream()
+    mapping = Mapping(
+        world_size=2, rank=rank, tp_size=2, gpus_per_node=local_size, enable_attention_dp=True
+    )
     heads = 6
     checkpoint = _exchange_checkpoint(heads, mxfp4=True)
     with torch.device("cuda"):
@@ -1712,20 +1717,36 @@ def _run_engram_posted_flags() -> None:
         )
         assert exchange._use_sm103_cuda and exchange._cuda_rlx == (capacity == 256)
         exchange._state[0] = -2  # The next epoch wraps from 0xFFFFFFFE to 1.
-        for step, counts in enumerate(([capacity, 3], [0, 7], [11, 13])):
-            indices = [_indices(rank + 7 * step + layer, counts[rank], heads) for layer in range(2)]
-            round_ = exchange.exchange_hashes(indices, counts)
-            for layer in range(2):
-                exchange.push(round_, layer, table)
-            received = [exchange.receive(round_, layer) for layer in range(2)]
+        patterns = ([capacity, 3], [0, 7], [11, 13], [11, 13], [11, 13])
+        inputs = [
+            [_indices(rank + 7 * step + layer, counts[rank], heads) for layer in range(2)]
+            for step, counts in enumerate(patterns)
+        ]
+        observed = []
+        for step, (counts, indices) in enumerate(zip(patterns, inputs, strict=True)):
+            # Check the snapshot first, then issue consecutive serving rounds with fresh IDs.
+            round_ = exchange.exchange_hashes(indices, counts, gather_hashes=step == 0)
+            push_stream.wait_stream(main)
+            with torch.cuda.stream(push_stream):
+                for layer in range(2):
+                    exchange.push(round_, layer, table)
+            main.wait_stream(push_stream)
+            # Preserve borrowed rows before the next round overwrites them.
+            received = [
+                exchange.receive(round_, layer, zero_copy=True).clone() for layer in range(2)
+            ]
+            observed.append((round_, received))
+        for step, (round_, received) in enumerate(observed):
+            counts = patterns[step]
             assert round_.counts.tolist() == counts
             for layer, rows in enumerate(received):
-                for peer, count in enumerate(counts):
-                    expected = _indices(peer + 7 * step + layer, count, heads)
-                    assert torch.equal(round_.gathered[peer, layer, :count], expected)
-                reference = _dense_lookup(indices[layer], heads, checkpoint)
+                if step == 0:
+                    for peer, count in enumerate(counts):
+                        expected = _indices(peer + layer, count, heads)
+                        assert torch.equal(round_.gathered[peer, layer, :count], expected)
+                reference = _dense_lookup(inputs[step][layer], heads, checkpoint)
                 assert torch.equal(rows.view(torch.int16), reference.view(torch.int16))
-        assert exchange._state[0].item() == 3
+        assert exchange._state[0].item() == len(patterns)
         torch.cuda.synchronize()
         MPI.COMM_WORLD.Barrier()
 
