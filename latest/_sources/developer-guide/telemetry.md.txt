@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-437 captured fields.
+440 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -175,6 +175,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.disk_write_through` | `bool` | `value` |  |
 | `kv_cache_config.dtype` | `allowlist` | `categorical` | `auto`, `float16`, `bfloat16`, `float32`, `fp8`, `fp8_ds_mla`, `nvfp4`, `mixed_nvfp4_fp8`, `mixed_nvfp4_float16`, `mixed_nvfp4_bfloat16` |
 | `kv_cache_config.enable_block_reuse` | `bool` | `value` |  |
+| `kv_cache_config.enable_disagg_completion_reservation` | `bool` | `value` |  |
 | `kv_cache_config.enable_kv_pool_rebalance` | `bool` | `value` |  |
 | `kv_cache_config.enable_partial_reuse` | `bool` | `value` |  |
 | `kv_cache_config.enable_swa_scratch_reuse` | `bool` | `value` |  |
@@ -407,6 +408,8 @@ unset or when the safety sanitizer rejects the runtime value.
 | `speculative_config.begin_thinking_phase_token` | `int` | `value` |  |
 | `speculative_config.block_size` | `int\|none` | `value` |  |
 | `speculative_config.confidence_min_predicted_gain` | `float` | `value` |  |
+| `speculative_config.context_kv_dtype` | `literal` | `categorical` | `auto` |
+| `speculative_config.context_kv_only` | `bool` | `value` |  |
 | `speculative_config.context_recompute_tail` | `int\|none` | `value` |  |
 | `speculative_config.decoding_type` | `literal` | `categorical` | `AUTO`, `DFlash`, `DSpark`, `Draft_Target`, `Eagle3`, `Eagle`, `MTP`, `NGram`, `PARD`, `SA`, `SaveState`, `User_Provided` |
 | `speculative_config.draft_lm_head_dtype` | `literal` | `categorical` | `auto`, `mxfp8` |

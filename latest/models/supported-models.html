@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -2294,7 +2294,7 @@ For full documentation, see the <a class="reference internal" href="visual-gener
 <aside class="footnote brackets" id="id56" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>11<span class="fn-bracket">]</span></span>
 <span class="backrefs">(<a role="doc-backlink" href="#id2">1</a>,<a role="doc-backlink" href="#id26">2</a>)</span>
-<p>DeepSeek-V4 is only supported on Blackwell GPUs (<code class="docutils literal notranslate"><span class="pre">SM100+</span></code>). See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example README</a> for setup and parallelism.</p>
+<p>DeepSeek-V4 is only supported on Blackwell GPUs (<code class="docutils literal notranslate"><span class="pre">SM100+</span></code>). See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example README</a> for setup and parallelism.</p>
 </aside>
 <aside class="footnote brackets" id="id57" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>12<span class="fn-bracket">]</span></span>
@@ -2304,7 +2304,7 @@ For full documentation, see the <a class="reference internal" href="visual-gener
 <aside class="footnote brackets" id="id58" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>13<span class="fn-bracket">]</span></span>
 <span class="backrefs">(<a role="doc-backlink" href="#id97">1</a>,<a role="doc-backlink" href="#id98">2</a>)</span>
-<p>Cosmos3-Nano and Cosmos3-Super Reasoner checkpoints use <code class="docutils literal notranslate"><span class="pre">Cosmos3ForConditionalGeneration</span></code>. Cosmos3-Edge Reasoner uses <code class="docutils literal notranslate"><span class="pre">Cosmos3EdgeForConditionalGeneration</span></code> (SigLIP2 vision encoder, 4608-11520-2048 projector, dense ReLU-squared decoder, interleaved mRoPE) and is BF16. For text, image, and video requests, see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/examples/models/core/cosmos3/README.md">Reasoner serving examples</a>, including static-FP8 Nano and Super. The same Cosmos 3 checkpoints also support visual generation through the VisualGen API. See <a class="reference internal" href="#visual-generation-models">Visual Generation Models</a>.</p>
+<p>Cosmos3-Nano and Cosmos3-Super Reasoner checkpoints use <code class="docutils literal notranslate"><span class="pre">Cosmos3ForConditionalGeneration</span></code>. Cosmos3-Edge Reasoner uses <code class="docutils literal notranslate"><span class="pre">Cosmos3EdgeForConditionalGeneration</span></code> (SigLIP2 vision encoder, 4608-11520-2048 projector, dense ReLU-squared decoder, interleaved mRoPE) and is BF16. For text, image, and video requests, see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c/examples/models/core/cosmos3/README.md">Reasoner serving examples</a>, including static-FP8 Nano and Super. The same Cosmos 3 checkpoints also support visual generation through the VisualGen API. See <a class="reference internal" href="#visual-generation-models">Visual Generation Models</a>.</p>
 </aside>
 <aside class="footnote brackets" id="id59" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>14<span class="fn-bracket">]</span></span>
@@ -2354,7 +2354,7 @@ For full documentation, see the <a class="reference internal" href="visual-gener
 <aside class="footnote brackets" id="id69" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>24<span class="fn-bracket">]</span></span>
 <span class="backrefs">(<a role="doc-backlink" href="#id3">1</a>,<a role="doc-backlink" href="#id4">2</a>,<a role="doc-backlink" href="#id27">3</a>,<a role="doc-backlink" href="#id85">4</a>)</span>
-<p>DeepSeek-V4.1 uses CSA2 sparse attention; see <a class="reference internal" href="../features/sparse-attention.html#deepseek-v4-1-csa2"><span class="std std-ref">DeepSeek-V4.1 CSA2</span></a>. For the built-in path, checkpoints with candidate-consumer layers, including the released one, run only on SM100-family GPUs with a DeepGEMM build that includes the sparse MQA-logits kernels (otherwise model construction fails), while checkpoints without such layers can also use the SM90 and SM120/SM121 attention routes. On <code class="docutils literal notranslate"><span class="pre">SM120</span></code> (4× RTX PRO 6000 on one node), Modeling V2 additionally supports the native MXFP4 <code class="docutils literal notranslate"><span class="pre">DeepSeek-V4.1-Flash</span></code> checkpoint (text-only, with <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> for vision-bearing checkpoints, without speculative decoding) using attention TP4, CUTLASS W4A8 MoE TP2×EP2, and an FP8 KV cache with 128-token blocks. The Engram tables live in pinned host memory, placed on a GPU’s host NUMA node when the GPUs report one. When that node lacks free memory, model loading evicts the node’s page cache, which every process on the node loses, and retries. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0</span></code> to skip the eviction; such a node’s tables then fall back to host memory that can span NUMA nodes, which can slow lookups.</p>
+<p>DeepSeek-V4.1 uses CSA2 sparse attention; see <a class="reference internal" href="../features/sparse-attention.html#deepseek-v4-1-csa2"><span class="std std-ref">DeepSeek-V4.1 CSA2</span></a>. For the built-in path, checkpoints with candidate-consumer layers, including the released one, run only on SM100-family GPUs with a DeepGEMM build that includes the sparse MQA-logits kernels (otherwise model construction fails), while checkpoints without such layers can also use the SM90 and SM120/SM121 attention routes. On <code class="docutils literal notranslate"><span class="pre">SM120</span></code> (4× RTX PRO 6000 on one node), Modeling V2 additionally supports the native MXFP4 <code class="docutils literal notranslate"><span class="pre">DeepSeek-V4.1-Flash</span></code> checkpoint (text-only, with <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> for vision-bearing checkpoints, without speculative decoding) using attention TP4, CUTLASS W4A8 MoE TP2×EP2, and an FP8 KV cache with 128-token blocks. The Engram tables live in pinned host memory, placed on a GPU’s host NUMA node when the GPUs report one. When that node lacks free memory, model loading evicts the node’s page cache, which every process on the node loses, and retries. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0</span></code> to skip the eviction; such a node’s tables then fall back to host memory that can span NUMA nodes, which can slow lookups. Node-shared Engram tables cannot be refit in place under captured CUDA graphs (importers map them read-only and share them across processes on the node), so weight-update calls reject them up front; set <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1</span></code> before loading to allocate private refittable tables (costs one pinned host copy per process, about 98 GB per FP8 table). In the built-in <code class="docutils literal notranslate"><span class="pre">DeepseekV41ForCausalLM</span></code> implementation (the default Flash-NVFP4 <code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code> DEP2 target uses NCCL and does not read this setting), on SM103 (<code class="docutils literal notranslate"><span class="pre">GB300</span></code>) EP=2/TP=2 attention-DP deployments with verified NVLink P2P and &gt;16 GiB allocated KV cache per rank, Engram context-overlap hash gathers (when the busiest rank has &gt;2,048 tokens and the per-rank hash tensor fits in the capped slot, returning a copied tensor) and direct packed-row lookups (when the busiest rank has &gt;2,048 and &lt;=min(<code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, 32,768) tokens, borrowing the peer receive slot until projection completes; other batch sizes fall back to NCCL) default to an NVLink-5 P2P path (up to 428 MiB payload / 432 MiB IPC-rounded per rank at 32,768 tokens for the 24-head geometry, scaled down proportionally with <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> — e.g., ~52 MiB/rank at 4,096 tokens — with a 300 s bounded spin timeout that traps on peer failure). Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENGRAM_EP2_P2P=0</span></code> identically on all ranks to fall back to standard NCCL; invalid or mismatched settings across ranks fail fast at startup.</p>
 </aside>
 <aside class="footnote brackets" id="id70" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>25<span class="fn-bracket">]</span></span>
@@ -2590,9 +2590,9 @@ For full documentation, see the <a class="reference internal" href="visual-gener
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 17, 2026.</p>
+  <p>Last updated on December 18, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
   
 </div></div>
       

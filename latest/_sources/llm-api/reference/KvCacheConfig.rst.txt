@@ -8,4 +8,4 @@ KvCacheConfig
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_construct,model_computed_fields,model_config,copy,schema_json,model_extra,model_dump_json,json,model_validate,construct,model_post_init,from_orm,model_validate_json,validate,parse_raw,Config,model_copy,update_forward_refs,parse_file,model_validate_strings,model_json_schema,model_fields_set,model_dump,dict,schema,parse_obj,model_parametrized_name,model_rebuild,model_fields
+    :exclude-members: model_json_schema,model_validate,parse_file,dict,construct,model_parametrized_name,model_computed_fields,parse_raw,validate,json,model_extra,model_copy,model_dump_json,model_post_init,model_validate_json,update_forward_refs,schema_json,Config,model_validate_strings,model_dump,model_fields_set,copy,parse_obj,schema,model_config,model_fields,from_orm,model_construct,model_rebuild

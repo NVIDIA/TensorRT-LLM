@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -795,6 +795,7 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">avg_seq_len:</span> <span class="pre">~typing.Annotated[int</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">~annotated_types.Gt(gt=0)]</span> <span class="pre">|</span> <span class="pre">None</span> <span class="pre">=</span> <span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">block_reuse_config:</span> <span class="pre">~tensorrt_llm.llmapi.llm_args.BlockReuseConfig</span> <span class="pre">=</span> <span class="pre">&lt;factory&gt;</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">enable_disagg_completion_reservation:</span> <span class="pre">bool</span> <span class="pre">=</span> <span class="pre">False</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#KvCacheConfig"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig" title="Link to this definition">#</a></dt>
@@ -917,6 +918,12 @@
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.enable_block_reuse">
 <em class="property"><span class="pre">field</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">enable_block_reuse</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></em><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">True</span></em><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.enable_block_reuse" title="Link to this definition">#</a></dt>
 <dd><p>Controls if KV cache blocks can be reused for different requests.</p>
+</dd></dl>
+
+<dl class="py attribute pydantic_field">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.enable_disagg_completion_reservation">
+<em class="property"><span class="pre">field</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">enable_disagg_completion_reservation</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></em><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">False</span></em><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.enable_disagg_completion_reservation" title="Link to this definition">#</a></dt>
+<dd><p>Reserve logical GPU KV capacity for completion on a disaggregated server using KV cache manager v2, no host or disk tier, beam width 1, one pipeline stage, and full attention on every layer. Explicit V1 or offload configurations are rejected; other unmet conditions are logged and disable reservation. Context-only requests reserve their remaining prompt; every decoding request also reserves output growth, including local full requests. Bounds are capped at idle pool capacity. A deferred request holds back later admissions while admitted work continues. No pages are allocated early. A connector can enable this policy through requires_completion_reservation.</p>
 </dd></dl>
 
 <dl class="py attribute pydantic_field">
@@ -1284,6 +1291,12 @@ without block reuse, so it is not copied then rather than rejected.</p>
 <dd></dd></dl>
 
 <dl class="py method pydantic_validator">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.validate_disagg_completion_reservation">
+<em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">validate_disagg_completion_reservation</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">all</span> <span class="pre">fields</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#KvCacheConfig.validate_disagg_completion_reservation"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_disagg_completion_reservation" title="Link to this definition">#</a></dt>
+<dd><p>Reject configuration-only incompatibilities before loading the model.</p>
+</dd></dl>
+
+<dl class="py method pydantic_validator">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.validate_disk_cache_config">
 <em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">validate_disk_cache_config</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">all</span> <span class="pre">fields</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#KvCacheConfig.validate_disk_cache_config"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_disk_cache_config" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
@@ -1459,6 +1472,7 @@ without block reuse, so it is not copied then rather than rejected.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.disk_write_through"><code class="docutils literal notranslate"><span class="pre">disk_write_through</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.dtype"><code class="docutils literal notranslate"><span class="pre">dtype</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.enable_block_reuse"><code class="docutils literal notranslate"><span class="pre">enable_block_reuse</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.enable_disagg_completion_reservation"><code class="docutils literal notranslate"><span class="pre">enable_disagg_completion_reservation</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.enable_kv_pool_rebalance"><code class="docutils literal notranslate"><span class="pre">enable_kv_pool_rebalance</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.enable_partial_reuse"><code class="docutils literal notranslate"><span class="pre">enable_partial_reuse</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.enable_swa_scratch_reuse"><code class="docutils literal notranslate"><span class="pre">enable_swa_scratch_reuse</span></code></a></li>
@@ -1503,6 +1517,7 @@ without block reuse, so it is not copied then rather than rejected.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_branch_snapshot"><code class="docutils literal notranslate"><span class="pre">validate_branch_snapshot</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_cross_kv_cache_fraction"><code class="docutils literal notranslate"><span class="pre">validate_cross_kv_cache_fraction</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_defer_generation_only_release"><code class="docutils literal notranslate"><span class="pre">validate_defer_generation_only_release</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_disagg_completion_reservation"><code class="docutils literal notranslate"><span class="pre">validate_disagg_completion_reservation</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_disk_cache_config"><code class="docutils literal notranslate"><span class="pre">validate_disk_cache_config</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_dtype"><code class="docutils literal notranslate"><span class="pre">validate_dtype</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_free_gpu_memory_fraction"><code class="docutils literal notranslate"><span class="pre">validate_free_gpu_memory_fraction</span></code></a></li>
@@ -1619,9 +1634,9 @@ without block reuse, so it is not copied then rather than rejected.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 17, 2026.</p>
+  <p>Last updated on December 18, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
   
 </div></div>
       

@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -716,7 +716,7 @@ Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 <section class="tex2jax_ignore mathjax_ignore" id="multimodal-request-data">
 <h1>Multimodal Request Data<a class="headerlink" href="#multimodal-request-data" title="Link to this heading">#</a></h1>
 <p>Multimodal preprocessing and execution share <code class="docutils literal notranslate"><span class="pre">MultimodalParams</span></code>, defined in
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/tensorrt_llm/inputs/multimodal.py">inputs/multimodal.py</a>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c/tensorrt_llm/inputs/multimodal.py">inputs/multimodal.py</a>.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Type or member</p></th>
@@ -869,6 +869,87 @@ for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 <code class="docutils literal notranslate"><span class="pre">fuse_input_embeds</span></code> with a token-count mismatch.</p>
 </section>
+<section id="video-frame-selection">
+<h2>Video frame selection<a class="headerlink" href="#video-frame-selection" title="Link to this heading">#</a></h2>
+<p>One frame plan decides which source frames a video delivers. The loader runs
+it before it decodes an encoded file, and <code class="docutils literal notranslate"><span class="pre">prepare_video_inputs</span></code> runs it on a
+complete clip that arrives decoded, so a video URL and the same video decoded
+in full give the same frames unless the media cap is lower. The HF processor
+then gets the delivered frames with <code class="docutils literal notranslate"><span class="pre">do_sample_frames=False</span></code> and one source
+record per clip: the source frame count, the source FPS and the source index of
+each delivered frame. Timestamps, M-RoPE positions and cache keys come from
+that record.</p>
+<p>A model opts in with one declaration on its input processor:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.video</span><span class="w"> </span><span class="kn">import</span> <span class="n">VideoFrameSampler</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">MyInputProcessor</span><span class="p">(</span><span class="n">BaseMultimodalInputProcessor</span><span class="p">):</span>
+    <span class="n">video_frame_sampler</span> <span class="o">=</span> <span class="n">VideoFrameSampler</span><span class="p">()</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">VideoFrameSampler()</span></code> runs the checkpoint’s HF <code class="docutils literal notranslate"><span class="pre">sample_frames</span></code> on a copy of
+the video processor. <code class="docutils literal notranslate"><span class="pre">VideoFrameSampler(default_enabled=False)</span></code> keeps the
+frames of a decoded clip unless the request asks for sampling (Cosmos3). A
+rule whose cost scales with the source frame count, which the container header
+sets, needs a subclass that overrides <code class="docutils literal notranslate"><span class="pre">select</span></code> (GLM5-Next). Without a
+declaration, the loader decodes uniform frames and the processor keeps them.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Meaning</p></th>
+<th class="head"><p>Precedence</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">media_io_kwargs.video.num_frames</span></code></p></td>
+<td><p>The most frames decoded from one video. Zero or less sets no cap.</p></td>
+<td><p>The request, the server’s <code class="docutils literal notranslate"><span class="pre">--media_io_kwargs</span></code>, the model’s <code class="docutils literal notranslate"><span class="pre">get_preferred_media_io_kwargs()</span></code>, then 10 (8 in <code class="docutils literal notranslate"><span class="pre">default_multimodal_input_loader</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">media_io_kwargs.video.fps</span></code></p></td>
+<td><p>The most frames decoded per source second. Zero or less sets no cap.</p></td>
+<td><p>As above. The default is 30.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> <code class="docutils literal notranslate"><span class="pre">num_frames</span></code> or <code class="docutils literal notranslate"><span class="pre">fps</span></code></p></td>
+<td><p>The target of the model’s rule, in HF meanings. Set at most one.</p></td>
+<td><p>The request’s target replaces the checkpoint’s.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> <code class="docutils literal notranslate"><span class="pre">min_frames</span></code>, <code class="docutils literal notranslate"><span class="pre">max_frames</span></code></p></td>
+<td><p>The range of the rule’s frame count.</p></td>
+<td><p>The request, then the checkpoint.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> <code class="docutils literal notranslate"><span class="pre">do_sample_frames</span></code></p></td>
+<td><p>Whether the model’s rule runs. Null means false.</p></td>
+<td><p>The request, then on when the request sets a target, then the model’s declaration, then the checkpoint.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> <code class="docutils literal notranslate"><span class="pre">video_metadata</span></code></p></td>
+<td><p>Source records of the request’s videos, in order.</p></td>
+<td><p>A record with only <code class="docutils literal notranslate"><span class="pre">fps</span></code>, <code class="docutils literal notranslate"><span class="pre">duration</span></code>, <code class="docutils literal notranslate"><span class="pre">width</span></code> or <code class="docutils literal notranslate"><span class="pre">height</span></code>, or with a <code class="docutils literal notranslate"><span class="pre">total_num_frames</span></code> equal to the clip’s source frame count, updates the decoder’s record, and a clock it gives applies before the frames of a file are selected. One with another <code class="docutils literal notranslate"><span class="pre">total_num_frames</span></code> or with <code class="docutils literal notranslate"><span class="pre">frames_indices</span></code> replaces it.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The media options are caps: the cap lowers the rule’s own <code class="docutils literal notranslate"><span class="pre">num_frames</span></code> and
+<code class="docutils literal notranslate"><span class="pre">max_frames</span></code>, so the rule still places the frames, and a cap never adds
+frames. Some other serving engines treat fps as a target; here a target rate
+goes in <code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs.fps</span></code>. Each <code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs</span></code> option above can
+be given directly or in <code class="docutils literal notranslate"><span class="pre">videos_kwargs</span></code>, and both spellings give the same cache
+key. As in HF, a <code class="docutils literal notranslate"><span class="pre">videos_kwargs</span></code> mapping keeps other direct options, such as
+<code class="docutils literal notranslate"><span class="pre">do_resize</span></code>, from applying to videos, and the cache key keeps that difference.
+A clip that arrives already sampled keeps its frames: the options apply
+to encoded videos and to complete clips, which hold every source frame in
+order or carry neither a source frame count nor source indices. A decoded clip
+has no media cap.</p>
+<p>A rate needs the source clock. A decoded clip whose record has neither FPS nor
+duration keeps its frames under a rate target; the HF rule of the Qwen3-VL
+family assumes 24 FPS instead. GLM5-Next samples by rate: a <code class="docutils literal notranslate"><span class="pre">num_frames</span></code> target
+turns its rule on, and the checkpoint’s rate still places the frames.</p>
+<p>The generic <code class="docutils literal notranslate"><span class="pre">load_video()</span></code> helper decodes uniform frames. A caller with model
+context, such as the Video-MME evaluator, passes
+<code class="docutils literal notranslate"><span class="pre">select_video_frames=INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor,</span> <span class="pre">mm_processor_kwargs,</span> <span class="pre">clip)</span></code>,
+where <code class="docutils literal notranslate"><span class="pre">clip</span></code> is the video’s position among the request’s videos.
+trtllm-serve’s chat route, <code class="docutils literal notranslate"><span class="pre">default_multimodal_input_loader(mm_processor_kwargs=...)</span></code>
+and <code class="docutils literal notranslate"><span class="pre">async_build_multimodal_prompt(input_processor=...)</span></code> bind it themselves.</p>
+</section>
 <section id="onboarding-a-model">
 <h2>Onboarding a Model<a class="headerlink" href="#onboarding-a-model" title="Link to this heading">#</a></h2>
 <p>Follow <a class="reference internal" href="../models/adding-new-model.html"><span class="std std-doc">Adding a New Model</span></a> for model definition,
@@ -899,6 +980,19 @@ encoder costs or inferring item axes from matching tensor sizes.</p>
 </tbody>
 </table>
 </div>
+<p>Setting <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> makes a worker reject raw image, video, and
+audio input during prefill; only that request fails.
+<code class="docutils literal notranslate"><span class="pre">TLLM_MULTIMODAL_DISAGGREGATED=1</span></code> sets the flag on every worker except the
+dedicated encoder worker (<code class="docutils literal notranslate"><span class="pre">mm_encoder_only</span></code>). Text and position or grid metadata
+pass this admission check, except that a Modeling V2 target rejects every media
+entry. A model must declare <code class="docutils literal notranslate"><span class="pre">support_mm_disagg</span></code> to accept attached embeddings on
+such a worker, as Llama 4 does. Encoder/prefill handoff also requires the
+processor’s prefill hook and the <code class="docutils literal notranslate"><span class="pre">support_multimodal_disaggregated</span></code> decorator.</p>
+<p>The flag also turns off the encoder cache, item scheduling, and the default
+encoder memory profile. Models that read it skip building their encoder. Some
+implementations still load encoder weights, including Gemma 3 and 4,
+MiniCPM-V 4.6, Phi-4-MM, Whisper, and MiniMax-M3 VL (including M3.1 DEP). VILA
+builds its tower in the input processor. These workers still reject raw media.</p>
 <p>Startup profiling calls <code class="docutils literal notranslate"><span class="pre">get_dummy_mm_data</span></code> directly, bypassing the normal
 processor wrapper. For grouped encoders, its returned data must include the
 common <code class="docutils literal notranslate"><span class="pre">MultimodalItemMetadata</span></code> record with item references and exact output
@@ -977,7 +1071,7 @@ written as <code class="docutils literal notranslate"><span class="pre">.cpu().t
 <p>For encoder/prefill disaggregation (E/P), model processor hooks return
 <code class="docutils literal notranslate"><span class="pre">(prompt_token_ids,</span> <span class="pre">MultimodalParams)</span></code>. Use <code class="docutils literal notranslate"><span class="pre">MultimodalParams.from_embeddings</span></code>
 to attach embeddings or shared-tensor handles. See
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/tensorrt_llm/inputs/registry.py">inputs/registry.py</a> for the hook contract.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c/tensorrt_llm/inputs/registry.py">inputs/registry.py</a> for the hook contract.</p>
 <p><code class="docutils literal notranslate"><span class="pre">DisaggregatedParams</span></code> remains the transport envelope used by external
 orchestrators such as Dynamo. The prefill processor still rebuilds model-specific
 prompt layout; its local Params result does not replace the wire protocol.
@@ -1044,6 +1138,7 @@ common batching policy on every model.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#process-boundaries-and-ownership">Process Boundaries and Ownership</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#item-metadata-and-selection">Item Metadata and Selection</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#processor-hooks">Processor Hooks</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#video-frame-selection">Video frame selection</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#onboarding-a-model">Onboarding a Model</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#selecting-unusual-payloads">Selecting Unusual Payloads</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#item-boundaries-and-model-hooks">Item Boundaries and Model Hooks</a></li>
@@ -1141,9 +1236,9 @@ common batching policy on every model.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 17, 2026.</p>
+  <p>Last updated on December 18, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
   
 </div></div>
       

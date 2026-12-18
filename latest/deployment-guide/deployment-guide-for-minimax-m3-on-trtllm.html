@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +81,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -870,7 +870,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/M
 <span class="nt">reasoning_parser</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">minimax_m3</span>
 </pre></div>
 </div>
-<p>For max throughput, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/examples/configs/curated/minimax-m3.1-flash-throughput.yaml"><code class="docutils literal notranslate"><span class="pre">minimax-m3.1-flash-throughput.yaml</span></code></a> runs the DEP8 target (attention data parallel, MegaMoE expert-parallel MoE) on 2 nodes of 4 GPUs with the same drafter. Launch it with one MPI rank per GPU, for example <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--mpi=pmix</span> <span class="pre">-N</span> <span class="pre">2</span> <span class="pre">--ntasks-per-node</span> <span class="pre">4</span> <span class="pre">trtllm-llmapi-launch</span> <span class="pre">trtllm-serve</span> <span class="pre">MiniMaxAI/MiniMax-M3.1-Flash</span> <span class="pre">--config</span> <span class="pre">minimax-m3.1-flash-throughput.yaml</span></code>.</p>
+<p>For max throughput, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c/examples/configs/curated/minimax-m3.1-flash-throughput.yaml"><code class="docutils literal notranslate"><span class="pre">minimax-m3.1-flash-throughput.yaml</span></code></a> runs the DEP8 target (attention data parallel, MegaMoE expert-parallel MoE) on 2 nodes of 4 GPUs with the same drafter. Launch it with one MPI rank per GPU, for example <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--mpi=pmix</span> <span class="pre">-N</span> <span class="pre">2</span> <span class="pre">--ntasks-per-node</span> <span class="pre">4</span> <span class="pre">trtllm-llmapi-launch</span> <span class="pre">trtllm-serve</span> <span class="pre">MiniMaxAI/MiniMax-M3.1-Flash</span> <span class="pre">--config</span> <span class="pre">minimax-m3.1-flash-throughput.yaml</span></code>.</p>
 <p><code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> is the number of draft tokens per step, up to the drafter’s native block of 7. Launch the server with the same command as in <a class="reference internal" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a>, pointing <code class="docutils literal notranslate"><span class="pre">$MODEL</span></code> at <code class="docutils literal notranslate"><span class="pre">/models/MiniMax-M3.1-Flash</span></code> and <code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code> at this file.</p>
 </section>
 <section id="thinking-mode-and-reasoning-parsing">
@@ -908,7 +908,7 @@ in place so CUDA-graph replay retains valid addresses.</p>
 <section id="container-image">
 <h3>Container Image<a class="headerlink" href="#container-image" title="Link to this heading">#</a></h3>
 <p>The TensorRT LLM NVIDIA NGC image is used as the Slurm container:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612170007
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008
 </pre></div>
 </div>
 <p>Note:</p>
@@ -978,7 +978,7 @@ MiniMax-M3’s automatic backend selection and uses the requested policy.</p>
 srun<span class="w"> </span>-N<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--ntasks<span class="w"> </span><span class="m">8</span><span class="w"> </span>--ntasks-per-node<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--mpi<span class="o">=</span>pmix<span class="w"> </span>--gres<span class="o">=</span>gpu:4<span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612170007<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-mounts<span class="o">=</span>/models:/models,/workspace:/workspace,<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span>:<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-workdir<span class="w"> </span>/workspace<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>bash<span class="w"> </span>-c<span class="w"> </span><span class="s2">"trtllm-llmapi-launch \</span>
@@ -1402,9 +1402,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 17, 2026.</p>
+  <p>Last updated on December 18, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
   
 </div></div>
       

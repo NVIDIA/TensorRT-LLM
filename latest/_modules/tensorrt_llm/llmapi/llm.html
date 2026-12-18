@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -1104,7 +1104,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.multimodal</span><span class="w"> </span><span class="kn">import</span> <span class="n">MultimodalParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.multimodal_data</span><span class="w"> </span><span class="kn">import</span> <span class="n">MEDIA_MODALITIES</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.registry</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">BaseMultimodalInputProcessor</span><span class="p">,</span>
-                                          <span class="n">InputProcessor</span><span class="p">)</span>
+                                          <span class="n">InputProcessor</span><span class="p">,</span> <span class="n">_mm_data_to_counts</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.kv_hints</span><span class="w"> </span><span class="kn">import</span> <span class="n">KvHintsInput</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">tracing</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.metrics.enums</span><span class="w"> </span><span class="kn">import</span> <span class="n">MetricNames</span>
@@ -2595,6 +2595,15 @@ window.runMermaid = runMermaid;</script>
                                     <span class="p">((</span><span class="s2">"multi_modal_data"</span> <span class="ow">in</span> <span class="n">inputs</span>
                                       <span class="ow">or</span> <span class="s2">"multi_modal_embeddings"</span> <span class="ow">in</span> <span class="n">inputs</span><span class="p">))):</span>
             <span class="k">if</span> <span class="s1">'multi_modal_data'</span> <span class="ow">in</span> <span class="n">inputs</span><span class="p">:</span>
+                <span class="c1"># Before the input processor: some (VILA) encode media themselves.</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">disable_mm_encoder</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">is_gen_only</span><span class="p">:</span>
+                    <span class="n">counts</span> <span class="o">=</span> <span class="n">_mm_data_to_counts</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s1">'multi_modal_data'</span><span class="p">]</span>
+                                                <span class="ow">or</span> <span class="p">{})</span>
+                    <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">counts</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">)</span> <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">MEDIA_MODALITIES</span><span class="p">):</span>
+                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                            <span class="s2">"This worker runs no multimodal encoder "</span>
+                            <span class="s2">"(disable_mm_encoder=True). Send raw media to a "</span>
+                            <span class="s2">"worker that encodes it."</span><span class="p">)</span>
                 <span class="c1"># TODO: The current design uses a wrapper for existing input processor (input_processor_with_hash)</span>
                 <span class="c1"># to handle/add multimodal hashes, positions, and lengths. Now we only support image modality.</span>
                 <span class="c1"># In the future, we should refactor this to:</span>
@@ -4036,9 +4045,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 17, 2026.</p>
+  <p>Last updated on December 18, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
   
 </div></div>
       
