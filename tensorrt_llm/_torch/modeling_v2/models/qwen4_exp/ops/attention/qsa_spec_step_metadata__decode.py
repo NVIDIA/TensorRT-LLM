@@ -316,6 +316,12 @@ class SpecStepMetadataPrologue:
             pos, pos_off, kv_lens, kv_off, seq_lens, mapping, md.sparse_metadata_params.compress_ratio,
             pos_out=pos3,
         )  # fmt: skip
+        if torch.cuda.is_current_stream_capturing():
+            shapes = getattr(md, "_qsa_prologue_captured_shapes", None)
+            if shapes is None:
+                shapes = set()
+                md._qsa_prologue_captured_shapes = shapes
+            shapes.add((int(num_seqs), int(num_tokens)))
         md.spec_step_positions = (pos, pos3)
         # `on_update_kv_lens()`'s host statements (the QSA override adds only the mapping).
         super(QSAAttentionMetadata, md).on_update_kv_lens()

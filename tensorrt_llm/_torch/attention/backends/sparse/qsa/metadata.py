@@ -3,7 +3,7 @@
 """Attention metadata for QSA sparse attention."""
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import List, Optional
 
 import torch
 
@@ -34,6 +34,12 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         default=False,
         repr=False,
     )
+    _qsa_prologue_captured_shapes: set[tuple[int, int]] = field(
+        default_factory=set,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         # Forwards the parent dataclass's full field set, so the signature
@@ -58,6 +64,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         self.qsa_shared_topk_indices: Optional[torch.Tensor] = None
         self.qsa_shared_topk_visible_blocks: Optional[torch.Tensor] = None
         self.qsa_shared_topk_captured_slots: set[int] = set()
+        self._qsa_prologue_captured_shapes: set[tuple[int, int]] = set()
         self.qsa_draft_block_table: Optional[torch.Tensor] = None
         if not isinstance(self.kv_cache_manager, Qwen4ExpHybridCacheManager):
             raise TypeError("QSA sparse attention requires Qwen4ExpHybridCacheManager")
@@ -374,6 +381,47 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         self.swap_for_draft("_qsa_attention_pool_id", self._qsa_draft_attention_pool_id)
         self.swap_for_draft("_qsa_page_index_scale", self._qsa_draft_page_index_scale)
 
+    @property
+    def supports_steady_decode_step(self) -> bool:
+        """Whether ``prepare_steady_decode_step`` may stand in for ``prepare()``."""
+        return (
+            type(self).prepare is QSAAttentionMetadata.prepare
+            and self._steady_decode_config_supported()
+        )
+
+    def prepare_steady_decode_step(
+        self,
+        kv_lens: List[int],
+        prompt_lens: Optional[List[int]] = None,
+    ) -> None:
+        """Advance QSA generation metadata from the previous prepared batch.
+
+        Refreshes target/draft unscaled block tables only when the parent step
+        copied new block offsets, and skips the host-launched token-mapping
+        kernel when the captured decode graph's node-0 prologue already
+        recomputes all four mapping tensors on device.
+        """
+        if prompt_lens is not None:
+            self._steady_block_table_keys = (None, None)
+        prev_keys = self._steady_block_table_keys
+        super().prepare_steady_decode_step(kv_lens, prompt_lens)
+        if not self.qsa_has_local_layers:
+            return
+        curr_keys = self._steady_block_table_keys
+        if self.kv_cache_manager is not None and (
+            curr_keys[0] is None or curr_keys[0] != prev_keys[0]
+        ):
+            self._refresh_qsa_block_table()
+        if (
+            self.qsa_draft_block_table is not None
+            and self.draft_kv_cache_manager is not None
+            and (curr_keys[1] is None or curr_keys[1] != prev_keys[1])
+        ):
+            self._refresh_qsa_draft_block_table()
+        captured = getattr(self, "_qsa_prologue_captured_shapes", ())
+        if not (self.is_cuda_graph and (self.num_seqs, self.num_tokens) in captured):
+            self._refresh_qsa_token_mapping()
+
     def prepare(self) -> None:
         """Refresh host decisions, then rebuild graph-stable device mappings."""
         super().prepare()
@@ -401,6 +449,52 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         """
         super().update_for_spec_dec()
         self.on_update_kv_lens()
+
+    def advance_spec_decode_step(self, batch_size: int, *, refresh_mapping: bool = True) -> None:
+        """Advance `kv_lens_cuda[:batch_size]` by 1 after a one-token-per-request draft step.
+
+        When `refresh_mapping` is True (another draft step follows), fuses `kv_lens_cuda += 1`
+        into `triton_qsa_decode_token_mapping` in one PDL launch; when False (after the final
+        draft step), advances `kv_lens_cuda` with a 1-CTA PDL launch and skips the dead token
+        mapping rebuild.
+        """
+        if not self.qsa_has_local_layers:
+            self.kv_lens_cuda[:batch_size] += 1
+            super().update_for_spec_dec()
+            super().on_update_kv_lens()
+            return
+        num_seqs = self.num_seqs
+        num_tokens = self.num_tokens
+        if (
+            self.num_contexts == 0
+            and num_seqs == batch_size
+            and num_tokens == num_seqs
+            and batch_size > 0
+        ):
+            from .kernels import triton_qsa_add_kv_lens, triton_qsa_decode_token_mapping
+
+            if refresh_mapping:
+                triton_qsa_decode_token_mapping(
+                    kv_lens=self.kv_lens_cuda[:batch_size],
+                    seq_lens=self.seq_lens_cuda[:batch_size],
+                    request_indices=self.qsa_req_idx_per_token[:num_tokens],
+                    logical_positions=self.qsa_logical_positions[:num_tokens],
+                    sequence_lengths=self.qsa_sequence_lengths[:num_tokens],
+                    visible_blocks=self.qsa_visible_blocks[:num_tokens],
+                    compress_ratio=self.sparse_metadata_params.compress_ratio,
+                    kv_delta=1,
+                    write_kv=True,
+                )
+            else:
+                triton_qsa_add_kv_lens(self.kv_lens_cuda[:batch_size], 1)
+            super().update_for_spec_dec()
+            super().on_update_kv_lens()
+            return
+        self.kv_lens_cuda[:batch_size] += 1
+        super().update_for_spec_dec()
+        super().on_update_kv_lens()
+        if refresh_mapping:
+            self._refresh_qsa_token_mapping()
 
 
 __all__ = ["QSAAttentionMetadata"]

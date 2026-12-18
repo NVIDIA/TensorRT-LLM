@@ -435,6 +435,10 @@ from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 
 from .. import ple_host_table as _ple_host
 from .._vision import QwenMultimodalModel, QwenTokenEmbedding
+from ..ops.ssm.gdn_in_proj_conv__verify import CONV_DIM as _GDN_IN_PROJ_CONV_DIM
+from ..ops.ssm.gdn_in_proj_conv__verify import N_OUT as _GDN_IN_PROJ_N_OUT
+from ..ops.ssm.gdn_in_proj_conv__verify import fused_tactic as _gdn_in_proj_conv_fused_tactic
+from ..ops.ssm.gdn_in_proj_conv__verify import gdn_in_proj_conv
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -443,10 +447,6 @@ from .ops.comm.hc_allreduce_inject_norm__tp_sum import hc_allreduce_inject_norm
 from .ops.comm.moe_a2a__dp_dispatch_combine import build_strategy as _build_moe_a2a
 from .ops.comm.moe_a2a__dp_dispatch_combine import moe_a2a_combine, moe_a2a_dispatch
 from .ops.moe.fp8_block_scale_moe_front import fp8_block_scale_moe_front
-from .ops.ssm.gdn_in_proj_conv__verify import CONV_DIM as _GDN_IN_PROJ_CONV_DIM
-from .ops.ssm.gdn_in_proj_conv__verify import N_OUT as _GDN_IN_PROJ_N_OUT
-from .ops.ssm.gdn_in_proj_conv__verify import fused_tactic as _gdn_in_proj_conv_fused_tactic
-from .ops.ssm.gdn_in_proj_conv__verify import gdn_in_proj_conv
 
 # `moe_config.backend` requests served by the trunk's routed experts (`fp8_block_scale_moe_runner`).
 _TRUNK_MOE_BACKENDS = ("AUTO", "TRTLLM")

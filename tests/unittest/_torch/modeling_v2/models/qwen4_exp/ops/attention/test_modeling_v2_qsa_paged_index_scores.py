@@ -91,6 +91,7 @@ class _watch_launches:
         (_qsa_kernels, "_qsa_paged_index_scores_kernel", "row_wise"),
         (_qsa_kernels, "_qsa_paged_index_scores_qtile_kernel", "query_tile"),
         (_entry, "_qsa_index_scores_group_kernel", "request_group"),
+        (_entry, "_qsa_index_scores_group_prefetch_kernel", "request_group_prefetch"),
         (_entry, "_qsa_index_scores_visible_split_kernel", "visible_split"),
     )
 
@@ -278,6 +279,15 @@ def _assert_reaches_the_pool_ends(args, spec) -> None:
 def _branch_rule(rows, spec):
     heads = spec["heads"]
     if (
+        spec.get("prefetch", False)
+        and spec.get("use_pdl", False)
+        and spec.get("call_rows_per_request", 1) > 1
+        and spec["only_visible_blocks"]
+        and heads in (2, 4, 8)
+        and not (spec["context_rows"] and rows > DECODE_ROW_LIMIT)
+    ):
+        return "request_group_prefetch"
+    if (
         spec.get("call_rows_per_request", 1) == 1
         and spec["only_visible_blocks"]
         and not spec.get("prefetch", False)
@@ -431,10 +441,44 @@ _QWEN4_CELLS = (
     ),
 )
 
+#: Prefetching request-group cells run by `qwen4_35b_a3b_fp8__sm_103__default` at 4 and 8 rows.
+_QWEN4_FP8_PREFETCH_CELLS = (
+    Cell(
+        why="Qwen4 FP8 tp4 MTP3 verify, prefetch: 1 request x 4 rows to 131071",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=_entry._decode_positions(1, 131071, rows_per_request=4),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=8,
+            pages=8200,
+            use_pdl=True,
+            prefetch=True,
+            branch="request_group_prefetch",
+        ),
+    ),
+    Cell(
+        why="Qwen4 FP8 tp4 MTP3 verify, prefetch: 2 requests x 4 rows to 262143",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=_entry._decode_positions(
+                2, _entry._AGENTX_LAST_POSITION, rows_per_request=4
+            ),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=8,
+            pages=8200,
+            use_pdl=True,
+            prefetch=True,
+            branch="request_group_prefetch",
+        ),
+    ),
+)
+
 #: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
 #: directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
-    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": (*_QWEN4_CELLS, *_QWEN4_FP8_PREFETCH_CELLS),
     "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
 }
 
@@ -572,6 +616,82 @@ def test_prefetch_reads_the_fresh_anchor_key_and_q_after_the_wait() -> None:
         torch.cuda.synchronize()
         assert torch.equal(graph_out[visible], _engine_scores(**args)[visible]), f"replay {trial}"
         _compare(graph_out, op.reference(**args))
+
+
+@pytest.mark.parametrize("requests", [1, 2])
+def test_prefetch_request_groups_match_the_visible_split_and_read_fresh_keys(requests) -> None:
+    """Prefetching request-group kernel at 4 rows/request is bitwise equal to row-wise and
+    visible-split kernels and re-reads fresh anchor keys after `griddepcontrol.wait` under graph replay."""
+    tpb, cr, rows_per_request = 32, 4, 4
+    spec = _case(
+        requests * rows_per_request,
+        requests,
+        pages=_entry._AGENTX_TABLE_WIDTH,
+        only_visible_blocks=True,
+        positions_dtype=torch.int64,
+        q_layout="scratch_slice",
+        use_pdl=True,
+    )
+    args = _build(spec, seed=4401 + requests)
+    last = (131071, 262143)
+    first = torch.tensor(
+        [last[r % 2] - 3 - 4099 * r for r in range(requests)], dtype=torch.int64, device=DEV
+    )
+    args["query_positions"] = (
+        first.repeat_interleave(rows_per_request)
+        + torch.arange(rows_per_request, device=DEV).repeat(requests)
+    ).to(torch.int64)
+    visible = _visible(args)
+    split = op(**args)
+    plain = _engine_scores(**args)
+    pre = {**args, "prefetch": True, "rows_per_request": rows_per_request}
+    with _watch_launches() as watcher:
+        got = op(**pre)
+        torch.cuda.synchronize()
+    assert watcher.branch == "request_group_prefetch"
+
+    def bits(t):
+        return t[visible].view(torch.int32)
+
+    assert torch.equal(bits(got), bits(plain))
+    assert torch.equal(bits(got), bits(split))
+    _compare(got, op.reference(**args))
+
+    pos = args["query_positions"]
+    req = args["request_indices"].long()
+    table = args["block_table"]
+    lo = (first.repeat_interleave(rows_per_request) - cr).clamp_min(0)
+    fresh_rows, fresh_slots = [], []
+    for r in range(requests):
+        row = r * rows_per_request
+        anchors = torch.arange(int(lo[row]), int(pos[row + rows_per_request - 1]) + 1, device=DEV)
+        anchors = anchors[(anchors + 1) % cr == 0]
+        fresh_rows.append(table[req[row], anchors // tpb].long())
+        fresh_slots.append(anchors % tpb)
+    where = (torch.cat(fresh_rows), torch.cat(fresh_slots))
+    src_q = args["q"].clone()
+    src_k = args["index_cache"][where].clone()
+
+    def step():
+        args["q"].copy_(src_q * 1.0)
+        args["index_cache"][where] = src_k * 1.0
+        return op(**pre)
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        step()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_out = step()
+    gen = torch.Generator(device=DEV).manual_seed(4409)
+    for trial in range(3):
+        src_q.copy_(torch.randn(src_q.shape, generator=gen, device=DEV).to(src_q.dtype))
+        src_k.copy_(torch.randn(src_k.shape, generator=gen, device=DEV).to(src_k.dtype))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(graph_out), bits(_engine_scores(**args))), f"replay {trial}"
 
 
 @pytest.mark.parametrize(

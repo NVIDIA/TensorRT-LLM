@@ -35,6 +35,7 @@ import triton
 import triton.language as tl
 
 from ..distributed.ll_exchange import TPKeyExchange, argmax_exchange_finish, fast_gumbel_key
+from ..flashinfer_utils import get_env_enable_pdl
 from ..modules.fla.op import gdc_wait_with_memory_clobber
 
 MAX_DRAFT_LEN = 31  # columns of the accept tile (k + 1 <= 32)
@@ -484,10 +485,13 @@ def _step0_epilogue_kernel(
     BLOCK_H: tl.constexpr,
     LAST: tl.constexpr,
     COPY_HID: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """One program per request ``i`` (every write is to row ``i`` only; ``seq_lens_ptr`` is never written)."""
     i = tl.program_id(0)
     is_ctx = i < num_contexts
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     acc = tl.load(num_accepted_ptr + i).to(tl.int64)
     # contexts: cumsum(seq_lens)[i] - 1 (last prompt token), summed in BLOCK_C tiles so that the tile does not
     # follow the context count; generations: last accepted token of the block
@@ -619,7 +623,10 @@ def step0_epilogue(
         BLOCK_H=triton.next_power_of_2(h),
         LAST=last,
         COPY_HID=not hidden_compact,
+        USE_PDL=get_env_enable_pdl(),
         num_warps=4,
+        # pyrefly: ignore [unexpected-keyword]
+        launch_pdl=get_env_enable_pdl(),
     )
     return Step0Epilogue(ids, hid, pos_all, tuple(position_ids.shape[:-1]))
 

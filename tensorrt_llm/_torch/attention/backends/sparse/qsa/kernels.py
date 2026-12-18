@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
@@ -162,7 +164,7 @@ def triton_qsa_unscale_block_table(
     )
 
 
-@triton.jit(do_not_specialize=["num_rows"])
+@triton.jit(do_not_specialize=["num_rows", "kv_delta"])
 def _qsa_decode_token_mapping_kernel(
     kv_lens,
     seq_lens,
@@ -171,25 +173,35 @@ def _qsa_decode_token_mapping_kernel(
     sequence_lengths,
     visible_blocks,
     num_rows,
+    kv_delta,
     COMPRESS_RATIO: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    WRITE_KV: tl.constexpr = False,
+    WRITE_MAP: tl.constexpr = True,
+    USE_PDL: tl.constexpr = False,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     valid = offsets < num_rows
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     kv_len = tl.load(kv_lens + offsets, mask=valid, other=0)
-    cached_lens = kv_len - tl.load(
-        seq_lens + offsets,
-        mask=valid,
-        other=0,
-    )
-    tl.store(request_indices + offsets, offsets, mask=valid)
-    tl.store(logical_positions + offsets, cached_lens.to(tl.int64), mask=valid)
-    tl.store(sequence_lengths + offsets, kv_len, mask=valid)
-    tl.store(
-        visible_blocks + offsets,
-        ((cached_lens + 1) // COMPRESS_RATIO).to(tl.int32),
-        mask=valid,
-    )
+    if WRITE_KV:
+        kv_len = kv_len + kv_delta
+        tl.store(kv_lens + offsets, kv_len, mask=valid)
+    if WRITE_MAP:
+        cached_lens = kv_len - tl.load(
+            seq_lens + offsets,
+            mask=valid,
+            other=0,
+        )
+        tl.store(request_indices + offsets, offsets, mask=valid)
+        tl.store(logical_positions + offsets, cached_lens.to(tl.int64), mask=valid)
+        tl.store(sequence_lengths + offsets, kv_len, mask=valid)
+        tl.store(
+            visible_blocks + offsets,
+            ((cached_lens + 1) // COMPRESS_RATIO).to(tl.int32),
+            mask=valid,
+        )
 
 
 def triton_qsa_decode_token_mapping(
@@ -201,6 +213,8 @@ def triton_qsa_decode_token_mapping(
     sequence_lengths: torch.Tensor,
     visible_blocks: torch.Tensor,
     compress_ratio: int,
+    kv_delta: int = 0,
+    write_kv: bool = False,
 ) -> None:
     """Build request and position metadata for one-token-per-request decode."""
     if kv_lens.ndim != 1 or seq_lens.ndim != 1:
@@ -230,6 +244,7 @@ def triton_qsa_decode_token_mapping(
     # One fixed specialization covers all decode graph batch sizes. It avoids
     # cold-start compilation per graph shape and is faster even for small rows.
     block_size = 256
+    pdl = get_env_enable_pdl()
     _qsa_decode_token_mapping_kernel[(triton.cdiv(rows, block_size),)](
         kv_lens,
         seq_lens,
@@ -238,9 +253,44 @@ def triton_qsa_decode_token_mapping(
         sequence_lengths,
         visible_blocks,
         rows,
+        int(kv_delta),
         COMPRESS_RATIO=compress_ratio,
         BLOCK_SIZE=block_size,
+        WRITE_KV=bool(write_kv),
+        WRITE_MAP=True,
+        USE_PDL=pdl,
         num_warps=4,
+        # pyrefly: ignore [unexpected-keyword]
+        launch_pdl=pdl,
+    )
+
+
+def triton_qsa_add_kv_lens(kv_lens: torch.Tensor, kv_delta: int = 1) -> None:
+    """Add `kv_delta` to `kv_lens` in place with PDL enabled (no separate token-mapping write)."""
+    if kv_lens.ndim != 1 or kv_lens.dtype != torch.int32:
+        raise ValueError("QSA kv_lens must be 1D int32")
+    rows = kv_lens.numel()
+    if rows == 0 or kv_delta == 0:
+        return
+    block_size = 256
+    pdl = get_env_enable_pdl()
+    _qsa_decode_token_mapping_kernel[(triton.cdiv(rows, block_size),)](
+        kv_lens,
+        kv_lens,
+        kv_lens,
+        kv_lens,
+        kv_lens,
+        kv_lens,
+        rows,
+        int(kv_delta),
+        COMPRESS_RATIO=4,
+        BLOCK_SIZE=block_size,
+        WRITE_KV=True,
+        WRITE_MAP=False,
+        USE_PDL=pdl,
+        num_warps=4,
+        # pyrefly: ignore [unexpected-keyword]
+        launch_pdl=pdl,
     )
 
 

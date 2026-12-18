@@ -7480,6 +7480,63 @@ def test_first_token_response_carries_the_prefill_logits(monkeypatch, overlap):
         assert torch.equal(response.result.generation_logits, first_logits.transpose(0, 1))
 
 
+def test_first_token_response_rides_transfer_flush_without_adp():
+    """Under the overlap loop without attention DP, ``ride_transfer_flush=True``
+    stages newly admitted requests' first-token responses in
+    ``_pending_transfer_responses`` so ``_forward_step`` launches the GPU step
+    before host response delivery, and ``_flush_pending_transfer_responses``
+    publishes them in the same iteration; ``ride_transfer_flush=False`` delivers
+    immediately."""
+    executor = _first_token_executor(overlap=True)
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
+    executor._merged_transfer_flush = None
+
+    py_result = PyResult(
+        prompt_len=4,
+        max_new_tokens=4,
+        use_device_memory=False,
+        streaming=True,
+        use_chunked_generation_logits=False,
+    )
+    request = _prepared_gen_request(11, py_result)
+
+    executor._handle_first_token_response(
+        types.SimpleNamespace(generation_requests=[request]),
+        ride_transfer_flush=True,
+    )
+    assert 11 not in executor._response_channel.responses
+    assert len(executor._pending_transfer_responses) == 1
+
+    # Steady pass with no new admissions: nothing queued or flushed.
+    request.py_batch_idx = 0
+    executor._handle_first_token_response(
+        types.SimpleNamespace(generation_requests=[request]),
+        ride_transfer_flush=True,
+    )
+    assert len(executor._pending_transfer_responses) == 1
+
+    executor._flush_pending_transfer_responses(merge=True)
+    assert len(executor._pending_transfer_responses) == 0
+    assert len(executor._response_channel.responses[11]) == 1
+
+    # Direct calls without ride_transfer_flush still enqueue immediately.
+    py_result2 = PyResult(
+        prompt_len=4,
+        max_new_tokens=4,
+        use_device_memory=False,
+        streaming=True,
+        use_chunked_generation_logits=False,
+    )
+    request2 = _prepared_gen_request(12, py_result2)
+    executor._handle_first_token_response(
+        types.SimpleNamespace(generation_requests=[request2]),
+        ride_transfer_flush=False,
+    )
+    assert len(executor._pending_transfer_responses) == 0
+    assert len(executor._response_channel.responses[12]) == 1
+
+
 def _make_gen_only_stream_request(request_id, decoding_iter):
     request = MagicMock()
     request.py_request_id = request_id

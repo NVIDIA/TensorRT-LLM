@@ -207,3 +207,50 @@ def test_set_guided_decoder_forwards_to_spec_worker():
     shell.spec_worker = SimpleNamespace(set_guided_decoder=lambda gd: (seen.append(gd), True)[1])
     assert shell.set_guided_decoder(sentinel) is True
     assert seen == [sentinel]
+
+
+def test_nvfp4_rowtile_scratch_cap_and_balanced_groups():
+    """3 GiB NVFP4 row-tile scratch cap vs 1 GiB FP8 cap, and balanced >3 GiB request groups."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default import (  # noqa: E501
+        modeling as M,
+    )
+
+    nv = SimpleNamespace(
+        k=torch.empty((1, 2, 32, 128), dtype=torch.uint8),
+        v=torch.empty((1, 2, 32, 128), dtype=torch.uint8),
+        k_scale=torch.empty((1, 2, 32, 16), dtype=torch.uint8),
+    )
+    fp8 = SimpleNamespace(
+        k=torch.empty((1, 2, 32, 256), dtype=torch.float8_e4m3fn),
+        v=torch.empty((1, 2, 32, 256), dtype=torch.float8_e4m3fn),
+        k_scale=None,
+    )
+    page_bytes = M._widened_page_bytes(nv)
+    assert page_bytes == 65536
+    # 30,000 pages (~960K KV tokens = 1.875 GiB) fits the 3 GiB NVFP4 cap, not the 1 GiB FP8 cap.
+    assert M._rowtile_takes(nv, 2048, 30000) is True
+    assert M._rowtile_takes(fp8, 2048, 30000) is False
+    # 60,000 pages (~1.92M KV tokens = 3.75 GiB) splits into two balanced 30,000-page groups.
+    md = SimpleNamespace(
+        num_contexts=4,
+        tokens_per_block=32,
+        seq_lens=torch.tensor([2048, 2048, 2048, 2048]),
+        kv_lens_runtime=torch.tensor([480000, 480000, 480000, 480000]),
+    )
+    groups = M._rowtile_scratch_groups(md, page_bytes, M._NVFP4_ROWTILE_MAX_SCRATCH)
+    assert groups == ((0, 4096, 30000), (4096, 8192, 30000))
+    assert M._rowtile_takes(nv, 512, 30000, grouped=True) is True
+
+
+def test_default_runtime_hooks_and_splitk_geometry(ckpt):
+    """Steady decode prepare and packed spec RNG uploads are enabled by default; TP4/TP1 route."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default import (  # noqa: E501
+        modeling as M,
+    )
+
+    hooks = M._runtime_hooks()
+    assert hooks.steady_decode_prepare is True
+    assert hooks.pack_spec_rng_uploads is True
+    assert M._SPLITK_GQA_ROWS == {(4, 1, torch.bfloat16): 16}
+    claimed(TARGET, ckpt, member="tp1", options=dict(kv_cache_config=dict(dtype="nvfp4")))
+    claimed(TARGET, ckpt, member="tp4", options=mtp_options(3))
