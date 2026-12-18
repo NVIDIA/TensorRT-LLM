@@ -1570,3 +1570,8 @@ class BlackwellRotatedFp6Attention:
             # The next half reuses the same 4 KiB warp buffer.
             cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.sync_warp()
+
+
+BlackwellRotatedFp6Attention.attention.set_name_prefix(
+    BlackwellRotatedFp6Attention.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

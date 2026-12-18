@@ -5202,6 +5202,11 @@ class BlackwellPlpAttentionForward:
         stats.store(values.load())
 
 
+BlackwellPlpAttentionForward.kernel.set_name_prefix(
+    BlackwellPlpAttentionForward.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------------------------
 # Repacking of the prepared K and V into the per-tile slots the attention kernel reads.
 # ---------------------------------------------------------------------------------------------

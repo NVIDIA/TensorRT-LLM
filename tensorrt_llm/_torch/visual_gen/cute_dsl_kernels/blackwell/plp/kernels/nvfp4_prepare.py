@@ -464,6 +464,11 @@ class PlpPrepareBalancedQueries(_HeadStatistics):
         q_sf[sf_word + atom * ROWS_PER_CTA] = cutlass.select_(valid, word, Int32(0))
 
 
+PlpPrepareBalancedQueries.kernel.set_name_prefix(
+    PlpPrepareBalancedQueries.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 def _e4m3_byte(x: Float32) -> Int32:
     """E4M3 encoding of x (round to nearest even, saturating)."""
     packed = cute.arch.inline_ptx(
@@ -686,6 +691,11 @@ class PlpPreparePairMoments:
         moments[out + 2 * BALANCE_TOKENS] = _sum_tree([y * y for y in centered_b]) * inv
         if _last_arrival(lane, counters, kv_head, Int32(self.group + 1), s_flag):
             _pair_basis(self.group, lane, kv_head, moments, basis)
+
+
+PlpPreparePairMoments.kernel.set_name_prefix(
+    PlpPreparePairMoments.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 @cute.jit
@@ -1458,6 +1468,11 @@ class _RotatedStatisticsMMA:
                         ends[gains_base + Int64(row) * channels + kv_head] = gain
 
 
+_RotatedStatisticsMMA.kernel.set_name_prefix(
+    _RotatedStatisticsMMA.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 class PlpPrepareQueryStatistics(_RotatedStatisticsMMA):
     """Per query head and rotated channel: the sum, the smallest and the largest value of the
     (sampled) query rows of balanced operands, once through the pair transform of their KV head
@@ -2117,6 +2132,11 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
             tmem.free(tmem_ptr)
 
 
+PlpPrepareQueriesMMA.kernel.set_name_prefix(
+    PlpPrepareQueriesMMA.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 def _e4m3_scale_value(byte: Int32) -> Float32:
     """The value of an E4M3 byte."""
     return cute.arch.inline_ptx(
@@ -2514,6 +2534,11 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
             scales[slot * (ROWS_PER_CTA * 4) + sf_word] = cutlass.select_(valid, word, Int32(0))
 
 
+PlpPrepareBalancedKeys.kernel.set_name_prefix(
+    PlpPrepareBalancedKeys.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # Octaves below a K/V head's strongest weight factor at which its keys are split into groups: the
 # kernel visits the groups in this order, the strongest first, and the keys of a group in order.
 KEY_GROUP_OCTAVES = (0.03, 6.0, 12.0)
@@ -2608,6 +2633,11 @@ class PlpPartitionCounts:
             counts[Int64(head) * blocks + block] = sizes[0] + (sizes[1] << 9) + (sizes[2] << 18)
 
 
+PlpPartitionCounts.kernel.set_name_prefix(
+    PlpPartitionCounts.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 class PlpPartitionOrder:
     """Second pass of the partition of PlpPartitionCounts: `order[head][position] = key`, the
     keys of the first group, then those of the second, and so on, each in key order."""
@@ -2678,6 +2708,11 @@ class PlpPartitionOrder:
             start = cutlass.select_(group == 1, totals[0] + before[1], start)
             start = cutlass.select_(group == 0, before[0], start)
             order[Int64(head) * num_rows + start + (descriptor & 65535)] = row
+
+
+PlpPartitionOrder.kernel.set_name_prefix(
+    PlpPartitionOrder.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 class PlpPrepareWeightedLargest:
@@ -2770,6 +2805,11 @@ class PlpPrepareWeightedLargest:
         for warp in cutlass.range_constexpr(ROWS_PER_CTA // 32):
             total = cute.arch.fmax(total, s_largest[warp * HEAD_DIM + lane])
         cute.arch.atomic_fmax(v_scale.iterator + head * HEAD_DIM + lane, total)
+
+
+PlpPrepareWeightedLargest.kernel.set_name_prefix(
+    PlpPrepareWeightedLargest.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 class PlpPrepareValueTiles:
@@ -2865,6 +2905,11 @@ class PlpPrepareValueTiles:
                 byte = cutlass.select_(second, byte1, byte0)
                 bytes_.append(cutlass.select_(digits, byte, Int32(0)))
             _store_words(dst, _words(bytes_))
+
+
+PlpPrepareValueTiles.kernel.set_name_prefix(
+    PlpPrepareValueTiles.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 @cute.struct
@@ -3107,3 +3152,8 @@ class PlpPreparePackedValueTiles:
             )
             cute.arch.cp_async_bulk_commit_group()
             cute.arch.cp_async_bulk_wait_group(0, read=False)
+
+
+PlpPreparePackedValueTiles.kernel.set_name_prefix(
+    PlpPreparePackedValueTiles.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
