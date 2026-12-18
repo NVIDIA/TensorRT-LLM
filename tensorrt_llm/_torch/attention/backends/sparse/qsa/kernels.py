@@ -550,13 +550,13 @@ def _qsa_paged_kv_store_kernel(
     PAGE_TABLE_WIDTH: tl.constexpr,
     BLOCK_DIM: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    head = tl.program_id(1)
-    dims = tl.arange(0, BLOCK_DIM)
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    dims = tl.arange(0, BLOCK_DIM).to(tl.int64)
     valid = (row < num_rows) & (head < NUM_KV_HEADS) & (dims < HEAD_DIM)
 
-    request = tl.load(request_indices + row).to(tl.int32)
-    logical = tl.load(logical_positions + row).to(tl.int32)
+    request = tl.load(request_indices + row).to(tl.int64)
+    logical = tl.load(logical_positions + row).to(tl.int64)
     page_column = logical // TOKENS_PER_BLOCK
     token_in_page = logical % TOKENS_PER_BLOCK
     valid_page_lookup = (

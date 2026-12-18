@@ -84,3 +84,21 @@ def test_rejects_strided_metadata() -> None:
         qsa_paged_kv_store_bf16(k, v, cache, cache, req, pos, table, 32)
     with pytest.raises(ValueError, match="must be contiguous"):
         qsa_paged_kv_store_bf16(k, v, cache, cache, pos.int(), strided_pos, table, 32)
+
+
+def test_skips_out_of_range_int64_metadata() -> None:
+    """Out-of-range int64 indices that wrap mod 2^32 must be skipped without aliasing slot 0."""
+    rows = 5
+    k = torch.ones((rows, 1, 256), dtype=torch.bfloat16, device="cuda") * 3.0
+    v = torch.ones_like(k) * -2.0
+    pool = torch.full((1, 2, 1, 32, 256), -7.5, dtype=torch.bfloat16, device="cuda")
+    ref_pool = pool.clone()
+    table = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    # First four rows alias (0, 0) if narrowed to int32; the final row writes slot (0, 1).
+    req = torch.tensor([0, 2**32, 0, -(2**32), 0], dtype=torch.int64, device="cuda")
+    pos = torch.tensor([2**32, 0, -(2**32), 0, 1], dtype=torch.int64, device="cuda")
+    qsa_paged_kv_store_bf16(k, v, pool[:, 0], pool[:, 1], req, pos, table, 32)
+    qsa_paged_kv_store_bf16.reference(k, v, ref_pool[:, 0], ref_pool[:, 1], req, pos, table, 32)
+    assert torch.equal(pool, ref_pool)
+    assert bool((pool[0, 0, 0, 0] == -7.5).all())
+    assert bool((pool[0, 0, 0, 1] == 3.0).all())
