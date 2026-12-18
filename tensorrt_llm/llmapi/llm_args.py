@@ -2989,6 +2989,19 @@ class AttentionDpConfig(StrictBaseModel):
         "kv_cache_routing_conversation_affinity, or with "
         "enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
         status="prototype")
+    enable_cuda_graph_bucket_routing: bool = Field(
+        default=False,
+        description=
+        "Place a new request without an attention_dp_rank first on the "
+        "attention-DP ranks whose next captured decode CUDA graph batch size "
+        "is smallest, then by token load. Requires "
+        "cuda_graph_config.enable_padding. Has no effect on requests placed "
+        "by enable_kv_balanced_admission, on rounds with context-only or "
+        "multi-return (child) requests, with "
+        "kv_cache_routing_conversation_affinity, or when "
+        "enable_kv_cache_aware_routing uses the KV cache-aware router (KV "
+        "cache block reuse on, no helix context parallelism).",
+        status="prototype")
     enable_kv_cache_aware_routing: bool = Field(
         default=False,
         description="Enable internal KV cache-aware routing for attention DP. "
@@ -8951,12 +8964,14 @@ class BaseLlmArgs(StrictBaseModel):
         default=None,
         description="The parser to separate reasoning content from output.",
         status="prototype",
-        telemetry=TelemetryField.categorical('auto', 'deepseek-r1',
-                                             'poolside_v1', 'laguna', 'qwen3',
-                                             'qwen3_5', 'minimax_m2',
-                                             'minimax_m2_append_think',
-                                             'nano-v3', 'gemma4', 'kimi_k2',
-                                             'kimi_k25', 'k-exaone'))
+        # Plugins can register arbitrary names. Only report explicitly reviewed keys.
+        telemetry=TelemetryField.categorical(
+            'auto', 'deepseek-r1', 'poolside_v1', 'laguna', 'qwen3', 'qwen3_5',
+            'minimax_m2', 'minimax_m2_append_think', 'nano-v3', 'gemma4',
+            'kimi_k2', 'kimi_k25', 'k-exaone', 'beam_harmony_text',
+            'deepseek_v4', 'deepseek_v41', 'glm', 'glm45', 'glm47',
+            'glm_moe_dsa', 'inkling', 'kimi_k3', 'kimi_k31', 'minimax_m3',
+            'mistral_large_4', 'musespark', 'nemotron-v3', 'qwen4'))
 
     # TODO[Superjomn]: To deprecate this config.
     decoding_config: Optional[object] = Field(
@@ -9463,6 +9478,43 @@ _TORCH_LLMARGS_REMOVED_ARG_CHECKS: Dict[str, Callable[[Any], None]] = {
 }
 
 TORCH_LLMARGS_REMOVED_ARGS = frozenset(_TORCH_LLMARGS_REMOVED_ARG_CHECKS)
+
+
+def generation_prompt_readers(
+        args: 'TorchLlmArgs',
+        *,
+        allow_context_parallelism: bool = False) -> list[str]:
+    """List engine features that need full prompt IDs during generation.
+
+    Only the Helix broadcaster can reconstruct positions for a split prompt.
+    """
+    spec = args.speculative_config
+    transceiver = args.cache_transceiver_config
+    full_prompt_readers = {
+        "KV cache block reuse":
+        args.kv_cache_config.enable_block_reuse,
+        "KV cache events":
+        args.kv_cache_config.event_buffer_max_size > 0,
+        "a KV cache connector":
+        args.kv_connector_config is not None,
+        "routed-expert capture":
+        args.enable_return_routed_experts,
+        "context parallelism":
+        not allow_context_parallelism and args.context_parallel_size > 1,
+        # AUTO resolves to the SA drafter when the executor is created.
+        "the SA / NGram / AUTO drafters":
+        isinstance(spec, (SADecodingConfig, NGramDecodingConfig,
+                          SaveHiddenStatesDecodingConfig, AutoDecodingConfig))
+        or getattr(spec, "sa_config", None) is not None,
+        # V1 can replay a paused request's prefill from its prompt ids.
+        "KV cache manager V1":
+        args.kv_cache_config.use_kv_cache_manager_v2 is False,
+        # The C++ transceiver keys KV transfers on the prompt ids.
+        "a cache transceiver runtime other than PYTHON":
+        transceiver is not None and transceiver.backend is not None
+        and transceiver.transceiver_runtime != "PYTHON",
+    }
+    return [name for name, on in full_prompt_readers.items() if on]
 
 
 class TorchLlmArgs(BaseLlmArgs):
@@ -10307,34 +10359,7 @@ class TorchLlmArgs(BaseLlmArgs):
         """Prompt-tail transport needs an engine that reads no full prompt."""
         if self.gen_prompt_tail_tokens is None:
             return self
-        spec = self.speculative_config
-        transceiver = self.cache_transceiver_config
-        full_prompt_readers = {
-            "KV cache block reuse":
-            self.kv_cache_config.enable_block_reuse,
-            "KV cache events":
-            self.kv_cache_config.event_buffer_max_size > 0,
-            "a KV cache connector":
-            self.kv_connector_config is not None,
-            "routed-expert capture":
-            self.enable_return_routed_experts,
-            "context parallelism":
-            self.context_parallel_size > 1,
-            # AUTO resolves to the SA drafter when the executor is created.
-            "the SA / NGram / AUTO drafters":
-            isinstance(spec,
-                       (SADecodingConfig, NGramDecodingConfig,
-                        SaveHiddenStatesDecodingConfig, AutoDecodingConfig))
-            or getattr(spec, "sa_config", None) is not None,
-            # V1 can replay a paused request's prefill from its prompt ids.
-            "KV cache manager V1":
-            self.kv_cache_config.use_kv_cache_manager_v2 is False,
-            # The C++ transceiver keys KV transfers on the prompt ids.
-            "a cache transceiver runtime other than PYTHON":
-            transceiver is not None and transceiver.backend is not None
-            and transceiver.transceiver_runtime != "PYTHON",
-        }
-        enabled = [name for name, on in full_prompt_readers.items() if on]
+        enabled = generation_prompt_readers(self)
         if enabled:
             raise ValueError(
                 "gen_prompt_tail_tokens sends generation workers only the "

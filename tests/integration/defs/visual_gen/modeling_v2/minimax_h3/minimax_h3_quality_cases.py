@@ -18,6 +18,7 @@
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import diffusers
 import lpips as lpips_package
@@ -453,6 +454,32 @@ def check_public_visual_gen_api_smoke() -> None:
         assert torch.isfinite(output.audio).all()
         assert output.frame_rate == 24.0
         assert output.audio_sample_rate == 32000
+
+        from tensorrt_llm.evaluate.visual_gen.rmse import save_latents, score_latent_files
+
+        latent_params = VisualGenParams(
+            seed=MINIMAX_H3_SEED,
+            height=128,
+            width=128,
+            num_frames=MINIMAX_H3_SMOKE_NUM_FRAMES,
+            frame_rate=24.0,
+            num_inference_steps=2,
+            extra_params={"output_type": "latent"},
+        )
+        latent = visual_gen.generate(
+            inputs=["A red fox walking through snow"], params=latent_params
+        )[0]
+        assert latent.error is None
+        assert latent.video.ndim == 2 and latent.video.is_floating_point()
+        assert isinstance(latent.audio, torch.Tensor)
+        assert latent.frame_rate is None
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "latent.safetensors"
+            save_latents(latent, path, latent_params)
+            assert score_latent_files(path, path) == {
+                "video_latent_rmse": 0.0,
+                "audio_latent_rmse": 0.0,
+            }
     finally:
         visual_gen.shutdown()
         del visual_gen
