@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import math
 
 import torch
 
@@ -116,15 +117,20 @@ def _validate_cute(arch, tokens, kv_splits):
         raise ValueError("each KV split must contain at least one N64 route group")
 
 
-# Preprocessing builds Triton TensorDescriptors from the Q/K/V base pointers,
-# and those require 16-byte aligned addresses. A contiguous view that starts
-# mid-allocation, such as ``base[1:]`` in BF16, passes every other check, so
-# copy just the tensors that are misaligned; aligned inputs are not touched.
-_BASE_ALIGNMENT_BYTES = 16
+# Preprocessing builds Triton TensorDescriptors straight from Q/K/V, and those
+# require a 16-byte aligned base address and leading strides that are multiples
+# of 16 bytes. A contiguous tensor can still break either: a view that starts
+# mid-allocation, such as ``base[1:]`` in BF16, or a size-1 dimension carrying
+# an arbitrary stride, which contiguity ignores. Copy just those tensors into
+# canonical storage; compatible inputs are not touched.
+_DESCRIPTOR_ALIGNMENT_BYTES = 16
 
 
 def _aligned(x):
-    if x.data_ptr() % _BASE_ALIGNMENT_BYTES == 0:
+    align = _DESCRIPTOR_ALIGNMENT_BYTES
+    if x.data_ptr() % align == 0 and all(
+        stride * x.element_size() % align == 0 for stride in x.stride()[:-1]
+    ):
         return x
     return x.clone(memory_format=torch.contiguous_format)
 
@@ -316,6 +322,11 @@ def sol_attn(
         )
     _backend_for_arch(arch)  # raises on an architecture with no kernel
     scale = q.shape[-1] ** -0.5 if scale is None else float(scale)
+    if not (math.isfinite(scale) and scale > 0.0):
+        # The online softmax tracks row maxima on unscaled scores, which is
+        # only valid for a positive scale: zero gives NaN and a negative scale
+        # turns masked logits into +inf.
+        raise ValueError(f"scale must be finite and positive, got {scale}")
     tau = float(tau)
 
     _validate_cute(arch, q.shape[1], kv_splits)

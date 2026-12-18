@@ -49,11 +49,13 @@ of the Q shared-memory allocation as route scratch and as the output staging
 buffer. The fix is not yet in upstream Sana; it should be contributed upstream
 and dropped from the patch at the next re-pin.
 
-The vendor patch also makes `sol_attn()` copy any Q, K or V whose base address
-is not 16-byte aligned (a contiguous view such as `base[1:]`) before
-preprocessing, because the Triton tensor descriptors require aligned bases.
-Aligned inputs are passed through unchanged. This is also a candidate for
-upstream.
+The vendor patch also makes `sol_attn()` copy any Q, K or V that the Triton
+tensor descriptors would reject before preprocessing: a base address that is
+not 16-byte aligned (a contiguous view such as `base[1:]`), or a leading stride
+that is not a multiple of 16 bytes (possible on a size-1 dimension of a
+contiguous tensor). Compatible inputs are passed through unchanged. It also
+rejects a scale that is not finite and positive, which the online softmax does
+not handle. Both are candidates for upstream.
 
 `preprocess.py` implements the routing/threshold stage in Triton, so Triton is
 a required runtime dependency on every Sol-Attn path, not only a fallback.

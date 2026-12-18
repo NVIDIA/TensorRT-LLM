@@ -47,5 +47,5 @@ vendors:
     - sol_attn/sm100/*
     - sol_attn/sm120/*
     patch: 3rdparty/vendor_patches/sana-sol-attn.patch
-    patch_digest: sha256:adb484f597c5559a1600d1235cfefc62b159177908a32e4cddf37c08a05ff75f
-    digest: sha256-tree-v1:066442d01b3186487c88a31e6b9dbf9af9902bd10c6a965d66ac6c8e830d43da
+    patch_digest: sha256:445c79db4cbcc5d76ff30826dd01afc64082ca567452a13ef5993763a509e99d
+    digest: sha256-tree-v1:2a4bdba09c8cccfff3868d3fb6e7213a01defc732be7228711e0a2064f3efcdb
