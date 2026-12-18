@@ -1058,6 +1058,67 @@ def test_abandon_mpi_pool_threads_unblocks_interpreter_exit():
         wedged.join(timeout=5)
 
 
+def test_abandon_mpi_pool_threads_lets_process_exit(tmp_path):
+    """A process with a blocked pool manager thread exits after the release.
+
+    The child process has a thread that never ends, registered as mpi4py
+    registers its pool manager thread. The child releases the exit joins and
+    ends its main thread with status 3. The child must exit with that status
+    within the time limit. The child prints a marker before it ends its main
+    thread, so a failure shows if the time limit was reached at the exit.
+    """
+    import subprocess as _subprocess
+    import sys as _sys
+    import textwrap as _textwrap
+
+    script = tmp_path / "blocked_pool_manager_thread.py"
+    script.write_text(
+        _textwrap.dedent(
+            """
+            import sys
+            import threading
+            import types
+            from unittest.mock import Mock
+
+            from tensorrt_llm.executor.mpi_session import _abandon_mpi_pool_threads
+
+            blocked = threading.Thread(target=threading.Event().wait, name="fake_manager")
+            blocked.daemon = False
+            blocked.start()
+
+            fake_mod = types.ModuleType("mpi4py.futures._lib")
+            fake_mod.THREADS_QUEUES = {blocked: object()}
+            sys.modules["mpi4py.futures._lib"] = fake_mod
+
+            fake_pool = Mock()
+            fake_pool._pool.thread = blocked
+            _abandon_mpi_pool_threads(fake_pool)
+            print("REACHED_EXIT", flush=True)
+            sys.exit(3)
+            """
+        )
+    )
+    log_path = tmp_path / "child.log"
+    time_limit_sec = 120
+    with log_path.open("w") as log:
+        child = _subprocess.Popen(
+            [_sys.executable, str(script)], stdout=log, stderr=_subprocess.STDOUT
+        )
+        try:
+            returncode = child.wait(timeout=time_limit_sec)
+        except _subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+            returncode = None
+    output = log_path.read_text(errors="replace")
+    reached_exit = "REACHED_EXIT" in output
+    assert returncode is not None, (
+        f"The process did not exit in {time_limit_sec} s with a blocked pool manager thread. "
+        f"The main thread reached its exit: {reached_exit}.\n{output[-1000:]}"
+    )
+    assert returncode == 3, f"The process ended with status {returncode}.\n{output[-1000:]}"
+
+
 def test_abandon_mpi_pool_threads_tolerates_missing_pool():
     from tensorrt_llm.executor.mpi_session import _abandon_mpi_pool_threads
 

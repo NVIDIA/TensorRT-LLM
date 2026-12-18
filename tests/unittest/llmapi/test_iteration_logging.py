@@ -5,6 +5,8 @@
 import ast
 import asyncio
 import multiprocessing
+import subprocess
+import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -193,6 +195,40 @@ def test_iteration_logging_shutdown(case: str, tmp_path: Path) -> None:
             process.kill()
             process.join(timeout=3)
         process.close()
+
+
+def test_iteration_logging_with_default_start_method(tmp_path: Path) -> None:
+    """The iteration log is complete when the writer starts with the default method.
+
+    A new interpreter runs the writer and the producer. The writer process then starts with the
+    default start method of the platform, not with the method that started a parent test
+    process. Only the time limits of the product apply, so a slow start of the writer shows as
+    missing records.
+    """
+    code = (
+        "import asyncio, importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "spec = importlib.util.spec_from_file_location('iteration_logging_scenario', sys.argv[1])\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = module\n"
+        "spec.loader.exec_module(module)\n"
+        "log = Path(sys.argv[2]) / 'iterations.log'\n"
+        "writer = module.processes.IterationWriter(log)\n"
+        "with writer.capture():\n"
+        "    asyncio.run(module._produce(writer.full_address, 2000))\n"
+        "count = len(log.read_text().splitlines())\n"
+        "assert count == 2000, f'the iteration log holds {count} of 2000 records'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, __file__, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, (
+        "iteration logging failed with the default start method:\n"
+        f"stdout: {result.stdout[-2000:]}\nstderr: {result.stderr[-2000:]}"
+    )
 
 
 def test_iteration_writer_drains_after_transient_post_stop_gap(tmp_path: Path) -> None:

@@ -84,3 +84,28 @@ l0_sanity_check:
   tests:
     # C++ cache transceiver sender wake-up race, kept pre-merge on aarch64 (l0_b200 covers x86).
     - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress"
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 1
+        lte: 1
+    wildcards:
+      gpu:
+        - '*a10*'
+        - '*a100x*'
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+  tests:
+    # Temporary block of the second evidence run. Do not merge.
+    # It runs in the Python 3.14 package check on Ubuntu 26.04 (A10) and, as a control, in the
+    # Python 3.12 package check on Ubuntu 24.04 (A100X).
+    # Each entry has an inner limit (--timeout, seconds) below its outer limit (TIMEOUT, minutes),
+    # so the inner pytest reports a hang before the outer limit ends the test session.
+    - unittest/others/test_py314_evidence_environment.py
+    # Postprocess workers with a real model, default launch mode. Two entries give two model starts.
+    - unittest/llmapi/test_llm_postprocess.py::test_llm_with_postprocess_parallel --timeout=420 TIMEOUT (15) ISOLATION
+    - unittest/llmapi/test_llm_postprocess.py -k "test_llm_with_postprocess_parallel_and_result_handler" --timeout=420 TIMEOUT (20) ISOLATION
+    # Process exit with a blocked pool manager thread.
+    - unittest/executor/test_proxy_fast_death.py -k "test_abandon_mpi_pool_threads" --timeout=240 TIMEOUT (10) ISOLATION
+    # Benchmark iteration log with the default start method.
+    - unittest/llmapi/test_iteration_logging.py -k "test_iteration_logging_with_default_start_method" --timeout=420 TIMEOUT (15) ISOLATION

@@ -39,7 +39,15 @@ default:
   rerun_once_max_duration_s: 600
   max_failed_tests: null
 
-stages: []
+stages:
+  # Temporary rules of an evidence run. Do not merge. A failed test is not run again, so the
+  # report shows the first attempt.
+  - match: "A10-PackageSanityCheck-PY314-UB2604"
+    rerun_twice_max_duration_s: 0
+    rerun_once_max_duration_s: 0
+  - match: "A100X-PackageSanityCheck-PY312-UB2404"
+    rerun_twice_max_duration_s: 0
+    rerun_once_max_duration_s: 0
 # Example:
 # stages:
 #   - match: "*-PerfSanity-*"
