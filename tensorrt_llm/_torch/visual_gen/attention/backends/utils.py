@@ -31,7 +31,7 @@ from .interface import AttentionBackend
 
 if TYPE_CHECKING:
     from .cudnn import CuDNNAttention
-    from .cute_dsl import CuTeDSLAttention, DeCoAttention
+    from .cute_dsl import CuTeDSLAttention, DeCoAttention, PlpAttention
     from .flash_attn4 import FlashAttn4Attention
     from .flashinfer import FlashInferAttention
     from .sparse.sol.backend import SOLCuTeDSLAttention
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         | DeCoAttention
         | FlashAttn4Attention
         | FlashInferAttention
+        | PlpAttention
         | SOLCuTeDSLAttention
         | TrtllmAttention
         | VanillaAttention
@@ -102,7 +103,7 @@ def get_visual_gen_attention_backend(
         - "CUTEDSL": CuTe DSL kernels: dense/SkipSoftmax FMHA, VSA or SOL depending on
                      ``sparse_algorithm``. A DeCoQuantAttentionConfig as quant_attention_config
                      selects DeCo-Attention (NVFP4 Q/K, FP8 or NVFP4 PV), a
-                     PlpQuantAttentionConfig PLP attention (NVFP4 or FP8 Q/K, FP8 PV).
+                     PlpQuantAttentionConfig PLP attention (NVFP4, FP6 or FP8 Q/K, FP8 PV).
         - "CUDNN": cuDNN fused SDPA. Unquantized by default; quant_attention_config
                    selects per-tensor FP8 or block-scaled MXFP8 (Blackwell).
     """
