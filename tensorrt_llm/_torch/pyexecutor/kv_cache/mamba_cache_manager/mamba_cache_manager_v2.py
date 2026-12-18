@@ -160,6 +160,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     """
 
     _supports_additional_snapshot_offsets = True
+    # Subclasses whose models capture interior periodic checkpoints in-forward
+    # under `per_conversation` (e.g. Kimi K3.1 KdaMidchunkCacheMixin) opt in.
+    _supports_periodic_conversation_snapshots = False
     # Families that need to rebuild slot mappings every step can opt out.
     _skips_steady_state_index_upload = True
     # Scheduled request IDs, SSM slots and dummy flags. A forward may reorder or pad the mask.
@@ -539,6 +542,21 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 # SSM reuse is valid only at explicit snapshot boundaries.
                 kv_cache_config.block_reuse_config = block_reuse_config.model_copy(
                     update={"policy": str(BlockReusePolicy.PER_REQUEST)}
+                )
+            elif (
+                block_reuse_policy == BlockReusePolicy.PER_CONVERSATION
+                and kv_cache_config.mamba_state_config.periodic_snapshot_interval != 0
+                and not self._supports_periodic_conversation_snapshots
+            ):
+                interval = kv_cache_config.mamba_state_config.periodic_snapshot_interval
+                logger.warning(
+                    f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
+                    "is ignored because "
+                    "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
+                    "periodic Mamba snapshots; setting it to 0."
+                )
+                kv_cache_config.mamba_state_config = kv_cache_config.mamba_state_config.model_copy(
+                    update={"periodic_snapshot_interval": 0}
                 )
         self._attention_cache_layout_policy = None
         kv_cache_config = self._configure_attention_cache_layout(
@@ -1630,15 +1648,30 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             f"State-index batch size {n} exceeds max_batch_size {self._host_state_indices.shape[0]}"
         )
         request_ids = [req.py_request_id for req in requests]
-        slots = []
-        for rid in request_ids:
-            kv_cache = self.kv_cache_map.get(rid)
-            if kv_cache is None:
-                raise RuntimeError(f"Missing V2 KV cache for request {rid}")
-            slot = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
-            if slot < 0:
-                raise RuntimeError(f"Invalid SSM state block index {slot} for request {rid}")
-            slots.append(slot)
+        scratch_view = None
+        if n > 0:
+            caches = []
+            for rid in request_ids:
+                kv_cache = self.kv_cache_map.get(rid)
+                if kv_cache is None:
+                    raise RuntimeError(f"Missing V2 KV cache for request {rid}")
+                caches.append(kv_cache)
+            scratch = getattr(self, "_ssm_indices_scratch", None)
+            if scratch is None or scratch.shape[0] < n:
+                capacity = max(n, self._host_state_indices.shape[0])
+                scratch = torch.empty(capacity, dtype=torch.int32)
+                self._ssm_indices_scratch = scratch
+            scratch_view = scratch[:n].numpy()
+            self._read_ssm_block_base_indices(caches, scratch_view)
+            if bool((scratch_view < 0).any()):
+                for rid, slot in zip(request_ids, scratch_view.tolist()):
+                    if slot < 0:
+                        raise RuntimeError(
+                            f"Invalid SSM state block index {slot} for request {rid}"
+                        )
+            slots = scratch_view.tolist()
+        else:
+            slots = []
 
         is_dummy = [req.is_dummy for req in requests]
         key = (request_ids, slots, is_dummy)
@@ -1656,7 +1689,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         ]
         self._steady_state_index_key = None
         host = self._host_state_indices.numpy()
-        host[:n] = slots
+        if scratch_view is not None:
+            host[:n] = scratch_view
         host[n:] = 0
         if self._upload_state_indices_and_dummy_mask(is_dummy):
             self._last_dummy_flags = is_dummy
@@ -1667,6 +1701,24 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._request_id_to_is_dummy.update(zip(request_ids, is_dummy))
         self._on_state_slots_relocated(old_slots, slots[num_contexts:])
         self._steady_state_index_key = key
+
+    def _read_ssm_block_base_indices(self, caches: Sequence[_KVCache], out_view) -> None:
+        impl = getattr(self, "impl", None)
+        get_many = (
+            getattr(impl, "get_ssm_block_base_indices", None)
+            if isinstance(impl, KVCacheManagerPy)
+            else None
+        )
+        if get_many is not None:
+            # Native core: one nanobind call fills the host buffer in place
+            # (no per-request GIL hand-off, no per-element tensor __setitem__).
+            try:
+                get_many(caches, self.ssm_layer_group_id, out_view)
+                return
+            except TypeError:
+                pass
+        for i, kv_cache in enumerate(caches):
+            out_view[i] = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
 
     def _on_state_slots_relocated(self, old_slots: list[int], new_slots: list[int]) -> None:
         """Allow model-owned scratch state to follow the updated slot mapping."""

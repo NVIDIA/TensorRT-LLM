@@ -189,6 +189,25 @@ speculative_config = DFlashDecodingConfig(
 llm = LLM("/path/to/target_model", speculative_config=speculative_config)
 ```
 
+#### DFlash drafts of another width
+
+A DFlash draft can have a hidden size other than its target's, usually a smaller
+one, as trained and exported by Model Optimizer or SpecForge. Its config sets
+`target_hidden_size` to the target's hidden size, and its checkpoint has these
+weights:
+
+* `input_adapter.weight` with shape `[hidden_size, target_hidden_size]`, which
+  maps the target's token embeddings to the draft's width.
+* `output_adapter.weight` with shape `[target_hidden_size, hidden_size]`, which
+  maps the draft's output back to the width of the target's LM head.
+* `fc.weight` with shape `[hidden_size, len(target_layer_ids) * target_hidden_size]`,
+  as for any DFlash draft.
+
+Both adapters are bias-free. A checkpoint that misses one of these fails at
+startup or at load time with an error that names it. Only plain DFlash drafts
+can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
+drafts reject such a config.
+
 #### DFlash draft KV cache
 
 With `attention_backend="TRTLLM"`, TRTLLM target attention, and the default

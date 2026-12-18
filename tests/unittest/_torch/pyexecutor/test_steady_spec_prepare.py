@@ -6,7 +6,7 @@ the model what forced full passes hand it."""
 
 import types
 from contextlib import nullcontext
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -28,6 +28,10 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, Res
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import SteadyMtpPrepare, stage_steady_inputs
+from tensorrt_llm._torch.speculative.interface import (
+    FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpecMetadata,
+)
 from tensorrt_llm._torch.speculative.spec_sampler_base import (
     SampleStateTensorsSpec,
     SpecSampler,
@@ -200,9 +204,12 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
 
 def _rng_meta():
     """Just enough of SpecMetadata to run _populate_request_rng_state."""
-    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm._torch.pyexecutor.sampler.seed_manager import (
+        DEFAULT_SAMPLING_SEED,
+        _SeedManager,
+    )
 
-    meta = types.SimpleNamespace(
+    return types.SimpleNamespace(
         is_all_greedy_sample=False,
         max_num_requests=BATCH,
         request_seeds=None,
@@ -211,12 +218,9 @@ def _rng_meta():
         offsets=None,
         temperatures=None,
         pack_rng_uploads=False,
-        _rng_window_counter={},
-        _rng_slot_owner={},
+        _rng_state=_SeedManager(global_seed=DEFAULT_SAMPLING_SEED),
         rng_accept_slot=3,
     )
-    meta._take_rng_window_offsets = lambda *args: SpecMetadata._take_rng_window_offsets(meta, *args)
-    return meta
 
 
 @pytest.mark.parametrize("uniform", [True, False], ids=["deferred", "uploaded"])
@@ -298,7 +302,7 @@ def test_populate_before_stage_matches_the_upload(uniform):
             ("offsets", sum(rows)),
         ):
             assert torch.equal(getattr(staged, name)[:n], getattr(uploaded, name)[:n]), (step, name)
-        assert staged._rng_window_counter == uploaded._rng_window_counter
+        assert staged._rng_state.snapshot_state() == uploaded._rng_state.snapshot_state()
 
 
 def _manager(pools=2, rows=4, max_blocks=16):
@@ -492,6 +496,7 @@ def _step_state(preparer, inputs, attn_metadata, spec_metadata, b, t):
         "seq_lens",
         "request_ids",
         "draft_tokens",
+        "draft_prob_lens",
         "gather_ids",
     ):
         state[f"spec.{name}"] = getattr(spec_metadata, name)
@@ -566,7 +571,7 @@ def _sample_stores(sampler, stored, requests):
 
 
 @pytest.mark.parametrize("mode", ["plain", "tp", "attention_dp_padded"])
-def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
+def test_prepare_inputs_steady_steps_match_forced_full_passes(mode, monkeypatch):
     """Steady decode steps of DecoderInputPreparer on real TrtllmAttentionMetadata hand the model
     what forced full passes hand it; with steady_decode_prepare also with attention DP padding and
     at new requests' first steps."""
@@ -574,8 +579,15 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
     t = draft_len + 1
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
+    rejection = mode == "tp"
+    first_mask = [False, True, False] if opted_in else None
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
+
+    class SteadyMetadata(SpecMetadata):
+        supports_steady_prepare = not attention_dp
+
     config = decoder_config(
-        spec_config=MTPDecodingConfig(max_draft_len=draft_len),
+        spec_config=MTPDecodingConfig(max_draft_len=draft_len, use_rejection_sampling=rejection),
         spec_decode_fast_paths=not attention_dp,
         enable_attention_dp=attention_dp,
         steady_decode_prepare=opted_in,
@@ -667,13 +679,14 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 len(rows), False, draft_len
             )
             assert type(attn_metadata) is TrtllmAttentionMetadata
-            spec_metadata = Mock(
-                _force_non_greedy_for_capture=False,
-                context_prompt_lookahead_tokens=None,
-                supports_steady_prepare=not attention_dp,
+            spec_metadata = SteadyMetadata(
+                max_num_requests=len(rows),
+                num_seq_slots=SLOTS,
+                max_draft_len=draft_len,
+                max_total_draft_tokens=draft_len,
                 runtime_draft_len=draft_len,
+                use_rejection_sampling=rejection,
             )
-            spec_metadata.dp_num_tokens = lambda spec=spec_metadata: spec.num_tokens
             arms[arm] = (preparer, attn_metadata, spec_metadata)
         # Both arms start from the same metadata buffer contents.
         steady_fields, full_fields = (vars(arms[arm][1]) for arm in ("steady", "full"))
@@ -745,6 +758,10 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 if joining:
                     for request in requests:
                         request.py_batch_idx = None
+                if first_mask and (step == 0 or joining):
+                    # Both arms share requests. Restore the first step's mask for each arm.
+                    for request, real in zip(requests, first_mask, strict=True):
+                        request.py_real_draft_len = draft_len if real else 0
                 if use_stores:
                     previous = _sample_stores(sampler, stored, requests)
                 wait_patch = (
@@ -788,6 +805,21 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                         prepared.kwargs, enable_spec_decode=True, runtime_draft_len=draft_len
                     )
                 torch.cuda.synchronize()
+                if first_mask:
+                    expected = first_mask if step == 0 or joining else [True] * len(requests)
+                    if rejection:
+                        # The first steady step verifies local proposals for every admitted row.
+                        assert spec_metadata.draft_prob_lens is not None
+                        assert spec_metadata.draft_prob_lens.tolist() == [
+                            draft_len if real else 0 for real in expected
+                        ], (arm, step)
+                    assert spec_metadata.real_draft_rows is not None
+                    # Every alias of the graph padding request must use the same count.
+                    expected = expected + [True] * (len(rows) - len(requests))
+                    assert spec_metadata.real_draft_rows[: len(rows)].tolist() == expected, (
+                        arm,
+                        step,
+                    )
                 assert steady.called == (arm == "steady" and step in steady_steps), (arm, step)
                 if steady.called:
                     copied.append(copy.called)

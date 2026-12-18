@@ -28,7 +28,8 @@
 # H100_PCIe-*
 # DGX_H100-*
 
-Reason: Temporarily skip GH200 stages to reduce long CI queues. H100_PCIe-PyTorch-Perf-1 was retired from main.
+Reason: GH200 package checks for Python 3.12 on Ubuntu 24.04 and DLFW are under maintenance. AWS-PDX is unavailable for B300 tests during emergency maintenance. H100_PCIe-PyTorch-Perf-1 was retired from main.
 H100_PCIe-PyTorch-Perf-1
-GH200-*
-NGC-Release-Image-arm64-Sanity-Test-GH200
+DGX_B300-*
+GH200-PackageSanityCheck-PY312-UB2404
+GH200-PackageSanityCheck-PY312-DLFW

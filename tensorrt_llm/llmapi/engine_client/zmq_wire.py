@@ -18,7 +18,7 @@ from __future__ import annotations
 import datetime
 import struct
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import fields, is_dataclass
 
@@ -46,12 +46,21 @@ from tensorrt_llm.executor.zmq_wire.codec import (
     dense_embedding_bias_size,
     encode_cancel_batch,
     encode_generation_requests,
+    external_tensor_handles_in,
+    multimodal_requires_v1_3,
     shm_locations_in,
     unlink_untracked_shm,
 )
 from tensorrt_llm.executor.zmq_wire.disagg_codec import (
     DisaggNotSupportedError,
     unsupported_request_reason,
+)
+from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+    encode_external_tensor_handle,
+    is_external_tensor_handle,
+    is_local_tensor_handle,
+    release_external_tensor_handle,
+    request_tensor_handles,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
     ChannelTag,
@@ -573,33 +582,110 @@ def proxy_send_request(
     """
     if mode == "off":
         return False
+    handles = []
+    local_handles: list[object] = []
+    unmaterializable_handles: list[object] = []
+    if isinstance(request, GenerationRequest):
+        if isinstance(request.multimodal_params, pb.request_pb2.MultimodalInput):
+            unmaterializable_handles.extend(external_tensor_handles_in(request.multimodal_params))
+        if request.disaggregated_params is not None:
+            unmaterializable_handles.extend(
+                h
+                for h in (
+                    *(
+                        getattr(request.disaggregated_params, "multimodal_embedding_handles", None)
+                        or ()
+                    ),
+                    getattr(request.disaggregated_params, "mrope_position_ids_handle", None),
+                    getattr(request.disaggregated_params, "mrope_position_deltas_handle", None),
+                )
+                if h is not None
+            )
+        seen_handle_ids: set[int] = set()
+        seen_local_keys: set[tuple[int, int]] = set()
+        seen_export_indices: set[int] = set()
+
+        def _local_key(handle_obj: object) -> tuple[int, int] | None:
+            try:
+                encoded = encode_external_tensor_handle(handle_obj, for_release=True)
+            except (KeyError, TypeError, ValueError):
+                return None
+            if encoded.WhichOneof("transport") == "local":
+                return (int(encoded.local.producer_pid), int(encoded.local.local_token))
+            return None
+
+        def _export_index(handle_obj: object) -> int | None:
+            if isinstance(handle_obj, pb.common_pb2.ExternalTensorHandle) and handle_obj.HasField(
+                "request_export_index"
+            ):
+                return int(handle_obj.request_export_index)
+            return None
+
+        for h in unmaterializable_handles:
+            if is_local_tensor_handle(h):
+                local_key = _local_key(h)
+                if local_key is not None:
+                    if local_key in seen_local_keys:
+                        continue
+                    seen_local_keys.add(local_key)
+            else:
+                export_index = _export_index(h)
+                if export_index is not None:
+                    if export_index in seen_export_indices:
+                        continue
+                    seen_export_indices.add(export_index)
+            if id(h) not in seen_handle_ids:
+                seen_handle_ids.add(id(h))
+                handles.append(h)
+        for h in request_tensor_handles(request):
+            if is_local_tensor_handle(h):
+                local_key = _local_key(h)
+                if local_key is not None:
+                    if local_key in seen_local_keys:
+                        continue
+                    seen_local_keys.add(local_key)
+                elif id(h) in seen_handle_ids:
+                    continue
+                seen_handle_ids.add(id(h))
+                local_handles.append(h)
+            else:
+                export_index = _export_index(h)
+                if export_index is not None:
+                    if export_index in seen_export_indices:
+                        continue
+                    seen_export_indices.add(export_index)
+                if id(h) not in seen_handle_ids:
+                    seen_handle_ids.add(id(h))
+                    handles.append(h)
+    export_lock = threading.Lock() if (handles or local_handles) else None
+
+    def _release_exports(*, include_local: bool = True) -> None:
+        if export_lock is not None:
+            with export_lock:
+                while handles:
+                    handle = handles.pop()
+                    if is_external_tensor_handle(handle):
+                        release_external_tensor_handle(handle)
+                if include_local:
+                    while local_handles:
+                        handle = local_handles.pop()
+                        if is_external_tensor_handle(handle):
+                            release_external_tensor_handle(handle)
+
     strict = mode == "strict"
+    if any(is_local_tensor_handle(handle) for handle in unmaterializable_handles):
+        if strict:
+            _release_exports()
+            raise StrictProtoWireError(
+                "Process-local tensor handle cannot be submitted across processes"
+            )
+        _bump_stat("pickle_fallbacks")
+        return False
+    legacy_multimodal = peer_protocol_minor is not None and peer_protocol_minor < 3
 
     if isinstance(request, GenerationRequest):
         original_request = original_request if original_request is not None else request
         original_request._wire_generated_only = False
-        if peer_protocol_minor is not None and peer_protocol_minor < 2:
-            sp = request.sampling_params
-            if (
-                sp.watermarking is not None
-                or sp._decoder_output_token_prefix
-                or request._prompt_tail_tokens > 0
-            ):
-                if strict:
-                    raise StrictProtoWireError(
-                        f"Request {request.id} uses features that require protocol v1.2 "
-                        f"(engine supports v1.{peer_protocol_minor})"
-                    )
-                _bump_stat("pickle_fallbacks")
-                return False
-        reason = unsupported_request_reason(request)
-        if reason is not None:
-            if strict:
-                raise DisaggNotSupportedError(
-                    f"Strict serve_engine ZMQ mode cannot send request {request.id}: {reason}"
-                )
-            _bump_stat("pickle_fallbacks")
-            return False
 
     zmq_q = getattr(request_queue, "queue", request_queue)
     has_hmac_key = bool(getattr(zmq_q, "hmac_key", None))
@@ -618,8 +704,47 @@ def proxy_send_request(
     state_key = _seq_state_key(frontend_id, session_key)
     with _PROXY_SEQ_LOCK:
         consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
+    release_restored_on_abort: Callable[[], None] | None = None
+    send_started = False
     try:
         if isinstance(request, GenerationRequest):
+            if peer_protocol_minor is not None and peer_protocol_minor < 2:
+                sp = request.sampling_params
+                if (
+                    sp.watermarking is not None
+                    or sp._decoder_output_token_prefix
+                    or request._prompt_tail_tokens > 0
+                ):
+                    if strict:
+                        raise StrictProtoWireError(
+                            f"Request {request.id} uses features that require protocol v1.2 "
+                            f"(engine supports v1.{peer_protocol_minor})"
+                        )
+                    _bump_stat("pickle_fallbacks")
+                    return False
+            reason = unsupported_request_reason(request)
+            if reason is not None:
+                if strict:
+                    raise DisaggNotSupportedError(
+                        f"Strict serve_engine ZMQ mode cannot send request {request.id}: {reason}"
+                    )
+                _bump_stat("pickle_fallbacks")
+                return False
+
+            if legacy_multimodal and handles:
+                from tensorrt_llm._torch.shared_tensor import _SharedTensorRebuildMethodRegistry
+
+                if unmaterializable_handles or any(
+                    not (
+                        isinstance(h, Mapping)
+                        and h.get("method_key") == _SharedTensorRebuildMethodRegistry.REBUILD_CPU
+                    )
+                    for h in handles
+                ):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
             dense_size = dense_embedding_bias_size(request.sampling_params)
             if (
                 dense_size is not None
@@ -630,8 +755,17 @@ def proxy_send_request(
             sub_tag = frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
             with capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
-                    [request], consumed_frame_seq=consumed_seq, strict=strict
+                    [request],
+                    consumed_frame_seq=consumed_seq,
+                    strict=strict,
+                    legacy_multimodal=legacy_multimodal,
                 )
+            legacy_materialized_cpu = bool(legacy_multimodal and handles)
+            if legacy_materialized_cpu and export_lock is not None:
+                # Legacy v1.2 encoding already materialized CPU handles (with rollback registered
+                # in rb_journal); drop them from handles so _release_exports cannot double-release.
+                with export_lock:
+                    handles.clear()
             shm_locs = shm_locations_in(cmsg)
             req_handle: int | None = None
             if shm_locs and cmsg.submit_batch.requests:
@@ -644,9 +778,24 @@ def proxy_send_request(
                 or rb_journal.cuda_ipc
             )
             cleaned = False
+            restored_released = False
             cleanup_lock = threading.Lock()
 
-            def _cleanup_on_unsent() -> None:
+            def _release_restored_legacy_handles() -> None:
+                nonlocal restored_released
+                if not legacy_materialized_cpu or restored_released:
+                    return
+                restored_released = True
+                seen_restored: set[int] = set()
+                for restored in request_tensor_handles(request):
+                    if not is_local_tensor_handle(restored) and id(restored) not in seen_restored:
+                        seen_restored.add(id(restored))
+                        release_external_tensor_handle(restored)
+
+            if legacy_materialized_cpu:
+                release_restored_on_abort = _release_restored_legacy_handles
+
+            def _cleanup_on_unsent(*, release_restored: bool = False) -> None:
                 nonlocal cleaned
                 with cleanup_lock:
                     if cleaned:
@@ -656,10 +805,34 @@ def proxy_send_request(
                     _clear_pending_shm_handle(state_key, req_handle)
                 if shm_locs:
                     unlink_untracked_shm(shm_locs)
-                rb_journal.rollback()
+                try:
+                    rb_journal.rollback()
+                except StrictProtoWireError as exc:
+                    if getattr(exc, "_unrecoverable_export", False):
+                        _release_restored_legacy_handles()
+                        if not release_restored:
+                            raise
+                        return
+                    raise
+                if release_restored:
+                    _release_restored_legacy_handles()
+
+            def _cleanup_on_drop() -> None:
+                # Asynchronous drop happens after proxy_send_request already returned True,
+                # so neither strict nor auto mode will fall back to pickle; reclaim restored
+                # IPC handles while keeping rolled-back same-process REBUILD_LOCAL tokens intact.
+                _cleanup_on_unsent(release_restored=True)
+                _release_exports(include_local=False)
 
             sent = 0
             try:
+                wire_request = cmsg.submit_batch.requests[0]
+                if legacy_multimodal and multimodal_requires_v1_3(wire_request.mm):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                wire_request.accepts_external_tensor_results = not legacy_multimodal
                 if req_handle is not None:
                     # Register before sending so a fast worker response or concurrent on_drop
                     # cannot race ahead of tracking and leave a stale entry behind.
@@ -668,6 +841,7 @@ def proxy_send_request(
                 # mixed batch can use pickle even for this protobuf submission.
                 assert original_request is not None
                 original_request._wire_generated_only = True
+                send_started = True
                 sent = send_raw_proto(
                     request_queue,
                     ChannelTag.CLIENT_MESSAGE,
@@ -675,8 +849,8 @@ def proxy_send_request(
                     cmsg,
                     strict=strict,
                     request_sender=request_sender,
-                    on_drop=_cleanup_on_unsent
-                    if (request_sender is not None and has_rollback)
+                    on_drop=_cleanup_on_drop
+                    if (request_sender is not None and (has_rollback or handles))
                     else None,
                 )
             finally:
@@ -688,8 +862,10 @@ def proxy_send_request(
                 # response for the handle arrives, or until engine death / session reset.
                 if sent == 0:
                     original_request._wire_generated_only = False
-                    _cleanup_on_unsent()
+                    _cleanup_on_unsent(release_restored=strict)
             if sent == 0:
+                if strict:
+                    _release_exports(include_local=False)
                 return _dropped_or_fallback()
             return True
         if isinstance(request, CancellingRequest):
@@ -728,10 +904,12 @@ def proxy_send_request(
             )
         _bump_stat("pickle_fallbacks")
         return False
-    except StrictProtoWireError:
+    except StrictProtoWireError as exc:
         # Includes UnsupportedCallableError (a Python logits processor) and
-        # DisaggNotSupportedError: fields the contract cannot carry.
-        if strict:
+        # DisaggNotSupportedError: fields the contract cannot carry. If a one-shot export
+        # was already consumed before failing, pickle fallback is impossible even in auto mode.
+        if strict or getattr(exc, "_unrecoverable_export", False):
+            _release_exports()
             raise
         _bump_stat("pickle_fallbacks")
         return False
@@ -745,6 +923,7 @@ def proxy_send_request(
         struct.error,
     ) as exc:
         if strict:
+            _release_exports()
             if isinstance(exc, OSError):
                 logger.error(
                     "Failed to encode %s over strict serve_engine ZMQ wire: %s",
@@ -775,6 +954,11 @@ def proxy_send_request(
             )
         _bump_stat("pickle_fallbacks")
         return False
+    except BaseException:
+        if release_restored_on_abort is not None:
+            release_restored_on_abort()
+        _release_exports(include_local=not send_started)
+        raise
 
 
 # Optional scalar/object RowExtra-derived fields on ZmqStepResult merged by taking the first

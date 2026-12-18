@@ -16,8 +16,9 @@
 #
 
 add_library(
-  csa2_indexer_sm103_src OBJECT csa2IndexerBlockSelect.cu csa2IndexerKernels.cu
-                                csa2IndexerReindexSelect.cu csa2IndexerStage.cu)
+  csa2_indexer_sm103_src OBJECT
+  csa2IndexerBlockSelect.cu csa2IndexerKernels.cu csa2IndexerReindexSelect.cu
+  csa2IndexerStage.cu gb3CandBucketedTopk.cu fp4PagedSparseMqaLogits.cu)
 
 # These kernels use SM100-family PTX (tcgen05 block-scaled MXFP4 MMA, cluster
 # DSMEM histograms, TMA bulk copy with L2::evict_first, and 256-bit v8.u32
@@ -33,3 +34,14 @@ set_property(TARGET csa2_indexer_sm103_src PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS
 target_compile_options(
   csa2_indexer_sm103_src
   PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+
+if(BUILD_DEEP_GEMM)
+  set(deepgemm_src "${CMAKE_BINARY_DIR}/_deps/deepgemm-src")
+  set_source_files_properties(
+    fp4PagedSparseMqaLogits.cu
+    PROPERTIES
+      COMPILE_DEFINITIONS TRTLLM_CSA2_SPARSE_MQA
+      INCLUDE_DIRECTORIES
+      "${deepgemm_src}/deep_gemm/include;${deepgemm_src}/third-party/cutlass/include"
+  )
+endif()
