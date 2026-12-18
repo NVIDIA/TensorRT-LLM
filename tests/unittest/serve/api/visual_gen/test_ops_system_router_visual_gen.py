@@ -43,6 +43,10 @@ def test_routes_come_from_ops_system_visual_gen(config, tmp_path, monkeypatch):
             if m.cls is RequestBodyLimitMiddleware
         ]
         assert limits == [448 << 20]
+        # No decision route is mounted, so its path gets the same limit.
+        headers = {"content-type": "application/json", "content-length": str((448 << 20) + 1)}
+        client = env.client(server.app, lifespan=False)
+        assert client.post("/v1/decisions", content=b"{}", headers=headers).status_code == 413
         by_path = {path: [] for path in SYSTEM_PATHS}
         for path, route in effective_routes(server.app):
             if path in by_path:

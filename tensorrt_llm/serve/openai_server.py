@@ -114,8 +114,8 @@ from tensorrt_llm.serve.chat_utils import (load_chat_template,
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
-from tensorrt_llm.serve.decision.routes import (SELF_LIMITED_PATHS,
-                                                mount_decision_endpoints)
+from tensorrt_llm.serve.decision.routes import (mount_decision_endpoints,
+                                                self_limited_routes)
 from tensorrt_llm.serve.disagg_auth import (
     is_context_only_disagg_params, redact_response_opaque_state,
     redact_validation_error, request_requires_internal_disagg_auth,
@@ -1306,7 +1306,7 @@ class OpenAIServer(_VideoRoutesMixin):
             register_middlewares(
                 self.app,
                 max_request_body_bytes=self._max_request_body_bytes,
-                body_limit_exempt_paths=SELF_LIMITED_PATHS,
+                body_limit_exempt_routes=self_limited_routes(self.app),
                 collect_perf_metrics=True,
                 expose_perf_metrics=self._expose_perf_metrics,
                 perf_metrics_writer=self._perf_metrics_writer,
@@ -1318,7 +1318,7 @@ class OpenAIServer(_VideoRoutesMixin):
             register_middlewares(
                 self.app,
                 max_request_body_bytes=self._max_request_body_bytes,
-                body_limit_exempt_paths=SELF_LIMITED_PATHS,
+                body_limit_exempt_routes=self_limited_routes(self.app),
                 collect_perf_metrics=False,
                 adjusted_clock=self._adjusted_steady_clock)
 

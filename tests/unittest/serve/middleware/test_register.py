@@ -114,7 +114,7 @@ def test_aggregated_stack_is_unchanged(has_observer):
                 "input_processing_observer": observer,
             },
         ),
-        (RequestBodyLimitMiddleware, {"max_bytes": _LIMIT, "exempt_paths": frozenset()}),
+        (RequestBodyLimitMiddleware, {"max_bytes": _LIMIT, "exempt_routes": frozenset()}),
     ], (
         "register_middlewares changed the aggregated stack; outermost first it must be "
         "ServerArrivalTimeMiddleware, PerfMetricsMiddleware, then RequestBodyLimitMiddleware, "
@@ -135,7 +135,7 @@ def test_disaggregated_stack_passes_no_clock():
     assert [(m.cls, m.kwargs) for m in app.user_middleware] == [
         (ServerArrivalTimeMiddleware, {}),
         (PerfMetricsMiddleware, {"expose_headers": True, "writer": w}),
-        (RequestBodyLimitMiddleware, {"max_bytes": _LIMIT, "exempt_paths": frozenset()}),
+        (RequestBodyLimitMiddleware, {"max_bytes": _LIMIT, "exempt_routes": frozenset()}),
     ], "the disaggregated app passes no adjusted_clock to either middleware"
 
 

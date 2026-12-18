@@ -19,6 +19,7 @@ from starlette.requests import ClientDisconnect
 from tensorrt_llm.executor.utils import CONTEXT_LENGTH_EXCEEDED_CODE
 
 from ..encode_batcher import QueueFullError
+from ..middleware.body_limit import declares_more_than
 from . import openai, systemone
 from .openai import OpenAIDecisionRequest, OpenAIDecisionResponse, OpenAIValidationError
 from .scoring import (
@@ -65,10 +66,19 @@ DECISIONS_PATH = "/v1/decisions"
 SELF_LIMITED_PATHS = frozenset({SYSTEMONE_PATH, DECISIONS_PATH})
 
 
+def self_limited_routes(app: FastAPI) -> frozenset[tuple[str, str]]:
+    """Return the (method, path) pairs of the self-limited routes mounted on ``app``."""
+    return frozenset(
+        (method, route.path)
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path in SELF_LIMITED_PATHS
+        for method in route.methods
+    )
+
+
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     too_large = _DecisionBodyError(413, f"The request body exceeds {max_bytes >> 20} MiB.")
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > max_bytes:
+    if declares_more_than(request.headers.get("content-length", ""), max_bytes):
         # Refused unread, as the server-wide body limit refuses other routes.
         raise too_large
     data = bytearray()

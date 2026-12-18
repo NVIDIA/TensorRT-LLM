@@ -47,6 +47,18 @@ def is_relayed_refusal(error: BaseException) -> bool:
     return isinstance(error, aiohttp.ClientResponseError) and error.status == 413
 
 
+def declares_more_than(content_length: str, max_bytes: int) -> bool:
+    """Whether a Content-Length value is a decimal count over ``max_bytes``.
+
+    The digits are compared as text, so a valid value of any length, leading zeroes included,
+    never reaches ``int()``'s digit limit.
+    """
+    if not (content_length.isascii() and content_length.isdigit()):
+        return False
+    digits, limit = content_length.lstrip("0"), str(max_bytes)
+    return (len(digits), digits) > (len(limit), limit)
+
+
 def _route_path(scope: Scope) -> str:
     """Return the request path relative to the app's mount point (``root_path``)."""
     path, root = scope["path"], scope.get("root_path", "")
@@ -66,22 +78,28 @@ class RequestBodyLimitMiddleware:
     Args:
         app: The app to protect.
         max_bytes: The largest body passed on.
-        exempt_paths: Paths of routes that bound their own body; their requests pass untouched.
+        exempt_routes: (method, path) pairs of routes that bound their own body; their requests
+            pass untouched.
     """
 
     def __init__(
-        self, app: ASGIApp, max_bytes: int, exempt_paths: frozenset[str] = frozenset()
+        self,
+        app: ASGIApp,
+        max_bytes: int,
+        exempt_routes: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         self.app = app
         self.max_bytes = max_bytes
-        self.exempt_paths = exempt_paths
+        self.exempt_routes = exempt_routes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or _route_path(scope) in self.exempt_paths:
+        if scope["type"] != "http" or (scope["method"], _route_path(scope)) in self.exempt_routes:
             await self.app(scope, receive, send)
             return
         for name, value in scope["headers"]:
-            if name == b"content-length" and value.isdigit() and int(value) > self.max_bytes:
+            if name == b"content-length" and declares_more_than(
+                value.decode("latin-1"), self.max_bytes
+            ):
                 await self._refuse(scope, send)
                 return
         received = 0

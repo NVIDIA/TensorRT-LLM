@@ -59,7 +59,7 @@ async def _post(
     path: str,
     chunks: list[bytes],
     declared: bool | bytes,
-    exempt: frozenset[str] = frozenset(),
+    exempt: frozenset[tuple[str, str]] = frozenset(),
     root_path: str = "",
     path_has_root: bool = True,
 ) -> tuple[list[dict], int]:
@@ -115,7 +115,7 @@ async def _post(
         "server": ("testserver", 80),
         "client": ("testclient", 50000),
     }
-    await RequestBodyLimitMiddleware(app, max_bytes=_LIMIT, exempt_paths=exempt)(
+    await RequestBodyLimitMiddleware(app, max_bytes=_LIMIT, exempt_routes=exempt)(
         scope, receive, send
     )
     return sent, receives
@@ -158,7 +158,10 @@ async def test_the_refusal_uses_the_route_envelope(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "declared", [True, False, b"many"], ids=["content_length", "chunked", "bad_length"]
+    "declared",
+    # Leading zeroes past int()'s 4300-digit limit still make a valid length.
+    [True, False, b"many", b"0" * 4500 + b"9999"],
+    ids=["content_length", "chunked", "bad_length", "zero_padded_length"],
 )
 # Over in total across chunks each under the limit, one byte over, and in a single chunk.
 @pytest.mark.parametrize(
@@ -170,7 +173,7 @@ async def test_body_over_the_limit_gets_413(declared: bool | bytes, sizes: list[
     assert sent[0]["status"] == 413
     assert read == []
     # A declared size is refused unread; a chunked body is read until it is over the limit.
-    assert receives == (0 if declared is True else min(len(sizes), 2))
+    assert receives == (0 if declared not in (False, b"many") else min(len(sizes), 2))
 
 
 @pytest.mark.asyncio
@@ -257,7 +260,7 @@ async def test_an_exempt_path_is_passed_on_unlimited(
         path,
         [b"x" * 600] * 3,
         declared,
-        exempt=frozenset({path}),
+        exempt=frozenset({("POST", path)}),
         root_path=root_path,
         path_has_root=path_has_root,
     )
@@ -266,9 +269,13 @@ async def test_an_exempt_path_is_passed_on_unlimited(
 
 
 @pytest.mark.asyncio
-async def test_another_paths_exemption_does_not_pass_a_path_on() -> None:
+# Another path's exemption, and the same path's for another method.
+@pytest.mark.parametrize(
+    "exempt", [("POST", "/v1/decisions"), ("GET", _PATHS[0])], ids=["path", "method"]
+)
+async def test_another_routes_exemption_does_not_pass_a_path_on(exempt: tuple[str, str]) -> None:
     sent, _ = await _post(
-        _reading_app([]), _PATHS[0], [b"x" * 600] * 3, False, exempt=frozenset({"/v1/decisions"})
+        _reading_app([]), _PATHS[0], [b"x" * 600] * 3, False, exempt=frozenset({exempt})
     )
     assert sent[0]["status"] == 413
 

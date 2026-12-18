@@ -30,14 +30,13 @@ from test_common.serve.app_factory import AggConfig, CoordinatorConfig, DisaggCo
 from test_common.serve.middleware import middleware_snapshot
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
-from tensorrt_llm.serve.decision.routes import SELF_LIMITED_PATHS
 from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 
 pytestmark = pytest.mark.cpu_only
 
 _ARRIVAL_WITH_CLOCK = {"class": "ServerArrivalTimeMiddleware", "kwargs": ["adjusted_clock"]}
 _ARRIVAL_PLAIN = {"class": "ServerArrivalTimeMiddleware", "kwargs": []}
-_BODY_LIMIT = {"class": "RequestBodyLimitMiddleware", "kwargs": ["exempt_paths", "max_bytes"]}
+_BODY_LIMIT = {"class": "RequestBodyLimitMiddleware", "kwargs": ["exempt_routes", "max_bytes"]}
 _CHECKPOINT = {
     "class": "CheckpointAdmissionMiddleware",
     "kwargs": ["ingress", "lifecycle", "passive_paths", "passive_prefixes"],
@@ -247,9 +246,13 @@ def test_body_limit_admits_the_embeddings_limits(
     app = _build(serve_env, config)
     limiters = [m for m in app.user_middleware if issubclass(m.cls, RequestBodyLimitMiddleware)]
     assert [m.kwargs["max_bytes"] for m in limiters] == [limit]
-    # Only the aggregated server mounts the routes that bound their own body.
-    exempt = SELF_LIMITED_PATHS if isinstance(config, AggConfig) else frozenset()
-    assert [m.kwargs.get("exempt_paths", frozenset()) for m in limiters] == [exempt]
+    # Only a server with a decision head mounts the routes that bound their own body, for POST.
+    # Of these servers only the aggregated LLM server has one.
+    if isinstance(config, AggConfig) and config.role is None:
+        exempt = {("POST", "/v1/decisions"), ("POST", "/v1/systemone")}
+    else:
+        exempt = set()
+    assert [m.kwargs.get("exempt_routes", frozenset()) for m in limiters] == [exempt]
 
 
 @pytest.mark.parametrize("value", ["0", "256MiB"])
@@ -310,6 +313,14 @@ def test_a_server_refuses_a_body_over_its_limit(
     assert response.status_code == 413
     body = response.json()
     assert (body["error"]["type"] if path == "/v1/messages" else body["type"]) == error_type
+
+
+def test_a_decision_path_is_limited_for_other_methods(serve_env) -> None:
+    """A mounted self-limited route passes the body limit only for its own method."""
+    client = serve_env.client(_build(serve_env, AggConfig()), lifespan=False)
+    headers = {"content-type": "application/json", "content-length": str((448 << 20) + 1)}
+    response = client.request("GET", "/v1/decisions", content=b"{}", headers=headers)
+    assert response.status_code == 413
 
 
 @pytest.mark.parametrize("declared", [True, False], ids=["content_length", "chunked"])

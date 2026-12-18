@@ -35,7 +35,7 @@ def register_middlewares(
     *,
     max_request_body_bytes: int,
     collect_perf_metrics: bool,
-    body_limit_exempt_paths: frozenset[str] = frozenset(),
+    body_limit_exempt_routes: frozenset[tuple[str, str]] = frozenset(),
     expose_perf_metrics: bool = False,
     perf_metrics_writer: Optional[PerfMetricsJsonlWriter] = None,
     adjusted_clock: Optional[AdjustedSteadyClock] = None,
@@ -51,7 +51,8 @@ def register_middlewares(
     Args:
         app: The app of OpenAIServer or OpenAIDisaggServer.
         max_request_body_bytes: The largest request body passed on; larger ones get 413.
-        body_limit_exempt_paths: Paths of routes that bound their own body and are not limited.
+        body_limit_exempt_routes: (method, path) pairs of routes that bound their own body and
+            are not limited.
         collect_perf_metrics: Install PerfMetricsMiddleware (metrics returned to clients or
             written to JSONL).
         expose_perf_metrics: Let PerfMetricsMiddleware return metrics in response headers and
@@ -66,7 +67,7 @@ def register_middlewares(
     app.add_middleware(
         RequestBodyLimitMiddleware,
         max_bytes=max_request_body_bytes,
-        exempt_paths=body_limit_exempt_paths,
+        exempt_routes=body_limit_exempt_routes,
     )
     if adjusted_clock is None:
         if collect_perf_metrics:

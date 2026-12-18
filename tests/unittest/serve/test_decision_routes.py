@@ -26,6 +26,7 @@ from tensorrt_llm.serve.decision.scoring import (
     ReadResult,
 )
 from tensorrt_llm.serve.encode_batcher import QueueFullError
+from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.render import chat
 
 if sys.version_info >= (3, 14):
@@ -222,6 +223,16 @@ def test_embedding_server_with_decision_head_mounts_endpoints(serve_env, monkeyp
     server = serve_env.build_openai_server(AggConfig(role=ServerRole.EMBEDDING))
     paths = {path for path, _ in effective_routes(server.app)}
     assert {"/v1/systemone", "/v1/decisions"} <= paths
+    # Both routes bound their own body and refuse it in their protocol's envelope.
+    limiters = [m for m in server.app.user_middleware if m.cls is RequestBodyLimitMiddleware]
+    exempt = {("POST", "/v1/systemone"), ("POST", "/v1/decisions")}
+    assert [m.kwargs["exempt_routes"] for m in limiters] == [exempt]
+    client = serve_env.client(server.app, lifespan=False)
+    headers = {"content-type": "application/json", "content-length": str((32 << 20) + 1)}
+    for route, envelope in [("systemone", "detail"), ("decisions", "error")]:
+        response = client.post(f"/v1/{route}", content=b"{}", headers=headers)
+        assert response.status_code == 413
+        assert envelope in response.json()
 
 
 def test_openai_returns_all_400_answers_in_order(serve_env, scoring):
@@ -446,11 +457,20 @@ def _chunks(mib: int) -> Iterator[bytes]:
     "declared, chunks, refused",
     [
         (b"9", [], True),
+        (b"0" * 4500 + b"9", [], True),
         (b"8", [b"abcdefgh"], False),
+        (b"0" * 4500 + b"8", [b"abcdefgh"], False),
         (None, [b"abcd", b"efgh"], False),
         (None, [b"abcd", b"efghi"], True),
     ],
-    ids=["declared_over_unread", "declared_at_limit", "chunked_at_limit", "chunked_one_over"],
+    ids=[
+        "declared_over_unread",
+        "zero_padded_over_unread",
+        "declared_at_limit",
+        "zero_padded_at_limit",
+        "chunked_at_limit",
+        "chunked_one_over",
+    ],
 )
 def test_bounded_body_reader_refuses_over_its_limit(
     declared: bytes | None, chunks: list[bytes], refused: bool
@@ -462,7 +482,7 @@ def test_bounded_body_reader_refuses_over_its_limit(
     ]
 
     async def receive() -> dict:
-        assert declared is None or int(declared) <= 8, "a body declared over the limit was read"
+        assert declared is None or not refused, "a body declared over the limit was read"
         return messages.pop(0)
 
     headers = [(b"content-length", declared)] if declared is not None else []
