@@ -49,6 +49,26 @@ def _declared_schema(
     return None, None
 
 
+def _combine_nullability(keyword: str, matches: Iterator[bool | None]) -> bool | None:
+    """Stop when the result is certain so later constraints can still follow references."""
+    saw_unknown = False
+    count = 0
+    for match in matches:
+        if match is None:
+            saw_unknown = True
+        elif keyword == "allOf" and not match:
+            return False
+        elif keyword == "anyOf" and match:
+            return True
+        elif keyword == "oneOf" and match:
+            count += 1
+            if count > 1:
+                return False
+    if saw_unknown:
+        return None
+    return keyword == "allOf" or count == 1
+
+
 def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]) -> bool | None:
     """Return whether the schema accepts `null`, or None for an unresolved reference.
 
@@ -86,22 +106,19 @@ def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]
             return None
         if excluded:
             return False
-    if isinstance(schema.get("allOf"), list):
-        matches = [admits_null(branch) for branch in schema["allOf"]]
-        if False in matches:
-            return False
-        if None in matches:
+    if "if" in schema and ("then" in schema or "else" in schema):
+        condition = admits_null(schema["if"])
+        if condition is None:
             return None
-    if isinstance(schema.get("anyOf"), list):
-        matches = [admits_null(branch) for branch in schema["anyOf"]]
-        if True not in matches:
-            return None if None in matches else False
-    if isinstance(schema.get("oneOf"), list):
-        matches = [admits_null(branch) for branch in schema["oneOf"]]
-        count = matches.count(True)
-        if count > 1:
-            return False
-        return None if None in matches else count == 1
+        result = admits_null(schema.get("then" if condition else "else", True))
+        if result is not True:
+            return result
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            result = _combine_nullability(keyword, map(admits_null, branches))
+            if result is not True:
+                return result
     return True
 
 

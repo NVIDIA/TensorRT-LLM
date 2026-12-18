@@ -208,8 +208,35 @@ def test_musespark_nullable_string_reads_bare_null_as_none(cursor_schema):
         ({"allOf": [{"type": ["string", "null"]}, {"type": "string"}]}, "null"),
         ({"enum": ["null"], "anyOf": [{"type": "string"}, {"type": "null"}]}, "null"),
         ({"oneOf": [{"type": ["string", "null"]}, {"type": "null"}]}, "null"),
+        ({"allOf": [{"type": ["string", "null"]}], "not": {"type": "null"}}, "null"),
+        ({"allOf": [{"type": ["string", "null"]}], "not": {"type": "integer"}}, None),
+        (
+            {
+                "allOf": [
+                    {"type": ["string", "null"]},
+                    {"if": {"type": "null"}, "then": {"type": "string"}},
+                ]
+            },
+            "null",
+        ),
+        (
+            {"type": ["string", "null"], "if": {"type": "integer"}, "else": {"type": "string"}},
+            "null",
+        ),
+        ({"type": ["string", "null"], "if": {"type": "null"}, "else": {"type": "string"}}, None),
     ],
-    ids=["nested_ref", "unconstrained", "string_only", "enum_excludes_null", "overlapping_one_of"],
+    ids=[
+        "nested_ref",
+        "unconstrained",
+        "string_only",
+        "enum_excludes_null",
+        "overlapping_one_of",
+        "not_null",
+        "not_integer",
+        "then_excludes_null",
+        "else_excludes_null",
+        "inactive_else",
+    ],
 )
 def test_musespark_referenced_strings_keep_text_and_nullable_values(
     cursor_schema: dict, expected_cursor: str | None
@@ -253,14 +280,25 @@ def test_musespark_unknown_reference_does_not_prove_nullability() -> None:
         "properties": {
             "negated": {"allOf": [nullable], "not": deep},
             "exclusive": {"oneOf": [nullable, deep]},
+            "conditional": {"type": ["string", "null"], "if": deep, "then": False},
             "short": {"$ref": "#/$defs/Short"},
+            "decided": {
+                "type": ["string", "null"],
+                "allOf": [
+                    {"not": {"allOf": [False, deep]}},
+                    {"not": {"oneOf": [True, True, deep]}},
+                ],
+                "anyOf": [{"type": "null"}, deep],
+                "oneOf": [{"$ref": "#/$defs/Short"}, {"type": "number"}],
+            },
         },
     }
     tools = [
         ChatCompletionToolsParam(function=FunctionDefinition(name="page", parameters=parameters))
     ]
-    text = musespark_block(musespark_invoke("page", negated="null", exclusive="null", short="null"))
-    expected = [(0, "page", {"negated": "null", "exclusive": "null", "short": None})]
+    values = dict.fromkeys(parameters["properties"], "null")
+    text = musespark_block(musespark_invoke("page", **values))
+    expected = [(0, "page", {**values, "short": None, "decided": None})]
     whole = MuseSparkToolParser().detect_and_parse(text, tools)
     assert musespark_calls_as_dicts(whole.calls) == expected
     _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))
