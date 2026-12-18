@@ -30,7 +30,7 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm.bindings.executor import FinishReason
-from tensorrt_llm.executor.utils import ErrorResponse
+from tensorrt_llm.executor.utils import AdmissionResponse, ErrorResponse
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     PostProcessorHookChunk,
@@ -154,7 +154,8 @@ async def _drain(worker):
 
 def test_an_executor_error_releases_the_request_in_the_hook():
     hook = _Hook()
-    worker = _worker(hook, [[PostprocWorker.Input(rsp=ErrorResponse(7, "boom", 7))]])
+    ack = AdmissionResponse(7)
+    worker = _worker(hook, [[ack], [PostprocWorker.Input(rsp=ErrorResponse(7, "boom", 7))]])
     worker._records[7] = _Record(7, hook)
 
     batches = asyncio.run(_drain(worker))
@@ -163,8 +164,9 @@ def test_an_executor_error_releases_the_request_in_the_hook():
     assert hook.ended == [(7, "error")], (
         "a request that ends in an executor error must be released in the hook"
     )
-    assert isinstance(batches[0][0], ErrorResponse)
-    assert batches[0][0].client_id == 7
+    assert batches[0] == [ack]
+    assert isinstance(batches[1][0], ErrorResponse)
+    assert batches[1][0].client_id == 7
 
 
 def test_an_error_of_a_request_without_a_record_passes_through():

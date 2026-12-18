@@ -4399,6 +4399,30 @@ def test_proxy_session_key_isolation() -> None:
         reset_proxy_wire_state(0, session_key=sess_b)
 
 
+def test_admission_frame_roundtrip() -> None:
+    from tensorrt_llm.executor.standby import ADMISSION_CLOSED
+    from tensorrt_llm.executor.utils import AdmissionResponse, ErrorResponse, RequestError
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import send_admission_frame
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    key = os.urandom(32)
+    queue = _CapQueue(key)
+    batch = [AdmissionResponse(7), AdmissionResponse(2**64 - 1)]
+    assert send_admission_frame(queue, batch, strict=True)
+    with pytest.raises(StrictProtoWireError, match="expected SERVER_MESSAGE"):
+        proxy_decode_raw_frame(queue.sent[0], key)
+    admissions: list[AdmissionResponse] = []
+    assert proxy_decode_raw_frame(queue.sent[0], key, admissions_out=admissions) == []
+    assert admissions == batch
+
+    rejection = ErrorResponse(8, RequestError(ADMISSION_CLOSED), 8)
+    message = encode_step_responses([rejection], frame_seq=1)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, message.SerializeToString(), key)
+    (decoded,) = proxy_decode_raw_frame(raw, key)
+    assert isinstance(decoded, ErrorResponse)
+    assert decoded.client_id == 8 and decoded.error_msg == ADMISSION_CLOSED
+
+
 def test_profile_ack_frame_roundtrip_and_strict_queue() -> None:
     """CONTROL_RESPONSE profile ack frames roundtrip and strict profile_ack_queue rejects pickle."""
     from tensorrt_llm.executor.ipc import IpcQueue, RawServeEngineFrame

@@ -479,6 +479,14 @@ class AsyncQueue:
         except IndexError:
             raise asyncio.QueueEmpty() from None
 
+    async def peek(self) -> object:
+        """Wait for the first item without consuming it."""
+        if self._tainted:
+            raise AsyncQueue.MixedSyncAsyncAPIError()
+        while not self._q:
+            await self._event.wait()
+        return self._q[0]
+
     async def get(self, timeout=None):
         if self._tainted:
             raise AsyncQueue.MixedSyncAsyncAPIError()

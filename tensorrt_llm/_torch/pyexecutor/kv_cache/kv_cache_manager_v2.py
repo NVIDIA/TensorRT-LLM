@@ -13710,18 +13710,12 @@ class KVCacheManagerV2(BaseResourceManager):
             mode: The restore mode configured for the KV_CACHE tag.
 
         Raises:
-            ValueError: Unsupported locality domains, an attached lender, or no backup tier.
+            ValueError: Unsupported locality domains or no backup tier.
         """
         if self.num_locality_domains > 1:
             raise ValueError(
                 "KV_CACHE sleep with multiple locality domains is not supported. "
                 "Exclude KV_CACHE or disable locality domains."
-            )
-        if self._sharing is not None:
-            raise ValueError(
-                "KV_CACHE sleep with an attached KV cache lender requires a lender "
-                "sleep/wake lifecycle, which is not supported. Exclude KV_CACHE "
-                "while a lender is attached."
             )
         if mode in (RestoreMode.NONE, RestoreMode.MEMSET):
             return
@@ -13758,6 +13752,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 key=("kv_sleep_host_shortfall", weakref.ref(self), gpu_quota, host_quota),
             )
 
+    def _validate_lender_idle(self) -> None:
+        if self._sharing is not None and not self._sharing._can_release_memory():
+            raise ValueError(
+                "KV_CACHE sleep requires the attached KV cache lender to finish all "
+                "leases, region holds, copies and fetches."
+            )
+
     def validate_memory_release(
         self, mode: RestoreMode, *, retiring_padding_ids: set[int] | None = None
     ) -> None:
@@ -13773,6 +13774,7 @@ class KVCacheManagerV2(BaseResourceManager):
             RuntimeError: Native ownership or transition state is invalid.
         """
         self.validate_sleep_config(mode)
+        self._validate_lender_idle()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         retiring = []
         if not discard and retiring_padding_ids is not None:
@@ -13810,6 +13812,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("KV cache is already asleep with a different restore mode")
             return
         self.validate_sleep_config(mode)
+        self._validate_lender_idle()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         if discard and any(
             not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0

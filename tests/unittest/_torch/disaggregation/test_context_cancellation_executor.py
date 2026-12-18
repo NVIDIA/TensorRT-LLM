@@ -127,6 +127,7 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
             "supports_logical_context_cancellation",
             "request_logical_context_cancellation",
             "has_retiring_gen_receives",
+            "has_local_retiring_gen_receives",
             "cancel_gen_logically",
             "supports_group_receive_cancellation",
             "needs_post_poll_gen_cancellation",
@@ -139,6 +140,7 @@ def _executor(dist: FakeDistRank | None = None) -> PyExecutor:
     engine.disagg.supports_logical_context_cancellation.return_value = True
     engine.disagg.request_logical_context_cancellation.return_value = True
     engine.disagg.has_retiring_gen_receives = False
+    engine.disagg.has_local_retiring_gen_receives = False
     engine.disagg.cancel_gen_logically.return_value = ReceiveCancellation.NOT_HANDLED
     engine.disagg.supports_group_receive_cancellation = False
     engine.disagg.needs_post_poll_gen_cancellation = False
@@ -635,7 +637,7 @@ def test_draining_control_waits_for_retained_transfer(
     if pending_kind == "context":
         executor.async_transfer_manager.start_transfer(request)
     else:
-        executor.disagg.has_retiring_gen_receives = True
+        executor.disagg.has_local_retiring_gen_receives = True
     control = RequestQueueItem(CONTROL_REQUEST_ID, control_requires_drain=True)
     executor.control_requests = [control]
     executor.control_request_barrier = Mock()
@@ -661,7 +663,7 @@ def test_draining_control_waits_for_retained_transfer(
     if pending_kind == "context":
         assert executor.async_transfer_manager.end_transfer(request)
     else:
-        executor.disagg.has_retiring_gen_receives = False
+        executor.disagg.has_local_retiring_gen_receives = False
     executor._handle_control_request()
 
     assert not executor.control_requests

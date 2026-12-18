@@ -26,7 +26,8 @@ from ...executor.logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
                                   TokenLogprobs, compute_prompt_logprobs,
                                   prompt_logprobs_from_reduced,
                                   reduce_prompt_logprobs)
-from ...executor.utils import (EngineDeadError, ErrorResponse, ResponseWrapper,
+from ...executor.utils import (AdmissionResponse, EngineDeadError,
+                               ErrorResponse, ResponseWrapper,
                                _build_perf_metrics_dict, get_metrics_dict,
                                has_event_loop, is_llm_response)
 from ...logger import logger
@@ -1498,12 +1499,19 @@ class GenerationResult(GenerationResultBase):
         if hasattr(self, "_logprob_params"):
             del self._logprob_params
 
+    _admitted = False
+
     def _result_step(self, timeout: Optional[float] = None):
         # Honor `timeout`: a bounded `queue.get()` lets the caller regain control if the executor
         # worker dies silently without pushing a terminal response, instead of blocking potentially
         # indefinitely.
         # Raises `queue.Empty` on timeout; `result()` turns that into a `TimeoutError`.
         response = self.queue.get(timeout=timeout)
+        while isinstance(response, AdmissionResponse):
+            if timeout is not None:
+                # result() recomputes the remaining budget before each step.
+                return
+            response = self.queue.get()
         # Fast-fail: when a worker dies, the proxy enqueues EngineDeadError onto
         # every pending result so this get() unblocks instead of hanging forever
         # on a queue whose producer is gone. Record it as the sticky terminal
@@ -1519,6 +1527,8 @@ class GenerationResult(GenerationResultBase):
     async def _aresult_step(self):
         assert self.aqueue is not None, "The asyncio event loop was not present during initialization, so async operations are not available."
         response = await self.aqueue.get()
+        while isinstance(response, AdmissionResponse):
+            response = await self.aqueue.get()
         global_tracer().log_instant("result_step.get")
         if isinstance(response, EngineDeadError):
             self._terminal_error = response

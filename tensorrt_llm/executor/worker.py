@@ -134,7 +134,9 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     def start_thread(self, thread: ManagedThread):
         if not (self.engine.can_enqueue_requests()
                 or self._is_checkpoint_leader()):
-            return
+            queue = getattr(self.engine, "executor_request_queue", None)
+            if self.rank != 0 or getattr(queue, "standby", None) is None:
+                return
         if thread.is_alive():
             return
         if thread.ident is not None:
@@ -930,7 +932,7 @@ def worker_main(
                             # only that client gets the error. Ensure the response
                             # thread is running even if this is the very first request.
                             worker.start()
-                            worker._await_response_helper.temp_error_responses.put(
+                            worker._await_response_helper.submission_responses.put(
                                 req)
                         elif isinstance(req, GenerationRequest):
                             try:
@@ -938,7 +940,7 @@ def worker_main(
                             except RequestError as e:
                                 logger.error(f"submit request failed: {e}")
                                 logger.error(traceback.format_exc())
-                                worker._await_response_helper.temp_error_responses.put(
+                                worker._await_response_helper.submission_responses.put(
                                     ErrorResponse(req.id, e, req.id))
                         else:
                             raise ValueError(

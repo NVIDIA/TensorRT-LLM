@@ -24,7 +24,7 @@ from ..._utils import nvtx_range_debug
 from ...executor.request import GenerationRequest
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import get_unique_ipc_addr
-from ...executor.utils import ErrorResponse, RequestError, is_llm_response
+from ...executor.utils import AdmissionResponse, ErrorResponse, RequestError, is_llm_response
 from ...logger import logger
 from ..tracer import global_tracer
 from ..utils import _SyncQueue
@@ -129,6 +129,13 @@ class RpcExecutorMixin:
 
         return result
 
+    def _send_standby_abort(self, client_id: int) -> None:
+        """Queue cancellation without waiting for a worker reply on either event loop."""
+        try:
+            self.rpc_client.abort_request(client_id).remote_future(need_response=False)
+        except RuntimeError as error:
+            logger.warning("Failed to schedule standby cancellation: %s", error)
+
     def handle_responses(self, responses: list[GenerationResult]) -> bool:
         async_queues = []
         event_loop = None
@@ -144,7 +151,12 @@ class RpcExecutorMixin:
                     release_undelivered_response(r)
                     continue
 
-                queue = self._results[client_id].queue
+                result = self._results[client_id]
+                if isinstance(r, AdmissionResponse) and result.aborted():
+                    # The worker publishes its client-to-request mapping before this ack.
+                    self._send_standby_abort(client_id)
+                    continue
+                queue = result.queue
                 if isinstance(queue, _SyncQueue):
                     queue.put_nowait(r)
                     async_queues.append(queue)

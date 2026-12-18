@@ -49,6 +49,7 @@ from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
+from ..utils import AdmissionResponse
 from .codec import (
     DENSE_BIAS_SIZE_SUB_TAG,
     DecodedRequest,
@@ -80,6 +81,7 @@ from .transport import (
 
 _PROFILE_SUB_TAG_START = 1
 _PROFILE_SUB_TAG_STOP = 2
+ADMISSION_SUB_TAG = 3
 
 STATS_PATH_ENV = "TLLM_ENGINE_PROTO_STATS_PATH"
 
@@ -1358,6 +1360,19 @@ def decode_profile_ack_payload(
     if request_id is not None:
         return str(kind), error, str(request_id)
     return str(kind), error
+
+
+def send_admission_frame(
+    queue_obj: object, batch: list[AdmissionResponse], *, strict: bool
+) -> bool:
+    """Send accepted stream IDs on the authenticated worker result lane."""
+    payload = struct.pack(f"<{len(batch)}Q", *(ack.client_id for ack in batch))
+    return (
+        send_raw_proto(
+            queue_obj, ChannelTag.CONTROL_RESPONSE, ADMISSION_SUB_TAG, payload, strict=strict
+        )
+        > 0
+    )
 
 
 def send_profile_ack_frame(

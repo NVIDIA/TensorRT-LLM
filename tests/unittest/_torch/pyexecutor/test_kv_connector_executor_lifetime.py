@@ -3,11 +3,11 @@
 """Executor ownership of connector loads through cancellation and completion."""
 
 from contextlib import nullcontext
-from copy import deepcopy
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from _torch.disaggregation.fake_dist import FakeDistGroup
 
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
@@ -49,6 +49,7 @@ def _executor() -> PyExecutor:
     executor.kv_connector_manager.defer_load_termination.return_value = False
     executor.kv_connector_manager.has_outstanding_save.return_value = False
     executor.kv_connector_manager.has_pending_loads.return_value = False
+    executor.kv_connector_manager.get_pending_transfer_requests.return_value = {}
     executor.kv_connector_manager.has_pending_load.return_value = False
     executor.kv_connector_manager.get_finished.return_value = []
     executor.kv_connector_manager.take_finished_load_terminations.return_value = []
@@ -252,6 +253,63 @@ def test_shutdown_waits_for_an_outstanding_load_after_request_error() -> None:
 
     executor.kv_connector_manager.has_pending_loads.return_value = False
     assert executor.should_stop_processing
+
+
+def _tp_fetch_executors() -> tuple[FakeDistGroup, list[PyExecutor]]:
+    group = FakeDistGroup(world_size=2, tp_size=2)
+    executors = [_executor(), _executor()]
+    for rank, executor in enumerate(executors):
+        executor.dist = group.rank(rank)
+        executor.is_shutdown = False
+        executor.control_requests = []
+        executor._disable_mpi = False
+        executor.request_accumulated = []
+        executor.hang_detector = SimpleNamespace(pause=nullcontext)
+        executor.request_broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+        executor.executor_request_queue = Mock()
+        executor.executor_request_queue.get_from_request_queue.return_value = []
+        executor.waiting_queue.__len__ = Mock(return_value=0)
+        executor.kv_connector_manager.take_finished_prefix_loads.return_value = []
+    return group, executors
+
+
+def test_peer_save_prevents_idle_fetch_and_shutdown() -> None:
+    group, executors = _tp_fetch_executors()
+    saves = {1: _request()}
+    executors[1].kv_connector_manager.get_pending_transfer_requests.return_value = saves
+    group.run(
+        lambda rank: executors[rank]._fetch_and_enqueue_requests(executors[rank].waiting_queue, 0)
+    )
+    timeout = executors[0].executor_request_queue.get_from_request_queue.call_args.args[0]
+    assert timeout.total_seconds() == 0
+
+    for executor in executors:
+        executor.is_shutdown = True
+    assert group.run(lambda rank: executors[rank].should_stop_processing) == [False, False]
+    saves.clear()
+    assert group.run(lambda rank: executors[rank].should_stop_processing) == [True, True]
+
+
+def test_rank_local_fatal_exits_before_the_next_connector_vote(monkeypatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    _, (peer, failed) = _tp_fetch_executors()
+    failed._fatal_error = RuntimeError("rank 1 failed")
+    failed.garbage_collection_gen0_threshold = None
+    failed._event_loop_error_delivered = Mock()
+    failed.event_loop = lambda: failed._handle_errors("rank 1 failed", charge_budget=False)
+    failed._executor_loop_cleanup = Mock()
+    watchdog, kill = Mock(), Mock()
+    monkeypatch.setattr(pe, "start_rank_crash_kill_watchdog", watchdog)
+    monkeypatch.setattr(pe, "hard_kill_on_rank_crash", kill)
+
+    with pytest.raises(RuntimeError, match="rank 1 failed"):
+        failed._event_loop_wrapper()
+
+    assert failed.is_shutdown and not peer.is_shutdown
+    assert failed._kv_connector_failed
+    watchdog.assert_called_once_with(2, error_delivered=failed._event_loop_error_delivered)
+    kill.assert_called_once()
 
 
 def test_completing_one_child_preserves_cancellation_for_its_sibling() -> None:
@@ -462,50 +520,16 @@ def test_empty_iteration_keeps_request_broadcast_fast_path() -> None:
 
 
 def test_completion_envelope_reaches_every_rank_without_a_compute_batch() -> None:
-    wire = {}
-    executors = []
-    for rank in range(2):
-        executor = _executor()
-        executor.control_requests = []
-        executor.is_shutdown = False
-        executor._disable_mpi = False
-        executor.request_accumulated = []
-        executor.hang_detector = SimpleNamespace(pause=nullcontext)
-
-        def broadcast(value, root, *, rank=rank):
-            assert root == 0
-            if rank == 0:
-                wire["payload"] = deepcopy(value)
-            return deepcopy(wire["payload"])
-
-        def broadcast_count(value, root, *, rank=rank, prefer_cpu=False):
-            assert root == 0
-            if rank == 0:
-                wire["count"] = value
-            return wire["count"]
-
-        executor.dist = SimpleNamespace(
-            rank=rank,
-            world_size=2,
-            tp_size=2,
-            cp_size=1,
-            has_pp=False,
-            broadcast=broadcast,
-            broadcast_int64=broadcast_count,
-        )
-        executor.request_broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
-        executor.executor_request_queue = Mock()
-        executor.executor_request_queue.get_from_request_queue.return_value = []
+    group, executors = _tp_fetch_executors()
+    for executor in executors:
         executor.kv_connector_manager.has_pending_loads.return_value = True
         executor.kv_connector_manager.take_finished_prefix_loads.return_value = [17]
-        executors.append(executor)
-
+    group.run(
+        lambda rank: executors[rank]._fetch_and_enqueue_requests(executors[rank].waiting_queue, 0)
+    )
     for executor in executors:
-        waiting_queue = Mock()
-        waiting_queue.__len__ = Mock(return_value=0)
-        executor._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests=0)
         executor.kv_connector_manager.finish_prefix_loads.assert_called_once_with([17])
-        waiting_queue.add_requests.assert_called_once_with([])
+        executor.waiting_queue.add_requests.assert_called_once_with([])
     executors[1].kv_connector_manager.take_finished_prefix_loads.assert_not_called()
 
 

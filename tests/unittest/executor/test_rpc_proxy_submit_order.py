@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """submit() must register the GenerationResult before the RPC send.
 
 The response loop runs on another thread and handle_responses() drops any
@@ -10,12 +12,16 @@ for it forever (seen as 1800 s request timeouts in disaggregated serving).
 
 import importlib.util
 import types
+from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.executor.utils import AdmissionResponse
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
+from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -121,3 +127,26 @@ def test_failed_send_leaves_no_registration(cls):
         proxy.submit(request)
 
     assert proxy._results == {}
+
+
+def test_standby_abort_before_rpc_admission() -> None:
+    proxy = _make_proxy(GenerationExecutorRpcProxy, lambda _: Mock())
+    proxy.worker_kwargs = {
+        "llm_args": types.SimpleNamespace(env_overrides={"TRTLLM_STANDBY_ROLE": "active"})
+    }
+    request = GenerationRequest([1], SamplingParams(max_tokens=2), streaming=True)
+    result = proxy.submit(request)
+    live = set()
+    abort = proxy.rpc_client.abort_request.return_value
+    abort.remote_future.side_effect = lambda **_: live.discard(request.id)
+    RequestOutput._from_generation_result(result).abort()
+    abort.remote_future.assert_called_once_with(need_response=False)
+    abort.remote.assert_not_called()
+
+    # Submission completes after cancellation missed the worker's ID mapping.
+    live.add(request.id)
+    proxy.handle_responses([AdmissionResponse(request.id)])
+    assert not live
+    assert abort.remote_future.call_count == 2
+    proxy.handle_responses([_FinalResponse(request.id)])
+    assert request.id not in proxy._results

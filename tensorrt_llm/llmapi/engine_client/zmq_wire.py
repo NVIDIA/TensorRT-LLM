@@ -35,7 +35,7 @@ from tensorrt_llm.executor.request import (
     StartProfileRequest,
     StopProfileRequest,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
+from tensorrt_llm.executor.utils import AdmissionResponse, ErrorResponse, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import (
     DENSE_BIAS_SIZE_SUB_TAG,
     ZmqFinishReason,
@@ -71,6 +71,7 @@ from tensorrt_llm.executor.zmq_wire.transport import (
     unpack_raw_frame,
 )
 from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+    ADMISSION_SUB_TAG,
     _bump_stat,
     encode_profile_control_payload,
     send_raw_proto,
@@ -1206,16 +1207,30 @@ def proxy_decode_raw_frame(
     session_key: object = None,
     verify_hmac: bool = True,
     failed_handles_out: list[tuple[int, Exception]] | None = None,
+    admissions_out: list[AdmissionResponse] | None = None,
 ) -> Sequence[ZmqStepResponse | ErrorResponse | ResponseWrapper] | None:
     """Decode one verified raw serve_engine.v1 ServerMessage ZMQ frame on the proxy.
 
-    Returns a sequence of ZmqStepResponse / ErrorResponse / ResponseWrapper, or None on
-    SHUTDOWN_SENTINEL. Pass ``verify_hmac=False`` only when the receiving ``ZeroMqQueue``
+    Return generation responses, or None on SHUTDOWN_SENTINEL. Admission control
+    frames require an explicit admissions_out sink and return no generation rows.
+    Pass ``verify_hmac=False`` only when the receiving ``ZeroMqQueue``
     already authenticated the frame. When ``failed_handles_out`` is supplied, per-row decode
     or post-processing failures are appended as ``(handle, exc)`` pairs instead of failing the
     entire frame.
     """
     tag, _sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
+    if (
+        admissions_out is not None
+        and tag == ChannelTag.CONTROL_RESPONSE
+        and _sub_tag == ADMISSION_SUB_TAG
+    ):
+        _bump_stat("control_frames_recv")
+        if not payload or len(payload) % 8:
+            raise FrameFormatError("Invalid admission acknowledgement length")
+        admissions_out.extend(
+            AdmissionResponse(cid) for (cid,) in struct.iter_unpack("<Q", payload)
+        )
+        return []
     _bump_stat("proto_frames_recv")
     if tag == ChannelTag.SHUTDOWN_SENTINEL:
         return None

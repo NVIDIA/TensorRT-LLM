@@ -198,7 +198,7 @@ def test_fetch_responses_dispatches_engine_responses_and_submission_errors(
     worker = _RpcWorkerStub(engine_responses)
     original_responses = list(engine_responses)
     submission_error = ErrorResponse(client_id=1, error_msg="submit failed", request_id=2)
-    worker._await_response_helper.temp_error_responses.put(submission_error)
+    worker._await_response_helper.submission_responses.put(submission_error)
 
     responses = worker.fetch_responses(timeout=0.25)
 
@@ -208,7 +208,7 @@ def test_fetch_responses_dispatches_engine_responses_and_submission_errors(
     assert responses == expected
     assert responses[-1] is submission_error
     assert engine_responses == original_responses
-    assert worker._await_response_helper.temp_error_responses.empty()
+    assert worker._await_response_helper.submission_responses.empty()
 
 
 def test_fetch_responses_fails_pending_and_late_requests_after_loop_crash() -> None:
@@ -296,7 +296,7 @@ def test_submit_rejection_raises_without_response_stream(
 
     with pytest.raises(RequestError, match="Failed to load LoRA adapter"):
         worker.submit(_request(3))
-    assert worker._await_response_helper.temp_error_responses.empty()
+    assert worker._await_response_helper.submission_responses.empty()
 
 
 def test_postproc_failure_fails_pending_requests_on_its_shard(
@@ -434,7 +434,7 @@ def _transport_worker(transport: str) -> GenerationExecutorWorker:
         worker.postproc_queues = None
         worker.frontend_result_queues = None
         worker.init_rpc_worker(0, "ipc://unused", b"test")
-        worker._await_response_helper = SimpleNamespace(temp_error_responses=Queue())
+        worker._await_response_helper = SimpleNamespace(submission_responses=Queue())
     elif transport == "ipc-stats-rpc":
         worker.rpc_server = object()
     return worker
@@ -458,7 +458,7 @@ def test_submit_rejection_preserves_transport_error_route(
             assert caught.value is error
     submit.assert_called_once_with(request)
     if transport == "rpc":
-        errors = worker._await_response_helper.temp_error_responses
+        errors = worker._await_response_helper.submission_responses
         if stream_rejection:
             assert errors.get_nowait() == ErrorResponse(17, str(error), 17)
         assert errors.empty()
@@ -717,7 +717,7 @@ def test_successful_submit_does_not_emit_error(rpc_enabled: bool) -> None:
         assert worker.submit(request) is expected_result
     submit.assert_called_once_with(request)
     if rpc_enabled:
-        assert worker._await_response_helper.temp_error_responses.empty()
+        assert worker._await_response_helper.submission_responses.empty()
         assert worker._response_queue.empty()
     else:
         assert worker._response_queue is None

@@ -199,6 +199,9 @@ def test_startup_metrics_by_server_info(
         def __init__(self):
             self.calls = 0
 
+        def shutdown(self) -> None:
+            pass
+
         def get_startup_metrics(self):
             self.calls += 1  # keep track of # calls to ensure the cache in the server works
             if self.calls == 1:
@@ -212,6 +215,7 @@ def test_startup_metrics_by_server_info(
 
     executor = FakeExecutor()
     generator = object.__new__(BaseLLM)
+    generator.args = None
     generator._executor = executor
     generator._startup_metrics = None
     generator._disaggregated_params = {}

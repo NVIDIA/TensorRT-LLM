@@ -3,8 +3,10 @@
 
 """Resolved settings for scheduled decoder execution."""
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -19,6 +21,8 @@ from ..interface import RunnerConfig
 if TYPE_CHECKING:
     from tensorrt_llm.watermark.config import WatermarkConfig
 
+SpecMetadataScope = Callable[[Literal["metadata", "scratch"]], AbstractContextManager]
+
 
 @dataclass(frozen=True)
 class DecoderRunnerConfig(RunnerConfig):
@@ -29,6 +33,9 @@ class DecoderRunnerConfig(RunnerConfig):
     disable_overlap_scheduler: bool
     is_spec_decode: bool
     spec_config: DecodingBaseConfig | None
+    spec_metadata_scope: SpecMetadataScope | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
     max_draft_len: int
     max_total_draft_tokens: int
     max_draft_loop_tokens: int

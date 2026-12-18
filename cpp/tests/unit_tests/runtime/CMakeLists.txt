@@ -193,6 +193,7 @@ add_tllm_gtest(
   runtime
   SOURCES
   virtualMemoryTest.cpp
+  legacyVirtualMemoryTest.cpp
   LINK_LIBRARIES
   tllm::runtime_buffers
   LABELS

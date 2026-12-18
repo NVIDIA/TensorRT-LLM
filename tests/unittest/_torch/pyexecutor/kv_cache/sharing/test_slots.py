@@ -44,6 +44,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._slots import (
     slot_counts,
     slots_per_fetch,
 )
+from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
 
 pytestmark = pytest.mark.cpu_only
@@ -401,6 +402,7 @@ def test_zero_counts_need_no_slots():
 class _Owner:
     """What a stand-in lender's weak references point at."""
 
+    _sleep_restore_mode: RestoreMode | None = None
     kv_cache_map: dict[int, SimpleNamespace]
 
 
@@ -910,6 +912,15 @@ def _rows_of(count):
     return _lender._LentBlockEntries([0, 1], ordinals, [o.copy() for o in ordinals])
 
 
+def test_sleeping_manager_refuses_a_read_even_with_a_cached_request():
+    _, manager = _write_target()
+    manager._sleep_restore_mode = RestoreMode.CPU
+    ref = weakref.ref(manager)
+    lender = _lender.Staging(ref, _one_pool_group(), None, (), SlotQueue({0: 2}), ref)
+    lease = lender.lend_read(_request(7), 0, 2)
+    assert lease.failure == "request 7 has no KV cache"
+
+
 def _request(request_id, prompt_len=4):
     return SimpleNamespace(
         py_request_id=request_id,
@@ -1329,6 +1340,7 @@ def test_a_fetch_walks_through_the_states_its_enum_names(monkeypatch):
 MANAGER_SOURCE = Path(_lender.__file__).resolve().parents[1] / "kv_cache_manager_v2.py"
 # Each lender method the manager calls on its ``_sharing``: positional arguments, keywords.
 HOOKS = {
+    "_can_release_memory": (0, ()),
     "_on_free": (2, ()),
     "_on_shrink": (2, ()),
     "_on_shutdown": (0, ()),
@@ -1368,7 +1380,7 @@ def unbound_hooks(cls, calls):
 
 
 def test_the_lender_has_every_hook_the_manager_calls(monkeypatch):
-    """The manager calls five lender methods on its ``_sharing``, and ``Staging`` has each, taking
+    """The manager calls six lender methods on its ``_sharing``, and ``Staging`` has each, taking
     the arguments the manager passes. The check finds a ``Staging`` planted without one of them,
     and one planted with a hook that takes fewer arguments."""
     calls = hook_calls(MANAGER_SOURCE.read_text())

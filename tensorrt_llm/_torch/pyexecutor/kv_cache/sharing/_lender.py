@@ -670,6 +670,17 @@ class Staging:
                 f"KV cache lender: shrink of request {request_id}: {traceback.format_exc()}"
             )
 
+    def _can_release_memory(self) -> bool:
+        """Check for outstanding access while the manager has exclusive control."""
+        if self._shut_down or self._must_retain_memory() or self._ledger._has_records():
+            return False
+        # A write can be marked after release. A released lease can also have a
+        # queued copy whose completion has not been observed by progress yet.
+        return all(
+            not lease._marks_due() and (lease._copy is None or lease._copy.done())
+            for lease in self._leases_holding_slots
+        )
+
     def _on_reset(self) -> None:
         """Manager hook after a reuse reset, with every cache closed as an in-place weight update
         ends: object_keys stop meaning the bytes computed, so none is lent by name again; waiting

@@ -76,10 +76,48 @@ _COLD_PAGE_FORMAT_CASES = [
 ]
 
 
+_SLEEP_CONFIG_CASES = [
+    ({"sleep_config": {"restore_modes": {"model": "DISK"}, "disk_backup_dir": "/raid/vmm"}}, True),
+    ({"sleep_config": {"restore_modes": {"model": "DISK"}}}, False),
+    (
+        {
+            "sleep_config": {
+                "restore_modes": {"model": "DISK", "kv_cache": "NONE"},
+                "disk_backup_dir": "/raid/vmm",
+            }
+        },
+        True,
+    ),
+    ({"sleep_config": {"restore_modes": {"model": "DISK", "kv_cache": "NONE"}}}, False),
+    ({"sleep_config": {"restore_modes": {"model": "CPU"}}}, True),
+    ({"sleep_config": {"restore_modes": {}}}, True),
+    (
+        {
+            "sleep_config": {
+                "restore_modes": {"kv_cache": "DISK"},
+                "disk_backup_dir": "/raid/vmm",
+            }
+        },
+        False,
+    ),
+    ({"sleep_config": {"restore_modes": {"kv_cache": "invalid"}}}, False),
+    ({"sleep_config": {"disk_backup_dir": "relative"}}, False),
+]
+
+
 @pytest.mark.parametrize(
     ("filename", "config", "valid"),
     [
         (generator.SERVE_SCHEMA, {}, True),
+        *(
+            (filename, config, valid)
+            for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA)
+            for config, valid in _SLEEP_CONFIG_CASES
+        ),
+        *(
+            (generator.DISAGG_SCHEMA, {"context_servers": config}, valid)
+            for config, valid in _SLEEP_CONFIG_CASES
+        ),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),
@@ -3264,6 +3302,14 @@ def test_docs_rejects_missing_snapshots(
 def test_generation_is_deterministic(tmp_path: Path, schemas: dict[str, dict]) -> None:
     paths = generator.write_schemas(tmp_path)
     assert {path.name: json.loads(path.read_text()) for path in paths} == schemas
+
+
+def test_disk_backup_directory_is_prototype(schemas: dict[str, dict]) -> None:
+    for schema in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        assert (
+            schemas[schema]["$defs"]["SleepConfig"]["properties"]["disk_backup_dir"]["status"]
+            == "prototype"
+        )
 
 
 def test_checked_in_schemas_are_current() -> None:

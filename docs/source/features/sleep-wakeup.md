@@ -9,12 +9,12 @@ TensorRT-LLM can temporarily release selected GPU allocations while keeping an
 LLM runtime process alive. This enables a different GPU workload to run while
 the inference runtime is parked.
 
-Release can preserve allocation contents in host memory and free their GPU
-physical memory. Resume allocates GPU physical memory again, maps it at the
+Release can preserve allocation contents in host memory or temporary local
+direct-I/O files and free their GPU physical memory. Resume allocates GPU physical memory again, maps it at the
 same virtual addresses, and restores the saved contents. The virtual addresses
 remain reserved while the runtime is parked. This is an in-process memory
-checkpoint: it is not written to disk and does not survive process termination
-or support restart in a different process.
+checkpoint. Its backups belong to the live runtime and cannot restore it
+after process termination or in another process.
 
 ```{warning}
 Sleep and wakeup are prototype APIs and are subject to change.
@@ -93,8 +93,7 @@ The MPI executor still supports blocking, all-rank
 These calls reach the same worker drain and memory-transition protocol as
 `LLM.release()` and `LLM.resume()`. Existing MPI callers need not migrate for this
 change. New integrations should use the public release/resume APIs to work with
-both MPI and Ray. This API compatibility does not enable V2 sleep with a KV
-transceiver or other unsupported external owner.
+both MPI and Ray. When a cache transceiver is attached, release only weights or other supported tags and leave KV pools resident.
 
 Ray wakeup also requires whole-group completion. Use `LLM.resume(tags)` or
 `await AsyncLLM.resume(tags)`. A blocking, all-worker `collective_rpc("wakeup")`
@@ -114,13 +113,15 @@ deadline. A slow non-blocking weight update does not by itself terminate the gro
 Cancellation during this queue wait, before memory-operation dispatch, leaves
 the worker group running. Resuming already-active tags does not drain requests.
 Configuration validation and recovery-status checks have a 300-second deadline.
-Actual sleep and wakeup execution have no fixed completion deadline: request
+On Ray, sleep and wakeup execution have no fixed completion deadline: request
 draining and reconstruction of large HOST tiers can take longer. Admission stays
 closed until all workers complete. A stalled drain or reconstruction requires
 operator action; elapsed time alone does not terminate a healthy worker group.
 MPI allows a peer to take longer than 30 seconds to rebuild native V2 KV backing.
-Other wake acknowledgements, including V1, weights-only wake and the final
-MNNVL COMMIT after reconstruction, retain their 30-second deadline. PREPARE,
+Outside managed standby, disk I/O acknowledgements allow 30 seconds plus
+one local I/O duration per peer to account for a shared device. Transport
+registration includes its own reconstruction budget. Other acknowledgements,
+including the final MNNVL COMMIT after reconstruction, retain their 30-second deadline. PREPARE,
 ABORT, and shutdown acknowledgement waits also remain bounded.
 Sleep and wakeup validate every worker before dispatching the memory operation.
 Invalid wakeup arguments or a disabled sleep feature return a validation error
@@ -189,6 +190,10 @@ not useful sleep targets.
 Selecting `model` does not imply `model_weights`. Select both to release model
 parameters and the other main-model engine allocations.
 
+The `SPEC_RESOURCES` tag also covers decoder metadata created on the first
+forward. Persistent metadata is backed up. Rejection-sampling buffers are
+zeroed on wake without a backup because sleep drains all requests first.
+
 ### V2 Compatibility
 
 Enabling `SleepConfig` no longer automatically changes a selected V2 manager to
@@ -196,13 +201,19 @@ V1. Unsupported V2 KV sleep configurations fail explicitly instead. This changes
 behavior for configurations that previously used the automatic V1 fallback.
 There is no new automatic fallback for sleep.
 
-Cache transceivers, KV-moving connectors, and attached KV lenders prevent V2 KV
-release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
-when it has optional index-V buffers. Kimi K3 and GLM5-Next reject KV release
-when their manager selects fused KDA MTP replay, not ordinary KDA replay.
-These checks apply to all restore modes. Exclude `KV_CACHE` when releasing
-other supported tags, such as model weights. A release with no explicit tags
-includes KV cache and is therefore rejected for these configurations.
+Cache transceivers and KV-moving connectors, including host-staged connectors,
+prevent V2 KV release. MiniMax-M3 also rejects KV release when
+sparse KV offload is enabled or when it has optional index-V buffers. Kimi K3
+and GLM5-Next reject KV release when their manager selects fused KDA MTP replay,
+not ordinary KDA replay. These checks apply to all restore modes. Exclude
+`KV_CACHE` when releasing other supported tags, such as model weights. A release
+with no explicit tags includes KV cache and is therefore rejected for these
+configurations.
+
+The C++ NIXL and Mooncake transceivers keep their staging buffers resident.
+Releasing `executor_extra` does not reclaim those buffers because connected
+peers retain their memory registrations until the transceiver shuts down.
+
 Capacity-only connectors do not prevent V2 KV release. These restrictions apply
 to the sleep operation, not to V2 serving without KV sleep.
 Mixed V1/V2 target and draft managers also reject KV sleep before draining;
@@ -247,9 +258,17 @@ conversation metadata. Preserve-mode eviction can also drop reusable pages.
 A recovered release invalidates dependent metadata if its native reuse epoch
 changed. This check is conservative: entering preserve-mode eviction advances
 the epoch even if no page is ultimately dropped.
-An MPI rank-0 abort after a reuse epoch change stops the group: peers cannot
-continue with potentially different reusable prefixes. An earlier abort preserves the
-pipeline-rebalance drain countdown and can release the prepared peer barriers.
+An MPI rank-0 abort after a reuse epoch change stops the group because peers
+can have different reusable prefixes. An earlier abort preserves the
+pipeline-rebalance drain countdown and can release the prepared peer barriers
+if no peer has started to commit. Once ranks enter a collective MNNVL detach,
+a subsequent KV release failure stops the group. This applies to checkpointable
+MoE all-to-all workspaces and, in managed standby, all-reduce workspaces.
+
+Ordinary `LLM.release()` and `LLM.resume()` leave native MNNVL all-reduce
+workspaces resident, including those using single-node POSIX FD handles.
+Their Torch control flags follow the configured restore mode of the tag that
+allocated them. Use a preserving mode for that tag.
 
 After a successful tagged release, the CUDA virtual-memory manager logs
 `retained_host_backup_bytes` for each tag. This is the retained CPU/PINNED backup
@@ -292,8 +311,26 @@ Process restore and transport re-registration are separate capabilities.
 | --- | --- | --- |
 | `CPU` | Copy to pageable host RAM, then release GPU physical memory | Copy the host backup to new GPU memory |
 | `PINNED` | Copy to pinned host RAM, then release GPU physical memory | Copy the pinned backup to new GPU memory |
+| `DISK` | Save contents to local disk and release GPU physical memory | Read the backup into new GPU memory |
 | `NONE` | Release GPU physical memory without preserving contents | Map new memory without restoring old contents |
 | `MEMSET` | Release GPU physical memory without a host copy | Map and zero new GPU memory |
+
+For `DISK`, set `sleep_config.disk_backup_dir` to an absolute path on each worker with enough space on a writable filesystem supporting direct I/O. KV cache does not support this restore mode. If a backup write or restore read fails, the worker reports the error and retires the affected allocation. Restart the worker and reload the model from its original checkpoint.
+Each process probes direct reads, writes and preallocation when it first opens
+a backup directory. Allocations share one anonymous file per directory. Each
+reserves an aligned range at allocation time, even before the first sleep.
+`disk_backup_bytes` counts only valid padded backups. A directory that runs
+out of space after the probe can still cause a CUDA out-of-memory error during
+model loading. Retired ranges can be reused. The file closes when its last
+allocator or backup is released.
+
+The Python allocation `scope(..., disk_backup_dir=...)` inherits the parent
+directory when omitted. Select an absolute directory explicitly for a
+top-level DISK scope. The C++ four-argument `pushVirtualMemoryAllocator`
+overload takes the absolute directory explicitly. The three-argument overload
+does not configure DISK backing. In Python NONE or MEMSET scopes,
+`preserve_contents()` uses DISK when a directory is configured and CPU
+otherwise. Other allocations continue to use the enclosing restore mode.
 
 For example, preserve model weights in pinned host memory and discard the KV
 cache:
@@ -405,6 +442,85 @@ future and accepts each nonce only once. It retains accepted nonces through
 their complete validity period. If the bounded replay cache fills with live
 entries, authentication fails closed until an entry expires. A retried control
 request therefore needs a new timestamp, nonce, and signature.
+
+### Managed MPI standby
+
+Set `env_overrides: {TRTLLM_STANDBY_ROLE: active}` in the engine configuration
+to start with admission open. Use `standby` to start resident with admission
+closed. Exporting the role in the parent shell does not enable standby.
+Enable authenticated runtime control endpoints on the HTTP server.
+`TRTLLM_STANDBY_LAUNCH_ID` optionally identifies the launch in status.
+Managed standby requires a PyTorch MPI worker group, sleep mode, and one
+HTTP frontend. Ray and gRPC do not support these routes.
+
+Use signed `GET /standby/status` to read the instance ID, phase, parked tags,
+and admission state. The response includes `schema_version: 1`. Send signed `POST /standby/{action}` requests with
+`expected_instance_id`, a positive `group_revision`, `operation_id`, and
+a `command_id` unique within the operation. Sign the actual path, such as
+`/standby/drain`, and the exact transmitted JSON bytes. Sign GET requests
+with an empty body. The body can include `schema_version: 1`; omitted
+versions are interpreted as version 1.
+
+1. `bind` acquires an unbound instance using a newer revision.
+2. `drain` closes admission and waits for accepted work to retire.
+   `cancel_drain` can restore the prior phase before memory mutation.
+3. `sleep` parks a drained instance. Optional `tags` select the resources.
+4. `wake` restores parked tags. Omitted `tags` restore all parked resources.
+5. `activate` opens admission only after all tags are resident and the
+   transport is ready. Wake alone keeps admission closed. Activation starts a
+   new cancellation boundary, so a subsequent drain can be cancelled.
+6. `finish` releases ownership once the instance is in a permitted stable phase.
+
+Drain, sleep, and wake accept `timeout_seconds` (greater than zero and at
+most 3600, default 60). For sleep and wake, this budget starts when the
+frontend receives the command. Include the slowest rank's disk I/O, KV
+reconstruction, registration and readiness checks in the budget.
+Managed sleep and wake have a hard deadline, including completion and rank
+acknowledgements. Expiry before memory mutation is recoverable. Once mutation
+starts, even a successful operation that returns late can leave a single rank
+in `FAILED` with memory still mapped. Stop it before reusing its GPUs. A
+multi-rank group terminates on a missed commit deadline and loses its status
+endpoint. A V2 worker also terminates if registration is still running at the
+wake deadline.
+
+The worker validates each command before execution. An exact retry in the
+same operation returns its existing status or cached result. After 128 commands
+including the bind, the worker rejects new work under this operation. Exact retries and
+the steps needed to exit remain available. Cancel a pending or completed drain,
+activate a ready worker if needed, then finish and bind a newer revision.
+Use a new signature and nonce for
+every HTTP retry. Stale fencing IDs, different parameters under an existing
+command ID, and out-of-order actions return HTTP 409. Failed worker commands
+return HTTP 500 with the status snapshot and `error.message`. The signed
+status endpoint remains readable while the failed worker is alive. Check status after a
+failed or timed-out transition before deciding whether cancellation or a
+new command is permitted.
+
+For public streams, rank 0 acknowledges admission on the result stream so
+the frontend can send headers and keepalives before the first token. If no
+reply arrives within 5 seconds, the frontend cancels the submission and
+returns HTTP 503 with `Standby could not confirm admission
+in time.` An explicit admission closure has a different message. A detected
+worker failure returns HTTP 500.
+
+The context endpoint returned by `/server_info` stays valid during weights-only sleep and wake.
+
+Managed standby requires fabric handles to park MNNVL all-reduce workspaces.
+Each workspace follows the allocation tag of its control flags, including
+workspaces retained by CUDA graphs. For example, if warmup grew the workspace
+under `executor_extra`, waking only `model` leaves that workspace parked until
+`executor_extra` is restored. Untagged flags stay resident, so their workspace
+follows the model engine tag.
+
+For managed MNNVL operations, all ranks approve entry before COMMIT launches
+the native collectives. Once COMMIT is dispatched, each approved rank follows
+the same collective sequence. A deadline watchdog fail-stops the worker group
+if native execution blocks or the operation cannot finish in time.
+
+On multi-rank KV wake, each rank registers its restored pools and acknowledges
+COMMIT. Ranks verify that the registration round matches before opening their
+transfer gates. A failure or timeout at this point stops the group. Request
+admission stays closed until the wake succeeds and the instance is activated.
 
 This Python example signs and sends matching bytes:
 
@@ -524,9 +640,11 @@ locality domains is unaffected.
 
 Stable virtual addresses do not preserve external memory registrations. Unmapping
 GPU or HOST backing can invalidate registrations and exported placement metadata.
-Attached lenders and unsupported transfer consumers remain rejected: this path
-does not revoke their leases, wait for remote access, or register replacement
-backing. A later consumer lifecycle must complete those steps before reuse.
+A host-staging lender can remain attached. Before release, finish all leases
+and arrival marks, deregister held regions, and drain copies and fetches.
+The manager checks for outstanding access during preflight and again before
+release. A failed copy with unconfirmed completion prevents release.
+Staging stays resident and new leases use the restored page indices.
 
 The native preservation planner can use a healthy REMOTE tier, but never counts
 capacity on a failed remote level. The serving CPU/PINNED configuration still

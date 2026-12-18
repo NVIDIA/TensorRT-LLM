@@ -28,8 +28,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <fcntl.h>
 #include <future>
 #include <random>
+#include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
 #include <vector>
@@ -253,6 +255,110 @@ TEST_P(VirtualMemoryOffloadConfigurator, Test)
 
 INSTANTIATE_TEST_SUITE_P(
     Backends, VirtualMemoryOffloadConfigurator, ::testing::Values(MemoryType::kCPU, MemoryType::kPINNED));
+
+#ifdef __linux__
+TEST_F(VirtualMemoryTest, DiskAllocatorOwnsDirectoryAfterScopePop)
+{
+    constexpr size_t kLength = 65537;
+    std::string const tag = "disk_allocator_scope";
+    auto stream = std::make_shared<CudaStream>();
+    pushVirtualMemoryAllocator(tag, CudaVirtualMemoryAllocator::DISK, stream, ::testing::TempDir());
+    auto allocator = getVirtualMemoryAllocator();
+    popVirtualMemoryAllocator();
+
+    VirtualAddressDeviceBuffer buffer(kLength, tensorrt_llm::DataType::kINT8, allocator);
+    auto const address = reinterpret_cast<CUdeviceptr>(buffer.data());
+    TLLM_CU_CHECK(cuMemsetD8_v2(address, 0x43, kLength));
+    TLLM_CU_CHECK(cuStreamSynchronize(nullptr));
+
+    auto& manager = getVirtualMemoryManager();
+    ASSERT_EQ(manager.releaseWithTag(tag), 1);
+    auto const [hostBytes, diskBytes] = manager.backupBytes(tag);
+    EXPECT_EQ(hostBytes, 0U);
+    EXPECT_GE(diskBytes, kLength);
+    ASSERT_EQ(manager.materializeWithTag(tag), 1);
+    stream->synchronize();
+    std::vector<uint8_t> output(kLength);
+    TLLM_CU_CHECK(cuMemcpyDtoH_v2(output.data(), address, kLength));
+    EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) { return value == 0x43; }));
+}
+
+TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
+{
+    constexpr size_t kLength = 65537;
+    auto buffer = BufferManager::gpuSync(kLength);
+    auto const address = reinterpret_cast<CUdeviceptr>(buffer->data());
+    CudaStream stream;
+    auto const directory = ::testing::TempDir();
+    auto expectDiskError = [](auto operation, char const* message)
+    {
+        try
+        {
+            operation();
+            ADD_FAILURE() << "Expected a disk backup error containing " << message;
+        }
+        catch (tc::TllmException const& error)
+        {
+            EXPECT_NE(std::string(error.what()).find(message), std::string::npos);
+        }
+    };
+    expectDiskError(
+        [&] { DiskOffloadConfigurator(address, kLength, "/dev/null", stream.get()); }, "Cannot open direct-I/O backup");
+    for (auto const mode : {CudaVirtualMemoryAllocator::DISK, CudaVirtualMemoryAllocator::NONE})
+    {
+        expectDiskError(
+            [&] { pushVirtualMemoryAllocator("bad", mode, nullptr, "/dev/null"); }, "sleep_config.disk_backup_dir");
+    }
+    int fd = -1;
+    {
+        DiskOffloadConfigurator backup(address, kLength, directory, stream.get());
+        fd = backup.mFd;
+
+        struct stat info;
+
+        ASSERT_EQ(::fstat(fd, &info), 0);
+        EXPECT_EQ(info.st_nlink, 0U);
+        EXPECT_EQ(info.st_size, 131072);
+        EXPECT_EQ(backup.diskBackupBytes(), 0U);
+        TLLM_CU_CHECK(cuMemsetD8Async(address, 0x43, kLength, stream.get()));
+        backup.teardown({}, false);
+        EXPECT_EQ(backup.diskBackupBytes(), 131072U);
+        EXPECT_EQ(backup.hostBackupBytes(), 0U);
+
+        // Saving another allocation in the same file must not overwrite the first.
+        {
+            DiskOffloadConfigurator second(address, kLength, directory, stream.get());
+            EXPECT_EQ(second.mFd, fd);
+            TLLM_CU_CHECK(cuMemsetD8Async(address, 0x56, kLength, stream.get()));
+            second.teardown({}, false);
+            backup.setup({});
+            uint8_t value{};
+            TLLM_CU_CHECK(cuMemcpyDtoH_v2(&value, address, 1));
+            EXPECT_EQ(value, 0x43);
+            second.setup({});
+            TLLM_CU_CHECK(cuMemcpyDtoH_v2(&value, address, 1));
+            EXPECT_EQ(value, 0x56);
+        }
+        {
+            DiskOffloadConfigurator reused(address, kLength, directory, stream.get());
+            ASSERT_EQ(::fstat(reused.mFd, &info), 0);
+            EXPECT_EQ(info.st_size, 2 * 131072);
+        }
+        ASSERT_EQ(::ftruncate(fd, 0), 0);
+        expectDiskError([&] { backup.setup({}); }, "pread: 131072 bytes remaining (short I/O)");
+
+        // /dev/full provides a deterministic ENOSPC during the next save.
+        int const full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+        ASSERT_GE(full, 0);
+        ASSERT_EQ(::dup2(full, fd), fd);
+        ASSERT_EQ(::close(full), 0);
+        expectDiskError([&] { backup.teardown({}, false); }, "pwrite: 131072 bytes remaining");
+        EXPECT_EQ(backup.diskBackupBytes(), 0U);
+    }
+    EXPECT_EQ(::fcntl(fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+}
+#endif
 
 TEST_P(VirtualMemoryOffloadConfigurator, DetachWaitsForRestoreStream)
 {

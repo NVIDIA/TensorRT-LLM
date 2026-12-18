@@ -958,7 +958,9 @@ def test_worker_skips_descriptor_validation_for_responses_it_will_not_publish(mo
     assert aborted == []
     (frame,) = lane.sent
     decoded = proxy_decode_raw_frame(frame, key)
-    assert [(r.client_id, r.error_msg) for r in decoded] == [(2, "background error")]
+    (error,) = decoded
+    assert isinstance(error, ErrorResponse)
+    assert (error.client_id, error.error_msg) == (2, "background error")
     reset_global_wire_stats()
 
 

@@ -1229,6 +1229,7 @@ def test_launch_queue_setup_sees_env_overrides_before_runtime_initialization(mon
             "TorchLlmArgs": TorchLlmArgs,
             "TORCH_LLMARGS_REMOVED_ARGS": set(),
             "mpi_disabled": lambda: False,
+            "threading": threading,
         },
     )
     assert run(

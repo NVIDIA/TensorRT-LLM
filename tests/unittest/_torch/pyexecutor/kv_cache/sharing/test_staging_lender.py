@@ -3721,33 +3721,60 @@ def test_resume_bounds_waits_on_nothing_and_settles_by_being_asked(kit, real_man
 # -- a reset of the manager's reuse state ----------------------------------------------------
 
 
-@pytest.mark.parametrize("mode", list(RestoreMode))
-@pytest.mark.parametrize("open_lease", [False, True])
-def test_sleep_refusal_preserves_a_real_lender(kit, real_manager, mode, open_lease):
+def test_sleep_requires_an_idle_lender_and_preserves_staging(kit, real_manager):
     with real_manager() as mgr:
+        mode = RestoreMode.MEMSET
         source = kit.published(mgr, SOURCE, PROMPT)
         lender = attach(mgr, tokens_per_fetch=END)
-        lease = lender.lend_read(source, 0, END) if open_lease else None
+        regions = lender.regions
+        lease = lender.lend_read(source, 0, END)
         before = state_of(kit, mgr, lender, source)
         version = mgr.impl.get_reuse_state_version()
         try:
-            for operation in (
-                mgr.validate_sleep_config,
-                mgr.validate_memory_release,
-                mgr.release_memory,
-            ):
+            mgr.validate_sleep_config(mode)
+            for operation in (mgr.validate_memory_release, mgr.release_memory):
                 with pytest.raises(ValueError, match="attached KV cache lender"):
                     operation(mode)
-                assert mgr._sleep_restore_mode is None
                 assert mgr.impl.is_memory_ready()
                 assert mgr.impl.get_reuse_state_version() == version
                 assert state_of(kit, mgr, lender, source) == before
-            if lease is None:
-                lease = lender.lend_read(source, 0, END)
             check_staged(kit, mgr, lender, source, ready_view(lease, mgr))
         finally:
-            if lease is not None:
-                lease.release()
+            lease.release()
+
+        with kit.held_stream(mgr._stream) as gate:
+            lender.lend_read(source, 0, END).release()
+            with pytest.raises(ValueError, match="attached KV cache lender"):
+                mgr.validate_memory_release(mode)
+            gate.open()
+        mgr.free_resources(source)
+
+        target = kit.admitted(mgr, TARGET, OTHER_PROMPT)
+        fetch = lender.lend_write(target, 0, END)
+        view = fetch.poll()
+        fetch.release()
+        mgr.free_resources(target)
+        with pytest.raises(ValueError, match="attached KV cache lender"):
+            mgr.validate_memory_release(mode)
+        fetch.mark_arrived(view.row_masks())
+
+        hold = lender.hold_regions()
+        try:
+            with pytest.raises(ValueError, match="attached KV cache lender"):
+                mgr.validate_memory_release(mode)
+        finally:
+            hold.release()
+        mgr.validate_memory_release(mode)
+        mgr.release_memory(mode)
+        assert not mgr.impl.is_memory_ready()
+        mgr.materialize_memory()
+        assert lender.regions == regions
+        source = kit.published(mgr, SOURCE, PROMPT)
+        lease = lender.lend_read(source, 0, END)
+        try:
+            assert check_staged(kit, mgr, lender, source, ready_view(lease, mgr)) == BLOCKS
+        finally:
+            lease.release()
             mgr.free_resources(source)
 
 

@@ -15,6 +15,7 @@
 
 import sys
 import weakref
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
@@ -334,8 +335,10 @@ def _run_create_py_executor(
     enable_chunked_prefill: bool = False,
     is_hybrid_linear_model: bool = False,
     ctx_chunk_configs: list | None = None,
+    transport_configs: list[CacheTransceiverConfig] | None = None,
     kv_cache_creator_cls: type[_DummyKvCacheCreator] = _DummyKvCacheCreator,
     is_mla_model: bool = True,
+    env_overrides: dict[str, str] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Execute create_py_executor with mocked dependencies and return MLA runtime flags.
 
@@ -355,14 +358,17 @@ def _run_create_py_executor(
         enable_chunked_prefill: Whether to request MLA chunked prefill support.
         is_hybrid_linear_model: Whether to emulate a hybrid linear model.
         ctx_chunk_configs: Optional list that receives the executor chunk config.
+        transport_configs: Collect the transport config for each resource build.
         kv_cache_creator_cls: Mock cache creator, including optional capacity estimation.
         is_mla_model: Whether the model uses MLA.
+        env_overrides: Per-engine environment settings.
 
     Returns:
         Tuple of (kv_cache_reuse_flag, runtime_cache_reuse_flag,
         runtime_chunked_prefill_flag) from created executor.
     """
     llm_args = _make_llm_args()
+    llm_args.env_overrides = env_overrides
     llm_args.attn_backend = attn_backend
     llm_args.cache_transceiver_config = cache_transceiver_config
     llm_args.enable_chunked_prefill = enable_chunked_prefill
@@ -431,6 +437,8 @@ def _run_create_py_executor(
     def _create_py_executor_instance(**kwargs):
         if ctx_chunk_configs is not None:
             ctx_chunk_configs.append(kwargs["ctx_chunk_config"])
+        if transport_configs is not None:
+            transport_configs.append(kwargs["cache_transceiver_config"])
         executor = _DummyPyExecutor(
             resources=kwargs["resources"],
             model_engine=kwargs["model_engine"],
@@ -443,6 +451,8 @@ def _run_create_py_executor(
     def _create_py_executor_resources(**kwargs):
         if ctx_chunk_configs is not None:
             ctx_chunk_configs.append(kwargs["ctx_chunk_config"])
+        if transport_configs is not None:
+            transport_configs.append(kwargs["cache_transceiver_config"])
         return _DummyResourceManager(kwargs["resources"])
 
     monkeypatch.setattr(
@@ -585,6 +595,7 @@ def test_total_py_executor_creation_metric_finishes_on_success_and_error(monkeyp
         pytest.param("manager", False, False, "enabled", id="manager"),
         pytest.param("executor", False, False, "enabled", id="executor"),
         pytest.param("manager", False, True, "enabled", id="eager_sleep"),
+        pytest.param("manager", False, "disk", "enabled", id="disk_backup_dir"),
         pytest.param("manager", True, True, "enabled", id="compiled_encoder_parallel"),
         pytest.param("manager", False, True, "skip_estimation", id="skip_estimation"),
         pytest.param("manager", False, True, "disabled", id="disabled_encoder"),
@@ -593,14 +604,20 @@ def test_total_py_executor_creation_metric_finishes_on_success_and_error(monkeyp
     ],
 )
 def test_executor_startup_releases_encoder_profile_after_failure(
-    monkeypatch, failure_stage, compiled_encoder, sleep_enabled, profile_state
+    monkeypatch, tmp_path, failure_stage, compiled_encoder, sleep_enabled, profile_state
 ):
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
     memory_scopes = []
     entered_memory_scopes = []
+    scope_calls = []
 
     @contextmanager
-    def record_memory_scope(stage, _restore_mode):
+    def record_memory_scope(
+        stage: str, restore_mode: RestoreMode, *, disk_backup_dir: str | None = None
+    ) -> Iterator[SimpleNamespace]:
         entered_memory_scopes.append(stage)
+        scope_calls.append((stage, restore_mode, disk_backup_dir))
         memory_scopes.append(stage)
         try:
             yield SimpleNamespace()
@@ -659,6 +676,15 @@ def test_executor_startup_releases_encoder_profile_after_failure(
     if compiled_encoder:
         assert getattr(executor_model, "_orig_mod") is model
         assert not isinstance(executor_model, MultimodalModelMixin)
+    disk_dir = str(tmp_path / "vmm_disk") if sleep_enabled == "disk" else None
+    sleep_config = (
+        SleepConfig(
+            restore_modes={ExecutorMemoryType.MODEL_ENGINE_MAIN: "DISK"},
+            disk_backup_dir=disk_dir,
+        )
+        if sleep_enabled == "disk"
+        else (SleepConfig() if sleep_enabled else None)
+    )
     llm_args = TorchLlmArgs(
         model="dummy",
         checkpoint_format="HF",
@@ -669,10 +695,11 @@ def test_executor_startup_releases_encoder_profile_after_failure(
         disable_overlap_scheduler=True,
         disable_mm_encoder=profile_state == "disabled",
         multimodal_config=model.model_config.multimodal_config,
-        sleep_config=SleepConfig() if sleep_enabled else None,
+        sleep_config=sleep_config,
     )
 
     def create_model_engine(**kwargs):
+        assert (kwargs["spec_metadata_scope"] is not None) == bool(sleep_enabled)
         return SimpleNamespace(
             model=executor_model,
             input_processor=InputProcessor(),
@@ -755,6 +782,12 @@ def test_executor_startup_releases_encoder_profile_after_failure(
         assert output_refs == []
         assert model.encoder_resident_tensor is None
         assert ExecutorMemoryType.MODEL_EXTRA.value not in entered_memory_scopes
+    if sleep_enabled == "disk":
+        assert (
+            ExecutorMemoryType.MODEL_ENGINE_MAIN.value,
+            RestoreMode.DISK,
+            disk_dir,
+        ) in scope_calls
     assert memory_scopes == []
 
 
@@ -1173,13 +1206,28 @@ def test_startup_allocation_phases(monkeypatch, estimate, reuse_in_place, expand
             events.append(("teardown", None))
             resources.pop(ResourceManagerType.KV_CACHE_MANAGER)
 
+    def configure_standby(executor: _DummyPyExecutor, role: str) -> None:
+        assert not executor.started
+        assert role == "standby"
+        assert executor.model_engine.warmup_purpose == "final_executor"
+        events.append(("standby", role))
+
+    config = CacheTransceiverConfig(backend="NIXL")
+    transport_configs = []
+    monkeypatch.setenv("TRTLLM_STANDBY_ROLE", "active")
+    monkeypatch.setattr(_DummyPyExecutor, "configure_standby", configure_standby, raising=False)
     monkeypatch.setattr(py_executor_creator, "_StartupTimer", RecordingTimer)
     _run_create_py_executor(
         monkeypatch,
         sm_version=100,
         kv_cache_quant_algo=QuantAlgo.NO_QUANT,
         kv_cache_creator_cls=EstimatingCacheCreator,
+        cache_transceiver_config=config,
+        transport_configs=transport_configs,
+        env_overrides={"TRTLLM_STANDBY_ROLE": "standby"},
     )
+    assert transport_configs == [config] * (1 + int(estimate))
+    assert events.pop() == ("standby", "standby")
     assert len(timers) == 1
     phases = list(timers[0].timings)
     allocation_phases = [

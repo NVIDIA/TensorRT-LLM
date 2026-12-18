@@ -55,7 +55,8 @@ from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 # yapf: disable
-from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
+from ...executor.utils import (AdmissionResponse, EngineDeadError,
+                               ErrorResponse, PackedResponses,
                                PostprocWorkerConfig, RequestError,
                                WorkerCommIpcAddrs, _check_collective_rpc_guard,
                                create_mpi_comm_session,
@@ -1349,6 +1350,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         from_proto_frame = isinstance(res, RawServeEngineFrame)
         if from_proto_frame:
             row_errors: list[tuple[int, Exception]] = []
+            admissions: list[AdmissionResponse] = []
             from .zmq_wire import proxy_decode_raw_frame
             res = proxy_decode_raw_frame(res.data,
                                          self.result_queue.queue.hmac_key,
@@ -1357,7 +1359,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                                          session_key=getattr(
                                              self, "_wire_session_key", None),
                                          verify_hmac=False,
-                                         failed_handles_out=row_errors)
+                                         failed_handles_out=row_errors,
+                                         admissions_out=admissions)
+            if admissions:
+                res = admissions
             if row_errors:
                 logged_handles = self._wire_decode_logged_handles
                 if logged_handles is None:
@@ -1397,6 +1402,13 @@ class GenerationExecutorProxy(GenerationExecutor):
             nonlocal event_loop
             nonlocal async_queues
 
+            if isinstance(res, AdmissionResponse):
+                result = self._results.get(client_id)
+                if result is not None and isinstance(result.queue, _SyncQueue):
+                    result.queue.put_nowait(res)
+                    async_queues.append(result.queue)
+                    event_loop = event_loop or result.queue.loop
+                return
             if clear_pending_shm is not None and client_id is not None:
                 clear_pending_shm(self._frontend_id,
                                   int(client_id),

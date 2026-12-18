@@ -92,6 +92,7 @@ INTERNALS = {
     "_stream",
     "_layer_attn_to_layer_id",
     "_sharing",
+    "_sleep_restore_mode",
     "host_kv_cache_block_offsets",
     "kv_cache_map",
     "py_multimodal_data",
@@ -517,26 +518,31 @@ def test_interface_docstrings_state_guarantees_without_staging_mechanisms():
             assert not forbidden.search(doc), (cls.__name__, doc)
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "invalid_hook", ["_on_free", "_on_shrink", "_on_reset", "_on_shutdown", "_on_caches_closed"]
+MANAGER_HOOKS = (
+    "_on_free",
+    "_on_shrink",
+    "_can_release_memory",
+    "_on_reset",
+    "_on_shutdown",
+    "_on_caches_closed",
 )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("invalid_hook", MANAGER_HOOKS)
 @pytest.mark.parametrize("replacement", [None, 1, "absent"])
 def test_install_checks_every_private_lifecycle_hook_before_attaching(invalid_hook, replacement):
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.sharing import _manager
 
-    hooks = {
-        name: lambda *args: None
-        for name in ("_on_free", "_on_shrink", "_on_reset", "_on_shutdown", "_on_caches_closed")
-    }
+    hooks = {name: lambda *args: None for name in MANAGER_HOOKS}
     if replacement == "absent":
         hooks.pop(invalid_hook)
     else:
         hooks[invalid_hook] = replacement
     manager = SimpleNamespace()
-    with pytest.raises(TypeError, match="all five manager lifecycle hooks"):
+    with pytest.raises(TypeError, match="all manager lifecycle hooks"):
         _manager.install_lender(manager, SimpleNamespace(**hooks))
     assert "_sharing" not in vars(manager)
 
@@ -547,12 +553,7 @@ def test_install_accepts_the_complete_private_lifecycle_protocol():
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.sharing import _manager
 
-    lender = SimpleNamespace(
-        **{
-            name: lambda *args: None
-            for name in ("_on_free", "_on_shrink", "_on_reset", "_on_shutdown", "_on_caches_closed")
-        }
-    )
+    lender = SimpleNamespace(**{name: lambda *args: None for name in MANAGER_HOOKS})
     manager = SimpleNamespace()
     assert isinstance(lender, _manager._ManagerHooks)
     _manager.install_lender(manager, lender)

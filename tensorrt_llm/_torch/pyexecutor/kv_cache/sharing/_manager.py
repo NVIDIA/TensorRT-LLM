@@ -62,6 +62,8 @@ class _ManagerHooks(Protocol):
 
     def _on_shrink(self, request_id: int, kv_cache: _KVCache) -> None: ...
 
+    def _can_release_memory(self) -> bool: ...
+
     def _on_reset(self) -> None: ...
 
     def _on_shutdown(self) -> None: ...
@@ -141,14 +143,19 @@ def attached_lender(manager: KVCacheManagerV2) -> object | None:
 
 
 def install_lender(manager: KVCacheManagerV2, lender: _ManagerHooks) -> None:
-    """Attach ``lender`` for the manager's life: its free, in-place shrinks, reuse reset and
-    shutdown then call the lender's ``_on_free``, ``_on_shrink``, ``_on_reset``, ``_on_shutdown``
-    and, once the runtime's shutdown has returned, ``_on_caches_closed``."""
-    hooks = ("_on_free", "_on_shrink", "_on_reset", "_on_shutdown", "_on_caches_closed")
+    """Attach a lender implementing the manager's cache and memory lifecycle hooks."""
+    hooks = (
+        "_on_free",
+        "_on_shrink",
+        "_can_release_memory",
+        "_on_reset",
+        "_on_shutdown",
+        "_on_caches_closed",
+    )
     if not isinstance(lender, _ManagerHooks) or any(
         not callable(getattr(lender, name, None)) for name in hooks
     ):
-        raise TypeError("the KV cache lender must implement all five manager lifecycle hooks")
+        raise TypeError("the KV cache lender must implement all manager lifecycle hooks")
     manager._sharing = lender
 
 
@@ -247,8 +254,10 @@ def stream(manager: KVCacheManagerV2) -> torch.cuda.Stream:
 
 
 def kv_of(manager: KVCacheManagerV2, request_id: int) -> _KVCache | None:
-    """The request's runtime cache, or ``None`` when it has none (never had one, freed, shut down).
+    """The request's runtime cache, or ``None`` when absent or the manager is asleep.
     Caches are compared by identity to see a free or a replaced cache."""
+    if manager._sleep_restore_mode is not None:
+        return None
     return manager.kv_cache_map.get(request_id)
 
 

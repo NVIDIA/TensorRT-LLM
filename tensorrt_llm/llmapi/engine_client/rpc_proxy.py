@@ -21,6 +21,7 @@ from ...executor.mpi_session import (MpiPoolSession, MpiSession,
                                      validate_session_world_size)
 from ...executor.rpc.rpc_common import RPCError
 from ...executor.rpc_worker import RpcWorker
+from ...executor.standby import standby_role
 from ...executor.utils import (PostprocWorkerConfig,
                                _check_collective_rpc_guard,
                                create_mpi_comm_session,
@@ -328,7 +329,16 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                                                  need_response=True)
 
     def abort_request(self, request_id: int) -> None:
-        return self.rpc_client.abort_request(request_id).remote()
+        args = self.worker_kwargs.get("llm_args")
+        if standby_role(getattr(args, "env_overrides", None)) is None:
+            return self.rpc_client.abort_request(request_id).remote()
+
+        # Submit and abort run concurrently on the worker. Mark the proxy's
+        # result first so a late admission can repeat a missed cancellation.
+        result = self._results.get(request_id)
+        if result is not None:
+            result._aborted = True
+        self._send_standby_abort(request_id)
 
     def start_profile(self,
                       output_dir=None,

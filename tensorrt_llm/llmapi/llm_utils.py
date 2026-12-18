@@ -725,6 +725,9 @@ def apply_model_defaults_to_llm_args(
     # Model defaults cannot change this config; retain its private launcher state,
     # which is intentionally excluded from model_dump().
     merged_state["cache_transceiver_config"] = llm_args.cache_transceiver_config
+    # A plain model_dump loses the restore_modes defaultdict factory.
+    if "sleep_config" not in model_defaults_dict:
+        merged_state["sleep_config"] = llm_args.sleep_config
 
     new_args = llm_args.__class__(**merged_state)
 

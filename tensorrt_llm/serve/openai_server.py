@@ -891,6 +891,12 @@ class OpenAIServer(_VideoRoutesMixin):
             raise ValueError(
                 "Checkpoint mode requires an authenticated, single-frontend "
                 "aggregated LLM server.")
+        if (isinstance(generator, LLM)
+                and generator._managed_standby_configured() is True
+                and not enable_runtime_control_endpoints):
+            raise ValueError(
+                "Managed standby requires authenticated runtime control endpoints."
+            )
         if enable_rl_control_endpoints:
             logger.warning(
                 "RL control endpoints are deprecated; use generic runtime "
@@ -1653,6 +1659,15 @@ class OpenAIServer(_VideoRoutesMixin):
         # Over-length prompts are detected from the message text because they
         # cross the executor IPC boundary as plain strings (RequestError), so
         # no exception type survives to here.
+        from tensorrt_llm.executor.standby import (ADMISSION_CLOSED,
+                                                   ADMISSION_FAILED,
+                                                   ADMISSION_TIMEOUT)
+        if message in (ADMISSION_CLOSED, ADMISSION_TIMEOUT):
+            status_code = HTTPStatus.SERVICE_UNAVAILABLE
+            err_type = "ServiceUnavailableError"
+        elif message == ADMISSION_FAILED:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+            err_type = "InternalServerError"
         code: Union[int, str] = (error_code if error_code is not None else
                                  status_code.value)
         if error_code is None and is_context_length_exceeded_message(message):
@@ -1908,6 +1923,8 @@ class OpenAIServer(_VideoRoutesMixin):
             route_path = getattr(route, "path", None)
             if route_path is None:
                 raise ValueError("Runtime control route is unavailable.")
+            if route_path == "/standby/{action}":
+                route_path = "/standby/" + raw_request.path_params["action"]
             validate_runtime_control_request(
                 self._runtime_control_api_key,
                 raw_request.method,
@@ -2012,6 +2029,106 @@ class OpenAIServer(_VideoRoutesMixin):
                                self.runtime_memory_status,
                                methods=["GET"],
                                dependencies=dependencies)
+
+        if self._standby_controls_enabled():
+            self.app.add_api_route("/standby/status",
+                                   self.standby_status,
+                                   methods=["GET"],
+                                   dependencies=dependencies)
+            self.app.add_api_route("/standby/{action}",
+                                   self.standby_command,
+                                   methods=["POST"],
+                                   dependencies=dependencies)
+
+    def _dispatch_standby_control(self, action: str, payload: dict) -> dict:
+        if not isinstance(self.generator, LLM):
+            from tensorrt_llm.executor.standby import StandbyDisabledError
+            raise StandbyDisabledError("Standby control requires an LLM.")
+        return self.generator._standby_control(action, payload)
+
+    def _standby_role_configured(self) -> bool:
+        return isinstance(self.generator,
+                          LLM) and self.generator._managed_standby_configured()
+
+    def _standby_controls_enabled(self) -> bool:
+        return self._enable_runtime_control_endpoints and self._standby_role_configured(
+        )
+
+    async def _await_stream_admission(self, promise: RequestOutput) -> None:
+        if not self._standby_role_configured():
+            return
+        try:
+            await promise._await_admission()
+        except (Exception, asyncio.CancelledError):
+            promise.abort()
+            raise
+
+    async def _await_completion_admission(
+            self, promises: list[RequestOutput]) -> None:
+        if not self._standby_role_configured():
+            return
+        tasks = [
+            asyncio.create_task(promise._await_admission())
+            for promise in promises
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except (Exception, asyncio.CancelledError):
+            # The completion handler aborts all submitted prompts on failure.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    async def standby_status(self) -> JSONResponse:
+        return await self._standby_response("status", {})
+
+    async def standby_command(self, action: str, payload: dict) -> JSONResponse:
+        from tensorrt_llm.executor.standby import STANDBY_ACTIONS
+        if action not in STANDBY_ACTIONS:
+            return self._runtime_control_error(404, "Unknown standby action.")
+        return await self._standby_response(action, payload)
+
+    async def _standby_response(self, action: str,
+                                payload: dict) -> JSONResponse:
+        from tensorrt_llm.executor.standby import (STANDBY_ACTIONS,
+                                                   STANDBY_COMMAND_RECEIVED_AT,
+                                                   StandbyConflictError,
+                                                   StandbyDisabledError,
+                                                   parse_standby_command)
+        received_at = time.monotonic()
+        received = STANDBY_COMMAND_RECEIVED_AT.set(received_at)
+        try:
+            timeout = None
+            if action in STANDBY_ACTIONS:
+                command = parse_standby_command(action, payload)
+                if command.action in ("sleep", "wake"):
+                    timeout = max(
+                        0.0, received_at + command.timeout_seconds -
+                        time.monotonic())
+            result = await asyncio.wait_for(
+                asyncio.to_thread(self._dispatch_standby_control, action,
+                                  payload),
+                timeout=timeout,
+            )
+            if action != "status" and (result.get("last_error") is not None
+                                       or result.get("phase") == "FAILED"):
+                message = result.get("last_error") or "Standby command failed."
+                return self._runtime_control_error(500, message, result)
+            return JSONResponse(content=result)
+        except (StandbyConflictError, StandbyDisabledError,
+                ValueError) as error:
+            code = (409 if isinstance(error, StandbyConflictError) else
+                    404 if isinstance(error, StandbyDisabledError) else 400)
+            return self._runtime_control_error(code, str(error))
+        except (asyncio.TimeoutError, TimeoutError) as error:
+            return self._runtime_control_error(
+                504,
+                str(error) or "Standby memory command deadline expired.")
+        except RPCError as error:
+            return self._runtime_control_error_response(error)
+        finally:
+            STANDBY_COMMAND_RECEIVED_AT.reset(received)
 
     def _register_rl_control_routes(self) -> None:
         if not self._enable_rl_control_endpoints:
@@ -2483,8 +2600,9 @@ class OpenAIServer(_VideoRoutesMixin):
                     logger.error(f"Health generate check response body: {body}")
                 except Exception:
                     pass  # Ignore errors trying to get body details
-                return Response(status_code=500,
-                                content="Generation health check failed")
+                return Response(
+                    status_code=503 if response.status_code == 503 else 500,
+                    content="Generation health check failed")
 
         except Exception as e:
             logger.error(f"Health generate check encountered exception: {e}")
@@ -3467,6 +3585,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 postproc_args.num_prompt_tokens = _prompt_token_count(promise)
 
             if request.stream:
+                await self._await_stream_admission(promise)
                 response_generator = chat_stream_generator(
                     promise, postproc_params)
                 return StreamingResponse(content=response_generator,
@@ -4192,6 +4311,7 @@ class OpenAIServer(_VideoRoutesMixin):
             prompts = prompt = tokens_prompt = None
 
             if request.stream:
+                await self._await_completion_admission(promises)
                 generators = [
                     completion_generator(promise, params) for promise, params in
                     zip(promises, postproc_params_collection)
@@ -4384,6 +4504,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
             # Handle streaming
             if request.stream:
+                await self._await_stream_admission(promise)
                 return StreamingResponse(content=create_streaming_generator(
                     promise, postproc_params),
                                          media_type="text/event-stream")
@@ -4713,6 +4834,7 @@ class OpenAIServer(_VideoRoutesMixin):
             asyncio.create_task(self.await_disconnected(raw_request, promise))
 
             if request.stream:
+                await self._await_stream_admission(promise)
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
@@ -4913,8 +5035,24 @@ class OpenAIServer(_VideoRoutesMixin):
         return JSONResponse(content={"message": "Profiling stopped"})
 
     @staticmethod
+    def _runtime_control_error(status_code: int,
+                               message: str,
+                               snapshot: dict | None = None) -> JSONResponse:
+        return JSONResponse(status_code=status_code,
+                            content={
+                                **(snapshot or {}), "error": {
+                                    "message": message
+                                }
+                            })
+
+    @staticmethod
     def _runtime_control_error_response(error: Exception) -> JSONResponse:
-        if isinstance(error, ValueError):
+        from tensorrt_llm.executor.standby import StandbyConflictError
+
+        if isinstance(error, StandbyConflictError) or isinstance(
+                getattr(error, "cause", None), StandbyConflictError):
+            status_code = HTTPStatus.CONFLICT
+        elif isinstance(error, ValueError):
             status_code = HTTPStatus.BAD_REQUEST
         elif (isinstance(error, RuntimeError) and
               ("already parked" in str(error) or "while state is" in str(error)
@@ -4922,10 +5060,7 @@ class OpenAIServer(_VideoRoutesMixin):
             status_code = HTTPStatus.CONFLICT
         else:
             status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-        return JSONResponse(status_code=status_code,
-                            content={"error": {
-                                "message": str(error)
-                            }})
+        return OpenAIServer._runtime_control_error(status_code, str(error))
 
     async def _call_runtime_memory_method(self, method: str, *args:
                                           object) -> object:
@@ -4964,10 +5099,7 @@ class OpenAIServer(_VideoRoutesMixin):
         try:
             status = await self._call_runtime_memory_method("get_memory_status")
         except Exception as error:
-            return JSONResponse(status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                                content={"error": {
-                                    "message": str(error)
-                                }})
+            return self._runtime_control_error(500, str(error))
         return JSONResponse(content=status.model_dump(mode="json"))
 
     async def memory_report(self) -> JSONResponse:
@@ -5048,7 +5180,10 @@ class OpenAIServer(_VideoRoutesMixin):
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
-        content = {"disaggregated_params": self.generator.disaggregated_params}
+        content = {
+            "disaggregated_params":
+            getattr(self.generator, "disaggregated_params", None)
+        }
         # A router or caller checks this before trusting prompt token ids that
         # another process rendered; it is computed once, then reused.
         render_fingerprint = getattr(self, "_render_fingerprint", None)

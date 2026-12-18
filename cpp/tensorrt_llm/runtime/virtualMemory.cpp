@@ -18,8 +18,18 @@
 #include "bufferManager.h"
 #include "tensorrt_llm/common/tllmDataType.h"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <forward_list>
+#include <future>
 #include <shared_mutex>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
 
 namespace tensorrt_llm::runtime
 {
@@ -130,6 +140,59 @@ void CUDAVirtualMemoryChunk::detachHostBackups(std::vector<IBuffer::UniquePtr>& 
     }
 }
 
+#ifdef __linux__
+namespace
+{
+
+constexpr size_t kDiskAlignment = 64 * 1024;
+constexpr size_t kDiskChunk = 16 * 1024 * 1024;
+constexpr size_t kDiskReaders = 4;
+
+// CUDA owns the pinned allocation. Round the first staging address up for direct I/O.
+struct DiskStagingPool
+{
+    std::mutex mutex;
+    void* allocation{};
+    char* slots{};
+
+    DiskStagingPool()
+    {
+        TLLM_CU_CHECK(
+            cuMemHostAlloc(&allocation, 2 * kDiskReaders * kDiskChunk + kDiskAlignment - 1, CU_MEMHOSTALLOC_PORTABLE));
+        auto const address = reinterpret_cast<uintptr_t>(allocation);
+        slots = reinterpret_cast<char*>((address + kDiskAlignment - 1) & ~(kDiskAlignment - 1));
+        TLLM_LOG_INFO("Disk backup staging: readers=%zu, chunk_bytes=%zu, waves=2", kDiskReaders, kDiskChunk);
+    }
+
+    static DiskStagingPool& instance()
+    {
+        // Retain the bounded pool for the process lifetime, including CUDA shutdown.
+        static auto* const pool = new DiskStagingPool();
+        return *pool;
+    }
+};
+
+template <typename Operation>
+void directIo(Operation operation, int fd, char* buffer, size_t bytes, off_t offset, char const* name)
+{
+    while (bytes > 0)
+    {
+        auto const result = operation(fd, buffer, bytes, offset);
+        if (result < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        TLLM_CHECK_WITH_INFO(
+            result > 0, "%s: %zu bytes remaining (%s)", name, bytes, result < 0 ? std::strerror(errno) : "short I/O");
+        buffer += result;
+        offset += result;
+        bytes -= static_cast<size_t>(result);
+    }
+}
+
+} // namespace
+#endif
+
 IBuffer::UniquePtr OffloadConfigurator::detachHostBackup()
 {
     if (mBackedStorage != nullptr)
@@ -174,6 +237,238 @@ void OffloadConfigurator::teardown(CUmemGenericAllocationHandle, bool destructin
     // We have to synchronize here, or the memory may be unmapped before the copy operation.
     TLLM_CU_CHECK_FREE_RESOURCE(cuMemcpyDtoH_v2(mBackedStorage->data(), mAddress, mSize));
 }
+
+#ifdef __linux__
+class DiskBackingFile
+{
+public:
+    static std::shared_ptr<DiskBackingFile> acquire(std::string const& directory)
+    {
+        static std::mutex mutex;
+        static std::map<std::string, std::weak_ptr<DiskBackingFile>> files;
+        std::lock_guard lock(mutex);
+        std::erase_if(files, [](auto const& entry) { return entry.second.expired(); });
+        if (auto const it = files.find(directory); it != files.end())
+        {
+            if (auto file = it->second.lock())
+            {
+                return file;
+            }
+        }
+        auto file = std::make_shared<DiskBackingFile>(directory);
+        files[directory] = file;
+        return file;
+    }
+
+    explicit DiskBackingFile(std::string const& directory)
+    {
+        TLLM_CHECK_WITH_INFO(
+            !directory.empty() && directory.front() == '/', "sleep_config.disk_backup_dir must be an absolute path");
+        mFd = ::open(directory.c_str(), O_TMPFILE | O_RDWR | O_DIRECT | O_EXCL | O_CLOEXEC, 0600);
+        bool ready = false;
+        ScopeGuard closeOnError{ready,
+            [&]
+            {
+                if (mFd >= 0)
+                {
+                    ::close(mFd);
+                }
+            }};
+        if (mFd < 0 && (errno == EOPNOTSUPP || errno == EINVAL || errno == EISDIR))
+        {
+            // Unlink before enabling direct I/O so an unsupported filesystem leaves no named file.
+            auto path = directory + "/trtllm-vmm-XXXXXX";
+            mFd = ::mkostemp(path.data(), O_CLOEXEC);
+            if (mFd >= 0)
+            {
+                TLLM_CHECK_WITH_INFO(
+                    ::unlink(path.c_str()) == 0, "Cannot unlink disk backup: %s", std::strerror(errno));
+                TLLM_CHECK_WITH_INFO(
+                    ::fcntl(mFd, F_SETFL, O_DIRECT) == 0, "Cannot enable direct I/O: %s", std::strerror(errno));
+            }
+        }
+        TLLM_CHECK_WITH_INFO(
+            mFd >= 0, "Cannot open direct-I/O backup in %s: %s", directory.c_str(), std::strerror(errno));
+#ifdef STATX_DIOALIGN
+        struct statx info;
+        if (::statx(mFd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &info) == 0 && (info.stx_mask & STATX_DIOALIGN))
+        {
+            TLLM_CHECK_WITH_INFO(info.stx_dio_mem_align && info.stx_dio_offset_align
+                    && kDiskAlignment % info.stx_dio_mem_align == 0 && kDiskAlignment % info.stx_dio_offset_align == 0,
+                "Unsupported direct-I/O alignment for %s", directory.c_str());
+        }
+#endif
+        // Probe the actual filesystem before PyTorch can translate allocation errors to CUDA OOM.
+        auto probe = std::make_unique<Probe>();
+        TLLM_CHECK_WITH_INFO(
+            ::fallocate(mFd, 0, 0, kDiskAlignment) == 0, "Cannot preallocate disk backup: %s", std::strerror(errno));
+        directIo(::pwrite, mFd, probe->data, kDiskAlignment, 0, "pwrite");
+        directIo(::pread, mFd, probe->data, kDiskAlignment, 0, "pread");
+        TLLM_CHECK_WITH_INFO(::ftruncate(mFd, 0) == 0, "Cannot truncate disk backup: %s", std::strerror(errno));
+        ready = true;
+    }
+
+    ~DiskBackingFile()
+    {
+        ::close(mFd);
+    }
+
+    DiskBackingFile(DiskBackingFile const&) = delete;
+    DiskBackingFile& operator=(DiskBackingFile const&) = delete;
+
+    int getFd() const noexcept
+    {
+        return mFd;
+    }
+
+    off_t reserve(size_t size)
+    {
+        std::lock_guard lock(mMutex);
+        // Append directly during model loading. Search for gaps only after a release.
+        off_t offset = mRanges.empty() ? 0 : mRanges.rbegin()->second;
+        if (offset > mReserved)
+        {
+            offset = 0;
+            for (auto const& [start, end] : mRanges)
+            {
+                if (static_cast<size_t>(start - offset) >= size)
+                {
+                    break;
+                }
+                offset = end;
+            }
+        }
+        TLLM_CHECK_WITH_INFO(
+            size <= static_cast<size_t>(std::numeric_limits<off_t>::max() - offset), "Disk backup offset overflow");
+        TLLM_CHECK_WITH_INFO(::fallocate(mFd, 0, offset, size) == 0, "Cannot preallocate %zu disk backup bytes: %s",
+            size, std::strerror(errno));
+        mRanges.emplace(offset, offset + static_cast<off_t>(size));
+        mReserved += static_cast<off_t>(size);
+        return offset;
+    }
+
+    void release(off_t offset, size_t size) noexcept
+    {
+        std::lock_guard lock(mMutex);
+        // Reuse gaps even on filesystems without hole punching. Close frees all extents.
+        ::fallocate(mFd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, size);
+        mRanges.erase(offset);
+        mReserved -= static_cast<off_t>(size);
+    }
+
+private:
+    struct alignas(kDiskAlignment) Probe
+    {
+        char data[kDiskAlignment]{};
+    };
+
+    int mFd{-1};
+    std::mutex mMutex;
+    std::map<off_t, off_t> mRanges;
+    off_t mReserved{};
+};
+
+DiskOffloadConfigurator::DiskOffloadConfigurator(
+    CUdeviceptr address, size_t size, std::string const& directory, CUstream stream)
+    : DiskOffloadConfigurator(address, size, DiskBackingFile::acquire(directory), stream)
+{
+}
+
+DiskOffloadConfigurator::DiskOffloadConfigurator(
+    CUdeviceptr address, size_t size, std::shared_ptr<DiskBackingFile> file, CUstream stream)
+    : mAddress(address)
+    , mSize(size)
+    , mDiskSize(((size + kDiskAlignment - 1) / kDiskAlignment) * kDiskAlignment)
+    , mStream(stream)
+    , mFile(std::move(file))
+{
+    TLLM_CHECK_WITH_INFO(mFile != nullptr, "DISK requires a backing file");
+    mFd = mFile->getFd();
+    mOffset = mFile->reserve(mDiskSize);
+}
+
+DiskOffloadConfigurator::~DiskOffloadConfigurator()
+{
+    mFile->release(mOffset, mDiskSize);
+}
+
+void DiskOffloadConfigurator::teardown(CUmemGenericAllocationHandle, bool destructing)
+{
+    if (destructing)
+    {
+        return;
+    }
+    mBackupValid = false;
+    auto& pool = DiskStagingPool::instance();
+    std::lock_guard lock(pool.mutex);
+    TLLM_CU_CHECK(cuStreamSynchronize(mStream));
+    std::future<void> pending;
+    for (size_t offset = 0; offset < mSize; offset += kDiskChunk)
+    {
+        auto* slot = pool.slots + ((offset / kDiskChunk) % 2) * kDiskChunk;
+        size_t const valid = std::min(kDiskChunk, mSize - offset);
+        size_t const padded = std::min(kDiskChunk, mDiskSize - offset);
+        TLLM_CU_CHECK(cuMemcpyDtoH(slot, mAddress + offset, valid));
+        std::memset(slot + valid, 0, padded - valid);
+        if (pending.valid())
+        {
+            pending.get();
+        }
+        pending = std::async(std::launch::async,
+            [this, slot, padded, offset] { directIo(::pwrite, mFd, slot, padded, mOffset + offset, "pwrite"); });
+    }
+    if (pending.valid())
+    {
+        pending.get();
+    }
+    mBackupValid = true;
+}
+
+void DiskOffloadConfigurator::setup(CUmemGenericAllocationHandle)
+{
+    if (!mBackupValid)
+    {
+        return;
+    }
+    auto& pool = DiskStagingPool::instance();
+    std::lock_guard lock(pool.mutex);
+    constexpr size_t kWaveBytes = kDiskReaders * kDiskChunk;
+    // Fence outstanding H2D before returning any staging slot to the shared pool, including on I/O failure.
+    bool complete = false;
+    ScopeGuard fence{complete,
+        [&]() noexcept
+        {
+            if (auto const status = cuStreamSynchronize(mStream); status != CUDA_SUCCESS)
+            {
+                TLLM_LOG_ERROR("Failed to fence disk restore stream: CUDA error %d", static_cast<int>(status));
+            }
+        }};
+    for (size_t base = 0; base < mSize; base += kWaveBytes)
+    {
+        auto* slots = pool.slots + ((base / kWaveBytes) % 2) * kWaveBytes;
+        std::array<std::future<void>, kDiskReaders> reads;
+        size_t const count = std::min(kDiskReaders, (mSize - base + kDiskChunk - 1) / kDiskChunk);
+        for (size_t i = 0; i < count; ++i)
+        {
+            size_t const offset = base + i * kDiskChunk;
+            size_t const padded = std::min(kDiskChunk, mDiskSize - offset);
+            reads[i] = std::async(std::launch::async,
+                [this, slots, i, offset, padded]
+                { directIo(::pread, mFd, slots + i * kDiskChunk, padded, mOffset + offset, "pread"); });
+        }
+        TLLM_CU_CHECK(cuStreamSynchronize(mStream));
+        for (size_t i = 0; i < count; ++i)
+        {
+            reads[i].get();
+            size_t const offset = base + i * kDiskChunk;
+            TLLM_CU_CHECK(cuMemcpyHtoDAsync(
+                mAddress + offset, slots + i * kDiskChunk, std::min(kDiskChunk, mSize - offset), mStream));
+        }
+    }
+    TLLM_CU_CHECK(cuStreamSynchronize(mStream));
+    complete = true;
+}
+#endif
 
 void CudaVirtualMemoryManager::add(uintptr_t handle, std::string tag, CUDAVirtualMemoryChunk&& memory)
 {
@@ -294,15 +589,31 @@ size_t CudaVirtualMemoryManager::releaseWithTag(std::string const& tag)
         std::rethrow_exception(ePtr);
     }
 
+    auto const [hostBackupBytes, diskBackupBytes] = backupBytesLocked(tag);
+    TLLM_LOG_INFO(
+        "Tagged memory release: tag=%s, released_blobs=%zu, retained_host_backup_bytes=%zu, "
+        "retained_disk_backup_bytes=%zu",
+        tag.c_str(), count, hostBackupBytes, diskBackupBytes);
+    return count;
+}
+
+std::pair<size_t, size_t> CudaVirtualMemoryManager::backupBytes(std::string const& tag)
+{
+    std::lock_guard lock(mMutex);
+    return backupBytesLocked(tag);
+}
+
+std::pair<size_t, size_t> CudaVirtualMemoryManager::backupBytesLocked(std::string const& tag) const
+{
     size_t hostBackupBytes = 0;
+    size_t diskBackupBytes = 0;
     auto const remaining = mEntries.equal_range(tag);
     for (auto it = remaining.first; it != remaining.second; ++it)
     {
         hostBackupBytes += it->second->second.mMemory.hostBackupBytes();
+        diskBackupBytes += it->second->second.mMemory.diskBackupBytes();
     }
-    TLLM_LOG_INFO("Tagged memory release: tag=%s, released_blobs=%zu, retained_host_backup_bytes=%zu", tag.c_str(),
-        count, hostBackupBytes);
-    return count;
+    return {hostBackupBytes, diskBackupBytes};
 }
 
 size_t CudaVirtualMemoryManager::materializeWithTag(std::string const& tag)
@@ -392,12 +703,53 @@ static void* deviceptr_cast(CUdeviceptr ptr)
     return ret;
 }
 
+size_t CUDAVirtualMemoryChunk::diskBackupBytes() const noexcept
+{
+    size_t bytes = 0;
+#ifdef __linux__
+    for (auto const& configurator : mConfigurators)
+    {
+        if (auto const* disk = dynamic_cast<DiskOffloadConfigurator const*>(configurator.get()))
+        {
+            bytes += disk->diskBackupBytes();
+        }
+    }
+#endif
+    return bytes;
+}
+
+namespace
+{
+#if defined(__linux__)
+// The shared_ptr control block owns the DISK file for the same lifetime
+// as the configuration, including allocators retained after their scope pops.
+struct DiskConfigurationDeleter
+{
+    std::shared_ptr<DiskBackingFile> file;
+
+    void operator()(CudaVirtualMemoryAllocator::Configuration* config) const noexcept
+    {
+        delete config;
+    }
+};
+#endif
+} // namespace
+
 void CudaVirtualMemoryAllocator::allocate(Pointer* ptr, std::size_t n, int device) const
 {
     CUdeviceptr address{};
     std::size_t const alignedSize = mConfig->aligned(n, device);
     TLLM_CU_CHECK(cuMemAddressReserve(&address, alignedSize, 0, {}, 0));
 
+    bool allocated = false;
+    ScopeGuard freeAddress{allocated,
+        [&]() noexcept
+        {
+            if (auto const status = cuMemAddressFree(address, alignedSize); status != CUDA_SUCCESS)
+            {
+                TLLM_LOG_ERROR("Failed to free reserved address: CUDA error %d", static_cast<int>(status));
+            }
+        }};
     CUDAVirtualMemoryChunk::Configurators configurators;
     configurators.push_back(std::make_unique<UnicastConfigurator>(address, alignedSize,
         CUmemAccessDesc{CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, {device}}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}));
@@ -416,6 +768,18 @@ void CudaVirtualMemoryAllocator::allocate(Pointer* ptr, std::size_t n, int devic
         configurators.push_back(
             std::make_unique<OffloadConfigurator>(address, n, MemoryType::kPINNED, mConfig->mBackStream->get()));
         break;
+    case DISK:
+#ifdef __linux__
+    {
+        auto const* disk = std::get_deleter<DiskConfigurationDeleter>(mConfig);
+        TLLM_CHECK_WITH_INFO(disk && disk->file, "DISK requires sleep_config.disk_backup_dir");
+        configurators.push_back(
+            std::make_unique<DiskOffloadConfigurator>(address, n, disk->file, mConfig->mBackStream->get()));
+        break;
+    }
+#else
+        TLLM_THROW("DISK backing requires Linux direct I/O");
+#endif
     }
 
     mConfig->mManager.add(address, mConfig->mTag,
@@ -424,6 +788,7 @@ void CudaVirtualMemoryAllocator::allocate(Pointer* ptr, std::size_t n, int devic
             alignedSize),
         std::move(configurators));
 
+    allocated = true;
     *ptr = deviceptr_cast(address);
 }
 
@@ -464,9 +829,37 @@ CudaVirtualMemoryAllocator getVirtualMemoryAllocator()
 void pushVirtualMemoryAllocator(
     std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode, std::shared_ptr<CudaStream> backStream)
 {
+    pushVirtualMemoryAllocator(tag, mode, std::move(backStream), {});
+}
+
+void pushVirtualMemoryAllocator(std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode,
+    std::shared_ptr<CudaStream> backStream, std::string diskDirectory)
+{
+    std::shared_ptr<AllocConf> config;
+    if (mode == CudaVirtualMemoryAllocator::DISK || !diskDirectory.empty())
+    {
+#if defined(__linux__)
+        try
+        {
+            auto file = DiskBackingFile::acquire(diskDirectory);
+            config
+                = std::shared_ptr<AllocConf>{new AllocConf(getVirtualMemoryManager(), tag, mode, std::move(backStream)),
+                    DiskConfigurationDeleter{std::move(file)}};
+        }
+        catch (common::TllmException const& error)
+        {
+            TLLM_THROW("Cannot use sleep_config.disk_backup_dir '%s': %s", diskDirectory.c_str(), error.what());
+        }
+#else
+        TLLM_THROW("sleep_config.disk_backup_dir requires Linux direct I/O");
+#endif
+    }
+    else
+    {
+        config = std::make_shared<AllocConf>(getVirtualMemoryManager(), tag, mode, std::move(backStream));
+    }
     std::unique_lock lock(sConfMutex);
-    sCurrentConf.swap(
-        sConfStack.emplace_back(std::make_shared<AllocConf>(getVirtualMemoryManager(), tag, mode, backStream)));
+    sCurrentConf.swap(sConfStack.emplace_back(std::move(config)));
 }
 
 void popVirtualMemoryAllocator()
