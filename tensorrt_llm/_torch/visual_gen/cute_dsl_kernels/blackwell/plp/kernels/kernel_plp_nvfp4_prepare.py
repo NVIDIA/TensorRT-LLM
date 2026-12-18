@@ -60,8 +60,8 @@ BALANCE_TOKENS = 64
 BALANCE_RIDGE = 0.04
 QUERY_SCALE_FITS = (0.9375, 1.0625)
 # The slot of a (KV head, 128-key tile) that the attention kernel loads (PACKED_KV_SLOT of
-# nvfp4_attention.py in this directory): the key codes, the key scales, then PACKED_V_ROWS value rows
-# of ROWS_PER_CTA bytes. Offsets and size in bytes.
+# kernel_plp_nvfp4.py in this directory): the key codes, the key scales, then PACKED_V_ROWS
+# value rows of ROWS_PER_CTA bytes. Offsets and size in bytes.
 PACKED_K_SCALES = 16384
 PACKED_V_OFFSET = PACKED_K_SCALES + 2048
 PACKED_V_ROWS = 136

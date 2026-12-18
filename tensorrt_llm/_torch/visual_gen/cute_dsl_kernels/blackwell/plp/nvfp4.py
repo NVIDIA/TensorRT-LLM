@@ -51,8 +51,8 @@ if _cute_dsl_import_error is None:
     from cutlass.cute import typing as cute_typing
     from cutlass.cute.runtime import from_dlpack
 
-    from .kernels import nvfp4_prepare
-    from .kernels.nvfp4_attention import (
+    from .kernels import kernel_plp_nvfp4_prepare as nvfp4_prepare
+    from .kernels.kernel_plp_nvfp4 import (
         PACKED_KV_SLOT,
         PACKED_QUERY_ROWS_PER_HEAD,
         PARTIAL_ROW_PITCH,

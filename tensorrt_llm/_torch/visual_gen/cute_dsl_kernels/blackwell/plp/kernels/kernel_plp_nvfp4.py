@@ -60,10 +60,10 @@ weighted mean of the stored value rows.
 Operands:
 
 - K and V come from per (batch, KV head, 128-key tile) slots that the preparation kernels
-  (nvfp4_prepare.py) or `launch_pack_kv` (end of this file) fill before the launch: the key
-  codes with the sign of each scale folded in, the scale magnitudes, and the 136 value rows. V
-  uses 128-byte swizzled rows; K uses 32-byte swizzled panels, or 128-byte swizzled rows with
-  `wide_qk`. One bulk copy loads a slot; K and V tiles share one ring of slots.
+  (kernel_plp_nvfp4_prepare.py) or `launch_pack_kv` (end of this file) fill before the launch:
+  the key codes with the sign of each scale folded in, the scale magnitudes, and the 136 value
+  rows. V uses 128-byte swizzled rows; K uses 32-byte swizzled panels, or 128-byte swizzled
+  rows with `wide_qk`. One bulk copy loads a slot; K and V tiles share one ring of slots.
 - With `kv_multicast`, the two CTAs of a cluster work on consecutive work tiles of the same KV
   head and the first CTA loads every slot into both.
 - The Q scale factors and row multipliers must be non-negative and finite (as the producers of

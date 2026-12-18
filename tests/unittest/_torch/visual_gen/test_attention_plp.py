@@ -374,7 +374,7 @@ def test_plp_backend_matches_fp32_attention_with_a_split_last_wave(
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.kernels import (
         fp6,
         fp8,
-        nvfp4_attention,
+        kernel_plp_nvfp4,
     )
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.kernels.tail_plan import (
         TailMode,
@@ -383,7 +383,7 @@ def test_plp_backend_matches_fp32_attention_with_a_split_last_wave(
 
     heads, keys = 16, 2880
     limits, key_tile, launcher = {
-        "nvfp4": (nvfp4_attention.TAIL_LIMITS, nvfp4_attention.TILE, nvfp4),
+        "nvfp4": (kernel_plp_nvfp4.TAIL_LIMITS, kernel_plp_nvfp4.TILE, nvfp4),
         "fp6": (fp6.TAIL_LIMITS, fp6.KEY_TILE, fp6_fp8),
         "fp8": (fp8.TAIL_LIMITS, fp8.KEY_TILE, fp6_fp8),
     }[qk_dtype]
