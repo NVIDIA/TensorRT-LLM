@@ -54,7 +54,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.attention.core.mla import MlaAttentionWeights
+from tensorrt_llm._torch.attention.weights.mla import MlaAttentionWeights
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (

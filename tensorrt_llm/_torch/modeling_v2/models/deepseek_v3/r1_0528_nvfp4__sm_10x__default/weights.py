@@ -92,7 +92,7 @@ from typing import Any, Callable, Iterable, Iterator
 import torch
 import torch.nn as nn
 
-from tensorrt_llm._torch.attention.core.mla import (
+from tensorrt_llm._torch.attention.weights.mla import (
     MlaAttentionWeights,
     bind_mla_attention_weights,
     pack_mla_kv_b_proj,

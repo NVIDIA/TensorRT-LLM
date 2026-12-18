@@ -21,7 +21,7 @@ from typing import Literal
 
 import torch
 
-from tensorrt_llm._torch.attention.core.mla import (
+from tensorrt_llm._torch.attention.weights.mla import (
     MlaAttentionWeights,
     validate_mla_attention_packed_layout,
 )

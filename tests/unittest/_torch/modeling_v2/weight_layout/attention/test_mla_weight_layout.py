@@ -23,7 +23,7 @@ from typing import cast
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.core.mla import (
+from tensorrt_llm._torch.attention.weights.mla import (
     MlaAttentionWeights,
     bind_mla_attention_weights,
     derive_mla_absorption_views,

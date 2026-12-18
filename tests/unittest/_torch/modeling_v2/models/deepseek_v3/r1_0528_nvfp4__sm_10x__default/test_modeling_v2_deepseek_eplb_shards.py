@@ -516,7 +516,7 @@ def test_nvfp4_layer_binds_final_slot_scales_and_uses_shared_launcher(nvfp4_laye
 def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkeypatch):
     from dataclasses import replace
 
-    from tensorrt_llm._torch.attention.core.mla import MlaAttentionWeights
+    from tensorrt_llm._torch.attention.weights.mla import MlaAttentionWeights
     from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
         build_mla_attention_weight_layout,
     )
