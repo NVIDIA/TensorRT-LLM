@@ -51,6 +51,7 @@ l0_b300:
   - unittest/_torch/attention/test_prims_ts_attention_backend.py TIMEOUT (45)
   - unittest/_torch/attention/sparse/dsa/test_cute_dsl_fp8_paged_mqa_logits.py
   - unittest/_torch/attention/sparse/dsa/test_cute_dsl_fp4_paged_mqa_logits.py
+  - unittest/_torch/modeling_v2/models/kimi_k31/ops/attention/test_modeling_v2_fp4_paged_mqa_logits.py::test_fp4_1pass_logits_bitwise_parity_sm103
   - unittest/_torch/attention/sparse/csa2/test_fp4_paged_mqa_tactics.py
   - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_ratio2_group_large_decode_on_gen_fmha
   - unittest/_torch/attention/sparse/csa2/test_indexer.py -k "test_sm103_candidate_prefill"
