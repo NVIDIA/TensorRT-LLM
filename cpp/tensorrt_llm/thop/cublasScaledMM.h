@@ -34,6 +34,12 @@ th::Tensor cublas_mm(th::Tensor const& mat_a, th::Tensor const& mat_b, std::opti
     std::optional<c10::ScalarType> out_dtype, int64_t output_buffer_kind = 0,
     c10::optional<torch::List<int64_t>> group = c10::nullopt);
 
+th::Tensor cublas_mm_tactic(th::Tensor const& mat_a, th::Tensor const& mat_b, std::optional<at::Tensor> const& bias,
+    std::optional<c10::ScalarType> out_dtype, int64_t output_buffer_kind, c10::optional<torch::List<int64_t>> group,
+    int64_t tactic);
+
+int64_t cublas_mm_num_tactics(th::Tensor const& mat_a, th::Tensor const& mat_b, std::optional<at::Tensor> const& bias);
+
 th::Tensor cublas_scaled_mm(th::Tensor const& mat_a, th::Tensor const& mat_b, th::Tensor const& scale_a,
     th::Tensor const& scale_b, std::optional<at::Tensor> const& bias, std::optional<c10::ScalarType> out_dtype,
     int64_t output_buffer_kind = 0, c10::optional<torch::List<int64_t>> group = c10::nullopt, int64_t epilogue = 0,

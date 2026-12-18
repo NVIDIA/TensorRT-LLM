@@ -43,6 +43,7 @@ from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from ..nccl_window_graph import nccl_window_allocation_suppressed
 from . import mxfp8_cute_pinned_tactics as _mxfp8_cute_pinned
 from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
@@ -1067,6 +1068,89 @@ class FP4GemmRunner(TunableRunner):
             bias,
         )
         return out
+
+
+class CublasLtBF16GemmRunner(TunableRunner):
+    """CublasLt-based BF16 GEMM runner that tunes the algorithm for M = 1 on SM121."""
+    # At M = 1, cuBLASLt's first answer is often a slow gemv configuration.
+    # Decode GEMMs read their weights from DRAM on every call, so each timed
+    # repeat starts with a cold L2.
+    tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
+        0, 0, (1, ), lambda m: m), ),
+                                 tune_max_num_tokens=1,
+                                 cold_l2_flush_bytes=256 << 20)
+
+    def __init__(self, output_buffer_kind, group, has_bias):
+        self.output_buffer_kind = output_buffer_kind
+        self.group = group
+        self.has_bias = has_bias
+
+    def unique_id(self):
+        return (self.output_buffer_kind, self.has_bias)
+
+    def get_valid_tactics(self, inputs, profile, **kwargs):
+        a, b = inputs
+        count = torch.ops.trtllm.cublas_mm_num_tactics(a, b, kwargs.get('bias'))
+        return list(range(count))
+
+    def forward(self, inputs, tactic=-1, bias=None, **kwargs):
+        a, b = inputs
+        return torch.ops.trtllm.cublas_mm_tactic(a, b, bias, None,
+                                                 self.output_buffer_kind,
+                                                 self.group, tactic)
+
+
+@fast_custom_op("trtllm::cublas_mm_tuned", mutates_args=())
+def cublas_mm_tuned(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out_dtype: Optional[torch.dtype],
+    output_buffer_kind: int = int(BufferKind.DEFAULT),
+    group: Optional[List[int]] = None,
+) -> torch.Tensor:
+    """cublas_mm that autotunes the cuBLASLt algorithm for M = 1 BF16 GEMMs on SM121."""
+    capability = torch.cuda.get_device_capability(mat_a.device)
+    tuner = AutoTuner.get()
+    # While tuning, a larger M still tunes M = 1, since a warmup may have no
+    # batch that small.
+    if (capability != (12, 1) or mat_a.dtype != torch.bfloat16
+            or mat_b.dtype != torch.bfloat16
+            or out_dtype not in (None, torch.bfloat16)
+            or (mat_a.shape[0] > 1 and not tuner.is_tuning_mode)
+            or mat_a.stride() != (mat_a.shape[1], 1)
+            or mat_b.stride() != (1, mat_b.shape[0])
+            or mat_a.data_ptr() % 256 != 0 or mat_b.data_ptr() % 256 != 0):
+        return torch.ops.trtllm.cublas_mm(mat_a, mat_b, bias, out_dtype,
+                                          output_buffer_kind, group)
+    runner = CublasLtBF16GemmRunner(output_buffer_kind, group, bias is not None)
+    # Ranks can tune different keys (only rank 0 adds a ROW bias), so profiling
+    # must not request NCCL windows, which are registered collectively.
+    with (nccl_window_allocation_suppressed()
+          if tuner.is_tuning_mode else nullcontext()):
+        _, tactic = tuner.choose_one("trtllm::cublas_mm_tuned::bf16", [runner],
+                                     runner.tuning_config, [mat_a, mat_b],
+                                     bias=bias)
+    # The tactic is an index into the M = 1 candidates, so a larger M (only
+    # while tuning) runs cublas_mm's choice.
+    return runner([mat_a, mat_b],
+                  tactic=tactic if mat_a.shape[0] == 1 else -1,
+                  bias=bias)
+
+
+@cublas_mm_tuned.register_fake
+def _(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out_dtype: Optional[torch.dtype],
+    output_buffer_kind: int = int(BufferKind.DEFAULT),
+    group: Optional[List[int]] = None,
+) -> torch.Tensor:
+    shape = list(mat_a.shape)
+    shape[-1] = mat_b.shape[-1]
+    return mat_a.new_empty(
+        shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
 
 
 class CublasLtFP4GemmRunner(TunableRunner):

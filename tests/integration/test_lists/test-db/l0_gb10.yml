@@ -41,3 +41,4 @@ l0_gb10:
   # - unittest/_torch/modeling -k "modeling_mllama"
   - unittest/_torch/modeling/test_modeling_out_of_tree.py
   - unittest/_torch/modules/mamba/test_flashinfer_chunk_gdn.py
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_cublas_mm.py

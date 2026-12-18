@@ -26,10 +26,16 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "cublas_mm(Tensor mat_a, Tensor mat_b, Tensor? bias, ScalarType? out_dtype,"
         " int output_buffer_kind=0, int[]? group=None) -> (Tensor out)");
+    m.def(
+        "cublas_mm_tactic(Tensor mat_a, Tensor mat_b, Tensor? bias, ScalarType? out_dtype,"
+        " int output_buffer_kind, int[]? group, int tactic) -> (Tensor out)");
+    m.def("cublas_mm_num_tactics(Tensor mat_a, Tensor mat_b, Tensor? bias) -> int");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
     m.impl("cublas_scaled_mm", &tensorrt_llm::torch_ext::cublas_scaled_mm);
     m.impl("cublas_mm", &tensorrt_llm::torch_ext::cublas_mm);
+    m.impl("cublas_mm_tactic", &tensorrt_llm::torch_ext::cublas_mm_tactic);
+    m.impl("cublas_mm_num_tactics", &tensorrt_llm::torch_ext::cublas_mm_num_tactics);
 }
