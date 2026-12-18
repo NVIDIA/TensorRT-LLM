@@ -6,6 +6,26 @@ l0_dgx_b300:
 - condition:
     ranges:
       system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb110*'
+      - '*b300*'
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: post_merge
+      backend: cpp
+  tests:
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledByDefault-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledBelowLowerBound-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledWithoutLaunchOrdering-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[EnabledBelowUpperBound-103]
+  - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledAtUpperBound-103]
+- condition:
+    ranges:
+      system_gpu_count:
         gte: 4
         lte: 4
     wildcards:
@@ -113,6 +133,9 @@ l0_dgx_b300:
   # Helix zero-local-KV coverage needs two GPUs, Blackwell for most cases, and must run
   # before merge.
   - unittest/_torch/attention/multi_gpu/test_helix_zero_kv.py TIMEOUT (30)
+  # MiniMax-H3 Ulysses peer-write exchange on SM103: one 4-rank parity case against the
+  # all-to-all (the full matrix runs on DGX B200).
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_ulysses_peer_write_multi_gpu.py::test_peer_write_matches_the_all_to_all_exchange[4gpu]
   # modeling_v2 GLM-5.2-NVFP4 sm_103 tep4 target: its all-reduce entries, one 4-rank matrix.
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/comm
   # GLM-5.3-Flash FP8 modeling_v2 target: the fused all-reduce + mHC boundary, one 4-rank matrix.

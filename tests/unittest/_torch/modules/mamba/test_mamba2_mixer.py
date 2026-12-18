@@ -179,14 +179,22 @@ def _run_decode(
     ssm_state = ssm_state.to(torch.bfloat16)
     out = torch.zeros(_BATCH, _D_INNER, dtype=torch.bfloat16, device="cuda")
 
-    layer_cache = SimpleNamespace(conv=conv_state, temporal=ssm_state)
+    from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2VerifyMode
+
+    layer_cache = SimpleNamespace(
+        conv=conv_state,
+        temporal=ssm_state,
+        mamba2_verify_mode=Mamba2VerifyMode.INTERMEDIATE,
+    )
     metadata = SimpleNamespace(
         num_contexts=0,
         seq_lens=torch.ones(_BATCH, dtype=torch.int32),
         num_ctx_tokens=0,
         num_tokens=_BATCH,
         kv_cache_manager=SimpleNamespace(
-            mamba_layer_cache=lambda layer_idx: layer_cache, is_speculative=lambda: False
+            mamba_layer_cache=lambda layer_idx: layer_cache,
+            is_speculative=lambda: False,
+            intermediate_state_indices=None,
         ),
         mamba_metadata=SimpleNamespace(state_indices=slots),
     )

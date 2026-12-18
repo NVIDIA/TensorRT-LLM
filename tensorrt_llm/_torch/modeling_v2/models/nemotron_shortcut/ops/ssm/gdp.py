@@ -7,7 +7,8 @@ from __future__ import annotations
 import torch
 import triton
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.fla.fused_recurrent import fused_recurrent_gated_delta_rule_update
 
 from ...kernels.ssm.gdp_decode import decode_update
@@ -21,7 +22,7 @@ def _normalize(x: torch.Tensor) -> torch.Tensor:
 class GdpRecurrent(OpWrapper):
     """Packed ``[1, tokens, heads, width]`` recurrence with log gates and indexed state."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = SERVED_ARCHS
     CELLS = (
         Cell(
             why="variable sequence lengths and permuted resumed slots",
@@ -110,7 +111,7 @@ class GdpRecurrent(OpWrapper):
 class GdpDecode(OpWrapper):
     """Decode recurrence, committing one token or recording an uncommitted MTP prefix."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = SERVED_ARCHS
     CELLS = (
         Cell(
             why="ordinary decode updates a strided pool and skips an inactive slot",

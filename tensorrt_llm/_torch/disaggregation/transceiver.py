@@ -43,6 +43,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     GenTransferStatus,
     KvCacheTransceiver,
     is_gen_only_no_context_benchmark,
+    validate_transfer_mapping,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     supports_context_first_bf16,
@@ -3379,12 +3380,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     def _check_compatible(self):
         m = self._mapping
-        if m.cp_size != 1 and not m.has_cp_helix():
-            raise ValueError(
-                f"KvCacheTransceiverV2: _check_compatible: unsupported context parallelism "
-                f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}); "
-                f"only cp_size == 1 or helix CP is supported"
-            )
+        validate_transfer_mapping(m)
         # Under attention-DP the gen-side completion consensus spans the helix CP
         # ranks of a DP group, so they must admit the same gen-init requests in
         # the same iteration. The pp=1 executor loops align that admission
