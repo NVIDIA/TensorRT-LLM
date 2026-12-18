@@ -1259,6 +1259,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             core._bcg_prepped = False
             return
         self._prepare_bcg_step(kwargs["attn_metadata"])
+        core._bcg_prepped = False
 
     def forward(
         self,
@@ -1319,6 +1320,10 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         finally:
             if in_bcg:
                 self.model._bcg_prepped = False
+                self.model._bcg_md = None
+                self.model._bcg_step = None
+                self.model._bcg_plan = None
+                self.model._bcg_gdp_step = None
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)

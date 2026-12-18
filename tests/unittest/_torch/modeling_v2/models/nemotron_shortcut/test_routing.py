@@ -346,6 +346,16 @@ def test_rejects_torch_compile_and_piecewise_prefill(
 def test_accepts_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
     cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
     assert cls.__module__.split(".")[-2] == "bf16__sm_10x__default"
+    nvfp4_mtp = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        state="float32",
+        kv_cache_quant_algo=QuantAlgo.NVFP4,
+        spec=_mtp(1),
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert nvfp4_mtp.__module__.split(".")[-2] == "nvfp4__sm_10x__default"
     config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
@@ -364,7 +374,7 @@ def test_accepts_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "overrides,match",
+    "overrides,match,expected_target",
     [
         (
             {
@@ -373,15 +383,20 @@ def test_accepts_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
                 "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
             },
             "online expert placement",
+            "nvfp4__sm_10x__default",
         ),
         (
             {"quant": None, "moe_tp": 2, "lora_config": LoraConfig(lora_target_modules=["attn_q"])},
             "LoRA adapters",
+            "bf16__sm_10x__default",
         ),
     ],
 )
 def test_rejects_incompatible_breakable_prefill_combinations(
-    overrides: dict[str, object], match: str
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    match: str,
+    expected_target: str,
 ) -> None:
     opts = dict(overrides)
     quant = opts.pop("quant")
@@ -394,6 +409,16 @@ def test_rejects_incompatible_breakable_prefill_combinations(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
             **opts,
         )
+    # Explicit env opt-out falls back to eager prefill instead of rejecting routing.
+    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
+    cls = _route(
+        quant,
+        4,
+        moe_tp,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        **opts,
+    )
+    assert cls.__module__.split(".")[-2] == expected_target
 
 
 def test_force_deterministic_rejects_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -405,6 +430,14 @@ def test_force_deterministic_rejects_breakable_prefill(monkeypatch: pytest.Monke
             2,
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
         )
+    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert cls.__module__.split(".")[-2] == "nvfp4__sm_10x__default"
 
 
 @pytest.mark.parametrize(

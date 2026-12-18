@@ -267,7 +267,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
             )
-    if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+    if (
+        llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
+        and os.getenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") == "1"
+    ):
         if online_eplb:
             raise NoTarget(
                 "Breakable prefill CUDA graphs do not support online expert placement; "
