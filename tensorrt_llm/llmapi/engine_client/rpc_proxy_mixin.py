@@ -50,6 +50,8 @@ class RpcExecutorMixin:
     The inheriting class should call init_rpc_executor() to set up RPC client.
     """
 
+    _fatal_error: Optional[BaseException]
+
     def init_rpc_executor(self):
         self.rpc_addr = get_unique_ipc_addr()
         self.hmac_key = os.urandom(32)

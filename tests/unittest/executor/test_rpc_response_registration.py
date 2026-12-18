@@ -276,7 +276,9 @@ async def test_standby_timeout_cancels_blocked_send(client: RPCClient) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ipc", [True, False])
-async def test_worker_death_fails_pending_rpc(client: RPCClient, ipc: bool) -> None:
+async def test_worker_death_fails_pending_rpc(
+    client: RPCClient, ipc: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
     from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 
@@ -315,7 +317,8 @@ async def test_worker_death_fails_pending_rpc(client: RPCClient, ipc: bool) -> N
         rpc_proxy._results = {}
         rpc_proxy._last_client_id = 0
         rpc_proxy.launch_workers()
-        client.submit = Mock()
+        submit = Mock()
+        monkeypatch.setattr(client, "submit", submit)
 
         def request(streaming: bool) -> GenerationRequest:
             return GenerationRequest([1], SamplingParams(max_tokens=1), streaming=streaming)
@@ -332,7 +335,7 @@ async def test_worker_death_fails_pending_rpc(client: RPCClient, ipc: bool) -> N
         with pytest.raises(EngineDeadError):
             rpc_proxy.submit(request(False))
         assert not rpc_proxy._results
-        assert client.submit.call_count == 2
+        assert submit.call_count == 2
     with pytest.raises(RPCCancelled):
         await asyncio.wait_for(pending, timeout=1)
     assert not client._pending_futures

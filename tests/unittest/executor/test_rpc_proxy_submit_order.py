@@ -20,6 +20,7 @@ import pytest
 
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.executor.rpc_worker import RpcWorker
 from tensorrt_llm.executor.utils import AdmissionResponse
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
@@ -144,7 +145,7 @@ def test_standby_abort_before_rpc_admission(streaming: bool) -> None:
     result = proxy.submit(request)
     responses = Queue()
     live: set[int] = set()
-    worker = object.__new__(BaseWorker)
+    worker = object.__new__(RpcWorker)
     worker.doing_shutdown = True
     worker.engine = types.SimpleNamespace(
         executor_request_queue=types.SimpleNamespace(standby=object()),
