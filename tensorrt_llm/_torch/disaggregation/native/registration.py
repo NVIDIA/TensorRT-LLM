@@ -25,8 +25,6 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 
-from tensorrt_llm import logger
-
 KV_TRANSPORT_REBUILD_TIMEOUT_S = 60.0
 
 # Leave room for control and cleanup. Each concurrent registration needs
@@ -102,33 +100,6 @@ def kv_refresh_fd_error(peer_ranks: int = 0) -> str | None:
             f"{limit}, need {required} free). Drain and restart the worker or raise RLIMIT_NOFILE."
         )
     return None
-
-
-def resolve_nixl_num_threads(backend: str, *, require_reregistration: bool) -> int:
-    """Limit the number of UCX endpoints retained across remaps."""
-    configured = os.getenv("TRTLLM_NIXL_NUM_THREADS")
-    if not require_reregistration or backend != "UCX":
-        return 8 if configured is None else int(configured)
-
-    # Rebuilding only the sleeping agent cannot close resident peers' UCX
-    # endpoints. Recovery also drops registrations for auxiliary and bounce
-    # buffers that remain live across a KV-only remap.
-    # Dedicated UCX workers only progress split transfers. Their asynchronous
-    # endpoint closes can retain one socket per worker per wake.
-    if configured is None:
-        logger.warning_once(
-            "KV sleep uses shared NIXL UCX progress (TRTLLM_NIXL_NUM_THREADS=0 "
-            "instead of the default 8) to limit socket growth after KV remapping. "
-            "This can reduce split-transfer throughput. Set TRTLLM_NIXL_NUM_THREADS=0 "
-            "on every communicating worker.",
-            key="kv-sleep-ucx-shared-progress",
-        )
-    elif int(configured) != 0:
-        raise ValueError(
-            "KV sleep with NIXL UCX requires TRTLLM_NIXL_NUM_THREADS=0 "
-            "(shared progress) on every communicating worker"
-        )
-    return 0
 
 
 def register_with_deadline(

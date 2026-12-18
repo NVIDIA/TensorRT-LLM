@@ -532,7 +532,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         rank = self._dist.rank
         logger.info(f"KvCacheTransceiverV2 setup: rank={rank} broadcast instance name (collective)")
         self._instance_name = self._broadcast_instance_name()
-        self.sleep_participant = KvTransportSleepAdapter(self) if enable_kv_sleep else None
         logger.info(
             f"KvCacheTransceiverV2 setup: rank={rank} creating TransferWorker "
             "(native NIXL agent init + KV memory registration)"
@@ -591,6 +590,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     self._fail_unproven_transfer if recovery_enabled else None
                 ),
             )
+        )
+        self.sleep_participant = (
+            KvTransportSleepAdapter(self) if self._transfer_worker.kv_sleep_enabled else None
         )
         self._transfer_worker.prefilling_rids = self._prefilling_rids
         if enforce_physical_ownership:

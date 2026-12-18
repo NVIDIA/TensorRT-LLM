@@ -59,7 +59,7 @@ def worker(monkeypatch):
         ),
         _config=SimpleNamespace(
             device_id=0,
-            enable_kv_sleep=False,
+            agent_num_threads=8,
             agent_buffer_size_mb=17,
             agent_bounce_params=None,
             agent_progress_thread_delay_us=2000,
@@ -131,7 +131,7 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
             progress_thread_delay_us=2000,
             num_workers=2,
             enable_numa_affinity=True,
-            enable_kv_sleep=False,
+            num_threads=8,
         )
         assert replacement.register_memory.call_args_list == [
             call(desc) for desc in worker._registered_mem

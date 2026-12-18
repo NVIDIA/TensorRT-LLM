@@ -330,41 +330,35 @@ def test_only_result_sends_retry_interruptibly() -> None:
                 result.send([b"result"])
 
 
-def test_kv_sleep_uses_shared_ucx_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "backend,threads,sleep,expected_threads,kv_enabled",
+    [
+        ("UCX", None, True, 8, False),
+        ("UCX", "8", True, 8, False),
+        ("UCX", "0", True, 0, True),
+        ("UCX", "0", False, 0, False),
+        ("LIBFABRIC", None, True, 8, True),
+    ],
+)
+def test_sleep_preserves_nixl_progress(
+    monkeypatch, worker, backend, threads, sleep, expected_threads, kv_enabled
+) -> None:
     from tensorrt_llm._torch.disaggregation.native import transfer
 
     agent = Mock()
     agent.normalize_backend.side_effect = lambda backend: backend
     monkeypatch.setattr(transfer, "NixlTransferAgent", agent)
-    warning = Mock()
-    monkeypatch.setattr(transfer.logger, "warning_once", warning)
-    for var in (
-        "TRTLLM_STANDBY_ROLE",
-        "TRTLLM_NIXL_KVCACHE_BACKEND",
-        "TRTLLM_NIXL_NUM_THREADS",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    def make(*, managed: bool = False) -> int:
-        transfer._create_nixl_agent("peer", 0, 1, enable_kv_sleep=managed)
-        return agent.call_args.kwargs["num_threads"]
-
-    assert make() == 8
-    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
-    assert make() == 0
-    assert make(managed=True) == 0
-    monkeypatch.delenv("TRTLLM_NIXL_NUM_THREADS")
-    monkeypatch.setenv("TRTLLM_STANDBY_ROLE", "standby")
-    assert make() == 8
-    warning.assert_not_called()
-    assert make(managed=True) == 0
-    warning.assert_called_once()
-    assert "TRTLLM_NIXL_NUM_THREADS=0" in warning.call_args.args[0]
-    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "8")
-    with pytest.raises(ValueError, match="requires TRTLLM_NIXL_NUM_THREADS=0"):
-        make(managed=True)
-    monkeypatch.setenv("TRTLLM_NIXL_KVCACHE_BACKEND", "LIBFABRIC")
-    assert make(managed=True) == 8
+    monkeypatch.setenv("TRTLLM_NIXL_KVCACHE_BACKEND", backend)
+    if threads is None:
+        monkeypatch.delenv("TRTLLM_NIXL_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", threads)
+    manager = SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1))
+    worker._config = transfer.TransferWorkerConfig(manager, 0, "peer", enable_kv_sleep=sleep)
+    worker._rank_info = SimpleNamespace(instance_name="peer", instance_rank=0)
+    assert worker._config.kv_sleep_enabled is kv_enabled
+    worker._new_agent()
+    assert agent.call_args.kwargs["num_threads"] == expected_threads
 
 
 @pytest.mark.parametrize("budget,expires", [(0.15, True), (120.0, False)])

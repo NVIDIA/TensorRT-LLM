@@ -117,7 +117,6 @@ from tensorrt_llm._torch.disaggregation.native.registration import (
     PeerBindingRefresh,
     kv_refresh_fd_error,
     register_with_deadline,
-    resolve_nixl_num_threads,
 )
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
@@ -7233,6 +7232,16 @@ class RankInfoServer:
         self.shutdown()
 
 
+def _nixl_backend() -> str:
+    normalize = getattr(NixlTransferAgent, "normalize_backend", None)
+    raw_backend = os.environ.get("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX")
+    return normalize(raw_backend) if normalize is not None else "UCX"
+
+
+def _nixl_num_threads() -> int:
+    return int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
+
+
 def _create_nixl_agent(
     name: str,
     rank: int,
@@ -7242,12 +7251,11 @@ def _create_nixl_agent(
     progress_thread_delay_us: Optional[int] = None,
     num_workers: Optional[int] = None,
     enable_numa_affinity: bool = False,
-    enable_kv_sleep: bool = False,
+    num_threads: int | None = None,
 ) -> NixlTransferAgent:
-    normalize = getattr(NixlTransferAgent, "normalize_backend", None)
-    raw_backend = os.environ.get("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX")
-    backend = normalize(raw_backend) if normalize is not None else "UCX"
-    num_threads = resolve_nixl_num_threads(backend, require_reregistration=enable_kv_sleep)
+    backend = _nixl_backend()
+    if num_threads is None:
+        num_threads = _nixl_num_threads()
     if progress_thread_delay_us is None:
         effective_delay_us = 0 if backend == "LIBFABRIC" else 2000
     else:
@@ -7327,6 +7335,13 @@ class TransferWorkerConfig:
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
     enable_kv_sleep: bool = False
+    agent_num_threads: int = field(default_factory=_nixl_num_threads, init=False)
+
+    @property
+    def kv_sleep_enabled(self) -> bool:
+        # Dedicated UCX workers can retain sockets on each KV remap. SleepConfig
+        # also covers weights, so keep the configured progress mode at startup.
+        return self.enable_kv_sleep and (self.agent_num_threads == 0 or _nixl_backend() != "UCX")
 
 
 class TransferWorker:
@@ -7357,6 +7372,9 @@ class TransferWorker:
             self._aux_buffer.meta if self._aux_buffer is not None else None,
         )
         self._rank_info.context_first_ownership = config.context_first_ownership
+        self.kv_sleep_enabled = config.kv_sleep_enabled
+        if self.kv_sleep_enabled:
+            fabric_writer.refuse("KV sleep is enabled")
         fabric_writer.note_worker_init()
         self._setup_peer_infrastructure(kvm)
         self._setup_transfer_engine()
@@ -7682,7 +7700,7 @@ class TransferWorker:
             progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
             num_workers=self._config.agent_num_workers,
             enable_numa_affinity=effective_enable_numa,
-            enable_kv_sleep=self._config.enable_kv_sleep,
+            num_threads=self._config.agent_num_threads,
         )
 
     def _setup_transfer_engine(self):
@@ -7724,7 +7742,7 @@ class TransferWorker:
                 rank_info_auth_key=self._rank_info_auth_key,
                 rank_info_timeout_s=self._config.rx_timeout_s or _FALLBACK_TX_OVERALL_TIMEOUT_S,
             )
-            if self._config.enable_kv_sleep:
+            if self.kv_sleep_enabled:
                 self._receiver._sleep_tracker = SleepWriterTracker()
             self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
             self._rank_info.self_endpoint = self._receiver.endpoint

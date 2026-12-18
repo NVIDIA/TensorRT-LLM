@@ -2175,8 +2175,6 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
     with ExitStack() as cleanup:
         peers = []
         for manager in managers:
-            if peers:
-                monkeypatch.delenv("TRTLLM_NIXL_NUM_THREADS")
             (peer,) = create_instance_transceivers(
                 1, 1, False, [manager], config, False, enable_kv_sleep=bool(peers)
             )

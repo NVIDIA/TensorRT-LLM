@@ -4157,8 +4157,9 @@ class PyExecutor:
                             None))):
             raise NotImplementedError(
                 "Sleep of registered V2 KV cache requires remote "
-                "memory re-registration, which is not supported. "
-                "Exclude KV_CACHE when using a cache transceiver.")
+                "memory re-registration. For Python NIXL UCX, set "
+                "TRTLLM_NIXL_NUM_THREADS=0 on all peers before startup. "
+                "Otherwise exclude KV_CACHE from release.")
         if region is not None:
             region.validate()
         if (region is not None and self.dist.world_size > 1

@@ -304,8 +304,13 @@ A timeout leaves the original pools mapped. The worker tracks at most 4,096
 unconfirmed request and rank pairs. If the limit is exceeded or a dead peer
 cannot confirm retirement, stop the old writers and restart the decode worker.
 
-Workers using KV sleep over NIXL UCX require `TRTLLM_NIXL_NUM_THREADS=0`. Use the same
-setting on resident peers. Shared progress reduces the number of connections
+`SleepConfig` preserves the NIXL UCX thread count (default 8). Weights-only
+sleep with `llm.release(["model"])` needs no change. To release KV memory,
+set `TRTLLM_NIXL_NUM_THREADS=0` before startup on all communicating workers,
+including resident peers. With dedicated UCX threads, a release that includes
+`kv_cache` fails validation before any memory is released.
+
+Shared progress reduces the number of connections
 opened on a descriptor change and can reduce split-transfer throughput.
 With UCX over TCP, connections can stay open until the agent exits. Monitor
 open file descriptors on both context and decode workers. Before releasing
