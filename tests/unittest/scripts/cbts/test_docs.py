@@ -60,14 +60,20 @@ _CPU_STAGE_NAMES = set(
 )
 
 
-def _docs_rule() -> DocsRule:
+def _docs_rule(
+    cpu_tests: tuple[str, ...] = (
+        "unittest/tools",
+        "unittest/usage -k telemetry",
+        "unittest/_torch/memory",
+    ),
+) -> DocsRule:
     yaml_index = YAMLIndex()
     yaml_index.blocks = [
         Block(
             yaml_stem=CPU_TEST_YAML_STEM,
             block_index=0,
             condition={},
-            tests=["unittest/tools", "unittest/usage -k telemetry", "unittest/_torch/memory"],
+            tests=list(cpu_tests),
         ),
         Block(
             yaml_stem="l0_h100",
@@ -168,6 +174,15 @@ def test_docs_rule_preserves_registered_consumers_without_unrelated_cpu_tests() 
     assert len(selected) < sum(
         len(block.tests) for block in index.blocks if block.yaml_stem == CPU_TEST_YAML_STEM
     )
+
+
+def test_docs_rule_skips_a_directory_entry_that_ignores_the_consumer() -> None:
+    schema_test = "unittest/llmapi/test_trtllm_serve_config_schemas.py"
+    rule = _docs_rule((f"unittest/llmapi --ignore={schema_test}", schema_test))
+    result = rule.apply(PRInputs(changed_files=["docs/source/conf.py"], diffs={}))
+
+    assert result is not None and result.scope == "docsonly"
+    assert result.block_filters == {(CPU_TEST_YAML_STEM, 0): {schema_test: {schema_test}}}
 
 
 def test_docs_rule_routes_non_docs_markdown_to_docs_build_only() -> None:

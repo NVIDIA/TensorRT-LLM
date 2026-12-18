@@ -37,6 +37,7 @@ DRAFT_LEN = 3
 def _request(slot: Optional[int], state=LlmRequestState.GENERATION_IN_PROGRESS):
     request = types.SimpleNamespace(
         py_request_id=slot,
+        is_dummy=False,
         py_seq_slot=slot,
         state=state,
         py_draft_tokens=[99] * DRAFT_LEN,
@@ -57,9 +58,10 @@ def _request(slot: Optional[int], state=LlmRequestState.GENERATION_IN_PROGRESS):
     return request
 
 
+@pytest.mark.parametrize("with_nonfinite", [False, True])
 @pytest.mark.parametrize("verify_lens", [None, [3, 2, 1, 2]])
 @pytest.mark.parametrize("with_log_probs", [False, True])
-def test_update_requests_reads_each_request_slot_row(verify_lens, with_log_probs):
+def test_update_requests_reads_each_request_slot_row(verify_lens, with_log_probs, with_nonfinite):
     """Rows of scattered slots in a larger store must reach the request that owns them."""
     sampler = SpecSampler.__new__(SpecSampler)
     sampler.draft_len = DRAFT_LEN
@@ -87,6 +89,12 @@ def test_update_requests_reads_each_request_slot_row(verify_lens, with_log_probs
         _request(0),
         _request(7),
     ]
+    if with_nonfinite:
+        host.nonfinite_request_flags = torch.tensor([False, False, True, False])
+        # An invalid window on a failed request must not block healthy requests.
+        host.new_tokens_lens[0] = PATH_LEN + 1
+        if host.verify_lens is not None:
+            host.verify_lens[2] = 0
     if with_log_probs:
         host.log_probs = -torch.arange(len(requests) * PATH_LEN, dtype=torch.float32).reshape(
             len(requests), PATH_LEN
@@ -104,12 +112,15 @@ def test_update_requests_reads_each_request_slot_row(verify_lens, with_log_probs
 
     sampler.update_requests(state)
 
-    finished = requests[1]
-    assert finished.tokens == []
-    assert finished.py_draft_tokens == [99] * DRAFT_LEN
-    assert finished.py_decoding_iter == 0
-    assert finished.log_probs == []
-    for request_index in (0, 2, 3):
+    assert state.nonfinite_requests == ([requests[2]] if with_nonfinite else [])
+    skipped_indices = {1, 2} if with_nonfinite else {1}
+    for request_index in skipped_indices:
+        skipped = requests[request_index]
+        assert skipped.tokens == []
+        assert skipped.py_draft_tokens == [99] * DRAFT_LEN
+        assert skipped.py_decoding_iter == 0
+        assert skipped.log_probs == []
+    for request_index in sorted({0, 1, 2, 3} - skipped_indices):
         request = requests[request_index]
         slot = request.py_seq_slot
         num_new_tokens = int(new_tokens_lens[slot])

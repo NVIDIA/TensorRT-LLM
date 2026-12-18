@@ -877,7 +877,9 @@ def _make_kv_cache_creator(disable_overlap_scheduler: bool, is_v2: bool = True) 
     )
     # Short-circuit the post-construction max_seq_len fixup.
     c._skip_est = True
-    c._get_model_kv_cache_manager_cls = Mock(return_value=Mock())
+    c._get_model_kv_cache_manager_cls = Mock(
+        return_value=KVCacheManagerV2 if is_v2 else KVCacheManager
+    )
     c._should_create_separate_draft_kv_cache = Mock(return_value=False)
     c._enable_kv_cache_stats = Mock(return_value=False)
     return c
@@ -1173,18 +1175,19 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "is_disagg, role, enable_adp, expected_probe",
+    "is_disagg, role, enable_adp, expected_probe, native_admission",
     [
-        (True, "context", False, True),
-        (True, "generation", False, False),
-        (True, "context", True, False),
-        (False, "context", False, False),
+        (True, "context", False, True, False),
+        (True, "generation", False, False, True),
+        (True, "context", True, False, False),
+        (False, "context", False, False, True),
     ],
 )
 def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
-    monkeypatch, is_disagg, role, enable_adp, expected_probe
+    monkeypatch, is_disagg, role, enable_adp, expected_probe, native_admission
 ):
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, ContextChunkCapConfig
 
     captured = {}
@@ -1213,6 +1216,8 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
             )
         ),
     )
+    if native_admission:
+        engine.model.runtime_hooks = RuntimeHooks(native_generation_admission=True)
     cap = ContextChunkCapConfig(max_tokens_per_request=4096, min_waiting_requests=12)
     scheduler_config = SchedulerConfig(
         use_python_scheduler=True,
@@ -1242,3 +1247,4 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
     )
     assert captured["context_chunk_cap"] == cap
     assert captured["context_demotion_probe"] is expected_probe
+    assert captured["native_generation_admission"] is native_admission

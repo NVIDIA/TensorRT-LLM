@@ -100,6 +100,21 @@ _COLD_PAGE_FORMAT_CASES = [
             True,
         ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "CUTLASS"}}, True),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": True}},
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": False}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": "yes"}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend_typo": "CUTLASS"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "not-a-backend"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"load_balancer": "eplb.yaml"}}, True),
@@ -1936,6 +1951,35 @@ def test_cross_field_rules_match_runtime(
             assert validator.is_valid({"generation_servers": {section: config}}) == valid
 
 
+@pytest.mark.parametrize(
+    "fields, valid",
+    [
+        ({"host_tier_chain": True, "exclusive_pool": True}, True),
+        ({"exclusive_pool": False}, True),
+        ({"exclusive_pool": True}, False),
+        ({"host_tier_chain": False, "exclusive_pool": True}, False),
+    ],
+)
+def test_mooncake_chain_options_need_the_chain(
+    schemas: dict[str, dict], fields: dict, valid: bool
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig
+
+    block = {"pool": "127.0.0.1:50051", "model_key": "model", **fields}
+    if valid:
+        MooncakeStoreConfig(**block)
+    else:
+        with pytest.raises(ValueError):
+            MooncakeStoreConfig(**block)
+
+    config = {"kv_connector_config": {"connector": "mooncake-store", "mooncake_store": block}}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            assert validator.is_valid({"generation_servers": config}) == valid
+
+
 _DONOR_LATE_AUTO = {
     "host_budget_per_gpu": "256GiB",
     "store_per_gpu": "192GiB",
@@ -2362,6 +2406,27 @@ def test_per_layer_dynamic_eplb_breakable_bucket_applies_to_parent_graph_planner
 @pytest.mark.parametrize("value,valid", [(None, True), (1, True), (0, False), (1.5, False)])
 def test_dflash_spec_dec_variant_schema(schemas, filename, value, valid) -> None:
     config = {"speculative_config": {"decoding_type": "DFlash", "spec_dec_variant": value}}
+    if filename == generator.DISAGG_SCHEMA:
+        config = {"context_servers": config}
+    errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
+    assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+@pytest.mark.parametrize(
+    "field,value,valid",
+    [
+        ("context_kv_only", False, True),
+        ("context_kv_only", True, True),
+        ("context_kv_only", "invalid", False),
+        ("context_kv_dtype", "auto", True),
+        ("context_kv_dtype", "fp8", False),
+    ],
+)
+def test_dspark_context_kv_schema(
+    schemas: dict[str, dict], filename: str, field: str, value: bool | str, valid: bool
+) -> None:
+    config = {"speculative_config": {"decoding_type": "DSpark", "max_draft_len": 7, field: value}}
     if filename == generator.DISAGG_SCHEMA:
         config = {"context_servers": config}
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
@@ -2960,12 +3025,25 @@ _LB = "load_balancing"
         ("context_servers", {"type": _LB, "max_requests_per_server": None}, True),
         ("context_servers", {"type": _LB, "max_requests_per_server": 64}, False),
         ("context_servers", {"type": _LB, "max_queue_wait_s": 30}, False),
+        (
+            "context_servers",
+            {"type": "conversation", "active_kv_ttl_s": 30.5, "active_kv_inflight_weight": 0},
+            True,
+        ),
+        ("generation_servers", {"type": "Conversation", "active_kv_inflight_weight": 0}, True),
+        ("context_servers", {"active_kv_ttl_s": 10}, False),
+        ("generation_servers", {"type": "round_robin", "active_kv_ttl_s": 0}, False),
+        ("generation_servers", {"type": _LB, "active_kv_inflight_weight": 0.25}, False),
+        ("generation_servers", {"type": "conversation", "active_kv_ttl_s": -1}, False),
+        ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
+        ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
+        ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
     ],
 )
 def test_pooled_router_keys_match_runtime(
     schemas: dict[str, dict], section: str, router: dict, valid: bool
 ) -> None:
-    """The disagg schema accepts the pooled generation dispatch keys exactly when startup does."""
+    """The disaggregated schema and router startup accept the same router options."""
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
     from tensorrt_llm.serve.router import create_router
 
