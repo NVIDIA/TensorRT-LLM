@@ -298,7 +298,7 @@ class GDNReplayState(ABC):
     verify_mode: ClassVar[GDNVerifyMode]
     replay_shares_state_slot: ClassVar[bool] = False
 
-    supports_dynamic_draft_len = False
+    supports_dynamic_draft_len: ClassVar[bool] = False
 
     def __init__(self, tokens_per_gen_step: int) -> None:
         self._ssm_states: tuple[torch.Tensor, ...] = ()
@@ -508,7 +508,7 @@ class GDNReplayState(ABC):
             replay_pnat=metadata.prev_num_accepted_tokens,
             replay_cache_buf_idx=metadata.cache_buf_idx,
             dummy_request_mask=batch.is_dummy_request,
-            replay_step_width=metadata.replay_step_width,
+            replay_step_width=metadata.step_width,
             replay_history_size=metadata.replay_history_size,
             replay_indices=replay_indices,
         )
@@ -540,7 +540,7 @@ class GDNCachedReplayState(GDNReplayState):
 
     verify_mode: ClassVar[GDNVerifyMode] = GDNVerifyMode.CACHED_REPLAY
 
-    supports_dynamic_draft_len = True
+    supports_dynamic_draft_len: ClassVar[bool] = True
 
     @override
     def __init__(self, tokens_per_gen_step: int) -> None:
@@ -905,7 +905,7 @@ class GDNMtpReplayState(GDNReplayState):
 
     verify_mode: ClassVar[GDNVerifyMode] = GDNVerifyMode.MTP_REPLAY
 
-    supports_dynamic_draft_len = True
+    supports_dynamic_draft_len: ClassVar[bool] = True
 
     @override
     def __init__(self, tokens_per_gen_step: int) -> None:
@@ -1494,6 +1494,18 @@ class GDNReplayManagerMixin(_GDNReplayManagerMixinBase):
     gdn_fused_verify = False
     gdn_mtp_replay = False
 
+    @property
+    @override
+    def commits_every_generation_step(self) -> bool:
+        """Commit the target token even when the schedule selects zero drafts."""
+        return self.supports_dynamic_draft_len
+
+    @property
+    def supports_dynamic_draft_len(self) -> bool:
+        """Whether the selected replay policy supports scheduled verification widths."""
+        state = self._speculative_state
+        return isinstance(state, GDNReplayState) and state.supports_dynamic_draft_len
+
     def get_replay_dummy_request_mask(self) -> torch.Tensor | None:
         """The batch-ordered dummy-request mask of the last state-index setup.
 
@@ -1780,18 +1792,6 @@ class Qwen35HybridCacheManager(
         return estimate_gdn_replay_bytes_per_slot(
             model_config, mapping, shares_state_slot=True, **kwargs
         )
-
-    @property
-    @override
-    def commits_every_generation_step(self) -> bool:
-        """Commit the target token even when the schedule selects zero drafts."""
-        return self.supports_dynamic_draft_len
-
-    @property
-    def supports_dynamic_draft_len(self) -> bool:
-        """Whether the selected replay policy supports scheduled verification widths."""
-        state = self._speculative_state
-        return isinstance(state, GDNReplayState) and state.supports_dynamic_draft_len
 
 
 def uses_gdn_fused_verify(model: torch.nn.Module) -> bool:

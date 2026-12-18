@@ -1671,13 +1671,18 @@ def test_fused_gdn_post_conv_linear_gate():
 @pytest.mark.parametrize("backend", ["cached", "ring", "fused", "mtp"])
 def test_gdn_schedule_requires_variable_width_replay(backend):
     """Decline fixed-width replay backends before a scheduled generation step."""
-    from tensorrt_llm._torch.modules.fla.cache_manager import GDNMtpReplayState, GDNReplayState
-
-    state = (
-        GDNMtpReplayState(4)
-        if backend == "mtp"
-        else GDNReplayState(4, use_flashinfer_ring=backend == "ring")
+    from tensorrt_llm._torch.modules.fla.cache_manager import (
+        GDNCachedReplayState,
+        GDNFlashInferRingReplayState,
+        GDNMtpReplayState,
     )
+
+    if backend == "mtp":
+        state = GDNMtpReplayState(4)
+    elif backend == "ring":
+        state = GDNFlashInferRingReplayState(4)
+    else:
+        state = GDNCachedReplayState(4)
     state.fused_verify = backend == "fused"
     layout = SimpleNamespace(
         spec_config=SimpleNamespace(draft_len_schedule={1: 3, 2: 1, 3: 0}),
@@ -1702,9 +1707,10 @@ def test_gdn_schedule_requires_variable_width_replay(backend):
 def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
     """Zero drafts still advance GDN replay history and the Conv checkpoint."""
     from tensorrt_llm._torch.modules.fla.cache_manager import (
+        GDNCachedReplayState,
+        GDNFlashInferRingReplayState,
         GDNIntermediateState,
         GDNMtpReplayState,
-        GDNReplayState,
         Qwen35HybridCacheManager,
     )
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
@@ -1723,8 +1729,10 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
         state = GDNIntermediateState()
     elif backend == "mtp":
         state = GDNMtpReplayState(4)
+    elif backend == "ring":
+        state = GDNFlashInferRingReplayState(4)
     else:
-        state = GDNReplayState(4, use_flashinfer_ring=backend == "ring")
+        state = GDNCachedReplayState(4)
         state.fused_verify = backend == "fused"
     manager._speculative_state = state
     replay = backend in ("mtp", "cached", "fused")
@@ -1771,6 +1779,8 @@ def test_gdn_replay_metadata_uses_decode_width_in_mixed_batches(monkeypatch, num
     replay = ReplayStateUpdateMetadata(torch.zeros(7, dtype=torch.int32), None, 8, 16)
     manager = SimpleNamespace(
         supports_dynamic_draft_len=True,
+        gdn_verify_mode=gdn_metadata.GDNVerifyMode.CACHED_REPLAY,
+        use_gdn_cached_replay_all_layer_commit=False,
         get_replay_state_update_metadata=lambda: replay,
     )
     attn = SimpleNamespace(

@@ -1741,7 +1741,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             draft_token_num,
             replay_metadata.replay_step_width,
             supports_dynamic_draft_len=(
-                layer_cache.cache_base is None
+                layer_cache.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
                 and getattr(replay_metadata, "active_width", None) is not None
             ),
         )

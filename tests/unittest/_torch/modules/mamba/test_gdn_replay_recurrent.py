@@ -1002,7 +1002,7 @@ def test_gdn_replay_batch_schedule(
     indirect: bool, mode: Literal["cached", "native", "tcgen05"], fp8: bool
 ) -> None:
     """Scheduled graph buckets share history across widths and commit strategies."""
-    from tensorrt_llm._torch.modules.fla.cache_manager import GDNReplayState
+    from tensorrt_llm._torch.modules.fla.cache_manager import GDNCachedReplayState
     from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
     from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import causal_conv1d_update
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
@@ -1063,7 +1063,7 @@ def test_gdn_replay_batch_schedule(
         n_groups_per_rank=heads,
         conv_state_dtype=torch.bfloat16,
     )
-    state = GDNReplayState(capacity)
+    state = GDNCachedReplayState(capacity)
     state.fused_verify = fused
     state.bind(context, states, conv)
     state.intermediate_conv.fill_(torch.nan)
@@ -1071,6 +1071,7 @@ def test_gdn_replay_batch_schedule(
     mm = GDNMambaMetadata(max_batch_size=max_batch, chunk_size=64)
     manager = SimpleNamespace(
         supports_dynamic_draft_len=True,
+        gdn_verify_mode=state.verify_mode,
         get_replay_state_update_metadata=state.get_replay_metadata,
         use_gdn_cached_replay_all_layer_commit=True,
         gdn_replay_partitioned=lambda n: not fused and n >= 16,
