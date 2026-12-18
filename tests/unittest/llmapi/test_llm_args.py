@@ -7327,25 +7327,36 @@ class TestMambaSnapshotConfigResolution:
             self._load_config(monkeypatch, args, "Qwen3NextForCausalLM")
 
     @pytest.mark.parametrize(
-        "kv_cache_config",
+        ("kv_cache_config", "override_to_v1", "expected_v2"),
         [
-            KvCacheConfig(),
-            KvCacheConfig(
-                mamba_state_config=MambaStateConfig(
-                    additional_snapshot_offsets_from_end=[0]),
-                use_kv_cache_manager_v2="auto",
+            (KvCacheConfig(), False, True),
+            (
+                KvCacheConfig(
+                    mamba_state_config=MambaStateConfig(
+                        additional_snapshot_offsets_from_end=[0]),
+                    use_kv_cache_manager_v2="auto",
+                ),
+                True,
+                False,
             ),
         ],
         ids=["default", "v1-auto-with-mamba-offsets"],
     )
     def test_non_hybrid_without_snapshot_policy_preserves_block_reuse(
-            self, monkeypatch, kv_cache_config):
+            self, monkeypatch, kv_cache_config, override_to_v1, expected_v2):
+        if override_to_v1:
+            from tensorrt_llm._torch.models.modeling_utils import \
+                MODEL_CLASS_MAPPING
+
+            monkeypatch.setitem(MODEL_CLASS_MAPPING, "LlamaForCausalLM",
+                                _NoModelDefaults)
         args = TorchLlmArgs(model="/tmp/dummy_model",
                             kv_cache_config=kv_cache_config)
         self._capture_warnings(monkeypatch)
 
         self._load_config(monkeypatch, args, "LlamaForCausalLM")
 
+        assert args.kv_cache_config.use_kv_cache_manager_v2 is expected_v2
         assert args.kv_cache_config.enable_block_reuse is True
 
     def test_load_config_preserves_periodic_conversation_snapshots_for_opt_in_target(
