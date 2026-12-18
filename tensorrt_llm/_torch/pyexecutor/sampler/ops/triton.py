@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .flashinfer import radix_topk_op, topk_module_ready
+
 __all__ = [
     "MAX_FUSED_ELEMENTS_PER_REQUEST",
     "fused_write_finish_reasons",
@@ -17,6 +19,7 @@ __all__ = [
     "sparse_embedding_bias_add",
     "gather_beam_histories",
     "selected_raw_logprobs",
+    "streaming_prompt_logprobs",
     "store_selected_logprobs",
 ]
 
@@ -687,7 +690,14 @@ def _selected_raw_logprobs_tiled(
         block,
     )
     if direct_topk:
-        all_values, all_tokens = torch.topk(logits, top_k, dim=-1)
+        if (
+            logits.is_contiguous()
+            and logits.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and topk_module_ready()
+        ):
+            all_values, all_tokens = radix_topk_op(logits, top_k)
+        else:
+            all_values, all_tokens = torch.topk(logits, top_k, dim=-1)
         sampled_ranks = torch.empty_like(sampled, dtype=torch.int32)
         top_values = torch.empty((count, top_k), **options)
         top_tokens = torch.empty_like(top_values, dtype=torch.int32)
@@ -1090,3 +1100,132 @@ def gather_beam_histories(
         BLOCK=block,
     )
     return out_tokens, out_log_probs
+
+
+@triton.jit(do_not_specialize=("row_stride", "vocab_size", "num_rows"))
+def _streaming_prompt_logprobs_kernel(
+    logits_ptr,
+    targets_ptr,
+    out_target_lp_ptr,
+    out_target_rank_ptr,
+    out_max_ptr,
+    out_log_sum_ptr,
+    row_stride,
+    vocab_size,
+    num_rows,
+    HAS_TARGETS: tl.constexpr,
+    NORMALIZED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if row >= num_rows:
+        return
+    row_ptr = logits_ptr + row.to(tl.int64) * row_stride
+
+    if HAS_TARGETS:
+        tgt = tl.load(targets_ptr + row).to(tl.int64)
+        tgt_val = tl.load(row_ptr + tgt).to(tl.float32)
+        gt_count = tl.full((), 0, tl.int32)
+    else:
+        tgt_val = tl.full((), 0.0, tl.float32)
+        gt_count = tl.full((), 0, tl.int32)
+
+    m = tl.full((), -float("inf"), tl.float32)
+    s = tl.full((), 0.0, tl.float32)
+
+    if NORMALIZED:
+        m = tl.full((), 0.0, tl.float32)
+        log_sum = tl.full((), 0.0, tl.float32)
+        if HAS_TARGETS:
+            for start in range(0, vocab_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < vocab_size
+                vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                gt_count += tl.sum((mask & (vals > tgt_val)).to(tl.int32), 0)
+    else:
+        for start in range(0, vocab_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            mask = cols < vocab_size
+            vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+            tile_max = tl.max(vals, 0)
+            new_m = tl.maximum(m, tile_max)
+            scale_old = tl.where(m == -float("inf"), 0.0, tl.exp(m - new_m))
+            tile_exp = tl.where(new_m == -float("inf"), 0.0, tl.exp(vals - new_m))
+            s = s * scale_old + tl.sum(tl.where(mask, tile_exp, 0.0), 0)
+            m = new_m
+        log_sum = tl.log(s)
+        if HAS_TARGETS:
+            # Compare normalized FP32 logprobs after computing row stats so ties
+            # created by FP32 normalization rounding match F.log_softmax parity.
+            target_lp = (tgt_val - m) - log_sum
+            for start in range(0, vocab_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < vocab_size
+                vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                norm_vals = (vals - m) - log_sum
+                gt_count += tl.sum((mask & (norm_vals > target_lp)).to(tl.int32), 0)
+
+    tl.store(out_max_ptr + row, m)
+    tl.store(out_log_sum_ptr + row, log_sum)
+    if HAS_TARGETS:
+        lp = tgt_val if NORMALIZED else (tgt_val - m) - log_sum
+        tl.store(out_target_lp_ptr + row, lp)
+        tl.store(out_target_rank_ptr + row, gt_count + 1)
+
+
+def streaming_prompt_logprobs(
+    logits: torch.Tensor,
+    targets: torch.Tensor | None,
+    *,
+    normalized: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Compute per-row log-softmax normalization stats, target logprob, and 1-based rank.
+
+    Streams over the vocabulary in a single pass per row without materializing
+    a ``[rows, vocab]`` FP32 log-softmax buffer.
+
+    Args:
+        logits: CUDA floating-point tensor of shape ``[rows, vocab]`` with unit last stride.
+        targets: Optional contiguous CUDA int64/int32 tensor of shape ``[rows]`` containing
+            target token IDs in ``[0, vocab)``.
+        normalized: Whether ``logits`` already hold log probabilities.
+
+    Returns:
+        ``(target_logprobs, target_ranks, row_max, row_log_sum)`` on ``logits.device``.
+        ``target_logprobs`` (float32) and ``target_ranks`` (int32, 1-based) are None
+        when ``targets`` is None. ``row_max`` and ``row_log_sum`` (float32, ``[rows]``)
+        satisfy ``log_softmax(x) = (x - row_max) - row_log_sum`` (and are 0 when
+        ``normalized=True``).
+    """
+    rows, vocab = logits.shape
+    device = logits.device
+    has_targets = targets is not None
+    out_lp = torch.empty((rows,), dtype=torch.float32, device=device) if has_targets else None
+    out_rank = torch.empty((rows,), dtype=torch.int32, device=device) if has_targets else None
+    out_max = torch.empty((rows,), dtype=torch.float32, device=device)
+    out_log_sum = torch.empty((rows,), dtype=torch.float32, device=device)
+    if rows == 0 or vocab == 0:
+        return out_lp, out_rank, out_max, out_log_sum
+    assert logits.is_cuda, "streaming_prompt_logprobs requires a CUDA tensor"
+    assert logits.stride(1) == 1, "logits must have unit last stride"
+    if targets is not None:
+        assert targets.is_contiguous() and targets.numel() == rows
+    dummy_i64 = out_max if targets is None else targets
+    dummy_lp = out_max if out_lp is None else out_lp
+    dummy_rank = out_max if out_rank is None else out_rank
+    _streaming_prompt_logprobs_kernel[(rows,)](
+        logits,
+        dummy_i64,
+        dummy_lp,
+        dummy_rank,
+        out_max,
+        out_log_sum,
+        logits.stride(0),
+        vocab,
+        rows,
+        HAS_TARGETS=has_targets,
+        NORMALIZED=normalized,
+        BLOCK=4096,
+        num_warps=8,
+    )
+    return out_lp, out_rank, out_max, out_log_sum
