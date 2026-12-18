@@ -296,7 +296,7 @@ def basis_kernel(
     weight_q: Float32,
     weight_k: Float32,
     FUSED: cutlass.Constexpr,
-    lens_p,
+    lens,
     rows_mode,
     grams,
     *,
@@ -310,8 +310,9 @@ def basis_kernel(
     vtiles=None,
 ):
     """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V.
-    head_groups: the Q heads per head of k and v (chain.make_host). hot: as in prep/basis.v_rows. vtiles: as in
-    _vscan_gs."""
+    head_groups: the Q heads per head of k and v (chain.make_host). lens: None, or the valid lengths
+    (constants.Lens). hot: as in prep/basis.v_rows. vtiles: as in _vscan_gs."""
+    lens_p = lens.keys if cutlass.const_expr(lens is not None) else None
     vr = v_rows(v_p, SK, VP, H, head_groups, TK, hot)
     basis_cta(
         q_p,
@@ -337,7 +338,7 @@ def basis_kernel(
         lambda ntiles, pid, tid, sb: _vpass(
             vr, v8_p, vmean_p, v8s_p, flags_p, done_p, ntiles, pid, tid, sb, lens_p
         ),
-        lens_p,
+        lens,
         rank,
         separate,
         head_groups,
