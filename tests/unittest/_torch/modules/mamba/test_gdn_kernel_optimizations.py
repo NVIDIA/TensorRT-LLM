@@ -876,7 +876,10 @@ def test_gdn_attaches_only_static_fp8_scale():
 def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
     """Triton replay addresses the history by the replay slots; ring replay gathers the
     cursors at the replay slots, which equal the state slots for rings."""
-    from tensorrt_llm._torch.modules.fla.cache_manager import ReplayStateUpdateMetadata
+    from tensorrt_llm._torch.modules.fla.cache_manager import (
+        GDNVerifyMode,
+        ReplayStateUpdateMetadata,
+    )
     from tensorrt_llm._torch.modules.mamba import gdn_mixer
 
     layer = gdn_mixer.Qwen3NextGatedDeltaNet.__new__(gdn_mixer.Qwen3NextGatedDeltaNet)
@@ -898,6 +901,9 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
     prev_num_accepted_tokens = torch.tensor([0, 3, 9, 13, 5, 7], dtype=torch.int32)
     cache_buf_idx = torch.zeros(6, dtype=torch.int32)
     layer_cache = SimpleNamespace(
+        gdn_verify_mode=(
+            GDNVerifyMode.FLASHINFER_RING_REPLAY if ring_mode else GDNVerifyMode.CACHED_REPLAY
+        ),
         prev_num_accepted_tokens=prev_num_accepted_tokens,
         cache_buf_idx=cache_buf_idx,
         cache_base=torch.tensor([0, 1, 2, 30, 4, 5], dtype=torch.int32) if ring_mode else None,

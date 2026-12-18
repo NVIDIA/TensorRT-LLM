@@ -255,6 +255,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_p
     gdn_prefill_conv_post,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
@@ -1421,7 +1422,12 @@ class Qwen435bA3bFp8Core(DecoderModel):
         Per-row conv windows feed `update_mamba_states`; the recurrent state uses cached replay."""
         _pool.require(
             cm,
-            ("is_speculative", "mamba_layer_cache", "get_replay_state_update_metadata"),
+            (
+                "is_speculative",
+                "mamba_layer_cache",
+                "get_replay_state_update_metadata",
+                "gdn_verify_mode",
+            ),
             "binds the verify step's per-step state buffers and replay metadata",
         )
         assert cm.is_speculative(), (
@@ -1440,7 +1446,7 @@ class Qwen435bA3bFp8Core(DecoderModel):
                 "(TRTLLM_USE_GDN_REPLAY=0), which this ModelCore does not assemble; leave "
                 "TRTLLM_USE_GDN_REPLAY unset for the cached replay"
             )
-        assert not getattr(cm, "use_gdn_flashinfer_ring_replay", False), (
+        assert cm.gdn_verify_mode is not GDNVerifyMode.FLASHINFER_RING_REPLAY, (
             "the manager laid its replay history out for the FlashInfer ring kernel; this "
             "target runs the double-buffered Triton cached replay"
         )

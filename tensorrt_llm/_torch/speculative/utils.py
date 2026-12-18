@@ -467,6 +467,8 @@ def _build_spec_metadata(spec_config,
             spec_dec_mode=spec_config.spec_dec_mode,
             max_num_requests=max_num_requests,
             layers_to_capture=target_layer_ids,
+            project_captures=(spec_config.spec_dec_mode.is_dspark()
+                              and spec_config.context_kv_only),
             hidden_size=model_config.hidden_size,
             max_num_tokens=max_num_tokens,
             dtype=model_config.torch_dtype,
@@ -846,7 +848,7 @@ def get_spec_worker(spec_config,
                                     use_separate_draft_kv_cache)
         return DSparkWorker(spec_config, mapping, use_separate_draft_kv_cache)
     if spec_dec_mode.is_sa():
-        return SAWorker(spec_config, model_config)
+        return SAWorker(spec_config, model_config, mapping)
     if spec_dec_mode.is_draft_target_one_model():
         return DraftTargetOneModelWorker(spec_config, mapping,
                                          use_separate_draft_kv_cache)

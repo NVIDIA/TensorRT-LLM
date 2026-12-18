@@ -135,6 +135,36 @@ The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queue
 
 `response_format="path"` returns the generated file's server-side path (under `TRTLLM_MEDIA_STORAGE_PATH`) for co-located clients, enabled by default. Set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is the other direction, the server reading a file: it is read only when the server is started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>` and the file is a regular file inside that directory, the same policy `/v1/chat/completions` applies to local media URLs. See the [serve examples](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for the full `response_format` reference.
 
+MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; check that your runtime has one. The server encodes MP4s with the libx264 preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` (default `medium`) and constant rate factor 23. A video request can set either for its own MP4 with `x264_preset` and `x264_crf` (0 to 51). The server rejects a request that sets them for an output that is not an MP4 with HTTP 400. An AVI that ffmpeg encodes uses the preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` and CRF 23. Without ffmpeg, the server writes AVI as Motion JPEG. `VisualGenOutput.save` refuses an invalid `x264_preset` or `x264_crf` on a save that encodes a video (MP4 or AVI), and applies valid values only to the MP4 files that it writes. Image and tensor saves ignore them. An invalid `TRTLLM_VIDEO_ENCODING_X264_PRESET` stops `trtllm-serve` before the model loads. Slower presets can increase the encode time. Lower CRF values can increase the file size. On a server that clients can reach directly, limit these fields at your gateway.
+
+### VisualGen work records
+
+The server writes each work record at INFO level as a tag followed by a JSON object on one line.
+Each object includes the integer `schema_version`. Version 1 uses the fields below. Readers should ignore additional fields.
+The records omit prompts and model paths.
+The server writes non-finite numbers as the JSON strings `"Infinity"`, `"-Infinity"` and `"NaN"` to distinguish them from `null`.
+
+| Tag | When the server writes the record | Fields |
+| --- | --- | --- |
+| `visual_gen_args` | Once at startup, after the server resolves its settings and removes free-form text from the record | Every `VisualGenArgs` field except `model`, `revision` and `runtime_lora_config`, plus `runtime_lora_enabled` |
+| `visual_gen_engine` | On rank 0 when the pipeline is ready | `pipeline`, `world_size`, `ulysses_size`, `tp_size`, `cfg_size`, `dit_dtypes`, `attention_backend`, `quant_algo`, `quant_algos`, `quant_attention`, `sparse_attention`, `step_cache`, `lora`, `cpu_offload`, `torch_compile`, `cuda_graphs` |
+| `visual_gen_request` | After the server submits a `/v1/videos` or `/v1/videos/sync` request to the engine | `job_id`, `request_id` |
+| `visual_gen_denoise` | On rank 0 after a pipeline call, including failures, once per request in the batch. `StreamingVisualGen` requests write none | `request_id`, `seed`, `width`, `height`, `num_frames`, `fps`, `from_output`, `num_inference_steps`, `completed`, `total`, `loops` |
+
+Use `request_id` to match a job to its denoise record. A `request_id` is unique only within one VisualGen engine lifetime, so join records within one server's log, between two `visual_gen_args` startup records. This example links job `video_abc` to request 7.
+
+```text
+visual_gen_request: {"job_id": "video_abc", "request_id": 7, "schema_version": 1}
+```
+
+The attention fields of `visual_gen_engine` give the pipeline's attention settings. Some layers, such as cross-attention layers, can run on another backend or without sparse attention.
+When `from_output` is true, the dimensions, frame count and frame rate describe the output.
+If the output carries no frame rate, `fps` is the requested value, which the server also uses to save the video.
+Otherwise, the record uses the request values after the server applies defaults.
+`num_inference_steps` is the requested step count. `completed` and `total` count completed and scheduled steps across all denoise loops.
+`total` is `null` if a loop with an unknown step count stops early.
+If the server cannot write a `visual_gen_engine` or `visual_gen_denoise` record, it logs a warning and continues the load or the request.
+
 ### Reference Inputs
 
 Qwen-Image-Layered supports BF16 image-conditioned layer decomposition through

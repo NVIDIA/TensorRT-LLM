@@ -63,6 +63,7 @@ from ..models.modeling_utils import (DecoderModelForCausalLM,
                                      ModelLoaderMetricNames,
                                      get_registered_model_class, timing_metric)
 from ..modules.embedding import Embedding, LMHead
+from ..modules.linear import Linear
 from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
@@ -71,7 +72,7 @@ from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
                            resolve_auto_ssm_cache_dtype,
                            resolve_mamba_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
-from .runtime_hooks import RuntimeHooks
+from .runtime_hooks import class_runtime_hooks
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -376,12 +377,8 @@ def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
     if (not isinstance(spec_config, DSparkDecodingConfig)
             or spec_config.draft_is_embedded_in_target):
         return
-    # The routed target is a class here. Hooks a target declares as a property
-    # of its instances read as the property object, so only a RuntimeHooks the
-    # class itself holds counts.
-    hooks = getattr(model_config.modeling_v2_target, "runtime_hooks", None)
-    if (isinstance(hooks, RuntimeHooks)
-            and hooks.dflash_policy.standalone_dspark_owns_context):
+    hooks = class_runtime_hooks(model_config.modeling_v2_target)
+    if hooks.dflash_policy.standalone_dspark_owns_context:
         # Set before the model and the KV cache creator consult the shared predicate.
         spec_config._allow_separate_draft_kv_cache = False
 
@@ -1183,7 +1180,8 @@ def load_model_from_auto_load_format(
             checkpoint_loader)
 
     # load separate draft weights
-    if spec_config is not None and spec_config.needs_separate_draft_weights:
+    if (spec_config is not None and spec_config.needs_separate_draft_weights
+            and not getattr(model, "loads_draft_weights_internally", False)):
         draft_weight_mapper = checkpoint_loader.get_initialized_draft_weight_mapper(
             model, weight_mapper)
         draft_load_kwargs = model_hooks.draft_checkpoint_load_kwargs(model)
@@ -1815,6 +1813,18 @@ class ModelLoader:
                     qualification=post_transform_qualification,
                     source_identity=source_identity)
 
+            # Prepare after GMS publication/materialization: a reader may wait
+            # for its writer to finish post-load hooks before joining this TP
+            # collective. Bindings survive refits because they own workspaces,
+            # not weight pointers.
+            if not mpi_disabled():
+                for module in model.modules():
+                    if (isinstance(module, Linear)
+                            and module.use_fused_gemm_allreduce
+                            and not getattr(module, "_weights_removed", False)):
+                        module.prepare_fused_gemm_allreduce(
+                            module.weight.device)
+
             # TODO(GMS-MOE-LB): when the (MoE, GMS) combination is enabled,
             # `register_weight_slots_after_to_cuda` and `finalize_model`
             # must run INSIDE `mem_pool_scope` and BEFORE `finalize_write`
@@ -2075,6 +2085,18 @@ class ModelLoader:
             resolved_config.extra_attrs.update(config.extra_attrs)
         config = resolved_config
         AutoModelForCausalLM._validate_encoder_attention_backend(config)
+        prepare_model_config = getattr(modeling_v2_target,
+                                       "prepare_model_config", None)
+        if prepare_model_config is not None:
+            # The target can set local layout metadata before meta initialization
+            # copies the config. It must preserve the executor's communicator key.
+            topology = hash(self.mapping)
+            prepare_model_config(config, self.llm_args)
+            if config.mapping is not self.mapping or hash(
+                    self.mapping) != topology:
+                raise ValueError(
+                    "prepare_model_config must preserve the executor mapping and its topology"
+                )
 
         self.llm_args._validate_dflash_target(config)
         disable_unused_separate_draft_kv_cache(config)
