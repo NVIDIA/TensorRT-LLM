@@ -1666,6 +1666,7 @@ def _make_owned_sender() -> transfer_mod.Sender:
     sender._loaded_remote_agents_lock, sender._loaded_remote_agents = threading.Lock(), set()
     sender._deferred_remote_agents = {}
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._instance_rank = 0
     sender._num_threads = 1
     sender._pending_settlements = [{}]
@@ -5250,6 +5251,7 @@ def test_unchanged_failing_descriptor_rebuilds_the_agent_once(monkeypatch):
     sender._agent_failed = False
     sender._agent_generation = 0
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._remote_agent_descriptors = {}
     recoveries = []
 
@@ -5416,6 +5418,7 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     sender._agent_failed = False
     sender._agent_generation = 0
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._recover_agent = Mock()
     race = queue.Queue()
     receiver = object.__new__(Receiver)
@@ -5492,6 +5495,7 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
     receiver._registrar = Mock(self_rank_info=rank_info)
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
+    receiver._registration_endpoints = set()
     receiver._registrations = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0

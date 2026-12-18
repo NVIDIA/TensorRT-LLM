@@ -89,6 +89,14 @@ class TransferStatus(ABC):
     @abstractmethod
     def wait(self, timeout_ms: int | None = None) -> bool: ...
 
+    def is_unquiesced(self) -> bool:
+        """Whether the transfer ended without proof that its copy stopped.
+
+        Such a copy can still write into the destination memory, so no caller may release it.
+        Only a failed direct peer copy can be unquiesced.
+        """
+        return False
+
 
 class BaseTransferAgent(ABC):
     @abstractmethod

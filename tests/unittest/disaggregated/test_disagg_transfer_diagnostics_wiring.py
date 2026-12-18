@@ -1472,6 +1472,7 @@ def test_backend_wait_continues_when_submission_diagnostic_callback_fails(
     sender._ownership_poisoned = None
     sender._loaded_remote_agents_lock = threading.Lock()
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     task = Mock(lock=threading.Lock(), _native_inflight=0)
     task._enforce_physical_ownership = enforce_physical_ownership
     request = Mock()

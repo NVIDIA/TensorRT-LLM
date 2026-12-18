@@ -500,6 +500,7 @@ def test_blocked_backend_cannot_delay_fatal_deadline(blocked_call: str) -> None:
     sender._sessions_lock = threading.Lock()
     sender._loaded_remote_agents_lock = threading.Lock()
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = watchdog.lock
@@ -685,6 +686,7 @@ def _tx_session(watchdog: RetirementWatchdog, *, need_aux: bool = True) -> trans
     sender._sessions_lock = threading.Lock()
     sender._loaded_remote_agents_lock = threading.Lock()
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._sessions = {}
     sender._pre_cancelled_rids = {}
     sender._retired_rids = {}

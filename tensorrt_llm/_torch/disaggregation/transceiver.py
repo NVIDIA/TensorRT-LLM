@@ -592,6 +592,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None
                 ),
+                fail_stop_mpi_comm=self._retirement_mpi_comm,
             )
         )
         if enforce_physical_ownership:
@@ -2441,8 +2442,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 logger.warning(f"TxSession rid={session.disagg_request_id} failed")
                 failed.append(rid)
 
-        # CANCELLED/ERROR are logical terminal states; a fabric write may still
-        # be reading the request's pages. Include each rank's physical-writer
+        # CANCELLED/ERROR are logical terminal states; a transfer-agent write
+        # can still read the request's pages. Include each rank's physical-writer
         # state in the outcome exchange so retirement also requires consensus.
         locally_quiesced = [
             rid for rid in to_process if not self._send_sessions[rid].has_transferring_tasks()

@@ -212,6 +212,7 @@ def _sender_and_meta(
     sender._ownership_poison_lock = threading.Lock()
     sender._loaded_remote_agents_lock = threading.Lock()
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     return sender, meta
 
 

@@ -74,6 +74,7 @@ def _sender() -> transfer_mod.Sender:
     sender._ownership_poisoned, sender._ownership_poison_lock = None, threading.Lock()
     sender._loaded_remote_agents_lock = threading.Lock()
     sender._peer_transfer_counts = {}
+    sender._departed_peers = {}
     sender._instance_rank = 7
     sender._device_id = 0
     sender._num_threads = 1
