@@ -84,7 +84,7 @@ from .sampler_features import (
     scatter_new_tokens,
 )
 from .sampling_resolution import SamplingMode, SlotSamplingParams, request_row_params
-from .seed_manager import _SeedManager
+from .seed_manager import DEFAULT_SAMPLING_SEED, _SeedManager
 from .token_ban import OverlappedTokenBanHandler, SynchronousTokenBanHandler, TokenBanHandler
 from .top_p_decay import TopPDecayHandler
 from .watermark import WatermarkHandler
@@ -100,7 +100,7 @@ else:
 T = TypeVar("T")
 
 # Seed of every unseeded request, the same on every rank.
-_GLOBAL_SEED = 42
+_GLOBAL_SEED = DEFAULT_SAMPLING_SEED
 
 
 @dataclass(kw_only=True)

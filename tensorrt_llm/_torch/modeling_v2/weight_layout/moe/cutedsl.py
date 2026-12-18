@@ -17,9 +17,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from typing import Final
 
 import torch
+
+from tensorrt_llm._torch.moe.core.cutedsl.weights import NvFp4WeightView
 
 from .. import transform as wt
 from ..common import (
@@ -39,6 +42,9 @@ from .spec import (
     _LayoutParams,
     _transform,
 )
+
+CUTEDSL_GROUPED_GEMM_NVFP4_ID: Final = "trtllm.cutedsl.grouped_gemm.nvfp4"
+CUTEDSL_FUSED_FC12_NVFP4_ID: Final = "trtllm.cutedsl.fused_fc12.nvfp4"
 
 
 def _cutedsl_bf16(params: _LayoutParams) -> MoEWeightLayout:
@@ -81,6 +87,105 @@ def _cutedsl_nvfp4_core(params: _LayoutParams, *, plus: bool = False) -> MoEWeig
 
 def _cutedsl_nvfp4(params: _LayoutParams) -> MoEWeightLayout:
     return _cutedsl_nvfp4_core(params)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CuteDslNvfp4WeightLayout(MoEWeightLayout):
+    """Packing recipe and rank-local dimensions of NVFP4 expert weights and block scales."""
+
+    hidden_size: int
+    padded_inter_part: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {**super().to_dict(), "launch_shape": [self.hidden_size, self.padded_inter_part]}
+
+
+def build_cutedsl_nvfp4_weight_layout(
+    hidden_size: int, padded_inter_part: int, *, sm: int, impl_id: str
+) -> CuteDslNvfp4WeightLayout:
+    """Describe gated NVFP4 weights after the loader pads each local FC1 half."""
+    from .registry import build_moe_weight_layout
+
+    if impl_id not in (CUTEDSL_GROUPED_GEMM_NVFP4_ID, CUTEDSL_FUSED_FC12_NVFP4_ID):
+        raise ValueError(f"Unsupported CuTe DSL NVFP4 experts implementation {impl_id!r}")
+    if sm not in (100, 103, 107):
+        raise ValueError(f"Unsupported CuTe DSL NVFP4 architecture SM{sm}")
+    recipe = build_moe_weight_layout(
+        impl_id, hidden_size=hidden_size, inter_part=padded_inter_part, sm=sm
+    )
+    if hidden_size % recipe.alignments.fc2_n or padded_inter_part % recipe.alignments.fc2_k:
+        raise ValueError(
+            f"NVFP4 weight widths ({hidden_size}, {padded_inter_part}) are not aligned"
+        )
+    return CuteDslNvfp4WeightLayout(
+        **{f.name: getattr(recipe, f.name) for f in fields(MoEWeightLayout)},
+        hidden_size=hidden_size,
+        padded_inter_part=padded_inter_part,
+    )
+
+
+def assert_cutedsl_nvfp4_weights_match_layout(
+    weights: NvFp4WeightView, expected: CuteDslNvfp4WeightLayout
+) -> None:
+    """Check the producer recipe and tensor storage against the kernel's expected weight layout."""
+    if not isinstance(weights.layout, CuteDslNvfp4WeightLayout):
+        raise ValueError("NVFP4 experts require the producer's bound weight layout")
+    if weights.layout.fingerprint() != expected.fingerprint():
+        raise ValueError(
+            "NVFP4 expert layout fingerprint mismatch (producer vs kernel):\n"
+            f"{weights.layout.diff_summary(expected)}"
+        )
+    assert expected.fc1_scale is not None and expected.fc2_scale is not None
+    hidden, inter, experts = (
+        expected.hidden_size,
+        expected.padded_inter_part,
+        weights.expert_size_per_partition,
+    )
+    if experts <= 0:
+        raise ValueError("CuTe DSL NVFP4 requires at least one local expert")
+    device = weights.w3_w1_weight.device
+    for name, tensor, transform, shape, alignment in (
+        (
+            "FC1 weight",
+            weights.w3_w1_weight,
+            expected.fc1_weight,
+            (experts, 2 * inter, hidden // 2),
+            32,
+        ),
+        (
+            "FC1 block scales",
+            weights.fc1_weight_scale,
+            expected.fc1_scale,
+            (experts, 2 * inter, hidden // 16),
+            16,
+        ),
+        ("FC2 weight", weights.w2_weight, expected.fc2_weight, (experts, hidden, inter // 2), 32),
+        (
+            "FC2 block scales",
+            weights.fc2_weight_scale,
+            expected.fc2_scale,
+            (experts, hidden, inter // 16),
+            16,
+        ),
+    ):
+        packed = transform.apply(torch.empty(shape, dtype=transform.input_dtype, device="meta"))
+        if tensor.dtype != packed.dtype:
+            raise ValueError(f"{name} must have dtype {packed.dtype}")
+        if tensor.shape != packed.shape:
+            raise ValueError(f"{name} must have packed shape {tuple(packed.shape)}")
+        if tensor.stride() != packed.stride():
+            raise ValueError(
+                f"{name} must have packed stride {packed.stride()}, got {tensor.stride()}"
+            )
+        if tensor.data_ptr() % alignment:
+            raise ValueError(f"{name} needs {alignment}-byte alignment")
+        if tensor.device != device:
+            raise ValueError(f"{name} must be on {device}")
+    for name, alpha in (("FC1", weights.fc1_global_scale), ("FC2", weights.fc2_global_scale)):
+        if alpha.dtype != torch.float32 or alpha.shape != (experts,):
+            raise ValueError(f"{name} alpha must be float32 with shape ({experts},)")
+        if not alpha.is_contiguous() or alpha.device != device or alpha.data_ptr() % 4:
+            raise ValueError(f"{name} alpha must be contiguous and 4-byte aligned on {device}")
 
 
 def _cutedsl_nvfp4_plus(params: _LayoutParams) -> MoEWeightLayout:

@@ -14,8 +14,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp
 from ..moe import grouped_quantized_experts
 from ..ops.gemm.fp8 import fp8_projection
 from ..ops.gemm.nvfp4 import nvfp4_masked_gemm
+from ..ops.moe.nvfp4_fused_moe import nvfp4_fused_moe
 
-__all__ = ["Fp8Projection", "Nvfp4Projection", "grouped_quantized_experts"]
+__all__ = ["Fp8Projection", "Nvfp4Projection", "fused_nvfp4_experts", "grouped_quantized_experts"]
 
 
 @dataclass
@@ -57,3 +58,37 @@ class Nvfp4Projection:
             self.alpha[start:end],
         )
         return out[..., : self.out_features]
+
+
+def fused_nvfp4_experts(
+    x: torch.Tensor | None,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: Nvfp4Projection,
+    down: Nvfp4Projection,
+    ep_rank: int,
+    clamp: float,
+    *,
+    num_slots: int,
+    batch_invariant: bool = False,
+    x_fp4: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    return nvfp4_fused_moe(
+        x,
+        expert_ids,
+        scores,
+        up.weight,
+        up.block_scales,
+        up.inverse_input_scale[:1],
+        up.alpha,
+        down.weight,
+        down.block_scales,
+        down.inverse_input_scale[:1],
+        down.alpha,
+        down.out_features,
+        num_slots,
+        ep_rank,
+        clamp,
+        batch_invariant,
+        x_fp4=x_fp4,
+    )

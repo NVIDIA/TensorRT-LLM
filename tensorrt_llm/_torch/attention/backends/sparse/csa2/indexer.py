@@ -1108,22 +1108,34 @@ class CSA2Indexer(Indexer):
         next_n = metadata.csa2_indexer_next_n
         requests = q_data.shape[0] // next_n
         if getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads:
-            # Two 32-head queries per 64-head row: one pass over each request's pages.
-            rows = next_n * self.n_heads // 64
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                q_data.view(torch.uint8).view(requests, rows, 64, -1),
-                q_scale.view(requests, rows, 64),
+            # Three queries keep their native rows. Even query counts pack pairs.
+            heads = self.n_heads if next_n == 3 else 64
+            rows = next_n * self.n_heads // heads
+            from .sm103_support import is_sm103_device
+
+            inputs = [
+                q_data.view(torch.uint8).view(requests, rows, heads, -1),
+                q_scale.view(requests, rows, heads),
                 metadata.csa2_indexer_k_cache,
-                weights.view(requests * rows, 64),
+                weights.view(requests * rows, heads),
                 metadata.csa2_indexer_request_context,
                 metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
                 metadata.csa2_indexer_scheduler_metadata,
-                metadata.csa2_indexer_max_seq_len,
+            ]
+            width = metadata.csa2_indexer_max_seq_len
+            visible = metadata.csa2_indexer_visible_lengths if block_max is not None else None
+            if is_sm103_device(q_data.device):
+                from .fp4_mqa import Fp4PagedMqaLogitsRunner
+
+                if block_max is not None:
+                    inputs.extend((block_max, visible))
+                return Fp4PagedMqaLogitsRunner(inputs[0], width).run(inputs)
+            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                *inputs,
+                width,
                 row_heads=self.n_heads,
                 block_max32_out=block_max,
-                row_visible=(
-                    metadata.csa2_indexer_visible_lengths if block_max is not None else None
-                ),
+                row_visible=visible,
             )
         if (
             not emission_kwargs
@@ -1626,7 +1638,7 @@ class CSA2Indexer(Indexer):
         decode_start = ranges[num_contexts][0] if num_contexts < len(ranges) else count
         native = (
             decode_start < count
-            and 100 <= get_sm_version() < 110
+            and 100 <= metadata.indexer_sm < 110
             and 1 <= self.n_heads <= 64
             and self.head_dim == 128
         )
