@@ -46,7 +46,7 @@ from tensorrt_llm.serve.api.visual_gen.serving_base import (
     VisualGenBaseServing,
     VisualGenServingArgs,
 )
-from tensorrt_llm.serve.api.visual_gen.utils import VIDEO_STORE
+from tensorrt_llm.serve.api.visual_gen.utils import VIDEO_STORE, params_for_log
 
 if TYPE_CHECKING:
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
@@ -397,14 +397,20 @@ def _path_json_video_response(
     return JSONResponse(content={"id": video_id, "output_path": str(path)}, headers=headers)
 
 
-def _release_references(params: VisualGenParams) -> None:
-    """Drop the route's reference payloads once the engine holds its own copy.
+def _release_references(params: VisualGenParams, request: VideoGenerationRequest) -> None:
+    """Clear the reference fields of ``params`` and the ``extra_params`` of both arguments.
 
-    ``generate_async`` snapshots ``params`` before it returns, so a job that
-    runs for minutes does not also keep the route's copy of its media.
+    Called after engine submission; ``generate_async`` snapshots ``params`` before it returns.
+    Sets ``params.image_reference``, ``params.video_reference``, ``params.audio_reference``,
+    ``params.extra_params`` and ``request.extra_params`` to ``None``, so these references,
+    including media decoded into ``extra_params`` (for example per-camera videos), are not
+    held by the route while the job runs. Other request fields are left as they are. Nothing
+    after the engine submission reads ``extra_params``.
     """
     for field in _REFERENCE_FIELDS:
         setattr(params, field, None)
+    params.extra_params = None
+    request.extra_params = None
 
 
 def _log_engine_request(video_id: str, handle: "VisualGenResult") -> None:
@@ -452,14 +458,15 @@ class VideoServing(VisualGenBaseServing):
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
                 _check_request_x264(request, request_format, resolved_encoder_fmt)
                 logger.info(
-                    f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                    f"Generating video: {video_id} with params: {params_for_log(params)} "
+                    f"and prompt: {request.prompt}"
                 )
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
                 # surface as a 400 rather than a failed job.
                 handle = await self._generate(request.prompt, params)
                 _log_engine_request(video_id, handle)
-                _release_references(params)
+                _release_references(params, request)
                 output = await handle.aresult()
             except ValidationError as exc:
                 return render_visual_gen_validation_error(exc, self.create_error_response)
@@ -696,14 +703,15 @@ class VideoServing(VisualGenBaseServing):
             )
             _check_request_x264(request, request_format, _preflight_encoder_format(request_format))
             logger.info(
-                f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                f"Generating video: {video_id} with params: {params_for_log(params)} "
+                f"and prompt: {request.prompt}"
             )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
             handle = await self._generate(request.prompt, params)
             _log_engine_request(video_id, handle)
-            _release_references(params)
+            _release_references(params, request)
 
             # Persist the queued job before scheduling the background task so
             # that a fast-completing task can always look it up in VIDEO_STORE.

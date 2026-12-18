@@ -1308,7 +1308,8 @@ def launch_visual_gen_server(
         metadata_server_cfg: Unsupported for standalone VisualGen serving;
             passing a non-``None`` value raises ``ValueError``.
         media_load_workers: Size of the pool that reads uploads and
-            ``format='path'`` references.
+            ``format='path'`` references and decodes base64 media in
+            ``extra_params``.
     """
     from tensorrt_llm import _visual_gen_work_log as work_log
     from tensorrt_llm.media.encoding import _x264_preset
@@ -1582,7 +1583,8 @@ def _validate_parser_choice(value: str, choices: list[str],
                   help="Size of the dedicated thread pool that decodes media "
                   "payloads (image / video / audio) for multimodal "
                   "requests. A VisualGen server reads uploads and "
-                  "format='path' references on it.",
+                  "format='path' references and decodes base64 media in "
+                  "extra_params on it.",
                   status="prototype")
 @stability_option("--trust_remote_code",
                   is_flag=True,
