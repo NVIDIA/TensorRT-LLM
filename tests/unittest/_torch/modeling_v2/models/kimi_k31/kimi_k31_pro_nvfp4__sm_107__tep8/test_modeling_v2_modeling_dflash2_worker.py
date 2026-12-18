@@ -637,6 +637,14 @@ def test_both_accept_paths_call_the_force_hook(layout, monkeypatch):
     accept("greedy acceptance", rig.spec)
     accept("sampled block verification", sampled_metadata(rig))
 
+    # The engine mask also excludes placeholder rows from the reported mean.
+    rig.spec.real_draft_rows = torch.arange(BATCH, device=rig.logits.device) != 0
+    rig.draft_tokens[0] = (rig.logits[0].argmax() + 1) % _VOCAB
+    _, counts = rig.worker.sample_and_accept_draft_tokens(rig.logits, rig.attn, rig.spec)
+    assert counts.tolist() == [1] + [_K + 1] * (BATCH - 1)
+    forced_rows = 3 * BATCH - 1
+    assert f"rows={forced_rows} accepted={forced_rows * (_K + 1)} " in rig.worker.forced_line()
+
 
 @GPU
 @pytest.mark.parametrize("layout", ["dep16", "helix8", "tep8"])
