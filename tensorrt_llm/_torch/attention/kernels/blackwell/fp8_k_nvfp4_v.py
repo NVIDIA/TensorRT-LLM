@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Append FP8 keys and packed NVFP4 values to FlashInfer HND pages."""
+"""Append compact HND pages and read them with TRTLLM-Gen paged FMHA."""
 
 import torch
 import triton
@@ -81,13 +81,12 @@ def append_and_attend(
     positions: torch.Tensor,
     seq_lens: torch.Tensor,
     qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
     max_q_len: int,
     out: torch.Tensor,
     qk_scale: float,
 ) -> None:
-    """Use the same unit global scales as FlashInfer's FP8 cache path."""
-    from flashinfer import paged_fp8_k_nvfp4_v_fmha
-
+    """Use unit global scales and a shared table for the three page planes."""
     tokens, _, dim = q.shape
     key, value, scales = split_kv_pages(cache, dim)
     _, heads, page, _ = key.shape
@@ -99,7 +98,8 @@ def append_and_attend(
         or positions.numel() != tokens
         or not rows.is_contiguous()
         or not positions.is_contiguous()
-        or table.stride(-1) != 1
+        or not table.is_contiguous()
+        or not cache.is_contiguous()
         or out.dtype != torch.bfloat16
     ):
         raise ValueError("Invalid fp8_k_nvfp4_v input geometry or non-BF16 output")
@@ -123,16 +123,14 @@ def append_and_attend(
             PAGE=page,
             num_warps=1,
         )
-        paged_fp8_k_nvfp4_v_fmha(
-            q.to(torch.float8_e4m3fn),
-            key,
-            value,
-            scales,
+        torch.ops.trtllm.fmha_paged_fp8_k_nvfp4_v(
+            q.to(torch.float8_e4m3fn, memory_format=torch.contiguous_format),
+            cache[:, 0],
             table,
             seq_lens,
             qo_indptr,
-            max_q_len=max_q_len,
-            out=out,
-            qk_scale=qk_scale,
-            v_scale=1.0,
+            kv_indptr,
+            out,
+            max_q_len,
+            qk_scale,
         )

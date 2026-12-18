@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,7 +44,8 @@ namespace
 
 namespace tk = tensorrt_llm::kernels;
 
-// One E4M3-in / BF16-out runner per device; the runner holds the loaded cubins and the NVRTC kernel cache.
+// Keep separate cubin caches for each input format and device.
+template <bool Mixed = false>
 tk::TllmGenFmhaRunner& runnerFor(int device)
 {
     static std::mutex mutex;
@@ -55,7 +57,8 @@ tk::TllmGenFmhaRunner& runnerFor(int device)
         it = runners
                  .emplace(device,
                      std::make_unique<tk::TllmGenFmhaRunner>(
-                         tk::DATA_TYPE_E4M3, tk::DATA_TYPE_E4M3, tk::DATA_TYPE_E4M3, tk::DATA_TYPE_BF16))
+                         tk::DATA_TYPE_E4M3, tk::DATA_TYPE_E4M3, Mixed ? tk::DATA_TYPE_E2M1 : tk::DATA_TYPE_E4M3,
+                         tk::DATA_TYPE_BF16))
                  .first;
     }
     return *it->second;
@@ -74,6 +77,46 @@ tk::TllmGenFmhaRunnerParams makeParams(int64_t headDim, int64_t tokensPerPage, i
     p.mNumTokensPerPage = static_cast<int>(tokensPerPage);
     p.mHeadDimPerStageKv = static_cast<int>(headDimPerStageKv);
     return p;
+}
+
+void setPagedInputs(tk::TllmGenFmhaRunnerParams& p, torch::Tensor const& q, torch::Tensor const& kv_pool,
+    torch::Tensor const& block_tables, torch::Tensor const& seq_lens_kv, torch::Tensor const& cu_seqlens_q,
+    torch::Tensor const& cu_seqlens_kv, torch::Tensor& out, int64_t max_q_len, int64_t max_kv_len)
+{
+    int const device = q.get_device();
+    int64_t const batch = block_tables.size(0);
+    int64_t const numTokens = q.size(0);
+    int64_t const numHeadsQ = q.size(1);
+    int64_t const numHeadsKv = kv_pool.size(1);
+    p.mMultiCtasKvMode = false;
+    p.qPtr = q.data_ptr();
+    p.kvPtr = kv_pool.data_ptr();
+    p.kvPageIdxPtr = block_tables.data_ptr<int>();
+    p.seqLensKvPtr = seq_lens_kv.data_ptr<int>();
+    p.cumSeqLensQPtr = cu_seqlens_q.data_ptr<int>();
+    p.cumSeqLensKvPtr = cu_seqlens_kv.data_ptr<int>();
+    p.oPtr = out.data_ptr();
+    // No softmax stats: the kernels skip that store for a null pointer, as in the regular context dispatch.
+    p.softmaxStatsPtr = nullptr;
+    p.mNumHeadsQ = static_cast<int>(numHeadsQ);
+    p.mNumHeadsKv = static_cast<int>(numHeadsKv);
+    p.mNumHeadsQPerKv = static_cast<int>(numHeadsQ / numHeadsKv);
+    p.mBatchSize = static_cast<int>(batch);
+    p.mMaxSeqLenQ = static_cast<int>(max_q_len);
+    p.mMaxSeqLenKv = static_cast<int>(max_kv_len);
+    p.mMaxSeqLenCacheKv = static_cast<int>(max_kv_len);
+    p.mSumOfSeqLensQ = static_cast<int>(numTokens);
+    p.mSumOfSeqLensKv = static_cast<int>(std::min<int64_t>(batch * max_kv_len, INT_MAX));
+    p.mMaxNumPagesPerSeqKv = static_cast<int>(block_tables.size(-1));
+    p.mNumPagesInMemPool = static_cast<int>(std::min<int64_t>(kv_pool.size(0), INT_MAX));
+    p.mChunkedAttentionSize = INT_MAX;
+    p.mLeftSlidingWindow = -1;
+    p.mRightSlidingWindow = -1;
+    p.mScaleQ = 1.0f;
+    int smCount = 0;
+    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, device));
+    p.mMultiProcessorCount = smCount;
+    p.stream = at::cuda::getCurrentCUDAStream(device);
 }
 
 } // namespace
@@ -123,46 +166,11 @@ bool fmha_paged_context_fp8(torch::Tensor const& q, torch::Tensor const& kv_pool
     }
 
     c10::cuda::CUDAGuard const deviceGuard(q.device());
-    int const device = q.get_device();
-    int64_t const numTokens = q.size(0);
-    int64_t const numHeadsQ = q.size(1);
-    int64_t const numHeadsKv = kv_pool.size(1);
-    int64_t const headDim = q.size(2);
-
-    tk::TllmGenFmhaRunnerParams p = makeParams(headDim, kv_pool.size(2), head_dim_per_stage_kv);
-    p.mMultiCtasKvMode = false;
-    p.qPtr = q.data_ptr();
-    p.kvPtr = kv_pool.data_ptr();
-    p.kvPageIdxPtr = block_tables.data_ptr<int>();
-    p.seqLensKvPtr = seq_lens_kv.data_ptr<int>();
-    p.cumSeqLensQPtr = cu_seqlens_q.data_ptr<int>();
-    p.cumSeqLensKvPtr = cu_seqlens_kv.data_ptr<int>();
-    p.oPtr = out.data_ptr();
-    // No softmax stats: the kernels skip that store for a null pointer, as in the regular context dispatch.
-    p.softmaxStatsPtr = nullptr;
-    // The kernels read both scales from device memory.
+    auto p = makeParams(q.size(2), kv_pool.size(2), head_dim_per_stage_kv);
+    setPagedInputs(p, q, kv_pool, block_tables, seq_lens_kv, cu_seqlens_q, cu_seqlens_kv, out, max_q_len, max_kv_len);
     p.scaleSoftmaxLog2Ptr = scale_bmm1.data_ptr<float>() + tk::kIdxScaleSoftmaxLog2Ptr;
     p.outputScalePtr = scale_out.data_ptr<float>();
-    p.mNumHeadsQ = static_cast<int>(numHeadsQ);
-    p.mNumHeadsKv = static_cast<int>(numHeadsKv);
-    p.mNumHeadsQPerKv = static_cast<int>(numHeadsQ / numHeadsKv);
-    p.mBatchSize = static_cast<int>(batch);
-    p.mMaxSeqLenQ = static_cast<int>(max_q_len);
-    p.mMaxSeqLenKv = static_cast<int>(max_kv_len);
-    p.mMaxSeqLenCacheKv = static_cast<int>(max_kv_len);
-    p.mSumOfSeqLensQ = static_cast<int>(numTokens);
-    p.mSumOfSeqLensKv = static_cast<int>(std::min<int64_t>(batch * max_kv_len, INT_MAX));
-    p.mMaxNumPagesPerSeqKv = static_cast<int>(block_tables.size(2));
-    p.mNumPagesInMemPool = static_cast<int>(std::min<int64_t>(kv_pool.size(0), INT_MAX));
-    p.mChunkedAttentionSize = INT_MAX;
-    p.mLeftSlidingWindow = -1;
-    p.mRightSlidingWindow = -1;
-    p.mScaleQ = 1.0f;
-    int smCount = 0;
-    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, device));
-    p.mMultiProcessorCount = smCount;
-    p.stream = at::cuda::getCurrentCUDAStream(device);
-    tk::TllmGenFmhaRunner& runner = runnerFor(device);
+    tk::TllmGenFmhaRunner& runner = runnerFor(q.get_device());
     if (!allow_nvrtc && runner.usesNvrtc(p))
     {
         return false;
@@ -171,12 +179,64 @@ bool fmha_paged_context_fp8(torch::Tensor const& q, torch::Tensor const& kv_pool
     return true;
 }
 
+// Each logical block owns three HND planes [K | packed V | interleaved V scales].
+// A single page id addresses all three. Decode and context use the shipped P32 cubins.
+void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages, torch::Tensor const& table,
+    torch::Tensor const& lens, torch::Tensor const& cuQ, torch::Tensor const& cuKv, torch::Tensor& out,
+    int64_t maxQLen, double qkScale)
+{
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.scalar_type() == c10::ScalarType::Float8_e4m3fn
+            && q.is_contiguous() && q.numel() > 0 && q.size(0) <= INT_MAX,
+        "Expected contiguous CUDA E4M3 Q [tokens, heads, dim]");
+    auto const d = q.size(2);
+    TORCH_CHECK(pages.dim() == 4 && (d == 128 || d == 256) && pages.size(2) == 32 && pages.size(3) == 25 * d / 16
+            && pages.scalar_type() == q.scalar_type() && pages.is_contiguous() && pages.size(0) > 0
+            && pages.size(0) <= INT_MAX && pages.size(1) > 0 && q.size(1) % pages.size(1) == 0,
+        "Expected compact mixed KV pages [pages, KV heads, 32, 25 * dim / 16], dim 128 or 256");
+    TORCH_CHECK(out.scalar_type() == c10::ScalarType::BFloat16 && out.is_contiguous() && out.numel() == q.numel(),
+        "Expected contiguous BF16 output matching Q");
+    TORCH_CHECK(table.dim() == 2 && table.scalar_type() == c10::ScalarType::Int && table.is_contiguous()
+            && table.size(0) > 0 && table.size(0) <= q.size(0) && table.size(1) <= INT_MAX / 32,
+        "Expected a contiguous shared int32 page table [batch, max_pages]");
+    auto const maxKvLen = table.size(1) * 32;
+    TORCH_CHECK(maxQLen > 0 && maxQLen <= maxKvLen && std::isfinite(qkScale) && qkScale > 0,
+        "Invalid mixed KV maximum query length or scale");
+    for (auto const* t : {&lens, &cuQ, &cuKv})
+    {
+        TORCH_CHECK(t->scalar_type() == c10::ScalarType::Int && t->dim() == 1 && t->is_contiguous()
+                && t->numel() == table.size(0) + (t != &lens),
+            "Expected int32 lengths [batch] and cumulative lengths [batch + 1]");
+    }
+    for (auto const* t : std::initializer_list<at::Tensor const*>{&pages, &table, &lens, &cuQ, &cuKv, &out})
+    {
+        TORCH_CHECK(t->device() == q.device(), "Mixed KV tensors must be on the device of Q");
+    }
+    c10::cuda::CUDAGuard const deviceGuard(q.device());
+    auto p = makeParams(d, 32, 0);
+    setPagedInputs(p, q, pages, table, lens, cuQ, cuKv, out, maxQLen, maxKvLen);
+    auto const kBytes = pages.size(1) * 32 * d;
+    auto const* v = static_cast<uint8_t const*>(pages.data_ptr()) + kBytes;
+    p.vPtr = v;
+    p.kvSfPtr = v + kBytes / 2;
+    p.mScaleQ = static_cast<float>(1.0 / (qkScale * std::sqrt(static_cast<double>(d))));
+    if (maxQLen == 1 && q.size(0) == table.size(0))
+    {
+        p.mKernelType = tk::FmhaKernelType::Generation;
+        p.mMaskType = tk::TrtllmGenAttentionMaskType::Dense;
+    }
+    auto& runner = runnerFor<true>(q.get_device());
+    TORCH_CHECK(!runner.usesNvrtc(p), "No precompiled TRTLLM-Gen FP8-K/NVFP4-V P32 kernel for this shape");
+    runner.run(p);
+}
+
 } // namespace torch_ext
 
 TRTLLM_NAMESPACE_END
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
+    m.def("fmha_paged_fp8_k_nvfp4_v(Tensor q, Tensor pages, Tensor table, Tensor lens, Tensor cu_q, "
+          "Tensor cu_kv, Tensor(a!) out, int max_q_len, float qk_scale) -> ()");
     m.def(
         "fmha_paged_context_fp8(Tensor q, Tensor kv_pool, Tensor block_tables, Tensor seq_lens_kv, "
         "Tensor cu_seqlens_q, Tensor cu_seqlens_kv, Tensor(a!) out, Tensor scale_bmm1, Tensor scale_out, "
@@ -185,5 +245,6 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
+    m.impl("fmha_paged_fp8_k_nvfp4_v", &tensorrt_llm::torch_ext::fmha_paged_fp8_k_nvfp4_v);
     m.impl("fmha_paged_context_fp8", &tensorrt_llm::torch_ext::fmha_paged_context_fp8);
 }

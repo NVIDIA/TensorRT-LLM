@@ -1437,13 +1437,14 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._fp8_k_nvfp4_v_tables: Optional[Dict[Optional[int],
                                                   torch.Tensor]] = None
         if getattr(self.kv_cache_manager, "is_fp8_k_nvfp4_v", False) is True:
-            if not hasattr(flashinfer, "paged_fp8_k_nvfp4_v_fmha"):
+            if not hasattr(torch.ops.trtllm, "fmha_paged_fp8_k_nvfp4_v"):
                 raise RuntimeError(
-                    "fp8_k_nvfp4_v requires a FlashInfer build with "
-                    "paged_fp8_k_nvfp4_v_fmha.")
+                    "fp8_k_nvfp4_v requires a TensorRT-LLM build with "
+                    "the native mixed paged FMHA operator.")
             if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
                 raise ValueError("fp8_k_nvfp4_v requires SM100 or SM103.")
             self._fp8_k_nvfp4_v_tables = {}
+            self._mixed_cu_kv_lens = torch.zeros_like(self._qo_indptr)
         self._max_q_len = 0
 
         # VSWA (Variable Sliding Window Attention): models with per-layer
@@ -2151,6 +2152,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                     self._logical_kv_lens[:self.num_seqs].copy_(
                         position_kv_lens)
                 self._max_q_len = int(self.seq_lens_kv.numpy().max())
+                torch.cumsum(self._logical_kv_lens[:self.num_seqs],
+                             dim=0,
+                             dtype=torch.int32,
+                             out=self._mixed_cu_kv_lens[1:self.num_seqs + 1])
                 self._write_xqa_block_tables(self._fp8_k_nvfp4_v_tables,
                                              self.max_num_requests,
                                              self.paged_kv_indptr[:-1],
@@ -3037,7 +3042,9 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 table[:metadata.num_seqs], metadata.batch_indices,
                 metadata.positions,
                 metadata._logical_kv_lens[:metadata.num_seqs],
-                metadata.qo_indptr[:metadata.num_seqs + 1], metadata._max_q_len,
+                metadata.qo_indptr[:metadata.num_seqs + 1],
+                metadata._mixed_cu_kv_lens[:metadata.num_seqs + 1],
+                metadata._max_q_len,
                 output.view_as(q), _softmax_scale(self.head_dim,
                                                   self.q_scaling))
             return

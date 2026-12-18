@@ -335,8 +335,9 @@ public:
         {
             return true;
         }
+        // Mixed FP8 K / NVFP4 V also ships SwapsMmaAb generation cubins.
         return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
-            && options.mDtypeKv != tg::Dtype::E2m1;
+            && options.mDtypeKv != tg::Dtype::E2m1 && !fmha::isFp8KNvFp4V(options);
     }
 
     // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
@@ -1337,6 +1338,11 @@ private:
 
         // Get qkv pointers.
         auto [qPtr, kPtr, vPtr] = getDevicePtrs(params, tg::dtypeGetNumBits(options.mDtypeK));
+        if (options.mUsesSharedPagedKvIdx && fmha::isFp8KNvFp4V(options))
+        {
+            TLLM_CHECK_WITH_INFO(params.vPtr && params.kvSfPtr, "Mixed paged KV requires packed V and its scales");
+            vPtr = params.vPtr;
+        }
         // Fill InputBuffers
         fmhaData.mInputBuffers.qBasePtr = qPtr;
         fmhaData.mInputBuffers.kBasePtr = kPtr;
@@ -1462,6 +1468,8 @@ private:
         options.mDtypeKv = dataTypeToDtype(mDtypeK);
         options.mDtypeK = dataTypeToDtype(mDtypeK);
         options.mDtypeV = dataTypeToDtype(mDtypeV);
+        // The compact page owns all three planes, so K and V use one [batch, pages] table.
+        options.mUsesSharedPagedKvIdx = isPagedKv(params.mQkvLayout) && fmha::isFp8KNvFp4V(options);
         options.mDtypeOut = dataTypeToDtype(mDtypeOut);
         options.mNumEltsPerSageAttnBlkQ = mNumEltsPerSageAttnBlkQ;
         options.mNumEltsPerSageAttnBlkK = mNumEltsPerSageAttnBlkK;

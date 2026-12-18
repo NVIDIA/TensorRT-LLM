@@ -3257,7 +3257,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache_type != CacheTypeCpp.SELF
                 or dtype != DataType.FP8
                 or head_dim not in (128, 256)
-                or tokens_per_block != 64
+                or tokens_per_block != 32
                 or layer_specs is not None
                 or spec_config is not None
                 or is_disagg
@@ -3267,7 +3267,7 @@ class KVCacheManagerV2(BaseResourceManager):
             ):
                 raise ValueError(
                     "fp8_k_nvfp4_v requires local self-attention, head size 128 or 256, "
-                    "64-token blocks and no draft or custom layer layout."
+                    "32-token blocks and no draft or custom layer layout."
                 )
             # V2 allocates equal-width planes. Use one opaque plane so that K, V
             # and the V scales share one page ID without rounding V up to K's size.
