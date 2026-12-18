@@ -84,16 +84,8 @@ def _trim_wrapping_newlines(value: str) -> str:
     return value
 
 
-def _extract_types_from_schema(schema: Any) -> list[str]:
-    """Return every JSON Schema type a parameter accepts.
-
-    Reads ``type`` (a string or a list), infers types from ``enum`` values and
-    recurses into ``anyOf``/``oneOf``/``allOf``. A schema that names no type
-    accepts ``["string"]``.
-    """
-    if not isinstance(schema, dict):
-        return ["string"]
-
+def _own_schema_types(schema: dict) -> set[str]:
+    """Return the types ``schema`` names in its own ``type`` and ``enum``."""
     types = set()
     type_value = schema.get("type")
     if isinstance(type_value, str):
@@ -118,14 +110,62 @@ def _extract_types_from_schema(schema: Any) -> list[str]:
                 types.add("array")
             elif isinstance(value, dict):
                 types.add("object")
+    return types
 
-    for keyword in ("anyOf", "oneOf", "allOf"):
-        choices = schema.get(keyword)
-        if isinstance(choices, list):
-            for choice in choices:
-                types.update(_extract_types_from_schema(choice))
 
-    return list(types) if types else ["string"]
+def _local_ref_target(ref: str, root: dict) -> dict | None:
+    """Return the schema a local ``$ref`` such as ``#/$defs/Day`` names, if any."""
+    target: Any = root
+    for part in ref[1:].split("/")[1:]:
+        part = part.replace("~1", "/").replace("~0", "~")
+        target = target.get(part) if isinstance(target, dict) else None
+    return target if isinstance(target, dict) else None
+
+
+def _extract_types_from_schema(schema: Any, root: dict | None = None) -> list[str]:
+    """Return every JSON Schema type a parameter accepts.
+
+    Reads ``type`` (a string or a list), infers types from ``enum`` values and
+    recurses into ``anyOf``/``oneOf``/``allOf``. A schema that names no type
+    accepts ``["string"]``.
+
+    With ``root``, a local ``$ref`` is read as the schema it names in ``root``,
+    and sibling keywords next to the ``$ref`` win over the referenced ones. A
+    ref that is not local, does not resolve, or loops back is read as written.
+    Each subschema is read once per call, so branches that share a ref do not
+    repeat the work and the cost stays linear in the size of the schema.
+    """
+    types_by_id: dict[int, tuple[Any, frozenset[str]]] = {}
+
+    def visit(node: Any, refs_in_progress: frozenset[str]) -> frozenset[str]:
+        if not isinstance(node, dict):
+            return frozenset(["string"])
+        cached = types_by_id.get(id(node))
+        if cached is not None:
+            return cached[1]
+        ref = node.get("$ref") if root is not None else None
+        target = (
+            _local_ref_target(ref, root)
+            if isinstance(ref, str) and ref.startswith("#") and ref not in refs_in_progress
+            else None
+        )
+        if target is not None:
+            siblings = {key: value for key, value in node.items() if key != "$ref"}
+            resolved = {**target, **siblings} if siblings else target
+            types = visit(resolved, refs_in_progress | {ref})
+        else:
+            found = _own_schema_types(node)
+            for keyword in ("anyOf", "oneOf", "allOf"):
+                choices = node.get(keyword)
+                if isinstance(choices, list):
+                    for choice in choices:
+                        found.update(visit(choice, refs_in_progress))
+            types = frozenset(found) if found else frozenset(["string"])
+        # Keep ``node`` alive so its id is not reused within this call.
+        types_by_id[id(node)] = (node, types)
+        return types
+
+    return list(visit(schema, frozenset()))
 
 
 def _is_json_finite(value: Any) -> bool:
@@ -210,6 +250,10 @@ class Qwen3CoderToolParser(BaseToolParser):
         </tool_call>
     """
 
+    # A named tool_choice is forced by build_forced_structural_tag_format, so
+    # the model writes the call in XML and the serving layer extracts it.
+    extracts_forced_tool_calls = True
+
     def __init__(self):
         super().__init__()
         self.tool_call_start_token: str = "<tool_call>"
@@ -221,6 +265,8 @@ class Qwen3CoderToolParser(BaseToolParser):
             re.DOTALL,
         )
         self._buf: str = ""
+        # Parameter types per function name, with the schema they were read from.
+        self._arguments_config_cache: dict[str, tuple[Any, dict[str, list[str] | None]]] = {}
 
         # Streaming state variables
         self._current_function_name: str = ""
@@ -231,21 +277,24 @@ class Qwen3CoderToolParser(BaseToolParser):
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
 
-    def build_required_structural_tag(
-        self, tools: list[Tool], *, thinking: bool
-    ) -> structural_tag.StructuralTag:
-        """Build a mandatory grammar for Qwen-Coder XML tool calls.
-
-        The serving layer must validate model eligibility before calling this;
-        selecting this parser alone does not enable required tool choice.
-        ``thinking`` must be resolved from the rendered prompt and indicates
-        whether generation starts inside an already-open ``<think>`` block.
-        """
+    @staticmethod
+    def _check_tool_names(tools: list[Tool]) -> None:
+        """Raise ValueError unless the tools have unique names safe to put in a tag."""
         names = [tool.function.name for tool in tools]
         if not names or len(set(names)) != len(names):
             raise ValueError("Required tool calls need nonempty tools with unique names.")
         if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", name) for name in names):
             raise ValueError("Tool names must contain only letters, digits, '_', '-', or '.'.")
+
+    def _schema_calls(self, tools: list[Tool]) -> structural_tag.TriggeredTagsFormat:
+        """Build XGrammar's Qwen3-Coder call format, one tag per tool.
+
+        Each tag runs from ``<tool_call>`` and the ``<function=...>`` header to
+        ``</tool_call>`` and holds the XML parameters to the tool's schema.
+        Raises ValueError when a name or a parameter schema cannot be expressed
+        in the XML grammar.
+        """
+        self._check_tool_names(tools)
         tool_dicts = [tool.model_dump(exclude_none=True) for tool in tools]
         for tool in tool_dicts:
             schema = tool["function"].get("parameters") or {"type": "object"}
@@ -299,9 +348,138 @@ class Qwen3CoderToolParser(BaseToolParser):
                         else line
                         for line in parameters.splitlines()
                     )
+                    # XGrammar allows any whitespace around a parameter value,
+                    # but extraction trims only the one newline the chat
+                    # template writes on each side. Allow just that newline,
+                    # so a value the grammar accepts is the value extracted.
+                    parameters = parameters.replace('">" [ \\n\\r\\t]*', '">" ("\\n")?').replace(
+                        '[ \\n\\r\\t]* "</parameter>"', '("\\n")? "</parameter>"'
+                    )
                     tag.content = structural_tag.GrammarFormat(grammar=parameters)
                 tag.end = "</function>\n</tool_call>"
-            calls = template.format
+        except (RuntimeError, jsonschema.ValidationError) as exc:
+            raise ValueError("Invalid or unsupported required-tool parameter schema.") from exc
+        return template.format
+
+    def _free_call_tag(self, name: str) -> structural_tag.TagFormat:
+        """A call tag for ``name`` whose parameters are left free-form."""
+        return structural_tag.TagFormat(
+            begin=f"{self.tool_call_start_token}\n{self.tool_call_prefix}{name}>\n",
+            content=structural_tag.AnyTextFormat(),
+            end="</function>\n" + self.tool_call_end_token,
+        )
+
+    def _call_tag(self, tool: Tool, *, constrain: bool) -> structural_tag.TagFormat:
+        """A call tag for ``tool``, schema-constrained when ``constrain`` is set.
+
+        A schema the XML grammar cannot express leaves that tool's parameters
+        free-form, with a warning, instead of failing the request.
+        """
+        if constrain:
+            try:
+                return self._schema_call_tag(tool)
+            except ValueError as exc:
+                logger.warning(
+                    f"Tool '{tool.function.name}': {exc} Its parameters are not "
+                    "constrained by a grammar."
+                )
+        return self._free_call_tag(tool.function.name)
+
+    def _schema_call_tag(self, tool: Tool) -> structural_tag.TagFormat:
+        """``tool``'s schema-constrained call tag; ValueError if there is none."""
+        # XGrammar leaves a ``strict: false`` tool's parameters free, but the
+        # caller has chosen to constrain them, so drop the flag.
+        function = tool.function.model_copy(update={"strict": None})
+        return self._schema_calls([tool.model_copy(update={"function": function})]).tags[0]
+
+    def grammar_closes_parameters(self, tools: list[Tool]) -> bool:
+        """Whether a constrained call tag holds every tool to its schema.
+
+        Only that grammar closes every parameter. A schema the XML grammar
+        cannot express falls back to free-form parameters, where the model may
+        leave the last one open, so extraction must not treat those calls as
+        grammar-constrained.
+        """
+        try:
+            for tool in tools:
+                self._schema_call_tag(tool)
+        except ValueError:
+            return False
+        return True
+
+    def build_strict_structural_tag_format(self, tools: list[Tool]) -> dict[str, Any] | None:
+        """Constrain ``strict`` tools' XML parameters to their schemas.
+
+        Calls trigger on ``<tool_call>`` only, so text and reasoning before or
+        between calls stay free. A strict tool with parameters gets the same
+        schema grammar as ``tool_choice="required"``; other tools keep
+        free-form parameters but must be declared tools.
+        """
+        if not tools:
+            return None
+        try:
+            self._check_tool_names(tools)
+        except ValueError as exc:
+            logger.warning(f"{exc} Strict tools are not enforced for this request.")
+            return None
+        tags = [
+            self._call_tag(tool, constrain=bool(tool.function.strict and tool.function.parameters))
+            for tool in tools
+        ]
+        calls = structural_tag.TriggeredTagsFormat(
+            triggers=[self.tool_call_start_token],
+            tags=tags,
+            at_least_one=False,
+            stop_after_first=False,
+        )
+        return calls.model_dump(by_alias=True, exclude_none=True)
+
+    def build_forced_structural_tag_format(
+        self, tools: list[Tool], forced_tool_name: str
+    ) -> dict[str, Any] | None:
+        """Force exactly one call to ``forced_tool_name``, in XML form.
+
+        Any text before ``<tool_call>`` stays free, so a reasoning block the
+        prompt opened can close first; the one call must follow, and only
+        whitespace after it. Its parameters follow the tool's schema whenever
+        the XML grammar can express it, even for a ``strict: false`` tool, as
+        a named ``tool_choice`` constrains them on the JSON path too.
+        """
+        forced_tool = next((t for t in tools or [] if t.function.name == forced_tool_name), None)
+        if forced_tool is None:
+            available = sorted(t.function.name for t in tools or [] if t.function.name)
+            raise ValueError(
+                f"tool_choice requested function '{forced_tool_name}' which is "
+                f"not present in `tools`. Available functions: {available}."
+            )
+        self._check_tool_names([forced_tool])
+        call = structural_tag.TriggeredTagsFormat(
+            triggers=[self.tool_call_start_token],
+            tags=[self._call_tag(forced_tool, constrain=True)],
+            at_least_one=True,
+            stop_after_first=True,
+        )
+        fmt = structural_tag.SequenceFormat(
+            elements=[
+                structural_tag.AnyTextFormat(excludes=[self.tool_call_start_token]),
+                call,
+                structural_tag.RegexFormat(pattern=r"[ \t\r\n]*"),
+            ]
+        )
+        return fmt.model_dump(by_alias=True, exclude_none=True)
+
+    def build_required_structural_tag(
+        self, tools: list[Tool], *, thinking: bool
+    ) -> structural_tag.StructuralTag:
+        """Build a mandatory grammar for Qwen-Coder XML tool calls.
+
+        The serving layer must validate model eligibility before calling this;
+        selecting this parser alone does not enable required tool choice.
+        ``thinking`` must be resolved from the rendered prompt and indicates
+        whether generation starts inside an already-open ``<think>`` block.
+        """
+        calls = self._schema_calls(tools)
+        try:
             calls.at_least_one = True
             calls.triggers = [self.tool_call_start_token]
             elements = [structural_tag.RegexFormat(pattern=r"[ \t\r\n]*"), calls]
@@ -315,7 +493,9 @@ class Qwen3CoderToolParser(BaseToolParser):
                         end="</think>",
                     ),
                 )
-            template.format = structural_tag.SequenceFormat(elements=elements)
+            template = structural_tag.StructuralTag(
+                format=structural_tag.SequenceFormat(elements=elements)
+            )
             xgrammar.Grammar.from_structural_tag(template)
         except (RuntimeError, jsonschema.ValidationError) as exc:
             raise ValueError("Invalid or unsupported required-tool parameter schema.") from exc
@@ -668,7 +848,7 @@ class Qwen3CoderToolParser(BaseToolParser):
         """
         if self.grammar_constrained:
             return {
-                match.group(1).strip(): _trim_wrapping_newlines(match.group(2))
+                match.group(1): _trim_wrapping_newlines(match.group(2))
                 for match in _CLOSED_PARAMETER.finditer(body)
             }
         values = {}
@@ -704,7 +884,11 @@ class Qwen3CoderToolParser(BaseToolParser):
         raise NotImplementedError
 
     def _get_arguments_config(self, func_name: str, tools: list[Tool] | None) -> dict:
-        """Return the property schemas of a tool's parameters, or {} if it declares none."""
+        """Return the types each of a tool's parameters accepts, or {} if it declares none.
+
+        A parameter whose schema is not an object maps to None. Streaming asks
+        again on every increment, so the result is kept per tool schema.
+        """
         if tools is None:
             return {}
         for config in tools:
@@ -715,7 +899,19 @@ class Qwen3CoderToolParser(BaseToolParser):
             if config.type == "function" and config.function.name == func_name:
                 params = getattr(config.function, "parameters", None)
                 properties = params.get("properties") if isinstance(params, dict) else None
-                return properties if isinstance(properties, dict) else {}
+                if not isinstance(properties, dict):
+                    return {}
+                cached = self._arguments_config_cache.get(func_name)
+                if cached is not None and cached[0] is params:
+                    return cached[1]
+                arguments_config = {
+                    name: _extract_types_from_schema(schema, params)
+                    if isinstance(schema, dict)
+                    else None
+                    for name, schema in properties.items()
+                }
+                self._arguments_config_cache[func_name] = (params, arguments_config)
+                return arguments_config
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
         return {}
 
@@ -727,15 +923,15 @@ class Qwen3CoderToolParser(BaseToolParser):
         A parameter without a schema keeps its raw text, as does every
         parameter of a tool that declares no properties.
         """
-        schema = param_config.get(param_name)
-        if not isinstance(schema, dict):
+        types = param_config.get(param_name)
+        if types is None:
             if param_config:
                 logger.warning(
                     f"Parsed parameter '{param_name}' is not defined in the tool "
                     f"parameters for tool '{func_name}', directly returning the string value."
                 )
             return param_value
-        return _coerce_to_schema_type(param_value, _extract_types_from_schema(schema))
+        return _coerce_to_schema_type(param_value, types)
 
 
 class Qwen4ToolParser(Qwen3CoderToolParser):
