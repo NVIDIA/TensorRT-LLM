@@ -91,29 +91,6 @@ def _load_config_path_to_lookup_entry() -> dict[str, dict]:
 
 _CONFIG_PATH_TO_ENTRY = _load_config_path_to_lookup_entry()
 
-# A recipe qualified as one exact deployment pins settings that equal today's defaults, so that
-# a changed default cannot silently change the configuration that was qualified.
-_BEAM_PINNED_DEFAULTS = (
-    "pipeline_parallel_size",
-    "enable_attention_dp",
-    "attn_backend",
-    "max_num_tokens",
-    "kv_cache_config.enable_block_reuse",
-    "kv_cache_config.use_kv_cache_manager_v2",
-)
-_PINNED_DEFAULT_LEAVES = {
-    "examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml": (
-        "kv_cache_config.dtype",
-        "kv_cache_config.tokens_per_block",
-        "max_num_tokens",
-    ),
-    "examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml": _BEAM_PINNED_DEFAULTS,
-    "examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml": (
-        *_BEAM_PINNED_DEFAULTS,
-        "disable_overlap_scheduler",
-    ),
-}
-
 
 def _get_default_values_for_config(config_path: Path) -> dict:
     """Get the default values for a config path.
@@ -175,7 +152,7 @@ def _assert_kv_cache_block_reuse_policy(config_dict: dict) -> None:
 @pytest.mark.parametrize("config_path", ALL_CONFIGS, ids=get_config_id)
 def test_database_yaml_config_validates_against_llm_args(config_path: Path):
     config_dict = load_yaml_dict(config_path)
-    validate_torch_llm_args_config(config_dict, config_path)
+    validate_torch_llm_args_config(config_dict)
 
 
 @pytest.mark.part0
@@ -204,8 +181,9 @@ def _discriminator_tags_in_use(config_dict: dict) -> list[str]:
 def test_database_yaml_config_does_not_set_default_leaves(config_path: Path):
     config_dict = load_yaml_dict(config_path)
     default_cfg = _get_default_values_for_config(config_path)
-    pinned = _PINNED_DEFAULT_LEAVES.get(config_path.relative_to(REPO_ROOT).as_posix(), ())
-    assert_no_default_valued_leaves(config_dict, default_cfg, allowlist=[*_discriminator_tags_in_use(config_dict), *pinned])
+    assert_no_default_valued_leaves(
+        config_dict, default_cfg, allowlist=_discriminator_tags_in_use(config_dict)
+    )
 
 
 @pytest.mark.part0
