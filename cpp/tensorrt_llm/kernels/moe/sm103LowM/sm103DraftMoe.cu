@@ -15,6 +15,7 @@
  */
 
 #include "sm103DraftMoe.h"
+#include "sm103LowMMoePtx.cuh"
 #include "tensorrt_llm/common/envUtils.h"
 #include <algorithm>
 #include <cuda.h>
@@ -32,9 +33,11 @@ constexpr int kTileM = 128;
 constexpr int kTileK = 128;
 constexpr int kThreads = 256;
 constexpr int kNumAcc = 2;
-constexpr int kHDim = 5120;
-constexpr int kIPad = 640;
-constexpr int kIValid = 576;
+namespace detail = sm103LowMMoe::detail;
+constexpr int kCtasPerSm = 2;
+constexpr int kStages = 5;
+constexpr int kPdlKt = 24;
+static_assert(kMaxRows * kTopK <= kExperts);
 constexpr int kValidM1Tiles = (2 * kIValid) / kTileM;
 constexpr int kM1Tiles = (2 * kIPad) / kTileM;
 constexpr int kM2Tiles = kHDim / kTileM;
@@ -46,21 +49,17 @@ constexpr int kW2SfTileBytes = kK2Tiles * 512;
 constexpr int kHSfBytes = kHDim / 32;
 constexpr int kISfGroups = kIPad / 128;
 
-constexpr float kLog2e = 1.4426950216293334961f;
-constexpr float kRcp448 = 1.0f / 448.0f;
-constexpr float kNegFltMax = -3.40282346638528859812e38f;
+constexpr float kLog2e = 1.4426950216293334961F;
+constexpr float kRcp448 = 1.0F / 448.0F;
+constexpr float kNegFltMax = -3.40282346638528859812e38F;
 
-__device__ __forceinline__ uint32_t smemAddr(void const* p)
-{
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-}
-
+#if defined(__CUDA_ARCH__)
 template <bool UsePdl>
 __device__ __forceinline__ void pdlWait()
 {
     if constexpr (UsePdl)
     {
-        asm volatile("griddepcontrol.wait;" ::: "memory");
+        detail::pdlWait();
     }
 }
 
@@ -69,138 +68,15 @@ __device__ __forceinline__ void pdlLaunchDependents()
 {
     if constexpr (UsePdl)
     {
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+        detail::pdlLaunchDependents();
     }
-}
-
-__device__ __forceinline__ bool electOne()
-{
-    uint32_t pred;
-    asm volatile("{\n\t.reg .pred p;\n\telect.sync _|p, 0xffffffff;\n\tselp.u32 %0, 1, 0, p;\n\t}" : "=r"(pred));
-    return pred != 0u;
-}
-
-__device__ __forceinline__ void prefetchTmap(CUtensorMap const* tmap)
-{
-    asm volatile("prefetch.tensormap [%0];" ::"l"(tmap));
-}
-
-__device__ __forceinline__ void mbarInit(uint64_t* bar, uint32_t count)
-{
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smemAddr(bar)), "r"(count) : "memory");
-}
-
-__device__ __forceinline__ void mbarInitFence()
-{
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-}
-
-__device__ __forceinline__ void mbarArrive(uint64_t* bar)
-{
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smemAddr(bar)) : "memory");
-}
-
-__device__ __forceinline__ void mbarArriveExpectTx(uint64_t* bar, uint32_t txBytes)
-{
-    asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;" ::"r"(smemAddr(bar)), "r"(txBytes)
-                 : "memory");
-}
-
-__device__ __forceinline__ void mbarWait(uint64_t* bar, uint32_t phase)
-{
-    uint32_t addr = smemAddr(bar);
-    asm volatile(
-        "{\n\t.reg .pred P1;\n\tLAB_WAIT_%=:\n\t"
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 P1, [%0], %1, 10000000;\n\t"
-        "@!P1 bra LAB_WAIT_%=;\n\t}" ::"r"(addr),
-        "r"(phase)
-        : "memory");
-}
-
-__device__ __forceinline__ uint64_t evictFirstPolicy()
-{
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-}
-
-__device__ __forceinline__ void tmaLoad2d(
-    uint32_t dstSmem, CUtensorMap const* tmap, uint64_t* mbar, int32_t xElem, int32_t yRow, uint64_t policy)
-{
-    asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
-        "[%0], [%1, {%3, %4}], [%2], %5;" ::"r"(dstSmem),
-        "l"(tmap), "r"(smemAddr(mbar)), "r"(xElem), "r"(yRow), "l"(policy)
-        : "memory");
-}
-
-__device__ __forceinline__ void bulkLoad1d(
-    uint32_t dstSmem, void const* srcGmem, uint32_t nbytes, uint64_t* mbar, uint64_t policy)
-{
-    asm volatile(
-        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-        "[%0], [%1], %2, [%3], %4;" ::"r"(dstSmem),
-        "l"(srcGmem), "r"(nbytes), "r"(smemAddr(mbar)), "l"(policy)
-        : "memory");
-}
-
-__device__ __forceinline__ void cpAsync16(uint32_t dstSmem, void const* srcGmem)
-{
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(dstSmem), "l"(srcGmem) : "memory");
-}
-
-__device__ __forceinline__ void cpAsync4(uint32_t dstSmem, void const* srcGmem)
-{
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(dstSmem), "l"(srcGmem) : "memory");
-}
-
-__device__ __forceinline__ void cpAsyncArriveNoinc(uint64_t* mbar)
-{
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smemAddr(mbar)) : "memory");
-}
-
-__device__ __forceinline__ uint64_t makeDescSw128(uint32_t saddr)
-{
-    uint64_t const lo = static_cast<uint64_t>((saddr >> 4) & 0x7FFFu) | (1ull << 16);
-    uint64_t const hi = static_cast<uint64_t>(1024u >> 4) | (1ull << 14) | (2ull << 29);
-    return lo | (hi << 32);
-}
-
-__device__ __forceinline__ uint64_t makeDescSf(uint32_t saddr)
-{
-    uint64_t const lo = static_cast<uint64_t>((saddr >> 4) & 0x7FFFu) | (1ull << 16);
-    uint64_t const hi = static_cast<uint64_t>(128u >> 4) | (1ull << 14);
-    return lo | (hi << 32);
 }
 
 constexpr __host__ __device__ uint32_t makeIdescMxE2m1E4m3(uint32_t m, uint32_t n, uint32_t aSfId, uint32_t bSfId)
 {
 
-    return (5u << 7) | (0u << 10) | (((n >> 3) & 0x3Fu) << 17) | (1u << 23) | (((m >> 4) & 0x1Fu) << 24)
-        | ((aSfId & 3u) << 29) | ((bSfId & 3u) << 4);
-}
-
-__device__ __forceinline__ void tcgen05Alloc(uint32_t* smemTmemBase, uint32_t cols)
-{
-    asm volatile(
-        "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(smemAddr(smemTmemBase)), "r"(cols)
-        : "memory");
-}
-
-__device__ __forceinline__ void tcgen05Relinquish()
-{
-    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
-}
-
-__device__ __forceinline__ void tcgen05Dealloc(uint32_t tmemBase, uint32_t cols)
-{
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tmemBase), "r"(cols) : "memory");
-}
-
-__device__ __forceinline__ void tcgen05CpSf(uint32_t tmemCol, uint32_t smemSfAddr)
-{
-    asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" ::"r"(tmemCol), "l"(makeDescSf(smemSfAddr))
-                 : "memory");
+    return (5U << 7) | (0U << 10) | (((n >> 3) & 0x3FU) << 17) | (1U << 23) | (((m >> 4) & 0x1FU) << 24)
+        | ((aSfId & 3U) << 29) | ((bSfId & 3U) << 4);
 }
 
 __device__ __forceinline__ void tcgen05MmaMxf8f6f4(uint32_t dTmem, uint64_t aDesc, uint64_t bDesc, uint32_t idesc,
@@ -213,71 +89,53 @@ __device__ __forceinline__ void tcgen05MmaMxf8f6f4(uint32_t dTmem, uint64_t aDes
         : "memory");
 }
 
-__device__ __forceinline__ void tcgen05Commit(uint64_t* mbar)
-{
-    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(smemAddr(mbar)) : "memory");
-}
-
 // A cross-warp accumulator handoff orders both MMA-to-load and load-to-MMA reuse.
 __device__ __forceinline__ void waitAccumulator(uint64_t* bar, uint32_t phase)
 {
-    mbarWait(bar, phase);
+    detail::mbarWait(bar, phase);
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 }
 
 // cp.async.ca stages activations and scales through the generic proxy.
 __device__ __forceinline__ void waitActivations(uint64_t* bar, uint32_t phase)
 {
-    mbarWait(bar, phase);
+    detail::mbarWait(bar, phase);
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-}
-
-__device__ __forceinline__ void tcgen05LdX8(uint32_t taddr, float v[8])
-{
-    uint32_t r[8];
-    asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7])
-                 : "r"(taddr));
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-    {
-        v[i] = __uint_as_float(r[i]);
-    }
 }
 
 __device__ __forceinline__ void releaseAccumulator(uint64_t* empty)
 {
-    asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+    detail::tcgen05WaitLd();
     asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
-    mbarArrive(empty);
+    detail::mbarArrive(empty);
 }
 
 template <int TileN>
 __device__ __forceinline__ void issueMmaMxK128(
     uint32_t tmemAcc, uint32_t saAddr, uint32_t sbAddr, uint32_t tsfaBase, uint32_t tsfbBase, bool firstK)
 {
-    uint64_t const da0 = makeDescSw128(saAddr);
-    uint64_t const db0 = makeDescSw128(sbAddr);
+    uint64_t const da0 = detail::makeDescSw128(saAddr);
+    uint64_t const db0 = detail::makeDescSw128(sbAddr);
     constexpr uint32_t id0 = makeIdescMxE2m1E4m3(kTileM, TileN, 0, 0);
     constexpr uint32_t id1 = makeIdescMxE2m1E4m3(kTileM, TileN, 1, 1);
     constexpr uint32_t id2 = makeIdescMxE2m1E4m3(kTileM, TileN, 2, 2);
     constexpr uint32_t id3 = makeIdescMxE2m1E4m3(kTileM, TileN, 3, 3);
-    tcgen05MmaMxf8f6f4(tmemAcc, da0, db0, id0, tsfaBase, tsfbBase, firstK ? 0u : 1u);
-    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 2, db0 + 2, id1, tsfaBase, tsfbBase, 1u);
-    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 4, db0 + 4, id2, tsfaBase, tsfbBase, 1u);
-    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 6, db0 + 6, id3, tsfaBase, tsfbBase, 1u);
+    tcgen05MmaMxf8f6f4(tmemAcc, da0, db0, id0, tsfaBase, tsfbBase, firstK ? 0U : 1U);
+    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 2, db0 + 2, id1, tsfaBase, tsfbBase, 1U);
+    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 4, db0 + 4, id2, tsfaBase, tsfbBase, 1U);
+    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 6, db0 + 6, id3, tsfaBase, tsfbBase, 1U);
 }
 
 template <int TileN>
 __device__ __forceinline__ void issueMmaMxK64(
     uint32_t tmemAcc, uint32_t saAddr, uint32_t sbAddr, uint32_t tsfaBase, uint32_t tsfbBase, bool firstK)
 {
-    uint64_t const da0 = makeDescSw128(saAddr);
-    uint64_t const db0 = makeDescSw128(sbAddr);
+    uint64_t const da0 = detail::makeDescSw128(saAddr);
+    uint64_t const db0 = detail::makeDescSw128(sbAddr);
     constexpr uint32_t id0 = makeIdescMxE2m1E4m3(kTileM, TileN, 0, 0);
     constexpr uint32_t id1 = makeIdescMxE2m1E4m3(kTileM, TileN, 1, 1);
-    tcgen05MmaMxf8f6f4(tmemAcc, da0, db0, id0, tsfaBase, tsfbBase, firstK ? 0u : 1u);
-    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 2, db0 + 2, id1, tsfaBase, tsfbBase, 1u);
+    tcgen05MmaMxf8f6f4(tmemAcc, da0, db0, id0, tsfaBase, tsfbBase, firstK ? 0U : 1U);
+    tcgen05MmaMxf8f6f4(tmemAcc, da0 + 2, db0 + 2, id1, tsfaBase, tsfbBase, 1U);
 }
 
 __device__ __forceinline__ uint32_t packBf16x2Tail(float lo, float hi)
@@ -292,15 +150,10 @@ __device__ __forceinline__ uint32_t packBf16x2Tail(float lo, float hi)
     return out;
 }
 
-__device__ __forceinline__ void stGlobalV2B32(void* ptr, uint32_t w0, uint32_t w1)
-{
-    asm volatile("st.global.v2.b32 [%0], {%1, %2};" ::"l"(ptr), "r"(w0), "r"(w1) : "memory");
-}
-
 __device__ __forceinline__ float reduxMaxAbsF32(float x)
 {
     float r;
-    asm volatile("redux.sync.max.abs.f32 %0, %1, 0xffffffff;" : "=f"(r) : "f"(x));
+    asm volatile("redux.sync.max.abs.f32 %0, %1, 0xfffffffF;" : "=f"(r) : "f"(x));
     return r;
 }
 
@@ -308,13 +161,6 @@ __device__ __forceinline__ float ex2Approx(float x)
 {
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-__device__ __forceinline__ float rcpApprox(float x)
-{
-    float y;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
 
@@ -332,15 +178,6 @@ __device__ __forceinline__ float mulRnF32(float a, float b)
     return c;
 }
 
-__device__ __forceinline__ uint32_t f32ToE4m3Byte(float x)
-{
-    uint32_t out;
-    asm("{\n\t.reg .b16 t;\n\tcvt.rn.satfinite.e4m3x2.f32 t, 0f00000000, %1;\n\tcvt.u32.u16 %0, t;\n\t}"
-        : "=r"(out)
-        : "f"(x));
-    return out & 0xFFu;
-}
-
 __device__ __forceinline__ uint8_t amaxToUe8m0(float amax)
 {
 
@@ -349,18 +186,18 @@ __device__ __forceinline__ uint8_t amaxToUe8m0(float amax)
     asm("{\n\t.reg .b16 t;\n\tcvt.rp.satfinite.ue8m0x2.f32 t, 0f00000000, %1;\n\tcvt.u32.u16 %0, t;\n\t}"
         : "=r"(out)
         : "f"(s));
-    return static_cast<uint8_t>(out & 0xFFu);
+    return static_cast<uint8_t>(out & 0xFFU);
 }
 
 __device__ __forceinline__ float ue8m0InvF32(uint8_t e)
 {
     // Byte zero encodes 2^-127. Its reciprocal is the normal FP32 value 2^127.
-    if (e == 255u)
+    if (e == 255U)
     {
-        return 0.0f;
+        return 0.0F;
     }
 
-    uint32_t const invExp = static_cast<uint32_t>(254u - static_cast<uint32_t>(e));
+    uint32_t const invExp = static_cast<uint32_t>(254U - static_cast<uint32_t>(e));
     return __uint_as_float(invExp << 23);
 }
 
@@ -398,7 +235,9 @@ __device__ __forceinline__ float selectRacc(float const r[8], int j)
     return v;
 }
 
-// Warp 0 stages packed weights and scales via TMA. Warp 1 stages activations after the PDL wait.
+#endif // defined(__CUDA_ARCH__)
+
+// All warps wait for routing metadata. Warp 0 stages weights and scales via TMA, warp 1 stages activations.
 // Warp 2 issues the MMA operations. Warps 4 through 7 drain the two FP32 accumulators to BF16.
 // The last K step consumes only 64 of the 128 padded columns.
 template <int TileN, int Stages>
@@ -418,16 +257,17 @@ struct alignas(1024) DraftFc2MxSmem
 };
 
 template <int TileN, int Stages, int MinBlocks, bool UsePdl>
-__global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_constant__ CUtensorMap tmapW2,
+__global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(CUtensorMap const __grid_constant__ tmapW2,
     uint8_t const* __restrict__ w2SfPtr, uint8_t const* __restrict__ actPtr, uint8_t const* __restrict__ actSfPtr,
     int32_t const* __restrict__ ctaBatch, int32_t const* __restrict__ ctaLimit, int32_t const* __restrict__ numCtasPtr,
     int32_t maxCtas, int local, __nv_bfloat16* __restrict__ outBf16)
 {
+#if defined(__CUDA_ARCH__)
     static_assert(TileN == 8);
     static_assert(Stages >= 3 && Stages <= 5);
-    constexpr uint32_t kTmemCols = 32u;
+    constexpr uint32_t kTmemCols = 32U;
     constexpr uint32_t kSfaCol0 = kNumAcc * TileN;
-    constexpr uint32_t kSfbCol0 = kSfaCol0 + 8u;
+    constexpr uint32_t kSfbCol0 = kSfaCol0 + 8U;
 
     int const tid = threadIdx.x;
     int const warp = tid >> 5;
@@ -458,24 +298,24 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
 
     if (warp == 0)
     {
-        prefetchTmap(&tmapW2);
-        if (electOne())
+        detail::prefetchTmap(&tmapW2);
+        if (detail::electOne())
         {
 #pragma unroll
             for (int s = 0; s < Stages; ++s)
             {
-                mbarInit(&sm.aFull[s], 1u);
-                mbarInit(&sm.bFull[s], 32u);
-                mbarInit(&sm.abEmpty[s], 1u);
+                detail::mbarInit(&sm.aFull[s], 1U);
+                detail::mbarInit(&sm.bFull[s], 32U);
+                detail::mbarInit(&sm.abEmpty[s], 1U);
             }
 #pragma unroll
             for (int a = 0; a < kNumAcc; ++a)
             {
-                mbarInit(&sm.accFull[a], 1u);
-                mbarInit(&sm.accEmpty[a], 128u);
+                detail::mbarInit(&sm.accFull[a], 1U);
+                detail::mbarInit(&sm.accEmpty[a], 128U);
             }
-            mbarInit(&sm.tmemBar, 32u + 128u);
-            mbarInitFence();
+            detail::mbarInit(&sm.tmemBar, 32U + 128U);
+            detail::mbarInitFence();
         }
     }
 
@@ -484,14 +324,14 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
         constexpr int kSfbWords = (Stages * 512) / 4;
         for (int i = tid; i < kSfbWords; i += kThreads)
         {
-            sfbU32[i] = 0u;
+            sfbU32[i] = 0U;
         }
     }
     __syncthreads();
 
     if (warp == 0)
     {
-        uint64_t const wp = evictFirstPolicy();
+        uint64_t const wp = detail::evictFirstPolicy();
         int step = 0;
         for (int t = bidx; t < numTiles; t += gdx)
         {
@@ -507,15 +347,16 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
                 int const idx = step % Stages;
                 if (step >= Stages)
                 {
-                    uint32_t const ph = ((step / Stages) - 1) & 1u;
-                    mbarWait(&sm.abEmpty[idx], ph);
+                    uint32_t const ph = ((step / Stages) - 1) & 1U;
+                    detail::mbarWait(&sm.abEmpty[idx], ph);
                 }
-                if (electOne())
+                if (detail::electOne())
                 {
-                    mbarArriveExpectTx(&sm.aFull[idx], 8192u + 512u);
+                    detail::mbarArriveExpectTx(&sm.aFull[idx], 8192U + 512U);
 
-                    tmaLoad2d(smemAddr(sm.sA[idx]), &tmapW2, &sm.aFull[idx], kt * 128, yRow, wp);
-                    bulkLoad1d(smemAddr(sm.sSFA[idx]), sfBase + kt * 512, 512u, &sm.aFull[idx], wp);
+                    detail::tmaLoad2d<true>(detail::smemAddr(sm.sA[idx]), &tmapW2, &sm.aFull[idx], kt * 128, yRow, wp);
+                    detail::bulkLoad1d<true>(
+                        detail::smemAddr(sm.sSFA[idx]), sfBase + kt * 512, 512U, &sm.aFull[idx], wp);
                 }
                 ++step;
             }
@@ -539,8 +380,8 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
                 int const idx = step % Stages;
                 if (step >= Stages)
                 {
-                    uint32_t const ph = ((step / Stages) - 1) & 1u;
-                    mbarWait(&sm.abEmpty[idx], ph);
+                    uint32_t const ph = ((step / Stages) - 1) & 1U;
+                    detail::mbarWait(&sm.abEmpty[idx], ph);
                 }
 
                 // FC2 consumes only two K32 groups in the last K128 tile.
@@ -551,30 +392,31 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
                 int const c1 = c0 + 1;
                 uint32_t const sw0 = static_cast<uint32_t>((c0 ^ row) << 4);
                 uint32_t const sw1 = static_cast<uint32_t>((c1 ^ row) << 4);
-                uint32_t const sbSt = smemAddr(sm.sB[idx]) + static_cast<uint32_t>(row * 128);
+                uint32_t const sbSt = detail::smemAddr(sm.sB[idx]) + static_cast<uint32_t>(row * 128);
                 if (row < rows)
                 {
                     uint8_t const* hRow = actPtr + static_cast<int64_t>(r0 + row) * kIPad + kt * 128;
                     if (!isTail || c0 < 4)
                     {
-                        cpAsync16(sbSt + sw0, hRow + c0 * 16);
-                        cpAsync16(sbSt + sw1, hRow + c1 * 16);
+                        detail::cpAsync16(sbSt + sw0, hRow + c0 * 16);
+                        detail::cpAsync16(sbSt + sw1, hRow + c1 * 16);
                     }
                     if (pair == 0)
                     {
-                        cpAsync4(smemAddr(sm.sSFB[idx]) + static_cast<uint32_t>(row * 16), sfbY + kt * 32 + row * 4);
+                        detail::cpAsync4(
+                            detail::smemAddr(sm.sSFB[idx]) + static_cast<uint32_t>(row * 16), sfbY + kt * 32 + row * 4);
                     }
                 }
-                cpAsyncArriveNoinc(&sm.bFull[idx]);
+                detail::cpAsyncArriveNoinc(&sm.bFull[idx]);
                 ++step;
             }
         }
     }
     else if (warp == 2)
     {
-        tcgen05Alloc(&sm.tmemBase, kTmemCols);
-        mbarArrive(&sm.tmemBar);
-        tcgen05Relinquish();
+        detail::tcgen05Alloc(&sm.tmemBase, kTmemCols);
+        detail::mbarArrive(&sm.tmemBar);
+        detail::tcgen05Relinquish();
         uint32_t const tmemBase = sm.tmemBase;
 
         int abStep = 0;
@@ -585,7 +427,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
             uint32_t const tmemAcc = tmemBase + static_cast<uint32_t>(aidx * TileN);
             if (accStep >= kNumAcc)
             {
-                uint32_t const aph = ((accStep >> 1) - 1) & 1u;
+                uint32_t const aph = ((accStep >> 1) - 1) & 1U;
                 waitAccumulator(&sm.accEmpty[aidx], aph);
             }
 
@@ -593,51 +435,51 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
             for (int kt = 0; kt < kK2ValidTiles; ++kt)
             {
                 int const sidx = abStep % Stages;
-                uint32_t const sph = (abStep / Stages) & 1u;
+                uint32_t const sph = (abStep / Stages) & 1U;
                 uint32_t const sfPar = static_cast<uint32_t>(abStep & 1);
-                uint32_t const tsfaBase = tmemBase + kSfaCol0 + sfPar * 4u;
-                uint32_t const tsfbBase = tmemBase + kSfbCol0 + sfPar * 4u;
+                uint32_t const tsfaBase = tmemBase + kSfaCol0 + sfPar * 4U;
+                uint32_t const tsfbBase = tmemBase + kSfbCol0 + sfPar * 4U;
 
-                mbarWait(&sm.aFull[sidx], sph);
-                if (electOne())
+                detail::mbarWait(&sm.aFull[sidx], sph);
+                if (detail::electOne())
                 {
-                    tcgen05CpSf(tsfaBase, smemAddr(sm.sSFA[sidx]));
+                    detail::tcgen05CpSf(tsfaBase, detail::smemAddr(sm.sSFA[sidx]));
                 }
                 waitActivations(&sm.bFull[sidx], sph);
-                if (electOne())
+                if (detail::electOne())
                 {
-                    tcgen05CpSf(tsfbBase, smemAddr(sm.sSFB[sidx]));
+                    detail::tcgen05CpSf(tsfbBase, detail::smemAddr(sm.sSFB[sidx]));
                     if (kt < 4)
                     {
-                        issueMmaMxK128<TileN>(
-                            tmemAcc, smemAddr(sm.sA[sidx]), smemAddr(sm.sB[sidx]), tsfaBase, tsfbBase, kt == 0);
+                        issueMmaMxK128<TileN>(tmemAcc, detail::smemAddr(sm.sA[sidx]), detail::smemAddr(sm.sB[sidx]),
+                            tsfaBase, tsfbBase, kt == 0);
                     }
                     else
                     {
-                        issueMmaMxK64<TileN>(
-                            tmemAcc, smemAddr(sm.sA[sidx]), smemAddr(sm.sB[sidx]), tsfaBase, tsfbBase, false);
+                        issueMmaMxK64<TileN>(tmemAcc, detail::smemAddr(sm.sA[sidx]), detail::smemAddr(sm.sB[sidx]),
+                            tsfaBase, tsfbBase, false);
                     }
-                    tcgen05Commit(&sm.abEmpty[sidx]);
+                    detail::tcgen05Commit(&sm.abEmpty[sidx]);
                 }
                 ++abStep;
             }
-            if (electOne())
+            if (detail::electOne())
             {
-                tcgen05Commit(&sm.accFull[aidx]);
+                detail::tcgen05Commit(&sm.accFull[aidx]);
             }
             ++accStep;
         }
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
         }
-        tcgen05Dealloc(tmemBase, kTmemCols);
+        detail::tcgen05Dealloc(tmemBase, kTmemCols);
     }
     else if (warp >= 4)
     {
@@ -647,8 +489,8 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
         int const hcol = (row0 & ~31) + ((q & 7) << 2) + (q >> 3);
         bool const lead4 = (q < 8);
 
-        mbarArrive(&sm.tmemBar);
-        mbarWait(&sm.tmemBar, 0u);
+        detail::mbarArrive(&sm.tmemBar);
+        detail::mbarWait(&sm.tmemBar, 0U);
         uint32_t const tmemBase = sm.tmemBase;
         uint32_t const tmemRowOff = static_cast<uint32_t>(wq * 32) << 16;
 
@@ -661,28 +503,29 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc2(const __grid_con
             int const rows = (t == bidx) ? rows0 : (min(max(ctaLimit[y], 0) - r0, TileN));
 
             int const aidx = accStep & 1;
-            uint32_t const aph = (accStep >> 1) & 1u;
+            uint32_t const aph = (accStep >> 1) & 1U;
             waitAccumulator(&sm.accFull[aidx], aph);
 
             int const col = mt * kTileM + hcol;
             float rAcc[8];
-            tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
+            detail::tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
             releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
 #pragma unroll 1
             for (int j = 0; j < rows; ++j)
             {
                 float const v0 = selectRacc(rAcc, j);
-                float const v1 = __shfl_down_sync(0xFFFFFFFFu, v0, 8);
+                float const v1 = __shfl_down_sync(0xFFFFFFFFU, v0, 8);
                 uint32_t const p0 = packBf16x2Tail(v0, v1);
-                uint32_t const p1 = __shfl_down_sync(0xFFFFFFFFu, p0, 16);
+                uint32_t const p1 = __shfl_down_sync(0xFFFFFFFFU, p0, 16);
                 if (lead4)
                 {
-                    stGlobalV2B32(outBf16 + static_cast<int64_t>(r0 + j) * kHDim + col, p0, p1);
+                    detail::stGlobalV2B32(outBf16 + static_cast<int64_t>(r0 + j) * kHDim + col, p0, p1);
                 }
             }
         }
     }
+#endif // defined(__CUDA_ARCH__)
 }
 
 // FC1 streams 128 interleaved gate and up channels per tile. The epilogue applies clamped
@@ -703,17 +546,18 @@ struct alignas(1024) DraftFc1MxSmem
 };
 
 template <int TileN, int Stages, int MinBlocks, bool UsePdl>
-__global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_constant__ CUtensorMap tmapW1,
+__global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap const __grid_constant__ tmapW1,
     uint8_t const* __restrict__ w1SfPtr, uint8_t const* __restrict__ xFp8, uint8_t const* __restrict__ xSf,
     int32_t const* __restrict__ p2t, int32_t const* __restrict__ ctaBatch, int32_t const* __restrict__ ctaLimit,
     int32_t const* __restrict__ numCtasPtr, int32_t maxCtas, int local, int tokens, float const* __restrict__ clampLim,
-    uint8_t* __restrict__ hOut, uint8_t* __restrict__ hsfOut, int32_t pdlKt)
+    uint8_t* __restrict__ hOut, uint8_t* __restrict__ hsfOut)
 {
+#if defined(__CUDA_ARCH__)
     static_assert(TileN == 8);
     static_assert(Stages >= 3 && Stages <= 5);
-    constexpr uint32_t kTmemCols = 32u;
+    constexpr uint32_t kTmemCols = 32U;
     constexpr uint32_t kSfaCol0 = kNumAcc * TileN;
-    constexpr uint32_t kSfbCol0 = kSfaCol0 + 8u;
+    constexpr uint32_t kSfbCol0 = kSfaCol0 + 8U;
 
     extern __shared__ __align__(1024) uint8_t smemRaw[];
     auto& sm = *reinterpret_cast<DraftFc1MxSmem<TileN, Stages>*>(smemRaw);
@@ -728,23 +572,23 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
 
     if (warp == 0)
     {
-        prefetchTmap(&tmapW1);
-        if (electOne())
+        detail::prefetchTmap(&tmapW1);
+        if (detail::electOne())
         {
 #pragma unroll
             for (int s = 0; s < Stages; ++s)
             {
-                mbarInit(&sm.abFull[s], 1u + 32u);
-                mbarInit(&sm.abEmpty[s], 1u);
+                detail::mbarInit(&sm.abFull[s], 1U + 32U);
+                detail::mbarInit(&sm.abEmpty[s], 1U);
             }
 #pragma unroll
             for (int a = 0; a < kNumAcc; ++a)
             {
-                mbarInit(&sm.accFull[a], 1u);
-                mbarInit(&sm.accEmpty[a], 128u);
+                detail::mbarInit(&sm.accFull[a], 1U);
+                detail::mbarInit(&sm.accEmpty[a], 128U);
             }
-            mbarInit(&sm.tmemBar, 32u + 128u);
-            mbarInitFence();
+            detail::mbarInit(&sm.tmemBar, 32U + 128U);
+            detail::mbarInitFence();
         }
     }
     {
@@ -752,20 +596,20 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
         constexpr int kSfbWords = (Stages * 512) / 4;
         for (int i = tid; i < kSfbWords; i += kThreads)
         {
-            sfbU32[i] = 0u;
+            sfbU32[i] = 0U;
         }
     }
     __syncthreads();
 
     if (warp == 2)
     {
-        tcgen05Alloc(&sm.tmemBase, kTmemCols);
-        mbarArrive(&sm.tmemBar);
-        tcgen05Relinquish();
+        detail::tcgen05Alloc(&sm.tmemBase, kTmemCols);
+        detail::mbarArrive(&sm.tmemBar);
+        detail::tcgen05Relinquish();
     }
     else if (warp >= 4)
     {
-        mbarArrive(&sm.tmemBar);
+        detail::mbarArrive(&sm.tmemBar);
     }
 
     pdlWait<UsePdl>();
@@ -782,15 +626,14 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
         }
         else if (warp == 2)
         {
-            tcgen05Dealloc(sm.tmemBase, kTmemCols);
+            detail::tcgen05Dealloc(sm.tmemBase, kTmemCols);
         }
         return;
     }
 
     if (warp == 0)
     {
-        int const effPdlKt = (pdlKt < 0) ? (kK1Tiles - 4) : ((pdlKt >= kK1Tiles) ? (kK1Tiles - 1) : pdlKt);
-        uint64_t const wp = evictFirstPolicy();
+        uint64_t const wp = detail::evictFirstPolicy();
         int step = 0;
 
         for (int u = bidx; u < totalWork; u += gdx)
@@ -807,16 +650,17 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
                 int const idx = step % Stages;
                 if (step >= Stages)
                 {
-                    uint32_t const ph = ((step / Stages) - 1) & 1u;
-                    mbarWait(&sm.abEmpty[idx], ph);
+                    uint32_t const ph = ((step / Stages) - 1) & 1U;
+                    detail::mbarWait(&sm.abEmpty[idx], ph);
                 }
-                if (electOne())
+                if (detail::electOne())
                 {
-                    mbarArriveExpectTx(&sm.abFull[idx], 8192u + 512u);
-                    tmaLoad2d(smemAddr(sm.sA[idx]), &tmapW1, &sm.abFull[idx], kt * 128, yRow, wp);
-                    bulkLoad1d(smemAddr(sm.sSFA[idx]), sfBase + kt * 512, 512u, &sm.abFull[idx], wp);
+                    detail::mbarArriveExpectTx(&sm.abFull[idx], 8192U + 512U);
+                    detail::tmaLoad2d<true>(detail::smemAddr(sm.sA[idx]), &tmapW1, &sm.abFull[idx], kt * 128, yRow, wp);
+                    detail::bulkLoad1d<true>(
+                        detail::smemAddr(sm.sSFA[idx]), sfBase + kt * 512, 512U, &sm.abFull[idx], wp);
                 }
-                if (u + gdx >= totalWork && kt == effPdlKt)
+                if (u + gdx >= totalWork && kt == kPdlKt)
                 {
                     pdlLaunchDependents<UsePdl>();
                 }
@@ -850,21 +694,22 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
                 int const idx = step % Stages;
                 if (step >= Stages)
                 {
-                    uint32_t const ph = ((step / Stages) - 1) & 1u;
-                    mbarWait(&sm.abEmpty[idx], ph);
+                    uint32_t const ph = ((step / Stages) - 1) & 1U;
+                    detail::mbarWait(&sm.abEmpty[idx], ph);
                 }
                 if (valid)
                 {
-                    uint32_t const sbSt = smemAddr(sm.sB[idx]) + static_cast<uint32_t>(row * 128);
+                    uint32_t const sbSt = detail::smemAddr(sm.sB[idx]) + static_cast<uint32_t>(row * 128);
                     uint8_t const* src = xRow + kt * 128;
-                    cpAsync16(sbSt + sw0, src + c0 * 16);
-                    cpAsync16(sbSt + sw1, src + c1 * 16);
+                    detail::cpAsync16(sbSt + sw0, src + c0 * 16);
+                    detail::cpAsync16(sbSt + sw1, src + c1 * 16);
                     if (pair == 0)
                     {
-                        cpAsync4(smemAddr(sm.sSFB[idx]) + static_cast<uint32_t>(row * 16), xsfRow + kt * 4);
+                        detail::cpAsync4(
+                            detail::smemAddr(sm.sSFB[idx]) + static_cast<uint32_t>(row * 16), xsfRow + kt * 4);
                     }
                 }
-                cpAsyncArriveNoinc(&sm.abFull[idx]);
+                detail::cpAsyncArriveNoinc(&sm.abFull[idx]);
                 ++step;
             }
         }
@@ -879,7 +724,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
             int const aidx = accStep & 1;
             if (accStep >= kNumAcc)
             {
-                uint32_t const aph = ((accStep >> 1) - 1) & 1u;
+                uint32_t const aph = ((accStep >> 1) - 1) & 1U;
                 waitAccumulator(&sm.accEmpty[aidx], aph);
             }
             uint32_t const tmemAcc = tmemBase + static_cast<uint32_t>(aidx * TileN);
@@ -888,59 +733,59 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
             for (int kt = 0; kt < kK1Tiles; ++kt)
             {
                 int const sidx = abStep % Stages;
-                uint32_t const sph = (abStep / Stages) & 1u;
+                uint32_t const sph = (abStep / Stages) & 1U;
                 uint32_t const sfPar = static_cast<uint32_t>(abStep & 1);
-                uint32_t const tsfaBase = tmemBase + kSfaCol0 + sfPar * 4u;
-                uint32_t const tsfbBase = tmemBase + kSfbCol0 + sfPar * 4u;
+                uint32_t const tsfaBase = tmemBase + kSfaCol0 + sfPar * 4U;
+                uint32_t const tsfbBase = tmemBase + kSfbCol0 + sfPar * 4U;
 
                 waitActivations(&sm.abFull[sidx], sph);
-                if (electOne())
+                if (detail::electOne())
                 {
-                    tcgen05CpSf(tsfaBase, smemAddr(sm.sSFA[sidx]));
-                    tcgen05CpSf(tsfbBase, smemAddr(sm.sSFB[sidx]));
-                    issueMmaMxK128<TileN>(
-                        tmemAcc, smemAddr(sm.sA[sidx]), smemAddr(sm.sB[sidx]), tsfaBase, tsfbBase, kt == 0);
-                    tcgen05Commit(&sm.abEmpty[sidx]);
+                    detail::tcgen05CpSf(tsfaBase, detail::smemAddr(sm.sSFA[sidx]));
+                    detail::tcgen05CpSf(tsfbBase, detail::smemAddr(sm.sSFB[sidx]));
+                    issueMmaMxK128<TileN>(tmemAcc, detail::smemAddr(sm.sA[sidx]), detail::smemAddr(sm.sB[sidx]),
+                        tsfaBase, tsfbBase, kt == 0);
+                    detail::tcgen05Commit(&sm.abEmpty[sidx]);
                 }
                 ++abStep;
             }
-            if (electOne())
+            if (detail::electOne())
             {
-                tcgen05Commit(&sm.accFull[aidx]);
+                detail::tcgen05Commit(&sm.accFull[aidx]);
             }
             ++accStep;
         }
         if (accStep >= 1)
         {
             int const last = accStep - 1;
-            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[last & 1], (last >> 1) & 1U);
         }
         if (accStep >= 2)
         {
             int const prev = accStep - 2;
-            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1u);
+            waitAccumulator(&sm.accEmpty[prev & 1], (prev >> 1) & 1U);
         }
-        tcgen05Dealloc(tmemBase, kTmemCols);
+        detail::tcgen05Dealloc(tmemBase, kTmemCols);
     }
     else if (warp >= 4)
     {
         int const wq = warp - 4;
         // The gate for each up lane is eight lanes away in the packed FC1 layout.
         bool const isUp = ((lane >> 3) & 1) == 0;
-        mbarWait(&sm.tmemBar, 0u);
+        detail::mbarWait(&sm.tmemBar, 0U);
         uint32_t const tmemBase = sm.tmemBase;
         uint32_t const tmemRowOff = static_cast<uint32_t>(wq * 32) << 16;
 
-        // Each pair of warps shares one block of 32 scales. Rotate the scratch slot across tiles.
+        // Each pair of warps shares one block of 32 scales. Rotate the scratch slot across rows.
         int rowSeq = 0;
         auto emitRow = [&](float xv, float lim, int y, int j, int mt)
         {
-            float const gate = __shfl_xor_sync(0xFFFFFFFFu, xv, 8);
+            float const gate = __shfl_xor_sync(0xFFFFFFFFU, xv, 8);
             float const gc = fmaxf(fminf(gate, lim), kNegFltMax);
             float const uc = fmaxf(fminf(xv, lim), -lim);
-            float const sgm = rcpApprox(addRnF32(ex2Approx(-mulRnF32(gc, kLog2e)), 1.0f));
+            float const sgm = detail::rcpApproxFtz(addRnF32(ex2Approx(-mulRnF32(gc, kLog2e)), 1.0F));
             float const gs = mulRnF32(gc, sgm);
-            float hv = isUp ? mulRnF32(uc, gs) : 0.0f;
+            float hv = isUp ? mulRnF32(uc, gs) : 0.0F;
 
             float* sAmaxJ = sAmax + ((rowSeq++ & 7) << 2);
             float const wAmax = reduxMaxAbsF32(hv);
@@ -950,24 +795,24 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
             }
             asm volatile("bar.sync 1, 128;" ::: "memory");
             float const bAmax = fmaxf(sAmaxJ[wq], sAmaxJ[wq ^ 1]);
-            const uint8_t sfb = amaxToUe8m0(bAmax);
+            uint8_t const sfb = amaxToUe8m0(bAmax);
             float const invSf = ue8m0InvF32(sfb);
-            uint32_t const qb = f32ToE4m3Byte(mulRnF32(hv, invSf));
+            uint32_t const qb = detail::f32ToE4m3Byte(mulRnF32(hv, invSf));
 
-            uint32_t const qbHi = __shfl_down_sync(0xFFFFFFFFu, qb, 16);
+            uint32_t const qbHi = __shfl_down_sync(0xFFFFFFFFU, qb, 16);
             uint32_t const p16 = qb | (qbHi << 8);
-            uint32_t const p32 = p16 | (__shfl_down_sync(0xFFFFFFFFu, p16, 1) << 16);
-            uint32_t const w1 = __shfl_down_sync(0xFFFFFFFFu, p32, 2);
-            uint32_t const w2 = __shfl_down_sync(0xFFFFFFFFu, p32, 4);
-            uint32_t const w3 = __shfl_down_sync(0xFFFFFFFFu, w1, 4);
+            uint32_t const p32 = p16 | (__shfl_down_sync(0xFFFFFFFFU, p16, 1) << 16);
+            uint32_t const w1 = __shfl_down_sync(0xFFFFFFFFU, p32, 2);
+            uint32_t const w2 = __shfl_down_sync(0xFFFFFFFFU, p32, 4);
+            uint32_t const w3 = __shfl_down_sync(0xFFFFFFFFU, w1, 4);
 
             if (lane == 0)
             {
                 int const rPerm = y * TileN + j;
                 int const colBase = mt * 64 + wq * 16;
                 uint32_t* dst = reinterpret_cast<uint32_t*>(hOut + static_cast<int64_t>(rPerm) * kIPad + colBase);
-                stGlobalV2B32(dst, p32, w1);
-                stGlobalV2B32(dst + 2, w2, w3);
+                detail::stGlobalV2B32(dst, p32, w1);
+                detail::stGlobalV2B32(dst + 2, w2, w3);
                 if ((wq & 1) == 0)
                 {
                     int const blk32 = mt * 2 + (wq >> 1);
@@ -986,14 +831,14 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
             int const ex = min(max(ctaBatch[y], 0), local - 1);
             int const r0 = y * TileN;
             int const rows = min(max(ctaLimit[y], 0) - r0, TileN);
-            float const lim = (clampLim != nullptr) ? __ldg(clampLim + ex) : 3.40282346638528859812e38f;
+            float const lim = (clampLim != nullptr) ? __ldg(clampLim + ex) : 3.40282346638528859812e38F;
 
             int const aidx = accStep & 1;
-            uint32_t const aph = (accStep >> 1) & 1u;
+            uint32_t const aph = (accStep >> 1) & 1U;
             waitAccumulator(&sm.accFull[aidx], aph);
 
             float rAcc[8];
-            tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
+            detail::tcgen05LdX8(tmemBase + tmemRowOff + static_cast<uint32_t>(aidx * 8), rAcc);
             releaseAccumulator(&sm.accEmpty[aidx]);
             ++accStep;
 #pragma unroll 1
@@ -1003,18 +848,18 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(const __grid_con
             }
         }
     }
+#endif // defined(__CUDA_ARCH__)
 }
 
 // Rank live routes by local expert and original position, splitting long runs into tiles of eight.
 // A negative permutation entry means another rank owns that route.
 template <bool UsePdl>
-__global__ void __launch_bounds__(128, 1) buildTile8(int32_t const* __restrict__ topkIds,
-    __nv_bfloat16 const* __restrict__ topkWeights, int32_t nRoutes, int32_t topK, int32_t localOffset, int32_t localNum,
-    int32_t* __restrict__ e2p, int32_t* __restrict__ p2t, int32_t* __restrict__ ctaBatch,
-    int32_t* __restrict__ ctaLimit, int32_t* __restrict__ numCtasPtr, __nv_bfloat16* __restrict__ wOut)
+__global__ void __launch_bounds__(kExperts, 1) buildTile8(int32_t const* __restrict__ topkIds, int32_t nRoutes,
+    int32_t localOffset, int32_t localNum, int32_t* __restrict__ e2p, int32_t* __restrict__ p2t,
+    int32_t* __restrict__ ctaBatch, int32_t* __restrict__ ctaLimit, int32_t* __restrict__ numCtasPtr)
 {
+#if defined(__CUDA_ARCH__)
     constexpr unsigned kMask = 0xFFFFFFFFU;
-    constexpr int kExperts = 128;
     __shared__ int counts[4][kExperts];
     __shared__ int offsets[kExperts];
     __shared__ int warpTotals[4];
@@ -1034,7 +879,6 @@ __global__ void __launch_bounds__(128, 1) buildTile8(int32_t const* __restrict__
     int expert = -1;
     if (tid < nRoutes)
     {
-        wOut[tid] = topkWeights[tid];
         int const id = topkIds[tid];
         if (id >= localOffset && id < localOffset + localNum)
         {
@@ -1101,12 +945,13 @@ __global__ void __launch_bounds__(128, 1) buildTile8(int32_t const* __restrict__
     }
     int const perm = offset * 8 + rank;
     e2p[tid] = perm;
-    p2t[perm] = tid / topK;
+    p2t[perm] = tid / kTopK;
     if (rank % 8 == 0)
     {
         ctaBatch[perm / 8] = expert;
         ctaLimit[perm / 8] = perm + min(8, count - rank);
     }
+#endif // defined(__CUDA_ARCH__)
 }
 
 // The graph captures both tensor maps by value. Cache only descriptors, never tensor storage.
@@ -1151,11 +996,10 @@ cudaError_t launchDraftMoe(Draft const& p, cudaStream_t stream)
             break;
         }
     }
-    constexpr int kStages = 5;
-    constexpr int kFirstBytes = sizeof(DraftFc1MxSmem<8, kStages>) + 128;
-    constexpr int kSecondBytes = sizeof(DraftFc2MxSmem<8, kStages>);
-    auto const first = draftFc1<8, kStages, 2, UsePdl>;
-    auto const second = draftFc2<8, kStages, 2, UsePdl>;
+    constexpr int kFirstBytes = sizeof(DraftFc1MxSmem<kTileRows, kStages>) + 128;
+    constexpr int kSecondBytes = sizeof(DraftFc2MxSmem<kTileRows, kStages>);
+    auto const first = draftFc1<kTileRows, kStages, kCtasPerSm, UsePdl>;
+    auto const second = draftFc2<kTileRows, kStages, kCtasPerSm, UsePdl>;
     if (!selected)
     {
         Maps m{};
@@ -1169,16 +1013,8 @@ cudaError_t launchDraftMoe(Draft const& p, cudaStream_t stream)
         {
             return status;
         }
-        status = cudaFuncSetAttribute(first, cudaFuncAttributeMaxDynamicSharedMemorySize, kFirstBytes);
-        if (status != cudaSuccess)
-        {
-            return status;
-        }
-        status = cudaFuncSetAttribute(second, cudaFuncAttributeMaxDynamicSharedMemorySize, kSecondBytes);
-        if (status != cudaSuccess)
-        {
-            return status;
-        }
+        detail::ensureDynamicSmemAttr(first, kFirstBytes);
+        detail::ensureDynamicSmemAttr(second, kSecondBytes);
         m.w1 = p.fc1;
         m.w2 = p.fc2;
         m.local = p.local;
@@ -1187,40 +1023,21 @@ cudaError_t launchDraftMoe(Draft const& p, cudaStream_t stream)
         *selected = m;
         next = (next + 1) % kCacheSlots;
     }
-    cudaLaunchConfig_t cfg{};
-    cfg.stream = stream;
-    cudaLaunchAttribute attr{};
-    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attr.val.programmaticStreamSerializationAllowed = UsePdl;
-    cfg.attrs = &attr;
-    cfg.numAttrs = 1;
     if (p.permutation)
     {
-        cfg.gridDim = 1;
-        cfg.blockDim = 128;
-        auto const error = cudaLaunchKernelEx(&cfg, buildTile8<UsePdl>, p.ids,
-            static_cast<__nv_bfloat16 const*>(p.weights), p.rows * 3, 3, p.offset, p.local, p.permutation, p.tokens,
-            p.experts, p.limits, p.count, static_cast<__nv_bfloat16*>(p.weightCopy));
-        if (error != cudaSuccess)
-        {
-            return error;
-        }
+        common::launchWithPdl("buildTile8", UsePdl, buildTile8<UsePdl>, /*grid=*/1, kExperts, /*dynamicShmSize=*/0,
+            stream, p.ids, p.rows * kTopK, p.offset, p.local, p.permutation, p.rowToToken, p.experts, p.limits,
+            p.count);
     }
-    // At most two resident CTAs per SM. Smaller grids avoid allocating TMEM for empty tiles.
-    constexpr int kMaxBlocks = 304;
-    cfg.gridDim = std::min(kMaxBlocks, p.capacity * kValidM1Tiles);
-    cfg.blockDim = kThreads;
-    cfg.dynamicSmemBytes = kFirstBytes;
-    auto const status = cudaLaunchKernelEx(&cfg, first, selected->first, p.fc1Scale, p.x, p.xScale, p.tokens, p.experts,
-        p.limits, p.count, p.capacity, p.local, p.rows, p.clamp, p.hidden, p.hiddenScale, 24);
-    if (status != cudaSuccess)
-    {
-        return status;
-    }
-    cfg.gridDim = std::min(kMaxBlocks, p.capacity * kM2Tiles);
-    cfg.dynamicSmemBytes = kSecondBytes;
-    return cudaLaunchKernelEx(&cfg, second, selected->second, p.fc2Scale, p.hidden, p.hiddenScale, p.experts, p.limits,
+    // Keep the static grid-stride partition within one resident wave on each SM103 SKU.
+    int const maxBlocks = kCtasPerSm * p.smCount;
+    common::launchWithPdl("draftFc1", UsePdl, first, std::min(maxBlocks, p.capacity * kValidM1Tiles), kThreads,
+        kFirstBytes, stream, selected->first, p.fc1Scale, p.x, p.xScale, p.rowToToken, p.experts, p.limits, p.count,
+        p.capacity, p.local, p.rows, p.clamp, p.intermediate, p.intermediateScale);
+    common::launchWithPdl("draftFc2", UsePdl, second, std::min(maxBlocks, p.capacity * kM2Tiles), kThreads,
+        kSecondBytes, stream, selected->second, p.fc2Scale, p.intermediate, p.intermediateScale, p.experts, p.limits,
         p.count, p.capacity, p.local, static_cast<__nv_bfloat16*>(p.output));
+    return cudaSuccess;
 }
 } // namespace
 
