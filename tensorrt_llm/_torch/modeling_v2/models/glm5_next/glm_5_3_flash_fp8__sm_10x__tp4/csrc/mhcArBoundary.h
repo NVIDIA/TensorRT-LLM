@@ -82,9 +82,8 @@ struct MhcArBoundaryArgs
 
 //! One launch on `stream`: the all-reduce reads and rotates the workspace's Lamport state, so it is ordered with the
 //! other users of that workspace (the library's one-shot all-reduce) by the stream. The grid is one cluster of 16 CTAs
-//! per group of rows, every cluster resident at once on an idle device: groups of 8 rows below
-//! kMhcArBoundaryRoundedRows, else the smallest group of 8, 12, 16 or 20 rows whose clusters the device holds (on
-//! GB300, 7 clusters: 8 rows up to 56 rows, 12 up to 84, 16 up to 112, then 20).
+//! per group of rows. The launch uses the smallest group that keeps the whole grid resident on an idle device.
+//! Groups hold 4 or 8 rows below kMhcArBoundaryRoundedRows and 8, 12, 16 or 20 rows otherwise.
 //!
 //! Returns cudaErrorInvalidValue for a row count out of range, cudaErrorCooperativeLaunchTooLarge when the device
 //! cannot hold every cluster of the grid at once, and otherwise the result of the CUDA calls.

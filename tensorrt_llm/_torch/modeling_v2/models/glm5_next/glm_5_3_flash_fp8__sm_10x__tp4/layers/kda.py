@@ -66,12 +66,9 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
-<<<<<<< HEAD
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAReplayLayerCache, KDAVerifyMode
-=======
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._utils import prefer_pinned
->>>>>>> 3c671e4c5d ([None][perf] Shrink the KDA graph breaks of GLM-5.3-Flash FP8 steps with context rows)
 
 from ..checkpoint import Checkpoint, Cut, cols, rows, share
 from ..dims import Dims
@@ -797,17 +794,12 @@ class KdaLayer:
     ) -> torch.Tensor:
         """The gated core ``[B * T, D]`` of ``T = tokens_per_request`` rows per request (the
         golden row, then ``T - 1`` drafts; ``slots`` and their replay-cache
-<<<<<<< HEAD
-        slots ``replay_slots`` int32 ``[B]``)."""
+        slots ``replay_slots`` int32 ``[B]``). Written to ``out`` (contiguous ``[B * T, D]``) when
+        given."""
         if (
             not isinstance(cache, KDAReplayLayerCache)
             or cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY
         ):
-=======
-        slots ``replay_slots`` int32 ``[B]``). Written to ``out`` (contiguous ``[B * T, D]``) when
-        given."""
-        if not getattr(cache, "has_kda_replay_caches", False):
->>>>>>> 3c671e4c5d ([None][perf] Shrink the KDA graph breaks of GLM-5.3-Flash FP8 steps with context rows)
             raise RuntimeError(
                 f"KDA layer {self.layer_idx}: a verify step needs the KDA replay caches, which the "
                 "cache manager allocates for speculative decoding the fused verify kernel supports"

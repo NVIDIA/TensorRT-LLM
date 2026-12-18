@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 // One-shot all-reduce of a decode step's partial rows fused with the mHC boundary that follows it (GLM-5.3-Flash at
-// tp4: hidden 4096, hc_mult 4, at most 128 rows). The grid is one cluster of 16 CTAs per group of 8, 12, 16 or 20
+// tp4: hidden 4096, hc_mult 4, at most 128 rows). The grid is one cluster of 16 CTAs per group of 4, 8, 12, 16 or 20
 // rows; CTA c of a cluster owns columns [256 c, 256 c + 256) of its group's rows. Its 512 column threads take a pair
 // of columns and a quarter of the rows each; its aux warp loads the weights and the previous coefficients, and rotates
 // the Lamport state.
@@ -176,16 +176,16 @@ template <int kRows, bool kUnrounded>
 struct Layout
 {
     static constexpr int kOwnRows = (kRows + kCtas - 1) / kCtas;         //!< rows a CTA owns at most
-    static constexpr int kFn = 0;                                        //!< [24][kFnRow] fp32 mixer weights, then
-                                                                         //!< [warp][rows][kPart] partial sums
+    static constexpr int kFn = 0;                                        //!< [24][kFnRow] fp32 mixer weights
     static constexpr int kRes = kFn + kMix * kFnRow * 4;                 //!< [rows][kTok] bf16 new streams
     static constexpr int kLo = kRes + kRows * kTok * 2;                  //!< [rows][kTok] bf16 rounding remainders
     static constexpr int kX = kLo + (kUnrounded ? kRows * kTok * 2 : 0); //!< [rows][256] bf16 all-reduced rows
     static constexpr int kPc = kX + kRows * kCols * 2;                   //!< post [rows][4], then comb [rows][16]
     static constexpr int kRed = kPc + kRows * (kN + kN * kN) * 4;        //!< [cta][kOwnRows][kPart] received sums
-    static constexpr int kBytes = kRed + kCtas * kOwnRows * kPart * 4;
-    static_assert(kColWarps * kRows * kPart <= kMix * kFnRow, "the partial sums reuse the weights' space");
-    static_assert(kRes % 16 == 0 && kX % 16 == 0 && kPc % 16 == 0 && kRed % 16 == 0, "16-byte accesses");
+    static constexpr int kWarp = kRed + kCtas * kOwnRows * kPart * 4;    //!< [warp][rows][kPart] partial sums
+    static constexpr int kBytes = kWarp + kColWarps * kRows * kPart * 4;
+    static_assert(
+        kRes % 16 == 0 && kX % 16 == 0 && kPc % 16 == 0 && kRed % 16 == 0 && kWarp % 16 == 0, "16-byte accesses");
 };
 
 //! The kernel's arguments (MhcArBoundaryArgs, typed).
@@ -345,6 +345,17 @@ __device__ __forceinline__ void stAsync4(void* dst, int cta, uint64_t* bar, floa
                  : "memory");
 }
 
+//! Send a pair of sums to the row owner and credit the eight bytes to its transaction.
+__device__ __forceinline__ void stAsync2(void* dst, int cta, uint64_t* bar, float2 v)
+{
+    uint32_t d, b;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(d) : "r"(smemU32(dst)), "r"(cta));
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(b) : "r"(smemU32(bar)), "r"(cta));
+    asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.f32 [%0], {%1, %2}, [%3];" ::"r"(d),
+                 "f"(v.x), "f"(v.y), "r"(b)
+                 : "memory");
+}
+
 __device__ __forceinline__ void bulkCopy(void* dst, void const* src, uint32_t bytes, uint64_t* bar)
 {
     asm volatile(
@@ -459,21 +470,8 @@ __device__ __forceinline__ void sinkhorn(float (&c)[kN][kN], int iters, float ep
             c[i][j] = fmaFtz(c[i][j], inv, eps);
         }
     }
-    for (int it = 0; it < iters; it++)
+    auto normalizeColumns = [&]()
     {
-        if (it > 0)
-        {
-#pragma unroll
-            for (int i = 0; i < kN; i++)
-            {
-                float const inv = rcpFast(addFtz(addFtz(addFtz(addFtz(c[i][0], c[i][1]), c[i][2]), c[i][3]), eps));
-#pragma unroll
-                for (int j = 0; j < kN; j++)
-                {
-                    c[i][j] = mulFtz(c[i][j], inv);
-                }
-            }
-        }
 #pragma unroll
         for (int j = 0; j < kN; j++)
         {
@@ -484,6 +482,22 @@ __device__ __forceinline__ void sinkhorn(float (&c)[kN][kN], int iters, float ep
                 c[i][j] = mulFtz(c[i][j], inv);
             }
         }
+    };
+    normalizeColumns();
+#pragma unroll 1
+    for (int it = 1; it < iters; it++)
+    {
+#pragma unroll
+        for (int i = 0; i < kN; i++)
+        {
+            float const inv = rcpFast(addFtz(addFtz(addFtz(addFtz(c[i][0], c[i][1]), c[i][2]), c[i][3]), eps));
+#pragma unroll
+            for (int j = 0; j < kN; j++)
+            {
+                c[i][j] = mulFtz(c[i][j], inv);
+            }
+        }
+        normalizeColumns();
     }
 }
 
@@ -541,20 +555,18 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
     constexpr int kTiles = (kRows + 15) / 16; // MMA row tiles of the other form
     static_assert(kRows % 4 == 0 && (!kUnrounded || kTransposed), "the configurations the host launches");
     extern __shared__ __align__(128) uint8_t smem[];
-    // [24][kFnRow] fp32 mixer weights, then (once the mixer has run) the warps' partial sums [warp][rows][kPart]
+    // Separate storage lets each warp write its partial sums while others still read their weights.
     float* sFn = reinterpret_cast<float*>(smem + L::kFn);
-    float* sWarp = sFn;
+    float* sWarp = reinterpret_cast<float*>(smem + L::kWarp);
     __nv_bfloat16* sRes = reinterpret_cast<__nv_bfloat16*>(smem + L::kRes);
     __nv_bfloat16* sLo = reinterpret_cast<__nv_bfloat16*>(smem + L::kLo);
     __nv_bfloat16* sX = reinterpret_cast<__nv_bfloat16*>(smem + L::kX);
     float* sPost = reinterpret_cast<float*>(smem + L::kPc);
     float* sComb = sPost + kRows * kN;
-    float* sRed = reinterpret_cast<float*>(smem + L::kRed);      // [sender][owned slot][kPart], DSMEM stores
-    __shared__ __align__(16) float sPart[kRows * kPart];         // this CTA's sums, its warps' in warp order
-    __shared__ __align__(16) float sOwnTot[L::kOwnRows][kPart];  // the owned rows' totals
-    __shared__ __align__(16) float sCoefOut[L::kOwnRows][kCoef]; // the owned rows' coefficients, sent to all
-    __shared__ __align__(16) float sCoef[kRows][kCoef];          // pre_j and the RMSNorm scale, DSMEM stores
-    __shared__ float sConst[kConsts];                            // base [24], then scale [3]
+    float* sRed = reinterpret_cast<float*>(smem + L::kRed);     // [sender][owned slot][kPart], DSMEM stores
+    __shared__ __align__(16) float sOwnTot[L::kOwnRows][kPart]; // the owned rows' totals
+    __shared__ __align__(16) float sCoef[kRows][kCoef];         // pre_j and the RMSNorm scale, DSMEM stores
+    __shared__ float sConst[kConsts];                           // base [24], then scale [3]
     __shared__ __align__(8) uint64_t fnBar, redBar, coefBar;
 
     cg::cluster_group cluster = cg::this_cluster();
@@ -646,7 +658,18 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
     int const flag = flagWords[lamport::kFlagWord];
     long long const clearSize = layoutWords[lamport::kClearSizeWord];
     int const tot = numRows * kH / 8; // 16-byte accesses in one rank's message
-    uint32_t res2[kQ][kN];            // column threads: their column pair of their rows' streams
+    int const mj = warp >> 2, kb = (warp & 3) * 64;
+    // The smaller groups can hold all four BF16 weight fragments across the Lamport poll.
+    constexpr bool kStageWeights = kRows <= 12;
+    uint32_t packed[4][3][2];
+    uint32_t low = 0u;
+    auto hiPair = [&](int nt, int kc, int h)
+    {
+        float2 const v = *reinterpret_cast<float2 const*>(sFn + (nt * 8 + g) * kFnRow + mj * kCols + kc + 8 * h);
+        low |= __float_as_uint(v.x) | __float_as_uint(v.y);
+        return f2ToBf2(v);
+    };
+    uint32_t res2[kQ][kN]; // column threads: their column pair of their rows' streams
     if (colThread)
     {
         // push this CTA's columns of its rows to every rank (-0.0 words sent as +0.0); the rows are loaded first
@@ -706,6 +729,24 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                 res2[k][j] = m < rows ? *reinterpret_cast<uint32_t const*>(
                                  p.res + (static_cast<size_t>(row0 + m) * kN + j) * kH + c0 + 2 * cp)
                                       : 0u;
+            }
+        }
+        if constexpr (kStageWeights)
+        {
+            waitParity0(&fnBar);
+#pragma unroll
+            for (int st = 0; st < 4; st++)
+            {
+#pragma unroll
+                for (int nt = 0; nt < 3; nt++)
+                {
+#pragma unroll
+                    for (int h = 0; h < 2; h++)
+                    {
+                        int const kc = kb + 16 * st + 2 * tig;
+                        packed[st][nt][h] = hiPair(nt, kc, h);
+                    }
+                }
             }
         }
         // poll and sum the four ranks' slices in rank order (FP32), rounded to BF16 like the library's all-reduce
@@ -901,13 +942,13 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
     MHC_AR_COL_PHASE(16);
     colBarrier();
     MHC_AR_COL_PHASE(7);
-    // this warp's partial mixer outputs over stream mj, columns [kb, kb + 64): 4 k-steps of 16 on the BF16 tensor
-    // cores, each weight split into its BF16 rounding and the BF16 rounding of the remainder, whose product runs only
-    // where the warp's fragment holds a remainder. The checkpoint's weights are BF16 values: the warp first multiplies
-    // the BF16 roundings alone, noting whether any weight it read has low-order bits, which is the same arithmetic
-    // when every remainder is zero; only a warp that read such a weight runs the split form below.
-    int const mj = warp >> 2, kb = (warp & 3) * 64;
-    waitParity0(&fnBar);
+    // Each warp multiplies 64 columns of stream mj in four K steps. hiPair checks for low bits while
+    // packing the BF16 weights, either before the poll or here. Only warps that saw a non-BF16 value
+    // rerun the product with split weights.
+    if constexpr (!kStageWeights)
+    {
+        waitParity0(&fnBar);
+    }
     MHC_AR_COL_PHASE(8);
     // the BF16 pair (x) and BF16 remainder pair (y) of the weights fn[o][kc], fn[o][kc + 1] of stream mj
     auto weightPair = [&](int o, int kc) -> uint2
@@ -916,19 +957,12 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
         splitBf16(*reinterpret_cast<float2 const*>(sFn + o * kFnRow + mj * kCols + kc), w.x, w.y);
         return w;
     };
-    // the BF16 rounding of the same pair, its bit patterns or-ed into `low`
-    auto hiPair = [&](int o, int kc, uint32_t& low) -> uint32_t
-    {
-        float2 const v = *reinterpret_cast<float2 const*>(sFn + o * kFnRow + mj * kCols + kc);
-        low |= __float_as_uint(v.x) | __float_as_uint(v.y);
-        return f2ToBf2(v);
-    };
     auto anyLo = [](uint32_t lo) { return __any_sync(0xffffffffu, lo != 0u); };
     float accT[2][4] = {};
     float acc[kTiles][3][4] = {};
-    uint32_t low = 0u;
     if constexpr (kTransposed)
     {
+        static_assert(kStageWeights);
         // A: the weights, outputs 16 mt + g (+ 8); B: the streams of row g
         bool const rowOk = g < rows;
 #pragma unroll
@@ -947,10 +981,9 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
 #pragma unroll
             for (int mt = 0; mt < 2; mt++)
             {
-                int const o = 16 * mt + g;
-                uint32_t const w0 = hiPair(o, kc, low), w2 = hiPair(o, kc + 8, low);
-                uint32_t const w1 = mt == 0 ? hiPair(o + 8, kc, low) : 0u;
-                uint32_t const w3 = mt == 0 ? hiPair(o + 8, kc + 8, low) : 0u;
+                uint32_t const w0 = packed[st][2 * mt][0], w2 = packed[st][2 * mt][1];
+                uint32_t const w1 = mt == 0 ? packed[st][1][0] : 0u;
+                uint32_t const w3 = mt == 0 ? packed[st][1][1] : 0u;
                 mmaBf16(accT[mt], w0, w1, w2, w3, b0, b1);
                 if constexpr (kUnrounded)
                 {
@@ -981,8 +1014,15 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
 #pragma unroll
             for (int nt = 0; nt < 3; nt++)
             {
-                int const o = nt * 8 + g;
-                uint32_t const w0 = hiPair(o, kc, low), w1 = hiPair(o, kc + 8, low);
+                auto getWeight = [&](int h)
+                {
+                    if constexpr (kStageWeights)
+                    {
+                        return packed[st][nt][h];
+                    }
+                    return hiPair(nt, kc, h);
+                };
+                uint32_t const w0 = getWeight(0), w1 = getWeight(1);
 #pragma unroll
                 for (int mt = 0; mt < kTiles; mt++)
                 {
@@ -1102,7 +1142,6 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
             }
         }
     }
-    colBarrier(); // the weights are no longer read: their space takes the partial sums
     MHC_AR_COL_PHASE(9);
     float* const part = sWarp + warp * kRows * kPart;
     if constexpr (kTransposed)
@@ -1183,20 +1222,24 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
 #pragma unroll
             for (int q = 0; q < 2; q++)
             {
-                int const tb = 4 * mg + 2 * q + (g >> 2);
-                mmaBf16(ga[q], a0, a1, a2, a3, rv(tb, sa, gc), rv(tb, sa, gc + 8));
+                mmaBf16(ga[q], a0, a1, a2, a3, q == 0 ? a0 : a1, q == 0 ? a2 : a3);
             }
 #pragma unroll
             for (int q = 0; q < 2; q++)
             {
-                int const tb = 2 * q + (tig >> 1), kb0 = 2 * (tig & 1);
-#pragma unroll
-                for (int c = 0; c < 4; c++)
+                // Only the diagonal token blocks of the MMA contribute. For operand q the matching
+                // accumulator pair is 2*q, 2*q+1 and the two token bits must agree.
+                int const kbc = 2 * (tig & 1);
+                int const token = 4 * mg + 2 * q + (g >> 2);
+                if ((g >> 2) == (tig >> 1) && token < rows)
                 {
-                    int const ta = (c < 2 ? 0 : 2) + (g >> 2), kbc = kb0 + (c & 1), token = 4 * mg + ta;
-                    if (ta == tb && sa <= kbc && token < rows)
+#pragma unroll
+                    for (int h = 0; h < 2; h++)
                     {
-                        part[token * kPart + kN + gramIdx(sa, kbc)] = ga[q][c];
+                        if (sa <= kbc + h)
+                        {
+                            part[token * kPart + kN + gramIdx(sa, kbc + h)] = ga[q][q * 2 + h];
+                        }
                     }
                 }
             }
@@ -1204,31 +1247,24 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
     }
     colBarrier();
     MHC_AR_COL_PHASE(10);
-    // this CTA's sums (its warps' in warp order), then each row's to its owner, CTA m % 16
-    for (int i = t; i < rows * (kPart / 4); i += kColThreads)
+    // Each thread sends its sum directly to the row owner. The receiver waits for all kPart floats
+    // from every CTA, including its own, before reading any contribution.
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    MHC_AR_COL_PHASE(12);
+    static_assert(kRows * (kPart / 2) <= kColThreads);
+    if (t < rows * (kPart / 2))
     {
-        int const m = i / (kPart / 4), off = 4 * (i % (kPart / 4));
-        float4 s = reinterpret_cast<float4 const*>(sWarp + m * kPart + off)[0];
+        int const m = t / (kPart / 2), off = 2 * (t % (kPart / 2));
+        float2 s = *reinterpret_cast<float2 const*>(sWarp + m * kPart + off);
 #pragma unroll
         for (int w = 1; w < kColWarps; w++)
         {
-            float4 const x = reinterpret_cast<float4 const*>(sWarp + (w * kRows + m) * kPart + off)[0];
+            float2 const x = *reinterpret_cast<float2 const*>(sWarp + (w * kRows + m) * kPart + off);
             s.x += x.x;
             s.y += x.y;
-            s.z += x.z;
-            s.w += x.w;
         }
-        reinterpret_cast<float4*>(sPart + m * kPart + off)[0] = s;
-    }
-    colBarrier();
-    MHC_AR_COL_PHASE(11);
-    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); // every CTA of the cluster has started
-    MHC_AR_COL_PHASE(12);
-    for (int i = t; i < rows * (kPart / 4); i += kColThreads)
-    {
-        int const m = i / (kPart / 4), off = 4 * (i % (kPart / 4));
-        stAsync4(sRed + (cta * L::kOwnRows + m / kCtas) * kPart + off, m % kCtas, &redBar,
-            reinterpret_cast<float4 const*>(sPart + m * kPart + off)[0]);
+        MHC_AR_COL_PHASE(11);
+        stAsync2(sRed + (cta * L::kOwnRows + m / kCtas) * kPart + off, m % kCtas, &redBar, s);
     }
     MHC_AR_COL_PHASE(13);
     if (warp == 0 && owned > 0)
@@ -1255,7 +1291,8 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
         }
         __syncwarp();
         asm volatile("bar.arrive %0, %1;" ::"r"(kOwnerBarrier), "r"(64) : "memory"); // the totals, for warp 1
-        if (piece == 0 && s < owned)
+        // Each lane in this half-warp computes the same coefficients and sends them to its own destination.
+        if (s < owned)
         {
             float const* a = sOwnTot[s];
             float gram[kN][kN];
@@ -1288,22 +1325,10 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads, 1) mhc
                     q = fmaf(pre[j] * pre[i], gram[j][i], q);
                 }
             }
-            float* const out = sCoefOut[s];
-#pragma unroll
-            for (int j = 0; j < kN; j++)
-            {
-                out[j] = pre[j];
-            }
-            out[kN] = rsqrtFast(addFtz(mulFtz(q, 1.f / static_cast<float>(kH)), p.liEps));
-            out[kN + 1] = out[kN + 2] = out[kN + 3] = 0.f;
-        }
-        __syncwarp();
-        if (s < owned)
-        {
-            // lane 16 s + d sends the row's coefficients to CTA d
+            float const rs = rsqrtFast(addFtz(mulFtz(q, 1.f / static_cast<float>(kH)), p.liEps));
             int const m = cta + kCtas * s;
-            stAsync4(&sCoef[m][0], piece, &coefBar, reinterpret_cast<float4 const*>(sCoefOut[s])[0]);
-            stAsync4(&sCoef[m][4], piece, &coefBar, reinterpret_cast<float4 const*>(sCoefOut[s])[1]);
+            stAsync4(&sCoef[m][0], piece, &coefBar, make_float4(pre[0], pre[1], pre[2], pre[3]));
+            stAsync4(&sCoef[m][4], piece, &coefBar, make_float4(rs, 0.f, 0.f, 0.f));
         }
         MHC_AR_COL_PHASE(15);
     }
@@ -1444,43 +1469,46 @@ cudaError_t maxClusters(int dev, int& count)
     return err;
 }
 
-//! The configurations: 8-row groups multiplying the unrounded streams, then 8-, 12-, 16- and 20-row groups.
-constexpr int kConfigs = 5;
-constexpr int kGroupRows[kConfigs] = {8, 8, 12, 16, 20};
+//! Groups of 4 and 8 rows use unrounded streams. The larger steps use rounded streams in groups of 8 to 20.
+constexpr int kConfigs = 6;
+constexpr int kGroupRows[kConfigs] = {4, 8, 8, 12, 16, 20};
 
 //! The clusters each configuration can hold at once on `dev`.
 cudaError_t capacity(int dev, int (&clusters)[kConfigs])
 {
-    cudaError_t err = maxClusters<8, true>(dev, clusters[0]);
+    cudaError_t err = maxClusters<4, true>(dev, clusters[0]);
     if (err == cudaSuccess)
     {
-        err = maxClusters<8, false>(dev, clusters[1]);
+        err = maxClusters<8, true>(dev, clusters[1]);
     }
     if (err == cudaSuccess)
     {
-        err = maxClusters<12, false>(dev, clusters[2]);
+        err = maxClusters<8, false>(dev, clusters[2]);
     }
     if (err == cudaSuccess)
     {
-        err = maxClusters<16, false>(dev, clusters[3]);
+        err = maxClusters<12, false>(dev, clusters[3]);
     }
     if (err == cudaSuccess)
     {
-        err = maxClusters<20, false>(dev, clusters[4]);
+        err = maxClusters<16, false>(dev, clusters[4]);
+    }
+    if (err == cudaSuccess)
+    {
+        err = maxClusters<20, false>(dev, clusters[5]);
     }
     return err;
 }
 
-//! The configuration a call of `rows` rows runs: below kMhcArBoundaryRoundedRows the unrounded one, else the smallest
-//! group whose clusters for the rows are all resident at once; -1 if the device cannot hold them.
+//! Select the smallest group that keeps all clusters resident for the required stream precision.
+//! Return -1 when no configuration fits.
 int configFor(int const (&clusters)[kConfigs], int rows)
 {
     auto const fits = [&](int c) { return (rows + kGroupRows[c] - 1) / kGroupRows[c] <= clusters[c]; };
-    if (rows < kMhcArBoundaryRoundedRows)
-    {
-        return fits(0) ? 0 : -1;
-    }
-    for (int c = 1; c < kConfigs; c++)
+    constexpr int kFirstRounded = 2;
+    bool const unrounded = rows < kMhcArBoundaryRoundedRows;
+    int const end = unrounded ? kFirstRounded : kConfigs;
+    for (int c = unrounded ? 0 : kFirstRounded; c < end; c++)
     {
         if (fits(c))
         {
@@ -1556,11 +1584,12 @@ cudaError_t mhcArBoundary(MhcArBoundaryArgs const& args, cudaStream_t stream)
         args.combLogitsOut ? 1 : 0, args.partialSlots};
     switch (configFor(clusters, args.rows))
     {
-    case 0: return launch<8, true>(p, args.pdl, stream);
-    case 1: return launch<8, false>(p, args.pdl, stream);
-    case 2: return launch<12, false>(p, args.pdl, stream);
-    case 3: return launch<16, false>(p, args.pdl, stream);
-    case 4: return launch<20, false>(p, args.pdl, stream);
+    case 0: return launch<4, true>(p, args.pdl, stream);
+    case 1: return launch<8, true>(p, args.pdl, stream);
+    case 2: return launch<8, false>(p, args.pdl, stream);
+    case 3: return launch<12, false>(p, args.pdl, stream);
+    case 4: return launch<16, false>(p, args.pdl, stream);
+    case 5: return launch<20, false>(p, args.pdl, stream);
     default: return cudaErrorCooperativeLaunchTooLarge;
     }
 }

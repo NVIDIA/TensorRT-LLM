@@ -7,7 +7,7 @@ its calls interleave with the library's one-shot all-reduce on that workspace, a
 between two mHC-wrapped blocks: the previous block's post-mapping into the residual streams and the
 next block's pre-mapping (mixer, Sinkhorn-normalized stream combination, RMS-normalized layer input).
 It takes decode steps of up to 128 rows (``max_rows``) in place of the library all-reduce and
-``mHC.fused_hc``. The grid is one cluster of 16 CTAs per 8, 12, 16 or 20 rows; each CTA owns 256
+``mHC.fused_hc``. The grid is one cluster of 16 CTAs per 4, 8, 12, 16 or 20 rows; each CTA owns 256
 columns and loads its slice of the mixer weights before the grid-dependency wait. Each row's
 partial sums go to one CTA of the cluster, which adds them in a fixed order and sends every CTA
 the row's coefficients, over distributed shared memory. Between two calls the Sinkhorn
@@ -99,11 +99,15 @@ class MhcArBoundary(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="decode of one request without MTP", spec=dict(rows=1, **_GLM)),
         Cell(why="MTP-3 verify of one request", spec=dict(rows=4, **_GLM)),
-        Cell(why="MTP-3 verify of two requests: one full 8-row cluster", spec=dict(rows=8, **_GLM)),
-        Cell(why="MTP-3 verify of four requests: two 8-row clusters", spec=dict(rows=16, **_GLM)),
+        Cell(why="MTP-3 verify of two requests in full clusters", spec=dict(rows=8, **_GLM)),
+        Cell(why="MTP-3 verify of four requests across clusters", spec=dict(rows=16, **_GLM)),
         Cell(
-            why="MTP-3 verify of seven requests: the last FP32-stream mixer, a partial cluster",
+            why="MTP-3 verify of seven requests, the largest verify step with FP32 streams",
             spec=dict(rows=28, **_GLM),
+        ),
+        Cell(
+            why="First FP32-stream step that needs 8-row groups on GB300, with a partial last group",
+            spec=dict(rows=29, **_GLM),
         ),
         Cell(
             why="MTP-3 verify of eight requests: the first BF16-stream mixer",
@@ -120,11 +124,11 @@ class MhcArBoundary(OpWrapper):
 
     note = """
     The kernel is compiled for 4 ranks, hc_mult 4 and hidden 4096 and holds at most 128 rows. Every
-    cluster of its grid must be resident at once: the launch takes the smallest group of rows whose
-    clusters the device holds (on GB300, 7 clusters of 16 CTAs: 8 rows each up to 56 rows, 12 up to
-    84, 16 up to 112, then 20), and ``max_rows`` gives the rows a device takes. It reads and rotates
-    the workspace's Lamport state (receive buffers, flag, counter, clear size), so its calls and the
-    library one-shot all-reduce's on that workspace must be ordered on one stream.
+    cluster of its grid must be resident at once. The launch takes the smallest group of rows whose
+    clusters the device holds. GB300 holds seven clusters of 16 CTAs. Groups have 4 rows up to 28
+    rows, 8 up to 56, 12 up to 84, 16 up to 112, then 20. ``max_rows`` gives the limit on the
+    current device. The kernel shares the workspace's Lamport state (receive buffers, flag, counter,
+    clear size) with the library one-shot all-reduce. Order their calls on one stream.
 
     Against the unfused boundary (the library all-reduce, then ``mHC.fused_hc``) at the tactic a
     decode step's autotuner picks: the all-reduced rows and the new streams are the same bits (the
