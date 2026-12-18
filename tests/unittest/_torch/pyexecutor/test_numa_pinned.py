@@ -211,14 +211,17 @@ def test_registered_pages_survive_until_last_view(nbytes: int) -> None:
 
 
 @pytest.mark.usefixtures("two_nodes")
-@pytest.mark.parametrize("bound", [False, True], ids=["mbind-failed", "different-gpu-address"])
-def test_registration_fallback(bound: bool) -> None:
+@pytest.mark.parametrize("failure", ["mbind-failed", "register-failed", "different-gpu-address"])
+def test_registration_fallback(failure: str) -> None:
     ok = driver.CUresult.CUDA_SUCCESS
+    status = driver.CUresult.CUDA_ERROR_INVALID_CONTEXT if failure == "register-failed" else ok
     with (
         patch.object(engram_memory, "host_numa_node", return_value=None),
-        patch.object(remote_donor, "_mbind_numa_node", return_value=bound),
-        patch.object(driver, "cuMemHostRegister", return_value=(ok,)) as register,
-        patch.object(driver, "cuMemHostGetDevicePointer", side_effect=lambda a, f: (ok, a + 4096)),
+        patch.object(remote_donor, "_mbind_numa_node", return_value=failure != "mbind-failed"),
+        patch.object(driver, "cuMemHostRegister", return_value=(status,)) as register,
+        patch.object(
+            driver, "cuMemHostGetDevicePointer", side_effect=lambda a, f: (ok, a + 4096)
+        ) as pointer,
         patch.object(driver, "cuMemHostUnregister", return_value=(ok,)) as unregister,
         patch.object(torch.cuda, "synchronize"),
         patch.object(torch, "empty") as native,
@@ -229,8 +232,10 @@ def test_registration_fallback(bound: bool) -> None:
         assert "PyTorch" in warning.call_args.args[0]
         native.assert_called_once_with((32,), dtype=torch.int32, device="cpu", pin_memory=True)
         assert result is native.return_value
-        if bound:
+        assert register.call_count == int(failure != "mbind-failed")
+        if failure == "different-gpu-address":
+            pointer.assert_called_once()
             unregister.assert_called_once_with(register.call_args.args[0])
         else:
-            register.assert_not_called()
+            pointer.assert_not_called()
             unregister.assert_not_called()

@@ -5,12 +5,13 @@
 import ctypes
 import mmap
 import os
+import weakref
 
 import pytest
 import torch
 from cuda.bindings import driver
 
-from tensorrt_llm._torch.modules.engram._host_memory import host_numa_node
+from tensorrt_llm._torch.modules.engram._host_memory import HostRegisteredMem, host_numa_node
 from tensorrt_llm._torch.pyexecutor import numa_pinned
 from tensorrt_llm._torch.pyexecutor.kv_cache import host_memory, remote_donor
 from tensorrt_llm._utils import prefer_pinned
@@ -69,7 +70,9 @@ def test_small_vmm_buffer_with_remote_cpu(
         os.sched_setaffinity(0, original)
 
 
-def test_registered_table_is_readable_by_block_offset_kernel(placement: tuple[int, int]) -> None:
+def test_registered_table_is_readable_by_block_offset_kernel(
+    placement: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
     from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
         copy_batch_block_offsets_to_device,
     )
@@ -81,8 +84,34 @@ def test_registered_table_is_readable_by_block_offset_kernel(placement: tuple[in
         if result != driver.CUresult.CUDA_SUCCESS or not supported:
             pytest.skip("visible GPUs do not guarantee matching host and device addresses")
 
+    # Allocate the kernel inputs first so cuMemHostRegister has a current CUDA context.
+    rows = torch.tensor([16], dtype=torch.int32, device="cuda")
+    scales = torch.tensor([2], dtype=torch.int32, device="cuda")
+    offsets = torch.tensor([1], dtype=torch.int32, device="cuda")
+
+    # The PyTorch fallback can also return pinned memory. Keep only a weak reference to the owner.
+    register = numa_pinned._registered_buffer
+    registered: weakref.ReferenceType[HostRegisteredMem] | None = None
+    reason = "The allocator skipped host registration"
+
+    def track_registration(nbytes: int, gpu: int, target: int) -> tuple[HostRegisteredMem, int]:
+        nonlocal registered, reason
+        try:
+            owner, address = register(nbytes, gpu, target)
+        except (ImportError, AttributeError, MemoryError, OSError, RuntimeError) as exc:
+            reason = f"NUMA registration failed on GPU {gpu}, node {target}: {exc!r}"
+            raise
+        registered = weakref.ref(owner)
+        return owner, address
+
+    monkeypatch.setattr(numa_pinned, "_registered_buffer", track_registration)
     table = numa_pinned.numa_pinned_zeros(
         1, 17, 2, 24532, dtype=torch.int32, device=device, enabled=True
+    )
+    assert registered is not None, reason
+    owner = registered()
+    assert owner is not None and table.data_ptr() == owner.address, (
+        "The table does not use the registered mapping"
     )
     assert table.is_pinned() and not table.count_nonzero()
     # Check the policy on the registered mapping after the temporary mapping closed.
@@ -98,11 +127,14 @@ def test_registered_table_is_readable_by_block_offset_kernel(placement: tuple[in
     )
     if rc:
         pytest.skip("get_mempolicy(MPOL_F_ADDR) unavailable")
-    assert mode.value == remote_donor._MPOL_PREFERRED and mask[node // 64] & (1 << (node % 64))
+    assert mode.value == remote_donor._MPOL_PREFERRED, (
+        f"Registered mapping on GPU {device} has policy {mode.value}, "
+        f"expected MPOL_PREFERRED for node {node}"
+    )
+    assert mask[node // 64] & (1 << (node % 64)), (
+        f"Registered mapping on GPU {device} does not prefer node {node}. Node mask: {list(mask)}"
+    )
     table[0, 16, 0, -1] = 42
-    rows = torch.tensor([16], dtype=torch.int32, device="cuda")
-    scales = torch.tensor([2], dtype=torch.int32, device="cuda")
-    offsets = torch.tensor([1], dtype=torch.int32, device="cuda")
     output = torch.empty((1, 1, 2, table.shape[-1]), dtype=torch.int32, device="cuda")
     copy_batch_block_offsets_to_device(
         table, output, rows, scales, offsets, torch.cuda.current_stream().cuda_stream
