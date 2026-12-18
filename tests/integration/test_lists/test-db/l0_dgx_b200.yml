@@ -340,6 +340,7 @@ l0_dgx_b200:
       orchestrator: mpi
   tests:
   - accuracy/test_disaggregated_serving.py::TestQwen3NextInstruct::test_auto_dtype[use_py_transceiver=True] TIMEOUT (60)
+  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp4_gentp4
   - unittest/_torch/visual_gen/multi_gpu/test_flux2_transformer_parallel.py
   # MiniMax-H3 peer-write Ulysses on eight ranks, where a rank owns 7 heads: the QKV GEMM that
   # stores into the head owners, the store kernels and the copy-engine return.
