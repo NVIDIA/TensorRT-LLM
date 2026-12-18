@@ -2089,7 +2089,10 @@ class DFlashForCausalLM(nn.Module):
                 preparation; a drafter that appends the block itself ignores it
             enable_pdl: launch this call's TRTLLM-backend block attention with
                 programmatic dependent launch (True) or without it (False); None
-                keeps the drafter's setting (`enable_attention_pdl`)
+                keeps the drafter's setting (`enable_attention_pdl`). It applies to
+                the stock launchers: an installed block attention or decode merge
+                hook (`enable_block_attention`, `enable_decode_merge`) that takes a
+                layer launches its own kernels with its own settings
         Returns:
             [B * block_size, target_hidden_size]
         """
@@ -2471,12 +2474,17 @@ class DFlashForCausalLM(nn.Module):
                     paged_layout
                 )
                 layer_cache = ctx_kv_cache[layer_idx]
+                # The block's K / V the stock merge takes: converted to the pool dtype there unless the append
+                # below already converted them.
+                merge_key, merge_value = k_noise_bshd, v_noise_bshd
                 if not kv_appended:
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                     append_key = k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                     if kv_converts:
                         append_key = dflash_kv_for_pool(append_key, pool_dtype)
                         v_rows = dflash_kv_for_pool(v_rows, pool_dtype)
+                        merge_key = append_key.view(k_noise_bshd.shape)
+                        merge_value = v_rows.view(v_noise_bshd.shape)
                     trtllm_gen_ops.append_paged_kv_cache(
                         append_key=append_key.contiguous(),
                         append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
@@ -2533,8 +2541,8 @@ class DFlashForCausalLM(nn.Module):
                     dflash_trtllm_windowed_block_attention(
                         trtllm_gen_ops,
                         q_flat.view_as(Q_bshd),
-                        k_noise_bshd,
-                        v_noise_bshd,
+                        merge_key,
+                        merge_value,
                         layer_cache,
                         block_tables,
                         seq_lens_after,
