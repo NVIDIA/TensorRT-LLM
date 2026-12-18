@@ -114,7 +114,6 @@ Module names longer than 8 characters are abbreviated to fit the fixed-width tag
 | `runtime` | `runtime ` |
 | `serve` | `serve   ` |
 | `quantization` | `quantize` |
-| `scaffolding` | `scaffold` |
 | `auto_parallel` | `autoprll` |
 | `visual_gen` | `vis_gen ` |
 
