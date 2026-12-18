@@ -3941,6 +3941,11 @@ class PyExecutor:
                 return False
             if self.worker_started:
                 self.worker_thread.join()
+            # Drain any remaining KV work before tearing down its resources,
+            # even when profiling keeps the manager for in-place expansion.
+            if getattr(self, "_is_kv_manager_v2",
+                       False) and self.kv_cache_manager is not None:
+                self._stop_kv_host_helper()
             # Stop the executor-thread pinning's remask thread, which restores
             # the masks it changed.
             pin_stop = getattr(self, "_pin_remask_stop", None)
@@ -10140,22 +10145,14 @@ class PyExecutor:
         # release) runs after the next forward is queued instead of before the
         # next batch's preparation.
         defer_kv_close = self._defer_generation_only_release
-        if defer_kv_close:
-            exec_cfg = getattr(self, "_execution_config", None)
-            self.kv_cache_manager.enable_deferred_close(
-                True,
-                context_only=(exec_cfg.defer_context_only_release
-                              if exec_cfg is not None else False),
-                generation_only=(exec_cfg.defer_generation_only_release
-                                 if exec_cfg is not None else True))
-        helper = self._start_kv_host_helper()
         # Deferred closes the helper has not started by the end of a forward run
         # here instead once this many are queued.
         helper_release_backlog = 8
         # The events' optional per-iteration call (ExecutorEvents).
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
-        with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
+        with self._kv_host_helper_scope() as helper, \
+                self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector, self._postlaunch_admission_scope():
             iter_start_time = time.time()
             iter_stats = None
@@ -14796,6 +14793,31 @@ class PyExecutor:
                     and not req.is_dummy_request
                     and req.py_request_id not in scheduled):
                 yield req
+
+    @contextmanager
+    def _kv_host_helper_scope(self):
+        """Keep deferred closes and background KV work inside the overlap loop."""
+        try:
+            if self._defer_generation_only_release:
+                config = getattr(self, "_execution_config", None)
+                self.kv_cache_manager.enable_deferred_close(
+                    True,
+                    context_only=(config.defer_context_only_release
+                                  if config is not None else False),
+                    generation_only=(config.defer_generation_only_release
+                                     if config is not None else True))
+            yield self._start_kv_host_helper()
+        finally:
+            self._stop_kv_host_helper()
+
+    def _stop_kv_host_helper(self) -> None:
+        try:
+            if self._is_kv_manager_v2:
+                self.kv_cache_manager.stop_host_helper()
+        finally:
+            self._kv_host_helper = None
+            if self._defer_generation_only_release:
+                self.kv_cache_manager.enable_deferred_close(False)
 
     def _start_kv_host_helper(self):
         """Start the KV cache manager's host helper for the overlap loop, or None."""

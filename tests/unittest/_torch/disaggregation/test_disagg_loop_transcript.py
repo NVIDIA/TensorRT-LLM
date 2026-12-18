@@ -329,7 +329,39 @@ def test_executor_loop_overlap_flushes_deferred_closes(monkeypatch) -> None:
         ("flush_deferred_closes",),
         ("pace_idle",),
     ]
-    assert calls == [("enable_deferred_close", True)] + idle_pass + _SHUTDOWN_PASS
+    assert calls == (
+        [("enable_deferred_close", True)]
+        + idle_pass
+        + _SHUTDOWN_PASS
+        + [("enable_deferred_close", False)]
+    )
+
+
+def test_overlap_failure_stops_the_helper_before_disabling_deferred_close(monkeypatch) -> None:
+    calls = []
+    executor = _deferred_close_executor(monkeypatch, calls)
+    executor._is_kv_manager_v2 = True
+    executor._execution_config.deferred_release_thread = True
+    executor.dist.mapping.has_cp.return_value = False
+    executor.dist.mapping.has_tp.return_value = False
+    manager = executor.kv_cache_manager
+    manager.enable_host_helper = Mock()
+    manager.stop_host_helper = lambda: calls.append(("stop_host_helper",))
+
+    def fail_iteration():
+        assert executor._kv_host_helper is manager.enable_host_helper.return_value
+        raise RuntimeError("iteration failed")
+
+    executor.hang_detector.checkpoint.side_effect = fail_iteration
+    with pytest.raises(RuntimeError, match="iteration failed"):
+        executor._executor_loop_overlap()
+
+    assert executor._kv_host_helper is None
+    assert calls == [
+        ("enable_deferred_close", True),
+        ("stop_host_helper",),
+        ("enable_deferred_close", False),
+    ]
 
 
 def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(monkeypatch) -> None:
@@ -346,13 +378,16 @@ def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(mo
         ("flush_pending_transfer_responses",),
         ("flush_deferred_closes",),
     ]
-    assert calls == [("enable_deferred_close", True)] + retried_pass + _SHUTDOWN_PASS
+    assert calls == (
+        [("enable_deferred_close", True)]
+        + retried_pass
+        + _SHUTDOWN_PASS
+        + [("enable_deferred_close", False)]
+    )
 
 
-@pytest.mark.parametrize("defer", [False, True], ids=["release_now", "defer_release"])
-def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) -> None:
-    """adjust() moves pages, so a deferred close must not hold any: the rebalance closes them before it suspends
-    the active requests and adjusts."""
+def test_kv_pool_rebalance_drains_host_work_before_adjust() -> None:
+    """Both deferred closes and prefetches must finish before rebalance moves pages."""
     executor = object.__new__(PyExecutor)
     executor.model_engine = None
     executor.dense_dwdp_manager = None
@@ -362,7 +397,6 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
         members=("model_engine", "dense_dwdp_manager"),
     )
     executor._reset_scheduler_failure_state()
-    executor._defer_generation_only_release = defer
     manager = Mock()
     manager.is_request_active.return_value = True
     executor.kv_cache_manager = manager
@@ -374,8 +408,13 @@ def test_kv_pool_rebalance_flushes_deferred_closes_before_adjust(defer: bool) ->
     PyExecutor._rebalance_kv_pools_now(executor)
 
     names = [name for name, _, _ in manager.mock_calls]
-    head = ["is_request_active", "suspend_request", "impl.adjust", "resume_request"]
-    assert names == (["flush_deferred_closes"] if defer else []) + head
+    assert names == [
+        "drain_host_helper_work",
+        "is_request_active",
+        "suspend_request",
+        "impl.adjust",
+        "resume_request",
+    ]
 
 
 def test_executor_loop_publishes_kv_events_after_the_flush_on_every_pass(monkeypatch) -> None:

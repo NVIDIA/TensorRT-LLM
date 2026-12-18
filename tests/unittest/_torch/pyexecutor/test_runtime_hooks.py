@@ -823,6 +823,7 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         enable_kv_cache_events=False,
         enable_attention_dp=False,
     )
+    executor._kv_host_helper_scope.return_value = contextlib.nullcontext()
     executor._overlap_loop_stream_scope.return_value = contextlib.nullcontext()
     executor._postlaunch_admission_scope.return_value = contextlib.nullcontext()
     executor._profiler.return_value = contextlib.nullcontext(lambda: log.append("profile step"))

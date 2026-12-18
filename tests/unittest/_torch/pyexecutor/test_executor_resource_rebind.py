@@ -198,6 +198,25 @@ def test_release_exits_a_bound_dwdp_manager_after_the_caches(
     manager.__exit__.assert_called_once_with(None, None, None)
 
 
+def test_release_stops_leftover_helper_before_preserving_kv_cache(executor):
+    ex, events = executor
+    ex._is_kv_manager_v2 = True
+    ex._defer_generation_only_release = True
+    ex._kv_host_helper = object()
+    cache = ex.resource_manager.resource_managers[ResourceManagerType.KV_CACHE_MANAGER]
+    ex.kv_cache_manager = cache
+    cache.stop_host_helper = lambda: events.append("stop_helper")
+    cache.enable_deferred_close = lambda enabled: events.append(("defer", enabled))
+    ex.kv_connector_manager = Mock()
+    ex.kv_connector_manager.shutdown.side_effect = lambda: events.append("connector")
+
+    ex.release_resources(preserve_kv_cache_managers=True)
+
+    assert ex._kv_host_helper is None
+    assert events[:5] == ["stop", "join", "stop_helper", ("defer", False), "connector"]
+    assert "cache" not in events
+
+
 def test_release_before_worker_start_does_not_wait_for_shutdown(executor):
     ex, events = executor
     ex.worker_started = False
