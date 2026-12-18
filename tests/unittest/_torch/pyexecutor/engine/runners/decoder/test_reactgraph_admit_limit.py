@@ -37,7 +37,7 @@ pytestmark = pytest.mark.cpu_only
 LADDER = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 
 
-class _FakeKV:
+class _FakeKV(KVCacheManagerV2):
     def __init__(
         self,
         *,
@@ -45,28 +45,31 @@ class _FakeKV:
         allocated_bytes: int = 2 << 30,
         bytes_per_token: int = 1 << 20,
         max_requests: int = 100,
-        oom_mode: str = "raise",
         enable_block_reuse: bool = False,
         max_attention_window_vec: list[int] | None = None,
-        leak_on_oom: bool = False,
+        num_locality_domains: int = 1,
     ) -> None:
         self.is_estimating_kv_cache = is_estimating
         self._allocated_bytes = allocated_bytes
         self._bytes_per_token = bytes_per_token
         self._max_requests = max_requests
-        self._oom_mode = oom_mode
         self.enable_block_reuse = enable_block_reuse
         self.tokens_per_block = 64
         self.max_attention_window_vec = max_attention_window_vec
-        self._leak_on_oom = leak_on_oom
-        self._leaked_blocks = 0
+        self._num_locality_domains = num_locality_domains
         self.active: list[int] = []
         self.freed: list[int] = []
         self.recorded_token_nums: list[int] = []
         self.recorded_draft: list[tuple[int | None, int | None]] = []
+        self.recorded_locality_domains: list[list[int] | None] = []
+
+    @property
+    def num_locality_domains(self) -> int:
+        return self._num_locality_domains
 
     def get_num_free_blocks(self) -> int:
-        return 1000 - len(self.active) - self._leaked_blocks
+        assert not self.active, "only used when the kv cache manager is empty"
+        return 1000
 
     def get_kv_cache_stats(self):
         return NS(allocated_bytes=self._allocated_bytes)
@@ -76,10 +79,6 @@ class _FakeKV:
 
     def add_dummy_requests(self, *, request_ids, token_nums, draft_kv_cache_manager=None, **kwargs):
         if len(self.active) + len(request_ids) > self._max_requests:
-            if self._oom_mode == "raise":
-                if self._leak_on_oom:
-                    self._leaked_blocks += 1
-                raise RuntimeError("KV cache full")
             return None
         if draft_kv_cache_manager is not None:
             draft_reqs = draft_kv_cache_manager.add_dummy_requests(
@@ -91,6 +90,7 @@ class _FakeKV:
         self.recorded_draft.append(
             (kwargs.get("max_num_draft_tokens"), kwargs.get("kv_reserve_draft_tokens"))
         )
+        self.recorded_locality_domains.append(kwargs.get("locality_domain_ids"))
         self.active.extend(request_ids)
         return list(request_ids)
 
@@ -99,11 +99,7 @@ class _FakeKV:
         self.freed.append(req)
 
 
-class _FakeKVV2(_FakeKV, KVCacheManagerV2):
-    pass
-
-
-class _FakeDeepseekCacheManager(_FakeKVV2):
+class _FakeDeepseekCacheManager(_FakeKV):
     pass
 
 
@@ -205,7 +201,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 self.assertEqual(cfg.cuda_graph_batch_sizes, explicit)
 
     def test_apply_admit_limit_skips_helix_cp(self) -> None:
-        kv = _FakeKV(is_estimating=False, max_requests=0, oom_mode="none")
+        kv = _FakeKV(is_estimating=False, max_requests=0)
         cfg = _make_config()
         runner = _make_runner(cfg.cuda_graph_batch_sizes)
         self.assertIsNone(
@@ -233,21 +229,22 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
     def test_estimation_admit_bound_cuts_before_kv_sizing(self) -> None:
         cases = [
             (
-                "v1_guaranteed_no_evict",
+                "v2_guaranteed_no_evict",
                 _FakeKV,
                 CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
                 None,
                 128,
             ),
-            ("v1_max_utilization", _FakeKV, CapacitySchedulerPolicy.MAX_UTILIZATION, None, 128),
+            ("v2_max_utilization", _FakeKV, CapacitySchedulerPolicy.MAX_UTILIZATION, None, 128),
+            ("v2_static_batch", _FakeKV, CapacitySchedulerPolicy.STATIC_BATCH, None, 128),
             (
-                "v2_guaranteed_no_evict",
-                _FakeKVV2,
+                "v2_subclass",
+                _FakeDeepseekCacheManager,
                 CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
                 None,
                 128,
             ),
-            ("v1_with_draft_kv", _FakeKV, CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, 1 << 20, 64),
+            ("v2_with_draft_kv", _FakeKV, CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, 1 << 20, 64),
         ]
         for name, kv_cls, policy, draft_bytes, expected_top in cases:
             with self.subTest(name=name):
@@ -281,35 +278,6 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 self.assertEqual(cfg.cuda_graph_batch_sizes, kept)
                 self.assertEqual(runner.max_supported_batch_size, expected_top)
 
-        # Focused V1 vs V2 comparison under GUARANTEED_NO_EVICT and STATIC_BATCH
-        # with 80 GiB available (2 GiB temporary KV + 78 GiB free): V1 charges 1536 MiB/req
-        # -> 53 -> ceiling 64; V2 (including subclasses whose name does not end in "V2" and
-        # V2 STATIC_BATCH) charges prompt-only 1024 MiB/req -> 80 -> ceiling 128.
-        for kv_cls, policy, expected_top in (
-            (_FakeKV, CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, 64),
-            (_FakeKV, CapacitySchedulerPolicy.STATIC_BATCH, 64),
-            (_FakeKVV2, CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, 128),
-            (_FakeDeepseekCacheManager, CapacitySchedulerPolicy.GUARANTEED_NO_EVICT, 128),
-            (_FakeKVV2, CapacitySchedulerPolicy.STATIC_BATCH, 128),
-        ):
-            with self.subTest(v1_vs_v2=kv_cls.__name__, policy=policy.name):
-                kv = kv_cls(is_estimating=True, allocated_bytes=2 << 30, bytes_per_token=1 << 20)
-                cfg = _make_config(
-                    free_gpu_memory_fraction=1.0,
-                    scheduler_policy=policy,
-                )
-                runner = _make_runner(cfg.cuda_graph_batch_sizes)
-                with (
-                    patch("torch.cuda.empty_cache"),
-                    patch("torch.cuda.mem_get_info", return_value=(78 << 30, 180 << 30)),
-                ):
-                    kept = admit_limit.apply_admit_limit(
-                        cfg, runner, _make_rm(kv), None, _mapping()
-                    )
-                self.assertIsNotNone(kept)
-                assert kept is not None
-                self.assertEqual(kept[-1], expected_top)
-
     def test_estimation_admit_bound_takes_min_across_ranks(self) -> None:
         kv = _FakeKV(is_estimating=True, allocated_bytes=2 << 30, bytes_per_token=1 << 20)
         cfg = _make_config(free_gpu_memory_fraction=1.0)
@@ -329,28 +297,16 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(runner.max_supported_batch_size, 32)
 
     def test_final_admit_limit_measures_and_frees_all_requests(self) -> None:
-        for oom_mode in ("raise", "none"):
-            with self.subTest(oom_mode=oom_mode):
-                kv = _FakeKV(is_estimating=False, max_requests=45, oom_mode=oom_mode)
-                cfg = _make_config()
-                runner = _make_runner(cfg.cuda_graph_batch_sizes)
-                kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
-                self.assertEqual(kept, [1, 2, 4, 8, 16, 32, 64])
-                self.assertEqual(cfg.cuda_graph_batch_sizes, kept)
-                self.assertEqual(runner.max_supported_batch_size, 64)
-                self.assertEqual(kv.active, [])
-                self.assertEqual(len(kv.freed), 45)
-                self.assertEqual(kv.recorded_token_nums, [1536] * 45)
-        with self.subTest(manager="v2"):
-            kv = _FakeKVV2(is_estimating=False, max_requests=2, oom_mode="none")
-            cfg = _make_config()
-            runner = _make_runner(cfg.cuda_graph_batch_sizes)
-            kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
-            self.assertEqual(kept, [1, 2])
-            self.assertEqual(cfg.cuda_graph_batch_sizes, [1, 2])
-            self.assertEqual(kv.active, [])
-            self.assertEqual(kv.freed, [0, 1])
-            self.assertEqual(kv.recorded_token_nums, [1024, 1024])
+        kv = _FakeKV(is_estimating=False, max_requests=45)
+        cfg = _make_config()
+        runner = _make_runner(cfg.cuda_graph_batch_sizes)
+        kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
+        self.assertEqual(kept, [1, 2, 4, 8, 16, 32, 64])
+        self.assertEqual(cfg.cuda_graph_batch_sizes, kept)
+        self.assertEqual(runner.max_supported_batch_size, 64)
+        self.assertEqual(kv.active, [])
+        self.assertEqual(len(kv.freed), 45)
+        self.assertEqual(kv.recorded_token_nums, [1024] * 45)
 
     def test_request_shape_clamps_oversized_expected_osl(self) -> None:
         cfg = _make_config()
@@ -476,43 +432,34 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(kept_shared[-1], 256)
         self.assertEqual(kept_no_reuse[-1], 128)
 
-    def test_estimation_admit_bound_max_utilization_ignores_osl(self) -> None:
+    def test_estimation_admit_bound_v2_ignores_osl_across_policies(self) -> None:
         kv = _FakeKV(is_estimating=True, allocated_bytes=2 << 30, bytes_per_token=1 << 20)
-        cfg_no_evict = _make_config(
-            expected_isl=512,
-            expected_osl=1536,
-            free_gpu_memory_fraction=1.0,
-            scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
-        )
-        cfg_max_util = _make_config(
-            expected_isl=512,
-            expected_osl=1536,
-            free_gpu_memory_fraction=1.0,
-            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
-        )
-        with (
-            patch("torch.cuda.empty_cache"),
-            patch("torch.cuda.mem_get_info", return_value=(98 << 30, 180 << 30)),
+        for policy in (
+            CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+            CapacitySchedulerPolicy.MAX_UTILIZATION,
+            CapacitySchedulerPolicy.STATIC_BATCH,
         ):
-            kept_no_evict = admit_limit.apply_admit_limit(
-                cfg_no_evict,
-                _make_runner(cfg_no_evict.cuda_graph_batch_sizes),
-                _make_rm(kv),
-                None,
-                _mapping(),
-            )
-            kept_max_util = admit_limit.apply_admit_limit(
-                cfg_max_util,
-                _make_runner(cfg_max_util.cuda_graph_batch_sizes),
-                _make_rm(kv),
-                None,
-                _mapping(),
-            )
-        self.assertIsNotNone(kept_no_evict)
-        self.assertIsNotNone(kept_max_util)
-        assert kept_no_evict is not None and kept_max_util is not None
-        self.assertEqual(kept_no_evict[-1], 64)
-        self.assertEqual(kept_max_util[-1], 256)
+            with self.subTest(policy=policy.name):
+                cfg = _make_config(
+                    expected_isl=512,
+                    expected_osl=1536,
+                    free_gpu_memory_fraction=1.0,
+                    scheduler_policy=policy,
+                )
+                with (
+                    patch("torch.cuda.empty_cache"),
+                    patch("torch.cuda.mem_get_info", return_value=(98 << 30, 180 << 30)),
+                ):
+                    kept = admit_limit.apply_admit_limit(
+                        cfg,
+                        _make_runner(cfg.cuda_graph_batch_sizes),
+                        _make_rm(kv),
+                        None,
+                        _mapping(),
+                    )
+                self.assertIsNotNone(kept)
+                assert kept is not None
+                self.assertEqual(kept[-1], 256)
 
     def test_estimation_admit_bound_skips_sliding_window_attention(self) -> None:
         kv = _FakeKV(
@@ -563,32 +510,31 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
                 self.assertEqual(kv.recorded_token_nums, [])
 
-    def test_v1_sliding_window_cache_skips_final_probe(self) -> None:
-        for name, kv_cls, windows, skipped in (
-            ("v1_window_below_request", _FakeKV, [256, 4096], True),
-            ("v1_window_covers_request", _FakeKV, [4096], False),
-            ("v2_window_below_request", _FakeKVV2, [256, 4096], False),
-        ):
-            with self.subTest(name=name):
+    def test_non_v2_kv_cache_manager_is_skipped(self) -> None:
+        for is_estimating in (True, False):
+            with self.subTest(is_estimating=is_estimating):
                 cfg = _make_config()
                 runner = _make_runner(cfg.cuda_graph_batch_sizes)
-                kv = kv_cls(
-                    is_estimating=False,
-                    max_requests=10,
-                    oom_mode="none" if kv_cls is _FakeKVV2 else "raise",
-                    max_attention_window_vec=windows,
-                )
+                v1_kv = NS(is_estimating_kv_cache=is_estimating)
                 with patch.object(admit_limit, "logger") as log:
                     kept = admit_limit.apply_admit_limit(
-                        cfg, runner, _make_rm(kv), None, _mapping()
+                        cfg, runner, _make_rm(v1_kv), None, _mapping()
                     )
-                if skipped:
-                    self.assertIsNone(kept)
-                    self.assertEqual(kv.recorded_token_nums, [])
-                    self.assertIn("sliding-window", log.info.call_args.args[0])
-                    self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
-                else:
-                    self.assertIsNotNone(kept)
+                self.assertIsNone(kept)
+                log.info.assert_called_once()
+                self.assertIn("not KVCacheManagerV2", log.info.call_args.args[0])
+                self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
+
+    def test_v2_sliding_window_cache_runs_final_probe(self) -> None:
+        cfg = _make_config()
+        runner = _make_runner(cfg.cuda_graph_batch_sizes)
+        kv = _FakeKV(
+            is_estimating=False,
+            max_requests=10,
+            max_attention_window_vec=[256, 4096],
+        )
+        kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
+        self.assertEqual(kept, [1, 2, 4, 8, 16])
 
     def test_prompt_budget_cache_is_ineligible(self) -> None:
         for is_estimating in (True, False):
@@ -732,18 +678,10 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(kept_est, [1, 2, 4, 8, 16, 32, 64])
         self.assertEqual(runner_est.max_supported_batch_size, 64)
 
-    def test_final_admit_limit_reraises_runtime_error_when_blocks_leaked(self) -> None:
-        kv = _FakeKV(is_estimating=False, max_requests=5, oom_mode="raise", leak_on_oom=True)
-        cfg = _make_config()
-        runner = _make_runner(cfg.cuda_graph_batch_sizes)
-        with self.assertRaisesRegex(RuntimeError, "KV cache full"):
-            admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
-        self.assertEqual(kv.active, [])
-        self.assertEqual(len(kv.freed), 5)
-
     def test_final_admit_limit_shared_prefix_token_budget(self) -> None:
-        class _TokenBudgetKV:
+        class _TokenBudgetKV(KVCacheManagerV2):
             is_estimating_kv_cache = False
+            num_locality_domains = 1
 
             def __init__(self, *, token_budget: int, enable_block_reuse: bool) -> None:
                 self._budget = token_budget
@@ -751,9 +689,6 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 self.enable_block_reuse = enable_block_reuse
                 self.tokens_per_block = 64
                 self.active: dict[int, int] = {}
-
-            def get_num_free_blocks(self) -> int:
-                return self._budget - self._used
 
             def add_dummy_requests(self, *, request_ids, token_nums, **kwargs):
                 total = sum(token_nums)
@@ -767,12 +702,12 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
             def free_resources(self, req) -> None:
                 self._used -= self.active.pop(req)
 
-        # Budget 5120 tokens, ISL=1024, OSL=512, shared_prefix=512:
-        # - With reuse: 1st request 1536, each additional 1024 -> 4 fit (4608 <= 5120, 5th=5632).
-        # - Without reuse: every request 1536 -> 3 fit (4608 <= 5120, 4th=6144).
+        # Budget 2560 tokens, ISL=1024, OSL=512 (prompt-only under KVCM2), shared_prefix=512:
+        # - With reuse: 1st request 1024, each additional 512 -> 4 fit (2560 <= 2560, 5th=3072).
+        # - Without reuse: every request 1024 -> 2 fit (2048 <= 2560, 3rd=3072).
         for reuse, expected_kept in ((True, [1, 2, 4]), (False, [1, 2])):
             with self.subTest(enable_block_reuse=reuse):
-                kv = _TokenBudgetKV(token_budget=5120, enable_block_reuse=reuse)
+                kv = _TokenBudgetKV(token_budget=2560, enable_block_reuse=reuse)
                 cfg = _make_config(
                     expected_isl=1024,
                     expected_osl=512,
@@ -783,7 +718,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
                 self.assertEqual(kept, expected_kept)
                 self.assertEqual(kv.active, {})
-                self.assertEqual(kv.get_num_free_blocks(), 5120)
+                self.assertEqual(kv._used, 0)
 
     def test_shared_prefix_credit_counts_only_full_reusable_blocks(self) -> None:
         cfg = _make_config()
@@ -810,28 +745,24 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 self.assertEqual(shared, expected)
 
     def test_final_admit_limit_with_linear_draft_pool_exhaustion(self) -> None:
-        for oom_mode in ("raise", "none"):
-            with self.subTest(oom_mode=oom_mode):
-                target_kv = _FakeKV(is_estimating=False, max_requests=10, oom_mode=oom_mode)
-                draft_kv = _FakeKV(is_estimating=False, max_requests=2, oom_mode=oom_mode)
-                spec_config = NS(spec_dec_mode=SpeculativeDecodingMode.MTP)
-                cfg = _make_config(
-                    enable_padding=False,
-                    spec_config=spec_config,
-                    max_draft_len=3,
-                    max_total_draft_tokens=3,
-                )
-                runner = _make_runner(cfg.cuda_graph_batch_sizes)
-                with patch.object(admit_limit, "get_draft_kv_cache_manager", return_value=draft_kv):
-                    kept = admit_limit.apply_admit_limit(
-                        cfg, runner, _make_rm(target_kv), None, _mapping()
-                    )
-                self.assertEqual(kept, [1, 2])
-                self.assertEqual(target_kv.active, [])
-                self.assertEqual(draft_kv.active, [])
-                self.assertEqual(len(draft_kv.freed), 2)
-                self.assertEqual(target_kv.get_num_free_blocks(), 1000)
-                self.assertEqual(draft_kv.get_num_free_blocks(), 1000)
+        target_kv = _FakeKV(is_estimating=False, max_requests=10)
+        draft_kv = _FakeKV(is_estimating=False, max_requests=2)
+        spec_config = NS(spec_dec_mode=SpeculativeDecodingMode.MTP)
+        cfg = _make_config(
+            enable_padding=False,
+            spec_config=spec_config,
+            max_draft_len=3,
+            max_total_draft_tokens=3,
+        )
+        runner = _make_runner(cfg.cuda_graph_batch_sizes)
+        with patch.object(admit_limit, "get_draft_kv_cache_manager", return_value=draft_kv):
+            kept = admit_limit.apply_admit_limit(
+                cfg, runner, _make_rm(target_kv), None, _mapping()
+            )
+        self.assertEqual(kept, [1, 2])
+        self.assertEqual(target_kv.active, [])
+        self.assertEqual(draft_kv.active, [])
+        self.assertEqual(len(draft_kv.freed), 2)
 
     def test_generated_batch_sizes_survive_torch_llm_args_and_model_defaults(self) -> None:
         # 1. Typed DecodeCudaGraphConfig with only max_batch_size passed into TorchLlmArgs
@@ -1101,8 +1032,8 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 add_mock.assert_not_called()
                 self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
 
-    def test_final_admit_limit_propagates_non_capacity_runtime_error(self) -> None:
-        for message in ("corrupted page table", "No free block found. This shouldn't happen!"):
+    def test_final_admit_limit_propagates_runtime_error(self) -> None:
+        for message in ("KV cache full", "corrupted page table"):
             with self.subTest(message=message):
                 kv = _FakeKV(is_estimating=False, max_requests=10)
                 orig_add = kv.add_dummy_requests
@@ -1123,19 +1054,9 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 self.assertEqual(kv.active, [])
                 self.assertEqual(len(kv.freed), 1)
                 self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
-        self.assertTrue(
-            admit_limit._is_kv_capacity_error(
-                RuntimeError("Can't allocate new blocks for window size 4. No free blocks left.")
-            )
-        )
 
     def test_final_admit_limit_v2_error_survives_registered_dummy(self) -> None:
-        class _StrictFakeKVV2(_FakeKVV2):
-            def get_num_free_blocks(self) -> int:
-                assert not self.active, "only used when the kv cache manager is empty"
-                return super().get_num_free_blocks()
-
-        kv = _StrictFakeKVV2(is_estimating=False, max_requests=10)
+        kv = _FakeKV(is_estimating=False, max_requests=10)
         orig_add = kv.add_dummy_requests
 
         def _add_then_fail(**kwargs):
@@ -1153,8 +1074,8 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
 
     def test_final_admit_limit_cleanup_runs_all_releases_on_fault(self) -> None:
-        target_kv = _FakeKV(is_estimating=False, max_requests=2, oom_mode="none")
-        draft_kv = _FakeKV(is_estimating=False, max_requests=2, oom_mode="none")
+        target_kv = _FakeKV(is_estimating=False, max_requests=2)
+        draft_kv = _FakeKV(is_estimating=False, max_requests=2)
         orig_target_free = target_kv.free_resources
 
         def _faulty_free(req) -> None:
@@ -1190,7 +1111,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(config.capacity_scheduler_policy, CapacitySchedulerPolicy.MAX_UTILIZATION)
 
     def test_final_admit_limit_raises_when_zero_requests_fit(self) -> None:
-        kv = _FakeKV(is_estimating=False, max_requests=0, oom_mode="none")
+        kv = _FakeKV(is_estimating=False, max_requests=0)
         cfg = _make_config()
         runner = _make_runner(cfg.cuda_graph_batch_sizes)
         with self.assertRaisesRegex(ValueError, "does not fit in the KV cache"):
@@ -1302,53 +1223,31 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
             ],
         )
 
-    def test_final_v1_probe_stops_before_partial_block_overflow(self) -> None:
-        # 1024-token trials with 64-token blocks need 16 blocks each.
-        for total_blocks, reuse, prefix_hit in (
-            (64, False, False),
-            (65, False, False),
-            (65, True, False),
-            (65, True, True),
-        ):
-            with self.subTest(total_blocks=total_blocks, reuse=reuse, prefix_hit=prefix_hit):
-                free = [total_blocks]
+    def test_final_admit_limit_round_robins_locality_domains(self) -> None:
+        kv_multi = _FakeKV(is_estimating=False, max_requests=5, num_locality_domains=3)
+        cfg_multi = _make_config(enable_padding=False, sizes=[1, 2, 4, 5, 8])
+        kept_multi = admit_limit.apply_admit_limit(
+            cfg_multi,
+            _make_runner(cfg_multi.cuda_graph_batch_sizes),
+            _make_rm(kv_multi),
+            None,
+            _mapping(),
+        )
+        self.assertEqual(kept_multi, [1, 2, 4, 5])
+        self.assertEqual(kv_multi.recorded_locality_domains, [[0], [1], [2], [0], [1]])
+        self.assertEqual(kv_multi.active, [])
 
-                class _PartialBlockV1KV:
-                    is_estimating_kv_cache = False
-                    tokens_per_block = 64
-                    enable_block_reuse = reuse
-                    num_extra_kv_tokens = 0
-                    max_seq_len = 4096
-
-                    def get_num_free_blocks(self):
-                        return free[0]
-
-                    def add_dummy_requests(self, request_ids, token_nums, **kwargs):
-                        if free[0] < 1:
-                            return None
-                        need = (token_nums[0] + 63) // 64
-                        if prefix_hit and request_ids[0] == 4:
-                            need = 1
-                        if free[0] < need:
-                            raise RuntimeError("No free block found. This shouldn't happen!")
-                        free[0] -= need
-                        return [(request_ids[0], need)]
-
-                    def free_resources(self, req):
-                        free[0] += req[1]
-
-                cfg = _make_config(
-                    expected_isl=512,
-                    expected_osl=512,
-                    enable_padding=False,
-                    sizes=[1, 2, 4, 5, 8],
-                )
-                runner = _make_runner(cfg.cuda_graph_batch_sizes)
-                admit_limit.apply_admit_limit(
-                    cfg, runner, _make_rm(_PartialBlockV1KV()), None, _mapping()
-                )
-                self.assertEqual(cfg.cuda_graph_batch_sizes, [1, 2, 4, 5] if prefix_hit else [1, 2, 4])
-                self.assertEqual(free[0], total_blocks)
+        kv_single = _FakeKV(is_estimating=False, max_requests=2, num_locality_domains=1)
+        cfg_single = _make_config(enable_padding=False, sizes=[1, 2, 4])
+        kept_single = admit_limit.apply_admit_limit(
+            cfg_single,
+            _make_runner(cfg_single.cuda_graph_batch_sizes),
+            _make_rm(kv_single),
+            None,
+            _mapping(),
+        )
+        self.assertEqual(kept_single, [1, 2])
+        self.assertEqual(kv_single.recorded_locality_domains, [None, None])
 
 
 if __name__ == "__main__":

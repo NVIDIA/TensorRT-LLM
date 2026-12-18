@@ -104,26 +104,16 @@ def _scheduler_counts_osl(
     config: DecoderRunnerConfig,
     kv_cache_manager: Any,
 ) -> bool | None:
-    """Return True if the scheduler reserves expected_isl + expected_osl, False for expected_isl only, or None."""
+    """Return False for policies KVCacheV2Scheduler admits on prompt length only, or None."""
+    del kv_cache_manager
     policy = config.capacity_scheduler_policy
-    if policy is None:
-        return None
-    if isinstance(kv_cache_manager, KVCacheManagerV2):
-        # KVCacheV2Scheduler treats GUARANTEED_NO_EVICT and STATIC_BATCH as MAX_UTILIZATION
-        # (prompt-only reservation on admission).
-        if policy in (
-            CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
-            CapacitySchedulerPolicy.MAX_UTILIZATION,
-            CapacitySchedulerPolicy.STATIC_BATCH,
-        ):
-            return False
-        return None
     if policy in (
         CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        CapacitySchedulerPolicy.MAX_UTILIZATION,
         CapacitySchedulerPolicy.STATIC_BATCH,
     ):
-        return True
-    if policy == CapacitySchedulerPolicy.MAX_UTILIZATION:
+        # KVCacheV2Scheduler treats GUARANTEED_NO_EVICT and STATIC_BATCH as MAX_UTILIZATION
+        # (prompt-only reservation on admission).
         return False
     return None
 
@@ -265,64 +255,10 @@ def _cut_estimation_admit_bound(
     return kept
 
 
-_KV_CAPACITY_ERROR_MARKERS = (
-    "kv cache",
-    "out of memory",
-    "cannot allocate",
-    "no free",
-    "free block",
-    "insufficient",
-    "not enough",
-)
-_KV_INVARIANT_ERROR_MARKERS = ("shouldn't happen",)
-
-
-def _is_kv_capacity_error(exc: RuntimeError) -> bool:
-    msg = str(exc).lower()
-    if any(marker in msg for marker in _KV_INVARIANT_ERROR_MARKERS):
-        return False
-    return any(marker in msg for marker in _KV_CAPACITY_ERROR_MARKERS)
-
-
-def _v1_has_free_blocks(
-    kv_cache_manager: Any,
-    trial_tokens: int,
-    draft_reserve: int,
-    beam_width: int,
-    *,
-    check_with_reuse: bool = False,
-) -> bool:
-    """Return False when one trial needs more blocks than are free without reuse.
-
-    V1's ``add_dummy_requests`` only checks ``free_blocks < 1`` before calling
-    the native allocator, which throws an invariant-style ``RuntimeError`` when
-    a request needs more blocks than remain.
-    """
-    if (
-        isinstance(kv_cache_manager, KVCacheManagerV2)
-        or not hasattr(kv_cache_manager, "get_num_free_blocks")
-        or getattr(kv_cache_manager, "is_vswa", False)
-        or (not check_with_reuse and getattr(kv_cache_manager, "enable_block_reuse", False))
-    ):
-        return True
-    tokens_per_block = getattr(kv_cache_manager, "tokens_per_block", None)
-    if not isinstance(tokens_per_block, int) or tokens_per_block <= 0:
-        return True
-    extra_kv = int(getattr(kv_cache_manager, "num_extra_kv_tokens", 0) or 0)
-    total_tokens = trial_tokens + extra_kv + draft_reserve
-    window_vec = getattr(kv_cache_manager, "max_attention_window_vec", None)
-    if window_vec:
-        valid_windows = [int(w) for w in window_vec if w is not None and int(w) > 0]
-        if valid_windows:
-            total_tokens = min(total_tokens, min(valid_windows))
-    min_blocks = ((total_tokens + tokens_per_block - 1) // tokens_per_block) * max(1, beam_width)
-    return int(kv_cache_manager.get_num_free_blocks()) >= min_blocks
-
-
 def _measure_final_admit_limit(
     config: DecoderRunnerConfig,
     resource_manager: ResourceManager,
-    kv_cache_manager: Any,
+    kv_cache_manager: KVCacheManagerV2,
     draft: _DraftShape,
     *,
     expected_isl: int,
@@ -344,69 +280,36 @@ def _measure_final_admit_limit(
         shared_prefix_tokens=shared_prefix_tokens,
         counts_osl=counts_osl,
     )
-    initial_free_blocks = (
-        int(kv_cache_manager.get_num_free_blocks())
-        if hasattr(kv_cache_manager, "get_num_free_blocks")
-        else None
-    )
-    initial_draft_free_blocks = (
-        int(draft_kv.get_num_free_blocks())
-        if draft_kv is not None and hasattr(draft_kv, "get_num_free_blocks")
-        else None
-    )
+    num_locality_domains = int(getattr(kv_cache_manager, "num_locality_domains", 1) or 1)
     allocated: list[Any] = []
-    caught_exc: RuntimeError | None = None
     unexpected_exc: Exception | None = None
-    draft_reserve = draft.kv_reserve if draft.kv_reserve is not None else draft.tokens
     try:
         while len(allocated) < max_size:
             count = len(allocated)
             trial_tokens = max(1, tokens - shared) if count else tokens
-            if not _v1_has_free_blocks(
-                kv_cache_manager, trial_tokens, draft_reserve, config.max_beam_width
-            ) or (
-                draft_kv is not None
-                and not _v1_has_free_blocks(
-                    draft_kv, trial_tokens, draft_reserve, config.max_beam_width
-                )
-            ):
-                break
-            try:
-                requests = kv_cache_manager.add_dummy_requests(
-                    request_ids=[count],
-                    token_nums=[trial_tokens],
-                    is_gen=True,
-                    max_num_draft_tokens=draft.tokens,
-                    kv_reserve_draft_tokens=draft.kv_reserve,
-                    use_mrope=config.use_mrope,
-                    max_beam_width=config.max_beam_width,
-                    draft_kv_cache_manager=draft_kv,
-                )
-            except RuntimeError as exc:
-                reuse_exhausted = (
-                    draft_kv is None
-                    and getattr(kv_cache_manager, "enable_block_reuse", False)
-                    and str(exc).partition(" (")[0] == "No free block found. This shouldn't happen!"
-                    and exc.__context__ is None
-                    and not _v1_has_free_blocks(
-                        kv_cache_manager,
-                        trial_tokens,
-                        draft_reserve,
-                        config.max_beam_width,
-                        check_with_reuse=True,
-                    )
-                )
-                if isinstance(kv_cache_manager, KVCacheManagerV2) or not (
-                    _is_kv_capacity_error(exc) or reuse_exhausted
-                ):
-                    unexpected_exc = exc
-                    raise
-                caught_exc = exc
-                requests = None
+            locality_kwargs: dict[str, Any] = (
+                {"locality_domain_ids": [count % num_locality_domains]}
+                if num_locality_domains > 1
+                else {}
+            )
+            requests = kv_cache_manager.add_dummy_requests(
+                request_ids=[count],
+                token_nums=[trial_tokens],
+                is_gen=True,
+                max_num_draft_tokens=draft.tokens,
+                kv_reserve_draft_tokens=draft.kv_reserve,
+                use_mrope=config.use_mrope,
+                max_beam_width=config.max_beam_width,
+                draft_kv_cache_manager=draft_kv,
+                **locality_kwargs,
+            )
             if not requests:
                 break
             allocated.extend(requests)
         return len(allocated)
+    except Exception as exc:  # noqa: BLE001
+        unexpected_exc = exc
+        raise
     finally:
         cleanup_exc: Exception | None = None
         for req in allocated:
@@ -423,18 +326,6 @@ def _measure_final_admit_limit(
                         cleanup_exc = exc
         if cleanup_exc is not None and unexpected_exc is None:
             raise cleanup_exc
-        if caught_exc is not None and unexpected_exc is None:
-            target_leaked = (
-                initial_free_blocks is not None
-                and int(kv_cache_manager.get_num_free_blocks()) < initial_free_blocks
-            )
-            draft_leaked = (
-                draft_kv is not None
-                and initial_draft_free_blocks is not None
-                and int(draft_kv.get_num_free_blocks()) < initial_draft_free_blocks
-            )
-            if target_leaked or draft_leaked:
-                raise caught_exc
 
 
 def apply_admit_limit(
@@ -472,18 +363,6 @@ def apply_admit_limit(
     counts_osl = (
         _scheduler_counts_osl(config, kv_cache_manager) if kv_cache_manager is not None else None
     )
-    request_tokens = (
-        _request_shape(
-            config,
-            kv_cache_manager,
-            expected_isl=expected_isl,
-            expected_osl=expected_osl,
-            shared_prefix_tokens=shared_prefix_tokens,
-            counts_osl=counts_osl,
-        )[0]
-        if expected_isl is not None and expected_osl is not None and counts_osl is not None
-        else 0
-    )
     ineligible = [
         reason
         for ok, reason in (
@@ -493,6 +372,10 @@ def apply_admit_limit(
             ),
             (bool(sizes), "no decode CUDA graph batch sizes"),
             (kv_cache_manager is not None, "no KV cache manager"),
+            (
+                kv_cache_manager is None or isinstance(kv_cache_manager, KVCacheManagerV2),
+                "KV cache manager is not KVCacheManagerV2",
+            ),
             (
                 getattr(kv_cache_manager, "context_swa_layer_limit", None) is None,
                 "the KV cache limits context sliding-window layers",
@@ -504,11 +387,6 @@ def apply_admit_limit(
             (
                 not getattr(kv_cache_manager, "keeps_recurrent_state", False),
                 "the KV cache keeps recurrent state",
-            ),
-            (
-                isinstance(kv_cache_manager, KVCacheManagerV2)
-                or not _has_sliding_window([kv_cache_manager], request_tokens),
-                "the V1 KV cache has sliding-window layers shorter than a request",
             ),
             (
                 getattr(kv_cache_manager, "prompt_budget", None) is None,
