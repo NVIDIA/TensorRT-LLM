@@ -39,6 +39,10 @@ l0_gb200_multi_gpus:
   # Synthetic weights cover Engram head/row shards and TP/EP shared-expert collectives.
   - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
   - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
+  # Vocab-parallel token selection over TP2/TP4 vocab shards, MNNVL and default all-reduce,
+  # and the pair exchange next to large bf16 one-shot all-reduces.
+  - unittest/_torch/multi_gpu/test_vocab_parallel_selection.py
+  - unittest/_torch/multi_gpu/test_group_sharded_sampling.py
   # Dynamic expert parallelism at attention TP against the static expert split.
   - unittest/_torch/moe/features/test_moe_ep_dynamic.py
   # Two-rank cases include uneven/empty attention-DP batches.
@@ -187,6 +191,8 @@ l0_gb200_multi_gpus:
   - unittest/_torch/moe/features/test_halo_r_relay.py::test_halo_r_traps TIMEOUT (10) ISOLATION
   # HALO-R under BreakableCUDAGraphRunner: two MegaMoE layers warmed up, captured, replayed, and a capture aborted.
   - unittest/_torch/moe/features/test_halo_r_breakable_graph.py TIMEOUT (10) ISOLATION
+  # Pre-merge runs it on GB200 only.
+  - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
   # MNNVL all-reduce + residual RMSNorm kernels (slot / two-shot / MoE fold / GEMM).
   - unittest/_torch/multi_gpu/test_mnnvl_fused_allreduce_norm.py
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=2-pp4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]

@@ -87,8 +87,10 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_head_chunked_exchange[4]
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_whole_group_dynamic_fp8
   # GLM-5.3-Flash FP8 modeling_v2 target: the fused all-reduce + mHC boundary, one 4-rank matrix
-  # (it skips with fewer than 4 GPUs, so the l0_b200 directory entry cannot run it).
+  # (it skips with fewer than 4 GPUs, so the l0_b200 directory entry cannot run it), and the whole
+  # model with MTP-3: GSM8K, its acceptance length and the metadata contract.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
+  - accuracy/modeling_v2/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_accuracy.py::TestModelingV2Glm53FlashFp8Sm10xTp4::test_gsm8k_mtp3
 - condition:
     ranges:
       system_gpu_count:
