@@ -999,7 +999,10 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
 )
 @torch.inference_mode()
 def test_gdn_replay_batch_schedule(
-    indirect: bool, mode: Literal["cached", "native", "tcgen05"], fp8: bool
+    indirect: bool,
+    mode: Literal["cached", "native", "tcgen05"],
+    fp8: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Scheduled graph buckets share history across widths and commit strategies."""
     from tensorrt_llm._torch.modules.fla.cache_manager import GDNCachedReplayState
@@ -1032,7 +1035,7 @@ def test_gdn_replay_batch_schedule(
     if fused and not is_sm_100f():
         pytest.skip("Fused scheduled replay requires SM100-family hardware")
     torch.manual_seed(29)
-    layers, max_batch, capacity, slots = 2, 16, 8, 33
+    layers, max_batch, capacity, slots = 2, 17, 8, 35
     heads, value_heads, dim = 1, 2, 128 if fused else 32
     channels = (2 * heads + value_heads) * dim
     if indirect:
@@ -1112,8 +1115,17 @@ def test_gdn_replay_batch_schedule(
         persistent.append(buffer)
     buckets: dict[int, _ReplayScheduleBucket] = {}
     flushes = 0
-    for step, batch_size in enumerate([2, 15, 3, 16, 2, 16] * 4):
-        width = {2: 8, 3: 3, 15: 2, 16: 1}[batch_size]
+    tcgen05_launches = None
+    if mode == "tcgen05":
+        from unittest.mock import Mock
+
+        from tensorrt_llm._torch.kernels.blackwell import gdn_verify_tcgen05 as tcgen05
+
+        tcgen05_launches = Mock(wraps=tcgen05.gdn_verify_tcgen05)
+        monkeypatch.setattr(tcgen05, "gdn_verify_tcgen05", tcgen05_launches)
+
+    for step, batch_size in enumerate([2, 15, 3, 16, 2, 17] * 4):
+        width = {2: 8, 3: 3, 15: 2, 16: 2, 17: 1}[batch_size]
         if batch_size not in buckets:
             si = torch.arange(1, batch_size + 1, device="cuda", dtype=torch.int32)
             ri = si + max_batch
@@ -1186,15 +1198,15 @@ def test_gdn_replay_batch_schedule(
         def run_step() -> None:
             mm.state_indices[:batch_size].copy_(si)
             mm.replay_state_indices = ri
-            mm._prepare_replay_work_items(attn)
-            metadata = state.get_replay_metadata()._replace(active_width=mm.replay_active_width)
+            mm.prepare_steady_gen_step(attn)
+            spec = SimpleNamespace(runtime_draft_len=width - 1)
+            context = layer._iteration_context(attn, mm, spec, has_layer_cache=True)
+            assert context.step_width == width
             for i in range(layers):
                 if fused:
                     layer.layer_idx = i
                     layer.conv1d = SimpleNamespace(weight=weights[i], bias=None)
-                    plan = layer._fused_verify_plan(
-                        attn, SimpleNamespace(runtime_draft_len=width - 1), batch_size * width
-                    )
+                    plan = layer._fused_verify_plan(attn, spec, batch_size * width)
                     assert (plan is None) == (width == 1)
                     if plan is not None:
                         normed[i].copy_(
@@ -1232,13 +1244,13 @@ def test_gdn_replay_batch_schedule(
                     states[i],
                     si,
                     batch_size,
-                    width,
-                    metadata,
+                    context.step_width,
+                    context.replay_metadata,
                     caches[i],
-                    mm.replay_work_items[:batch_size] if not fused and batch_size >= 16 else None,
-                    mm.replay_n_writes if not fused and batch_size >= 16 else None,
+                    context.replay_work_items,
+                    context.replay_n_writes,
                     output_d=out[i],
-                    use_all_layer_commit=not fused and batch_size >= 16,
+                    use_all_layer_commit=context.use_cached_replay_all_layer_commit,
                     replay_indices_d=ri,
                 )
                 if fused:
@@ -1311,3 +1323,8 @@ def test_gdn_replay_batch_schedule(
         torch.testing.assert_close(state.prev_num_accepted_tokens, ref_lengths)
         torch.testing.assert_close(state.cache_buf_idx, ref_buffers)
     assert flushes > 0
+    if tcgen05_launches is not None:
+        assert {
+            call.args[0].shape[0] // call.args[10].numel()
+            for call in tcgen05_launches.call_args_list
+        } == {2, 3, 8}

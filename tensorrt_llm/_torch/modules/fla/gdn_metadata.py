@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 from enum import Enum
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 
@@ -36,7 +36,12 @@ from .flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from .inforward_snapshot import InforwardSnapshotEntry
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.fla.cache_manager import GDNReplayManagerMixin
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import GdnIterationContext
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+        CppMambaHybridCacheManager,
+        MambaCacheManager,
+    )
 
 
 class GDNVerifyMode(str, Enum):
@@ -59,15 +64,19 @@ def validate_replay_active_width(
 ) -> None:
     """Check a step's width against capacity and the backend's width contract.
 
-    Width includes the target token, so a step with zero drafts has width one.
-    Allocation sizes remain unchanged when the active width changes.
+    Args:
+        active_width: Number of tokens verified per request, including the target.
+        capacity: Maximum number of tokens reserved per request.
+        supports_dynamic_draft_len: Whether the backend accepts a width below capacity.
     """
-    assert 1 <= active_width <= capacity, (
-        f"GDN replay active width exceeds allocated capacity: {active_width} not in 1..{capacity}"
-    )
-    assert supports_dynamic_draft_len or active_width == capacity, (
-        f"GDN replay does not support dynamic draft length yet: {active_width} != {capacity}"
-    )
+    if not 1 <= active_width <= capacity:
+        raise RuntimeError(
+            f"GDN replay active width exceeds allocated capacity: {active_width} not in 1..{capacity}"
+        )
+    if not supports_dynamic_draft_len and active_width != capacity:
+        raise RuntimeError(
+            f"GDN replay requires a fixed verification width: {active_width} != {capacity}"
+        )
 
 
 class InforwardSnapshotSplit(NamedTuple):
@@ -287,8 +296,11 @@ class GDNMambaMetadata(Mamba2Metadata):
         mode = getattr(kv_cache_manager, "gdn_verify_mode", None)
         if mode in (None, GDNVerifyMode.INTERMEDIATE):
             return
-        get_replay_metadata = getattr(kv_cache_manager, "get_replay_state_update_metadata")
-        replay_metadata = get_replay_metadata()
+        manager = cast(
+            "GDNReplayManagerMixin | CppMambaHybridCacheManager | MambaCacheManager",
+            kv_cache_manager,
+        )
+        replay_metadata = manager.get_replay_state_update_metadata()
         if replay_metadata is None:
             return
         batch_size = attn_metadata.seq_lens.shape[0]
@@ -299,13 +311,12 @@ class GDNMambaMetadata(Mamba2Metadata):
             return
         num_decode_tokens = attn_metadata.num_tokens - attn_metadata.num_ctx_tokens
         width, remainder = divmod(num_decode_tokens, num_decodes)
-        assert remainder == 0, "GDN replay requires one verification width for all decode rows"
+        if remainder:
+            raise RuntimeError("GDN replay requires one verification width for all decode rows")
         validate_replay_active_width(
             width,
             replay_metadata.replay_step_width,
-            supports_dynamic_draft_len=getattr(
-                kv_cache_manager, "supports_dynamic_draft_len", False
-            ),
+            supports_dynamic_draft_len=manager.supports_dynamic_draft_len,
         )
         self.replay_active_width = width
         # FlashInfer ring replay folds in-kernel and never reads work items.
@@ -313,12 +324,12 @@ class GDNMambaMetadata(Mamba2Metadata):
             return
         use_mtp = mode is GDNVerifyMode.MTP_REPLAY
         # Fused small-batch replay reads the slots directly in the forward.
-        if not use_mtp and getattr(
-            kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False
+        if (
+            not use_mtp
+            and manager.use_gdn_cached_replay_all_layer_commit
+            and not manager.gdn_replay_partitioned(num_decodes)
         ):
-            replay_partitioned = getattr(kv_cache_manager, "gdn_replay_partitioned")
-            if not replay_partitioned(num_decodes):
-                return
+            return
         if device_copy.CHECK_MODE:
             expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
             expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
@@ -336,8 +347,22 @@ class GDNMambaMetadata(Mamba2Metadata):
             self.replay_state_indices[num_contexts:batch_size],
             self.replay_work_items,
             self.replay_n_writes,
-            active_width=width,
+            step_width=width,
         )
+
+    def replay_step_width(self, runtime_draft_len: int) -> int:
+        """Return the prepared width for the runtime draft length.
+
+        Args:
+            runtime_draft_len: Number of draft tokens selected for the step.
+        """
+        width = self.replay_active_width
+        if width != runtime_draft_len + 1:
+            raise RuntimeError(
+                f"GDN replay metadata width {width} does not match runtime draft length "
+                f"{runtime_draft_len} plus the target token"
+            )
+        return width
 
     def _prepare_inforward_split(
         self,

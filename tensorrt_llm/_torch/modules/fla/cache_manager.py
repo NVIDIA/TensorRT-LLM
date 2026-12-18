@@ -89,22 +89,17 @@ GDN_MTP_REPLAY_HISTORY_SIZE = 16
 
 
 class ReplayStateUpdateMetadata(NamedTuple):
-    """Shared tensors and allocated sizes for replay state updates.
-
-    ``replay_step_width`` is the maximum candidate capacity. ``active_width``
-    selects the current step without changing allocation sizes.
-    """
+    """Replay bookkeeping and maximum candidate storage for the cache."""
 
     prev_num_accepted_tokens: torch.Tensor
-    cache_buf_idx: torch.Tensor
-    replay_step_width: int
+    cache_buf_idx: torch.Tensor | None
+    max_step_width: int
     replay_history_size: int
-    active_width: int | None = None
 
     @property
-    def step_width(self) -> int:
-        """Verification width for this step, or capacity for a fixed-width caller."""
-        return self.replay_step_width if self.active_width is None else self.active_width
+    def replay_step_width(self) -> int:
+        """Return the capacity for callers that use a fixed step width."""
+        return self.max_step_width
 
 
 def _advance_replay_state(
@@ -112,20 +107,26 @@ def _advance_replay_state(
     replay_indices: torch.Tensor,
     accepted_tokens: torch.Tensor,
     is_dummy_request: torch.Tensor | None = None,
+    *,
+    step_width: int | None = None,
 ) -> None:
     """Advance double-buffered replay bookkeeping of ``replay_indices`` after a verify step."""
     slots = replay_indices.long()
     accepted_tokens = accepted_tokens.to(replay_metadata.prev_num_accepted_tokens.dtype)
     previous = replay_metadata.prev_num_accepted_tokens[slots]
-    wrote_checkpoint = previous + replay_metadata.step_width > replay_metadata.replay_history_size
+    if step_width is None:
+        step_width = replay_metadata.max_step_width
+    wrote_checkpoint = previous + step_width > replay_metadata.replay_history_size
     next_accepted = torch.where(wrote_checkpoint, accepted_tokens, previous + accepted_tokens)
-    cache_buffer = replay_metadata.cache_buf_idx[slots]
+    cache_buf_idx = replay_metadata.cache_buf_idx
+    assert cache_buf_idx is not None
+    cache_buffer = cache_buf_idx[slots]
     next_cache_buffer = torch.where(wrote_checkpoint, 1 - cache_buffer, cache_buffer)
     if is_dummy_request is not None:
         next_accepted = torch.where(is_dummy_request, previous, next_accepted)
         next_cache_buffer = torch.where(is_dummy_request, cache_buffer, next_cache_buffer)
     replay_metadata.prev_num_accepted_tokens[slots] = next_accepted
-    replay_metadata.cache_buf_idx[slots] = next_cache_buffer
+    cache_buf_idx[slots] = next_cache_buffer
 
 
 def _advance_ring_start(
@@ -143,7 +144,7 @@ def _advance_ring_start(
 
     slots = replay_indices.long()
     prev_len = replay_metadata.prev_num_accepted_tokens[slots]
-    flushed = prev_len + replay_metadata.replay_step_width > replay_metadata.replay_history_size
+    flushed = prev_len + replay_metadata.max_step_width > replay_metadata.replay_history_size
     if is_dummy_request is not None:
         flushed = flushed & ~is_dummy_request
     base = cache_base[slots]
@@ -338,14 +339,6 @@ class GDNReplayState(ABC):
     def validate(self, context: MambaStateLayout) -> None:
         if context.spec_config is None:
             raise ValueError("GDN replay requires speculative decoding")
-        if (
-            context.mamba_pp_layers
-            and getattr(context.spec_config, "draft_len_schedule", None) is not None
-            and not self.supports_dynamic_draft_len
-        ):
-            raise ValueError(
-                "GDN draft-length schedules require GDN MTP replay or Triton-format cached replay"
-            )
         if context.n_groups_per_rank <= 0 and context.mamba_pp_layers:
             raise ValueError("GDN replay requires at least one state group per rank")
 
@@ -468,15 +461,19 @@ class GDNReplayState(ABC):
         batch: MambaAcceptanceBatch,
         metadata: ReplayStateUpdateMetadata,
         replay_indices: torch.Tensor,
+        step_width: int,
     ) -> None:
         if self._linear_steps and self._stacked_conv is not None:
-            self._promote_conv_states_and_advance_replay(batch, metadata, replay_indices)
+            self._promote_conv_states_and_advance_replay(
+                batch, metadata, replay_indices, step_width
+            )
             return
         _advance_replay_state(
             metadata,
             replay_indices,
             batch.num_accepted_tokens,
             batch.is_dummy_request,
+            step_width=step_width,
         )
         _promote_intermediate_states(
             self._conv_states, self.intermediate_conv, batch, self._stacked_conv
@@ -487,6 +484,7 @@ class GDNReplayState(ABC):
         batch: MambaAcceptanceBatch,
         metadata: ReplayStateUpdateMetadata,
         replay_indices: torch.Tensor,
+        step_width: int,
     ) -> None:
         """Replay-path update after a linear speculative step, in one launch.
 
@@ -508,7 +506,7 @@ class GDNReplayState(ABC):
             replay_pnat=metadata.prev_num_accepted_tokens,
             replay_cache_buf_idx=metadata.cache_buf_idx,
             dummy_request_mask=batch.is_dummy_request,
-            replay_step_width=metadata.step_width,
+            step_width=step_width,
             replay_history_size=metadata.replay_history_size,
             replay_indices=replay_indices,
         )
@@ -519,7 +517,7 @@ class GDNReplayState(ABC):
         return ReplayStateUpdateMetadata(
             prev_num_accepted_tokens=self.prev_num_accepted_tokens,
             cache_buf_idx=self.cache_buf_idx,
-            replay_step_width=self.replay_step_width,
+            max_step_width=self.replay_step_width,
             replay_history_size=self.replay_history_size,
         )
 
@@ -710,16 +708,9 @@ class GDNCachedReplayState(GDNReplayState):
         metadata = self.get_replay_metadata()
         if metadata is None:
             raise RuntimeError("GDN replay buffers are not bound")
-        if self.supports_dynamic_draft_len:
-            metadata = metadata._replace(
-                active_width=getattr(
-                    batch.attention_metadata.mamba_metadata,
-                    "replay_active_width",
-                    self.replay_step_width,
-                )
-            )
+        step_width = batch.attention_metadata.mamba_metadata.replay_active_width
         replay_indices = batch.destination_state_indices if replay_slots is None else replay_slots
-        self._finish_conv_and_replay_advance(batch, metadata, replay_indices)
+        self._finish_conv_and_replay_advance(batch, metadata, replay_indices, step_width)
 
     def commit_all_layers(self, attention_metadata: object, num_decodes: int) -> None:
         """Commit every local GDN checkpoint using one partitioned launch."""
@@ -879,7 +870,9 @@ class GDNFlashInferRingReplayState(GDNReplayState):
             replay_indices,
             batch.is_dummy_request,
         )
-        self._finish_conv_and_replay_advance(batch, metadata, replay_indices)
+        self._finish_conv_and_replay_advance(
+            batch, metadata, replay_indices, metadata.max_step_width
+        )
 
     @override
     def shutdown(self) -> None:
@@ -1120,7 +1113,7 @@ class GDNMtpReplayState(GDNReplayState):
         return ReplayStateUpdateMetadata(
             prev_num_accepted_tokens=self.prev_num_accepted_tokens,
             cache_buf_idx=None,
-            replay_step_width=self.replay_step_width,
+            max_step_width=self.replay_step_width,
             replay_history_size=self.replay_history_size,
         )
 
@@ -1271,6 +1264,13 @@ def _gdn_replay_gate(
     return use_replay, reasons
 
 
+def _has_runtime_draft_length(spec_config: object | None) -> bool:
+    return (
+        getattr(spec_config, "draft_len_schedule", None) is not None
+        or getattr(spec_config, "acceptance_rate_threshold", None) is not None
+    )
+
+
 def select_gdn_replay_state(
     *,
     spec_config: object | None,
@@ -1295,6 +1295,14 @@ def select_gdn_replay_state(
             f"{manager_cls.__name__} was selected, so the non-replay MTP path will be used"
         )
         use_replay = False
+    if (
+        use_replay
+        and issubclass(manager_cls, CppMambaHybridCacheManager)
+        and _has_runtime_draft_length(spec_config)
+    ):
+        raise ValueError(
+            "Dynamic draft lengths with GDN replay require use_kv_cache_manager_v2=True"
+        )
     logger.info(f"GDN replay state update: {'ENABLED' if use_replay else 'DISABLED'}")
     return GDNCachedReplayState(spec_config.tokens_per_gen_step) if use_replay else None
 
@@ -1312,6 +1320,8 @@ def _flashinfer_ring_replay_reason(
     reason = None
     if not replay_enabled:
         reason = "requires GDN replay to be enabled"
+    elif _has_runtime_draft_length(spec_config):
+        reason = "requires a fixed draft length"
     elif layout.conv_state_layout != "q_k_v":
         reason = "requires the q_k_v convolution state layout"
     elif not is_flashinfer_cached_replay_available():
@@ -1372,7 +1382,16 @@ def create_gdn_state(
     if allow_flashinfer_ring and _use_flashinfer_ring_replay(manager, state is not None):
         logger.info("GDN replay kernel: FlashInfer ring buffer")
         state = GDNFlashInferRingReplayState(manager.spec_config.tokens_per_gen_step)
-    elif state is not None and manager.gdn_mtp_replay:
+    elif (
+        state is not None
+        and manager.gdn_mtp_replay
+        and not (
+            allow_flashinfer_ring
+            and is_gdn_flashinfer_replay_enabled()
+            and bool(manager._state_layout.mamba_pp_layers)
+            and _has_runtime_draft_length(manager.spec_config)
+        )
+    ):
         # The model's GDN layers can verify with the GDN MTP replay kernels;
         # configurations they cannot serve keep the cached replay.
         reason = manager._gdn_mtp_layer_unsupported_reason
@@ -1449,6 +1468,7 @@ def _estimated_gdn_replay_state(
             gdn_mtp_replay = has_gdn_layer and layer_reason is None
         if (
             gdn_mtp_replay
+            and not (requested and _has_runtime_draft_length(spec_config))
             and layer_reason is None
             and _gdn_mtp_replay_unsupported_reason(layout, spec_config) is None
         ):

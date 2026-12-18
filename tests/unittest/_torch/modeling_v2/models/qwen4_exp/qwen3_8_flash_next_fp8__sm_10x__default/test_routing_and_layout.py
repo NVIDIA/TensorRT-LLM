@@ -305,11 +305,6 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
             "linear chain",
         ),
         (
-            dict(member="tep4", spec_config=MTPDecodingConfig(max_draft_len=3, max_concurrency=8)),
-            {},
-            "draft length",
-        ),
-        (
             dict(
                 member="tp1",
                 spec_config=MTPDecodingConfig(max_draft_len=3, draft_len_schedule={4: 3, 8: 0}),
@@ -390,7 +385,6 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
         "draft8",
         "max-total-draft",
         "runtime-draft-length",
-        "draft-length-schedule",
         "pp2",
         "two-nodes",
         "dep4-lm-head-tp",

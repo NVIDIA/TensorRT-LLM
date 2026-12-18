@@ -51,12 +51,7 @@ from ...utils import (
     is_gdn_replay_enabled,
     is_torch_compiling,
 )
-from ..fla.gdn_metadata import (
-    GDNMambaMetadata,
-    GDNVerifyMode,
-    InforwardSnapshotSplit,
-    validate_replay_active_width,
-)
+from ..fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode, InforwardSnapshotSplit
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -134,6 +129,7 @@ class GdnIterationContext(NamedTuple):
     num_prefill: int
     num_decodes: int
     is_target_verify: bool
+    step_width: int | None
     intermediate_state_indices: Optional[torch.Tensor]
     use_replay: bool
     replay_metadata: object
@@ -1405,21 +1401,19 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             or kv_cache_manager.gdn_replay_partitioned(num_decodes)
         ):
             return None
-        draft_token_num = spec_metadata.runtime_draft_len + 1
+        mamba_metadata = attn_metadata.mamba_metadata
+        draft_token_num = mamba_metadata.replay_active_width
         replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
-        if replay_metadata is None or num_rows != num_decodes * draft_token_num:
+        if (
+            replay_metadata is None
+            or draft_token_num < _FUSED_VERIFY_MIN_TOKENS
+            or num_rows != num_decodes * draft_token_num
+        ):
             return None
-        validate_replay_active_width(
-            draft_token_num,
-            replay_metadata.replay_step_width,
-            supports_dynamic_draft_len=getattr(
-                kv_cache_manager, "supports_dynamic_draft_len", False
-            ),
-        )
+        draft_token_num = mamba_metadata.replay_step_width(spec_metadata.runtime_draft_len)
         layer_cache = kv_cache_manager.mamba_layer_cache(self.layer_idx)
         if layer_cache is None or layer_cache.intermediate_conv_window is None:
             return None
-        mamba_metadata = attn_metadata.mamba_metadata
         state_indices = mamba_metadata.state_indices[:num_decodes]
         replay_indices = mamba_metadata.replay_state_indices[:num_decodes]
         if not (
@@ -1666,9 +1660,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         assert replay_metadata is not None, (
             "GDN replay enabled but replay metadata was not allocated."
         )
-        validate_replay_active_width(
-            draft_token_num, replay_metadata.replay_step_width, supports_dynamic_draft_len=True
-        )
         if gdn_mtp_replay is None:
             raise RuntimeError("GDN MTP replay requires CUTLASS DSL")
         if self.conv1d.bias is not None or self.activation not in ("silu", "swish"):
@@ -1737,16 +1728,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         assert replay_metadata is not None, (
             "GDN replay enabled but replay metadata was not allocated."
         )
-        validate_replay_active_width(
-            draft_token_num,
-            replay_metadata.replay_step_width,
-            supports_dynamic_draft_len=(
-                layer_cache.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
-                and getattr(replay_metadata, "active_width", None) is not None
-            ),
-        )
-        if getattr(replay_metadata, "active_width", None) is not None:
-            assert draft_token_num == replay_metadata.active_width
         if draft_token_num > 8 or replay_metadata.replay_history_size > 16:
             raise RuntimeError(
                 "GDN cached replay requires draft_token_num <= 8 and replay_history_size <= 16."
@@ -1824,7 +1805,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         num_decodes = kwargs["num_decodes"]
 
         if is_target_verify:
-            draft_token_num = spec_metadata.runtime_draft_len + 1
+            draft_token_num = kwargs.get("step_width")
+            if draft_token_num is None:
+                draft_token_num = spec_metadata.runtime_draft_len + 1
             assert num_decodes > 0
             assert mixed_qkv.shape[0] == num_decodes * draft_token_num
             assert a.shape[0] == num_decodes * draft_token_num
@@ -2148,7 +2131,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             if is_target_verify:
                 a_d = a[num_prefill_tokens:]
                 b_d = b[num_prefill_tokens:]
-                draft_token_num = spec_metadata.runtime_draft_len + 1
+                draft_token_num = kwargs.get("step_width")
+                if draft_token_num is None:
+                    draft_token_num = spec_metadata.runtime_draft_len + 1
                 assert num_decodes > 0
                 assert mixed_qkv_d.shape[0] == num_decodes * draft_token_num
                 assert a_d.shape[0] == num_decodes * draft_token_num
@@ -2307,7 +2292,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     g_is_linear=g_linear,
                 )
 
-            draft_token_num = spec_metadata.runtime_draft_len + 1
             if use_mtp_replay:
                 output_d = None
                 if output is not None:
@@ -2984,23 +2968,27 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             and kv_cache_manager.is_speculative()
             and has_layer_cache
         )
-        intermediate_state_indices = (
-            _verify_intermediate_state_indices(kv_cache_manager, num_decodes, state_indices.device)
-            if is_target_verify
-            else None
-        )
         verify_mode = kv_cache_manager.gdn_verify_mode if is_target_verify else None
         replay_metadata = (
             kv_cache_manager.get_replay_state_update_metadata()
             if verify_mode not in (None, GDNVerifyMode.INTERMEDIATE)
             else None
         )
+        # Without replay history, a target-only step updates both base states in place.
+        if is_target_verify and replay_metadata is None and num_decode_tokens == num_decodes:
+            is_target_verify = False
+        intermediate_state_indices = (
+            _verify_intermediate_state_indices(kv_cache_manager, num_decodes, state_indices.device)
+            if is_target_verify
+            else None
+        )
         use_replay = replay_metadata is not None
         use_mtp_replay = use_replay and verify_mode is GDNVerifyMode.MTP_REPLAY
-        if use_replay and getattr(kv_cache_manager, "supports_dynamic_draft_len", False):
-            replay_metadata = replay_metadata._replace(
-                active_width=mamba_metadata.replay_active_width
-            )
+        step_width = (
+            mamba_metadata.replay_step_width(spec_metadata.runtime_draft_len)
+            if replay_metadata is not None
+            else None
+        )
         replay_is_dummy = None
         if use_mtp_replay:
             dummy_mask = kv_cache_manager.get_replay_dummy_request_mask()
@@ -3054,6 +3042,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             num_prefill=num_prefills,
             num_decodes=num_decodes,
             is_target_verify=is_target_verify,
+            step_width=step_width,
             intermediate_state_indices=intermediate_state_indices,
             use_replay=use_replay,
             replay_metadata=replay_metadata,

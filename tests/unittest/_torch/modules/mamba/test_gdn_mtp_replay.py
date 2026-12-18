@@ -634,7 +634,7 @@ def test_batch_scheduled_replay_and_commit(indirect: bool) -> None:
             )
             ref_output.append(expected)
 
-        def run_step():
+        def run_step() -> None:
             work[:, 2].copy_(lengths.index_select(0, ri.long()))
             for layer in range(layers):
                 gdn_mtp_replay(
