@@ -151,7 +151,9 @@ def create_kv_cache_transceiver(
     kv_cache_manager: KVCacheManager | KVCacheManagerV2,
     attention_type: AttentionTypeCpp,
     cache_transceiver_config: CacheTransceiverConfig,
-    mamba_cache_manager: Optional[BaseMambaCacheManager] = None
+    mamba_cache_manager: Optional[BaseMambaCacheManager] = None,
+    *,
+    enable_kv_sleep: bool = False,
 ) -> Optional["KvCacheTransceiver"]:
     resolve_cache_transceiver_config(cache_transceiver_config)
     lifecycle_policy = getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
@@ -253,8 +255,11 @@ def create_kv_cache_transceiver(
             KvCacheTransceiverV2
         logger.info("Using KvCacheTransceiverV2")
         # MambaHybridCacheManagerV2 contains both the KV and Mamba pools.
-        return KvCacheTransceiverV2(mapping, dist, kv_cache_manager,
-                                    cache_transceiver_config)
+        return KvCacheTransceiverV2(mapping,
+                                    dist,
+                                    kv_cache_manager,
+                                    cache_transceiver_config,
+                                    enable_kv_sleep=enable_kv_sleep)
 
     # Explicit legacy runtime: transceiver_runtime is None or "CPP".
     validate_transfer_mapping(mapping)
@@ -776,12 +781,19 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
 
-        self.impl = CacheTransceiverCpp(
-            kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,
-            tokens_per_block, world_config,
-            pp_layer_num_per_pp_rank, dtype, attention_type,
-            cache_transceiver_config._to_pybind(), rnn_layer_num_per_pp_rank,
-            indexer_layer_num_per_pp_rank)
+        # AgentConnectionManager registers the staging buffers until teardown.
+        # Remapping executor_extra would leave connected peers with stale keys.
+        from .. import virtual_memory
+        resident = (cache_transceiver_config.backend in ("NIXL", "MOONCAKE")
+                    and virtual_memory.current_tag() is not None)
+        with virtual_memory.maybe_scope(resident,
+                                        "_resident_transfer_buffers") as pool:
+            self._transfer_buffer_pool = pool
+            self.impl = CacheTransceiverCpp(
+                kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,
+                tokens_per_block, world_config, pp_layer_num_per_pp_rank, dtype,
+                attention_type, cache_transceiver_config._to_pybind(),
+                rnn_layer_num_per_pp_rank, indexer_layer_num_per_pp_rank)
 
     def respond_and_send_async(self, req: LlmRequest) -> None:
         return self.impl.respond_and_send_async(req)

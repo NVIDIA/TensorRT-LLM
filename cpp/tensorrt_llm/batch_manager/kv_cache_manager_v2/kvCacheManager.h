@@ -174,7 +174,8 @@ public:
     //! Suspend living caches and release GPU backing while retaining their logical state.
     //! Discard also releases HOST backing, invalidates reusable blocks, and releases stats-excluded cache pages in
     //! place.
-    void releaseGpuMemory(bool discard = false);
+    //! beforeUnmap runs under the manager lock after offload and held-slot checks. It must not reenter the manager.
+    void releaseGpuMemory(bool discard = false, std::function<void()> const& beforeUnmap = {});
 
     //! Check capacity after the specified internal caches retire, without changing cache state.
     void validateMemoryRelease(bool discard = false, std::vector<std::shared_ptr<KvCache>> const& retiring = {}) const;

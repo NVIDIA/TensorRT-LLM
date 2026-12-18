@@ -749,10 +749,10 @@ Discard sleep resets arena residency instead. Wakeup restores pool and arena
 backing, resumes members, and republishes their indices before execution.
 Batch mutation and sparse fetch are not permitted while memory is released.
 
-V2 KV sleep is rejected with a cache transceiver or a KV-moving
-connector because sleep/wake does not rebuild their memory registrations. This
-connector restriction also applies to host-staged transfers until connector
-sleep/wake compatibility is qualified. Capacity-only connectors move no KV and
+The Python V2 NIXL transceiver fences transfers and registers restored pools
+before reopening admission. See [disaggregated KV sleep](sleep-wakeup.md#disaggregated-kv-sleep)
+for rollout and resource limits. Other transceivers and KV-moving connectors,
+including host-staged transfers, still block KV sleep. Capacity-only connectors move no KV and
 do not prevent sleep. These restrictions do not affect weights-only release.
 An attached KV cache lender also prevents KV sleep because its retained leases,
 staging copies, and backend access have no sleep/wake lifecycle.

@@ -198,8 +198,11 @@ def test_v2_extracts_host_data_and_scales_beside_device_indexer() -> None:
 
 def test_registration_separates_memory_types_and_device_ids() -> None:
     table = build_page_table_from_manager(_manager(True))
-    worker = SimpleNamespace(_rank_info=_rank_info("gen", table), _agent=Mock(), _registered_mem=[])
+    worker = SimpleNamespace(
+        _rank_info=_rank_info("gen", table), _agent=Mock(), _registered_mem=[], _kv_registrations=[]
+    )
     transfer_mod.TransferWorker._register_kv_cache(worker)
+    assert worker._kv_registrations == worker._registered_mem
     assert [d.type for d in worker._registered_mem] == ["VRAM", "DRAM"]
     for desc in worker._registered_mem:
         assert desc.descs == get_unique_pool_memory_descs(table, 3, desc.type)

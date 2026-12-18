@@ -1053,6 +1053,9 @@ class BaseWorker(GenerationExecutor):
         validator = getattr(self.engine, "validate_memory_release", None)
         if validator is not None:
             validator(tags)
+        prepare = getattr(self.engine, "prepare_memory_release", None)
+        if prepare is not None:
+            prepare(tags)
 
     def _multi_rank_sleep_wakeup(
         self,
@@ -1115,6 +1118,10 @@ class BaseWorker(GenerationExecutor):
         has_mnnvl_resources = getattr(self.engine,
                                       "_has_mnnvl_checkpoint_resources",
                                       lambda _tags: False)(tags)
+        needs_resume = getattr(self.engine, "needs_region_resume", None)
+        rebuild_transport = (target_action == _SleepWakeupAction.WAKEUP
+                             and needs_resume is not None
+                             and needs_resume(tags) is True)
         rebuilding_peers: set[int] = set()
         prepare_msg = {
             "action": _SleepWakeupAction.PREPARE,
@@ -1142,6 +1149,7 @@ class BaseWorker(GenerationExecutor):
             commit_sent_early = False
             local_commit_started = False
             materialize_started = False
+            transport_endpoints = []
             abort_incomplete = False
 
             def send_abort(reason: str,
@@ -1181,17 +1189,23 @@ class BaseWorker(GenerationExecutor):
                 received_acks = []
                 if target_action == _SleepWakeupAction.WAKEUP and phase in (
                         _SleepWakeupAction.COMMIT,
+                        _SleepWakeupAction.REGISTER_TRANSPORT,
+                        _SleepWakeupAction.PUBLISH_TRANSPORT,
                         _SleepWakeupAction.MATERIALIZE):
                     if not errors:
                         try:
-                            already_materialized = (
+                            timeout = _SLEEP_WAKEUP_ACK_TIMEOUT_S
+                            if phase == _SleepWakeupAction.REGISTER_TRANSPORT:
+                                from tensorrt_llm._torch.disaggregation.native.registration import \
+                                    KV_TRANSPORT_REBUILD_TIMEOUT_S
+                                timeout += KV_TRANSPORT_REBUILD_TIMEOUT_S
+                            reconstructing = phase == _SleepWakeupAction.MATERIALIZE or (
                                 phase == _SleepWakeupAction.COMMIT
-                                and commit_msg.get("materialized", False))
+                                and not commit_msg.get("materialized"))
                             return _wait_for_wakeup_commits(
                                 sleep_wakeup_comm, ranks, op_id, phase,
-                                time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S,
-                                set()
-                                if already_materialized else rebuilding_peers)
+                                time.monotonic() + timeout,
+                                rebuilding_peers if reconstructing else set())
                         except Exception as exc:
                             errors.append(f"wake {phase.name} failed: {exc}")
                     return received_acks
@@ -1283,6 +1297,10 @@ class BaseWorker(GenerationExecutor):
                                 prepared_ranks, prepare_acks, strict=True)
                             if ack.get("rebuilding_v2_kv", False)
                         }
+                    if not errors and any(
+                            bool(ack.get("rebuild_transport")) !=
+                            rebuild_transport for ack in prepare_acks):
+                        errors.append("Ranks disagree on KV transport resume")
                     has_mnnvl_resources = has_mnnvl_resources or any(
                         ack.get("has_mnnvl_resources", False)
                         for ack in prepare_acks)
@@ -1291,7 +1309,8 @@ class BaseWorker(GenerationExecutor):
                     self._validate_sleep_config(tags)
                     self._validate_memory_release(tags)
 
-                if not errors and has_mnnvl_resources and action == _SleepWakeupAction.WAKEUP:
+                if not errors and (has_mnnvl_resources or rebuild_transport
+                                   ) and action == _SleepWakeupAction.WAKEUP:
                     # Slow host/KV reconstruction must not consume a faster
                     # peer's bounded MNNVL handle-exchange budget.
                     materialize_msg = {
@@ -1307,6 +1326,22 @@ class BaseWorker(GenerationExecutor):
                     materialize_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
                     drain_acks(prepared_ranks, _SleepWakeupAction.MATERIALIZE)
+                    if rebuild_transport and not errors:
+                        register = _SleepWakeupAction.REGISTER_TRANSPORT
+                        register_msg = {**commit_msg, "action": register}
+                        for dest in prepared_ranks:
+                            sleep_wakeup_comm.send(register_msg,
+                                                   dest=dest,
+                                                   tag=_SleepWakeupTag.ACTION)
+                        local_record = self.engine.kv_region.rebuild(None)
+                        transport_acks = drain_acks(prepared_ranks, register)
+                        if not errors:
+                            commit_msg["await_publication"] = True
+                            transport_endpoints = [
+                                local_record,
+                                *(ack["transport_endpoint"]
+                                  for ack in transport_acks),
+                            ]
                     commit_msg["materialized"] = True
 
                 if not errors:
@@ -1363,6 +1398,25 @@ class BaseWorker(GenerationExecutor):
                 elif not errors and not commit_sent_early:
                     commit_ranks = send_commits()
                     drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
+
+                if rebuild_transport and not errors:
+                    publish = _SleepWakeupAction.PUBLISH_TRANSPORT
+                    try:
+                        # Only publish once every rank has committed its restored bindings.
+                        self.engine.kv_region.publish(transport_endpoints, None)
+                        for dest in prepared_ranks:
+                            message = {
+                                **commit_msg, "action": publish,
+                                "transport_endpoints": transport_endpoints
+                            }
+                            sleep_wakeup_comm.send(message,
+                                                   dest=dest,
+                                                   tag=_SleepWakeupTag.ACTION)
+                        drain_acks(prepared_ranks, publish)
+                    except Exception as exc:
+                        errors.append(
+                            f"Could not publish KV transport wake endpoints: {exc}"
+                        )
 
                 if errors:
                     operation_error = RuntimeError(

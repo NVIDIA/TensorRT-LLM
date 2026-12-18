@@ -636,6 +636,50 @@ class TestMultiRankAckErrorPropagation:
     Covers both single-peer and multi-peer error aggregation.
     """
 
+    @pytest.mark.parametrize("failure", ["register", "publish", None])
+    def test_kv_wake_requires_all_ranks_before_publication(self, failure):
+        from tensorrt_llm._torch.pyexecutor.kv_cache.region_lifecycle import MemoryRegionLifecycle
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        ok = {"status": "ok"}
+        error = {"status": "error", "error": "peer failed"}
+        local, remote = (0, "ctx", 1), (1, "ctx", 1)
+        worker, _ = _make_proto_worker(
+            [
+                {**ok, "rebuilding_v2_kv": True, "rebuild_transport": True},
+                ok.copy(),
+                error
+                if failure == "register"
+                else {**ok, "transport_endpoint": {"transfer": remote}},
+                ok.copy(),
+                error if failure == "publish" else ok.copy(),
+            ],
+            world_size=2,
+        )
+        engine = worker.engine
+        engine.needs_region_resume = lambda tags: True
+        engine.kv_region = MemoryRegionLifecycle()
+        transport = Mock()
+        transport.wake_endpoints.return_value = local
+        engine.kv_region.register("transfer", transport)
+        worker._fail_stop_divergent_sleep_wakeup = Mock()
+        with (
+            patch("torch.cuda.synchronize"),
+            patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag"),
+        ):
+            if failure:
+                with pytest.raises(RuntimeError, match="peer failed"):
+                    worker._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
+                worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
+            else:
+                worker._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
+                worker._fail_stop_divergent_sleep_wakeup.assert_not_called()
+        transport.rebuild_after_kv_map.assert_called_once()
+        if failure == "register":
+            transport.publish_wake_endpoints.assert_not_called()
+        else:
+            transport.publish_wake_endpoints.assert_called_once_with([local, remote])
+
     @pytest.mark.parametrize("peer_ready", [True, False])
     def test_mnnvl_waits_for_materialization(self, monkeypatch, peer_ready):
         from tensorrt_llm._torch.pyexecutor import py_executor

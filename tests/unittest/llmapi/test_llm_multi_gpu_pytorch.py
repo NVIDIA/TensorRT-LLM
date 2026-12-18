@@ -4,7 +4,8 @@
 
 Tests that can run on one LLM share it through a class-scoped ``llm``
 fixture: each class builds its LLM once and shuts it down before the next
-test outside the class runs, so at most one LLM is alive at a time.
+test outside the class runs. The standby test runs a context engine and a
+generation engine together to exercise the KV transfer.
 
 The tests are ordered so that consecutive LLMs of the same size reuse the
 MPI pool that the session-reuse plugin caches
@@ -325,3 +326,78 @@ class TestLlmRpcTp2:
         # The tokens arrive over several responses, ending with all ten.
         assert len(counts) > 1, counts
         assert counts == sorted(counts) and counts[-1] == 10, counts
+
+
+@pytest.mark.gpu2
+@pytest.mark.parametrize("bounce_mb", [0, 32])
+@skip_ray
+def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch,
+                           bounce_mb: int) -> None:
+    """Refresh both ranks' NIXL registrations with a stable bootstrap endpoint."""
+    from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
+                                                   DisaggScheduleStyle)
+    from tensorrt_llm.llmapi import (CacheTransceiverConfig, KvCacheConfig,
+                                     SleepConfig)
+
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
+    monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "0")
+
+    def engine(*, enable_sleep: bool) -> LLM:
+        return LLM(
+            model=get_model_path("Qwen3/Qwen3-0.6B"),
+            tensor_parallel_size=2,
+            load_format="dummy",
+            max_batch_size=1,
+            max_num_tokens=32,
+            max_seq_len=32,
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True,
+                                          enable_block_reuse=False,
+                                          max_tokens=64),
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL",
+                transceiver_runtime="PYTHON",
+                kv_cache_bounce_size_mb=bounce_mb),
+            sleep_config=SleepConfig() if enable_sleep else None,
+        )
+
+    with engine(enable_sleep=False) as ctx, engine(enable_sleep=True) as llm:
+        endpoint = ctx._executor.get_disaggregated_params(
+        )["ctx_info_endpoint"][0]
+
+        def handoff(rid: int) -> list[int]:
+            style = DisaggScheduleStyle.GENERATION_FIRST
+            generation = llm.generate_async(
+                [1, 2, 3],
+                SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True),
+                disaggregated_params=DisaggregatedParams(
+                    request_type="generation_only",
+                    ctx_request_id=rid,
+                    disagg_request_id=rid,
+                    schedule_style=style,
+                    ctx_info_endpoint=endpoint))
+            context = ctx.generate_async(
+                [1, 2, 3],
+                SamplingParams(max_tokens=1, temperature=0.0),
+                disaggregated_params=DisaggregatedParams(
+                    request_type="context_only",
+                    disagg_request_id=rid,
+                    schedule_style=style))
+            assert context.result(timeout=30).finished
+            tokens = generation.result(timeout=30).outputs[0].token_ids
+            assert len(tokens) == 2
+            return list(tokens)
+
+        expected = handoff(1 << 40)
+        old_endpoint = llm._executor.get_disaggregated_params(
+        )["ctx_info_endpoint"]
+        assert old_endpoint
+        llm.release(["kv_cache"])
+        assert llm.get_memory_status().state == "parked"
+        with pytest.raises(ValueError, match="Invalid runtime memory tag"):
+            llm.resume(["invalid"])
+        assert llm.get_memory_status().state == "parked"
+        llm.resume()
+        assert llm.get_memory_status().state == "running"
+        assert llm._executor.get_disaggregated_params(
+        )["ctx_info_endpoint"] == old_endpoint
+        assert handoff((1 << 40) + 1) == expected

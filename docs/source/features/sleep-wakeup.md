@@ -93,8 +93,7 @@ The MPI executor still supports blocking, all-rank
 These calls reach the same worker drain and memory-transition protocol as
 `LLM.release()` and `LLM.resume()`. Existing MPI callers need not migrate for this
 change. New integrations should use the public release/resume APIs to work with
-both MPI and Ray. This API compatibility does not enable V2 sleep with a KV
-transceiver or other unsupported external owner.
+both MPI and Ray. Multi-rank KV sleep with a transceiver requires MPI to coordinate registration and publication across ranks.
 
 Ray wakeup also requires whole-group completion. Use `LLM.resume(tags)` or
 `await AsyncLLM.resume(tags)`. A blocking, all-worker `collective_rpc("wakeup")`
@@ -196,8 +195,8 @@ V1. Unsupported V2 KV sleep configurations fail explicitly instead. This changes
 behavior for configurations that previously used the automatic V1 fallback.
 There is no new automatic fallback for sleep.
 
-Cache transceivers, KV-moving connectors, and attached KV lenders prevent V2 KV
-release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
+The Python V2 transceiver supports KV sleep with NIXL. Other transceivers,
+KV-moving connectors and attached KV lenders prevent V2 KV release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
 when it has optional index-V buffers. Kimi K3 and GLM5-Next reject KV release
 when their manager selects fused KDA MTP replay, not ordinary KDA replay.
 These checks apply to all restore modes. Exclude `KV_CACHE` when releasing
@@ -283,6 +282,48 @@ wake, first-request latency and host residency across repeated cycles when
 varying `host_cache_size`. Large-tier refill and GPU zeroing costs remain
 performance-validation work; no latency target has been established here.
 Process restore and transport re-registration are separate capabilities.
+
+### Disaggregated KV sleep
+
+Drain both sides before calling `release(["kv_cache"])`. The worker fences transfers
+and keeps its agent, auxiliary registrations and listeners resident. On
+`resume()`, each rank registers the restored pools. Ranks verify the same
+instance and registration epoch before reopening transfers. A failure after
+memory mutation keeps admission closed and can terminate the worker group.
+
+Ordinary registration uses the two-frame v6 handshake. Upgrade context workers
+before enabling KV sleep on decode workers. After a remap, decode sends a
+versioned binding and requires a refresh acknowledgement from each context
+rank before publishing a destination. A legacy acknowledgement fails the request.
+
+PACT physical ownership, the FP4 MLA ownership bridge and exported KV fabric
+mappings cannot be parked. A failed receive also blocks release until every
+possible writer returns a matching terminal result or confirms quiescence.
+Preparation retries cancellation and waits up to 250 ms for that evidence.
+A timeout leaves the original pools mapped. The worker tracks at most 4,096
+unconfirmed request and rank pairs. If the limit is exceeded or a dead peer
+cannot confirm retirement, stop the old writers and restart the decode worker.
+
+Workers using KV sleep over NIXL UCX require `TRTLLM_NIXL_NUM_THREADS=0`. Use the same
+setting on resident peers. Shared progress reduces the number of connections
+opened on a descriptor change and can reduce split-transfer throughput.
+With UCX over TCP, connections can stay open until the agent exits. Monitor
+open file descriptors on both context and decode workers. Before releasing
+KV memory, each rank checks `/proc/self/fd` against its soft `RLIMIT_NOFILE`.
+It requires 64 free descriptors for control and cleanup plus 16 per rank
+in the largest known context group for registration. A failed check stops
+sleep before unmapping. Decode checks again before opening registration
+connections, and a resident context worker can reject a refresh with a
+retryable error before replacing the peer's keys.
+
+This check does not reserve descriptors or bound socket growth. If a worker
+runs low, drain and restart it to reclaim the sockets. Raising the soft
+limit provides temporary headroom.
+
+Rebuilding only the sleeping agent cannot guarantee that a resident peer
+closes its UCX endpoints. Agent recovery is restricted to compatible direct
+transfers and would invalidate the auxiliary and bounce registrations that
+remain live during a KV-only release.
 
 ## Restore modes
 

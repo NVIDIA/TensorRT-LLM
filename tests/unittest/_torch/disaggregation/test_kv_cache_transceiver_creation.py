@@ -145,7 +145,7 @@ def test_python_runtime_accepts_v2_manager(monkeypatch: pytest.MonkeyPatch) -> N
     result = transceiver_module.create_kv_cache_transceiver(None, None, manager, None, config)
 
     assert result is constructor.return_value
-    constructor.assert_called_once_with(None, None, manager, config)
+    constructor.assert_called_once_with(None, None, manager, config, enable_kv_sleep=False)
     assert not any(
         "deprecated" in str(argument)
         for recorded in emitted.call_args_list
@@ -290,7 +290,7 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
             dist=SimpleNamespace(),
             resources={ResourceManagerType.KV_CACHE_MANAGER: manager},
             mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
-            llm_args=SimpleNamespace(extra_resource_managers={}),
+            llm_args=SimpleNamespace(extra_resource_managers={}, sleep_config=None),
             ctx_chunk_config=None,
             model_engine=engine,
             max_batch_size=2,
@@ -302,5 +302,6 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
     bound = inspect.signature(transceiver_module.create_kv_cache_transceiver).bind(
         *creation.call_args.args, **creation.call_args.kwargs
     )
+    assert bound.arguments["enable_kv_sleep"] is False
     assert bound.arguments["kv_cache_manager"] is manager
     assert bound.arguments["mamba_cache_manager"] is (manager if keeps_recurrent_state else None)

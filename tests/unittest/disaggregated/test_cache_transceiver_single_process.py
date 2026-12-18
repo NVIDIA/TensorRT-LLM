@@ -618,7 +618,15 @@ def _add_sequence(
 # Transceiver creation (threaded)
 # ---------------------------------------------------------------------------
 def _create_transceiver_in_thread(
-    rank, mapping, cache_manager, dist_mock, attention_type, config, results, errors
+    rank,
+    mapping,
+    cache_manager,
+    dist_mock,
+    attention_type,
+    config,
+    results,
+    errors,
+    enable_kv_sleep,
 ):
     """Thread target: create one KvCacheTransceiverV2."""
     try:
@@ -627,6 +635,7 @@ def _create_transceiver_in_thread(
             dist=dist_mock,
             kv_cache_manager=cache_manager,
             cache_transceiver_config=config,
+            enable_kv_sleep=enable_kv_sleep,
         )
         results[rank] = tc
     except Exception as e:
@@ -641,6 +650,8 @@ def create_instance_transceivers(
     config: CacheTransceiverConfig,
     is_mla: bool,
     cp_size: int = 1,
+    *,
+    enable_kv_sleep: bool = False,
 ) -> List[KvCacheTransceiverV2]:
     """Create KvCacheTransceiverV2 for all ranks via threaded init.
 
@@ -696,6 +707,7 @@ def create_instance_transceivers(
                 config,
                 results,
                 errors,
+                enable_kv_sleep,
             ),
         )
         threads.append(t)
@@ -2145,3 +2157,103 @@ def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
             is_mla=False,
             use_v2=True,
         )
+
+
+@pytest.mark.timeout(90)
+def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Transfer in both directions through a resumed agent and replay a graph over its KV VA."""
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
+    managers = [
+        _create_managers_for_instance(1, 1, False, False, True, num_layers=1)[0] for _ in range(2)
+    ]
+    config = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", kv_cache_bounce_size_mb=0
+    )
+    config._rank_info_auth_key = os.urandom(32)
+    with ExitStack() as cleanup:
+        peers = []
+        for manager in managers:
+            if peers:
+                monkeypatch.delenv("TRTLLM_NIXL_NUM_THREADS")
+            (peer,) = create_instance_transceivers(
+                1, 1, False, [manager], config, False, enable_kv_sleep=bool(peers)
+            )
+            cleanup.callback(peer.shutdown)
+            assert "#" not in peer._context_info_endpoint
+            peers.append(peer)
+        # Capture a read from the native V2 pool. The same graph reads remapped
+        # pages after wake and cannot be repaired by updating a Python reference.
+        pool = managers[1].get_buffers(0, kv_layout="HND")
+        scalar = pool[(0,) * pool.ndim]
+        result = torch.empty_like(scalar)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result.copy_(scalar)
+
+        for iteration, (source, target) in enumerate(((0, 1), (0, 1), (0, 1), (1, 0))):
+            ctx, gen = peers[source], peers[target]
+            ctx_manager, gen_manager = managers[source], managers[target]
+            if iteration == 1:
+                monkeypatch.setattr(
+                    gen._transfer_worker._receiver,
+                    "_fetch_sender_info",
+                    lambda *args: pytest.fail("wake repeated the rank-info handshake"),
+                )
+            if iteration in (1, 2):
+                worker = gen._transfer_worker
+                agent = worker._agent
+                endpoint = gen._context_info_endpoint
+                sender = worker.sender_endpoint
+                participant = gen.sleep_participant
+                assert participant is not None
+                participant.prepare_sleep()
+                participant.stop_before_kv_unmap()
+                gen_manager.release_memory(RestoreMode.NONE)
+                participant.finish_kv_unmap()
+                gen_manager.materialize_memory()
+                participant.rebuild_after_kv_map()
+                participant.publish_wake_endpoints([participant.wake_endpoints()])
+                assert gen._transfer_worker is worker and worker._agent is agent
+                assert gen._context_info_endpoint == endpoint
+                assert worker.sender_endpoint == sender
+                scalar.fill_(17)
+                graph.replay()
+                assert result.item() == 17
+            unique_id = 100 + iteration
+            sampling = SamplingParams()
+            prompt_len = TOKENS_PER_BLOCK
+            ctx_req = LlmRequest(
+                request_id=1,
+                max_new_tokens=1,
+                input_tokens=list(range(prompt_len)),
+                sampling_config=tensorrt_llm.bindings.SamplingConfig(
+                    sampling._get_sampling_config()
+                ),
+                is_streaming=False,
+                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+            )
+            ctx_req.py_disaggregated_params = DisaggregatedParams(disagg_request_id=unique_id)
+            gen_req = _make_gen_request(
+                2, prompt_len, unique_id, 1, 0, ctx._context_info_endpoint, sampling
+            )
+            _add_sequence(ctx_manager, 1, prompt_len, True)
+            _add_sequence(gen_manager, 2, prompt_len, True, is_generation=True)
+            try:
+                _init_pool_data_v2([ctx_manager], 1, False, seed_base=unique_id)
+                _init_pool_data_v2([gen_manager], 1, False, fill_random=False)
+                torch.cuda.synchronize()
+                gen.request_and_receive_async(gen_req)
+                ctx.respond_and_send_async(ctx_req)
+                ctx.check_context_transfer_status(None, mark_complete=True)
+                gen.check_gen_transfer_status(None)
+                torch.testing.assert_close(
+                    _get_block_data_for_layer(gen_manager, 2, 0, True),
+                    _get_block_data_for_layer(ctx_manager, 1, 0, True),
+                    rtol=0,
+                    atol=0,
+                )
+            finally:
+                gen_manager._remove_kv_cache(2)
+                ctx_manager._remove_kv_cache(1)

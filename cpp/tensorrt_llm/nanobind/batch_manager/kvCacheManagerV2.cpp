@@ -3763,7 +3763,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
-            nb::call_guard<nb::gil_scoped_release>())
+            nb::arg("before_unmap") = nb::none(), nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
             nb::arg("retiring") = nb::make_tuple(), nb::call_guard<nb::gil_scoped_release>())
         .def("is_memory_ready", &kv::KvCacheManager::isMemoryReady, nb::call_guard<nb::gil_scoped_release>())

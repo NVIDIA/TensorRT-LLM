@@ -3957,7 +3957,7 @@ void StorageManager::_offloadForSleep()
     restoreEviction.run();
 }
 
-void StorageManager::releaseMemory(bool discard)
+void StorageManager::releaseMemory(bool discard, std::function<void()> const& beforeUnmap)
 {
     TLLM_CHECK_WITH_INFO(!mSleepingPoolSlots.has_value(), "Cache memory is already released");
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> slotCounts(numCacheLevels());
@@ -3983,12 +3983,17 @@ void StorageManager::releaseMemory(bool discard)
     }
     // Complete codec copies before any source buffer is unmapped.
     cuCheck(cuCtxSynchronize());
-    mSleepingPoolSlots = slotCounts;
-    for (CacheLevel level{0}; level < slotCounts.size(); ++level)
+    if (beforeUnmap)
     {
-        for (PoolGroupIndex pgIdx{0}; pgIdx < slotCounts[level].size(); ++pgIdx)
+        beforeUnmap();
+    }
+    mSleepingPoolSlots = std::move(slotCounts);
+    auto const& sleepingSlots = *mSleepingPoolSlots;
+    for (CacheLevel level{0}; level < sleepingSlots.size(); ++level)
+    {
+        for (PoolGroupIndex pgIdx{0}; pgIdx < sleepingSlots[level].size(); ++pgIdx)
         {
-            if (slotCounts[level][pgIdx] != 0)
+            if (sleepingSlots[level][pgIdx] != 0)
             {
                 auto& pg = poolGroup(level, pgIdx);
                 auto& allocator = pg.slotAllocator();

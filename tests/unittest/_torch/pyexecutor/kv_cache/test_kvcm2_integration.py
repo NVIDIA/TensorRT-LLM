@@ -8448,6 +8448,8 @@ def test_release_failure_does_not_publish_sleep_state(native_ready: bool, error_
     manager.validate_sleep_config = Mock()
     manager._restore_memory_bindings = Mock()
     manager.impl = Mock()
+    consumer = Mock()
+    manager.register_memory_consumer("transfer", consumer)
     native_error = getattr(native, error_name)
     manager.impl.release_gpu_memory.side_effect = native_error("offload failed")
     manager.impl.is_memory_ready.return_value = native_ready
@@ -8455,6 +8457,11 @@ def test_release_failure_does_not_publish_sleep_state(native_ready: bool, error_
     with pytest.raises(MemoryReleaseAbortedError if native_ready else native_error) as caught:
         manager.release_memory(RestoreMode.CPU)
 
+    assert manager.impl.release_gpu_memory.call_args.kwargs["before_unmap"] == (
+        manager.memory_lifecycle.before_unmap
+    )
+    consumer.stop_before_kv_unmap.assert_not_called()
+    consumer.finish_kv_unmap.assert_not_called()
     assert isinstance(caught.value, MemoryReleaseAbortedError) == native_ready
     assert manager._sleep_restore_mode is None
     assert manager._restore_memory_bindings.call_count == int(native_ready)

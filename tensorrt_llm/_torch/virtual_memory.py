@@ -83,6 +83,11 @@ _pool_stack: list[tuple[contextlib.AbstractContextManager, _MultiPoolProxy,
                         str]] = []
 
 
+def current_tag() -> str | None:
+    """Return the VMM tag for allocations in the innermost scope."""
+    return _pool_stack[-1][2] if _pool_stack else None
+
+
 def _scope(
     tag: str,
     mode: RestoreMode = RestoreMode.NONE

@@ -13,7 +13,7 @@ from contextlib import nullcontext
 from datetime import timedelta
 from types import MethodType, SimpleNamespace
 from typing import Callable
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -4388,9 +4388,8 @@ def test_group_cancellation_backpressure_does_not_block_healthy_receive(
             0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
         )
         healthy_session.process_aux_agent_result(0, AgentResult.SUCCESS)
-        dealer = object.__new__(ZMQMessenger)
-        dealer._mode = "DEALER"
-        dealer._socket = Mock()
+        with patch.object(zmq, "Context"):
+            dealer = ZMQMessenger(mode="DEALER", endpoint="inproc://ctx")
         dealer._socket.send_multipart.side_effect = (
             zmq.Again() if rank == 0 and pressure == "dealer-full" else None
         )

@@ -6512,6 +6512,8 @@ def create_py_executor_resources(
         from ..disaggregation.nixl import bounce_knobs
         transfer_hooks = runtime_hooks_of(model_engine.model)
         fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
+        if llm_args.sleep_config is not None:
+            fabric_writer.refuse("sleep mode is enabled")
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
     # Disaggregated serving's KV transfer buffers are allocated in C++ with
@@ -6519,8 +6521,13 @@ def create_py_executor_resources(
     with monitor_startup.region(monitor_names.REGION_KV_TRANSFER_BUFFERS,
                                 per_executor=True):
         kv_cache_transceiver = create_kv_cache_transceiver(
-            mapping, dist, kv_cache_manager, attention_type,
-            cache_transceiver_config, mamba_cache_manager)
+            mapping,
+            dist,
+            kv_cache_manager,
+            attention_type,
+            cache_transceiver_config,
+            mamba_cache_manager,
+            enable_kv_sleep=llm_args.sleep_config is not None)
 
     waiting_queue_policy = (scheduler_config.waiting_queue_policy
                             if scheduler_config is not None else

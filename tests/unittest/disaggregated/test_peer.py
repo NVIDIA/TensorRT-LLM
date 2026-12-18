@@ -1384,6 +1384,11 @@ def test_gen_admits_healthy_peer_while_another_registration_waits(
     clock = SimpleNamespace(monotonic=lambda: time.monotonic() + (20 if expired.is_set() else 0))
     monkeypatch.setattr(messenger_module, "time", clock)
 
+    def receive_registration(messenger: ZMQMessenger) -> tuple[bytes, bytes]:
+        route, kind, descriptor = messenger.receive(timeout_ms=5000)
+        assert kind == MessageType.REGISTER_RANK_INFO
+        return route, descriptor
+
     def rank_info(name: str, rank: int = 0) -> RankInfo:
         return make_rankinfo(
             instance_name=name,
@@ -1487,14 +1492,14 @@ def test_gen_admits_healthy_peer_while_another_registration_waits(
             with ThreadPoolExecutor(max_workers=ranks) as pool:
                 futures = [pool.submit(run_gen, rank) for rank in range(ranks)]
                 for _ in range(ranks):
-                    route, _, descriptor = fast.receive(timeout_ms=5000)
+                    route, descriptor = receive_registration(fast)
                     reply = (
                         MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR
                         if RankInfo.from_bytes(descriptor).instance_rank == 0
                         else MessageType.REGISTER_RANK_INFO_ACK
                     )
                     fast.send([reply], recipient=route)
-                routes = [slow.receive(timeout_ms=5000)[0] for _ in range(ranks)]
+                routes = [receive_registration(slow)[0] for _ in range(ranks)]
                 assert transient_seen.wait(timeout=5)
                 assert all(started.wait(timeout=5) for started in healthy_started)
                 if late_reply is None:
