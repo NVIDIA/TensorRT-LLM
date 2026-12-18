@@ -554,7 +554,7 @@ def k3_head_gemv_kernel(
                             else:
                                 total[t] = _add_rn(total[t], got)
                     if tid == cutlass.Int32(0):
-                        cnt.store(cutlass.Int32(0), idx=tile)
+                        cnt.store(cutlass.Int32(0), idx=tile, alignment=4)
                     _store_tile(stage_out, y, total, row, tid, tile, n_out)
             count = count + cutlass.Int32(1)
             slot = count % cutlass.Int32(UNIT_RING)
@@ -969,7 +969,8 @@ def k3_head_gemv_sk_kernel(
                 if tid == cutlass.Int32(0):
                     for p in cutlass.range_constexpr(1, max_pieces):
                         if cutlass.Int32(p) < pieces:
-                            flags.store(cutlass.Int32(0), idx=slot0 + cutlass.Int32(p))
+                            # The array has the tensor's 16 B alignment; one element at a dynamic index does not.
+                            flags.store(cutlass.Int32(0), idx=slot0 + cutlass.Int32(p), alignment=4)
             else:
                 while not cute.arch.mbarrier_try_wait(acc_full.subview(buf).data_ptr(), acc_parity):
                     pass
