@@ -96,6 +96,8 @@ class RankInfo:
     # FABRIC handles of the physical chunks backing this rank's KV pools, for peers that write
     # them with copy engines (native/fabric_writer.py). Serialized only when set.
     fabric_export: Optional[bytes] = None
+    # A single physical NIXL agent can serve successive logical topologies.
+    layout_epoch: int = 0
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -105,6 +107,8 @@ class RankInfo:
 
     def to_bytes(self) -> bytes:
         data = asdict(self)
+        if not self.layout_epoch:
+            data.pop("layout_epoch")
         if not self.context_first_ownership:
             # Preserve the legacy wire shape for endpoints outside this profile.
             data.pop("context_first_ownership")

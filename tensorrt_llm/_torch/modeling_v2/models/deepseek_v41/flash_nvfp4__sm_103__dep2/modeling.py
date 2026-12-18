@@ -1614,6 +1614,28 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         request's Engram look-back row is freed for the next request."""
         self.model.release_request_state(request_id)
 
+    def prepare_role_switch(self) -> dict:
+        """Reset request history in place after all requests and transfers have retired."""
+        core = self.model
+        slots = core.engram_slots
+        if core.disagg_context_only or core.disagg_remote_tail_replay:
+            raise RuntimeError("Role switching requires the full DEP2 decoder.")
+        if slots is None or len(slots):
+            raise RuntimeError("Engram history is unavailable or still in use.")
+        slots.hist.fill_(slots.pad_id)
+        slots.req_slot.fill_(slots.dummy)
+        core._prev_reqs = 0
+        tables = [
+            [tensor.data_ptr() for tensor in layer.engram.table.storage()]
+            for layer in core.layers
+            if layer.engram is not None
+        ]
+        return {
+            "history": slots.hist.data_ptr(),
+            "request_slots": slots.req_slot.data_ptr(),
+            "engram_tables": tables,
+        }
+
     def prepare_request_inputs(
         self, scheduled_requests, attn_metadata, promoted_context_request_ids
     ) -> None:

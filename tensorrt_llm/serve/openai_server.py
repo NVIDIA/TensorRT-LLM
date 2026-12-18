@@ -870,7 +870,8 @@ class OpenAIServer(_VideoRoutesMixin):
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
-            enable_prompt_embeds: bool = False) -> None:
+            enable_prompt_embeds: bool = False,
+            worker_profiles=None) -> None:
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -1265,6 +1266,38 @@ class OpenAIServer(_VideoRoutesMixin):
             model=self.model,
             health_probe=self._health_probe,
             readiness_probe=self._frontend_is_ready)
+        self.worker_profiles = None
+        if worker_profiles is not None:
+            from .api.ops.worker_profiles.serving import WorkerProfileServing
+
+            if not runtime_control_api_key:
+                raise ValueError(
+                    "Worker profile control requires authentication")
+
+            def activate(target, epoch, timeout):
+                receipts, = generator._collective_rpc(
+                    "switch_worker_profile", (target.name, epoch, timeout))
+                return receipts
+
+            def publish(target):
+                # Invalidate the generation-first endpoint on the serving
+                # event loop before opening admission for the new layout.
+                if isinstance(generator, LLM):
+                    generator._disaggregated_params = None
+                self.server_role = ServerRole[target.role]
+
+            self.worker_profiles = WorkerProfileServing(worker_profiles,
+                                                        activate,
+                                                        publish=publish)
+            generator._collective_rpc(
+                "configure_worker_profiles",
+                (worker_profiles, self.worker_profiles.worker_id))
+            if isinstance(generator,
+                          LLM) and not worker_profiles[0].enable_attention_dp:
+                generator._disaggregated_params = None
+            self.app.state.ops_serving_worker_profiles = self.worker_profiles
+            self.app.state.profile_admission = self.worker_profiles
+            self.app.state.profile_auth = self._require_runtime_control_auth
         attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
 
         if self.server_role is ServerRole.VISUAL_GEN:
@@ -2416,6 +2449,9 @@ class OpenAIServer(_VideoRoutesMixin):
             self._signal_shutdown_once()
 
     def _frontend_is_ready(self) -> bool:
+        profiles = getattr(self, "worker_profiles", None)
+        if profiles is not None and profiles.state != "ACTIVE":
+            return False
         frontend_ready = self._frontend_affinity_ready
         if self._frontend_affinity_ready_path is not None:
             frontend_ready = (frontend_ready
@@ -5101,6 +5137,12 @@ class OpenAIServer(_VideoRoutesMixin):
             if callable(engine_server_info) and callable(engine_block):
                 content.update(engine_server_info())
                 content["engine"] = engine_block()
+        profiles = getattr(self, "worker_profiles", None)
+        if profiles is not None:
+            content["worker_profiles"] = profiles.info()
+            content["max_batch_size"] = profiles.current.max_batch_size
+            content[
+                "enable_attention_dp"] = profiles.current.enable_attention_dp
         return JSONResponse(content=content)
 
     async def openai_image_generation(self, request: ImageGenerationRequest,

@@ -82,7 +82,7 @@ class PeerRegistrar:
         ] = {}  # key: (peer_key, self_lg_pool_key, peer_lg_pool_key)
         self._self_ext_cache = self_extractor
         self._peer_ext_cache: Dict[str, KVRegionExtractorV1] = {}
-        self._overlap_cache: dict[tuple[str, int, int], PeerOverlap] = {}
+        self._overlap_cache: dict[tuple[str, int, int, int], PeerOverlap] = {}
         self._aux_transfer_layout_cache: Dict[str, AuxTransferLayout] = {}
         self._lg_pool_mapping_cache: Dict[
             str, Dict[LGPoolKey, LGPoolKey]
@@ -95,6 +95,12 @@ class PeerRegistrar:
                 f"PeerRegistrar.register: peer {peer_name} (rank={peer_rank}) is incompatible with local rank."
             )
         key = self._unique_key(peer_name, peer_rank)
+        previous = self._peer_ri_cache.get(key)
+        if previous is not None:
+            if peer_ri.layout_epoch < previous.layout_epoch:
+                raise ValueError("Stale peer attention layout")
+            if peer_ri.layout_epoch != previous.layout_epoch:
+                self.unregister(peer_name, peer_rank)
         self._peer_ri_cache[key] = peer_ri
         self._aux_transfer_layout_cache.pop(key, None)
         peer_ri = self.get_peer_rank_info(peer_name, peer_rank)
@@ -139,8 +145,20 @@ class PeerRegistrar:
         assert self._self_ext_cache is not None
         return self._self_ext_cache
 
+    def change_local_layout(self, rank_info: RankInfo) -> None:
+        """Recompute overlap and mappings lazily. The physical extractor stays registered."""
+        self._ri = rank_info
+        self._policies.clear()
+        self._overlap_cache.clear()
+        self._kv_map_cache.clear()
+        self._aux_transfer_layout_cache.clear()
+        self._lg_pool_mapping_cache.clear()
+
     def unregister(self, peer_name: str, peer_rank: int):
         key = self._unique_key(peer_name, peer_rank)
+        for overlap in list(self._overlap_cache):
+            if overlap[:2] == (peer_name, peer_rank):
+                del self._overlap_cache[overlap]
         if key in self._peer_ri_cache:
             del self._peer_ri_cache[key]
         if key in self._peer_ext_cache:
@@ -692,7 +710,14 @@ class PeerRegistrar:
     def get_peer_overlap(self, peer_rank_info: RankInfo, peer_dp_rank: int) -> PeerOverlap:
         peer_ri = peer_rank_info
         # Per-view duplication factors depend on the specific peer rank's page table.
-        key = (peer_ri.instance_name, peer_ri.instance_rank, peer_dp_rank)
+        # A receiver discovers the context layout directly, without register().
+        # The same DP rank can cover one or both physical ranks after a switch.
+        key = (
+            peer_ri.instance_name,
+            peer_ri.instance_rank,
+            peer_dp_rank,
+            peer_ri.tp_size_per_dp_group,
+        )
         if key in self._overlap_cache:
             return self._overlap_cache[key]
 

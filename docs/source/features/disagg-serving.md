@@ -330,6 +330,9 @@ Please refer to [Disaggregated Inference Benchmark Scripts](source:examples/disa
 
 ### Multiple Instances
 
+To change one worker's batch limit or role while other workers serve requests, see
+[Switch worker profiles during disaggregated serving](worker-profiles.md).
+
 To increase maximum concurrency without more GPU nodes, you can deploy multiple disaggregated server instances across different nodes, while each instance manages the same context/generation servers. This is helpful when one disaggregated server becomes a performance bottleneck or runs out of ephemeral ports.
 
 Example (two-node deployment):

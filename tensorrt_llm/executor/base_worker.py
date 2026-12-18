@@ -855,6 +855,19 @@ class BaseWorker(GenerationExecutor):
             raise RuntimeError("Checkpoint lifecycle support is not enabled.")
         return checkpoint
 
+    def configure_worker_profiles(self, profiles, worker_id: str) -> None:
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+        if not isinstance(self.engine, PyExecutor) or self.rank != 0:
+            raise RuntimeError("Worker profiles require the PyExecutor leader.")
+        if not profiles[0].enable_attention_dp:
+            self.start()
+        self.engine.configure_worker_profiles(profiles, worker_id)
+
+    def switch_worker_profile(self, name: str, epoch: int, timeout: float):
+        self.start()
+        return self.engine.switch_worker_profile(name, epoch, timeout)
+
     def checkpoint_profile(self) -> dict:
         """Read the fixed participant profile resolved at native startup.
 

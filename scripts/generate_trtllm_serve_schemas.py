@@ -488,9 +488,39 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
     }
 
 
+def _add_worker_profiles(worker: dict, ref: str) -> None:
+    from tensorrt_llm.llmapi.worker_profiles import WORKER_FIELDS
+
+    name = {"type": "string", "pattern": r"\S"}
+    worker["properties"]["profile_name"] = name
+    worker["properties"]["alternative"] = {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["profile_name"],
+            "oneOf": [{"required": ["config_path"]}, {"required": ["llm_args"]}],
+            "properties": {
+                "profile_name": name,
+                "role": {"enum": ["CONTEXT", "GENERATION"]},
+                "config_path": name,
+                "llm_args": {
+                    "$ref": ref,
+                    "not": {"anyOf": [{"required": [key]} for key in sorted(WORKER_FIELDS)]},
+                },
+            },
+        },
+    }
+    worker.setdefault("dependentRequired", {}).update(
+        {"profile_name": ["alternative"], "alternative": ["profile_name"]}
+    )
+
+
 def generate_serve_schema() -> dict:
     """Describe the YAML fragment merged with ordinary serving CLI arguments."""
     schema = _serve_schema()
+    _add_worker_profiles(schema, "#")
     _cross_field_rules(schema["$defs"])
     return schema
 
@@ -811,6 +841,7 @@ def generate_disagg_schema() -> dict:
     )
     worker["additionalProperties"] = False
     worker["allOf"] = [*_launch_rules(), {"$ref": f"#/$defs/{_DYNAMIC_EPLB_PREFILL_SCHEMA}"}]
+    _add_worker_profiles(worker, "#/$defs/DisaggServerBlock")
     schema["$defs"]["DisaggServerBlock"] = worker
 
     orchestrator = _schema_for(extract_disagg_cfg, schema)["properties"]

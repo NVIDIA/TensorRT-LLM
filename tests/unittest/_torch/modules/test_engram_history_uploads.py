@@ -53,6 +53,15 @@ def _reference_shifts(history, position):
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+def test_drained_history_preserves_inference_storage(provider, device):
+    with torch.inference_mode():
+        provider._history = torch.ones((2, 16), dtype=torch.int32, device=device)
+    address = provider._history.data_ptr()
+    assert provider.reset_drained_history() == address
+    assert torch.all(provider._history == provider._DEAD)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("masked", [False, True])
 def test_engram_history_uploads_refresh_recycled_rows(provider, device, masked):
     device = torch.device(device)

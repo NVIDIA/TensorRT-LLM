@@ -396,6 +396,10 @@ class OpenAIDisaggServer:
         return client
 
     def register_routes(self):
+        if isinstance(self._coordinator, DisaggCoordinatorService):
+            from .api.ops.worker_profiles.api_router import attach_coordinator
+            attach_coordinator(self.app, self._coordinator,
+                               envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         # The disagg service owns only the request-serving endpoints (/v1/*) and
         # perf metrics. Readiness / cluster topology are the coordinator's state,
         # so /health and /cluster_info hook straight to self._coordinator.

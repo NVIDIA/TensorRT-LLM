@@ -824,6 +824,33 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             gathered = [x for part in self._dist.pp_allgather(gathered) for x in part]
         return gathered
 
+    def change_attention_layout(self, mapping: Mapping, epoch: int) -> str | None:
+        """Called on the executor thread after all physical ranks have voted idle."""
+        if (
+            self._send_sessions
+            or self._recv_sessions
+            or self._wait_reqs
+            or self._cancelled_receive_fences
+            or self._pending_rank_info_admissions
+            or self._gen_deferred_receives
+            or self.has_pending_agent_recovery
+        ):
+            raise RuntimeError("Cannot change layout with outstanding transfers")
+        worker = self._transfer_worker
+        endpoint = worker.change_attention_layout(mapping.enable_attention_dp, epoch)
+        self._mapping = mapping
+        self._dp_rank = mapping.tp_rank if mapping.enable_attention_dp else 0
+        self._kv_size_rank_factor = self._kv_size_rank_factor_for(mapping)
+        self._init_sync_policy()
+        self._pending_rank_info_admissions = (
+            {} if worker._rank_info_auth_key is not None and self._gen_need_sync else None
+        )
+        self._ever_had_send_session = self._ever_had_recv_session = False
+        return endpoint
+
+    def publish_attention_endpoint(self, endpoint: str) -> None:
+        self._context_info_endpoint = endpoint
+
     def _exchange_rank_info(self):
         endpoints = cast(list, self._dist.allgather(self._transfer_worker.sender_endpoint))
         layer_num = len(self._kv_cache_manager.pp_layers)

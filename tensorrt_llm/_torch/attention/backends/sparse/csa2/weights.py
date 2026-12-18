@@ -11,6 +11,77 @@ from tensorrt_llm.quantization.utils import fp8_utils
 _NATIVE_LINEARS = frozenset(("wq_a", "wq_b", "wkv", "index_wq_b", "o_b_proj"))
 
 
+def bind_tp_attention_weights(tp: nn.Module, full: nn.Module) -> None:
+    """Bind a fresh TP attention to resident full-head weights before warmup.
+
+    The two modules keep separate backends and collectives. Q-B, sinks and
+    grouped O-A use leading-axis views. O-B needs a contiguous K shard,
+    including the corresponding columns of its CUTLASS scale tiles.
+    """
+    size, rank = tp.mapping.tp_size, tp.mapping.tp_rank
+    if (
+        size != 2
+        or full.mapping.tp_size != 1
+        or tp.layout != full.layout
+        or tp.layer != full.layer
+        or tp.projection_quantization != full.projection_quantization
+        or tp.num_heads_tp * size != full.num_heads_tp
+        or tp.n_local_groups * size != full.n_local_groups
+        or tp.o_b_proj.all_reduce is None
+    ):
+        raise ValueError("Expected matching full-head and TP2 CSA2 layers")
+    source = dict(full.named_parameters())
+    target = dict(tp.named_parameters())
+    if source.keys() != target.keys():
+        raise ValueError("CSA2 projection parameter sets differ")
+
+    def shard(tensor, axis=0):
+        if tensor.shape[axis] % size:
+            raise ValueError("CSA2 weight cannot be evenly sharded")
+        width = tensor.shape[axis] // size
+        return tensor.narrow(axis, rank * width, width).contiguous()
+
+    native = full.projection_quantization == "mxfp8"
+    if native:
+        for linear in (full.wq_b, full.o_b_proj, tp.wq_b, tp.o_b_proj):
+            if not linear.quant_method.use_cutlass or linear.weight_scale.ndim != 1:
+                raise ValueError("Expected packed CUTLASS MXFP8 scales")
+        if tp.wq_b.weight.shape[0] % 128 or tp.o_b_proj.weight.shape[1] % 128:
+            raise ValueError("CSA2 TP2 shards must end on complete 128x4 scale tiles")
+        if full.o_a_proj_scale is None or full.o_a_proj_scale.shape[0] != full.n_local_groups:
+            raise ValueError("Missing per-group CSA2 O-A scales")
+
+    prepared = {}
+    for name, parameter in target.items():
+        value = source[name]
+        if name in ("attn_sink", "wq_b.weight", "wq_b.weight_scale", "o_a_proj"):
+            value = shard(value)
+        elif name == "o_b_proj.weight":
+            value = shard(value, 1)
+        elif name == "o_b_proj.weight_scale":
+            # 128 output rows x four UE8M0 columns cover 128 input features.
+            columns = full.o_b_proj.weight.shape[1] // 128
+            value = shard(value.view(-1, columns, 512), 1).flatten()
+        if (
+            value.shape != parameter.shape
+            or value.dtype != parameter.dtype
+            or value.device != parameter.device
+            or not value.is_contiguous()
+        ):
+            raise ValueError(f"Incompatible resident CSA2 weight {name}")
+        prepared[name] = value
+
+    for name, value in prepared.items():
+        owner, _, leaf = name.rpartition(".")
+        setattr(tp.get_submodule(owner), leaf, nn.Parameter(value, requires_grad=False))
+    for name in ("_fused_qkv_weight", "_fused_qkv_scale"):
+        setattr(tp, name, getattr(full, name))
+    tp._o_a_fp8_block128 = full._o_a_fp8_block128
+    for name in ("o_a_proj_scale", "_o_a_mxfp8_scale"):
+        value = getattr(full, name)
+        setattr(tp, name, None if value is None else shard(value))
+
+
 def expand_mxfp8_scales(scales: torch.Tensor, shape: tuple[int, int], block: int) -> torch.Tensor:
     """Expand square HF scale blocks into exact per-row UE8M0 1x32 scales.
 

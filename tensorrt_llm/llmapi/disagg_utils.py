@@ -4,6 +4,7 @@
 import logging
 import os
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
@@ -17,6 +18,7 @@ from pydantic import (ConfigDict, Field, TypeAdapter, ValidationError,
 from .. import disaggregated_params as _disaggregated_params
 from .._utils import global_mpi_rank, global_mpi_size
 from .utils import StrictBaseModel
+from .worker_profiles import WorkerProfiles, pop_worker_profiles
 
 # Legacy imports of the request ID helpers share the same generator state.
 DISAGG_COUNTER_BITS = _disaggregated_params.DISAGG_COUNTER_BITS
@@ -137,6 +139,7 @@ class CtxGenServerConfig():
     port: Optional[int] = None
     instance_num_ranks: int = 1
     other_args: dict = field(default_factory=dict)
+    profiles: Optional[WorkerProfiles] = None
 
 
 @dataclass
@@ -416,9 +419,7 @@ def parse_disagg_config_file(yaml_config_file: str):
     with open(yaml_config_file, 'r') as file:
 
         config = yaml.safe_load(file)
-        disagg_server_config = extract_disagg_cfg(**config)
-
-        return disagg_server_config
+        return extract_disagg_cfg(_source_yaml=yaml_config_file, **config)
 
 
 def extract_disagg_cfg(
@@ -448,8 +449,11 @@ def extract_disagg_cfg(
         subagent_affinity_scope: Literal['context', 'both'] = 'context',
         output_length_prediction: Optional[OutputLengthPredictionConfig] = None,
         **kwargs: Any) -> DisaggServerConfig:
-    context_servers = context_servers or {}
-    generation_servers = generation_servers or {}
+    source_yaml = kwargs.pop("_source_yaml", None)
+    if "profile_name" in kwargs or "alternative" in kwargs:
+        raise ValueError("Profiles must be declared in a worker section")
+    context_servers = dict(context_servers or {})
+    generation_servers = dict(generation_servers or {})
     internal_request_auth_key = _extract_internal_request_auth_key(
         internal_request_auth_key, context_servers, generation_servers)
 
@@ -506,8 +510,9 @@ def extract_disagg_cfg(
         disagg_cluster_config = extract_disagg_cluster_config(disagg_cluster)
     else:
         server_configs = extract_ctx_gen_cfgs(
-            type="ctx", **context_servers) + extract_ctx_gen_cfgs(
-                type="gen", **generation_servers)
+            type="ctx", _source_yaml=source_yaml, **
+            context_servers) + extract_ctx_gen_cfgs(
+                type="gen", _source_yaml=source_yaml, **generation_servers)
 
     conditional_disagg_config = ConditionalDisaggConfig(
         **conditional_disagg_config) if conditional_disagg_config else None
@@ -657,6 +662,8 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
         hostnames = [None] * num_instances
         ports = [None] * num_instances
 
+    source_yaml = kwargs.pop("_source_yaml", None)
+    profiles = pop_worker_profiles(kwargs, source_yaml)
     # Compute the number of ranks per instance
     instance_num_ranks = kwargs.get('tensor_parallel_size', 1) * kwargs.get(
         'pipeline_parallel_size', 1) * kwargs.get('context_parallel_size', 1)
@@ -664,11 +671,13 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
     cfgs = []
     for hostname, port in zip(hostnames, ports):
         cfgs.append(
-            CtxGenServerConfig(type=type,
-                               hostname=hostname,
-                               port=port,
-                               instance_num_ranks=instance_num_ranks,
-                               other_args=kwargs))
+            CtxGenServerConfig(
+                type=type,
+                hostname=hostname,
+                port=port,
+                instance_num_ranks=instance_num_ranks,
+                other_args=deepcopy(kwargs) if profiles else kwargs,
+                profiles=deepcopy(profiles)))
     return cfgs
 
 
@@ -725,7 +734,8 @@ def get_server_configs_dict(
                 raise ValueError(
                     f"Duplicated {cfg.type} server config for {url}")
             # mixed server, config should be the same
-            if cfg_prev.other_args != cfg.other_args:
+            if (cfg_prev.other_args != cfg.other_args
+                    or cfg_prev.profiles != cfg.profiles):
                 raise ValueError(
                     f"Server config for {url} has different args:\n{cfg_prev.other_args}\n{cfg.other_args}"
                 )

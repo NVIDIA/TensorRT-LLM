@@ -24,7 +24,8 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     RequestQueueItem)
 from tensorrt_llm._torch.pyexecutor.request_inputs import (ExecutorRequest,
                                                            PythonRequestInputs)
-from tensorrt_llm.bindings.executor import Request, SamplingConfig
+from tensorrt_llm.bindings.executor import Request, RequestType, SamplingConfig
+from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
 
 pytestmark = pytest.mark.cpu_only
 
@@ -188,6 +189,50 @@ def test_enqueue_requests(executor_queue):
     for req_id in req_ids:
         assert req_id in executor_queue.start_times
         assert executor_queue.start_times[req_id] == 1234.5
+
+
+@pytest.mark.parametrize("initial_dep", [True, False])
+def test_role_switch_orders_admission_and_preserves_cancellation(
+        executor_queue, initial_dep):
+    q = executor_queue
+    target = ExecutionProfile("gen", "GENERATION", True, 8, 1024)
+    source = ExecutionProfile("ctx", "CONTEXT", initial_dep, 8, 1024)
+    q.set_initial_role(source.role,
+                       "worker-a",
+                       pending_initial_layout=not initial_dep)
+    if not initial_dep:
+        q.begin_role_switch(source, 0)
+        assert q.request_queue.get_nowait().role_switch == (source, 0, False)
+        q.finish_role_switch(source.role, 0)
+    context = Mock(request_type=RequestType.REQUEST_TYPE_CONTEXT_ONLY)
+    generation = Mock(request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    context.py_disaggregated_params.worker_assignment = "worker-a/0"
+    generation.py_disaggregated_params.worker_assignment = "worker-a/1"
+    with patch.object(q, "_generate_child_request_ids", return_value=None):
+        request_id = q.enqueue_request(context)
+        q.begin_role_switch(target, 1)
+        with pytest.raises(RuntimeError, match="draining"):
+            q.enqueue_request(context)
+        q.enqueue_cancel_request(request_id)
+        assert q.request_queue.get_nowait().id == request_id
+        switch = pickle.loads(pickle.dumps(q.request_queue.get_nowait()))
+        assert switch.is_control_request and switch.role_switch == (target, 1,
+                                                                    False)
+        assert q.request_queue.get_nowait().is_canceled_request
+        q.finish_role_switch("GENERATION", 1)
+        with pytest.raises(ValueError, match="epoch"):
+            q.begin_role_switch(source, 1)
+        q.begin_role_switch(source, 2)
+        q.request_queue.get_nowait()
+        q.finish_role_switch(None, 2)
+        with pytest.raises(RuntimeError, match="active worker role"):
+            q.enqueue_requests([generation, context])
+        assert q.request_queue.empty()
+        generation.py_disaggregated_params.worker_assignment = "worker-a/0"
+        with pytest.raises(RuntimeError, match="Stale"):
+            q.enqueue_request(generation)
+        generation.py_disaggregated_params.worker_assignment = "worker-a/1"
+        q.enqueue_request(generation)
 
 
 def test_enqueue_request_single(executor_queue):

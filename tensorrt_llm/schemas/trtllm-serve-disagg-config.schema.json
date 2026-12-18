@@ -2598,6 +2598,14 @@
           "$ref": "#/$defs/DynamicEplbPrefill"
         }
       ],
+      "dependentRequired": {
+        "alternative": [
+          "profile_name"
+        ],
+        "profile_name": [
+          "alternative"
+        ]
+      },
       "properties": {
         "_mpi_session": {
           "description": "Live objects require the Python LLM API.",
@@ -2631,6 +2639,142 @@
           "description": "Allreduce strategy to use.",
           "status": "beta",
           "title": "Allreduce Strategy"
+        },
+        "alternative": {
+          "items": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "config_path"
+                ]
+              },
+              {
+                "required": [
+                  "llm_args"
+                ]
+              }
+            ],
+            "properties": {
+              "config_path": {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              "llm_args": {
+                "$ref": "#/$defs/DisaggServerBlock",
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "alternative"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "context_servers"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "disagg_cluster"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "generation_servers"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "host"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "hostname"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "internal_request_auth_key"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "metadata_server_cfg"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "model"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "num_instances"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "port"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "profile_name"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "role"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "router"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "runtime_control_api_key"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "server_role"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "urls"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "worker_id"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "profile_name": {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              "role": {
+                "enum": [
+                  "CONTEXT",
+                  "GENERATION"
+                ]
+              }
+            },
+            "required": [
+              "profile_name"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
         },
         "attention_dp_config": {
           "anyOf": [
@@ -3862,6 +4006,10 @@
           "status": "beta",
           "title": "Print Iter Log",
           "type": "boolean"
+        },
+        "profile_name": {
+          "pattern": "\\S",
+          "type": "string"
         },
         "prometheus_metrics_config": {
           "anyOf": [

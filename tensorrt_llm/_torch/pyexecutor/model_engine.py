@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import functools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator
@@ -154,6 +155,8 @@ class ModelEngine:
         self._cleanup_done = False
         self.model_loader: ModelLoader | None = None
         self._runner: ModelRunner | None = None
+        self._layout_runners = None
+        self._select_attention = None
         self._torch_compile_backend: Backend | None = None
         configured_encoder_max_num_tokens = self._init_from_args(
             model_path=model_path,
@@ -538,6 +541,10 @@ class ModelEngine:
         self._warmup_timer = _WarmupTimer(self.mapping.rank)
 
         self._runner = self._initialize_runner(runner_cls)
+        from tensorrt_llm.llmapi.worker_profiles import ATTENTION_LAYOUT_START
+
+        if ATTENTION_LAYOUT_START in (self.llm_args.env_overrides or {}):
+            self._prepare_layout_runners()
 
         layer_quant_mode = self.model.model_config.quant_config.layer_quant_mode
         if layer_quant_mode.has_fp4_kv_cache():
@@ -546,6 +553,36 @@ class ModelEngine:
             self.kv_cache_dtype_byte_size = 1
         else:
             self.kv_cache_dtype_byte_size = 2
+
+    def _prepare_layout_runners(self) -> None:
+        if (
+            not isinstance(self._runner, DecoderRunner)
+            or self._torch_compile_backend is not None
+            or self.is_spec_decode
+            or self.enable_in_graph_sampling
+            or not callable(getattr(self.model, "prepare_attention_layouts", None))
+        ):
+            raise ValueError("Worker layout switching requires the native V4.1 decoder runner")
+        dep_mapping, dep_runner = self.mapping, self._runner
+        tp_mapping = copy.copy(dep_mapping)
+        tp_mapping.enable_attention_dp = False
+        self._select_attention = self.model.prepare_attention_layouts(tp_mapping)
+        try:
+            self.mapping, self.enable_attention_dp = tp_mapping, False
+            self._select_attention(False)
+            tp_runner = self._initialize_decoder_runner(type(dep_runner))
+        finally:
+            self.mapping, self.enable_attention_dp = dep_mapping, True
+            self._select_attention(True)
+        self._layout_runners = {True: (dep_mapping, dep_runner), False: (tp_mapping, tp_runner)}
+
+    def select_attention_layout(self, adp: bool) -> int:
+        """Switch only at startup or a synchronized, drained executor boundary."""
+        if self._layout_runners is None:
+            raise RuntimeError("The requested attention layout is not resident")
+        self.mapping, self._runner = self._layout_runners[adp]
+        self.enable_attention_dp = adp
+        return self._select_attention(adp)
 
     def _initialize_runner(self, runner_cls: type[ModelRunner]) -> ModelRunner:
         assert self._model_caller is not None
@@ -972,6 +1009,23 @@ class ModelEngine:
         assert resource_manager is not None, "scheduled warmup requires a resource manager"
         assert isinstance(self._runner, ScheduledModelRunner)
         self._runner.warmup(resource_manager)
+        if getattr(self, "_layout_runners", None) is not None:
+            # Also run during memory estimation. Both sets of graph buffers
+            # must be charged before the final KV pool is sized.
+            # The second warmup probes an empty KV pool. Both layouts use
+            # the same manager and deterministic padding request IDs.
+            dep_graph = self.cuda_graph_runner
+            if dep_graph is not None and dep_graph.padding_dummy_requests:
+                torch.cuda.synchronize()
+                dep_graph.release_padding_dummies(resource_manager)
+            try:
+                self.select_attention_layout(False)
+                self._runner.warmup(resource_manager)
+                tp_graph = self.cuda_graph_runner
+                if dep_graph is not None and tp_graph is not None:
+                    dep_graph.padding_dummy_requests = tp_graph.padding_dummy_requests
+            finally:
+                self.select_attention_layout(True)
 
     ### Helper methods promoted from the original warmup method ###
 
@@ -1091,6 +1145,8 @@ class ModelEngine:
         # The runner, caller and scheduler retain the model, so clearing the
         # engine's attribute alone would leave the weights reachable.
         self._runner = None
+        self._layout_runners = None
+        self._select_attention = None
         self._model_caller = None
         self._mm_item_scheduler = None
         self._lora_model = None
@@ -1182,7 +1238,10 @@ class ModelEngine:
         *,
         release_nccl_window_owners: bool = True,
     ) -> None:
-        if self._runner is not None:
+        if getattr(self, "_layout_runners", None) is not None:
+            for _, runner in self._layout_runners.values():
+                runner.release_graphs(release_nccl_window_owners=release_nccl_window_owners)
+        elif self._runner is not None:
             self._runner.release_graphs(release_nccl_window_owners=release_nccl_window_owners)
         if self._torch_compile_backend is not None:
             self._torch_compile_backend.clear_piecewise_cuda_graphs(
@@ -1199,7 +1258,10 @@ class ModelEngine:
         if release_model_owned_graphs:
             self._release_model_owned_cuda_graphs()
         self._release_cuda_graphs()
-        if isinstance(self._runner, DecoderRunner):
+        if getattr(self, "_layout_runners", None) is not None:
+            for _, runner in self._layout_runners.values():
+                runner.attn_metadata = None
+        elif isinstance(self._runner, DecoderRunner):
             self._runner.attn_metadata = None
 
     def unwrap_compiled_model_for_refit(self) -> None:

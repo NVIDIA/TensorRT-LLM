@@ -152,6 +152,13 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     def prepare_disagg_generation_request(self, request) -> None:
         self.llm.prepare_disagg_generation_request(request)
 
+    def prepare_attention_layouts(self, tp_mapping):
+        return self.llm.prepare_attention_layouts(tp_mapping)
+
+    def prepare_role_switch(self) -> dict:
+        """Drain the language model's request history."""
+        return self.llm.prepare_role_switch()
+
     def release_request_state(self, request_id: int) -> None:
         self.llm.release_request_state(request_id)
 

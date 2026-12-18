@@ -18,10 +18,22 @@
 
 from typing import Dict, List, Literal, Optional
 
-from pydantic import Field, NonNegativeInt, PositiveInt, field_validator
+from pydantic import (ConfigDict, Field, NonNegativeInt, PositiveInt,
+                      field_validator)
 
 from tensorrt_llm.executor.request import validate_profile_prefix
 from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
+
+
+class SwitchProfile(OpenAIBaseModel):
+    model_config = ConfigDict(extra="forbid",
+                              strict=True,
+                              str_strip_whitespace=True)
+
+    operation_id: str = Field(min_length=1, max_length=128)
+    worker_id: str = Field(min_length=1)
+    target_profile: str = Field(min_length=1)
+    expected_epoch: int = Field(ge=0)
 
 
 class MemoryUpdateRequest(OpenAIBaseModel):
