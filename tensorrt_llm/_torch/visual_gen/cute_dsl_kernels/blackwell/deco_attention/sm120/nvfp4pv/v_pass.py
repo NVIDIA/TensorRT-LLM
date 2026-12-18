@@ -269,7 +269,7 @@ def basis_kernel(
     weight_q: Float32,
     weight_k: Float32,
     FUSED: cutlass.Constexpr,
-    lens_p,
+    lens,
     rows_mode,
     grams,
     *,
@@ -281,7 +281,8 @@ def basis_kernel(
     k_mean_p=None,
 ):
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. head_groups: the Q heads
-    per head of k and v (chain.make_host)."""
+    per head of k and v (chain.make_host). lens: None, or the valid lengths (constants.Lens)."""
+    lens_p = lens.keys if cutlass.const_expr(lens is not None) else None
     vr = v_rows(v_p, SK, VP, H, head_groups, TK)
     basis_cta(
         q_p,
@@ -316,7 +317,7 @@ def basis_kernel(
             ),
         ),
         lambda ntiles, pid, tid, sb: _vpass(vr, img_p, v4s_p, done_p, ntiles, pid, tid, sb, lens_p),
-        lens_p,
+        lens,
         rank,
         separate,
         head_groups,

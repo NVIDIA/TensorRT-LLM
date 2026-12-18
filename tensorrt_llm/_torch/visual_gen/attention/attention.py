@@ -30,7 +30,7 @@ from ..modules.rms_norm import RMSNormTPAware
 from .backends.dense_fp8 import LOG2E, dense_fp8_serves
 from .backends.interface import AttentionBackend, AttentionTensorLayout
 from .backends.parallel import wrap_parallel_attention
-from .backends.utils import create_attention, get_quant_algorithm, is_quant_excluded
+from .backends.utils import create_attention, is_quant_excluded
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.args import AttentionConfig
@@ -91,6 +91,7 @@ class Attention(nn.Module):
         async_ulysses: bool = False,
         separate_qkv_is_self_attention: bool = False,
         cross_attention_layer: bool = False,
+        fused_qkv_is_cross_attention: bool = False,
     ):
         super().__init__()
 
@@ -135,22 +136,18 @@ class Attention(nn.Module):
         sparse_algorithm = getattr(sparse_config, "algorithm", None)
         is_vsa = sparse_algorithm == "vsa"
         is_sol = sparse_algorithm == "sol_attn"
+        # A fused projection can still attend to K/V from another sequence.
+        self.is_cross_attention = (
+            fused_qkv_is_cross_attention
+            if self.qkv_mode == QKVMode.FUSE_QKV
+            else not separate_qkv_is_self_attention
+        )
         is_separate_qkv_cross_attention = (
-            self.qkv_mode == QKVMode.SEPARATE_QKV and not separate_qkv_is_self_attention
+            self.qkv_mode == QKVMode.SEPARATE_QKV and self.is_cross_attention
         )
-        # Projection mode is not enough to identify cross-attention: Cosmos3 fuses
-        # generated Q/K/V but also attends replicated text K/V.
-        # A FUSE_KV layer projects K and V from the encoder states when it gets them, so it is
-        # cross-attention as well unless the caller marks it self-attention.
-        is_cross_attention_layer = cross_attention_layer or (
-            self.qkv_mode != QKVMode.FUSE_QKV and not separate_qkv_is_self_attention
-        )
-        self._is_cross_attention_layer = is_cross_attention_layer
-        quant_attention_config = getattr(config.attention, "quant_attention_config", None)
-        is_deco = (
-            base_backend == "CUTEDSL"
-            and get_quant_algorithm(quant_attention_config) == "deco_attention"
-        )
+        # A fused projection can also attend to an additional K/V prefix. Keep
+        # this separate CE eligibility flag even when the backend sees self-attention.
+        self._is_cross_attention_layer = cross_attention_layer or self.is_cross_attention
         cudnn_fp8_fallback = base_backend == "TRTLLM" and _needs_cudnn_fp8_fallback(
             config.attention
         )
@@ -186,12 +183,6 @@ class Attention(nn.Module):
                 f"support qkv_mode=SEPARATE_QKV; falling back to {backend_name}.",
                 key=(type(self).__name__, requested, backend_name),
             )
-        elif is_cross_attention_layer and is_deco:
-            # DeCo-Attention reads a key padding mask as the prefix of one sequence, so its
-            # cross-attention layers run on VANILLA. The module knows the kind of the layer; the
-            # backend only sees shapes, and a cross-attention call with as many queries as keys
-            # looks like one sequence to it.
-            backend_name = "VANILLA"
         elif cudnn_fp8_fallback and cp_size > 1 and enable_sequence_parallel:
             # Attention2D and Ring merge partial results by LSE, which the trtllm-gen dense
             # FP8 path does not return; cuDNN FP8 runs the same recipe with LSE.
@@ -403,7 +394,7 @@ class Attention(nn.Module):
         head_plan = config.parallel.ulysses_head_plan
         if (
             head_plan is not None
-            and getattr(self, "_is_cross_attention_layer", False)
+            and self._is_cross_attention_layer
             and parallel_kwargs.get("use_ulysses")
         ):
             # CE head groups handle self-attention only. Cross-attention may have
@@ -415,7 +406,7 @@ class Attention(nn.Module):
             )
             head_plan = None
 
-        def build(attention_config, metadata_state):
+        def build(metadata_state, *, skip_quantization: bool = False):
             inner = create_attention(
                 backend=backend or self.attn_backend,
                 layer_idx=self.layer_idx,
@@ -424,8 +415,10 @@ class Attention(nn.Module):
                 num_kv_heads=num_kv_heads,
                 quant_config=self.quant_config,
                 dtype=self.dtype,
-                attention_config=attention_config,
+                attention_config=config.attention,
                 attention_metadata_state=metadata_state,
+                is_cross_attention=self.is_cross_attention,
+                skip_quantization=skip_quantization,
                 sparse_params=self.sparse_params,
             )
             return wrap_parallel_attention(
@@ -442,19 +435,16 @@ class Attention(nn.Module):
             )
 
         if self._quantization_excluded:
-            attention = config.attention.model_copy(update={"quant_attention_config": None})
-            return build(attention, self._attention_metadata_state), None
+            return build(self._attention_metadata_state, skip_quantization=True), None
 
-        default = build(config.attention, self._attention_metadata_state)
+        default = build(self._attention_metadata_state)
         recipe = config.attention.quant_attention_config
         bf16 = None
         if recipe is not None and recipe.ignore_steps:
             metadata = self._attention_metadata_state.setdefault(
                 "bf16_attention_metadata_state", create_attention_metadata_state()
             )
-            bf16 = build(
-                config.attention.model_copy(update={"quant_attention_config": None}), metadata
-            )
+            bf16 = build(metadata, skip_quantization=True)
         return default, bf16
 
     @property
