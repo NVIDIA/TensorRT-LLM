@@ -1767,6 +1767,7 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_counts = None
         self._paged_latent_prepare = False
         self._ctx_reuse_addressable = False
+        self._ctx_kv_converts = False
 
         # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
         # max_position_embeddings does not: K3's drafter advertises 1048576,
@@ -1948,9 +1949,10 @@ class DFlashWorker(SpecWorkerBase):
                 # block table one iteration at a time, so the footprint follows
                 # the sequences served rather than max_batch x max_seq_len.
                 self._ctx_kv_buf = pool
-                # A pool in another dtype (draft_kv_dtype): the context is projected in the activation dtype and
-                # converted on store, and the target-installed fused stores (activation dtype) stand down.
-                self._ctx_kv_converts = pool[0].dtype != dtype
+                # The K/V pool the drafter declared in another dtype (draft_kv_dtype): the context is projected in
+                # the activation dtype and converted on store, and the target-installed fused stores (activation
+                # dtype) stand down. Any other pool, a single-latent one included, is projected in its own dtype.
+                self._ctx_kv_converts = pool_dtype != dtype
                 self._ctx_compute_dtype = dtype
                 self._ctx_kv_ptrs = torch.tensor(
                     [layer.data_ptr() for layer in pool], dtype=torch.int64, device="cuda"
