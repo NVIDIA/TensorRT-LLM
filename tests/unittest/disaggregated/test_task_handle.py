@@ -50,6 +50,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     SessionStatus,
     TaskStatus,
     TxSession,
+    _make_kv_result_msg,
 )
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 
@@ -864,7 +865,7 @@ def test_queued_sender_abort_preserves_the_committed_cancellation(
         peer_rank=0,
         peer_endpoint="tcp://receiver:1234",
         task=task,
-        kv_result_report_token=b"",
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
 
     sender._deliver_kv_to_agent(write_meta)
@@ -872,7 +873,12 @@ def test_queued_sender_abort_preserves_the_committed_cancellation(
     outcome = TaskHandle(session, task, TOKENS).poll()
     assert isinstance(outcome, Cancelled)
     assert outcome.by_peer is by_peer
-    sender._get_result_dealer.return_value.send.assert_called_once()
+    sender._get_result_dealer.return_value.send_interruptible.assert_called_once_with(
+        _make_kv_result_msg(
+            0, 30, 0, True, AgentResult.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        ),
+        should_retry=sender._can_retry_result,
+    )
 
 
 @pytest.mark.parametrize("poll_before_completion", [False, True])
