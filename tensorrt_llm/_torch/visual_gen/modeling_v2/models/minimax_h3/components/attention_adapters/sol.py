@@ -52,6 +52,34 @@ def _run_sol(
     )
 
 
+def _sdpa_bshd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    return F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+
+
+class H3SolSdpaDenseAttention(H3AdapterBase):
+    """SOL's scheduled dense steps where the dense CuTe FMHA kernel cannot run (SM120).
+
+    Torch SDPA in ``H3SolAttention``'s ``[B, S, H, D]`` layout, so both children of
+    the schedule agree on layout. It claims no config: ``create_h3_attention``
+    builds it only as the dense child of a CUTEDSL SOL schedule.
+    """
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        batch_size: int | None = None,
+        seq_len: int | None = None,
+        seq_len_kv: int | None = None,
+    ) -> torch.Tensor:
+        del batch_size, seq_len, seq_len_kv
+        return _sdpa_bshd(q, k, v)
+
+
 class H3SolAttention(H3AdapterBase):
     """CuTe DSL SOL sparse attention leaf adapter backed by ``sol_attention``."""
 
@@ -71,6 +99,18 @@ class H3SolAttention(H3AdapterBase):
         from .....catalog.attention.sol_attention import sol_attention
 
         return sol_attention.key_padding()
+
+    @staticmethod
+    def cute_dense_supported() -> bool:
+        """Whether the dense CuTe FMHA kernel can run SOL's scheduled dense steps here.
+
+        True on SM100/SM103. False elsewhere, SM120 included, where the CUTEDSL
+        dense adapter would reject the device; ``create_h3_attention`` then uses
+        ``H3SolSdpaDenseAttention`` for those steps.
+        """
+        from .....catalog.attention.cute_fmha import is_cute_fmha_supported
+
+        return is_cute_fmha_supported()
 
     @classmethod
     def build(
@@ -119,9 +159,7 @@ class H3SolAttention(H3AdapterBase):
                 q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
             out, _ = cute_fmha(q, k, v, sm_scale=self.scale)
             return out.to(dtype)
-        return F.scaled_dot_product_attention(
-            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-        ).transpose(1, 2)
+        return _sdpa_bshd(q, k, v)
 
     def forward(
         self,

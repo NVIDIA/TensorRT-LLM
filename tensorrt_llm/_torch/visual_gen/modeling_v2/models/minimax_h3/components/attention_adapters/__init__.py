@@ -38,7 +38,7 @@ from .runtime import H3AttentionRuntime, H3SharedResource
 from .scheduled_quant import H3ScheduledQuantAttention
 from .scheduled_sparse import H3ScheduledSparseAttention
 from .skip_softmax_threshold import H3SkipSoftmax
-from .sol import H3SolAttention
+from .sol import H3SolAttention, H3SolSdpaDenseAttention
 from .trtllm_context import MAX_THOP_WORKSPACES, H3TrtllmContextAttention, H3TrtllmWorkspaceCache
 from .vanilla import H3VanillaAttention
 
@@ -65,6 +65,7 @@ __all__ = [
     "H3SharedResource",
     "H3SkipSoftmax",
     "H3SolAttention",
+    "H3SolSdpaDenseAttention",
     "H3StepContext",
     "H3TrtllmContextAttention",
     "H3TrtllmWorkspaceCache",
