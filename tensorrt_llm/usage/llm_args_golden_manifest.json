@@ -2515,6 +2515,11 @@
       "path": "tensor_parallel_size"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "tokenization_cache_split_encode"
+    },
+    {
       "allowed_values": [
         "auto",
         "slow"

@@ -38,7 +38,8 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
-                                          InputProcessor, _mm_data_to_counts)
+                                          InputProcessor, _mm_data_to_counts,
+                                          prefix_token_cache_of)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -2883,6 +2884,16 @@ class _TorchLLM(BaseLLM):
             prompt_token_cache_config=self.args.prompt_token_cache_config,
             **input_processor_kwargs)
         self._tokenizer = self.input_processor.tokenizer
+        if self.args.tokenization_cache_split_encode:
+            prefix_cache = prefix_token_cache_of(self.input_processor)
+            if prefix_cache is None:
+                logger.warning(
+                    "tokenization_cache_split_encode is ignored: the input "
+                    "processor has no prefix token cache "
+                    "(enable_tokenization_cache)")
+            else:
+                cache, cache_tokenizer = prefix_cache
+                cache.enable_split_encode(cache_tokenizer)
 
         # Resolve encode_only mode (opt-in only)
         self._encode_only = (self.args.encode_only is True)

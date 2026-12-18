@@ -250,6 +250,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      tokenization_cache_split_encode:
+        annotation: bool
+        default: False
+        status: prototype
       prompt_token_cache_config:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.PromptTokenCacheConfig]
         default: null
