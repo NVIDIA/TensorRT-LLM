@@ -3418,6 +3418,8 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
+        #: The `record_stats` of each query, in order.
+        self.recorded = []
         #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
@@ -3427,6 +3429,7 @@ class FakeWorker:
 
     def count_prefix_hit(self, block_hashes, record_stats=True):
         self.queries.append(list(block_hashes))
+        self.recorded.append(record_stats)
         return min(self.hit_blocks, len(block_hashes))
 
     def take_submitted_saves(self):
@@ -4533,6 +4536,9 @@ def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config,
     offered, _ = looked_up.get_num_new_matched_tokens(make_request(1, tokens), local)
     assert probed.probe_num_matched_tokens(make_request(1, tokens), local) == offered > 0
     assert probed._worker.queries == looked_up._worker.queries
+    # The probe leaves the hit statistics alone; the lookup counts its hit.
+    assert set(probed._worker.recorded) == {False}
+    assert set(looked_up._worker.recorded) == {True}
     assert probed._requests == {}
 
 
