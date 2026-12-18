@@ -598,6 +598,8 @@ live in `mega_moe/` regardless of the language used to write their kernels.
 
 ### Tests
 
+**Test design**
+
 Use the smallest test that observes the behavior. A physical layout check
 can reject non-contiguous storage but cannot prove the bytes are in the
 right order. Use an independent reference and a same-shape negative control,
@@ -606,22 +608,40 @@ not prove the loader passed it the right projections or handled optional
 bias. Test that through the production caller. Check that the intended
 implementation ran, not a fallback.
 
-In [V1 MoE tests](../../../../tests/unittest/_torch/moe/):
+**Test organization**
 
-- Use `test_moe_impl_identity.py` for selection, declarations and rejection,
-  `test_moe_impl.py` for shared execution contracts and `test_moe_module.py`
-  for integration. Keep shared matrices and skips aligned with eligibility.
-  Do not extend `test_fused_moe.py`.
-- Add shared weight loading, refit and quantization format tests to
-  `test_moe_weight_loading.py`. Parameterize across implementations and formats
-  that share the same behavior and assertions. Existing staged post-load hook
-  and NVFP4 streaming loader tests remain in `test_moe_impl.py`.
-- Put implementation-specific weight layouts, state management, dispatch and
-  tuning in `impls/test_<provider>_<technique>_<kernel_name>.py`. For example,
-  `impls/test_trtllm_trtllm_gen_fused_moe.py` covers TRTLLM-Gen BF16 host and
-  slot weight layouts.
-- Put independent feature tests and their helpers in `features/`, including
-  `test_moe_load_balancer.py`, per-layer dynamic EPLB, HALO and warmup placement.
+For ModelingV2, see [ModelingV2 MoE test rules](#modelingv2-moe-test-rules).
+For [Modeling V1 MoE tests](../../../../tests/unittest/_torch/moe/), identify the
+behavior from the call path and assertions. Use the first option that fits.
+
+1. **Extend an existing test.** If only the inputs differ, add a parameter combination.
+2. **Reuse an existing file.** If the logic or assertions differ, add a test
+   function to the file that covers the same component or feature. Do not
+   extend legacy test files such as `test_fused_moe.py`.
+3. **Create a new file.** Reuse existing test files, including those added
+   in the same PR, whenever possible. Keep related scenarios together.
+   Split files only when they cover distinct responsibilities. Use the table
+   below to choose the path. If no row applies, use the MoE test root.
+   Explain this choice in the PR.
+
+Choose the test directory by the behavior under test, regardless of GPU count.
+
+| Behavior under test | File |
+|---------------------|------|
+| Selection, identity, rejection and leaf declaration tables | `test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
+| Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
+| Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
+| Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
+| `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
+| Communication and routing | `test_moe_comm.py`, `test_moe_routing.py`. Standalone multi-GPU communication tests currently live in `multi_gpu/`. |
+| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Under `impls/<provider>_<technique>_<kernel_name>/`, create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. |
+| Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py`. Use `parallel/` for tests that can safely share GPU resources. Use `serial/` for tests that require lower concurrency. Default to `parallel/` for CPU-only files. |
+| Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>Use `features/test_moe_load_balancer.py` for `MoeLoadBalancer` tests. These cover host expert sharing and weight migration, including W4A16 block scales. |
+| Modeling V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Borrowing a model shape alone does not make a test model-specific. |
+| Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. Share across directories from a common import path. |
+
+**CI test selection**
+
 - Keep single-GPU pre-merge and post-merge filters complementary in the
   [hardware test lists](../../../../tests/integration/test_lists/test-db/).
   Select fast, representative regressions before merge and run broader
@@ -646,6 +666,7 @@ Paths below are relative to `tests/unittest/_torch/modeling_v2/`. Determine owne
 
 Update the affected matrix entries when support changes, including the
 [V2 support matrix](../../modeling_v2/CODE_RULES.md#support-matrix) where applicable.
+Keep shared test matrices and skip conditions aligned with `can_implement()`.
 Run `python3 scripts/generate_moe_impl_catalog.py` for implementation ID or
 `descriptor.doc` changes. Follow [AGENTS.md](../../../../AGENTS.md) for
 `scripts/generate_trtllm_serve_schemas.py` (including new ID tokens) and

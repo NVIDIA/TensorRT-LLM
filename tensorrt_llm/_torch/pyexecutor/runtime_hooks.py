@@ -332,6 +332,10 @@ class RuntimeHooks:
     # Under multi-rank MPI attention DP, rank 0 sends each admitted request's prompt only to the rank
     # that owns it instead of broadcasting every prompt to every rank (RequestBroadcaster).
     prompts_to_owners: bool = False
+    # With TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS=1, Helix generation can replace prompt IDs with zeros.
+    # The forward pass, prepare_disagg_generation_request and any embedded drafter must ignore those IDs.
+    # A separate draft model must make the same guarantee.
+    supports_disagg_gen_skip_prompt_tokens: bool = field(default=False, kw_only=True)
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
