@@ -67,7 +67,7 @@
       "platform": "dgx-h100-x4",
       "testDB": "l0_model_express",
       "splits": 1,
-      "maxSplits": 8,
+      "maxSplits": 1,
       "gpuCount": 2,
       "modelExpressSidecar": true
     },
@@ -96,7 +96,7 @@
       "platform": "l40s",
       "testDB": "l0_l40s",
       "splits": 1,
-      "maxSplits": 16
+      "maxSplits": 1
     },
     {
       "name": "L40S-FMHA-Post-Merge",
@@ -105,7 +105,7 @@
       "platform": "l40s",
       "testDB": "l0_l40s",
       "splits": 1,
-      "maxSplits": 16
+      "maxSplits": 1
     },
     {
       "name": "DGX_H200-8_GPUs-PyTorch-Post-Merge",
@@ -114,7 +114,7 @@
       "platform": "dgx-h200-x8",
       "testDB": "l0_dgx_h200",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8
     },
     {
@@ -124,7 +124,7 @@
       "platform": "dgx-h200-x4",
       "testDB": "l0_dgx_h200",
       "splits": 1,
-      "maxSplits": 4,
+      "maxSplits": 1,
       "gpuCount": 4
     },
     {
@@ -143,7 +143,7 @@
       "platform": "rtx-pro-6000d",
       "testDB": "l0_rtx_pro_6000",
       "splits": 1,
-      "maxSplits": 16
+      "maxSplits": 1
     },
     {
       "name": "DGX_H100-CPP",
@@ -185,7 +185,7 @@
       "platform": "auto:dgx-h100-x1",
       "testDB": "l0_h100",
       "splits": 2,
-      "maxSplits": 16,
+      "maxSplits": 2,
       "gpuCount": 1,
       "nodeCount": 1
     },
@@ -196,7 +196,7 @@
       "platform": "auto:dgx-h100-x1",
       "testDB": "l0_h100",
       "splits": 1,
-      "maxSplits": 16,
+      "maxSplits": 1,
       "gpuCount": 1,
       "nodeCount": 1
     },
@@ -231,7 +231,7 @@
       "platform": "auto:dgx-a100-x1",
       "testDB": "l0_a100",
       "splits": 2,
-      "maxSplits": 16,
+      "maxSplits": 2,
       "gpuCount": 1,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -243,7 +243,7 @@
       "platform": "auto:dgx-a100-x1",
       "testDB": "l0_a100",
       "splits": 1,
-      "maxSplits": 16,
+      "maxSplits": 1,
       "gpuCount": 1,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -255,7 +255,7 @@
       "platform": "auto:dgx-a100-x1",
       "testDB": "l0_a100",
       "splits": 1,
-      "maxSplits": 16,
+      "maxSplits": 1,
       "gpuCount": 1,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -322,7 +322,7 @@
       "platform": "auto:dgx-h100-x4",
       "testDB": "l0_dgx_h100",
       "splits": 1,
-      "maxSplits": 4,
+      "maxSplits": 1,
       "gpuCount": 4,
       "nodeCount": 1
     },
@@ -333,7 +333,7 @@
       "platform": "auto:dgx-h100-x4",
       "testDB": "l0_dgx_h100",
       "splits": 1,
-      "maxSplits": 4,
+      "maxSplits": 1,
       "gpuCount": 4,
       "nodeCount": 1
     },
@@ -368,7 +368,7 @@
       "platform": "auto:dgx-b200-flex",
       "testDB": "l0_b200",
       "splits": 4,
-      "maxSplits": 16,
+      "maxSplits": 4,
       "gpuCount": 1,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -452,7 +452,7 @@
       "platform": "auto:dgx-b200-flex",
       "testDB": "l0_dgx_b200",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -464,7 +464,7 @@
       "platform": "auto:dgx-b200-flex",
       "testDB": "l0_dgx_b200_m3_6gpu",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 6,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -488,7 +488,7 @@
       "platform": "auto:dgx-b300-flex",
       "testDB": "l0_b300",
       "splits": 2,
-      "maxSplits": 16,
+      "maxSplits": 2,
       "gpuCount": 1,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -524,7 +524,7 @@
       "platform": "auto:dgx-b300-flex",
       "testDB": "l0_dgx_b300",
       "splits": 2,
-      "maxSplits": 4,
+      "maxSplits": 2,
       "gpuCount": 4,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -536,7 +536,7 @@
       "platform": "auto:dgx-b300-flex",
       "testDB": "l0_dgx_b300",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -548,7 +548,7 @@
       "platform": "auto:dgx-b200-flex",
       "testDB": "l0_b200_visual_gen_perf_sanity",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -560,7 +560,7 @@
       "platform": "auto:dgx-b200-flex",
       "testDB": "l0_b200_perf_sanity",
       "splits": 1,
-      "maxSplits": 16,
+      "maxSplits": 1,
       "gpuCount": 1,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -572,7 +572,7 @@
       "platform": "auto:dgx-b200-flex",
       "testDB": "l0_b200_multi_gpus_perf_sanity",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -584,7 +584,7 @@
       "platform": "auto:gr100-x1",
       "testDB": "l0_gr100",
       "splits": 2,
-      "maxSplits": 16,
+      "maxSplits": 2,
       "gpuCount": 1,
       "nodeCount": 1
     },
@@ -595,7 +595,7 @@
       "platform": "auto:gr100-x1",
       "testDB": "l0_gr100_perf_sanity",
       "splits": 1,
-      "maxSplits": 16,
+      "maxSplits": 1,
       "gpuCount": 1,
       "nodeCount": 1
     },
@@ -615,7 +615,7 @@
       "platform": "gh200",
       "testDB": "l0_gh200",
       "splits": 1,
-      "maxSplits": 16
+      "maxSplits": 1
     },
     {
       "name": "GB10-PyTorch",
@@ -644,7 +644,7 @@
       "platform": "auto:gb200-x4",
       "testDB": "l0_gb200_multi_gpus",
       "splits": 2,
-      "maxSplits": 4,
+      "maxSplits": 2,
       "gpuCount": 4,
       "nodeCount": 1
     },
@@ -655,7 +655,7 @@
       "platform": "gb10x-single",
       "testDB": "l0_gb10",
       "splits": 1,
-      "maxSplits": 16,
+      "maxSplits": 1,
       "gpuCount": 1,
       "nodeCount": 1
     },
@@ -678,7 +678,7 @@
       "platform": "auto:gb300-x4",
       "testDB": "l0_gb300_multi_gpus",
       "splits": 7,
-      "maxSplits": 4,
+      "maxSplits": 7,
       "gpuCount": 4,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -703,7 +703,7 @@
       "platform": "auto:gb200-flex",
       "testDB": "l0_gb200_multi_nodes",
       "splits": 3,
-      "maxSplits": 2,
+      "maxSplits": 3,
       "gpuCount": 8,
       "nodeCount": 2
     },
@@ -715,7 +715,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_node2_gpu8",
       "splits": 3,
-      "maxSplits": 2,
+      "maxSplits": 3,
       "gpuCount": 8,
       "nodeCount": 2
     },
@@ -727,7 +727,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_node4_gpu16",
       "splits": 3,
-      "maxSplits": 1,
+      "maxSplits": 3,
       "gpuCount": 16,
       "nodeCount": 4
     },
@@ -811,7 +811,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16",
       "splits": 2,
-      "maxSplits": 1,
+      "maxSplits": 2,
       "gpuCount": 16,
       "nodeCount": 4
     },
@@ -835,7 +835,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_node2_gpu8_mistral_large4_agentx",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 2
     },
@@ -871,7 +871,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_node2_gpu8",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 2
     },
@@ -883,7 +883,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_node4_gpu16_kimi_k31",
       "splits": 2,
-      "maxSplits": 1,
+      "maxSplits": 2,
       "gpuCount": 16,
       "nodeCount": 4
     },
@@ -1014,7 +1014,7 @@
       "platform": "auto:gb300-x4",
       "testDB": "l0_gb300_multi_gpus_perf_sanity_glm53_agentx",
       "splits": 3,
-      "maxSplits": 4,
+      "maxSplits": 3,
       "gpuCount": 4,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -1039,7 +1039,7 @@
       "platform": "auto:gb200-flex",
       "testDB": "l0_gb200_multi_nodes_perf_sanity_node4_gpu16",
       "splits": 2,
-      "maxSplits": 1,
+      "maxSplits": 2,
       "gpuCount": 16,
       "nodeCount": 4
     },
@@ -1051,7 +1051,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node1_gpu4",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 2
     },
@@ -1063,7 +1063,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node1_gpu4_key_models",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 2
     },
@@ -1099,7 +1099,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_gen1_node2_gpu8",
       "splits": 4,
-      "maxSplits": 2,
+      "maxSplits": 4,
       "gpuCount": 8,
       "nodeCount": 2
     },
@@ -1122,7 +1122,7 @@
       "platform": "auto:gb300-x4",
       "testDB": "l0_gb300_multi_gpus_perf_sanity_key_models",
       "splits": 2,
-      "maxSplits": 4,
+      "maxSplits": 2,
       "gpuCount": 4,
       "nodeCount": 1,
       "runWithSbatch": true
@@ -1135,7 +1135,7 @@
       "platform": "auto:gb300-flex",
       "testDB": "l0_gb300_multi_nodes_perf_sanity_gen1_node2_gpu8_key_models",
       "splits": 1,
-      "maxSplits": 2,
+      "maxSplits": 1,
       "gpuCount": 8,
       "nodeCount": 2
     },
