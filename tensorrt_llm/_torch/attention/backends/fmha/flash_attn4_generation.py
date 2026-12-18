@@ -39,7 +39,6 @@ Opt in with ``TLLM_FMHA_LIBS=+flash_attn4_generation``.
 
 from __future__ import annotations
 
-import functools
 import os
 import weakref
 from typing import TYPE_CHECKING, Optional
@@ -55,7 +54,8 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantMode
 
-from .combined import generation_rows_uniform
+from .cache_key import FmhaCacheKeySpec, has_both_phases
+from .combined import generation_rows_uniform_key
 from .flash_attn4_kernels import (
     SPLITS_ENV,
     allocate_split_workspace,
@@ -106,9 +106,17 @@ mixed step go to FA4 only when their mean KV length reaches this many tokens (de
 the kernel time FA4 saves outweighs that host cost; 0 always uses FA4."""
 
 
-@functools.lru_cache(maxsize=4)
-def _mixed_min_kv(value: Optional[str]) -> int:
-    return int(value) if value else 2048
+def _mean_generation_kv_len(metadata: TrtllmAttentionMetadata) -> int:
+    total_kv = getattr(metadata, "host_total_kv_lens", None)
+    if total_kv is None or metadata.num_generations <= 0:
+        return 0
+    return int(total_kv[1]) // metadata.num_generations
+
+
+def mixed_mean_generation_kv_len(
+    q: torch.Tensor, metadata: TrtllmAttentionMetadata, args: AttentionForwardArgs
+) -> int:
+    return _mean_generation_kv_len(metadata) if has_both_phases(metadata, args) else 0
 
 
 def _draft_enabled() -> bool:
@@ -140,7 +148,6 @@ class FlashAttn4GenerationFmha(PhasedFmha):
     # Mixed context+generation batches: the thop op serves the context requests through a
     # context-only call and this library the generation rows (``CombinedFmha``).
     pairs_with_whole_batch_context = True
-    requires_uniform_generation_rows = True
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
@@ -149,10 +156,17 @@ class FlashAttn4GenerationFmha(PhasedFmha):
             value = os.environ.get(name, "").strip()
             if value and not value.isdigit():
                 raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
+        self._mixed_min_kv = int(os.environ.get(MIXED_MIN_KV_ENV, "").strip() or 2048)
         self._pool_views: dict[int, torch.Tensor] = {}
         self._pool_manager: Optional[object] = None
         self._pool_generation: int = -1
         self._logged = False
+
+    def cache_key_spec(self) -> tuple[FmhaCacheKeySpec, ...]:
+        specs = (FmhaCacheKeySpec(generation_rows_uniform_key),)
+        if self._mixed_min_kv:
+            return (*specs, FmhaCacheKeySpec(mixed_mean_generation_kv_len, (self._mixed_min_kv,)))
+        return specs
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
@@ -199,10 +213,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
         if phase is None and metadata.num_contexts > 0:
             # Mixed batches are served phase by phase (CombinedFmha).
             return False
-        num_gen_tokens = q.shape[0]
-        if forward_args.attention_input_type == AttentionInputType.mixed:
-            num_gen_tokens -= metadata.num_ctx_tokens
-        if not generation_rows_uniform(q, metadata, num_gen_tokens):
+        if not generation_rows_uniform_key(q, metadata, forward_args):
             # run_generation gives every row tokens // rows query tokens; a row without drafts
             # next to 1 + K rows needs the regular kernel (FmhaManager keys the selection on this).
             return False
@@ -258,13 +269,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
         return True
 
     def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
-        min_kv = _mixed_min_kv(os.environ.get(MIXED_MIN_KV_ENV))
-        if min_kv <= 0:
-            return True
-        total_kv = getattr(metadata, "host_total_kv_lens", None)
-        if total_kv is None or metadata.num_generations <= 0:
-            return False
-        return int(total_kv[1]) >= min_kv * metadata.num_generations
+        return self._mixed_min_kv == 0 or _mean_generation_kv_len(metadata) >= self._mixed_min_kv
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         manager = metadata.kv_cache_manager

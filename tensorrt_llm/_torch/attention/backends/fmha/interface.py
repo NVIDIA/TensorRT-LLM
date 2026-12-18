@@ -25,6 +25,8 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArg
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
+from .cache_key import DEFAULT_SHAPE_SPEC, FmhaCacheKeySpec
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
         TrtllmAttention,
@@ -115,6 +117,21 @@ class Fmha(ABC):
             return False
         return cls._is_available(attn)
 
+    def cache_key_spec(self) -> tuple[FmhaCacheKeySpec, ...]:
+        """Return the selection fields for this layer. The manager reads them once.
+
+        The default covers context and generation batch sizes and generation Q length.
+        Each bucket must give the same support and phase preference for every request.
+        """
+        if self.plans_steps():
+            return (*DEFAULT_SHAPE_SPEC, FmhaCacheKeySpec(self._plan_key))
+        return DEFAULT_SHAPE_SPEC
+
+    def _plan_key(
+        self, q: torch.Tensor, metadata: "TrtllmAttentionMetadata", args: AttentionForwardArgs
+    ) -> Hashable:
+        return self.selection_cache_key(metadata)
+
     @classmethod
     def plan_step(cls, metadata: "TrtllmAttentionMetadata") -> None:
         """Per-step host planning, run from ``TrtllmAttentionMetadata.prepare`` for every enabled
@@ -174,11 +191,8 @@ class Fmha(ABC):
         ``_is_supported``. Libraries override only that hook for their
         request-specific restrictions.
 
-        Forward-varying selection conditions must be represented in
-        ``FmhaManager._make_cache_key``. Conditions omitted from that key must
-        remain invariant for the attention instance. Size-based conditions
-        must also preserve the same result throughout each FMHA cache grid
-        cell or add the relevant boundary to the grid's candidate list.
+        Declare varying conditions in ``cache_key_spec`` unless the shared key
+        already covers them. All other conditions must remain invariant for this layer.
         """
         if (
             forward_args.sparse_runtime_params.block_sparse_inputs is not None

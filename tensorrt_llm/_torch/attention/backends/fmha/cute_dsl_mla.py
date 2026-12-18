@@ -30,6 +30,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
+from .cache_key import FmhaCacheKeySpec, generation_batch_size, generation_seq_len_q, singleton_grid
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .registry import fmha_lib
@@ -40,6 +41,19 @@ if TYPE_CHECKING:
         TrtllmAttentionMetadata,
     )
 
+
+# Minimum batch size per rank for faster FP8 KV decode with CuTe DSL.
+# Each entry uses (num_heads, seq_len_q) as its key.
+_PERF_MIN_BATCH_FP8 = {
+    (6, 1): 1,
+    (12, 1): 1,
+    (16, 2): 64,
+    (16, 4): 32,
+    (16, 8): 16,
+    (96, 1): 8,
+    (128, 1): 64,
+    (128, 2): 32,
+}
 
 # Per-request split-KV plan for the CuTe DSL MLA decode kernels. The kernel grid
 # carries the tactic's split_kv slots per request; the plan decides how many a
@@ -186,6 +200,29 @@ def launch_mla_split_kv_plan(
 @fmha_lib("cute_dsl_mla")
 class CuteDslMlaFmha(PhasedFmha):
     """Blackwell CuTe DSL FMHA library for decode-only MLA."""
+
+    def cache_key_spec(self) -> tuple[FmhaCacheKeySpec, ...]:
+        # Helix and wide-head verification distinguish a single token from a group.
+        floors = {
+            length: batch
+            for (heads, length), batch in _PERF_MIN_BATCH_FP8.items()
+            if heads == self.attn.num_heads
+        }
+        return (
+            FmhaCacheKeySpec(generation_batch_size, tuple(floors.values())),
+            FmhaCacheKeySpec(generation_seq_len_q, singleton_grid(1, *floors)),
+            FmhaCacheKeySpec(self._workspace_elements, (2**31,)),
+        )
+
+    def _workspace_elements(
+        self, q: torch.Tensor, metadata: "TrtllmAttentionMetadata", args: AttentionForwardArgs
+    ) -> int:
+        """Both kernels check 32-bit workspace indices with one split in _kernel_can_implement."""
+        if args.attention_input_type != AttentionInputType.generation_only:
+            return 0
+        length = generation_seq_len_q(q, metadata, args)
+        padded_rows = ((length * self.attn.num_heads + 127) // 128) * 128
+        return metadata.num_generations * padded_rows * (self.attn.kv_lora_rank + 1)
 
     @staticmethod
     def _get_fp8_scales(
@@ -436,19 +473,6 @@ class CuteDslMlaFmha(PhasedFmha):
                 f"{list(_BF16_FP16_PERF_FAVORABLE_HEAD_COUNTS)}, "
                 f"got num_heads={num_heads}."
             )
-        # Minimum per-rank decode batch size at which the CuteDSL kernel beats
-        # the default TRTLLM path on the FP8-KV path, keyed by
-        # (num_heads, seq_len_q).
-        _PERF_MIN_BATCH_FP8 = {
-            (6, 1): 1,
-            (12, 1): 1,
-            (16, 2): 64,
-            (16, 4): 32,
-            (16, 8): 16,
-            (96, 1): 8,
-            (128, 1): 64,
-            (128, 2): 32,
-        }
         min_batch = _PERF_MIN_BATCH_FP8.get((num_heads, seq_len_q))
         if min_batch is None:
             return False, (

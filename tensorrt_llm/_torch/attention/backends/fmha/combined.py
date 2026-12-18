@@ -17,8 +17,12 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionInputType,
+)
 
+from .cache_key import generation_num_tokens
 from .phased import FmhaParams, PhasedFmha
 
 if TYPE_CHECKING:
@@ -59,6 +63,15 @@ def generation_rows_uniform(
         return False
     gen_lens = seq_lens[num_contexts : num_contexts + num_generations]
     return gen_lens.numel() == num_generations and bool((gen_lens == q_len).all())
+
+
+def generation_rows_uniform_key(
+    q: torch.Tensor, metadata: "TrtllmAttentionMetadata", args: AttentionForwardArgs
+) -> bool:
+    """Only inspect row lengths when the current call includes generation."""
+    if args.attention_input_type == AttentionInputType.context_only or not metadata.num_generations:
+        return True
+    return generation_rows_uniform(q, metadata, generation_num_tokens(q, metadata, args))
 
 
 class CombinedFmha(PhasedFmha):

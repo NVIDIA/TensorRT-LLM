@@ -738,10 +738,36 @@ request capability checks and delegates all inputs, including `phase`, to
 is needed. Parent-hook delegation must use `super()._is_available()` or
 `super()._is_supported()` to avoid re-entering the public wrapper.
 
-Availability requirements must be finalized before manager construction and
-remain invariant for its lifetime. Request-varying capability requirements
-must be represented in `FmhaManager._make_cache_key`, because a cache hit
-reuses the selected library without rechecking support.
+Finalize availability requirements before manager construction. Keep them
+constant for the lifetime of the manager. A cache hit skips support checks.
+
+###### Selection cache
+
+Each layer has one selection cache. The shared key records the active phases,
+input and output formats, mask, cache updates, sparse modes and deferred prologue.
+Declare other conditions that affect selection in `Fmha.cache_key_spec()`.
+The default spec covers both batch sizes, generation Q length and optional
+step plan state. Extend it to keep these checks.
+
+For example, a library that also checks for at least 59 generation rows can add
+a boundary to the shared batch grid.
+
+```python
+def cache_key_spec(self) -> tuple[FmhaCacheKeySpec, ...]:
+    return (*super().cache_key_spec(), FmhaCacheKeySpec(generation_batch_size, (59,)))
+```
+
+Reuse the same field function across libraries. Each grid value starts a bucket.
+The manager merges the grids by sorted union. Omit the grid for an exact
+value, which takes precedence over all grids for the field. Field functions
+must return hashable host values without device synchronization.
+
+The first cached lookup builds the key function from the layer's available
+libraries. Finish in-place list edits before this lookup. To replace the
+libraries later, assign a new list to `manager.fmha_libs`. This resets the
+function and the cache. Use `TRTLLM_FMHA_CACHE_SANITY_CHECK=1` to compare
+cached and uncached selections. See the [FMHA selection cache design](../../../docs/fmha-selection-cache.html)
+for a grid example.
 
 For a configuration a library would serve *incorrectly* rather than not at
 all -- a failure inside the library's own kernels that selection cannot see
@@ -767,13 +793,14 @@ as `trtllm_gen`) serves its context phase. The generation library opts in with
 `pairs_with_whole_batch_context`; the manager then pairs the two in a
 `CombinedFmha`. In a batch with both phases, the manager selects such a library
 for the generation phase only on the steps `serves_mixed_generation_rows(metadata)`
-accepts, and keys its selection cache on that choice. On other steps a library
-that supports the whole batch, or another library serving the generation phase,
-takes the generation rows; the paired library keeps them only when none does. A
-library that serves only
-generation rows with the same number of query tokens sets
-`requires_uniform_generation_rows`; the manager then keys selection on
-`generation_rows_uniform`.
+accepts. On other steps, a whole-batch library or another generation library
+takes the generation rows. The paired library keeps them if no alternative
+can serve them.
+
+`FlashAttn4GenerationFmha` declares the uniformity of generation rows and
+a threshold on mean generation KV length. Only calls with both phases read
+the host KV total. The library reads `TLLM_FLASH_ATTN4_GENERATION_MIXED_MIN_KV`
+at initialization. Zero disables the threshold and omits the field.
 
 Use `PhasedFmha` for libraries that implement one or more phase-specific entry
 points. Use `Fmha` directly for libraries that already own the full request
@@ -826,6 +853,7 @@ Raw FP8 E4M3 query input and custom masks are rejected.
 The FMHA package is split by role:
 
 - `fmha/interface.py` defines the `Fmha` runtime contract.
+- `fmha/cache_key.py` defines shared fields and merges library grids.
 - `fmha/manager.py` owns per-attention library construction, selection, and
   selection caching.
 - `fmha/phased.py` defines `PhasedFmha`, shared phase splitting, and the
@@ -909,8 +937,8 @@ The FMHA package is split by role:
   deferred prologue, and `gqa_kv_replica_fused`, `gqa_kv_replica`,
   `gqa_split_kv` and `gqa_segmented` take the generation calls their
   `_is_supported` declares with dedicated kernels (`fmha/gqa_*.py`). Their
-  size conditions are evaluated at the upper bound of the selection-cache
-  cell (`generation_selection_cell`). The segment attention of
+  size conditions use the upper bound of the GQA grid cell
+  (`generation_selection_cell`). A finer merged grid preserves this bound. The segment attention of
   `gqa_kv_replica` and `gqa_segmented` requests the LSE, for which FlashInfer
   takes softmax stats off the front of the FMHA workspace: these calls run on
   the trtllm-gen slice extended in place, and `GqaDecodeFmha.prepare_workspace`

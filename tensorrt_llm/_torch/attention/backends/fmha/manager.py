@@ -17,13 +17,12 @@
 
 from __future__ import annotations
 
-import bisect
 import functools
 import inspect
 import os
 from dataclasses import fields, is_dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, NamedTuple, Sequence
+from typing import TYPE_CHECKING, Hashable, NamedTuple, Sequence
 
 import torch
 
@@ -36,7 +35,16 @@ from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
 from . import registry
-from .combined import CombinedFmha, generation_rows_uniform
+from .cache_key import (
+    _FMHA_CACHE_BATCH_SIZE_GRID,
+    _FMHA_CACHE_SEQ_LEN_Q_GRID,
+    KeyFn,
+    _normalize_fmha_cache_grid_value,
+    build_key_fn,
+    generation_seq_len_q,
+    has_both_phases,
+)
+from .combined import CombinedFmha
 from .interface import Fmha, FmhaPhase, FmhaPrewarmConfig
 from .phased import PhasedFmha
 from .registry import get_enabled_fmha_lib_classes
@@ -48,91 +56,7 @@ if TYPE_CHECKING:
     )
 
 
-# Keep these general-purpose cache buckets aligned with the shape coverage used
-# by TRTLLM-Gen JIT warmup in fmhaKernels.h. Adding the predecessor of every
-# ceiling candidate prevents support changes at a candidate from aliasing with
-# the interval immediately below it. Values above the largest grid point share
-# the largest bucket.
-_FMHA_CACHE_BATCH_SIZE_CANDIDATES: tuple[int, ...] = (
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    9,
-    10,
-    11,
-    12,
-    13,
-    14,
-    15,
-    16,
-    17,
-    18,
-    19,
-    20,
-    21,
-    22,
-    23,
-    24,
-    26,
-    28,
-    30,
-    32,
-    36,
-    40,
-    48,
-    56,
-    64,
-    80,
-    96,
-    128,
-    256,
-    384,
-    512,
-    768,
-    1024,
-    1280,
-    1536,
-    2048,
-)
-_FMHA_CACHE_SEQ_LEN_Q_CANDIDATES: tuple[int, ...] = (1, 2, 4, 8, 32, 64, 128)
-
-
-def _make_fmha_cache_grid(candidates: tuple[int, ...]) -> tuple[int, ...]:
-    return tuple(
-        sorted(
-            {
-                boundary
-                for candidate in candidates
-                for boundary in (candidate - 1, candidate)
-                if boundary > 0
-            }
-        )
-    )
-
-
-_FMHA_CACHE_BATCH_SIZE_GRID: tuple[int, ...] = _make_fmha_cache_grid(
-    _FMHA_CACHE_BATCH_SIZE_CANDIDATES
-)
-_FMHA_CACHE_SEQ_LEN_Q_GRID: tuple[int, ...] = _make_fmha_cache_grid(
-    _FMHA_CACHE_SEQ_LEN_Q_CANDIDATES
-)
 _FMHA_CACHE_SANITY_CHECK_ENV = "TRTLLM_FMHA_CACHE_SANITY_CHECK"
-
-
-def _has_both_phases(metadata: TrtllmAttentionMetadata, forward_args: AttentionForwardArgs) -> bool:
-    return (
-        forward_args.attention_input_type == AttentionInputType.mixed
-        and metadata.num_contexts > 0
-        and metadata.num_generations > 0
-    )
-
-
-_MixedGenerationChoices = tuple[tuple[PhasedFmha, bool], ...]
 
 
 class _ReadOnlyKVCacheInputs(NamedTuple):
@@ -141,7 +65,6 @@ class _ReadOnlyKVCacheInputs(NamedTuple):
     query_rank: int
     query_width: int
     query_dtype: torch.dtype
-    attention_input_type: AttentionInputType
     has_key_input: bool
     has_value_input: bool
     use_paged_context_fmha: bool
@@ -156,12 +79,10 @@ class _FmhaCacheKey(NamedTuple):
     Values invariant for a model or layer within one LLM instance must be excluded.
     """
 
-    context_batch_size: int
-    generation_batch_size: int
-    generation_seq_len_q: int
-    # Whether every generation row carries generation_seq_len_q tokens: a row without drafts can
-    # sit next to 1 + K rows, and libraries that slice the tokens into equal rows decline that.
-    generation_rows_uniform: bool
+    # Compacted MLA calls retain the source batch counts for both phases.
+    attention_input_type: AttentionInputType
+    has_context: bool
+    has_generation: bool
     attention_mask_type: AttentionMaskType
     is_fused_qkv: bool
     update_kv_cache: bool
@@ -180,12 +101,7 @@ class _FmhaCacheKey(NamedTuple):
     output_sf_dtype: torch.dtype | None
     # The query is the raw projection of a deferred prologue (Fmha.supports_deferred_prologue).
     deferred_prologue: bool
-    # Per-step plan state of the libraries that plan steps (Fmha.selection_cache_key):
-    # such a library supports a batch only as its plan says.
-    library_plans: tuple
-    # Per-step choice of each generation library paired with a whole-batch context library
-    # (PhasedFmha.serves_mixed_generation_rows) for a batch with both phases.
-    mixed_generation_rows: tuple
+    library_fields: tuple[Hashable, ...]
 
 
 _FmhaCacheInputs = dict[str, str]
@@ -199,13 +115,6 @@ def _should_snapshot_fmha_cache_field(value: object, name: str) -> bool:
         and name not in _FMHA_CACHE_INPUT_EXCLUDED_FIELDS
         and not isinstance(descriptor, (property, functools.cached_property))
     )
-
-
-def _normalize_fmha_cache_grid_value(value: int, grid: tuple[int, ...]) -> int:
-    if value <= 0:
-        return 0
-    index = bisect.bisect_left(grid, value)
-    return grid[min(index, len(grid) - 1)]
 
 
 def _is_fmha_cache_enabled() -> bool:
@@ -350,23 +259,17 @@ def generation_selection_cell(
     metadata: TrtllmAttentionMetadata,
     forward_args: AttentionForwardArgs,
 ) -> tuple[int, int]:
-    """(generation requests, generation q_len) of a request at the upper bound of its selection-cache cell.
+    """Evaluate GQA support at the upper bound of its own grid.
 
-    A library whose support is monotone in these sizes evaluates it here, so the result holds for every request
-    sharing the cell (see ``Fmha.is_supported``).
+    Other libraries can subdivide these cells without changing GQA selection or KV append planning.
     """
-    num_generations = metadata.num_generations
-    if num_generations <= 0:
-        return 0, 0
-    num_tokens = q.shape[0]
-    if forward_args.attention_input_type == AttentionInputType.mixed:
-        num_tokens -= metadata.num_ctx_tokens
-    return generation_cell_bound(num_generations, num_tokens // num_generations)
+    return generation_cell_bound(
+        metadata.num_generations, generation_seq_len_q(q, metadata, forward_args)
+    )
 
 
 def generation_cell_bound(num_generations: int, q_len: int) -> tuple[int, int]:
-    """(generation requests, q_len) at the upper bound of their selection-cache cell (``generation_selection_cell``):
-    a decision made for the call's own sizes must evaluate a library's support here to agree with its selection."""
+    """Use the same bounds for GQA kernel selection and KV append planning."""
     return (
         max(
             num_generations,
@@ -395,30 +298,29 @@ class FmhaManager:
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the base candidates.
                 Initialized classes are also registered for shared metadata.
         """
-        self._cache: dict[_FmhaCacheKey, Fmha] = {}
-        self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
         # Environment configuration is fixed for the manager lifetime so
         # normal forwarding never pays for an environment lookup.
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
-        self.fmha_libs: list[Fmha] = []
         candidates = get_enabled_fmha_lib_classes(
             fmha_libs,
             use_fmha_libs_env=use_fmha_libs_env,
             prepended_fmha_lib_classes=getattr(attn, "prepended_fmha_lib_classes", ()),
         )
-        for fmha_cls in candidates:
-            if fmha_cls.is_available(attn):
-                self.fmha_libs.append(fmha_cls(attn))
-        # Libraries of this layer that prepare() plans every step (Fmha.plan_step): their
-        # support follows that plan.
-        available = tuple(type(fmha) for fmha in self.fmha_libs)
-        self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
+        self.fmha_libs = [cls(attn) for cls in candidates if cls.is_available(attn)]
         self._layer_idx = getattr(attn, "layer_idx", None)
-        # Only a library that serves uniform generation rows alone makes the key check them.
-        self._keys_rows_uniform = any(
-            getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
-        )
-        registry.INITIALIZED_FMHA_LIBS.update(available)
+        registry.INITIALIZED_FMHA_LIBS.update(type(lib) for lib in self.fmha_libs)
+
+    @property
+    def fmha_libs(self) -> list[Fmha]:
+        return self._fmha_libs
+
+    @fmha_libs.setter
+    def fmha_libs(self, libs: list[Fmha]) -> None:
+        """Replace the list as a unit when a backend filters the available libraries."""
+        self._library_key: KeyFn | None = None
+        self._fmha_libs = libs
+        self._cache: dict[_FmhaCacheKey, Fmha] = {}
+        self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
 
     def prewarm(self, config: FmhaPrewarmConfig, attempted: set[type[Fmha]]) -> None:
         """Try each eligible library once across all local attention layers."""
@@ -440,15 +342,16 @@ class FmhaManager:
                     f"{type(e).__name__}: {e}"
                 )
 
-    def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey) -> None:
+    def _announce(
+        self, fmha: Fmha, cache_key: _FmhaCacheKey, metadata: TrtllmAttentionMetadata, q_len: int
+    ) -> None:
         # One line per library per layer is enough to tell which kernel
         # serves a model; the logger dedups on the key.
         logger.info_once(
             f"FMHA layer {self._layer_idx}: {type(fmha).__name__} serves "
             f"{cache_key.attention_mask_type.name} requests "
-            f"(context_batch<={cache_key.context_batch_size}, "
-            f"generation_batch<={cache_key.generation_batch_size}, "
-            f"generation_seq_len_q<={cache_key.generation_seq_len_q}, "
+            f"(context_batch={metadata.num_contexts}, "
+            f"generation_batch={metadata.num_generations}, generation_seq_len_q={q_len}, "
             f"output_dtype={cache_key.output_dtype}).",
             key=f"fmha_serves:{self._layer_idx}:{type(fmha).__name__}",
         )
@@ -462,28 +365,12 @@ class FmhaManager:
         k: torch.Tensor | None = None,
         v: torch.Tensor | None = None,
     ) -> _FmhaCacheKey:
-        """Build the dynamic FMHA cache key for one attention instance.
-
-        FMHA cache inputs not represented here must remain invariants for
-        the manager lifetime. Constructing a new manager starts a new cache.
-
-        Input form and cache-update flags are keyed independently. Read-only
-        calls also key their query layout and cache metadata availability.
-
-        Batch size and generation Q length use ceiling grid buckets based on
-        TRTLLM-Gen JIT warmup candidates. Each candidate and its predecessor
-        are separate grid points so a support boundary at the candidate cannot
-        alias with the interval below it. The executor pads linear
-        speculative-decoding rows to a uniform Q length, but a row without
-        drafts keeps one token, so with a library that serves only uniform
-        rows the key also records whether the generation rows are uniform.
-
-        The batch fields describe the complete source scheduler batch, even
-        when ``q`` contains only one compacted phase. Ordinary attention
-        instances use mixed inputs, while MLA instances use those compacted
-        phase calls, so the zero Q length still distinguishes a context-only
-        subcall from a generation-active subcall.
-        """
+        """Combine shared dispatch conditions with the fields of the available libraries."""
+        if self._library_key is None:
+            # Models can insert libraries during setup, before the first selection.
+            self._library_key = build_key_fn(
+                spec for lib in self.fmha_libs for spec in lib.cache_key_spec()
+            )
         attention_input_type = forward_args.attention_input_type
         output_dtype = forward_args.output.dtype if forward_args.output is not None else None
         output_sf_dtype = (
@@ -500,25 +387,6 @@ class FmhaManager:
             else AttentionMaskType(forward_args.mask_type)
         )
 
-        context_batch_size = _normalize_fmha_cache_grid_value(
-            metadata.num_contexts, _FMHA_CACHE_BATCH_SIZE_GRID
-        )
-        generation_batch_size = _normalize_fmha_cache_grid_value(
-            metadata.num_generations, _FMHA_CACHE_BATCH_SIZE_GRID
-        )
-        generation_seq_len_q = 0
-        rows_uniform = True
-        if attention_input_type != AttentionInputType.context_only and metadata.num_generations > 0:
-            generation_num_tokens = q.shape[0]
-            if attention_input_type == AttentionInputType.mixed:
-                generation_num_tokens -= metadata.num_ctx_tokens
-            if self._keys_rows_uniform:
-                rows_uniform = generation_rows_uniform(q, metadata, generation_num_tokens)
-            generation_seq_len_q = generation_num_tokens // metadata.num_generations
-            generation_seq_len_q = _normalize_fmha_cache_grid_value(
-                generation_seq_len_q, _FMHA_CACHE_SEQ_LEN_Q_GRID
-            )
-
         sparse_runtime_params = forward_args.sparse_runtime_params
         block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
         read_only_kv_inputs: _ReadOnlyKVCacheInputs | None = None
@@ -527,7 +395,6 @@ class FmhaManager:
                 query_rank=q.ndim,
                 query_width=q.shape[-1] if q.ndim else 0,
                 query_dtype=q.dtype,
-                attention_input_type=attention_input_type,
                 has_key_input=k is not None,
                 has_value_input=v is not None,
                 use_paged_context_fmha=metadata.use_paged_context_fmha,
@@ -536,15 +403,17 @@ class FmhaManager:
                 has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
             )
         return _FmhaCacheKey(
-            context_batch_size=context_batch_size,
-            generation_batch_size=generation_batch_size,
-            generation_seq_len_q=generation_seq_len_q,
-            generation_rows_uniform=rows_uniform,
+            attention_input_type=attention_input_type,
+            has_context=metadata.num_contexts > 0,
+            has_generation=metadata.num_generations > 0,
             attention_mask_type=attention_mask_type,
             is_fused_qkv=forward_args.is_fused_qkv,
             update_kv_cache=forward_args.update_kv_cache,
             read_only_kv_inputs=read_only_kv_inputs,
-            has_variable_window=forward_args.variable_window_token_starts is not None,
+            has_variable_window=(
+                forward_args.variable_window_token_starts is not None
+                or forward_args.variable_window_token_ends is not None
+            ),
             use_spec_decoding=metadata.use_spec_decoding,
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
@@ -555,12 +424,7 @@ class FmhaManager:
             deferred_prologue=(
                 forward_args.kv_append is not None and forward_args.kv_append.fold is not None
             ),
-            library_plans=tuple(
-                fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs
-            ),
-            mixed_generation_rows=tuple(
-                serves for _, serves in self._mixed_generation_choices(metadata, forward_args)
-            ),
+            library_fields=self._library_key(q, metadata, forward_args),
         )
 
     def select(
@@ -606,7 +470,7 @@ class FmhaManager:
         if fmha is None:
             return None
         self._cache[cache_key] = fmha
-        self._announce(fmha, cache_key)
+        self._announce(fmha, cache_key, metadata, generation_seq_len_q(q, metadata, forward_args))
         if self._cache_sanity_check_enabled:
             self._cache_inputs[cache_key] = _snapshot_fmha_cache_inputs(
                 q, k, v, metadata, forward_args
@@ -624,25 +488,7 @@ class FmhaManager:
     ) -> Fmha | None:
         if attn.is_mla_enable:
             return self._select_mla(q, k, v, metadata, forward_args)
-        declined = tuple(
-            fmha
-            for fmha, serves in self._mixed_generation_choices(metadata, forward_args)
-            if not serves
-        )
-        return self._select_non_mla(attn, q, k, v, metadata, forward_args, declined)
-
-    def _mixed_generation_choices(
-        self, metadata: TrtllmAttentionMetadata, forward_args: AttentionForwardArgs
-    ) -> _MixedGenerationChoices:
-        """Each library paired with a whole-batch context library and whether it serves the
-        generation rows of this batch with both phases (``serves_mixed_generation_rows``)."""
-        if not _has_both_phases(metadata, forward_args):
-            return ()
-        return tuple(
-            (fmha, fmha.serves_mixed_generation_rows(metadata))
-            for fmha in self.fmha_libs
-            if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context
-        )
+        return self._select_non_mla(attn, q, k, v, metadata, forward_args)
 
     def _select_non_mla(
         self,
@@ -652,7 +498,6 @@ class FmhaManager:
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
-        declined_generation: tuple[PhasedFmha, ...] = (),
     ) -> Fmha | None:
         has_context = metadata.num_contexts > 0
         has_generation = metadata.num_generations > 0
@@ -703,10 +548,15 @@ class FmhaManager:
                     forward_args,
                     phase=FmhaPhase.GENERATION,
                 ):
-                    if fmha not in declined_generation:
+                    if (
+                        fmha.pairs_with_whole_batch_context
+                        and has_both_phases(metadata, forward_args)
+                        and not fmha.serves_mixed_generation_rows(metadata)
+                    ):
+                        if declined_fmha is None:
+                            declined_fmha = fmha
+                    else:
                         generation_fmha = fmha
-                    elif declined_fmha is None:
-                        declined_fmha = fmha
 
             if has_context and context_fmha is None:
                 continue
