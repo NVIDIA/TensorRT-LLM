@@ -6,8 +6,8 @@ Each cell of the entry (all of its ``CELLS``) runs on four ranks: every rank bui
 weights from the cell's seed, packs its slice (``front_weight``), calls the entry on the shared input through the TP
 group's workspace and gates the result against the entry's reference (the replicated router GEMM + latent_down +
 ``kimi_k3_noaux_tc_mxfp8_quant`` [+ the shared gate_up + SiTU]) -- in plain PyTorch. The top-16 sets must match,
-the weights agree where the order does, at most 1% of the MXFP8 bytes / scales may differ (the latent's last
-bit), the SiTU within BF16-level error.
+the routing weights agree expert by expert (aligned by expert id, whatever the order), at most 1% of the MXFP8
+codes and at most 1% of the scales may differ (the latent's last bit), the SiTU within BF16-level error.
 
 MPI-spawning: under srun the pool hangs, so run it under ``mpirun -n 1`` without the Slurm/PMIx environment.
 """
@@ -41,16 +41,19 @@ WORLD = 4
 #: The routed latent width (Kimi K3.1).
 LATENT = 3584
 GATE_CAP, LINEAR_CAP = 4.0, 25.0
-pytestmark = on_ranks(WORLD, 103)
+pytestmark = on_ranks(WORLD, 103, cutedsl=True)
 
 
-def _weights(seed: int, world: int, shared_cols: int):
+def _weights(seed: int, world: int, shared_cols: int, hot: int | None = None):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     down = (torch.randn(LATENT, HIDDEN, device="cuda", generator=gen) * 0.02).to(torch.bfloat16)
     router = (torch.randn(NUM_EXPERTS, HIDDEN, device="cuda", generator=gen) * 0.02).to(
         torch.bfloat16
     )
     bias = (torch.rand(NUM_EXPERTS, device="cuda", generator=gen) - 0.5) * 0.19
+    if hot is not None:
+        # One expert wins the top-16 of every token, whatever the input: it gets one row per token.
+        bias[hot] += 10.0
     shards = None
     if shared_cols:
         shards = [
@@ -60,6 +63,14 @@ def _weights(seed: int, world: int, shared_cols: int):
             for _ in range(world)
         ]
     return down, router, bias, shards
+
+
+def _weight_mismatches(ids, weights, r_ids, r_weights) -> int:
+    """The routing weights that differ by more than 1e-2, matched by expert id: the kernel's top-16 order may differ
+    from the reference's, so both rows are put in expert order first (the expert sets are gated separately)."""
+    order, r_order = ids.long().argsort(dim=1), r_ids.long().argsort(dim=1)
+    got, want = weights.float().gather(1, order), r_weights.float().gather(1, r_order)
+    return int(((got - want).abs() > 1e-2).sum())
 
 
 def _rank_cell(spec: dict, seed: int) -> dict:
@@ -92,10 +103,9 @@ def _rank_cell(spec: dict, seed: int) -> dict:
     ids, weights, codes, scales, shared = got
     r_ids, r_weights, r_codes, r_scales, r_shared = ref
     set_diff = sum(len(set(ids[t].tolist()) ^ set(r_ids[t].tolist())) for t in range(rows))
-    same = ids == r_ids
-    weight_bad = int(((weights.float() - r_weights.float()).abs() > 1e-2)[same].sum())
-    soft = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
-    soft += int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
+    weight_bad = _weight_mismatches(ids, weights, r_ids, r_weights)
+    code_bad = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
+    scale_bad = int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
     situ_err = 0.0
     if shared_cols:
         situ_err = (shared.float() - r_shared.float()).abs().max().item() / max(
@@ -105,8 +115,10 @@ def _rank_cell(spec: dict, seed: int) -> dict:
         rank=rank,
         set_diff=set_diff,
         weight_bad=weight_bad,
-        soft=soft,
-        elems=codes.numel(),
+        code_bad=code_bad,
+        code_elems=codes.numel(),
+        scale_bad=scale_bad,
+        scale_elems=scales.numel(),
         situ_err=situ_err,
         shapes=(tuple(ids.shape), tuple(weights.shape), tuple(codes.shape), tuple(scales.shape)),
     )
@@ -127,7 +139,8 @@ def test_certified_cells(cell, mpi_pool_executor) -> None:
     for r in results:
         assert r["shapes"] == ((rows, 16), (rows, 16), (rows, LATENT), (rows, LATENT // 32)), r
         assert r["set_diff"] == 0 and r["weight_bad"] == 0, r
-        assert r["soft"] <= r["elems"] // 100, r
+        assert r["code_bad"] <= r["code_elems"] // 100, r
+        assert r["scale_bad"] <= r["scale_elems"] // 100, r
         assert r["situ_err"] <= 2e-2, r
 
 
@@ -149,7 +162,7 @@ def _rank_sort_cell(spec: dict, seed: int) -> dict:
         mapping = Mapping(world_size=world, tp_size=world, rank=rank, gpus_per_node=world)
         registry[world] = op_mod.front_workspace(mapping)
     ws = registry[world]
-    down, router, bias, _ = _weights(seed, world, 0)
+    down, router, bias, _ = _weights(seed, world, 0, spec.get("hot"))
     weight = op_mod.front_weight(down, router, rank, world, None)
     gen = torch.Generator(device="cuda").manual_seed(seed + 1)
     x = torch.randn(rows, HIDDEN, device="cuda", generator=gen).to(torch.bfloat16)
@@ -164,8 +177,9 @@ def _rank_sort_cell(spec: dict, seed: int) -> dict:
     r_ids, r_weights, r_codes, r_scales, _, r_prerouted = ref
     assert r_prerouted is None
     set_diff = sum(len(set(ids[t].tolist()) ^ set(r_ids[t].tolist())) for t in range(rows))
-    soft = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
-    soft += int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
+    weight_bad = _weight_mismatches(ids, weights, r_ids, r_weights)
+    code_bad = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
+    scale_bad = int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
     # The runner's tables of the call's own ids, in plain PyTorch.
     e2p, p2t, total, t2e, t2l, nt = sort_reference(ids, offset, local, tile)
     g_e2p, g_p2t, g_total, g_t2e, g_t2l, g_nt = prerouted
@@ -193,8 +207,11 @@ def _rank_sort_cell(spec: dict, seed: int) -> dict:
     return dict(
         rank=rank,
         set_diff=set_diff,
-        soft=soft,
-        elems=codes.numel(),
+        weight_bad=weight_bad,
+        code_bad=code_bad,
+        code_elems=codes.numel(),
+        scale_bad=scale_bad,
+        scale_elems=scales.numel(),
         tables=tables,
         mapping_ok=mapping_ok,
         local_rows=int(is_local.sum()),
@@ -216,7 +233,8 @@ def test_runner_sort_cells(cell, mpi_pool_executor) -> None:
     seed = zlib.crc32(cell.why.encode()) % 2**31
     results = run_per_rank(mpi_pool_executor, _rank_sort_cell, spec, seed, world=WORLD)
     for r in results:
-        assert r["set_diff"] == 0, r
-        assert r["soft"] <= r["elems"] // 100, r
+        assert r["set_diff"] == 0 and r["weight_bad"] == 0, r
+        assert r["code_bad"] <= r["code_elems"] // 100, r
+        assert r["scale_bad"] <= r["scale_elems"] // 100, r
         assert all(r["tables"].values()), r
         assert r["mapping_ok"], r

@@ -3309,8 +3309,16 @@ class K31MoE(nn.Module):
                 # The routed experts take the front's routing and quantized input: these two are not read.
                 router_logits = hidden_states.new_empty((m, 896), dtype=torch.float32)
                 routed_in = hidden_states.new_empty((m, 3584))
-            shard = m > _K31_FRONT_FOLD_MAX_ROWS and self._head_shard_serves(m, hidden_states)
-            early_routing = not shard and self._early_routing(m)
+            # Above the MoE token budget the routed experts split their input into chunks, while the sharded head, the
+            # early routing and the prologue fold below each make one call over all rows: those rows take the
+            # replicated head and the chunked routed experts.
+            over_budget = m > self.routed_experts.moe_max_num_tokens
+            shard = (
+                m > _K31_FRONT_FOLD_MAX_ROWS
+                and not over_budget
+                and self._head_shard_serves(m, hidden_states)
+            )
+            early_routing = not shard and not over_budget and self._early_routing(m)
             if m > 32 and not early_routing and not shard:
                 router_logits, routed_in = self._replicated_head(hidden_states)
 
@@ -3331,7 +3339,11 @@ class K31MoE(nn.Module):
                 y = None
                 if f is not None:
                     y = self._folded_routed_output(*f)
-                elif self._front_fold is not None and m > _K31_FRONT_FOLD_MAX_ROWS:
+                elif (
+                    self._front_fold is not None
+                    and m > _K31_FRONT_FOLD_MAX_ROWS
+                    and not over_budget
+                ):
                     y = self._prologue_folded_routed_output(latent, logits)
                 if y is None:
                     y = self.routed_experts(latent, logits, routed=front_routed)
@@ -3371,8 +3383,10 @@ class K31MoE(nn.Module):
         finally:
             if critical is not None:
                 torch.cuda.set_stream(caller)
-        if critical is not None:
-            caller.wait_stream(critical)
+                # Every exit orders the caller's stream after the priority stream's work: on an exception the
+                # executor may release this call's input and reuse its memory on the caller's stream while the
+                # priority stream still reads it.
+                caller.wait_stream(critical)
         tail = k31_latent_moe_tail_to_mailbox if to_mailbox else k31_latent_moe_tail
         return tail(
             routed_partial,

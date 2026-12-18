@@ -288,7 +288,10 @@ def test_helix_fused_index_prologue_writes_only_owned_keys(case) -> None:
     with torch.no_grad():
         assert pack_dsa_hidden_projection(attn)
         ref = forward_dsa_proj_packed(attn, None, x, None, None, True)
-        deferred = forward_dsa_proj_packed(attn, None, x, None, None, True, defer_index_quant=True)
+        # The projection entry itself defers the index quantization for this layer (the Helix flag is on): the
+        # six-output list of the deferred contract, which the fused prologue completes.
+        deferred = forward_dsa_proj(attn, None, x, None)
+        assert len(deferred) == 6
         kpe_tail = deferred[2]
         k_pe = kpe_tail[:, :ROPE]
         got, latent = dsa_graph_ops._fused_index_prologue(
@@ -304,6 +307,8 @@ def test_helix_fused_index_prologue_writes_only_owned_keys(case) -> None:
         )
     torch.cuda.synchronize()
     want = [t[:tokens] for t in ref[4:]]
+    # Q, K, the K scale and the index weights: a prologue that drops one must not pass on the rest.
+    assert len(got) == len(want) == 4
     for i, (o, r) in enumerate(zip(got, want)):
         assert o.shape == r.shape and o.dtype == r.dtype, i
         assert torch.equal(_bits(o), _bits(r)), f"indexer intermediate {i} differs"
