@@ -2610,6 +2610,29 @@ _MID_ROWS, _HI_ROWS, _CTX_ROWS = 150, 1280, 32768
 
 @skip_pre_blackwell
 @requires_cuda
+def test_hi768_sinkhorn_capture_isolation(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
+    if module._boundary_weight is None:
+        pytest.skip("requires the CuTe DSL mHC boundary")
+    residual = _residual(768, module.hidden_size)
+    x_prev = residual[:, 0, :].contiguous()
+    pre, post, comb = module.hc_coeffs(residual)
+    norm_w = torch.ones(module.hidden_size, dtype=torch.bfloat16, device=residual.device)
+    expected_post = module.post_mapping(x_prev, residual, post, comb)
+    with with_multi_stream(True):
+        module.pre_mapping_lagged(residual, pre, norm_weight=norm_w)
+    independent = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(independent), monkeypatch.context() as capture_patch:
+        capture_patch.setattr(torch.cuda.Stream, "wait_stream", Mock(side_effect=AssertionError()))
+        captured_post = module.post_mapping(x_prev, residual, post, comb)
+    independent.replay()
+    assert torch.equal(captured_post, expected_post)
+
+
+@skip_pre_blackwell
+@requires_cuda
 # On SM100/SM103, (128, 5120) runs the single-pass CuTe DSL boundary, (384, 5120) its stream and
 # finalize kernels and (1024, 1024) DeepGEMM's mega_mhc; the rest keep the in-tree kernels. At 5120
 # the mid rows run the single-pass boundary on small tiles, the hi rows mega_mhc with fewer K splits
@@ -2699,8 +2722,6 @@ def _check_delivered_boundary(
         *outputs, (values, scales) = module.fused_hc_lagged(
             *args, norm_weight=norm_w, norm_eps=1e-6, mxfp8=True
         )
-        # Joins the side-stream Sinkhorn that writes comb under multi-stream.
-        hyper_connection._join_sinkhorn()
         # The single-pass boundary leaves the scales of the last tile's padding rows unwritten.
         scales = scales.view(-1)[index] if single_pass else scales.view(-1)
         return (*outputs, values.view(torch.uint8), scales)
@@ -2852,9 +2873,17 @@ def test_fused_hc_lagged_force_deterministic_row_independent(
 
 @skip_pre_blackwell
 @requires_cuda
-def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph():
-    """Captured with multi-stream, the boundary's Sinkhorn iterations run on a side stream that
-    ``post_mapping`` joins; the replay matches the eager in-kernel results bit for bit."""
+@pytest.mark.parametrize("breakable", [False, True], ids=["ordinary", "breakable"])
+def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph(monkeypatch, breakable):
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        break_graph,
+        enable_breakable_cuda_graph,
+    )
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
     if module._boundary_weight is None:
         pytest.skip("the single-pass mHC boundary needs SM100/SM103 and the CuTe DSL")
@@ -2863,19 +2892,41 @@ def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph():
     x_prev = _residual(num_tokens, V41_REAL_HIDDEN_SIZE, seed=4)[:, 0, :].contiguous()
     pre_prev, post_prev, comb_prev = module.hc_coeffs(residual_prev)
     norm_w = torch.ones(V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
+    sinkhorn_stream = torch.cuda.Stream()
 
-    def boundary_then_post_mapping():
-        residual, _, post, comb, layer_input = module.fused_hc_lagged(
-            x_prev, residual_prev, post_prev, comb_prev, pre_prev, norm_weight=norm_w, norm_eps=1e-6
+    def boundary_then_post_mapping(cross_segment=False):
+        residual, _, post, comb, layer_input, done = module.fused_hc_lagged(
+            x_prev,
+            residual_prev,
+            post_prev,
+            comb_prev,
+            pre_prev,
+            norm_weight=norm_w,
+            norm_eps=1e-6,
+            sinkhorn_stream=sinkhorn_stream,
+            return_coeff_event=True,
         )
+        assert (done is not None) == (torch.cuda.is_current_stream_capturing() and not breakable)
+        if done is not None:
+            torch.cuda.current_stream().wait_event(done)
+        if cross_segment:
+            break_graph()
         return comb, module.post_mapping(layer_input, residual, post, comb)
 
     expected = boundary_then_post_mapping()
-    graph = torch.cuda.CUDAGraph()
     with with_multi_stream(True):
         boundary_then_post_mapping()
-        with torch.cuda.graph(graph):
-            captured = boundary_then_post_mapping()
+        if breakable:
+            graph = BreakableCUDAGraph()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with enable_breakable_cuda_graph(), BreakableCUDAGraphCapture(graph, stream=stream):
+                captured = boundary_then_post_mapping(cross_segment=True)
+            assert graph.num_segments == 2
+        else:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = boundary_then_post_mapping()
     graph.replay()
     torch.cuda.synchronize()
     for replayed, eager in zip(captured, expected):
