@@ -855,11 +855,20 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
         super().__init__(config)
         self._markers = re.compile("|".join(map(re.escape, markers)))
         self._segments: OrderedDict[str, array] = OrderedDict()
+        self._evicted: dict[int, int] = {}
+        self._lru_hits = 0
         self._payload_bytes = 0
 
     @property
     def _total_bytes(self) -> int:
-        return self._payload_bytes + sys.getsizeof(self._segments) if self._segments else 0
+        if not self._segments:
+            return 0
+        return (
+            self._payload_bytes
+            + sys.getsizeof(self._segments)
+            + sys.getsizeof(self._evicted)
+            + 2 * len(self._evicted) * sys.getsizeof(sys.maxsize)
+        )
 
     def _occupancy(self) -> str:
         return (
@@ -870,18 +879,21 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
     def _lookup_segments(self, parts: list[str]) -> dict[str, array]:
         found = {}
         with self._lock:
+            oldest = next(iter(self._segments), None)
             # Refresh the head last so the oldest conversation loses its tail first.
             for part in reversed(parts):
                 ids = self._segments.get(part)
                 if ids is not None:
                     self._segments.move_to_end(part)
                     found[part] = ids
+            if oldest is not None and oldest in found:
+                self._lru_hits += 1
         return found
 
     def _store_segments(self, parts: list[str], fresh: dict[str, list[int]]) -> None:
-        """Caller holds the lock. Count string storage, packed IDs and the LRU index."""
+        """Caller holds the lock. Prefer new sessions to repeated scans beyond capacity."""
         limit = self._config.max_total_chars
-        evicted = False
+        largest = 0
         for part in reversed(parts):
             if part in self._segments:
                 self._segments.move_to_end(part)
@@ -892,24 +904,36 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
             size = sys.getsizeof(part) + sys.getsizeof(ids)
             if size > 2 * limit:
                 continue
+
+            # Hashes affect admission only. A hit on the oldest segment signals an
+            # active rotation. Defer a displaced segment until it fits or returns
+            # without another such hit, when it can displace idle history.
+            key = hash(part)
+            if key in self._evicted:
+                if self._evicted[key] != self._lru_hits and (
+                    self._total_chars + len(part) > limit or self._total_bytes + size > 2 * limit
+                ):
+                    self._evicted[key] = self._lru_hits
+                    continue
+                del self._evicted[key]
+
             self._segments[part] = ids
             self._total_chars += len(part)
             self._payload_bytes += size
             while self._total_chars > limit or self._total_bytes > 2 * limit:
                 text, old = self._segments.popitem(last=False)
                 self._total_chars -= len(text)
-                self._payload_bytes -= sys.getsizeof(text) + sys.getsizeof(old)
-                evicted = True
+                old_size = sys.getsizeof(text) + sys.getsizeof(old)
+                self._payload_bytes -= old_size
+                # Track successively larger victims so small tails cannot fill the history.
+                if len(self._evicted) >= len(self._segments):
+                    self._evicted.clear()
                 if not self._segments:
                     # Release the index allocation when even one entry exceeds the budget.
                     self._segments.clear()
-
-        # Under pressure, give new segments priority only on a second use.
-        # Keep their tails first so a scan cannot displace every active head.
-        if evicted:
-            for part in fresh:
-                if part in self._segments:
-                    self._segments.move_to_end(part, last=False)
+                elif old_size > largest:
+                    largest = old_size
+                    self._evicted[hash(text)] = -1
 
     def _encode(self, tokenizer: Callable[..., Mapping[str, Sequence]], text: str) -> list[int]:
         parts = []

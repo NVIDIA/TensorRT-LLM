@@ -116,10 +116,13 @@ Unsupported tokenizers and custom text options, such as truncation, use the orig
 The media processor can use a different tokenizer from the text processor.
 Each frontend keeps a separate media cache and a copy of the checkpoint tokenizer for default calls.
 The media cache counts each distinct segment once. It retains at most `TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS` characters.
-Its strings, int32 IDs and lookup index together use at most twice this number of bytes (128 MiB by default).
+The cache counts strings, int32 IDs, the lookup index and eviction history against twice this number of bytes (128 MiB by default).
 The prompt count limit applies only to the text cache. Both caches use the same minimum prompt length.
 A lookup refreshes the start of a conversation last, so eviction first removes its older, less recently used tail segments.
-Under memory pressure, a new segment that replaces another stays first in line for eviction until a lookup reuses it.
+New sessions can replace idle history even when the cache is full.
+The cache tracks hashes of evicted segments to prevent a rotation just beyond capacity from displacing every session.
+It can defer storing a segment again while requests still reuse the oldest cached segments.
+Only an exact text match can return cached IDs.
 Media requests always use the local cache, even with conversation routing enabled.
 
 ## Split encode

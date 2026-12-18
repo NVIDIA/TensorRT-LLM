@@ -1785,7 +1785,8 @@ def test_qwen_media_prefix_cache_eviction(monkeypatch) -> None:
         return hf.tokenizer
 
     first, second = "system A<|im_start|>", "system B<|im_start|>"
-    prompts = (first + "a", second + "b")
+    # Replacing the longer tail also frees space for its eviction record.
+    prompts = (first + "a" * 64, second + "b")
     probe = make()
     for text in prompts:
         probe._cache.encode(probe._plain, text)
@@ -1808,6 +1809,39 @@ def test_qwen_media_prefix_cache_eviction(monkeypatch) -> None:
     assert tiny._cache.encode(tiny._plain, "a") == tiny.encode("a", add_special_tokens=False)
     assert not tiny._cache._segments
     assert sys.getsizeof(tiny._cache._segments) == empty_size
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("sessions", "min_hits"), [("XY", 2), ("ABCDE", 3)])
+def test_qwen_media_prefix_cache_rotation(sessions: str, min_hits: int) -> None:
+    from tensorrt_llm.inputs.prefix_token_cache import (
+        BoundaryPrefixTokenCache,
+        PrefixTokenCacheConfig,
+    )
+
+    marker = "<|im_start|>"
+    tokenizer = _qwen_media_tokenizer()
+    config = PrefixTokenCacheConfig(min_chars=1, max_total_chars=12_000)
+    cache = BoundaryPrefixTokenCache(config, (marker,))
+
+    def rotate(order: str) -> int:
+        hits = cache.hits
+        for session in order:
+            text = session * 1000 + marker
+            assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
+            assert cache._total_bytes <= 2 * config.max_total_chars
+        return cache.hits - hits
+
+    # Four single-segment histories fit. Two new sessions must displace idle ones.
+    # A fifth session in rotation must not force all five to miss.
+    rotate("ABCD")
+    assert len(cache._segments) == 4
+    rotate(sessions)
+    assert rotate(sessions) >= min_hits
+    assert len(cache._segments) == 4
+    # When the rotation shrinks, even a displaced session must recover.
+    rotate("AB" * 3)
+    assert rotate("AB") == 2
 
 
 @pytest.mark.cpu_only
