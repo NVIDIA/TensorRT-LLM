@@ -1459,6 +1459,7 @@ class IdleNotificationRuntime:
         deadline: float,
         dial_s: float | None = None,
         pinned_only: dict[int, str] | None = None,
+        dial_first: bool = False,
     ) -> dict[int, str]:
         """Connect the channels a setup opened, then prove each; all ranks call it together.
 
@@ -1476,6 +1477,16 @@ class IdleNotificationRuntime:
         rank's outcome keep exactly the followers whose path delivered and
         authenticated; each of the others gets its reason.
 
+        With ``dial_first`` (TCP), no follower takes its connection while
+        the leader dials: the leader dials every follower first, the
+        outcome allgather tells every rank which dials failed, and only
+        then does each follower the leader reached take its connection,
+        which waits in its listener with its admission token (NIQL's dial
+        writes the token and awaits no reply). So a dial that fails costs
+        the group that dial's time, not ``deadline``, and no follower waits
+        for a connection the leader knows failed. Without it (RDMA), both
+        ends connect before the allgather.
+
         Returns:
             Every follower of ``wanted`` that failed, with its reason, the
             same on every rank.
@@ -1483,13 +1494,18 @@ class IdleNotificationRuntime:
         pinned_only = pinned_only or {}
         # No peer blob means the leader failed for this follower and reports why.
         peer = self._comm.scatter(blobs, root=0)
-        if rank in wanted and mine is None and peer is not None:
+        takes = rank in wanted and mine is None and peer is not None
+
+        def take(until: float) -> str | None:
+            # This follower's end of its link, by ``until``: why it failed, or None.
             try:
-                links[0][1].connect(peer, deadline)
+                links[0][1].connect(peer, until)
             except OSError as error:
-                mine = f"connect: {_error_name(error)}"
-            else:
-                mine = _lost_pin(pinned_only.get(rank), links[0][1])
+                return f"connect: {_error_name(error)}"
+            return _lost_pin(pinned_only.get(rank), links[0][1])
+
+        if takes and not dial_first:
+            mine = take(deadline)
         elif rank == 0:
             for follower, channel, _ in links:
                 if follower in led:
@@ -1510,6 +1526,9 @@ class IdleNotificationRuntime:
                     if lost is not None:
                         led[follower] = lost
         failed = _merge_failures(self._comm.allgather((mine, led)), wanted)
+        if takes and dial_first and rank not in failed:
+            # The leader reached this follower: its connection waits in the listener.
+            mine = take(deadline if dial_s is None else min(time.monotonic() + dial_s, deadline))
         # The hello proves that each remaining path delivers and authenticates.
         hello = remote_wake.hello_record()
         if rank == 0:
@@ -1527,7 +1546,7 @@ class IdleNotificationRuntime:
             for follower, channel in sent:
                 if not channel.flush(until):
                     led[follower] = "hello not delivered"
-        elif rank in wanted and rank not in failed and links:
+        elif rank in wanted and rank not in failed and mine is None and links:
             _, channel, key = links[0]
             try:
                 remote_wake.open_hello(
@@ -1976,7 +1995,17 @@ class IdleNotificationRuntime:
             pinned_only = {f: plan[3] for f, plan in dialing.items() if plan[3] is not None}
             pinned_only.update(pinned_by_port)
             missed = self._link(
-                rank, wanted, links, peers, blobs, mine, led, deadline, _REMOTE_DIAL_S, pinned_only
+                rank,
+                wanted,
+                links,
+                peers,
+                blobs,
+                mine,
+                led,
+                deadline,
+                _REMOTE_DIAL_S,
+                pinned_only,
+                dial_first=True,
             )
             agreed = {follower for follower in dialing if follower not in missed}
             failed = {follower: why for follower, why in missed.items() if follower in followers}

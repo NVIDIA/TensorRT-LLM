@@ -6253,6 +6253,98 @@ def test_a_failed_tcp_blob_read_on_the_leader_fails_only_that_pair(monkeypatch) 
     assert ends == {(0, 1): False, (0, 2): True, (1, 1): False, (2, 1): True}
 
 
+def _tcp_setup_on_the_loopback(monkeypatch, failure=None, target=None):
+    """Every rank's ``_setup_tcp`` on NIQL's real TCP over the loopback: a leader and three
+    followers, the setup's bound 3 s and each dial's 0.4 s. With ``failure``, the leader's dial to
+    follower ``target`` (its ``target``-th, in rank order) never reaches it: ``"refused"`` fails
+    at once, ``"unreachable"`` runs into the dial's bound. Returns each rank's ``(failed,
+    connected)``, how long its setup took, every channel connect as ``(rank, start, end,
+    budget)`` (the leader's dials and the followers' takes), and each rank's collectives."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    _remote_library_or_skip()
+    monkeypatch.setattr(runtime, "_REMOTE_SETUP_S", 3.0)
+    monkeypatch.setattr(runtime, "_REMOTE_DIAL_S", 0.4)
+    connect, lock, calls = remote_wake.Channel.connect, threading.Lock(), []
+
+    def traced(channel, peer, deadline):
+        rank, start = _RANK.value, time.monotonic()
+        with lock:  # the leader dials one follower at a time: this is its n-th dial
+            dial = 1 + sum(1 for call in calls if call[0] == 0) if rank == 0 else None
+        try:
+            if dial == target and failure == "refused":
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+            if dial == target and failure == "unreachable":
+                time.sleep(max(deadline - time.monotonic(), 0))
+                raise TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+            return connect(channel, peer, deadline)
+        finally:
+            with lock:
+                calls.append((rank, start, time.monotonic(), deadline - start))
+
+    monkeypatch.setattr(remote_wake.Channel, "connect", traced)
+    world = _ThreadWorld(4)
+    tiers = [runtime.WakeTier.REMOTE] * 4
+
+    def run(rank):
+        _RANK.value = rank
+        worker = IdleNotificationRuntime(
+            world.comm(rank), "127.0.0.1" if rank else None, tiers, None, remote=("tcp",)
+        )
+        start = time.monotonic()
+        state, failed, connected, _ = worker._setup_tcp(rank, [1, 2, 3])
+        took = time.monotonic() - start
+        # The links this rank kept: the leader's (follower, channel, key) each, a follower's
+        # (channel, key).
+        if rank == 0:
+            channels = [channel for _, channel, _ in state or []]
+        else:
+            channels = [state[0]] if state else []
+        for channel in channels:
+            channel.close()
+        return (failed, connected), took
+
+    results = _run_ranks(4, run)
+    return [result for result, _ in results], [took for _, took in results], calls, world.kinds
+
+
+@pytest.mark.parametrize("target", [1, 2, 3])
+@pytest.mark.parametrize("failure", ["refused", "unreachable"])
+def test_a_failed_tcp_dial_ends_every_ranks_setup_within_that_dials_time(
+    monkeypatch, failure, target
+) -> None:
+    """The leader's dial to one of three followers is refused, or runs into its 0.4 s bound,
+    wherever it falls in the leader's rank order. The setup's outcome allgather tells every rank,
+    so each ends its setup within that dial's time, with the one outcome: that follower failed,
+    the others connected. The follower the leader did not reach never takes a connection.
+    Fail-before: that follower waited for its connection until the setup's 3 s bound, and every
+    rank with it in the allgather."""
+    results, took, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch, failure, target)
+    reason = {"refused": "connect: ECONNREFUSED", "unreachable": "connect: ETIMEDOUT"}[failure]
+    assert results == [({target: reason}, {1, 2, 3} - {target})] * 4
+    assert max(took) < 1.5, took
+    assert not [call for call in calls if call[0] == target]
+    assert kinds[1] == kinds[2] == kinds[3] == kinds[0]
+
+
+def test_every_tcp_follower_takes_its_connection_after_the_leaders_last_dial(monkeypatch) -> None:
+    """With every dial answered the setup is as before: each follower connected, the leader's
+    three dials each with the dial's bound (0.4 s here) as its budget, and the same collectives on
+    every rank. Each follower takes its connection after the leader's last dial, from its
+    listener, where NIQL's dial left it with its admission token, so no follower waits on a dial
+    in flight. Fail-before: each follower waited for its connection while the leader dialed."""
+    results, took, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch)
+    assert results == [({}, {1, 2, 3})] * 4
+    dials = [call for call in calls if call[0] == 0]
+    assert len(dials) == 3 and all(0.3 < budget <= 0.4 for *_, budget in dials), dials
+    assert sorted(call[0] for call in calls if call[0] != 0) == [1, 2, 3]
+    last_dial = max(end for _, _, end, _ in dials)
+    assert all(start >= last_dial for rank, start, _, _ in calls if rank != 0), calls
+    assert max(took) < 1.5, took
+    assert kinds[1] == kinds[2] == kinds[3] == kinds[0]
+
+
 def _fail_the_first_entropy_read(monkeypatch, rank: int) -> None:
     """Make ``rank``'s first ``os.urandom`` call raise, as where the entropy read fails (EMFILE: no
     file descriptor left for /dev/urandom); every later call reads as usual."""

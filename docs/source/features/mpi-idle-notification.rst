@@ -140,8 +140,12 @@ participating MPI rank through the launcher's normal environment mechanism:
     listen on their own sockets' cards. A card chosen by elimination serves
     TCP too, without the evidence RDMA needs: the leader's connection and
     hello at setup check each follower, with at most 2 s for each connection,
-    10 s for the setup and 2 s for the hello. A follower they do not reach
-    puts the group on ``ZeroMqQueue``, whose own hello must reach every
+    10 s for the setup and 2 s for the hello. The leader connects to every
+    follower before any follower takes its connection, and the setup's next
+    collective tells every rank which connections failed, so a connection
+    that fails costs the setup about its own time (a refusal at once, an
+    unreachable follower its 2 s), not the 10 s bound. A follower they do not
+    reach puts the group on ``ZeroMqQueue``, whose own hello must reach every
     follower within 2 s, else every rank keeps the original wait. A follower
     for which the rule chooses no card has no socket address, and so cannot
     fall back to TCP, unless
