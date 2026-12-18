@@ -12621,3 +12621,96 @@ def test_acceptance_that_fails_leaves_no_qsa_record_on_the_manager() -> None:
         assert not mgr._qsa_speculative_records
     finally:
         mgr.shutdown()
+
+
+def test_v2_update_resources_reconciles_shrunk_caches_on_partial_failure_and_exception(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Batched resize_many notifies _after_shrink for every cache that shrank before raising."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2_mod
+
+    class _FakeImpl:
+        def __init__(self, resize_many_fn):
+            self.resize_many = resize_many_fn
+
+    monkeypatch.setattr(kvcm2_mod, "KVCacheManagerPy", _FakeImpl)
+    monkeypatch.setattr(
+        kvcm2_mod, "_update_kv_cache_draft_token_location", lambda *args, **kwargs: None
+    )
+
+    class _FakeCache:
+        def __init__(self, cap: int):
+            self.capacity = cap
+            self.is_active = True
+
+    def _make_mgr_and_batch(resize_many_fn):
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.kv_cache_type = CacheTypeCpp.SELF
+        mgr.impl = _FakeImpl(resize_many_fn)
+        c0, c1 = _FakeCache(10), _FakeCache(10)
+        mgr.kv_cache_map = {1: c0, 2: c1}
+        mgr._inflight_draft_lens = {}
+        mgr._allocated_draft_lens = {1: 2, 2: 2}
+        mgr._keep_growth_block = False
+        mgr.kv_compression_manages_history = False
+        mgr.is_draft = False
+        mgr._kv_reserve_draft_tokens = 0
+        shrunk: list[int] = []
+        committed: list[int] = []
+        mgr._sharing = SimpleNamespace(_on_shrink=lambda req_id, _c: shrunk.append(req_id))
+        mgr._generation_history_length = lambda req: 8
+        mgr.try_commit_generation_blocks = lambda req: committed.append(req.py_request_id)
+
+        def _req(rid: int):
+            return SimpleNamespace(
+                py_request_id=rid,
+                state=LlmRequestState.GENERATION_IN_PROGRESS,
+                is_attention_dp_dummy=False,
+                py_num_accepted_draft_tokens=0,
+                py_rewind_len=2,
+            )
+
+        batch = ScheduledRequests()
+        batch.generation_requests = [_req(1), _req(2)]
+        return mgr, batch, shrunk, committed
+
+    # Case 1: resize_many returns [False, True] -> req 2 still gets _after_shrink and commit.
+    def _partial_fail(caches, caps, hists):
+        caches[1].capacity = caps[1]
+        return [False, True]
+
+    mgr, batch, shrunk, committed = _make_mgr_and_batch(_partial_fail)
+    with pytest.raises(ValueError, match="request 1"):
+        mgr.update_resources(batch)
+    assert shrunk == [2]
+    assert committed == [2]
+    assert 2 not in mgr._allocated_draft_lens
+
+    # Case 2: resize_many shrinks req 1 then raises -> req 1 still gets _after_shrink.
+    def _mid_batch_throw(caches, caps, hists):
+        caches[0].capacity = caps[0]
+        raise RuntimeError("boom")
+
+    mgr2, batch2, shrunk2, _ = _make_mgr_and_batch(_mid_batch_throw)
+    with pytest.raises(RuntimeError, match="boom"):
+        mgr2.update_resources(batch2)
+    assert shrunk2 == [1]
+
+    # Case 3: try_commit_generation_blocks raises on req 1 -> both req 1 and req 2
+    # already had _after_shrink and _allocated_draft_lens.pop applied.
+    def _all_ok(caches, caps, hists):
+        for cache, cap in zip(caches, caps):
+            cache.capacity = cap
+        return [True, True]
+
+    mgr3, batch3, shrunk3, _ = _make_mgr_and_batch(_all_ok)
+
+    def _failing_commit(req):
+        if req.py_request_id == 1:
+            raise RuntimeError("commit out of pages")
+
+    mgr3.try_commit_generation_blocks = _failing_commit
+    with pytest.raises(RuntimeError, match="commit out of pages"):
+        mgr3.update_resources(batch3)
+    assert shrunk3 == [1, 2]
+    assert not mgr3._allocated_draft_lens
