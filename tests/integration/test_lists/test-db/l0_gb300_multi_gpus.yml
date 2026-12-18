@@ -31,6 +31,7 @@ l0_gb300_multi_gpus:
   # kernels; the single-GPU tests of these directories run pre-merge on l0_gb300.
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep -m "gpu2 or gpu4"
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
@@ -57,6 +58,11 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance
   - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_gsm8k_piecewise_cuda_graph
   - accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance_piecewise_cuda_graph
+  # K3 four-GPU kernel sweeps. The corresponding op matrices run pre-merge.
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_fused_moe/test_k3_latent_reduce.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_markov/test_k3_markov.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_sandwich/test_k3_sandwich.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept_sharded.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_comm
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/gemm/test_k3_fp8w_gemm_push_cells.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/comm/test_core_allreduce.py
@@ -127,6 +133,9 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_mmmu TIMEOUT (120)
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[dep4] TIMEOUT (120)
   - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__default/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Default::test_gsm8k[tp4_ep4] TIMEOUT (120)
+  # DeepSeek-V4.1-Flash cep2 (opt-in attention-CP context role): 2-rank KV replica & parity unit test, and whole-model GSM8K + long-context gate.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2/test_modeling_v2_cep2_attention_cp.py TIMEOUT (30)
+  - accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__cep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Cep2::test_gsm8k_and_long_context
   # qwen4_exp Qwen4-35B-A3B FP8 ModelCore at tp4, post-merge: the curated low-latency engine (the
   # block-major decode MoE, three MTP drafts, chunked prefill, block reuse), gsm8k and 3k-30k-token
   # pass keys, each with its acceptance length.
@@ -141,12 +150,13 @@ l0_gb300_multi_gpus:
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (150)
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
-  - unittest/_torch/moe/kernels/serial
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/kernels/serial
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation
-  # Sparse KV offload LongBench v2 parity, FP8 variants (the NVFP4 and block-reuse ones are pre-merge).
+  # Sparse KV offload LongBench v2 parity for GLM-5.2 and DeepSeek-V4-Flash.
   - accuracy/test_disaggregated_serving.py::TestGLM52NVFP4::test_kv_cache_offload[kv_dtype=fp8] TIMEOUT (30)
+  - accuracy/test_disaggregated_serving.py::TestGLM52NVFP4::test_kv_cache_offload[kv_dtype=nvfp4] TIMEOUT (30)
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV4Flash::test_kv_cache_offload TIMEOUT (30)
   # GLM-5.3-Flash: ADP/MTP/FP8-KV and non-speculative prefix reuse.
   - accuracy/test_glm53_flash.py::TestGLM53FlashFP8::test_block_reuse[tp_size=4-ep_size=4] TIMEOUT (60)
@@ -169,15 +179,11 @@ l0_gb300_multi_gpus:
   - unittest/_torch/moe/features/test_per_layer_dynamic_eplb_gpu.py
   - unittest/_torch/moe/test_moe_routing.py
   # MegaMoE on four ranks drops padding rows on the SM103 kernel too (SM100: l0_dgx_b200).
-  - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_megamoe_cutedsl_drops_padding_rows
-  # Adaptive EPLB on four ranks: the dispatch router's route bit for bit against the staged route and a layer
-  # without the balancer, and a graph replayed after an install.
-  - unittest/_torch/moe/test_megamoe_adaptive_route_e2e.py
-  # A fused shared expert's live rows under the adaptive route on four ranks: padding rows zero, statistics of
-  # the live rows only.
-  - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_an_adaptive_route_keeps_the_fused_shared_experts_live_rows
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_cutedsl_drops_padding_rows
+  # Check adaptive routing, graph replay and fused shared expert live rows on four ranks.
+  - unittest/_torch/moe/features/adaptive_eplb/test_megamoe_adaptive_route_e2e.py
   # Adaptive EPLB: expert copies between four local ranks over MNNVL memory (torchrun).
-  - unittest/_torch/moe/multi_gpu/test_adaptive_eplb_transport_peer.py
+  - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py
   # Pre-merge runs it on DGX B200 only.
   - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
   - unittest/_torch/modeling/test_modeling_llama.py
@@ -248,7 +254,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/moe/test_moe_ep_dynamic.py
   # DeepSeek-V4.1 on SM103: MegaMoE serving path, online expert placement, attention-DP
   # graph passes and breakable prefill graphs against eager prefill.
-  - unittest/_torch/moe/test_megamoe_e2e.py
+  - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_megamoe_placement[mid]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[trtllm-world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[prims_ts-world2]

@@ -1930,6 +1930,32 @@ def _make_ulysses_config(async_ulysses: bool) -> DiffusionModelConfig:
     return config
 
 
+@pytest.mark.parametrize("peer_write", [True, False, None])
+def test_attention_passes_ulysses_peer_write_to_the_wrapper(
+    monkeypatch: pytest.MonkeyPatch, peer_write: bool | None
+) -> None:
+    """pipeline_config["ulysses_peer_write"] reaches the Ulysses wrapper; unset means True."""
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        attention_module,
+        "wrap_parallel_attention",
+        lambda attn, **kwargs: seen.append(kwargs["peer_write"]) or attn,
+    )
+    config = _make_ulysses_config(async_ulysses=False)
+    if peer_write is not None:
+        config.extra_attrs["ulysses_peer_write"] = peer_write
+    h3.MiniMaxH3Attention(
+        hidden_size=12,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        qk_norm_eps=1e-5,
+        model_config=config,
+        layer_idx=0,
+        module_name="test.attn",
+    )
+    assert seen == [peer_write is not False]
+
+
 def test_attention_keeps_fused_qkv_without_async_ulysses() -> None:
     attention = h3.MiniMaxH3Attention(
         hidden_size=12,

@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import threading
+import weakref
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -787,6 +788,13 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             )
         ),
     )
+    shared_expert_module = "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert"
+    monkeypatch.setitem(
+        sys.modules,
+        shared_expert_module,
+        SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
+    )
+    live_executors = [False]
     executor_cls = _extract_class(
         _TORCH_ROOT / "pyexecutor/py_executor.py",
         "PyExecutor",
@@ -795,6 +803,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             "__name__": "tensorrt_llm._torch.pyexecutor.py_executor",
             "__package__": "tensorrt_llm._torch.pyexecutor",
             "sys": sys,
+            "has_live_py_executors": lambda: live_executors[0],
         },
     )
 
@@ -827,8 +836,15 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("finish", "first"),
         ("finish", "second"),
         ("cache", 3, 99),
+        ("shared_act",),
     ]
     assert executor._terminal_model_engines == ()
+
+    # When another open executor exists in the process, shared activation buffers stay live.
+    events.clear()
+    live_executors[0] = True
+    executor.release_rank_local_caches()
+    assert events == [("cache", 3, 99)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):
@@ -931,6 +947,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
+            "_LIVE_EXECUTORS": weakref.WeakSet(),
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "monitor_providers": SimpleNamespace(
                 unregister_providers_of=lambda manager: events.append("monitor_unregister")
@@ -2160,6 +2177,7 @@ def _autotune_helpers(torch):
         "_MEGAMOE_QUANTIZED_COMBINE_TACTIC",
         "_MEGAMOE_NVFP4_COMBINE_BULK_MIN_TOKENS",
         "_MEGAMOE_NVFP4_COMBINE_BULK_TACTIC",
+        "_SM107_LARGE_PREFILL_TACTIC",
         "_SM107_DSV4_PRO_DEFAULT_TACTICS",
         "_SM107_DSV4_PRO_COMBINE_DEDUP_TOKENS",
         "_SM107_DSV41_FLASH_DEFAULT_TACTICS",
@@ -2300,6 +2318,7 @@ def _autotune_runner(helpers, sm):
             "get_valid_tactics",
             "unique_id",
             "_build_unique_id",
+            "_default_tactic",
             "_tactic_lookup_key",
             "_build_tactic_key",
             "_autotuner_inputs_pre_hook",
@@ -2951,6 +2970,8 @@ def test_mpi_worker_terminal_cleanup_failure_is_retryable(monkeypatch):
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
             "_MEGA_MOE_DEEPGEMM_MODULE": "missing_test_megamoe_module",
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_test_cutedsl_module",
+            "_PY_EXECUTOR_MODULE": "missing_test_py_executor_module",
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )
