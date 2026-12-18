@@ -1,0 +1,360 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: FMHA Selection Rules Incremental Sync
+
+on:
+  pull_request:
+    paths:
+      - "tensorrt_llm/_torch/attention/backends/fmha/**"
+      - "tensorrt_llm/_torch/attention/backends/prims_ts/**"
+      - "tensorrt_llm/_torch/attention/backends/fp4_mla/**"
+      - "cpp/tensorrt_llm/thop/*attention*"
+      - "cpp/tensorrt_llm/thop/*fmha*"
+      - "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/**"
+      - "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/**"
+      - "cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention/**"
+      - "cpp/kernels/xqa/**"
+      - "requirements.txt"
+      - "3rdparty/vendor_sources.lock.yaml"
+      - "3rdparty/vendor_patches/flashinfer-prims-ts.patch"
+      - "3rdparty/fetch_content.json"
+      - "3rdparty/patches/flashmla*.patch"
+      - "tensorrt_llm/_torch/modeling_v2/models/**/fmha_rules.json"
+  push:
+    branches:
+      - main
+    paths:
+      - "tensorrt_llm/_torch/attention/backends/fmha/**"
+      - "tensorrt_llm/_torch/attention/backends/prims_ts/**"
+      - "tensorrt_llm/_torch/attention/backends/fp4_mla/**"
+      - "cpp/tensorrt_llm/thop/*attention*"
+      - "cpp/tensorrt_llm/thop/*fmha*"
+      - "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/**"
+      - "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/**"
+      - "cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention/**"
+      - "cpp/kernels/xqa/**"
+      - "requirements.txt"
+      - "3rdparty/vendor_sources.lock.yaml"
+      - "3rdparty/vendor_patches/flashinfer-prims-ts.patch"
+      - "3rdparty/fetch_content.json"
+      - "3rdparty/patches/flashmla*.patch"
+      - "tensorrt_llm/_torch/modeling_v2/models/**/fmha_rules.json"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Agent runner mode (dry-run or command)"
+        required: false
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - command
+      benchmark_mode:
+        description: "GPU benchmark mode when kernel perf changes are detected"
+        required: false
+        default: "off"
+        type: choice
+        options:
+          - "off"
+          - slurm
+          - from-results
+      benchmark_results_path:
+        description: "Path to pre-collected benchmark_results.json (used when benchmark_mode=from-results)"
+        required: false
+        default: ""
+        type: string
+      base_ref:
+        description: "Optional git base ref/SHA for diff triage (defaults to fingerprint-only if empty)"
+        required: false
+        default: ""
+        type: string
+      slurm_partition:
+        description: "Optional Slurm partition override (defaults to vars.FMHA_SLURM_PARTITION)"
+        required: false
+        default: ""
+        type: string
+      slurm_account:
+        description: "Optional Slurm account override (defaults to vars.FMHA_SLURM_ACCOUNT)"
+        required: false
+        default: ""
+        type: string
+      slurm_container_image:
+        description: "Optional Slurm Enroot/Pyxis container image override (defaults to vars.FMHA_SLURM_CONTAINER_IMAGE)"
+        required: false
+        default: ""
+        type: string
+      create_pr:
+        description: "Automatically open a sync PR if the agent updates any fmha_rules.json"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  detect-and-sync-fmha-rules:
+    runs-on: ${{ vars.FMHA_SYNC_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      needs_update: ${{ steps.detect.outputs.needs_update }}
+      needs_benchmark: ${{ steps.detect.outputs.needs_benchmark }}
+      has_rule_diff: ${{ steps.trigger.outputs.has_rule_diff }}
+      base_branch: ${{ steps.detect.outputs.base_branch }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate existing FMHA rule files
+        run: |
+          shopt -s globstar nullglob
+          RULE_FILES=(
+            tensorrt_llm/_torch/modeling_v2/models/**/fmha_rules.json
+            scripts/fmha_selection/examples/*fmha_rules.json
+          )
+          if [ "${#RULE_FILES[@]}" -gt 0 ]; then
+            python3 scripts/fmha_selection/validate_rules.py "${RULE_FILES[@]}" --simulate
+          fi
+
+      - name: Detect FMHA code & dependency changes and generate benchmark plan
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          HEAD_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          mkdir -p fmha_sync_artifacts
+          BASE_SHA=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          elif [ -n "$INPUT_BASE_REF" ]; then
+            BASE_SHA="$INPUT_BASE_REF"
+          fi
+
+          DIFF_ARGS=()
+          if [ -n "$BASE_SHA" ]; then
+            DIFF_ARGS=(--base "$BASE_SHA" --head "$HEAD_SHA")
+          fi
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "base_branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+
+          set +e
+          python3 scripts/fmha_selection/detect_fmha_changes.py \
+            --include-examples \
+            "${DIFF_ARGS[@]}" \
+            --format json \
+            --output fmha_sync_artifacts/manifest.json \
+            --benchmark-plan-output fmha_sync_artifacts/benchmark_plan.json
+          RC=$?
+          set -e
+
+          python3 scripts/fmha_selection/detect_fmha_changes.py \
+            --include-examples \
+            "${DIFF_ARGS[@]}" \
+            --format markdown \
+            --output fmha_sync_artifacts/report.md || true
+          cat fmha_sync_artifacts/report.md >> "$GITHUB_STEP_SUMMARY"
+
+          NEEDS_BENCHMARK=$(python3 -c 'import json; d = json.load(open("fmha_sync_artifacts/benchmark_plan.json")); print("true" if d.get("needs_benchmark") else "false")')
+          echo "needs_benchmark=$NEEDS_BENCHMARK" >> "$GITHUB_OUTPUT"
+
+          if [ "$NEEDS_BENCHMARK" = "true" ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          plan = json.load(open("fmha_sync_artifacts/benchmark_plan.json"))
+          print("\n### GPU Benchmark Plan Summary\n")
+          print("| Rule File | Target SM | Changed Libs | Phases | Sweeps |")
+          print("| --- | --- | --- | --- | --- |")
+          for p in plan.get("plans", []):
+              sm = ", ".join(str(s) for s in p.get("sm_versions", []))
+              libs = ", ".join(p.get("changed_libs", []))
+              phases = ", ".join(p.get("affected_phases", []))
+              print(f"| `{p.get('rule_file')}` | `{sm}` | `{libs}` | `{phases}` | {len(p.get('sweeps', []))} |")
+          PY
+          fi
+
+          if [ "$RC" -eq 2 ]; then
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -eq 0 ]; then
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$RC"
+          fi
+
+      - name: Trigger incremental FMHA rule update agent
+        id: trigger
+        if: steps.detect.outputs.needs_update == 'true'
+        env:
+          AGENT_CMD: ${{ vars.FMHA_RULE_UPDATE_AGENT_CMD }}
+          BASE_SHA: ${{ steps.detect.outputs.base_sha }}
+          HEAD_SHA: ${{ github.sha }}
+          INPUT_RUNNER: ${{ inputs.runner }}
+          INPUT_BENCHMARK_MODE: ${{ inputs.benchmark_mode }}
+          DEFAULT_BENCHMARK_MODE: ${{ vars.FMHA_DEFAULT_BENCHMARK_MODE || 'off' }}
+          BENCHMARK_RESULTS_PATH: ${{ inputs.benchmark_results_path }}
+          SLURM_PARTITION: ${{ inputs.slurm_partition || vars.FMHA_SLURM_PARTITION }}
+          SLURM_ACCOUNT: ${{ inputs.slurm_account || vars.FMHA_SLURM_ACCOUNT }}
+          SLURM_CONTAINER_IMAGE: ${{ inputs.slurm_container_image || vars.FMHA_SLURM_CONTAINER_IMAGE }}
+          SLURM_SM_PARTITIONS: ${{ vars.FMHA_SLURM_SM_PARTITIONS }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          DIFF_ARGS=()
+          if [ -n "$BASE_SHA" ]; then
+            DIFF_ARGS=(--base "$BASE_SHA" --head "$HEAD_SHA")
+          fi
+
+          EFFECTIVE_BENCHMARK_MODE="${INPUT_BENCHMARK_MODE:-$DEFAULT_BENCHMARK_MODE}"
+          if [ "$IS_FORK_PR" = "true" ]; then
+            EFFECTIVE_BENCHMARK_MODE="off"
+          fi
+
+          BENCH_ARGS=(--benchmark-mode "$EFFECTIVE_BENCHMARK_MODE")
+          if [ "$EFFECTIVE_BENCHMARK_MODE" = "from-results" ] && [ -n "$BENCHMARK_RESULTS_PATH" ]; then
+            BENCH_ARGS+=(--benchmark-results "$BENCHMARK_RESULTS_PATH")
+          elif [ "$EFFECTIVE_BENCHMARK_MODE" = "slurm" ]; then
+            [ -n "$SLURM_PARTITION" ] && BENCH_ARGS+=(--slurm-partition "$SLURM_PARTITION")
+            [ -n "$SLURM_ACCOUNT" ] && BENCH_ARGS+=(--slurm-account "$SLURM_ACCOUNT")
+            [ -n "$SLURM_CONTAINER_IMAGE" ] && BENCH_ARGS+=(--slurm-container-image "$SLURM_CONTAINER_IMAGE")
+            if [ -n "$SLURM_SM_PARTITIONS" ]; then
+              for mapping in $SLURM_SM_PARTITIONS; do
+                BENCH_ARGS+=(--slurm-sm-partition "$mapping")
+              done
+            fi
+          fi
+
+          EFFECTIVE_RUNNER="${INPUT_RUNNER:-command}"
+          if [ -n "$AGENT_CMD" ] && [ "$EFFECTIVE_RUNNER" = "command" ] && [ "$IS_FORK_PR" != "true" ]; then
+            python3 scripts/fmha_selection/trigger_rule_update.py \
+              --include-examples \
+              "${DIFF_ARGS[@]}" \
+              "${BENCH_ARGS[@]}" \
+              --runner command \
+              --agent-cmd "$AGENT_CMD" \
+              --artifacts-dir fmha_sync_artifacts \
+              --pr-body-output fmha_sync_artifacts/pr_body.md
+          else
+            python3 scripts/fmha_selection/trigger_rule_update.py \
+              --include-examples \
+              "${DIFF_ARGS[@]}" \
+              "${BENCH_ARGS[@]}" \
+              --runner dry-run \
+              --artifacts-dir fmha_sync_artifacts \
+              --pr-body-output fmha_sync_artifacts/pr_body.md || true
+            echo "::warning::FMHA code or dependencies changed and affected selection rules. Configure vars.FMHA_RULE_UPDATE_AGENT_CMD or run scripts/fmha_selection/trigger_rule_update.py locally to incrementally update."
+          fi
+
+          # Capture diff restricted strictly to fmha_rules.json files for the downstream PR job.
+          git diff -- ":(glob)**/*fmha_rules.json" > fmha_sync_artifacts/updated_rules.patch
+          if [ -s fmha_sync_artifacts/updated_rules.patch ]; then
+            echo "has_rule_diff=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_rule_diff=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload incremental update artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmha-rule-update-artifacts
+          path: fmha_sync_artifacts/
+
+  open-sync-pr:
+    needs: detect-and-sync-fmha-rules
+    if: >-
+      needs.detect-and-sync-fmha-rules.outputs.has_rule_diff == 'true' &&
+      (
+        (github.event_name == 'push' && vars.FMHA_RULE_UPDATE_AUTO_PR == 'true') ||
+        (github.event_name == 'workflow_dispatch' && inputs.create_pr == true)
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download rule update artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: fmha-rule-update-artifacts
+          path: fmha_sync_artifacts
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Apply verified fmha_rules.json patch and open sync PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ needs.detect-and-sync-fmha-rules.outputs.base_branch || 'main' }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          SHORT_SHA="${SHORT_SHA:0:10}"
+          SYNC_BRANCH="fmha-rules-sync/${SHORT_SHA}"
+
+          git apply --check fmha_sync_artifacts/updated_rules.patch
+          git apply fmha_sync_artifacts/updated_rules.patch
+
+          # Defense-in-depth: ensure only *fmha_rules.json files were touched and all pass validation.
+          CHANGED_FILES=$(git diff --name-only)
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              *fmha_rules.json) ;;
+              *)
+                echo "::error::Unexpected non-rule file in sync patch: $f"
+                exit 1
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          # shellcheck disable=SC2086
+          python3 scripts/fmha_selection/validate_rules.py $CHANGED_FILES --simulate
+
+          git checkout -B "$SYNC_BRANCH"
+          # shellcheck disable=SC2086
+          git add -- $CHANGED_FILES
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -s -m "[None][chore] Sync FMHA selection rules for ${SHORT_SHA}"
+          git push --force-with-lease origin "$SYNC_BRANCH"
+
+          EXISTING_PR=$(gh pr list --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --body-file fmha_sync_artifacts/pr_body.md
+          else
+            gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$SYNC_BRANCH" \
+              --title "[None][chore] Sync FMHA selection rules (${SHORT_SHA})" \
+              --body-file fmha_sync_artifacts/pr_body.md
+          fi

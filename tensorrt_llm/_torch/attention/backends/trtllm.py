@@ -65,6 +65,7 @@ from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
 from .fmha.phased import _host_max
 from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
+from .fmha.selection import FmhaSelector
 from .fmha.trtllm_gen import TrtllmGenFmha
 from .fmha.xqa import XqaFmha
 from .fp4_mla import (can_fuse_fp4_mla_q_quant, fp4_mla_cache_layout,
@@ -4098,6 +4099,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         context_last_rows_only: bool = False,
         fmha_libs: list[str | type["Fmha"]] | None = None,
         use_fmha_libs_env: bool = True,
+        fmha_selector: Optional["FmhaSelector"] = None,
         **kwargs,
     ) -> None:
         """
@@ -4129,6 +4131,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             fmha_libs: Ordered FMHA names or classes for this layer. None
                 uses the default candidates.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the layer's candidates.
+            fmha_selector: Optional kernel selection policy or custom selector
+                that reorders/filters resolved FMHA candidates per request.
         """
         super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
                          quant_config, **kwargs)
@@ -4202,6 +4206,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self.local_layer_idx: Optional[int] = None
         self._fmha_libs = None if fmha_libs is None else tuple(fmha_libs)
         self._use_fmha_libs_env = use_fmha_libs_env
+        self._fmha_selector: Optional[FmhaSelector] = fmha_selector
         self._fmha_manager: Optional[FmhaManager] = None
         self.gqa_decode = gqa_decode
         if context_fmha_head_dim_per_stage_kv < 0 or (
@@ -4270,9 +4275,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._rebuild_fmha_manager()
 
     def _rebuild_fmha_manager(self) -> None:
-        manager = FmhaManager(self,
-                              fmha_libs=self._fmha_libs,
-                              use_fmha_libs_env=self._use_fmha_libs_env)
+        manager = FmhaManager(
+            self,
+            fmha_libs=self._fmha_libs,
+            use_fmha_libs_env=self._use_fmha_libs_env,
+            fmha_selector=getattr(self, "_fmha_selector", None),
+        )
         self._fmha_manager = manager
         from .fmha.gqa_decode import GqaDecodeFmha
         self.gqa_decode_fmha = next(

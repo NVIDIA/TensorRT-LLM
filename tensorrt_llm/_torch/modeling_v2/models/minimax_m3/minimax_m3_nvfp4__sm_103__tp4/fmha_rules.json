@@ -1,0 +1,295 @@
+{
+  "schema_version": 1,
+  "name": "minimax_m3_sm103_tp4",
+  "model_target": "minimax_m3/minimax_m3_nvfp4__sm_103__tp4",
+  "fmha_libs": [
+    "msa_prefill",
+    "msa_decode",
+    "trtllm_gen",
+    "prims_ts",
+    "flashinfer_trtllm_gen",
+    "fallback"
+  ],
+  "rules": [
+    {
+      "id": "sm103_msa_context_prefer_msa_prefill",
+      "phase": "context",
+      "priority": 200,
+      "when": {
+        "sm_versions": [
+          100,
+          103
+        ],
+        "is_mla": false,
+        "sparse_algorithms": [
+          "minimax_m3"
+        ]
+      },
+      "prefer": [
+        "msa_prefill",
+        "trtllm_gen",
+        "prims_ts",
+        "fallback"
+      ],
+      "rationale": "MiniMax-M3 main trunk layers (dense layers 0-2 and MSA block-sparse layers 3-59) use MsaPrefillFmha for context attention (and as the context half of CombinedFmha in mixed batches), matching MiniMaxM3MsaSparseAttention._validate_fmha_pair().",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/msa_prefill.py",
+        "tensorrt_llm/_torch/attention/backends/sparse/minimax_m3/msa_backend.py"
+      ],
+      "evidence": "MiniMaxM3Tp4ModelingV2 (16 query heads, 1 KV head, head_dim=128 per TP4 rank) requires msa_prefill on SM103 context batches."
+    },
+    {
+      "id": "sm103_msa_generation_prefer_msa_decode",
+      "phase": "generation",
+      "priority": 200,
+      "when": {
+        "sm_versions": [
+          100,
+          103
+        ],
+        "is_mla": false,
+        "sparse_algorithms": [
+          "minimax_m3"
+        ]
+      },
+      "prefer": [
+        "msa_decode",
+        "trtllm_gen",
+        "prims_ts",
+        "fallback"
+      ],
+      "rationale": "MiniMax-M3 main trunk layers use MsaDecodeFmha for generation attention (and as the generation half of CombinedFmha in mixed batches), matching MiniMaxM3MsaSparseAttention._validate_fmha_pair().",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/msa_decode.py",
+        "tensorrt_llm/_torch/attention/backends/sparse/minimax_m3/msa_backend.py"
+      ],
+      "evidence": "MiniMaxM3Tp4ModelingV2 (16 query heads, 1 KV head, head_dim=128 per TP4 rank) requires msa_decode on SM103 generation batches."
+    },
+    {
+      "id": "sm103_drafter_gqa_context_prefer_prims_ts_trtllm_gen",
+      "phase": "context",
+      "priority": 150,
+      "when": {
+        "sm_versions": [
+          100,
+          103
+        ],
+        "is_mla": false,
+        "sparse_algorithms": [
+          null
+        ]
+      },
+      "prefer": [
+        "prims_ts",
+        "trtllm_gen",
+        "flashinfer_trtllm_gen",
+        "fallback"
+      ],
+      "rationale": "M3Eagle3Draft runs dense GQA context attention (sparse_params=None, head_dim=128) where prims_ts matches or outperforms native trtllm_gen across B=1..8, with trtllm_gen as immediate fallback when prims_ts declines a shape.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py",
+        "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py"
+      ],
+      "evidence": "B100 SM100 GQA BF16 context benchmark (q=1024, D=128, cg=True): prims_ts 33.57/131.84/267.04 us vs trtllm_gen 33.57/142.08/336.67 us at B=1/4/8."
+    },
+    {
+      "id": "sm103_drafter_gqa_generation_fp8_prefer_trtllm_gen",
+      "phase": "generation",
+      "priority": 150,
+      "when": {
+        "sm_versions": [
+          100,
+          103
+        ],
+        "is_mla": false,
+        "sparse_algorithms": [
+          null
+        ],
+        "has_fp8_kv_cache": true
+      },
+      "prefer": [
+        "trtllm_gen",
+        "prims_ts",
+        "flashinfer_trtllm_gen",
+        "fallback"
+      ],
+      "rationale": "M3Eagle3Draft FP8 paged-KV GQA decode prefers native trtllm_gen with prims_ts second, avoiding FlashInfer GQA FP8 overhead on Blackwell.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py",
+        "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py"
+      ],
+      "evidence": "B100 SM100 GQA FP8 decode benchmark (kv=4096, D=128, cg=True): trtllm_gen 12.64/15.30/49.92/113.41 us and prims_ts 12.93/15.10/51.97/117.44 us vs flashinfer_trtllm_gen 13.92/29.44/88.83/176.90 us at B=1/8/32/64."
+    },
+    {
+      "id": "sm103_drafter_gqa_generation_bf16_prefer_trtllm_gen",
+      "phase": "generation",
+      "priority": 140,
+      "when": {
+        "sm_versions": [
+          100,
+          103
+        ],
+        "is_mla": false,
+        "sparse_algorithms": [
+          null
+        ],
+        "has_fp8_kv_cache": false
+      },
+      "prefer": [
+        "trtllm_gen",
+        "flashinfer_trtllm_gen",
+        "prims_ts",
+        "fallback"
+      ],
+      "rationale": "M3Eagle3Draft BF16 GQA decode prefers native trtllm_gen with flashinfer_trtllm_gen and prims_ts as close backups.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py",
+        "tensorrt_llm/_torch/attention/backends/fmha/flashinfer_trtllm_gen.py"
+      ],
+      "evidence": "B100 SM100 GQA BF16 decode benchmark (kv=4096, D=128, cg=True): trtllm_gen 12.61/31.49/90.82/166.66 us vs flashinfer_trtllm_gen 13.02/31.49/90.88/168.70 us and prims_ts 12.90/31.49/90.88/168.74 us at B=1/8/32/64."
+    }
+  ],
+  "tracked_sources": {
+    "tensorrt_llm/_torch/attention/backends/fmha/registry.py": {
+      "sha256": "d3af2befc749b505ff4adb7e0ae33f7f869abc0f407da6210bfc81b1f216707b",
+      "libraries": [
+        "__registry__"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/msa_prefill.py": {
+      "sha256": "7aa9d29ad9d7b4a9514a5cd3bdedd5863c480a76a01d00194f39f6f975d0db9a",
+      "libraries": [
+        "msa_prefill"
+      ],
+      "symbols": {
+        "MsaPrefillFmha._is_available": "db74d3a83f3fe25f",
+        "MsaPrefillFmha._is_supported": "da54658628eabecc"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/msa_decode.py": {
+      "sha256": "d3ad87ea5dcaa9d6bcd3a3681f01e78f8e0e43d43670d22723320877a56951c2",
+      "libraries": [
+        "msa_decode"
+      ],
+      "symbols": {
+        "MsaDecodeFmha._is_available": "db74d3a83f3fe25f",
+        "MsaDecodeFmha._is_supported": "aba67f8f9687108f"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py": {
+      "sha256": "329f97492befa38342536d9c108b9419cf08867acfb8817993555895f8ba09ca",
+      "libraries": [
+        "trtllm_gen"
+      ],
+      "symbols": {
+        "TrtllmGenFmha._is_available": "51a0707c2d2ef1e7"
+      }
+    },
+    "cpp/tensorrt_llm/thop/attentionVariant.h": {
+      "sha256": "8155e1c1f925f11ab6eeb2201f1695a778600d93b3a016460d4830be21f2446a",
+      "libraries": [
+        "trtllm_gen",
+        "flash_mla",
+        "xqa",
+        "fmha_v2",
+        "mmha",
+        "unfused"
+      ],
+      "symbols": {}
+    },
+    "cpp/tensorrt_llm/thop/attentionOp.cpp": {
+      "sha256": "b0105605e453220b5b75897554bfc7295720755f65bcbe78c341404e850c79c8",
+      "libraries": [
+        "trtllm_gen",
+        "flash_mla",
+        "xqa",
+        "fmha_v2",
+        "mmha",
+        "unfused"
+      ],
+      "symbols": {}
+    },
+    "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunner.cpp": {
+      "sha256": "fd6fdfe20847932bb58d15d8b314db4af08da75886e62cd18b438505bdb74dbc",
+      "libraries": [
+        "trtllm_gen"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py": {
+      "sha256": "68d8aa63e1faaf58599c9d62cd3a5462f9c8025d85d31d71fa78d5df6d4a4bec",
+      "libraries": [
+        "prims_ts"
+      ],
+      "symbols": {
+        "PrimsTSFmha._is_available": "d1a8b18ec7756242",
+        "PrimsTSFmha._is_supported": "5be7398882db84aa",
+        "PrimsTSFmha._is_perf_favorable": "e6796f621f743437",
+        "PrimsTSFmha._is_supported_with_reason": "2fbf9e830dbdb5f8",
+        "PrimsTSFmha._is_supported_without_kv_cache": "454fe22fcb5e1c10"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/flashinfer_trtllm_gen.py": {
+      "sha256": "1fb41ab0d4e386c26fc165ca628137faaac2213d617fc4b349eff2ad08470f4a",
+      "libraries": [
+        "flashinfer_trtllm_gen"
+      ],
+      "symbols": {
+        "FlashInferTrtllmGenFmha.can_prewarm": "63e2335f57777ef4",
+        "FlashInferTrtllmGenFmha._is_available": "a308f42a286e4b26",
+        "FlashInferTrtllmGenFmha._is_supported": "436516d3c080e7fe",
+        "FlashInferTrtllmGenFmha._is_supported_with_reason": "a69a5c6fc3f82652"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/flash_mla.py": {
+      "sha256": "594f71d78414bb29e59c16a3d622000b54944ce3fbe013b91156aa2b58b2e292",
+      "libraries": [
+        "flash_mla"
+      ],
+      "symbols": {
+        "FlashMlaFmha._is_available": "2608d7da35347e31"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/xqa.py": {
+      "sha256": "c784e721f5f520c0f5977e3ff2a055d7cdab80d61be0094aec694bd94f921aaf",
+      "libraries": [
+        "xqa"
+      ],
+      "symbols": {
+        "XqaFmha._is_available": "80766c26370b08f7",
+        "XqaFmha.is_phase_supported": "e7df8b051a75bfae"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/fmha_v2.py": {
+      "sha256": "06c65afe9d2cd221445b7a59a0a3583872c714e8c885e100d4c773114acb8418",
+      "libraries": [
+        "fmha_v2"
+      ],
+      "symbols": {
+        "FmhaV2Fmha._is_available": "5e554782bbdc5e48"
+      }
+    },
+    "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/fused_multihead_attention_v2.cpp": {
+      "sha256": "9e8750d30f20d856f9c8a1de82901571848bdef37f601fe2bdb7c7a7528987a7",
+      "libraries": [
+        "fmha_v2"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/mmha.py": {
+      "sha256": "4e1c1174144bfad729f7d476d81da54ff79d6f31b47f3945cbe3f5e36e545706",
+      "libraries": [
+        "mmha"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/unfused.py": {
+      "sha256": "c9368511e6bf10a33b2eb4a85e50d6a712d1cad2cd63757086441e46a2731278",
+      "libraries": [
+        "unfused"
+      ],
+      "symbols": {}
+    }
+  }
+}

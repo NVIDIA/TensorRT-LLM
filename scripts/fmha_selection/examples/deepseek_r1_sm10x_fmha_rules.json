@@ -1,0 +1,407 @@
+{
+  "schema_version": 1,
+  "name": "deepseek_r1_sm10x_mla",
+  "model_target": "deepseek_v3/r1_0528_nvfp4__sm_10x__default",
+  "fmha_libs": [
+    "prims_ts",
+    "cute_dsl_mla",
+    "flashinfer_trtllm_gen",
+    "fallback"
+  ],
+  "rules": [
+    {
+      "id": "sm107_mla_decode_prefer_prims_ts",
+      "phase": "generation",
+      "priority": 200,
+      "when": {
+        "sm_versions": [
+          107
+        ],
+        "is_mla": true
+      },
+      "prefer": [
+        "prims_ts",
+        "cute_dsl_mla",
+        "flashinfer_trtllm_gen",
+        "trtllm_gen"
+      ],
+      "rationale": "On SM107 (Rubin), PrimTS MLA decode is enabled by default and precedes CuTe DSL MLA.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py::PrimsTSFmha._is_perf_favorable"
+      ],
+      "evidence": "ATTENTION_DEVELOPER_GUIDE.md \u00a73.2.2.1 & PrimsTSFmha._is_perf_favorable"
+    },
+    {
+      "id": "sm103_fp8_mla_decode_128h_q1_q2_cute_dsl",
+      "phase": "generation",
+      "priority": 190,
+      "when": {
+        "sm_versions": [
+          103
+        ],
+        "is_mla": true,
+        "has_fp8_kv_cache": true,
+        "num_heads": [
+          128
+        ],
+        "min_generation_batch_size": 1,
+        "min_generation_seq_len_q": 1,
+        "max_generation_seq_len_q": 2
+      },
+      "prefer": [
+        "cute_dsl_mla",
+        "flashinfer_trtllm_gen",
+        "trtllm_gen"
+      ],
+      "exclude": [
+        "prims_ts"
+      ],
+      "rationale": "On SM103 (GB300), CuTe DSL MLA decode outperforms FlashInfer/native TRTLLM-Gen across B>=1 for H=128 FP8 KV at seq_len_q in {1, 2}; verified by GB300 single-kernel and DeepSeek-R1-0528-NVFP4 E2E benchmarks.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py::CuteDslMlaFmha._is_perf_favorable",
+        "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py::PrimsTSFmha._is_perf_favorable"
+      ],
+      "evidence": "GB300 SM103 single-kernel (1.07x-1.31x) & 16L DeepSeek-R1-0528-NVFP4 E2E (1.01x-1.055x) measurements; CuteDslMlaFmha._PERF_MIN_BATCH_FP8_SM103[(128, 1..2)] == 1"
+    },
+    {
+      "id": "sm103_fp8_mla_decode_128h_q4_spec_cute_dsl",
+      "phase": "generation",
+      "priority": 188,
+      "when": {
+        "sm_versions": [
+          103
+        ],
+        "is_mla": true,
+        "has_fp8_kv_cache": true,
+        "num_heads": [
+          128
+        ],
+        "min_generation_batch_size": 1,
+        "min_generation_seq_len_q": 4,
+        "max_generation_seq_len_q": 4
+      },
+      "prefer": [
+        "cute_dsl_mla",
+        "flashinfer_trtllm_gen",
+        "trtllm_gen"
+      ],
+      "exclude": [
+        "prims_ts"
+      ],
+      "rationale": "On SM103 (GB300), CuTe DSL MLA decode beats FlashInfer TRTLLM-Gen across B=1..64 for H=128 FP8 KV at MTP-3 seq_len_q=4.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py::CuteDslMlaFmha._is_perf_favorable"
+      ],
+      "evidence": "GB300 SM103 single-kernel (1.04x-1.11x across B=1..64, kv=4K); CuteDslMlaFmha._PERF_MIN_BATCH_FP8_SM103[(128, 4)] == 1"
+    },
+    {
+      "id": "sm103_fp8_mla_decode_16h_q1_large_batch_cute_dsl",
+      "phase": "generation",
+      "priority": 185,
+      "when": {
+        "sm_versions": [
+          103
+        ],
+        "is_mla": true,
+        "has_fp8_kv_cache": true,
+        "num_heads": [
+          16
+        ],
+        "min_generation_batch_size": 64,
+        "min_generation_seq_len_q": 1,
+        "max_generation_seq_len_q": 1
+      },
+      "prefer": [
+        "cute_dsl_mla",
+        "flashinfer_trtllm_gen",
+        "trtllm_gen"
+      ],
+      "exclude": [
+        "prims_ts"
+      ],
+      "rationale": "On SM103 (GB300) TP8 (H=16, seq_len_q=1), CuTe DSL MLA beats FlashInfer TRTLLM-Gen at batch >= 64.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py::CuteDslMlaFmha._is_perf_favorable"
+      ],
+      "evidence": "GB300 SM103 single-kernel H=16 FP8 B=64 kv=4K (34.50us vs 40.69us, 1.18x); CuteDslMlaFmha._PERF_MIN_BATCH_FP8_SM103[(16, 1)] == 64"
+    },
+    {
+      "id": "sm103_fp8_mla_decode_other_trtllm_gen",
+      "phase": "generation",
+      "priority": 145,
+      "when": {
+        "sm_versions": [
+          103
+        ],
+        "is_mla": true,
+        "has_fp8_kv_cache": true
+      },
+      "prefer": [
+        "flashinfer_trtllm_gen",
+        "trtllm_gen",
+        "cute_dsl_mla"
+      ],
+      "exclude": [
+        "prims_ts"
+      ],
+      "rationale": "For SM103 FP8 MLA shapes outside the measured CuTe DSL win regions (e.g. TP8 H=16 small batch), prefer FlashInfer/native TRTLLM-Gen with CuTe DSL as fallback.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py::CuteDslMlaFmha._is_perf_favorable",
+        "tensorrt_llm/_torch/attention/backends/fmha/flashinfer_trtllm_gen.py::FlashInferTrtllmGenFmha._is_supported_with_reason",
+        "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py::TrtllmGenFmha._is_available"
+      ],
+      "evidence": "CuteDslMlaFmha._PERF_MIN_BATCH_FP8_SM103 fallback boundary"
+    },
+    {
+      "id": "sm100_fp8_mla_decode_128h_q1_large_batch_cute_dsl",
+      "phase": "generation",
+      "priority": 180,
+      "when": {
+        "sm_versions": [
+          100
+        ],
+        "is_mla": true,
+        "has_fp8_kv_cache": true,
+        "num_heads": [
+          128
+        ],
+        "min_generation_batch_size": 64,
+        "min_generation_seq_len_q": 1,
+        "max_generation_seq_len_q": 1
+      },
+      "prefer": [
+        "cute_dsl_mla",
+        "flashinfer_trtllm_gen",
+        "trtllm_gen"
+      ],
+      "exclude": [
+        "prims_ts"
+      ],
+      "rationale": "On SM100 (B100/B200/GB200), keep the baseline FP8 KV CuTe DSL MLA gate at H=128, seq_len_q=1 for batch >= 64; exclude PrimTS to avoid cold-cache JIT overhead.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py::CuteDslMlaFmha._is_perf_favorable",
+        "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py::PrimsTSFmha._is_perf_favorable"
+      ],
+      "evidence": "CuteDslMlaFmha._PERF_MIN_BATCH_FP8[(128, 1)] == 64"
+    },
+    {
+      "id": "sm100_fp8_mla_decode_128h_q2_spec_cute_dsl",
+      "phase": "generation",
+      "priority": 175,
+      "when": {
+        "sm_versions": [
+          100
+        ],
+        "is_mla": true,
+        "has_fp8_kv_cache": true,
+        "num_heads": [
+          128
+        ],
+        "min_generation_batch_size": 32,
+        "min_generation_seq_len_q": 2,
+        "max_generation_seq_len_q": 2
+      },
+      "prefer": [
+        "cute_dsl_mla",
+        "flashinfer_trtllm_gen",
+        "trtllm_gen"
+      ],
+      "exclude": [
+        "prims_ts"
+      ],
+      "rationale": "On SM100, keep CuTe DSL MLA decode at H=128, MTP seq_len_q=2 for batch >= 32.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py::CuteDslMlaFmha._is_perf_favorable"
+      ],
+      "evidence": "CuteDslMlaFmha._PERF_MIN_BATCH_FP8[(128, 2)] == 32"
+    },
+    {
+      "id": "sm100_fp8_mla_decode_small_batch_trtllm_gen",
+      "phase": "generation",
+      "priority": 150,
+      "when": {
+        "sm_versions": [
+          100
+        ],
+        "is_mla": true,
+        "has_fp8_kv_cache": true,
+        "max_generation_batch_size": 63
+      },
+      "prefer": [
+        "flashinfer_trtllm_gen",
+        "trtllm_gen",
+        "cute_dsl_mla"
+      ],
+      "exclude": [
+        "prims_ts"
+      ],
+      "rationale": "Below CuTe DSL MLA's critical FP8 batch size on SM100, prefer FlashInfer/native TRTLLM-Gen decode with CuTe DSL as fallback (e.g. for 128-token pages).",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py::CuteDslMlaFmha._is_perf_favorable",
+        "tensorrt_llm/_torch/attention/backends/fmha/flashinfer_trtllm_gen.py::FlashInferTrtllmGenFmha._is_supported_with_reason",
+        "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py::TrtllmGenFmha._is_available"
+      ],
+      "evidence": "CuteDslMlaFmha._is_perf_favorable SM100 fallback boundary"
+    },
+    {
+      "id": "sm10x_mla_context_prefer_trtllm_gen",
+      "phase": "context",
+      "priority": 120,
+      "when": {
+        "sm_versions": [
+          100,
+          103,
+          107
+        ],
+        "is_mla": true
+      },
+      "prefer": [
+        "trtllm_gen",
+        "flashinfer_trtllm_gen",
+        "fmha_v2",
+        "unfused"
+      ],
+      "rationale": "Dense MLA context on Blackwell/Rubin uses native TRTLLM-Gen context FMHA first with standard fallbacks.",
+      "derived_from": [
+        "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py::TrtllmGenFmha._is_available",
+        "tensorrt_llm/_torch/attention/backends/fmha/fmha_v2.py::FmhaV2Fmha._is_available"
+      ],
+      "evidence": "Default MLA context path in TrtllmGenFmha"
+    }
+  ],
+  "tracked_sources": {
+    "tensorrt_llm/_torch/attention/backends/fmha/registry.py": {
+      "sha256": "d3af2befc749b505ff4adb7e0ae33f7f869abc0f407da6210bfc81b1f216707b",
+      "libraries": [
+        "__registry__"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/prims_ts.py": {
+      "sha256": "68d8aa63e1faaf58599c9d62cd3a5462f9c8025d85d31d71fa78d5df6d4a4bec",
+      "libraries": [
+        "prims_ts"
+      ],
+      "symbols": {
+        "PrimsTSFmha._is_available": "d1a8b18ec7756242",
+        "PrimsTSFmha._is_supported": "5be7398882db84aa",
+        "PrimsTSFmha._is_perf_favorable": "e6796f621f743437",
+        "PrimsTSFmha._is_supported_with_reason": "2fbf9e830dbdb5f8",
+        "PrimsTSFmha._is_supported_without_kv_cache": "454fe22fcb5e1c10"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py": {
+      "sha256": "1f42f709e1c8f3319663c44c9098f406beb790e3efdef384087057ee84a44666",
+      "libraries": [
+        "cute_dsl_mla"
+      ],
+      "symbols": {
+        "CuteDslMlaFmha._is_available": "34ef928337f5bf25",
+        "CuteDslMlaFmha._is_supported": "50c164ac4bafb876",
+        "CuteDslMlaFmha._is_perf_favorable": "fcf621381c729c76",
+        "CuteDslMlaFmha._is_supported_with_reason": "261569fa05ad912d"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/flashinfer_trtllm_gen.py": {
+      "sha256": "1fb41ab0d4e386c26fc165ca628137faaac2213d617fc4b349eff2ad08470f4a",
+      "libraries": [
+        "flashinfer_trtllm_gen"
+      ],
+      "symbols": {
+        "FlashInferTrtllmGenFmha.can_prewarm": "63e2335f57777ef4",
+        "FlashInferTrtllmGenFmha._is_available": "a308f42a286e4b26",
+        "FlashInferTrtllmGenFmha._is_supported": "436516d3c080e7fe",
+        "FlashInferTrtllmGenFmha._is_supported_with_reason": "a69a5c6fc3f82652"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/trtllm_gen.py": {
+      "sha256": "329f97492befa38342536d9c108b9419cf08867acfb8817993555895f8ba09ca",
+      "libraries": [
+        "trtllm_gen"
+      ],
+      "symbols": {
+        "TrtllmGenFmha._is_available": "51a0707c2d2ef1e7"
+      }
+    },
+    "cpp/tensorrt_llm/thop/attentionVariant.h": {
+      "sha256": "8155e1c1f925f11ab6eeb2201f1695a778600d93b3a016460d4830be21f2446a",
+      "libraries": [
+        "trtllm_gen",
+        "flash_mla",
+        "xqa",
+        "fmha_v2",
+        "mmha",
+        "unfused"
+      ],
+      "symbols": {}
+    },
+    "cpp/tensorrt_llm/thop/attentionOp.cpp": {
+      "sha256": "b0105605e453220b5b75897554bfc7295720755f65bcbe78c341404e850c79c8",
+      "libraries": [
+        "trtllm_gen",
+        "flash_mla",
+        "xqa",
+        "fmha_v2",
+        "mmha",
+        "unfused"
+      ],
+      "symbols": {}
+    },
+    "cpp/tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunner.cpp": {
+      "sha256": "fd6fdfe20847932bb58d15d8b314db4af08da75886e62cd18b438505bdb74dbc",
+      "libraries": [
+        "trtllm_gen"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/flash_mla.py": {
+      "sha256": "594f71d78414bb29e59c16a3d622000b54944ce3fbe013b91156aa2b58b2e292",
+      "libraries": [
+        "flash_mla"
+      ],
+      "symbols": {
+        "FlashMlaFmha._is_available": "2608d7da35347e31"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/xqa.py": {
+      "sha256": "c784e721f5f520c0f5977e3ff2a055d7cdab80d61be0094aec694bd94f921aaf",
+      "libraries": [
+        "xqa"
+      ],
+      "symbols": {
+        "XqaFmha._is_available": "80766c26370b08f7",
+        "XqaFmha.is_phase_supported": "e7df8b051a75bfae"
+      }
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/fmha_v2.py": {
+      "sha256": "06c65afe9d2cd221445b7a59a0a3583872c714e8c885e100d4c773114acb8418",
+      "libraries": [
+        "fmha_v2"
+      ],
+      "symbols": {
+        "FmhaV2Fmha._is_available": "5e554782bbdc5e48"
+      }
+    },
+    "cpp/tensorrt_llm/kernels/contextFusedMultiHeadAttention/fused_multihead_attention_v2.cpp": {
+      "sha256": "9e8750d30f20d856f9c8a1de82901571848bdef37f601fe2bdb7c7a7528987a7",
+      "libraries": [
+        "fmha_v2"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/mmha.py": {
+      "sha256": "4e1c1174144bfad729f7d476d81da54ff79d6f31b47f3945cbe3f5e36e545706",
+      "libraries": [
+        "mmha"
+      ],
+      "symbols": {}
+    },
+    "tensorrt_llm/_torch/attention/backends/fmha/unfused.py": {
+      "sha256": "c9368511e6bf10a33b2eb4a85e50d6a712d1cad2cd63757086441e46a2731278",
+      "libraries": [
+        "unfused"
+      ],
+      "symbols": {}
+    }
+  }
+}

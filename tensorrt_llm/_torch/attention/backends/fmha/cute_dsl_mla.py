@@ -449,13 +449,23 @@ class CuteDslMlaFmha(PhasedFmha):
             (128, 1): 64,
             (128, 2): 32,
         }
-        min_batch = _PERF_MIN_BATCH_FP8.get((num_heads, seq_len_q))
+        _PERF_MIN_BATCH_FP8_SM103 = {
+            **_PERF_MIN_BATCH_FP8,
+            (16, 1): 64,
+            (128, 1): 1,
+            (128, 2): 1,
+            (128, 4): 1,
+        }
+        perf_min_batch_fp8 = (
+            _PERF_MIN_BATCH_FP8_SM103 if get_sm_version() == 103 else _PERF_MIN_BATCH_FP8
+        )
+        min_batch = perf_min_batch_fp8.get((num_heads, seq_len_q))
         if min_batch is None:
             return False, (
                 f"CuTe DSL MLA decode is not a perf win for "
                 f"num_heads={num_heads}, seq_len_q={seq_len_q}; allowed "
                 f"(num_heads, seq_len_q): "
-                f"{sorted(_PERF_MIN_BATCH_FP8)}."
+                f"{sorted(perf_min_batch_fp8)}."
             )
         if batch_size is not None and batch_size < min_batch:
             return False, (
@@ -555,11 +565,14 @@ class CuteDslMlaFmha(PhasedFmha):
         # Single-token Helix decode without a fallback kernel is another
         # coverage case kept out of the measured-win table; can_implement
         # remains authoritative.
+        from .selection import is_fmha_perf_gate_bypassed
+
         if not (
             helix_verify_group
             or fp8_wide_head_verify_group
             or helix_decode_without_fallback_kernel
             or exclusive_page_size
+            or is_fmha_perf_gate_bypassed()
         ):
             # Perf gate (NOT a correctness limit).
             favorable, reason = self._is_perf_favorable(

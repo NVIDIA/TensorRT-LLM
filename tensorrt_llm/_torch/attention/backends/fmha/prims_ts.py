@@ -463,10 +463,13 @@ class PrimsTSFmha(PhasedFmha):
         *,
         phase: Optional[FmhaPhase] = None,
     ) -> bool:
-        favorable, reason = self._is_perf_favorable(forward_args)
-        if not favorable:
-            logger.debug(f"PrimTS FMHA is not performance-favorable: {reason}")
-            return False
+        from .selection import is_fmha_perf_gate_bypassed
+
+        if not is_fmha_perf_gate_bypassed():
+            favorable, reason = self._is_perf_favorable(forward_args)
+            if not favorable:
+                logger.debug(f"PrimTS FMHA is not performance-favorable: {reason}")
+                return False
         supported, reason = self._is_supported_with_reason(
             q,
             k,

@@ -690,6 +690,44 @@ unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla` removes it. With sparse KV cache
 offload, it reads the compress-ratio-4 layers' compressed rows from the sparse
 cache arena (§3.2.5).
 
+###### Declarative kernel selection rules (`FmhaSelectionPolicy` & `fmha_selector`)
+
+In addition to a static `fmha_libs` list, callers (including Modeling V2
+targets) can pass `fmha_selector` to `create_attention()`, `TrtllmAttention`,
+or `FmhaManager` (`fmha/selection.py`).
+
+- **`FmhaSelector`**: protocol implementing `rank_candidates(context, candidates)`
+  over an `FmhaSelectionContext` (static layer/SM attributes plus cache-aligned
+  dynamic request attributes).
+- **`FmhaSelectionPolicy`**: JSON-serializable, priority-ordered rule set
+  (`FmhaSelectionRule` + `FmhaRuleCondition`) implementing `FmhaSelector`.
+  Rules specify `phase` (`"context"`, `"generation"`, or `null`), `when`
+  predicates, ordered `prefer` lists, optional `exclude` lists, and
+  `derived_from` / `tracked_sources` provenance metadata.
+- **Safety invariants**:
+  - Rules only reorder or filter candidates already resolved in `manager.fmha_libs`.
+    Every candidate still passes `fmha.is_supported(...)`, so unsupported kernels
+    are never forced and fall back cleanly.
+  - `FmhaManager` folds all `min_*` / `max_*` batch-size and `seq_len_q` rule
+    boundaries into its per-manager selection cache grids so rule thresholds
+    cannot alias inside a cache cell.
+- **Introspection & phase selection**: `FmhaManager.select_for_phase(...)`
+  selects for an explicit `FmhaPhase`, `FmhaManager.set_selector(...)` swaps the
+  selector and clears the selection cache, and `FmhaManager.explain_selection(...)`
+  returns a structured `FmhaSelectionTrace`.
+- **Modeling V2 integration & rule lifecycle**:
+  - Use `load_target_fmha_config(Path(__file__).resolve().parent)` from
+    `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py` to load a target's
+    sibling `fmha_rules.json` and unpack `attention_kwargs()` into
+    `create_attention(...)`.
+  - Generate rules with `.devin/skills/fmha-rule-generator/SKILL.md` and
+    `scripts/fmha_selection/extract_fmha_catalog.py` / `validate_rules.py`.
+  - Detect FMHA code drift and trigger incremental rule updates via
+    `scripts/fmha_selection/detect_fmha_changes.py`,
+    `scripts/fmha_selection/trigger_rule_update.py`,
+    `.devin/skills/fmha-rule-updater/SKILL.md`, and
+    `.github/workflows/fmha-rules-sync.yml`.
+
 ##### 3.2.2.2 Library contract
 
 Each FMHA library exposes `is_available()`
