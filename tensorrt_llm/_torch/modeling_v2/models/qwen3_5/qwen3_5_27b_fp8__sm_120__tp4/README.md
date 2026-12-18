@@ -5,10 +5,10 @@ block-scale checkpoint (128x128) on four RTX PRO 4500 Blackwell GPUs (tensor par
 attention DP, pp=cp=1), with or without speculative decoding (MTP or DFlash, linear draft
 chains up to 7 tokens). It serves text only.
 
-Hardware scope: RTX PRO 4500 (sm_120) is the supported GPU. RTX PRO 6000 is not in scope.
-The target is tuned for RTX PRO 4500 only. The routing checks the compute capability
-(sm_120), not the GPU model, so the target also loads on other sm_120 GPUs, but nothing here
-states that it is tuned or accurate for them.
+Hardware scope: the target is tuned and measured on RTX PRO 4500 (sm_120). CI runs its tests on
+RTX PRO 6000, which has the same architecture. The routing checks the compute capability
+(sm_120), not the GPU model, so the target also loads on other sm_120 GPUs. Speed and acceptance
+length are not measured on RTX PRO 6000 or on other sm_120 GPUs.
 
 The target is off while `modeling_v2` is left at its default: the built-in model serves. Set
 `modeling_v2: require` to build the target, or `modeling_v2: auto` to build it when it claims the

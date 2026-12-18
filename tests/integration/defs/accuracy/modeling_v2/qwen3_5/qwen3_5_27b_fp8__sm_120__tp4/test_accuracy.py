@@ -16,7 +16,8 @@
 
 Qwen3.6-27B-FP8 on sm_120, four ranks (tp4), without speculative decoding and with MTP or DFlash.
 
-Hardware scope: RTX PRO 4500 is the supported GPU. RTX PRO 6000 is not in scope.
+Hardware scope: the target is tuned and measured on RTX PRO 4500. CI runs these tests on
+RTX PRO 6000, which has the same architecture.
 
 Every test passes ``modeling_v2="require"``: under ``"auto"`` a configuration that missed
 the target's routing would fall back to the built-in model, pass, and report the

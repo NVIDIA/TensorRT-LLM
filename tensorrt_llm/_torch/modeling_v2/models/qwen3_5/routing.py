@@ -329,7 +329,7 @@ def route(
         return ModelingV2Qwen3827BNvfp4Sm120Tp1
 
     # Qwen3.5/3.6-27B-FP8 (128x128 block scales) on four sm120 GPUs, tp4, with or without MTP or DFlash.
-    # RTX PRO 4500 is the supported GPU. RTX PRO 6000 is not in scope.
+    # Tuned and measured on RTX PRO 4500. CI runs on RTX PRO 6000, which has the same architecture.
     if (
         compute_capability == (12, 0)
         and shape == _TEXT_SHAPE
