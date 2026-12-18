@@ -483,14 +483,40 @@ class ZeroMqQueue:
                 else:
                     logger.error(f"Failed to send object: {obj}")
 
-    async def put_async(self, obj: Any, routing_id: Optional[bytes] = None):
+    async def put_async(
+        self,
+        obj: Any,
+        routing_id: Optional[bytes] = None,
+        *,
+        before_send: Optional[Callable[[], None]] = None,
+    ):
         self.setup_lazily()
         self._check_thread_safety()
+        use_manual_wire = (self.use_hmac_encryption
+                           or self.socket_type == zmq.ROUTER)
+        data: Optional[bytes] = None
+        if use_manual_wire or before_send is not None:
+            try:
+                if use_manual_wire:
+                    # Need manual serialization for encryption or ROUTER multipart
+                    data = self._prepare_data(obj)
+                else:
+                    data = pickle.dumps(obj, protocol=_PICKLE_PROTOCOL)
+            except TypeError as e:
+                logger.error(f"Cannot pickle {obj}")
+                raise e
+            except Exception as e:
+                logger.error(f"Error sending object: {e}")
+                logger.error(traceback.format_exc())
+                raise e
+            if before_send is not None:
+                before_send()
         try:
-            if self.use_hmac_encryption or self.socket_type == zmq.ROUTER:
-                # Need manual serialization for encryption or ROUTER multipart
-                data = self._prepare_data(obj)
+            if use_manual_wire:
+                assert data is not None
                 await self._send_data_async(data, routing_id=routing_id)
+            elif data is not None:
+                await self.socket.send(data)
             else:
                 # Standard socket without encryption
                 await self.socket.send_pyobj(obj, protocol=_PICKLE_PROTOCOL)
