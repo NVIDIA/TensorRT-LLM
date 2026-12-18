@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Stateless OpWrappers for selection membership words, ascending union, and SMEM MTP union."""
+"""Stateless OpWrappers for selection membership words, ascending union, SMEM sort, and MTP union."""
 
 from __future__ import annotations
 
@@ -33,11 +33,16 @@ def _validate_mtp_union_smem(
     cap = triton.next_power_of_2(w * topk)
     assert scratch.dtype == torch.int32 and scratch.is_contiguous()
     assert scratch.numel() >= num_tiles * cap
-    assert union.dtype == torch.int32 and union.stride(1) == 1
+    assert union.ndim == 2 and union.dtype == torch.int32 and union.stride(1) == 1
     assert union.shape[0] >= num_tiles and union.shape[1] >= w * topk
-    assert union_mask.dtype == torch.uint8 and union_mask.stride(1) == 1
+    assert union_mask.ndim == 2 and union_mask.dtype == torch.uint8 and union_mask.stride(1) == 1
     assert union_mask.shape[0] >= num_tiles and union_mask.shape[1] >= w * topk
-    assert union_count.dtype == torch.int32 and union_count.numel() >= num_tiles
+    assert (
+        union_count.ndim == 1
+        and union_count.dtype == torch.int32
+        and union_count.stride(0) == 1
+        and union_count.shape[0] >= num_tiles
+    )
 
 
 class MtpUnionSmem(OpWrapper):
@@ -146,14 +151,116 @@ def mtp_union_smem(
     return mtp_union_smem_op(indices, scratch, union, union_mask, union_count, w)
 
 
+class SortRowsSmem(OpWrapper):
+    """Sort single-row selection tiles directly in SMEM, padding invalid slots with ``-1``."""
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="SMEM row sort with non-power-of-two topk and permuted tile_row0",
+            spec=dict(lens=(8192, 120, 4096), topk=192),
+        ),
+    )
+
+    note = """
+    Sorts each addressed row's non-negative indices in ascending order in SMEM without allocating
+    or touching membership bitmask or scratch buffers, and pads the tail to `topk` with `-1`.
+    """
+
+    def __call__(
+        self,
+        indices: torch.Tensor,
+        tile_row0: torch.Tensor,
+        union: torch.Tensor,
+        union_count: torch.Tensor,
+    ) -> torch.Tensor:
+        num_tiles = tile_row0.numel()
+        if num_tiles == 0:
+            return union_count
+        topk = indices.shape[1]
+        if not 0 < topk <= 4096:
+            raise ValueError(f"SortRowsSmem requires 0 < topk <= 4096, got {topk}")
+        _sort_rows_smem_kernel[(num_tiles,)](
+            indices,
+            indices.stride(0),
+            tile_row0,
+            union,
+            union.stride(0),
+            union_count,
+            TOPK=topk,
+            BLOCK_TOPK=triton.next_power_of_2(topk),
+            num_warps=4,
+        )
+        return union_count
+
+    def reference(
+        self,
+        indices: torch.Tensor,
+        tile_row0: torch.Tensor,
+        union: torch.Tensor,
+        union_count: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(union, union_count)`` with each addressed row sorted and ``-1`` padded."""
+        out = torch.full_like(union, -1)
+        counts = torch.zeros_like(union_count)
+        for t, row in enumerate(tile_row0.tolist()):
+            chosen = indices[row]
+            valid = torch.sort(chosen[chosen >= 0]).values
+            out[t, : valid.numel()] = valid.to(out.dtype)
+            counts[t] = valid.numel()
+        return out, counts
+
+    def is_valid(
+        self,
+        indices: torch.Tensor,
+        tile_row0: torch.Tensor,
+        union: torch.Tensor,
+        union_count: torch.Tensor,
+    ) -> None:
+        assert indices.ndim == 2 and indices.dtype == torch.int32 and indices.stride(1) == 1
+        n_rows, topk = indices.shape
+        assert 0 < topk <= 4096
+        assert tile_row0.ndim == 1 and tile_row0.dtype == torch.int32 and tile_row0.stride(0) == 1
+        num_tiles = tile_row0.numel()
+        assert (
+            union.ndim == 2
+            and union.dtype == torch.int32
+            and union.stride(1) == 1
+            and union.shape[0] >= num_tiles
+            and union.shape[1] >= topk
+        )
+        assert (
+            union_count.ndim == 1
+            and union_count.dtype == torch.int32
+            and union_count.stride(0) == 1
+            and union_count.shape[0] >= num_tiles
+        )
+        if num_tiles > 0:
+            assert bool(((tile_row0 >= 0) & (tile_row0 < n_rows)).all())
+
+
+sort_rows_smem_op = SortRowsSmem()
+
+
+def sort_rows_smem(
+    indices: torch.Tensor,
+    tile_row0: torch.Tensor,
+    union: torch.Tensor,
+    union_count: torch.Tensor,
+) -> torch.Tensor:
+    """Sort single-row selection tiles directly in SMEM, padding invalid slots with ``-1``."""
+    return sort_rows_smem_op(indices, tile_row0, union, union_count)
+
+
 class IndexUnion(OpWrapper):
     """Build per-row membership words and ascending key-position unions for query row tiles.
 
     For every row tile ``t`` (rows ``tile_row0[t] .. + tile_rows[t]``, consecutive rows of one
-    request in increasing length order): write each row's membership words in ``bits`` (unless
-    ``single_row=True``, which sorts each single row directly in SMEM without touching ``bits`` or
-    ``scratch``), then write the ascending union to ``union[t, :count]`` and ``count`` to
-    ``union_count[t]``; with ``pad=True``, fill ``union[t, count:topk]`` with ``-1``.
+    request in increasing length order): write each row's membership words in ``bits``, then write
+    the ascending union to ``union[t, :count]`` and ``count`` to ``union_count[t]``; with
+    ``pad=True``, fill ``union[t, count:topk]`` with ``-1``. Pass ``scratch=None`` when
+    ``expand=True`` to omit the unused scratch buffer.
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -171,18 +278,12 @@ class IndexUnion(OpWrapper):
             why="prefill tiles of consecutive rows, written by expansion",
             spec=dict(rows_per_tile=(16, 16, 5), lens=(1000, 4200, 8400), expand=True),
         ),
-        Cell(
-            why="single_row SMEM sort with non-power-of-two topk and permuted tile_row0",
-            spec=dict(
-                rows_per_tile=(1, 1, 1), lens=(8192, 120, 4096), topk=192, pad=True, single_row=True
-            ),
-        ),
     )
 
     note = """
     Each program clears and sets its tile's words (plain stores, then relaxed atomic ORs) and
-    then reads them back through L2, each phase closed by a CTA barrier. With `single_row=True`,
-    each single-row tile is sorted directly in SMEM without reading or writing `bits`/`scratch`.
+    then reads them back through L2, each phase closed by a CTA barrier. When `expand=True`, the
+    kernel does not touch `scratch`, so callers may pass `scratch=None`.
     """
 
     def __call__(
@@ -192,38 +293,19 @@ class IndexUnion(OpWrapper):
         tile_row0: torch.Tensor,
         tile_rows: torch.Tensor,
         bits: torch.Tensor,
-        scratch: torch.Tensor,
+        scratch: torch.Tensor | None,
         union: torch.Tensor,
         union_count: torch.Tensor,
         pad: bool = False,
         expand: bool = False,
         row_programs: int = 0,
-        single_row: bool = False,
     ) -> torch.Tensor:
+        if not expand and scratch is None:
+            raise ValueError("IndexUnion requires scratch when expand=False")
         num_tiles = tile_row0.numel()
         if num_tiles == 0:
             return union_count
         topk = indices.shape[1]
-        if single_row:
-            if not (pad and not expand and row_programs == 0 and 0 < topk <= 4096):
-                raise ValueError(
-                    "IndexUnion(single_row=True) requires pad=True, expand=False, "
-                    f"row_programs=0, and 0 < topk <= 4096 (got topk={topk}, pad={pad}, "
-                    f"expand={expand}, row_programs={row_programs})"
-                )
-            block_topk = triton.next_power_of_2(topk)
-            _sort_rows_smem_kernel[(num_tiles,)](
-                indices,
-                indices.stride(0),
-                tile_row0,
-                union,
-                union.stride(0),
-                union_count,
-                TOPK=topk,
-                BLOCK_TOPK=block_topk,
-                num_warps=4,
-            )
-            return union_count
         if row_programs:
             _index_bits_kernel[(num_tiles, row_programs)](
                 indices,
@@ -237,6 +319,10 @@ class IndexUnion(OpWrapper):
                 BLOCK_E=1024,
                 num_warps=4,
             )
+        # When expand=True, scratch is compile-time dead in _index_union_kernel.
+        scratch_buf = union if expand else scratch
+        assert scratch_buf is not None
+        scratch_stride = 0 if expand else scratch_buf.stride(0)
         _index_union_kernel[(num_tiles,)](
             indices,
             indices.stride(0),
@@ -245,8 +331,8 @@ class IndexUnion(OpWrapper):
             tile_rows,
             bits,
             bits.stride(0),
-            scratch,
-            scratch.stride(0),
+            scratch_buf,
+            scratch_stride,
             union,
             union.stride(0),
             union_count,
@@ -262,21 +348,20 @@ class IndexUnion(OpWrapper):
 
     def reference(
         self,
-        indices,
-        row_len,
-        tile_row0,
-        tile_rows,
-        bits,
-        scratch,
-        union,
-        union_count,
-        pad=False,
-        expand=False,
-        row_programs=0,
-        single_row=False,
-    ):
+        indices: torch.Tensor,
+        row_len: torch.Tensor,
+        tile_row0: torch.Tensor,
+        tile_rows: torch.Tensor,
+        bits: torch.Tensor,
+        scratch: torch.Tensor | None,
+        union: torch.Tensor,
+        union_count: torch.Tensor,
+        pad: bool = False,
+        expand: bool = False,
+        row_programs: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(union, union_count)`` as fresh torch tensors without mutating inputs."""
-        del row_len, bits, scratch, pad, expand, row_programs, single_row
+        del row_len, bits, scratch, pad, expand, row_programs
         out = torch.full_like(union, -1)
         counts = torch.zeros_like(union_count)
         for t, (row0, n) in enumerate(zip(tile_row0.tolist(), tile_rows.tolist())):
@@ -288,51 +373,81 @@ class IndexUnion(OpWrapper):
 
     def is_valid(
         self,
-        indices,
-        row_len,
-        tile_row0,
-        tile_rows,
-        bits,
-        scratch,
-        union,
-        union_count,
-        pad=False,
-        expand=False,
-        row_programs=0,
-        single_row=False,
+        indices: torch.Tensor,
+        row_len: torch.Tensor,
+        tile_row0: torch.Tensor,
+        tile_rows: torch.Tensor,
+        bits: torch.Tensor,
+        scratch: torch.Tensor | None,
+        union: torch.Tensor,
+        union_count: torch.Tensor,
+        pad: bool = False,
+        expand: bool = False,
+        row_programs: int = 0,
     ) -> None:
-        words = (int(row_len.max()) + 31) // 32 if row_len.numel() else 0
-        if single_row:
-            assert (
-                pad
-                and not expand
-                and row_programs == 0
-                and 0 < indices.shape[1] <= 4096
-                and (tile_rows.numel() == 0 or bool((tile_rows == 1).all()))
-            ), "IndexUnion(single_row=True) requires single-row padded tiles with topk <= 4096"
-        else:
-            assert (
-                bits.dtype == torch.int32
-                and bits.stride(1) == 1
-                and bits.shape[1] >= words
-                and scratch.dtype == torch.int32
-                and scratch.stride(1) == 1
-                and (expand or scratch.shape[1] >= 2 * words)
-            ), "IndexUnion received undersized bits or scratch buffer"
+        assert indices.ndim == 2 and indices.dtype == torch.int32 and indices.stride(1) == 1
+        n_rows, topk = indices.shape
+        assert topk > 0
+        for name, vec in (
+            ("row_len", row_len),
+            ("tile_row0", tile_row0),
+            ("tile_rows", tile_rows),
+            ("union_count", union_count),
+        ):
+            assert vec.ndim == 1 and vec.dtype == torch.int32 and vec.stride(0) == 1, (
+                f"IndexUnion {name} must be a contiguous 1-D int32 tensor"
+            )
+        num_tiles = tile_row0.numel()
+        assert tile_rows.numel() == num_tiles
+        assert union_count.shape[0] >= num_tiles
+        assert bits.ndim == 2 and bits.dtype == torch.int32 and bits.stride(1) == 1
         assert (
-            indices.dtype == torch.int32
-            and indices.stride(1) == 1
-            and row_len.dtype == torch.int32
+            union.ndim == 2
             and union.dtype == torch.int32
             and union.stride(1) == 1
-            and (not pad or union.shape[1] >= indices.shape[1])
-            and union_count.dtype == torch.int32
-            and tile_row0.dtype == torch.int32
-            and tile_rows.dtype == torch.int32
-            and (not row_programs or tile_rows.numel() == 0 or int(tile_rows.max()) <= row_programs)
-        ), "IndexUnion received unsupported inputs"
+            and union.shape[0] >= num_tiles
+        )
+        assert row_programs >= 0
+        if not expand:
+            assert (
+                scratch is not None
+                and scratch.ndim == 2
+                and scratch.dtype == torch.int32
+                and scratch.stride(1) == 1
+                and scratch.shape[0] >= num_tiles
+            ), "IndexUnion requires a 2-D contiguous int32 scratch buffer when expand=False"
+        for t, (row0, n) in enumerate(zip(tile_row0.tolist(), tile_rows.tolist())):
+            assert n >= 1, f"IndexUnion tile {t} must address at least one row"
+            assert 0 <= row0 and row0 + n <= n_rows
+            assert row0 + n <= row_len.shape[0] and row0 + n <= bits.shape[0]
+            assert not row_programs or n <= row_programs
+            last_len = int(row_len[row0 + n - 1])
+            assert last_len >= 0
+            words = (last_len + 31) // 32
+            assert bits.shape[1] >= words
+            if not expand:
+                assert scratch is not None and scratch.shape[1] >= 2 * words
+            tile_vals = indices[row0 : row0 + n]
+            valid_vals = tile_vals[tile_vals >= 0]
+            if valid_vals.numel() > 0:
+                assert int((valid_vals >> 5).max()) < words
+            required_cap = min(n * topk, words * 32)
+            if pad:
+                required_cap = max(required_cap, topk)
+            assert union.shape[1] >= required_cap, (
+                f"IndexUnion tile {t} needs union width >= {required_cap}, got {union.shape[1]}"
+            )
 
 
 index_union = IndexUnion()
 
-__all__ = ["IndexUnion", "MtpUnionSmem", "index_union", "mtp_union_smem", "mtp_union_smem_op"]
+__all__ = [
+    "IndexUnion",
+    "MtpUnionSmem",
+    "SortRowsSmem",
+    "index_union",
+    "mtp_union_smem",
+    "mtp_union_smem_op",
+    "sort_rows_smem",
+    "sort_rows_smem_op",
+]

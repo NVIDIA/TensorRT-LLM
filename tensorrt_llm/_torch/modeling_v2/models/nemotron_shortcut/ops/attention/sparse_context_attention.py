@@ -9,7 +9,7 @@ import math
 import torch
 import triton
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ...kernels.attention.sparse_context_attention import (
     _BN,
@@ -22,6 +22,21 @@ from ...kernels.attention.sparse_context_attention import (
     rows_per_item,
     supports,
 )
+
+
+def _validate_kv_scales(kv_scale_quant_orig: torch.Tensor, device: torch.device) -> None:
+    """Validate that kv_scale_quant_orig is a packed 1-D FP32 vector on the target device."""
+    if (
+        kv_scale_quant_orig.ndim != 1
+        or kv_scale_quant_orig.shape[0] < 3
+        or kv_scale_quant_orig.stride(0) != 1
+        or kv_scale_quant_orig.dtype != torch.float32
+        or kv_scale_quant_orig.device != device
+    ):
+        raise ValueError(
+            "kv_scale_quant_orig must be a contiguous 1-D FP32 tensor with at least 3 entries "
+            "on the query device"
+        )
 
 
 def warm(heads: int, kv_heads: int, head_dim: int, device, **config) -> None:
@@ -91,6 +106,7 @@ class SparseContextAttention(OpWrapper):
         output: torch.Tensor,
         **config,
     ) -> torch.Tensor:
+        _validate_kv_scales(kv_scale_quant_orig, q.device)
         num_items = item_row0.numel()
         if num_items == 0:
             return output
@@ -99,7 +115,8 @@ class SparseContextAttention(OpWrapper):
         heads = num_heads // kv_heads
         rows = rows_per_item(heads)
         q_fp16 = q.to(torch.float16, memory_format=torch.contiguous_format).view(n, -1)
-        tiles_cap = triton.cdiv(union.shape[1], _BN)
+        # Allocate at least one key tile so empty unions (width 0) never produce 0-byte tables.
+        tiles_cap = max(1, triton.cdiv(union.shape[1], _BN))
         device = q.device
         k_rows = torch.empty(num_items, tiles_cap * _BN, dtype=torch.int32, device=device)
         v_rows = torch.empty_like(k_rows)
@@ -151,20 +168,20 @@ class SparseContextAttention(OpWrapper):
 
     def reference(
         self,
-        q,
-        kv,
-        kv_scale_quant_orig,
-        item_row0,
-        item_rows,
-        item_kv_base,
-        union,
-        union_count,
-        bits,
-        softmax_scale,
-        output,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        kv_scale_quant_orig: torch.Tensor,
+        item_row0: torch.Tensor,
+        item_rows: torch.Tensor,
+        item_kv_base: torch.Tensor,
+        union: torch.Tensor,
+        union_count: torch.Tensor,
+        bits: torch.Tensor,
+        softmax_scale: float,
+        output: torch.Tensor,
         **config,
     ) -> torch.Tensor:
-        """Compute fp32 sparse attention reference; ``output`` and ``config`` are ignored."""
+        """Compute FP32 sparse attention reference; ``output`` and ``config`` are ignored."""
         del output, config
         n, num_heads, head_dim = q.shape
         kv_heads = kv.shape[2]
@@ -172,60 +189,107 @@ class SparseContextAttention(OpWrapper):
         res = torch.zeros(n, num_heads, head_dim, dtype=torch.float32, device=q.device)
         k_scale = kv_scale_quant_orig[1].float()
         v_scale = kv_scale_quant_orig[2].float()
-        for i in range(item_row0.numel()):
-            first, count = int(item_row0[i]), int(union_count[i])
-            rows = torch.arange(first, first + int(item_rows[i]), device=q.device)
-            pos = union[i, :count].long()
-            keys = kv[0, int(item_kv_base[i]) + pos].float()
-            values = kv[1, int(item_kv_base[i]) + pos].float()
-            member = (bits[rows][:, pos >> 5] >> (pos & 31)) & 1
-            qr = q[rows].float().view(-1, kv_heads, heads, head_dim)
-            s = torch.einsum("rgxd,cgd->rgxc", qr, keys) * (softmax_scale * k_scale)
-            s = s.masked_fill(member[:, None, None, :] == 0, float("-inf"))
-            p = torch.softmax(s, dim=-1)
-            res[rows] = (torch.einsum("rgxc,cgd->rgxd", p, values) * v_scale).flatten(1, 2)
+        with true_fp32_matmul():
+            for i in range(item_row0.numel()):
+                first, count = int(item_row0[i]), int(union_count[i])
+                n_rows = int(item_rows[i])
+                if count <= 0 or n_rows <= 0:
+                    continue
+                rows = torch.arange(first, first + n_rows, device=q.device)
+                pos = union[i, :count].long()
+                keys = kv[0, int(item_kv_base[i]) + pos].float()
+                values = kv[1, int(item_kv_base[i]) + pos].float()
+                member = (bits[rows][:, pos >> 5] >> (pos & 31)) & 1
+                qr = q[rows].float().view(-1, kv_heads, heads, head_dim)
+                s = torch.einsum("rgxd,cgd->rgxc", qr, keys) * (softmax_scale * k_scale)
+                s = s.masked_fill(member[:, None, None, :] == 0, float("-inf"))
+                p = torch.nan_to_num(torch.softmax(s, dim=-1), nan=0.0)
+                res[rows] = (torch.einsum("rgxc,cgd->rgxd", p, values) * v_scale).flatten(1, 2)
         return res
 
     def is_valid(
         self,
-        q,
-        kv,
-        kv_scale_quant_orig,
-        item_row0,
-        item_rows,
-        item_kv_base,
-        union,
-        union_count,
-        bits,
-        softmax_scale,
-        output,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        kv_scale_quant_orig: torch.Tensor,
+        item_row0: torch.Tensor,
+        item_rows: torch.Tensor,
+        item_kv_base: torch.Tensor,
+        union: torch.Tensor,
+        union_count: torch.Tensor,
+        bits: torch.Tensor,
+        softmax_scale: float,
+        output: torch.Tensor,
         **config,
     ) -> None:
-        del kv_scale_quant_orig, softmax_scale, config
+        del softmax_scale, config
+        _validate_kv_scales(kv_scale_quant_orig, q.device)
+        assert q.ndim == 3 and q.dtype in (torch.float16, torch.bfloat16) and q.stride(2) == 1
         n, num_heads, head_dim = q.shape
         assert (
-            q.dtype in (torch.float16, torch.bfloat16)
+            kv.ndim == 4
+            and kv.shape[0] == 2
             and kv.dtype == torch.float16
-            and kv.dim() == 4
             and kv.is_contiguous()
+            and kv.data_ptr() % 16 == 0
+            and kv.device == q.device
+            and kv.shape[3] == head_dim
+            and kv.shape[2] > 0
             and num_heads % kv.shape[2] == 0
             and supports(num_heads // kv.shape[2], head_dim)
-            and kv.shape[3] == head_dim
+            and 2 * kv.shape[1] * kv.shape[2] < _PAD_ROW
+        ), "SparseContextAttention requires 16-byte aligned contiguous FP16 KV matching q geometry"
+        assert (
+            output.ndim == 3
             and output.dtype == torch.bfloat16
             and output.is_contiguous()
+            and output.data_ptr() % 16 == 0
             and tuple(output.shape) == (n, num_heads, head_dim)
-            and union.dtype == bits.dtype == union_count.dtype == torch.int32
+            and output.device == q.device
+        ), "SparseContextAttention requires 16-byte aligned contiguous BF16 output matching q"
+        for name, vec in (
+            ("item_row0", item_row0),
+            ("item_rows", item_rows),
+            ("item_kv_base", item_kv_base),
+            ("union_count", union_count),
+        ):
+            assert (
+                vec.ndim == 1
+                and vec.dtype == torch.int32
+                and vec.stride(0) == 1
+                and vec.device == q.device
+            ), f"SparseContextAttention {name} must be a contiguous 1-D int32 tensor"
+        num_items = item_row0.numel()
+        assert item_rows.numel() == num_items and item_kv_base.numel() == num_items
+        assert union_count.shape[0] >= num_items
+        assert (
+            union.ndim == 2
+            and union.dtype == torch.int32
             and union.stride(1) == 1
+            and union.device == q.device
+            and union.shape[0] >= num_items
+        )
+        assert (
+            bits.ndim == 2
+            and bits.dtype == torch.int32
             and bits.stride(1) == 1
-            and item_row0.is_contiguous()
-            and item_rows.is_contiguous()
-            and item_kv_base.is_contiguous()
-            and (
-                item_rows.numel() == 0
-                or int(item_rows.max()) <= rows_per_item(num_heads // kv.shape[2])
-            )
-            and 2 * kv.shape[1] * kv.shape[2] < _PAD_ROW
-        ), "SparseContextAttention received unsupported inputs"
+            and bits.device == q.device
+            and bits.shape[0] >= n
+        )
+        max_rows = rows_per_item(num_heads // kv.shape[2])
+        for i in range(num_items):
+            r0 = int(item_row0[i])
+            nrows = int(item_rows[i])
+            kv_base = int(item_kv_base[i])
+            cnt = int(union_count[i])
+            assert 0 <= nrows <= max_rows
+            assert 0 <= r0 and r0 + nrows <= n
+            assert 0 <= cnt <= union.shape[1]
+            if cnt > 0:
+                pos = union[i, :cnt]
+                assert bool((pos >= 0).all())
+                assert int((pos >> 5).max()) < bits.shape[1]
+                assert 0 <= kv_base + int(pos.min()) and kv_base + int(pos.max()) < kv.shape[1]
 
 
 sparse_context_attention = SparseContextAttention()

@@ -7,8 +7,12 @@ from __future__ import annotations
 import pytest
 import torch
 
+cutlass = pytest.importorskip("cutlass")
 cute_attention = pytest.importorskip(
     "tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.sparse_context_attention"
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.attention import (  # noqa: E402
+    sparse_context_attention as cute_kernel,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_union import (  # noqa: E402
     index_union,
@@ -25,6 +29,22 @@ pytestmark = pytest.mark.skipif(
 DEV = "cuda"
 TOPK = 192
 D = 128
+
+
+def _assert_rowwise_close(out: torch.Tensor, ref: torch.Tensor, rel_tol: float = 5e-3) -> None:
+    """Compare outputs per (row, head) so empty rows stay exact zero and errors cannot hide."""
+    out_f = out.float()
+    ref_f = ref.float()
+    assert not bool(out_f.isnan().any()), "output contains NaN"
+    assert not bool(ref_f.isnan().any()), "reference contains NaN"
+    ref_norm = ref_f.norm(dim=-1)
+    zero_rows = ref_norm == 0
+    if bool(zero_rows.any()):
+        assert float(out_f[zero_rows].abs().max()) == 0.0, "empty row produced non-zero output"
+    nonzero = ~zero_rows
+    if bool(nonzero.any()):
+        err = (out_f - ref_f).norm(dim=-1)[nonzero] / ref_norm[nonzero]
+        assert float(err.max()) < rel_tol, f"max rowwise relative L2 error {float(err.max()):.2e}"
 
 
 def _selection(lengths, gen):
@@ -76,8 +96,7 @@ def test_sparse_context_attention_certified_cells(cell, certifying):  # noqa: F8
     args = (q, kv, scales, row0, size, kv_base, union, count, bits, D**-0.5)
     cute_attention.sparse_context_attention(*args, out)
     ref = cute_attention.sparse_context_attention.reference(*args, out)
-    diff = (out.float() - ref).norm() / ref.norm()
-    assert diff < 5e-3, f"relative L2 error {float(diff):.2e}"
+    _assert_rowwise_close(out, ref)
     order = torch.arange(row0.numel() - 1, -1, -1, device=DEV)
     reordered = torch.empty_like(q)
     cute_attention.sparse_context_attention(
@@ -94,3 +113,131 @@ def test_sparse_context_attention_certified_cells(cell, certifying):  # noqa: F8
         reordered,
     )
     assert torch.equal(reordered, out)
+
+
+def test_constructor_rejects_unsupported_pipeline_depth() -> None:
+    """Verify SparseCtxFmhaSm100 rejects depth outside (1, 2) even when kv_stages is large."""
+    for bad_depth in (0, 3, 4):
+        with pytest.raises(ValueError, match=r"depth in \(1, 2\)"):
+            cute_attention.SparseCtxFmhaSm100(
+                16, D, cutlass.Float16, cutlass.BFloat16, kv_stages=16, depth=bad_depth
+            )
+
+
+def test_compiled_gates_use_pdl_before_cache_key(monkeypatch) -> None:
+    """Verify compiled() resolves default and explicit use_pdl via get_env_enable_pdl()."""
+    seen: list[dict[str, object]] = []
+
+    def fake_compile(heads: int, head_dim: int, options: tuple):
+        seen.append(dict(options))
+        return (heads, head_dim, options)
+
+    monkeypatch.setattr(cute_kernel, "_compile", fake_compile)
+    monkeypatch.setattr(cute_kernel, "get_env_enable_pdl", lambda: False)
+    cute_kernel.compiled(16, D)
+    cute_kernel.compiled(16, D, use_pdl=True)
+    monkeypatch.setattr(cute_kernel, "get_env_enable_pdl", lambda: True)
+    cute_kernel.compiled(16, D)
+    cute_kernel.compiled(16, D, use_pdl=False)
+    assert [opts["use_pdl"] for opts in seen] == [False, False, True, False]
+
+
+def test_empty_union_produces_zero_output() -> None:
+    """Verify union.shape == (1, 0) and union_count == [0] produce exact zero output."""
+    heads, kv_heads = 16, 1
+    q = torch.randn(4, heads * kv_heads, D, dtype=torch.bfloat16, device=DEV)
+    kv = torch.randn(2, 16, kv_heads, D, dtype=torch.float16, device=DEV)
+    scales = torch.tensor([1.0, 0.5, 0.25], dtype=torch.float32, device=DEV)
+    row0 = torch.tensor([0], dtype=torch.int32, device=DEV)
+    size = torch.tensor([4], dtype=torch.int32, device=DEV)
+    kv_base = torch.tensor([0], dtype=torch.int32, device=DEV)
+    union = torch.empty((1, 0), dtype=torch.int32, device=DEV)
+    count = torch.tensor([0], dtype=torch.int32, device=DEV)
+    bits = torch.zeros((4, 1), dtype=torch.int32, device=DEV)
+    out = torch.full_like(q, 7.0)
+
+    args = (q, kv, scales, row0, size, kv_base, union, count, bits, D**-0.5)
+    cute_attention.sparse_context_attention.is_valid(*args, out)
+    cute_attention.sparse_context_attention(*args, out)
+    ref = cute_attention.sparse_context_attention.reference(*args, out)
+    assert float(out.abs().max()) == 0.0
+    assert float(ref.abs().max()) == 0.0
+
+
+def test_empty_row_beside_nonempty_rows_and_unset_bits() -> None:
+    """Verify an empty row stays zero beside nonempty rows with distinct bitmasks and ragged lengths."""
+    heads, kv_heads = 16, 1
+    gen = torch.Generator(device=DEV).manual_seed(77)
+    q = torch.randn(4, heads * kv_heads, D, device=DEV, generator=gen).to(torch.bfloat16)
+    kv = (torch.randn(2, 160, kv_heads, D, device=DEV, generator=gen) * 0.5).half()
+    scales = torch.tensor([1.0, 0.5, 0.25], dtype=torch.float32, device=DEV)
+    row0 = torch.tensor([0], dtype=torch.int32, device=DEV)
+    size = torch.tensor([4], dtype=torch.int32, device=DEV)
+    kv_base = torch.tensor([0], dtype=torch.int32, device=DEV)
+    # Row 0 selects nothing; rows 1..3 select ragged disjoint subsets inside the shared union.
+    union = torch.tensor([[0, 7, 31, 32, 63, 129, 150]], dtype=torch.int32, device=DEV)
+    count = torch.tensor([7], dtype=torch.int32, device=DEV)
+    bits = torch.zeros((4, 5), dtype=torch.int32, device=DEV)
+    # Bit 31 is the sign bit of int32: -(1 << 31) | 1 sets both bit 0 and bit 31 safely.
+    bits[1, 0] = -(1 << 31) | (1 << 0)
+    bits[2, 1] = -(1 << 31) | (1 << 0)
+    bits[3, 0] = 1 << 7
+    bits[3, 4] = (1 << (129 - 128)) | (1 << (150 - 128))
+    out = torch.full_like(q, 3.0)
+
+    args = (q, kv, scales, row0, size, kv_base, union, count, bits, D**-0.5)
+    cute_attention.sparse_context_attention.is_valid(*args, out)
+    cute_attention.sparse_context_attention(*args, out)
+    ref = cute_attention.sparse_context_attention.reference(*args, out)
+    assert float(out[0].abs().max()) == 0.0
+    _assert_rowwise_close(out, ref)
+
+
+def test_rejects_bad_kv_scales_and_unaligned_or_strided_inputs() -> None:
+    """Verify host validation rejects strided scales, unaligned KV, and strided metadata."""
+    heads, kv_heads = 16, 1
+    q = torch.randn(4, heads * kv_heads, D, dtype=torch.bfloat16, device=DEV)
+    kv = torch.randn(2, 16, kv_heads, D, dtype=torch.float16, device=DEV)
+    scales = torch.tensor([1.0, 0.5, 0.25], dtype=torch.float32, device=DEV)
+    row0 = torch.tensor([0], dtype=torch.int32, device=DEV)
+    size = torch.tensor([4], dtype=torch.int32, device=DEV)
+    kv_base = torch.tensor([0], dtype=torch.int32, device=DEV)
+    union = torch.tensor([[0, 1]], dtype=torch.int32, device=DEV)
+    count = torch.tensor([2], dtype=torch.int32, device=DEV)
+    bits = torch.ones((4, 1), dtype=torch.int32, device=DEV)
+    out = torch.empty_like(q)
+
+    bad_scales = [
+        torch.tensor([1.0, 9.0, 1.0, 9.0, 2.0], dtype=torch.float32, device=DEV)[::2],
+        torch.tensor([1.0, 2.0], dtype=torch.float32, device=DEV),
+        torch.tensor([1.0, 1.0, 1.0], dtype=torch.bfloat16, device=DEV),
+        torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32, device="cpu"),
+    ]
+    for bad in bad_scales:
+        with pytest.raises(ValueError, match="kv_scale_quant_orig"):
+            cute_attention.sparse_context_attention(
+                q, kv, bad, row0, size, kv_base, union, count, bits, D**-0.5, out
+            )
+
+    # Shift a flat FP16 buffer by 1 element (2 bytes) to break 16-byte KV alignment.
+    raw = torch.empty(kv.numel() + 1, dtype=torch.float16, device=DEV)
+    unaligned_kv = raw[1:].view(kv.shape)
+    assert unaligned_kv.data_ptr() % 16 != 0
+    with pytest.raises(AssertionError):
+        cute_attention.sparse_context_attention.is_valid(
+            q, unaligned_kv, scales, row0, size, kv_base, union, count, bits, D**-0.5, out
+        )
+
+    # Strided union_count must fail is_valid.
+    strided_count = torch.tensor([2, 99], dtype=torch.int32, device=DEV)[::2]
+    with pytest.raises(AssertionError):
+        cute_attention.sparse_context_attention.is_valid(
+            q, kv, scales, row0, size, kv_base, union, strided_count, bits, D**-0.5, out
+        )
+
+    # Out-of-range addressed rows must fail is_valid.
+    bad_size = torch.tensor([5], dtype=torch.int32, device=DEV)
+    with pytest.raises(AssertionError):
+        cute_attention.sparse_context_attention.is_valid(
+            q, kv, scales, row0, bad_size, kv_base, union, count, bits, D**-0.5, out
+        )

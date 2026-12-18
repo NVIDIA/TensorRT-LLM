@@ -41,6 +41,8 @@ import triton.language as tl
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 #: Keys per K/V tile.
 _BN = 128
 #: A list entry that copies nothing: its stage row is zero.
@@ -121,8 +123,10 @@ class SparseCtxFmhaSm100:
         # register count together
         assert load_warps == 3
         self.load_warps = load_warps
-        # cp.async stages a load warp keeps in flight past the one it just issued (the ring must
-        # hold the three warps' 1 + depth stages each)
+        # Track at most two in-flight cp.async stages per load warp (`prev` and `prev2`).
+        if depth not in (1, 2):
+            raise ValueError(f"SparseCtxFmhaSm100 supports depth in (1, 2), got {depth}")
+        # Each of the three load warps keeps 1 + depth stages in the shared ring.
         assert 3 * (1 + depth) <= kv_stages
         self.depth = depth
         self.threads_per_cta = 32 * (9 + load_warps)
@@ -408,9 +412,12 @@ class SparseCtxFmhaSm100:
         out_scale = mScale[2]
         mask_tiles = mMask.shape[1] // (4 * self.rows)
 
+        # Warpgroup 2 (MMA warp 8 and load warps 9-11) must execute one shared reg dealloc.
+        if warp_idx // 4 == self.mma_warp_id // 4:
+            cute.arch.warpgroup_reg_dealloc(self.num_regs_other)
+
         # ── load warps ────────────────────────────────────────────────────────────────────────────
         if warp_idx >= self.load_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.num_regs_other)
             lane = cute.arch.lane_idx()
             lw = warp_idx - self.load_warp_id
             if lw == 0:
@@ -566,7 +573,6 @@ class SparseCtxFmhaSm100:
 
         # ── MMA warp ──────────────────────────────────────────────────────────────────────────────
         if warp_idx == self.mma_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.num_regs_other)
             is_leader_cta = cta_v == 0
             load_q_releaser = load_q_consumer.clone()
             pv_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -874,9 +880,8 @@ class SparseCtxFmhaSm100:
         keep1 = Float32(0.0)
         settled = False
         if cutlass.const_expr(self.rescale_threshold > 0.0 and self.lag_bound):
-            # The reference max lags while the tile's scores stay within the threshold of it: a
-            # bound over all the tile's keys (selected or not) settles that without masking; the
-            # masked pass below runs only when the bound does not (and on a row's first scores).
+            # Reuse the old row maximum when all unmasked scores stay within the rescale threshold.
+            # Fall back to the masked pass when that bound fails or on a row's first tile.
             lag = Uint32(cute.arch.vote_ballot_sync(not_first & (old_row_max != -Float32.inf)))
             if lag == Uint32(0xFFFFFFFF):
                 bound = old_row_max
@@ -1162,7 +1167,7 @@ DEFAULT_CONFIG = dict(
     kv_stages=10,
     load_warps=3,
     depth=2,
-    use_pdl=False,
+    use_pdl=True,
     rolled=0,
     chunked=True,
     lag_bound=True,
@@ -1216,8 +1221,10 @@ def _compile(heads: int, head_dim: int, options: tuple):
 
 
 def compiled(heads: int, head_dim: int, **config):
-    """The compiled kernel for this head geometry and options (compiles on first use)."""
-    return _compile(heads, head_dim, tuple(sorted({**DEFAULT_CONFIG, **config}.items())))
+    """Compile and cache the kernel for this head geometry and effective options."""
+    opts = {**DEFAULT_CONFIG, **config}
+    opts["use_pdl"] = bool(opts["use_pdl"] and get_env_enable_pdl())
+    return _compile(heads, head_dim, tuple(sorted(opts.items())))
 
 
 # Integer arguments and the int32 tables a pass slices at any item are not specialized.

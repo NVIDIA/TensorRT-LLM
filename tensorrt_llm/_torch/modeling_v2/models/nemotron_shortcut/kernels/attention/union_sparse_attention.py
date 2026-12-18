@@ -7,7 +7,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from ...ops.attention.qsa_paged_sparse_gqa_nvfp4 import _load_halves
+from ._nvfp4_kv import _load_halves
 
 MAX_SPLITS = 64
 TILE_QUERY_ROWS = 128
@@ -157,6 +157,7 @@ def _union_sparse_attention_kernel(
     vs_stride_page,
     vs_stride_head,
     block_table_stride,
+    row_len_stride,
     union_stride,
     bits_stride,
     output_stride_row,
@@ -187,7 +188,7 @@ def _union_sparse_attention_kernel(
     row_ok = (m < BQ * GROUP) & (local < nrows)
     rows = row0 + local
     heads = kv_head * GROUP + m % GROUP
-    lens = tl.load(row_len + rows, mask=row_ok, other=0)
+    lens = tl.load(row_len + rows * row_len_stride, mask=row_ok, other=0)
     score_scale = softmax_scale * _LOG2_E * tl.load(kv_scale_quant_orig + 1)
     v_global = tl.load(kv_scale_quant_orig + 2)
 
@@ -199,7 +200,7 @@ def _union_sparse_attention_kernel(
         kv_base = tl.load(tile_kv_base + t).to(tl.int64)
 
     if CAUSAL:
-        count = tl.load(row_len + row0 + nrows - 1)
+        count = tl.maximum(tl.max(lens, axis=0), 0)
     else:
         count = tl.load(union_count + t)
     chunks = tl.cdiv(count, BLOCK_N)
