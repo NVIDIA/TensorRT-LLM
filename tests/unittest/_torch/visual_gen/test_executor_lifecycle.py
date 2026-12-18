@@ -161,9 +161,11 @@ def _rendezvous_worker(**worker_kwargs) -> None:
         ref_slot_specs={},
         cleanup=MagicMock(),
     )
+    # The engine log line reads settings this stand-in does not have; it is tested on its own.
     with (
         patch.object(executor_module.torch.cuda, "is_available", return_value=False),
         patch.object(executor_module, "PipelineLoader") as loader,
+        patch.object(executor_module.DiffusionExecutor, "_log_engine"),
     ):
         loader.return_value.load.return_value = pipeline
         run_diffusion_worker(**worker_kwargs)

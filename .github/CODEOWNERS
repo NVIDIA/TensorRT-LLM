@@ -537,9 +537,11 @@
 # Shared attention and MoE catalogs and tests are co-owned with their domain teams.
 /tensorrt_llm/_torch/modeling_v2/catalog/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/modeling_v2/catalog/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tensorrt_llm/_torch/modeling_v2/weight_layout/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/modeling_v2/weight_layout/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 /tests/unittest/_torch/modeling_v2/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modeling_v2/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tests/unittest/_torch/modeling_v2/weight_layout/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modeling_v2/weight_layout/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 
 # Model families / targets
@@ -570,6 +572,8 @@
 /tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
 
 # Nemotron shortcut
 /tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut @BoyueZ

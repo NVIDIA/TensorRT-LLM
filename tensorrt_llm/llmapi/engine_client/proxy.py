@@ -2521,11 +2521,12 @@ class GenerationExecutorProxy(GenerationExecutor):
             already closed or ``deadline`` expired.
         """
         stop = should_stop if should_stop is not None else self._request_send_stopped
+        wire_mode = self._serve_engine_wire_mode
         if self._request_sender is not None:
             if stop():
                 raise RequestSendCancelled(
                     "Proxy request send interrupted before queueing.")
-            if self._serve_engine_wire_mode != "off":
+            if wire_mode != "off":
                 original_request = None
                 if (self._frontend_postproc_pool is not None
                         and isinstance(request, GenerationRequest)
@@ -2537,7 +2538,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if proxy_send_request(
                         self.request_queue,
                         request,
-                        mode=self._serve_engine_wire_mode,
+                        mode=wire_mode,
                         frontend_id=getattr(self, "_frontend_id", 0),
                         request_sender=self._request_sender,
                         session_key=getattr(self, "_wire_session_key", None),
@@ -2548,7 +2549,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 # In strict mode a False return only occurs when a closed
                 # _RequestSender dropped the frame during shutdown; never fall back
                 # to pickle.
-                if self._serve_engine_wire_mode == "strict":
+                if wire_mode == "strict":
                     return False
                 if getattr(self._request_sender, "_closed", False):
                     return False
@@ -2576,7 +2577,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                None)
             if callable(transfer):
                 transfer()
-            if self._serve_engine_wire_mode != "off":
+            if wire_mode != "off":
                 original_request = None
                 if (self._frontend_postproc_pool is not None
                         and isinstance(request, GenerationRequest)
@@ -2588,7 +2589,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if proxy_send_request(
                         self.request_queue,
                         request,
-                        mode=self._serve_engine_wire_mode,
+                        mode=wire_mode,
                         frontend_id=getattr(self, "_frontend_id", 0),
                         request_sender=None,
                         session_key=getattr(self, "_wire_session_key", None),
@@ -2596,7 +2597,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                         original_request=original_request,
                         should_stop=stop):
                     return True
-                if self._serve_engine_wire_mode == "strict":
+                if wire_mode == "strict":
                     return False
             if hasattr(self.request_queue, "put_interruptible"):
                 self.request_queue.put_interruptible(request, stop)
