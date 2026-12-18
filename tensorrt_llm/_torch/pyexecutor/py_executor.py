@@ -14921,7 +14921,7 @@ class PyExecutor:
 
     def _handle_nonfinite_logits(self,
                                  sample_state: Optional[SampleState]) -> None:
-        """Fail the requests whose logits held NaN or +inf in a completed batch.
+        """Fail the requests a completed batch flagged non-finite (``SampleState.nonfinite_requests``).
 
         Call it where the batch's guided decoding failures are handled: after
         _update_requests and, with the overlap scheduler, after the next batch
@@ -14940,7 +14940,8 @@ class PyExecutor:
         if not failed:
             return
         logger.warning(
-            f"Failing request(s) {sorted(failing)}: non-finite logits")
+            f"Failing request(s) {sorted(failing)}: non-finite logits or hidden states"
+        )
         self._handle_errors(NONFINITE_LOGITS_ERROR,
                             requests=failed,
                             charge_budget=False)

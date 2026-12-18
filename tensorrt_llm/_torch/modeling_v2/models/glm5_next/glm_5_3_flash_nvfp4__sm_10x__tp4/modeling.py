@@ -79,6 +79,8 @@ from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    _flag_nonfinite_rows,
+    _publish_nonfinite_request_flags,
     get_force_num_accepted_tokens_float,
 )
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, prefer_pinned
@@ -430,6 +432,8 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         hfin, tokens, drafts, accepted = step.outputs()
         self.out_tokens = _view(tokens, i32, [smax])
         if self.mtp_enabled:
+            # every token's final norm; the draft passes read it and leave it intact
+            self.final_rows = _view(hfin, torch.bfloat16, [T, H])
             self.out_drafts = _view(drafts, i32, [MAX_BATCH + 1, MTP_DRAFTS])
             self.out_accepted = _view(accepted, i32, [MAX_BATCH + 1])
             # what the forward hands the runtime (spec_accept): each sequence's head tokens, their
@@ -766,9 +770,10 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         greedy / temperature head; -1: `sample(head rows) -> tokens` (the runtime's sampler over
         gathered logits) between the decoder layers and the draft passes. Returns, per sequence,
         what the runtime's speculative sampler reads: the head's tokens [B, 4], how many of them
-        to keep (accepted drafts + 1) [B], the next step's input tokens [B, 4] and the drafts
-        [B, 3]."""
-        s, S, row0 = self._select_target(md).spec_in(md, input_ids, position_ids, spec_metadata)
+        to keep (accepted drafts + 1) [B], the next step's input tokens [B, 4], the drafts
+        [B, 3], and the verified rows' final norm [S, H]."""
+        target = self._select_target(md)
+        s, S, row0 = target.spec_in(md, input_ids, position_ids, spec_metadata)
         B = s.B
         s.S, s.Bs, s.head, s.force_accept = S, B, head, force
         if head == 1:
@@ -801,7 +806,15 @@ class Glm5NextTp4ModelingV2(DecoderModel):
             _ptr(pools.dummy), _ptr(pools.prev_accepted), pools.prev_stride, B, B - s.nd,
             MTP_DRAFTS,
         )  # fmt: skip
-        return self.spec_new[:B], self.spec_lens[:B], self.spec_next[:B], self.out_drafts[:B]
+        # (the verified rows from final_rows, not head_buf(): the draft passes reuse head_buf())
+        if isinstance(target, DecodeTarget):
+            verified = self.final_rows[:S]
+        else:
+            verified = self.final_rows[spec_metadata.gather_ids[:S].long()]
+        return (
+            self.spec_new[:B], self.spec_lens[:B], self.spec_next[:B], self.out_drafts[:B],
+            verified,
+        )  # fmt: skip
 
 
 class PrefillTarget:
@@ -1199,11 +1212,11 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
         # KDA replay record) and _prepare_next_new_tokens are part of spec_accept. The step never
         # saves the attention metadata's spec-dec state (prepare_for_spec_dec), so a failed step
         # leaves nothing to restore.)
-        new_tokens, new_tokens_lens, next_new_tokens, drafts = self.model.spec_step(
+        new_tokens, new_tokens_lens, next_new_tokens, drafts, verified = self.model.spec_step(
             attn_metadata, input_ids, position_ids, spec_metadata, head, force, sample
         )
         attn_metadata.use_spec_decoding = True
-        return {
+        outputs = {
             # (no logits: the head samples on the vocabulary shards; the runtime reads them only
             # for requests that return logits)
             "logits": torch.empty(max(int(input_ids.numel()), 1), 0, device=new_tokens.device),
@@ -1212,6 +1225,11 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
             "next_draft_tokens": drafts,
             "next_new_tokens": next_new_tokens,
         }
+        # The step program runs in place of a speculative worker, so its verified rows get the worker's
+        # non-finite row check: one row per context request, then 4 per generation request.
+        flags = _flag_nonfinite_rows(verified, self.model.mapping)
+        _publish_nonfinite_request_flags(outputs, flags, spec_metadata, attn_metadata.num_contexts)
+        return outputs
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.load(self.model, weights)

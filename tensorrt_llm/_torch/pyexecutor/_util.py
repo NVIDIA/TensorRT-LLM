@@ -6727,6 +6727,7 @@ def instantiate_sampler(
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
+        sampler.fail_nonfinite_logits = llm_args.load_format != LoadFormat.DUMMY
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
             # Answered once, here: a closure over the engine would keep the model's weights reachable from
