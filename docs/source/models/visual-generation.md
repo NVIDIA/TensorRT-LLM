@@ -481,7 +481,7 @@ cache_config:
 
 For Cosmos3, SeaCache supports base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached.
 
-MiniMax-H3 supports SeaCache for text-to-video with audio on one GPU. It requires resident weights and fixed Linear precision. VC-Attention V grouping (`repair_budget: 0`) is incompatible with caching. Requests with keyframes, references, or sparse attention bypass the cache. The cache can affect both video and audio quality.
+MiniMax-H3 supports SeaCache for text-to-video with audio on one GPU. It requires resident weights and fixed Linear precision. VC-Attention V grouping (`repair_budget: 0`) is incompatible with caching. Requests with keyframes, references, or sparse attention bypass the cache. The shared defaults can skip too many steps for MiniMax-H3 and affect both video and audio quality. A lower threshold and a limit of one consecutive cached step reduce this risk.
 
 ### Sparse Attention
 

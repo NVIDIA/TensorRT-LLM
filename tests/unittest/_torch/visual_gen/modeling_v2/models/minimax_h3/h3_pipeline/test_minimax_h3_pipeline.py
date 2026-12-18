@@ -421,7 +421,7 @@ def test_h3_seacache_request_scope(monkeypatch: pytest.MonkeyPatch, request_mode
     else:
         pipeline.forward(**request)
 
-    expected = (1.0 - pipeline.scheduler.timesteps).tolist() if active else []
+    expected = torch.rsub(pipeline.scheduler.timesteps, 1.0).tolist() if active else []
     assert observed_sigmas == (expected[:1] if request_mode == "error" else expected)
     assert released == ([True] if active else [])
 

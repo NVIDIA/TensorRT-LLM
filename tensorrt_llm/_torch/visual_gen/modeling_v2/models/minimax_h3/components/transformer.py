@@ -1239,7 +1239,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         ``conditioning_timesteps`` is the unique H3 time table for AdaLN;
         ``timestep`` is descending noise in [0, 1] for attention/graph scheduling.
         ``stack_cache`` takes the local padded ``[batch, sequence, hidden]`` rows
-        and the callable for the full block stack and final normalization. It
+        and the callable for the block stack before final normalization. It
         returns rows of the same shape and dtype. The stack callable preserves
         its input so SeaCache can compute the residual against it.
         """
@@ -1420,7 +1420,11 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         if self._takes_token_tags:
             attention_inputs["token_tags"] = padded_token_tags
 
+        computed_output: torch.Tensor | None = None
+        norm_out_mod = precomputed_adaln.norm_out_mod if precomputed_adaln is not None else None
+
         def run_stack(stack_rows: torch.Tensor) -> torch.Tensor:
+            nonlocal computed_output
             can_defer = (
                 stack_rows.dtype == torch.bfloat16
                 and stack_rows.is_cuda
@@ -1462,9 +1466,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                         **block_kwargs,
                     )
 
-            norm_out_mod = precomputed_adaln.norm_out_mod if precomputed_adaln is not None else None
             if pending_ff is not None:
-                stack_rows = self.norm_out(
+                output = self.norm_out(
                     stack_rows,
                     temb,
                     timestep_indices_for_norm,
@@ -1472,11 +1475,20 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     prev_residual_add=(pending_ff, pending_gate, adaln_indices),
                 )
             else:
-                stack_rows = self.norm_out(
+                output = self.norm_out(
                     stack_rows,
                     temb,
                     timestep_indices_for_norm,
                     precomputed_mod=norm_out_mod,
+                )
+            if stack_cache is None:
+                return output
+            # Keep the fused result on computed steps. Cache the rows before normalization.
+            computed_output = output
+            if pending_ff is not None:
+                assert pending_gate is not None
+                return torch.addcmul(
+                    stack_rows, pending_gate.index_select(0, adaln_indices), pending_ff
                 )
             return stack_rows
 
@@ -1487,8 +1499,17 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             del packed_hidden_states
             packed_hidden_states = run_stack(stack_input.pop())
         else:
-            # Include norm_out, which can apply the final deferred FFN residual.
             packed_hidden_states = stack_cache(packed_hidden_states, run_stack)
+            if computed_output is not None:
+                packed_hidden_states = computed_output
+                del computed_output
+            else:
+                packed_hidden_states = self.norm_out(
+                    packed_hidden_states,
+                    temb,
+                    timestep_indices_for_norm,
+                    precomputed_mod=norm_out_mod,
+                )
         unembed_local = rank_local and can_unembed_local_rows(self)
         if not unembed_local:
             packed_hidden_states = self.sharder.gather(

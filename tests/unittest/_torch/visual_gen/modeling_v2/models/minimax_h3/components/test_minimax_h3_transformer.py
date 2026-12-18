@@ -1036,7 +1036,7 @@ def test_forward_builds_timestep_modality_adaln_indices() -> None:
 
 
 @requires_cuda
-def test_stack_cache_reuses_normalized_state_for_video_and_audio() -> None:
+def test_stack_cache_normalizes_reused_rows_for_video_and_audio() -> None:
     model = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2)).to("cuda")
     _initialize_weights(model)
     inputs = _model_inputs("cuda")
@@ -1088,11 +1088,17 @@ def test_stack_cache_reuses_normalized_state_for_video_and_audio() -> None:
     def unexpected_block_call(*args: object) -> None:
         pytest.fail("A cached step executed a transformer block")
 
-    hook = model.transformer_blocks[0].register_forward_pre_hook(unexpected_block_call)
-    try:
+    norm_inputs: list[torch.Tensor] = []
+
+    def record_norm_input(_norm: nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+        norm_inputs.append(args[0])
+
+    with (
+        model.transformer_blocks[0].register_forward_pre_hook(unexpected_block_call),
+        model.norm_out.register_forward_pre_hook(record_norm_input),
+    ):
         reused = model(**inputs, stack_cache=reuse_stack)
-    finally:
-        hook.remove()
+    assert len(norm_inputs) == 1 and norm_inputs[0] is cached_state
 
     for actual in (computed, reused):
         torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=0)
