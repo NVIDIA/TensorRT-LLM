@@ -77,20 +77,27 @@ def test_weight_pageout_protects_private_mappings(
     monkeypatch.setattr(mmap_utils, "madvise_range", calls.advise)
     device = torch.device("cuda")
     monkeypatch.setattr("tensorrt_llm._utils.is_device_integrated", lambda: True)
-    pageout_copied_weights(device, [private, shared.clone()])
-    assert not calls.mock_calls
-    pageout_copied_weights(device, [shared[1:-1], private])
+    monkeypatch.delenv("TLLM_PAGEOUT_HOST_WEIGHTS", raising=False)
+    pageout_copied_weights(device, [shared.clone()])
+    calls.advise.assert_called_once_with(ANY, ANY, "pageout")
+
+    calls.reset_mock()
+    monkeypatch.setenv("TLLM_PAGEOUT_HOST_WEIGHTS", "1")
+    pageout_copied_weights(device, [private, shared[1:-1]])
     assert calls.mock_calls == [
         call.current_stream(device),
         call.current_stream().synchronize(),
+        call.advise(private.data_ptr(), size, "pageout"),
         call.advise(shared.data_ptr() + mmap.PAGESIZE, mmap.PAGESIZE, "dontneed"),
     ]
 
     calls.reset_mock()
     monkeypatch.setattr("tensorrt_llm._utils.is_device_integrated", lambda: False)
-    monkeypatch.setenv("TLLM_PAGEOUT_HOST_WEIGHTS", "1")
-    pageout_copied_weights(device, [private])
-    calls.advise.assert_called_once_with(private.data_ptr(), size, "pageout")
+    pageout_copied_weights(device, [private, shared])
+    assert calls.advise.call_args_list == [
+        call(private.data_ptr(), size, "pageout"),
+        call(shared.data_ptr(), size, "pageout"),
+    ]
 
 
 def test_populate_file_pages_reports_exact_bounded_progress(tmp_path):

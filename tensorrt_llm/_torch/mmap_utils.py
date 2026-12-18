@@ -285,7 +285,8 @@ def pageout_copied_weights(device: "torch.device", weights: Iterable["torch.Tens
 
     Queue all copies on the current stream before calling this function.
     Discrete GPUs reuse cached pages by default. Set ``TLLM_PAGEOUT_HOST_WEIGHTS=1``
-    to reduce host memory pressure. Integrated GPUs request release only for shared file mappings.
+    to reduce host memory pressure. Integrated GPUs use ``MADV_DONTNEED`` for shared
+    file mappings and ``MADV_PAGEOUT`` for other weights.
     """
     if device.type != "cuda":
         return
@@ -294,11 +295,9 @@ def pageout_copied_weights(device: "torch.device", weights: Iterable["torch.Tens
 
     from tensorrt_llm._utils import is_device_integrated
 
-    if is_device_integrated():
-        mode = "dontneed"
-    elif os.environ.get("TLLM_PAGEOUT_HOST_WEIGHTS") in ("True", "true", "1", "yes", "y"):
-        mode = "pageout"
-    else:
+    integrated = is_device_integrated()
+    opt_in = os.environ.get("TLLM_PAGEOUT_HOST_WEIGHTS") in ("True", "true", "1", "yes", "y")
+    if not integrated and not opt_in:
         return
 
     projections = {}
@@ -306,10 +305,6 @@ def pageout_copied_weights(device: "torch.device", weights: Iterable["torch.Tens
         if not isinstance(weight, torch.Tensor) or weight.device.type != "cpu":
             continue
         if not weight.is_contiguous():
-            continue
-        # PyTorch exposes a filename only for shared file mappings. DONTNEED
-        # can destroy anonymous data and private changes to a mapped file.
-        if mode == "dontneed" and not weight.untyped_storage().filename:
             continue
         projections[weight.data_ptr(), weight.nbytes] = weight
 
@@ -319,6 +314,9 @@ def pageout_copied_weights(device: "torch.device", weights: Iterable["torch.Tens
     # A projection can alias another projection or a scale in the same layer.
     torch.cuda.current_stream(device).synchronize()
     for weight in projections.values():
+        # PyTorch exposes a filename only for shared file mappings. DONTNEED
+        # can destroy anonymous data and private changes to a mapped file.
+        mode = "dontneed" if integrated and weight.untyped_storage().filename else "pageout"
         try:
             advise_tensor_pageout(weight, mode=mode)
         except OSError:
