@@ -31,7 +31,12 @@ class DepDSparkWorker(DSparkWorker):
 
     def _forward_impl(self, *args, **kwargs):
         markov_vp.join_deferred_q()
-        return super()._forward_impl(*args, **kwargs)
+        try:
+            return super()._forward_impl(*args, **kwargs)
+        except BaseException:
+            # A step that raised between the drafter head and its draw leaves the head's hand-off behind.
+            lmhead_tp.discard_handoffs()
+            raise
 
     def _try_fused_draft_head_and_refine(
         self, draft_model, hidden, attn_metadata, inputs, spec_metadata, num_gens, k
@@ -51,14 +56,6 @@ class DepDSparkWorker(DSparkWorker):
         with arm(k):
             logits = draft_model.logits_processor(hidden, draft_model.lm_head, attn_metadata, True)
         return logits.reshape(num_gens, k, -1)
-
-    def forward(self, *args, **kwargs):
-        try:
-            return super().forward(*args, **kwargs)
-        except BaseException:
-            # A step that raised between the drafter head and its draw leaves the head's hand-off behind.
-            lmhead_tp.discard_handoffs()
-            raise
 
 
 def declines(worker, draft_model) -> str:

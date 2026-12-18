@@ -135,21 +135,22 @@ class _StepFailed(Exception):
 
 @pytest.mark.parametrize("fails", [True, False], ids=["failed-step", "successful-step"])
 def test_dspark_worker_drops_the_head_handoff_of_a_failed_step(monkeypatch, fails):
-    def base_forward(self, *args, **kwargs):
+    def base_forward_impl(self, *args, **kwargs):
         if fails:
             raise _StepFailed
         return "step"
 
-    monkeypatch.setattr(worker.DSparkWorker, "forward", base_forward)
+    monkeypatch.setattr(worker.DSparkWorker, "_forward_impl", base_forward_impl)
+    monkeypatch.setattr(worker.markov_vp, "join_deferred_q", lambda: None)
     handoff_key = object()
     monkeypatch.setitem(lmhead_tp._SHARDS, handoff_key, ("state", 8, 7))
     dep_worker = worker.DepDSparkWorker.__new__(worker.DepDSparkWorker)
     if fails:
         with pytest.raises(_StepFailed):
-            dep_worker.forward()
+            dep_worker._forward_impl()
         assert handoff_key not in lmhead_tp._SHARDS
     else:
-        assert dep_worker.forward() == "step"
+        assert dep_worker._forward_impl() == "step"
         # A step that succeeds leaves the hand-off for its draw.
         assert handoff_key in lmhead_tp._SHARDS
 
@@ -237,3 +238,8 @@ def test_markov_setup_publishes_nothing_after_a_failed_preparation(monkeypatch, 
         assert "local preparation failed" in agreed[1]
     else:
         assert agreed[1] == ""
+
+
+def test_dspark_worker_keeps_the_base_forward():
+    """`SpecWorkerBase.forward` owns the attention-metadata cleanup, so the worker overrides `_forward_impl` only."""
+    assert "forward" not in vars(worker.DepDSparkWorker)
