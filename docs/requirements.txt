@@ -1,4 +1,4 @@
-sphinx>=7.0
+sphinx>=7.0,<9
 sphinx-argparse
 sphinx-click
 nvidia-sphinx-theme
