@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import zlib
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -26,10 +26,9 @@ from tensorrt_llm.tools.e2e_breakdown.spec import (
     ATTN,
     ENTRY,
     EXIT,
-    FORWARD_END,
     MHC,
-    MLP,
     MOE,
+    OTHER,
     BreakdownSpec,
     Mark,
 )
@@ -46,28 +45,26 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
     suffix ``_tap``. A tap layer follows a ``target_layer_ids`` layer of the DFlash2 drafter. It gives the hidden
     state of that layer to the drafter, and this unfuses its first attention-residual mix.
 
-    The segments of a layer, one for each module:
+    The segments of a MoE layer, one for each module:
 
     * MHC: the attention-residual mix, its norm and the block snapshot. The mix kernel also adds the routed and
       shared outputs that the MoE of the previous layer left pending.
     * ATTN: KDA, with the exchange of its projections between the ranks, or MLA with DSA.
-    * MHC: the mix before the MLP.
-    * MOE (the router, the shared experts, and the routed experts with their dispatch and combine) or MLP.
+    * MHC: the mix before the MoE.
+    * MOE: the router, the shared experts, and the routed experts with their dispatch and combine.
 
-    The segments of the model:
+    The tool times each dense layer (layer 0) whole, because its modules take too little time.
 
-    * ``embed``: the token embedding.
-    * ``final_norm``: the pending output of the last layer, the tap of the drafter, and the final mix and norm.
-    * ``lm_head``: the LM head. The drafter also computes its logits with ``llm.logits_processor``, so with the
-      DFlash2 worker, ``lm_head`` ends at ``target_logits``.
-    * With the DFlash2 worker, three more segments:
+    With the DFlash2 worker, the model has two segments:
 
-      * ``accept``: the target tokens and the verification.
-      * ``draft_inputs``: the accepted state and the inputs of the drafter.
-      * ``drafter``: the drafter forward and the draft tokens. It is empty if the drafter only stores the context
-        of the prompt.
+    * ``accept``: the target tokens and the verification.
+    * ``drafter``: the drafter forward and the draft tokens. It is empty if the drafter only stores the context of
+      the prompt.
 
-    The remaining part of the forward is :data:`FORWARD_END`.
+    The other work of the model is in :data:`OTHER`: the embedding, the final norm, the LM head, the inputs of the
+    drafter, and the work after the drafter. Each of these takes a small part of the forward. The call of the layer
+    loop ends the embedding, so the embedding is not a part of layer 0. The drafter also computes its logits with
+    ``llm.logits_processor``, so ``accept`` starts at the return of ``target_logits``.
     """
     llm = model.llm
     layers = llm.model.layers
@@ -85,40 +82,34 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
         + ("_tap" if layer.layer_idx in taps else "")
         for layer in layers
     }
-    text_layers = "model.llm.model._forward_layers"
     layer_marks = [
         Mark("layer.linear_attn", ENTRY, ATTN),
         Mark("layer.self_attn", ENTRY, ATTN),
         Mark("layer.linear_attn", EXIT, MHC),
         Mark("layer.self_attn", EXIT, MHC),
         Mark("layer.block_sparse_moe", ENTRY, MOE),
-        Mark("layer.mlp.low_m_forward", ENTRY, MLP),
     ]
-    model_marks = [
-        Mark(text_layers, ENTRY, "final_norm"),
-        Mark(text_layers, EXIT, "lm_head"),
-    ]
-    model_segments = ["embed", "final_norm", "lm_head"]
+    model_marks = [Mark("model.llm.model._forward_layers", ENTRY, OTHER)]
+    model_segments: List[str] = []
     worker = "model.llm.spec_worker"
-    if llm.spec_worker is None:
-        model_marks.append(Mark("model.llm.logits_processor.forward", EXIT, FORWARD_END))
-    else:
+    if llm.spec_worker is not None:
         model_marks += [
             Mark(f"{worker}.target_logits", EXIT, "accept"),
-            Mark(f"{worker}.sample_and_accept_draft_tokens", EXIT, "draft_inputs"),
+            Mark(f"{worker}.sample_and_accept_draft_tokens", EXIT, OTHER),
             Mark(f"{worker}.prepare_1st_drafter_inputs", EXIT, "drafter"),
             # A drafter that only stores the context of the prompt prepares no inputs.
             Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, "drafter"),
-            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, FORWARD_END),
+            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, OTHER),
         ]
-        model_segments += ["accept", "draft_inputs", "drafter"]
+        model_segments = ["accept", "drafter"]
     return BreakdownSpec(
         layers=list(layers),
         layer_kinds=kinds,
         layer_marks=layer_marks,
         model_marks=model_marks,
         model_segments=model_segments,
-        layer_segments=((ATTN,), (MOE, MLP)),
+        layer_segments=((ATTN,), (MOE,)),
+        whole_kinds=sorted({kinds[layer.layer_idx] for layer in layers if not layer.is_moe}),
     )
 
 

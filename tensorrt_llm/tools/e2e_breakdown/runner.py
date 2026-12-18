@@ -748,7 +748,11 @@ class BreakdownRunner:
         else:
             logger.info(f"E2E breakdown: breakdown module {module.__file__}")
         # The decoder layers whose modules the probed forwards probe; the others are timed whole.
-        self.module_layers = module_layers(self.layer_kinds(), module_layers_per_kind)
+        self.module_layers = module_layers(
+            self.layer_kinds(),
+            module_layers_per_kind,
+            () if self.spec is None else self.spec.whole_kinds,
+        )
         logger.info(
             f"E2E breakdown: {len(self._cache_regions)} cache pools, "
             f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill, "

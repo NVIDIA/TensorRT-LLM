@@ -22,10 +22,15 @@ the segment ``model_start`` runs first. Each model mark ends the running segment
 names. The return of the forward ends the running segment. If the last mark started :data:`FORWARD_END`, that
 segment is the last. Else the forward ends with an empty :data:`FORWARD_END`.
 
+A spec marks only the modules whose time is a large part of the forward. A small change of a small module gives a
+large change of its percentage, so a metric of that module does not show the performance of the model. The work
+outside the decoder layers that no mark names is in :data:`OTHER`.
+
 Each decoder layer is a sequence of segments from its call to its return. The segment ``layer_start`` runs first and
 starts where the previous segment ended. Each layer mark ends the running segment and starts the segment that it
 names. The return of the layer ends the last segment. Then the model segment that ran before the layer continues.
-The tool probes the modules of some layers only. Each other layer is one segment, :data:`LAYER`.
+The tool probes the modules of some layers only. Each other layer is one segment, :data:`LAYER`. The tool does not
+probe the modules of a layer kind in ``whole_kinds``.
 
 A segment holds the work that the main stream of the forward ran and waited for between the two points. Thus a mark
 is a call on the main stream, at a point where the work on the auxiliary streams has joined the main stream.
@@ -50,8 +55,12 @@ import torch
 FORWARD_START = "start"
 #: The point where a forward ends, its return. It is also the name of the segment that it ends.
 FORWARD_END = "end"
-#: The model segment that a forward starts with, unless its spec names a different segment.
-EMBED = "embed"
+#: The model work that no mark gives a segment of its own, for example the embedding and the LM head. A forward
+#: starts with this segment, unless its spec names a different ``model_start``. A model mark that starts OTHER ends
+#: the running segment, also when that segment is OTHER. Thus such a mark can end small work before a decoder layer.
+#: Else that work is a part of the first segment of the layer. The report adds all of OTHER and the
+#: :data:`FORWARD_END` segment together, and gives them no summary metric.
+OTHER = "other"
 
 #: The names of the segments of a decoder layer. ATTN is the attention mixer: softmax, sparse or linear attention,
 #: with its projections.
@@ -95,8 +104,8 @@ class Mark:
     """A call where a segment of the forward starts.
 
     Where the forward calls ``call`` (``at`` :data:`ENTRY`) or returns from it (:data:`EXIT`), the running segment
-    ends and ``opens`` starts. If ``opens`` runs already, the mark does nothing. ``call`` is a dotted path from a
-    root:
+    ends and ``opens`` starts. If ``opens`` runs already, the mark does nothing, but a mark that starts :data:`OTHER`
+    always ends the running segment. Only a model mark can start OTHER. ``call`` is a dotted path from a root:
 
     * ``layer.``: an attribute of a decoder layer;
     * ``model.``: an attribute of the ModelCore;
@@ -134,9 +143,10 @@ class BreakdownSpec:
     a part of the outer call.
 
     ``layer_kinds`` maps the index of each layer to its kind. The layers of one kind have one structure. The tool
-    reports them together and probes the modules of a few layers of each kind. ``layer_marks`` and ``model_marks``
-    are the marks inside and outside the layers. ``layer_start`` and ``model_start`` are the segments that run first
-    in a probed layer and in the forward.
+    reports them together and probes the modules of a few layers of each kind. It times each layer of a kind in
+    ``whole_kinds`` as one segment, because the modules of these layers take too little time. ``layer_marks`` and
+    ``model_marks`` are the marks inside and outside the layers. ``layer_start`` and ``model_start`` are the segments
+    that run first in a probed layer and in the forward.
 
     The tool checks each probed forward against two declarations. ``model_segments`` are the model segments that the
     forward must run exactly one time each, in this sequence. Other segments can run between them. ``layer_segments``
@@ -148,10 +158,11 @@ class BreakdownSpec:
     layer_marks: Sequence[Mark] = ()
     model_marks: Sequence[Mark] = ()
     layer_start: str = MHC
-    model_start: str = EMBED
+    model_start: str = OTHER
     model_segments: Sequence[str] = ()
     layer_segments: Sequence[Tuple[str, ...]] = ()
     layer_forwards: Sequence[str] = ("forward",)
+    whole_kinds: Sequence[str] = ()
 
 
 def breakdown_module(model: torch.nn.Module, breakdown_dir: Optional[str]) -> Optional[ModuleType]:

@@ -11,12 +11,14 @@ reads it: on its instance, its class or its Python module. When the recording en
 A bracket recording does not change the layers, so its forwards run the code of a served engine.
 
 The points follow the segments of the spec. Outside the decoder layers, ``model_start`` runs first. A model mark ends
-the running segment and starts the segment that it names. The call of a decoder layer starts its first segment
-without a point: ``layer_start``, or :data:`~tensorrt_llm.tools.e2e_breakdown.spec.LAYER` in a layer whose
-modules are not probed. That segment starts where the previous segment ended. In the layer, a layer mark ends the
-running segment and starts the segment that it names. The return of the layer ends its last segment. Then the model
-segment that ran before the layer runs again. The return of the forward ends the running segment, then
-:data:`FORWARD_END`. :data:`FORWARD_END` is empty unless a mark started it.
+the running segment and starts the segment that it names. A model mark that starts
+:data:`~tensorrt_llm.tools.e2e_breakdown.spec.OTHER` ends the running segment also when that segment is OTHER. The
+call of a decoder layer starts its first segment without a point: ``layer_start``, or
+:data:`~tensorrt_llm.tools.e2e_breakdown.spec.LAYER` in a layer whose modules are not probed. That segment starts
+where the previous segment ended. In the layer, a layer mark ends the running segment and starts the segment that it
+names. The return of the layer ends its last segment. Then the model segment that ran before the layer runs again.
+The return of the forward ends the running segment, then :data:`FORWARD_END`. :data:`FORWARD_END` is empty unless a
+mark started it.
 """
 
 from __future__ import annotations
@@ -44,7 +46,17 @@ from typing import (
 import torch
 
 from .recording import Recording, Segment
-from .spec import ENTRY, EXIT, FORWARD_END, FORWARD_START, LAYER, BreakdownSpec, Mark, MarkContext
+from .spec import (
+    ENTRY,
+    EXIT,
+    FORWARD_END,
+    FORWARD_START,
+    LAYER,
+    OTHER,
+    BreakdownSpec,
+    Mark,
+    MarkContext,
+)
 
 
 @dataclass
@@ -173,7 +185,8 @@ class _Forwards:
                 MarkContext(self.layer, self.layer_kwargs, count)
             ):
                 continue
-            if mark.opens != self.running:
+            # OTHER is the work that no mark names, so a mark that starts it ends the running OTHER too.
+            if mark.opens != self.running or mark.opens == OTHER:
                 self._fire(self.running)
                 self.running = mark.opens
 
@@ -294,6 +307,8 @@ def _calls(spec: BreakdownSpec) -> Dict[str, _Call]:
 
     for marks, layer in ((spec.layer_marks, True), (spec.model_marks, False)):
         for mark in marks:
+            if layer and mark.opens == OTHER:
+                raise ValueError(f"breakdown layer mark {mark.call}: {OTHER!r} is a model segment")
             (call(mark.call).layer_marks if layer else call(mark.call).model_marks)[mark.at].append(
                 mark
             )

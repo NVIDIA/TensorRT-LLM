@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
@@ -26,25 +26,29 @@ FORCE_ACCEPTED_TOKENS_ENV = "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
 DEFAULT_MODULE_LAYERS_PER_KIND = 6
 
 
-def module_layers(kinds: Mapping[int, str], per_kind: Optional[int]) -> Optional[FrozenSet[int]]:
+def module_layers(
+    kinds: Mapping[int, str], per_kind: Optional[int], whole_kinds: Collection[str] = ()
+) -> Optional[FrozenSet[int]]:
     """The decoder layers whose modules a breakdown probes. Each other layer gets its time only.
 
-    ``kinds`` holds the layer kinds of the breakdown spec. For each kind, the result holds the
-    middle layers of ``per_kind`` equal runs of its layers. A kind with no more than ``per_kind``
-    layers gives all its layers. The result is None, which means each layer, when ``per_kind`` is
-    None or ``kinds`` is empty.
+    ``kinds`` holds the layer kinds of the breakdown spec. The result holds no layer of a kind in
+    ``whole_kinds``. For each other kind, it holds the middle layers of ``per_kind`` equal runs of
+    the layers of the kind. A kind with no more than ``per_kind`` layers, or each kind if
+    ``per_kind`` is None, gives all its layers. The result is None, which means each layer, when
+    ``kinds`` is empty, or when ``per_kind`` is None and ``whole_kinds`` is empty.
     """
-    if per_kind is None or not kinds:
+    if not kinds or (per_kind is None and not whole_kinds):
         return None
-    if per_kind < 1:
+    if per_kind is not None and per_kind < 1:
         raise ValueError(f"the module layers per kind must be >= 1, not {per_kind}")
     by_kind: Dict[str, List[int]] = defaultdict(list)
     for layer in sorted(kinds):
-        by_kind[kinds[layer]].append(layer)
+        if kinds[layer] not in whole_kinds:
+            by_kind[kinds[layer]].append(layer)
     chosen = set()
     for layers in by_kind.values():
         count = len(layers)
-        if count <= per_kind:
+        if per_kind is None or count <= per_kind:
             chosen.update(layers)
         else:
             chosen.update(layers[(2 * i + 1) * count // (2 * per_kind)] for i in range(per_kind))

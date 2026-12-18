@@ -10,7 +10,12 @@ rank. Thus the segments of the ranks are different even where their forwards agr
 
 Every decoder layer has its time. A layer kind's module times are their means in the layers of the
 kind whose modules were probed (``cases.module_layers``). A module's time over all layers splits
-each kind's time by the module's share of those layers, so the modules add up to the layers.
+each kind's time by the module's share of those layers. Thus the modules add up to the layers of
+the kinds whose modules were probed. A kind in the ``whole_kinds`` of the spec has no modules.
+
+The model segments are the segments that the model marks of the spec name. :data:`OTHER` holds the
+other work outside the layers, which includes the segment that ends the forward. It has no summary
+metric.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .cases import FORCE_ACCEPTED_TOKENS_ENV, BreakdownCase
-from .spec import FORWARD_END
+from .spec import FORWARD_END, OTHER
 
 #: The kind of the layers that have no kind in the breakdown spec of the ModelCore.
 DEFAULT_LAYER_KIND = "layer"
@@ -87,9 +92,12 @@ def _aggregate_case(
     layers: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for (name, layer), ms in zip(layout, segment_ms):
         if layer is None:
-            model_segments[name] += ms
+            model_segments[OTHER if name == FORWARD_END else name] += ms
         else:
             layers[layer][name] += ms
+    # The other work is the last model segment of the report.
+    if OTHER in model_segments:
+        model_segments[OTHER] = model_segments.pop(OTHER)
     silent = sorted(set(kinds) - set(layers))
     if silent:
         raise RuntimeError(
@@ -185,9 +193,10 @@ def summary_metrics(case_result: Mapping[str, Any]) -> Dict[str, float]:
     The metrics are these:
 
     * ``forward`` (the reference without probes), ``probed_forward`` and ``probe_overhead``;
-    * the model segments by name, with ``end`` for the segment before the end of the forward;
+    * the model segments by name, but not :data:`OTHER`;
     * ``layers``: all the decoder layers;
-    * ``layers_<segment>``: the time of each module over all the layers. These times add up to ``layers``.
+    * ``layers_<segment>``: the time of each module over the layers of the kinds whose modules were probed. These
+      times add up to the time of these layers.
     * ``<kind>``: for each layer kind, the mean time of its layers;
     * ``<kind>_slowest``: the time of the slowest layer of a kind that has more than one layer;
     * ``<kind>_<segment>``: the mean time of each module in the probed layers of the kind.
@@ -207,7 +216,8 @@ def summary_metrics(case_result: Mapping[str, Any]) -> Dict[str, float]:
         metrics[metric] = ms
 
     for name, ms in case_result["model_segments_ms"].items():
-        add(name, ms)
+        if name != OTHER:
+            add(name, ms)
     add("layers", case_result["layers_ms"])
     for name, ms in case_result["modules_ms"].items():
         add(f"layers_{name}", ms)
@@ -263,13 +273,22 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
             )
         probed = case_result["probed_forward_ms"] or 1.0
         for segment, ms in case_result["model_segments_ms"].items():
-            label = "after the last probe" if segment == FORWARD_END else segment
+            label = "other, not split" if segment == OTHER else segment
             lines.append(f"  {label:<28}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
         layers_ms = case_result["layers_ms"]
         lines.append(f"  {'layers':<28}{layers_ms:>10.3f} ms {100 * layers_ms / probed:>6.1f}%")
         lines.append("  layers, by module: each kind's time split by its probed modules' shares")
         for segment, ms in case_result["modules_ms"].items():
             lines.append(f"    {segment:<26}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+        whole_ms = sum(
+            summary["total_ms"]
+            for summary in case_result["layer_kinds"].values()
+            if not summary["module_layers"]
+        )
+        if whole_ms:
+            lines.append(
+                f"    {'kinds timed whole':<26}{whole_ms:>10.3f} ms {100 * whole_ms / probed:>6.1f}%"
+            )
         lines.append("  layers, by kind: the mean layer, and the modules of the probed layers")
         for kind, summary in case_result["layer_kinds"].items():
             share = 100 * summary["total_ms"] / probed

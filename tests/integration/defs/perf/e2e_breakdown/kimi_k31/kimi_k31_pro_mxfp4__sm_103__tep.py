@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import zlib
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -27,10 +27,9 @@ from tensorrt_llm.tools.e2e_breakdown.spec import (
     COMM,
     ENTRY,
     EXIT,
-    FORWARD_END,
     MHC,
-    MLP,
     MOE,
+    OTHER,
     BreakdownSpec,
     Mark,
 )
@@ -47,32 +46,29 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
     suffix ``_tap``. A tap layer follows a ``target_layer_ids`` layer of the DFlash2 drafter. It gives the hidden
     state of that layer to the drafter, and this unfuses its first attention-residual mix.
 
-    The segments of a layer, one for each module:
+    The segments of a MoE layer, one for each module:
 
     * MHC: the attention-residual mix, its norm and the block snapshot. The mix kernel also completes a pending MoE
       output, or the ``down_proj`` all-reduce of the dense MLP, of the previous layer.
     * ATTN: KDA, or MLA with DSA. It holds the ``o_proj`` and its all-reduce, where no push chain defers them.
-    * MHC: the mix before the MLP. The kernel of the push chain runs the deferred ``o_proj`` and its all-reduce.
-    * MOE (the router, the routed and shared experts, and the fused tail with its collectives) or MLP.
+    * MHC: the mix before the MoE. The kernel of the push chain runs the deferred ``o_proj`` and its all-reduce.
+    * MOE: the router, the routed and shared experts, and the fused tail with its collectives.
 
     In the sequence-parallel residual stream (``forward_seq_parallel``), COMM holds the all-gather before and the
-    reduce-scatter after the attention mixer and the dense MLP. The MoE block runs its own collectives in MOE. In a
-    tap layer, the first all-gather is for the tap, and it is in the first MHC.
+    reduce-scatter after the attention mixer. The MoE block runs its own collectives in MOE. In a tap layer, the
+    first all-gather is for the tap, and it is in the first MHC.
 
-    The segments of the model:
+    The tool times each dense layer (layer 0) whole, because its modules take too little time.
 
-    * ``embed``: the token embedding.
-    * ``final_norm``: the pending output of the last layer, the tap of the drafter, and the final mix and norm.
-    * COMM: in the sequence-parallel stream, the all-gather of the final norm.
-    * ``lm_head``: the LM head. The drafter also computes its logits with ``llm.logits_processor``, so with the
-      DFlash2 worker, ``lm_head`` ends at ``target_logits``.
-    * With the DFlash2 worker, three more segments:
+    With the DFlash2 worker, the model has two segments:
 
-      * ``accept``: the target tokens and the verification.
-      * ``draft_inputs``: the accepted state, the context of the drafter and its inputs.
-      * ``drafter``: the drafter forward and the draft tokens.
+    * ``accept``: the target tokens and the verification.
+    * ``drafter``: the drafter forward and the draft tokens.
 
-    The remaining part of the forward is :data:`FORWARD_END`.
+    The other work of the model is in :data:`OTHER`: the embedding, the final norm, the LM head, the inputs of the
+    drafter, and the work after the drafter. Each of these takes a small part of the forward. The call of the layer
+    loop ends the embedding, so the embedding is not a part of layer 0. The drafter also computes its logits with
+    ``llm.logits_processor``, so ``accept`` starts at the return of ``target_logits``.
     """
     llm = model.llm
     layers = llm.model.layers
@@ -92,8 +88,6 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
     }
     seq_parallel = "layer.forward_seq_parallel"
     moe_seq_parallel = "layer.block_sparse_moe.forward_seq_parallel"
-    text_layers = "model.llm.model._forward_layers"
-    text_seq_parallel = "model.llm.model._forward_seq_parallel"
     layer_marks = [
         Mark("layer.linear_attn", ENTRY, ATTN),
         Mark("layer.self_attn", ENTRY, ATTN),
@@ -101,7 +95,6 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
         Mark("layer.self_attn", EXIT, MHC, outside=seq_parallel),
         Mark("layer.block_sparse_moe.forward_pending", ENTRY, MOE),
         Mark("layer.block_sparse_moe", ENTRY, MOE),
-        Mark("layer.mlp.low_m_forward", ENTRY, MLP),
         Mark(
             "module._SeqParallelRows.gather",
             ENTRY,
@@ -120,31 +113,17 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
             when=lambda context: context.count == 0,
         ),
         Mark(moe_seq_parallel, ENTRY, MOE),
-        Mark("layer.mlp", ENTRY, MLP, within=seq_parallel),
-        # A dense MLP that a subgroup of the TP ranks shards returns its rows without a reduce-scatter.
-        Mark(
-            "layer.mlp",
-            EXIT,
-            COMM,
-            within=seq_parallel,
-            when=lambda context: context.layer.mlp_tp_size == context.layer.tp_size,
-        ),
     ]
     model_marks = [
-        Mark(text_layers, ENTRY, "final_norm"),
-        Mark(text_layers, EXIT, "lm_head"),
-        Mark(text_seq_parallel, ENTRY, "final_norm"),
-        Mark("module._apply_attn_res_and_rmsnorm", EXIT, COMM, within=text_seq_parallel),
-        Mark(text_seq_parallel, EXIT, "lm_head"),
+        Mark("model.llm.model._forward_layers", ENTRY, OTHER),
+        Mark("model.llm.model._forward_seq_parallel", ENTRY, OTHER),
     ]
-    model_segments = ["embed", "final_norm", "lm_head"]
+    model_segments: List[str] = []
     worker = "model.llm.spec_worker"
-    if llm.spec_worker is None:
-        model_marks.append(Mark("model.llm.logits_processor.forward", EXIT, FORWARD_END))
-    else:
+    if llm.spec_worker is not None:
         model_marks += [
             Mark(f"{worker}.target_logits", EXIT, "accept"),
-            Mark(f"{worker}.sample_and_accept_draft_tokens", EXIT, "draft_inputs"),
+            Mark(f"{worker}.sample_and_accept_draft_tokens", EXIT, OTHER),
             # The fused generation inputs also join the context projection in the drafter inputs.
             Mark(
                 f"{worker}._k31_context_join",
@@ -152,17 +131,18 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
                 "drafter",
                 outside=f"{worker}.prepare_1st_drafter_inputs",
             ),
-            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, FORWARD_END),
+            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, OTHER),
         ]
-        model_segments += ["accept", "draft_inputs", "drafter"]
+        model_segments = ["accept", "drafter"]
     return BreakdownSpec(
         layers=list(layers),
         layer_kinds=kinds,
         layer_marks=layer_marks,
         model_marks=model_marks,
         model_segments=model_segments,
-        layer_segments=((ATTN,), (MOE, MLP)),
+        layer_segments=((ATTN,), (MOE,)),
         layer_forwards=("forward", "forward_seq_parallel"),
+        whole_kinds=sorted({kinds[layer.layer_idx] for layer in layers if not layer.is_moe}),
     )
 
 
