@@ -121,6 +121,25 @@ def test_deco_paged_replay(require_deco_kernels, group):
     assert torch.equal(out, replayed)
 
 
+def test_deco_paged_grouped_offset(require_deco_kernels):
+    """Aligned, contiguous GQA tensors can have a storage offset of one BF16 value."""
+    device = require_deco_kernels()
+    q, pool, table, lengths = _inputs(device, page_size=8, pages=3, seq_len=7)
+
+    def shifted():
+        # Import a slice starting one element before a 256-byte boundary.
+        storage = q.new_empty(q.numel() + 128)
+        return torch.from_dlpack(storage[127:])[1:].view_as(q)
+
+    def run(query, out):
+        ops = deco_attention.prepare_paged(query, pool, table, lengths, rank=0, pv="fp8")
+        return deco_attention.attention(ops, out)
+
+    query = shifted().copy_(q)
+    assert query.storage_offset() == 1
+    assert torch.equal(run(query, shifted()), run(q, torch.empty_like(q)))
+
+
 def test_deco_paged_validation(require_deco_kernels):
     device = require_deco_kernels()
     q, pool, table, lengths = _inputs(device)
@@ -174,11 +193,12 @@ def test_deco_paged_basis_reuse(require_deco_kernels):
         deco_attention.prepare_paged(q, pool, table, lengths, rank=0, pv="fp8", basis=saved)
 
 
-def test_deco_paged_separate_basis_replay(require_deco_kernels):
+@pytest.mark.parametrize("pv", ["fp8", "nvfp4"])
+def test_deco_paged_separate_basis_replay(require_deco_kernels, pv):
     """Both bases must survive alternations between short, full and empty prefixes."""
-    device = require_deco_kernels()
+    device = require_deco_kernels(pv)
     q, pool, table, lengths = _inputs(device, pages=129)
-    kwargs = dict(rank=16, pv="fp8", bases="separate")
+    kwargs = dict(rank=16, pv=pv, bases="separate")
     ws = _workspace(q, pool, table, **kwargs)
     source = deco_attention.prepare_paged(q, pool, table, lengths, ws, **kwargs)
     saved = tuple(t.clone() for t in source.basis)
@@ -194,7 +214,8 @@ def test_deco_paged_separate_basis_replay(require_deco_kernels):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = run(ws)
-    for n in (0, 1, 127, 128, 129, 4095):
+    # With 129 pages of 32 keys, SM120 NVFP4 PV splits the keys at token 2048.
+    for n in (0, 1, 127, 128, 129, 2048, 2049, 4095):
         lengths[0], lengths[1] = n, 4095 - n
         table.copy_(table.flip(1))
         ws.fill_(255)

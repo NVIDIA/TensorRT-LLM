@@ -15,7 +15,7 @@
 """Host side that the preparation chains of the sm_120 kernels share: compile, launch sizes, scratch and the call.
 
 The chain of a kernel package is its host function (<kernel package>/prep.py): hot tile, basis launch, Q'/K' pass,
-V pass, encode, K swap.
+V pass, encode, K swap. Paged calls without Grams run the V pass before the Q'/K' pass.
 """
 
 import inspect
@@ -286,7 +286,7 @@ def make_host(
             page_size=PAGE_SIZE,
             **({"vtiles": hot.vtiles} if cutlass.const_expr(late) else v_hot),
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
-        qk_kernel(
+        qk = qk_kernel(
             q_p,
             k_p,
             had_p,
@@ -317,7 +317,11 @@ def make_host(
             grouped=GROUPED,
             pages=pages,
             page_size=PAGE_SIZE,
-        ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
+        )
+        # Keep the V scan and pack adjacent when no basis is computed for a paged call.
+        v_first = GROUPED and not WITH_GRAMS
+        if cutlass.const_expr(not v_first):
+            qk.launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(late):
             launch_select(tensors, shape, spans, span, stream)
             v_fix_kernel(
@@ -342,6 +346,8 @@ def make_host(
                 page_size=PAGE_SIZE,
                 **v_hot,
             ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
+        if cutlass.const_expr(v_first):
+            qk.launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
         encode_kernel(
             prov_p,
             gmax_p,
@@ -355,6 +361,7 @@ def make_host(
             nqk_cta,
             msl,
             nenc_cta,
+            k_lens=lens.keys if cutlass.const_expr(PAGE_SIZE) else None,
             tile_pitch=k_pitch,
             rank=RANK,
             grouped=GROUPED,
@@ -400,7 +407,13 @@ def _grids(
         # The fused V pass uses one tensor-wide atomic maximum, so use the separate pass.
         budget = (nsm + BH - 1) // BH
         scan = min((TK + 3) // 4, budget)
-        qk = min(T, budget) + min(TK, budget)
+        # Heads of one sample have equal lengths. Fit them in one wave if a row
+        # has room for Q and more than one K CTA. Keep the full budget for ragged batches.
+        slots = nsm // BH
+        if B == 1 and slots > 2:
+            qk = min(T + TK, slots)
+        else:
+            qk = min(T, budget) + min(TK, budget)
         enc = min(((T + TK) * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 8 * budget)
         return Grids(
             neig,

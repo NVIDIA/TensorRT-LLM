@@ -482,6 +482,17 @@ def prepare(
     return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis, qk)
 
 
+def _copy_grouped(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Move four adjacent BF16 channels per copy when transposing query groups."""
+    try:
+        target, source = dst.view(torch.int64), src.view(torch.int64)
+    except RuntimeError:
+        # Even a 256-byte aligned DLPack slice can have an odd storage offset.
+        # Such offsets and negative views rule out reinterpreting the dtype.
+        target, source = dst, src
+    target.copy_(source)
+
+
 def _grouped_view(folded: torch.Tensor, shape: tuple[int, int, int]) -> torch.Tensor:
     """View folded (token, group) rows in the original [B, S, Hkv, G, D] order, excluding padding."""
     batch, seq_len, heads = shape
@@ -522,5 +533,5 @@ def attention(
     )
     if dest is not out:
         rows = _grouped_view(dest, operands.shape)
-        out.view_as(rows).copy_(rows)
+        _copy_grouped(out.view_as(rows), rows)
     return out

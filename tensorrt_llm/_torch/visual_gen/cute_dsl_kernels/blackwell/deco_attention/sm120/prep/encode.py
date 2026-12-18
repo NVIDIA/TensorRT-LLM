@@ -26,6 +26,7 @@ from cutlass.utils import SmemAllocator
 from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
 from ...common.mem import gptr, load_vector, sptr, store_vector
 from .basis import bf16_f32
+from .kv import live_key_tiles
 from .qk_pass import TILE_SCALES
 
 ENCODE_THREADS = 256
@@ -50,6 +51,7 @@ def encode_kernel(
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
     grouped: cutlass.Constexpr = False,
+    k_lens=None,
 ):
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
@@ -104,7 +106,8 @@ def encode_kernel(
     # provisional BF16 scales -> UE4M3 bytes, 8 per thread-iteration (tile_pitch: the pitch of the K' tiles from ksf_p)
     span = Int32(1) if cutlass.const_expr(grouped) else groups
     q_chunks = span * T * TILE_CHUNKS
-    nch = q_chunks + span * TK * TILE_CHUNKS
+    live_k = live_key_tiles(k_lens, group // H, TK) if cutlass.const_expr(grouped) else TK
+    nch = q_chunks + span * live_k * TILE_CHUNKS
     for i in cutlass.range(cta * ENCODE_THREADS + tid, nch, ncta * ENCODE_THREADS, unroll=1):
         side = Int32(i >= q_chunks)
         li = i - side * q_chunks

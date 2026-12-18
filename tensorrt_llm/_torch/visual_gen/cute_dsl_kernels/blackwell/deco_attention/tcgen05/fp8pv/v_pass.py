@@ -42,7 +42,7 @@ from ..valid_len import valid_len
 
 V_BLOCK = KEY_TILE  # keys per mean: one KV tile of the attention
 V_THREADS = 256
-# CTAs per SM that the launches request (min_blocks_per_mp) and that size their grid
+# Grid cap in CTAs per SM. Dense launches request this min_blocks_per_mp and paged launches request 2.
 V_CTAS_PER_SM = 4
 
 
@@ -154,8 +154,12 @@ def _encode_row(w, mu, inv8, dst):
     store_vector(gptr(Uint32, dst, 8), (e4m3x4(*f[0:4]), e4m3x4(*f[4:8])))
 
 
-def _load_paged_v(v, b, sk, token, head, chunk, page_table, page_size):
-    """Read one 16-byte chunk. Only live tokens look up a page. Match K TMA's zero fill for invalid IDs."""
+def _v_page(v, b, sk, token, head, chunk, page_table, page_size):
+    """Return the first 16-byte chunk's address and the validity of its page.
+
+    Each page size divides V_BLOCK. Both V passes start at a page boundary and
+    look up each page once before they walk its rows in order.
+    """
     base = Int64(v.iterator.toint())
     offset = Int64(chunk) * Int64(16)
     logical = Int64(b) * Int64(sk // page_size) + Int64(token // page_size)
@@ -164,8 +168,12 @@ def _load_paged_v(v, b, sk, token, head, chunk, page_table, page_size):
     safe_page = Int32(cutlass.select_(valid, page, Int32(0)))
     # v is the V plane of [num_pages, 2, Hkv, page_size, 128].
     elem = Int64(safe_page) * Int64(v.stride[0]) + Int64(head) * Int64(v.stride[1])
-    addr = base + elem * Int64(2) + Int64((token % page_size) * 256) + offset
-    words = load_invariant(Uint32, addr, 4)
+    return base + elem * Int64(2) + offset, valid
+
+
+def _load_paged_v(addr, valid, row):
+    """Load one chunk of a row. Match the K TMA zero fill for invalid page IDs."""
+    words = load_invariant(Uint32, addr + Int64(row) * Int64(256), 4)
     return tuple(Uint32(cutlass.select_(valid, words[i], Uint32(0))) for i in range(4))
 
 
@@ -254,9 +262,12 @@ def _v_scan_body(
                 maxw[e] = Uint32(0xFF80FF80)
             hot = None if hot_tile is None else hot_tile.block(b, hh, j, s0)
             if cutlass.const_expr(PAGE_SIZE):
-                for r in cutlass.range(nvalid, unroll=8):
-                    w = _load_paged_v(v, b, SK, s0 + r, hh, cg, page_table, PAGE_SIZE)
-                    _scan_row(w, sums, minw, maxw)
+                for first in cutlass.range(0, nvalid, PAGE_SIZE, unroll=1):
+                    addr, valid = _v_page(v, b, SK, s0 + first, hh, cg, page_table, PAGE_SIZE)
+                    count = cutlass.min(nvalid - first, Int32(PAGE_SIZE))
+                    for i in cutlass.range(count, unroll=16 if PAGE_SIZE >= 16 else 8):
+                        w = _load_paged_v(addr, valid, i)
+                        _scan_row(w, sums, minw, maxw)
             elif cutlass.const_expr(hot is None):
                 for r in cutlass.range(nvalid, unroll=8):
                     _scan_row(
@@ -403,9 +414,12 @@ def _v_encode_body(
             orow = Int64(H) * Int64(128)
             hot = None if hot_tile is None else hot_tile.block(b, hh, j, s0)
             if cutlass.const_expr(PAGE_SIZE):
-                for r in cutlass.range(nvalid, unroll=8):
-                    w = _load_paged_v(v, b, SK, s0 + r, hh, cg, page_table, PAGE_SIZE)
-                    _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
+                for first in cutlass.range(0, nvalid, PAGE_SIZE, unroll=1):
+                    addr, valid = _v_page(v, b, SK, s0 + first, hh, cg, page_table, PAGE_SIZE)
+                    count = cutlass.min(nvalid - first, Int32(PAGE_SIZE))
+                    for i in cutlass.range(count, unroll=16 if PAGE_SIZE >= 16 else 8):
+                        w = _load_paged_v(addr, valid, i)
+                        _encode_row(w, mu, inv8, ob + obase + Int64(first + i) * orow)
             elif cutlass.const_expr(hot is None):
                 for r in cutlass.range(nvalid, unroll=8):
                     w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
