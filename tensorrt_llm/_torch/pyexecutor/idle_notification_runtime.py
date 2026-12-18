@@ -424,8 +424,9 @@ def _zmq_queue_limits() -> dict[int, int]:
     NODE_NOTICE_MAX_COUNT and an epoch within 64 bits (it advances once per
     notice), as ZeroMqQueue encodes it for ``put``. ZeroMQ disconnects a peer
     whose frame is larger before buffering it. The leader never reads its own
-    queues, so there the same limits bound what a peer at a follower's address
-    could queue.
+    queues, which have the same limits and the same gap: a peer at a follower's
+    address could queue one whole message there, or grow the queue with one
+    unending message.
     """
     import zmq
 
