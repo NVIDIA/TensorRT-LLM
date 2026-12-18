@@ -1228,6 +1228,14 @@ def test_proxy_send_request_round_trip() -> None:
     sender.send = sender.items.append
     assert proxy_send_request(q, _real_generation_request(), mode="strict", request_sender=sender)
     assert len(q.sent) == 1 and len(sender.items) == 1
+
+    req = _real_generation_request()
+    assert proxy_send_request(q, req, mode="auto")
+    assert req._wire_generated_only
+    no_hmac_q = types.SimpleNamespace(hmac_key=None)
+    assert proxy_send_request(no_hmac_q, req, mode="auto") is False
+    assert not req._wire_generated_only
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
     reset_global_wire_stats()
 
 
@@ -2321,6 +2329,150 @@ def test_worker_publish_emits_effective_max_tokens_on_first_row_only() -> None:
         reset_worker_wire_state(worker)
 
 
+@pytest.mark.parametrize(
+    ("max_tokens", "recorded", "pair", "replay_first"),
+    [
+        (64, 64, (28, True), False),
+        (None, 123, (28, False), False),
+        (16, 16, (16, False), False),
+        (64, 64, (28, True), True),
+    ],
+)
+def test_worker_first_row_reports_the_admitted_max_tokens(
+    max_tokens: int | None, recorded: int, pair: tuple[int, bool], replay_first: bool
+) -> None:
+    """Admission can lower the budget the worker recorded; the first row reports the lower one.
+
+    It is flagged as clamped only when the caller's own limit was above it.
+    """
+    import queue
+    from types import SimpleNamespace
+
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import validate_mrope_positions
+    from tensorrt_llm._torch.pyexecutor.llm_request import (
+        LlmRequestState,
+        executor_request_to_llm_request,
+    )
+    from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        reset_worker_wire_state,
+        worker_decode_raw_frame,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+        proxy_decode_raw_frame,
+        proxy_send_request,
+    )
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    req_q = _CapQueue(key)
+    res_q = _CapQueue(key)
+    enqueued = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker.engine = SimpleNamespace(
+        is_generation_model=True, enqueue_request=lambda request: enqueued.append(request) or 1
+    )
+    worker._results = {79: None}
+    worker._error_queue = queue.Queue()
+    worker._refused_client_ids = set()
+    worker.result_queue = res_q
+    worker.frontend_result_queues = None
+    # A preprocessed input: a long video's source clock puts the last of five prompt positions
+    # at 100, so decoding starts at 5 + 96 in a rotary table of 128 positions.
+    positions = torch.tensor([0, 1, 1, 1, 100]).reshape(1, 1, 5).expand(3, 1, 5).contiguous()
+    mrope_config = {
+        "mrope_position_ids": positions,
+        "mrope_position_deltas": torch.tensor([[96]]),
+    }
+    wire_req = GenerationRequest(
+        [1, 2, 3, 4, 5],
+        sampling_params=SamplingParams(max_tokens=max_tokens, end_id=2),
+        streaming=True,
+        multimodal_params=MultimodalParams(multimodal_data={"mrope_config": mrope_config}),
+    ).set_id(79)
+    assert proxy_send_request(req_q, wire_req, mode="strict")
+    try:
+        (decoded_req,) = worker_decode_raw_frame(req_q.sent[0], key, worker=worker)
+        worker._enqueue_request(decoded_req)
+        # The worker records the caller's limit, or max_seq_len - prompt_len without one, before
+        # the engine admits the request.
+        assert decoded_req._wire_effective_max_tokens == recorded
+        request = executor_request_to_llm_request(
+            1, enqueued[0], child_req_ids=[], exclude_last_generation_logits=False
+        )
+        validate_mrope_positions(
+            request,
+            request.py_multimodal_data["mrope_config"],
+            128,
+            0,
+            can_finish_disagg_on_first_token=True,
+        )
+        # Decoding stops at the last table position, 127: at most 28 tokens.
+        limit = request.py_max_new_tokens
+
+        def generate(token: int, replay: bool = False) -> None:
+            if replay:
+                # Moves the generated token into the prompt and keeps the rest of the budget.
+                request.reset_for_recompute(128)
+            request.state = LlmRequestState.GENERATION_IN_PROGRESS
+            request.add_new_tokens([token])
+
+        generate(10)
+        if replay_first:
+            generate(11, replay=True)
+        assert worker_publish_responses(worker, [prepare_response(request)], mode="strict")
+        (first_row,) = proxy_decode_raw_frame(res_q.sent[0], key)
+        assert not isinstance(first_row, ErrorResponse)
+        first = first_row.result
+        assert (limit, limit < (max_tokens or 0)) == pair
+        assert (first.effective_max_tokens, first.max_tokens_clamped) == pair
+        generate(12, replay=not replay_first)
+        # The request's limit stays after the replay, and a later row with new context counters
+        # repeats neither field.
+        setattr(request, "py_ctx_num_chunks", 1)
+        later = prepare_response(request)
+        assert (request.py_max_new_tokens, later.result.admitted_max_tokens) == (limit - 1, limit)
+        assert worker_publish_responses(worker, [later], mode="strict")
+        (later_row,) = proxy_decode_raw_frame(res_q.sent[1], key)
+        assert not isinstance(later_row, ErrorResponse)
+        assert later_row.result.ctx_num_chunks == 1
+        assert not later_row.result.effective_max_tokens and not later_row.result.max_tokens_clamped
+    finally:
+        reset_worker_wire_state(worker)
+
+
+@pytest.mark.parametrize(
+    ("entry", "own_limit", "pair"),
+    [(28, None, (28, False)), ((28, True), None, (28, True)), ((28, True), 28, (28, True))],
+)
+def test_encoder_first_row_takes_a_limit_or_a_limit_and_its_clamp(
+    entry: int | tuple[int, bool], own_limit: int | None, pair: tuple[int, bool]
+) -> None:
+    """A by-client entry is a bare limit or (limit, clamped); a result's own limit keeps the clamp."""
+    from tensorrt_llm.executor.zmq_wire import encode_step_responses_bytes
+
+    result = ZmqStepResult(output_token_ids=[[10]], effective_max_tokens=own_limit)
+    raw = encode_step_responses_bytes(
+        [ZmqStepResponse(client_id=79, request_id=79, result=result)],
+        frame_seq=1,
+        effective_max_tokens_by_client={79: entry},
+    )
+    (row,) = decode_step_frame(pb.session_pb2.ServerMessage.FromString(raw))
+    assert (row.result.effective_max_tokens, row.result.max_tokens_clamped) == pair
+
+
 def test_dense_embedding_bias_size_rejects_0d_and_2d_with_value_error() -> None:
     from types import SimpleNamespace
 
@@ -2356,11 +2508,11 @@ def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -
 @pytest.mark.parametrize(
     "mm_data",
     [
-        {"image": {"pixel_values": [1, 2], "aspect_ratio": None}},
-        {"image": {"extra": {}}},
+        {"image": {"extra": object()}},
         {"image": {"a.b": [1, 2]}},
+        {"image": {None: [1, 2]}},
     ],
-    ids=["none", "empty_mapping", "dotted_key"],
+    ids=["non_pod", "dotted_key", "none_key"],
 )
 def test_multimodal_data_without_a_lossless_form_raises(mm_data: dict[str, object]) -> None:
     req = _MockGenerationRequest(
@@ -2399,10 +2551,8 @@ def test_multimodal_scalar_model_inputs_roundtrip() -> None:
     assert mi["image.num_frames"] == 8 and type(mi["image.num_frames"]) is int
     assert mi["image.fps"] == pytest.approx(2.5) and type(mi["image.fps"]) is float
     assert mi["image.layout"] == "nhwc"
-    assert mi["image.flags.__list__.0"] is True
-    assert mi["image.flags.__list__.1"] is False
-    assert mi["image.tags.__list__.0"] == "a"
-    assert mi["image.tags.__list__.1"] == "b"
+    assert mi["image.flags"] == [True, False]
+    assert mi["image.tags"] == ["a", "b"]
 
 
 def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2439,7 +2589,7 @@ def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch)
         id=93,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     with pytest.raises(TypeError):
         encode_generation_requests(
@@ -5111,7 +5261,7 @@ def test_failed_encode_rolls_back_only_new_blob_store_shm(
         id=handle + 1,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     try:
         with pytest.raises(TypeError):
@@ -10424,8 +10574,10 @@ def test_error_row_from_an_independent_protobuf_pool(monkeypatch: pytest.MonkeyP
     assert response.error_msg == "request failed"
 
 
-def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> None:
-    """Multimodal model_inputs reject tuple/numpy scalars/ndarrays and keep int vs float in mixed lists."""
+def test_legacy_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> (
+    None
+):
+    """Legacy inputs reject unsupported types and retain mixed-list element types."""
     import numpy as np
 
     from tensorrt_llm.executor.request import GenerationRequest
@@ -10455,15 +10607,15 @@ def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_
                 multimodal_params=MultimodalParams(multimodal_data={"image": {label: bad_val}}),
             ).set_id(idx)
             with pytest.raises(TypeError):
-                encode_generation_requests([req], strict=True)
+                encode_generation_requests([req], strict=True, legacy_multimodal=True)
 
             cap_auto = _CapQueue(key)
-            assert proxy_send_request(cap_auto, req, mode="auto") is False
+            assert proxy_send_request(cap_auto, req, mode="auto", peer_protocol_minor=2) is False
             assert cap_auto.sent == []
 
             cap_strict = _CapQueue(key)
             with pytest.raises(StrictProtoWireError):
-                proxy_send_request(cap_strict, req, mode="strict")
+                proxy_send_request(cap_strict, req, mode="strict", peer_protocol_minor=2)
             assert cap_strict.sent == []
 
         assert get_global_wire_stats()["pickle_fallbacks"] == len(rejected_values)

@@ -11,6 +11,8 @@ from tensorrt_llm._torch.modules.fla import gdn_metadata
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotEntry
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -108,6 +110,41 @@ def test_prepare_splits_the_planned_requests_for_in_forward_snapshots():
     assert split.conv_win.tolist() == [43, 44, 45]
 
 
+@pytest.mark.skipif(
+    not hasattr(torch.ops.trtllm, "step_inputs_scatter"), reason="requires the copy plan scatter op"
+)
+def test_retry_split_after_discard_restores_the_same_graph_buffers() -> None:
+    manager = _CacheManager({10: 4, 11: 1})
+    metadata = GDNMambaMetadata(max_batch_size=4, chunk_size=64)
+    manager.inforward_snapshot_plan = {
+        11: InforwardSnapshotEntry(row=0, point=26, num_before=26, num_after=4)
+    }
+    batch = _attn_metadata(manager, [20, 30], cached=[0, 8], num_decodes=0)
+    sites = {CopySite.RECURRENT_HAS_INITIAL_STATES, gdn_metadata.GdnCopySite.INFORWARD_SPLIT}
+    copier = DeviceCopier(CopyPlan(merge=sites), torch.device("cuda", torch.cuda.current_device()))
+
+    with device_copy.active(copier):
+        device_copy.begin()
+        metadata.prepare(batch)
+        cu = metadata.inforward_split.cu
+        assert copier.writes_pending(cu)
+        assert copier.writes_pending(metadata.has_initial_states)
+        device_copy.discard()
+
+        device_copy.begin()
+        metadata.prepare(batch)
+        device_copy.flush()
+        assert metadata.inforward_split.cu.data_ptr() == cu.data_ptr()
+        assert cu.tolist() == [0, 20, 46, 50]
+        assert metadata.has_initial_states[:2].tolist() == [False, True]
+
+        device_copy.begin()
+        metadata.prepare(_attn_metadata(manager, [14, 30], cached=[3, 0], num_decodes=0))
+        device_copy.flush()
+        assert cu.tolist() == [0, 14, 40, 44]
+        assert metadata.has_initial_states[:2].tolist() == [True, False]
+
+
 def test_warmup_split_reaches_prepare_from_any_resolved_class():
     """The warmup resolves the model's metadata class; its in-forward warmup switch reaches
     the GDN metadata's prepare even when that class is a subclass."""
@@ -180,3 +217,23 @@ def test_metadata_of_the_batch_capacity_is_kept():
     assert gdn_metadata_for_batch(attn) is current
     attn.mamba_metadata = None
     assert gdn_metadata_for_batch(attn) is None
+
+
+@pytest.mark.parametrize("before,after", [(8, 0), (9, -1)])
+def test_prepare_inforward_split_rejects_non_positive_tail(before, after):
+    md = object.__new__(GDNMambaMetadata)
+    plan = {10: InforwardSnapshotEntry(row=0, point=before, num_before=before, num_after=after)}
+    manager = SimpleNamespace(
+        inforward_snapshot_rows=1,
+        inforward_snapshot_plan=plan,
+        inforward_snapshot_max_tail=64,
+        conv_state_shape=[8, 3],
+    )
+    attn = SimpleNamespace(
+        num_contexts=1,
+        request_ids=[10],
+        seq_lens=torch.tensor([8], dtype=torch.int32),
+        kv_cache_manager=manager,
+    )
+    with pytest.raises(RuntimeError, match="does not match the plan"):
+        md._prepare_inforward_split(attn, manager, plan, 1, 1)

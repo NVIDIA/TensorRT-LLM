@@ -1314,7 +1314,7 @@ bool isSupported()
     bool supported = (common::getSMVersion() == 103);
     if (supported)
     {
-        // All six SM103 CSA2 kernels are compiled into the same csa2_indexer_sm103_src
+        // The SM103 CSA2 kernels are compiled into the same csa2_indexer_sm103_src
         // object library with the same sm_103a architecture target, so probing one kernel
         // verifies SM103 binary availability for the whole suite.
         cudaFuncAttributes attributes{};

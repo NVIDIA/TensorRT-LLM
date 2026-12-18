@@ -197,11 +197,6 @@ EXECUTOR_SIDE_CASES = [
     ("min_length", dict(py_min_length=16), UNSUPPORTED_MIN_LENGTH_MSG),
     ("bad_words", dict(py_bad_words=[[7]]), LOGIT_EDITS_DISABLED_MSG),
     ("no_repeat_ngram_size", dict(py_no_repeat_ngram_size=3), UNSUPPORTED_NO_REPEAT_NGRAM_MSG),
-    (
-        "logits_post_processor",
-        dict(py_logits_post_processors=[lambda req_id, logits, ids, stream, client_id: None]),
-        UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG,
-    ),
 ]
 
 
@@ -326,9 +321,14 @@ def test_executor_side_check_admits_an_empty_post_processor_list():
 
 
 @pytest.mark.cpu_only
-def test_executor_side_check_rejects_a_post_processor_on_the_full_path():
-    """Through the whole validate_request, as the executor admits a request."""
+@pytest.mark.parametrize("with_sampling_config", [True, False])
+def test_executor_side_check_rejects_a_post_processor_on_the_full_path(
+    with_sampling_config: bool,
+) -> None:
+    """Reject callbacks at admission, before the worker selects tokens."""
     request = _executor_request()
+    if not with_sampling_config:
+        request.sampling_config = None
     request.py_logits_post_processors = [lambda req_id, logits, ids, stream, client_id: None]
     with pytest.raises(ValueError) as excinfo:
         _validate_on_executor(request)

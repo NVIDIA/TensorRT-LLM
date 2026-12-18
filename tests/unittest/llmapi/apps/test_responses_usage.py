@@ -264,7 +264,7 @@ def test_a_streamed_response_counts_reasoning_tokens():
         token_ids=[1, 2, 3],
         disaggregated_params=None,
     )
-    result = SimpleNamespace(outputs=[output], _done=True, prompt_token_ids=[1], cached_tokens=0)
+    result = SimpleNamespace(outputs=[output], finished=True, prompt_token_ids=[1], cached_tokens=0)
     processor.process_single_output(result)
     frame = processor.get_final_response_non_store(result, tokenizer=_WordTokenizer())
     usage = json.loads(frame.split("data: ", 1)[1])["response"]["usage"]
@@ -363,9 +363,11 @@ def _serve(
 
     def generate_async(*, inputs, disaggregated_params=None, **kwargs):
         if isinstance(inputs, dict):
-            ids = inputs.get("prompt_token_ids") or tokenize_prompt(
-                tokenizer, inputs["prompt"], add_special_tokens=False
-            )
+            raw_ids = inputs.get("prompt_token_ids")
+            if raw_ids is not None:
+                ids = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+            else:
+                ids = tokenize_prompt(tokenizer, inputs["prompt"], add_special_tokens=False)
         else:
             ids = list(inputs)
         prompts.append(ids)
