@@ -463,14 +463,18 @@ def _submitted_prompt_embeds(llm: Any, prepared: Any) -> Any:
 IDS, MASK = [5, 0, 0, 6], [False, True, True, False]
 
 
+@pytest.mark.parametrize("positional", [False, True], ids=["restored", "rebuilt_positionally"])
 @pytest.mark.parametrize("request_kind", ["embeds_only", "masked"], ids=["embeds_only", "masked"])
-def test_preprocessed_submission_equals_direct_submission(request_kind: str) -> None:
+def test_preprocessed_submission_equals_direct_submission(
+    request_kind: str, positional: bool
+) -> None:
     """generate_async(preprocess(raw)) hands the executor what generate_async(raw) does.
 
     preprocess() splits the rows off before tokenizing, and its result survives the
-    serialization round trip PreprocessedInputs allows without being tokenized again.
+    serialization round trip PreprocessedInputs allows without being tokenized again,
+    or a rebuild from its fields in declaration order.
     """
-    from tensorrt_llm.llmapi.llm import BaseLLM
+    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 
     if request_kind == "embeds_only":
         raw, ids = {"prompt_embeds": _rows(4)}, [PLACEHOLDER_TOKEN_ID] * 4
@@ -482,6 +486,13 @@ def test_preprocessed_submission_equals_direct_submission(request_kind: str) -> 
     direct_llm, prepared_llm = _preprocessing_llm(ids), _preprocessing_llm(ids)
     direct = _submitted_prompt_embeds(direct_llm, dict(raw))
     preprocessed = pickle.loads(pickle.dumps(BaseLLM.preprocess(prepared_llm, dict(raw))))
+    if positional:
+        preprocessed = PreprocessedInputs(
+            preprocessed.prompt_token_ids,
+            preprocessed.multimodal_params,
+            preprocessed.encoder_input_token_ids,
+            preprocessed.prompt_embeds,
+        )
     tokenized = prepared_llm._preprocess.call_args.args[0]
     assert "prompt_embeds" not in tokenized and "prompt_embeds_mask" not in tokenized
     prepared_llm._preprocess.reset_mock()

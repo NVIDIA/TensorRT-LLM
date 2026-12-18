@@ -1922,7 +1922,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             item.timing["second_per_grid_t"] for item in items
             if "second_per_grid_t" in item.timing
         ]
-        second_per_grid_ts = (torch.tensor(time_scales, dtype=torch.float32)
+        # Built as HF builds the raw request's, in the default dtype, so both
+        # truncate the temporal positions alike.
+        second_per_grid_ts = (torch.tensor(time_scales)
                               if time_scales else None)
         mrope_input_ids = torch.tensor(prompt_token_ids,
                                        dtype=torch.long).unsqueeze(0)

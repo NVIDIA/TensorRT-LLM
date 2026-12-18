@@ -40,7 +40,8 @@ _NORMALIZATION_KEYS = ("image_mean", "image_std", "rescale_factor")
 # Text settings the vision encoder also reads: Qwen vision norms take their eps
 # from the text config.
 _TEXT_KEYS_READ_BY_VISION = ("rms_norm_eps",)
-# Switches HF processors default to on; hashed as effective values.
+# Switches HF processors default to on; hashed as effective values. HF keeps an
+# explicit null and skips the step, as with false.
 _NORMALIZATION_SWITCHES = ("do_rescale", "do_normalize")
 
 
@@ -205,7 +206,7 @@ def _normalization(model_dir: Path) -> dict[str, dict[str, object]]:
         if isinstance(config, dict):
             constants[file_names[0]] = {
                 **{key: config[key] for key in _NORMALIZATION_KEYS if key in config},
-                **{key: config.get(key, True) is not False for key in _NORMALIZATION_SWITCHES},
+                **{key: bool(config.get(key, True)) for key in _NORMALIZATION_SWITCHES},
             }
     return constants
 

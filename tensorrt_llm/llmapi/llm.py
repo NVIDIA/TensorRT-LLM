@@ -414,21 +414,21 @@ class PreprocessedInputs:
     once, directly or after serialization and restoration while the producing
     process is alive. You can build token-only inputs by hand.
 
-    `encoder_identity` is set when the request attached items or took an
-    encoder handoff stamped with one: the producing LLM's, else the items'
-    own. The LLM it is submitted to rejects another. None is not checked.
-
     ``prompt_embeds`` (prototype) holds the snapshot of a request's
     ``prompt_embeds`` rows, placed on ``prompt_token_ids`` by
     ``LLM.preprocess()``; set it only from there and treat it as opaque.
     ``generate_async`` snapshots its rows again at submission.
+
+    `encoder_identity` is set when the request attached items or took an
+    encoder handoff stamped with one: the producing LLM's, else the items'
+    own. The LLM it is submitted to rejects another. None is not checked.
     """
 
     prompt_token_ids: List[int]
     multimodal_params: Optional[MultimodalParams] = None
     encoder_input_token_ids: Optional[List[int]] = None
-    encoder_identity: Optional[str] = None
     prompt_embeds: Optional[PromptEmbeds] = None
+    encoder_identity: Optional[str] = None
 
 
 def _encoder_identity_stamps(

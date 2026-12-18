@@ -31,6 +31,8 @@ from test_common.moe_tactics import fp8_block_scales_moe_config
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm._torch.disaggregation.encoder_output import (
+    release_encoder_exports, take_encoder_exports)
 from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2_5_VLModel
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLModelBase
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -1034,6 +1036,8 @@ def test_video_encoder_handoff_preserves_timestamps(llms_and_encoder,
     assert handoff.multimodal_input_layout.prompt_token_ids == reference.prompt_token_ids
     assert handoff.mrope_position_ids_handle["tensor_size"][-1] == len(
         reference.prompt_token_ids)
+    # A second encode keeps the handoff below opened only by prefill.
+    _check_exported_mrope(llm, encoder, inputs)
     # Exercise a wire round trip without resending the raw video to prefill.
     handoff = DisaggregatedParams(
         **json.loads(json.dumps(dataclasses.asdict(handoff))))
@@ -1101,6 +1105,30 @@ def _video_inputs(llm: LLM, videos: list[VideoData]) -> dict:
     }
 
 
+def _check_exported_mrope(llm: LLM, encoder: MultimodalEncoder,
+                          inputs: dict) -> None:
+    """The encoder's exported MRoPE tensors equal the raw request's, value for value.
+
+    Encodes `inputs` once more and releases every export it does not open.
+    """
+    embeddings, mrope = take_encoder_exports(
+        encoder.generate_async(
+            copy.deepcopy(inputs)).result().disaggregated_params)
+    unopened = [*embeddings, *mrope]
+    try:
+        _, raw = llm.input_processor(copy.deepcopy(inputs), SamplingParams())
+        for name, handle in zip(("mrope_position_ids", "mrope_position_deltas"),
+                                mrope,
+                                strict=True):
+            unopened.remove(handle)
+            values = SharedTensorContainer.from_dict(
+                handle).get_local_view().cpu()
+            expected = raw["multimodal_data"]["mrope_config"][name]
+            assert values.tolist() == expected.tolist(), name
+    finally:
+        release_encoder_exports(unopened)
+
+
 def _encoded_inputs(llm: LLM, encoder: MultimodalEncoder, inputs: dict) -> dict:
     """The same request with its media encoded by `encode_media`.
 
@@ -1162,6 +1190,7 @@ def test_external_video_embeddings_match_raw_video(llms_and_encoder: tuple[
                                    sampling_params=sampling).result()
 
     external = _encoded_inputs(llm, encoder, inputs)
+    _check_exported_mrope(llm, encoder, inputs)
     processor: Any = llm.input_processor
     for item in external["multi_modal_embeddings"]["video"]:
         assert item["mm_embeddings"].device.type == "cpu"

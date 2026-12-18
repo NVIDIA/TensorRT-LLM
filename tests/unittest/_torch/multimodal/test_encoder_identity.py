@@ -217,6 +217,8 @@ def test_a_tensor_up_to_two_samples_is_read_whole(
         (_edit_json("preprocessor_config.json", "do_rescale", False), True),
         (_edit_json("video_preprocessor_config.json", "do_normalize", False), True),
         (_edit_json("video_preprocessor_config.json", "do_rescale", False), True),
+        (_edit_json("preprocessor_config.json", "do_normalize", None), True),
+        (_edit_json("video_preprocessor_config.json", "do_rescale", None), True),
         (_edit_json("preprocessor_config.json", "do_normalize", True), False),
         (_edit_json("video_preprocessor_config.json", "do_rescale", True), False),
         # HF reads processor_config.json sections before the legacy files.

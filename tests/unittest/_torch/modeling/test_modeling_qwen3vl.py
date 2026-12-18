@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable, List, Optional
+from typing import Callable, Generator, List, Optional
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -1939,15 +1939,19 @@ def test_qwen3_mixed_video_timestamps_use_explicit_source_indices(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "model, record",
+    "model, record, tokens_per_second, positions",
     [
         (
             "qwen3",
             {"total_num_frames": 17, "fps": np.float32(30.0), "frames_indices": [0, 5, 11, 16]},
+            None,
+            None,
         ),
         (
             "qwen2.5",
             {"total_num_frames": 90, "fps": np.float64(30.0), "frames_indices": [0, 30, 59, 89]},
+            None,
+            [0, 3],
         ),
         # The frame rate follows from a NumPy duration.
         (
@@ -1957,17 +1961,28 @@ def test_qwen3_mixed_video_timestamps_use_explicit_source_indices(
                 "duration": np.float64(3.0),
                 "frames_indices": [0, 30, 59, 89],
             },
+            None,
+            [0, 3],
+        ),
+        # 0.08 s per grid has no exact float32; HF's raw tensor is float32 too.
+        (
+            "qwen2.5",
+            {"total_num_frames": 4, "fps": 25.0, "frames_indices": [0, 1, 2, 3]},
+            25,
+            [0, 1],
         ),
     ],
-    ids=["qwen3_fps", "qwen2.5_fps", "qwen2.5_duration"],
+    ids=["qwen3_fps", "qwen2.5_fps", "qwen2.5_duration", "qwen2.5_inexact_float32_interval"],
 )
 def test_exported_timing_of_a_numpy_clock_reproduces_the_raw_video(
-    model: str, record: dict
+    model: str, record: dict, tokens_per_second: int | None, positions: list[int] | None
 ) -> None:
-    """A NumPy-typed source clock gives the model the same timing raw and attached."""
+    """A source clock stored inexactly gives the model the same timing raw and attached."""
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor(model)
+    if tokens_per_second is not None:
+        processor.config.vision_config.tokens_per_second = tokens_per_second
     video = VideoData(np.zeros((4, 32, 32, 3), dtype=np.uint8), {})
     options = {"videos_kwargs": {"video_metadata": [record], "do_resize": False}}
     tokenizer = processor.processor.tokenizer
@@ -1985,10 +2000,10 @@ def test_exported_timing_of_a_numpy_clock_reproduces_the_raw_video(
         # The mRoPE temporal index truncates t * (second_per_grid_t * tokens_per_second).
         scale = processor.config.vision_config.tokens_per_second
         raw = float(result["second_per_grid_ts"][0]) * scale
-        attached = (
-            float(torch.tensor([timing["second_per_grid_ts"]], dtype=torch.float32)[0]) * scale
+        attached = float(torch.tensor([timing["second_per_grid_ts"]])[0]) * scale
+        assert (
+            [int(t * raw) for t in range(2)] == [int(t * attached) for t in range(2)] == positions
         )
-        assert [int(t * raw) for t in range(2)] == [int(t * attached) for t in range(2)] == [0, 3]
 
 
 @pytest.mark.cpu_only
@@ -2351,24 +2366,56 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
         )
 
 
+@pytest.fixture
+def default_dtype(request: pytest.FixtureRequest) -> Generator[torch.dtype, None, None]:
+    """Sets torch's default dtype for the test and restores it afterwards."""
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(request.param)
+    try:
+        yield request.param
+    finally:
+        torch.set_default_dtype(previous)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "clock,seconds",
+    "clock,seconds,tokens_per_second,default_dtype",
     [
         # A complete clip of a 0.5 fps source gives each temporal patch 4 s, so time is scaled.
-        ({"total_num_frames": 4, "fps": 0.5, "frames_indices": [0, 1, 2, 3]}, 4.0),
+        (
+            {"total_num_frames": 4, "fps": 0.5, "frames_indices": [0, 1, 2, 3]},
+            4.0,
+            None,
+            torch.float32,
+        ),
         # Both groups show one source instant: zero seconds per grid.
-        ({"total_num_frames": 300, "fps": 30.0, "frames_indices": [0, 0, 0, 0]}, 0.0),
+        (
+            {"total_num_frames": 300, "fps": 30.0, "frames_indices": [0, 0, 0, 0]},
+            0.0,
+            None,
+            torch.float32,
+        ),
+        # HF builds the raw timing in the default dtype; at float64, 0.08 s per grid
+        # reaches temporal patch 25 as 8 positions, and as 7 in float32.
+        (
+            {"total_num_frames": 52, "fps": 25.0, "frames_indices": list(range(52))},
+            0.08,
+            4,
+            torch.float64,
+        ),
     ],
-    ids=["complete", "one-instant"],
+    ids=["complete", "one-instant", "float64-default"],
+    indirect=["default_dtype"],
 )
 def test_qwen2_5_image_and_video_embeddings_match_processor_path(
-    clock: dict, seconds: float
+    clock: dict, seconds: float, tokens_per_second: int | None, default_dtype: torch.dtype
 ) -> None:
     """An image then a video in one Qwen2.5-VL prompt match the raw-media ids and mRoPE."""
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen2.5")
+    if tokens_per_second is not None:
+        processor.config.vision_config.tokens_per_second = tokens_per_second
     tokenizer = processor.processor.tokenizer
     processor._tokenizer = tokenizer
     for key, token in (
@@ -2378,7 +2425,9 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path(
         ("vision_end_token_id", "<|vision_end|>"),
     ):
         setattr(processor.config, key, tokenizer.convert_tokens_to_ids(token))
-    frames = np.random.default_rng(0).integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
+    frames = np.random.default_rng(0).integers(
+        0, 256, (len(clock["frames_indices"]), 64, 64, 3), dtype=np.uint8
+    )
     prompt = (
         "<|vision_start|><|image_pad|><|vision_end|>x<|vision_start|><|video_pad|><|vision_end|>"
     )
