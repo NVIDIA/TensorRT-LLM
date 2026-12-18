@@ -128,8 +128,8 @@ own absolute paths.
 | (a) — pinned | non-empty | ignored | `image` used verbatim. Reproducible, recommended for benchmarking. |
 | (b) — auto-resolve | empty / unset | used as key name | Resolved from `${YOUR_TRTLLM_PATH}/jenkins/current_image_tags.properties` by `image_var=` key. |
 
-- `image` — Full image URI (mode a). URIs beginning with `urm.nvidia.com/` are
-  auto-rewritten to enroot form (`urm.nvidia.com#`); the script is a no-op if you
+- `image` — Full image URI (mode a). URIs beginning with `artifactory.nvidia.com/` are
+  auto-rewritten to enroot form (`artifactory.nvidia.com#`); the script is a no-op if you
   already passed the enroot form.
 - `image_var` — Key in `current_image_tags.properties` (mode b). Common keys:
   `LLM_DOCKER_IMAGE` (x86 — H100 / B200), `LLM_SBSA_DOCKER_IMAGE` (SBSA — GB200).

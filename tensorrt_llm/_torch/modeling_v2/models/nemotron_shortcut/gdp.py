@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -112,6 +112,7 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
     slots = meta.state_indices[: md.seq_lens.shape[0]]
     decodes = slots.shape[0] - contexts
     width = generation_width(n_rows - ctx_tokens, decodes)
+    intermediate_indices = getattr(md.kv_cache_manager, "intermediate_state_indices", None)
     return GdpStep(
         contexts,
         ctx_tokens,
@@ -121,7 +122,9 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
         meta.has_initial_states[:contexts] if contexts else None,
         meta.query_start_loc[: contexts + 1] if contexts else None,
         meta.query_start_loc_long[: contexts + 1] if contexts else None,
-        md.kv_cache_manager.intermediate_state_indices[:decodes] if decodes and width > 1 else None,
+        intermediate_indices[:decodes]
+        if decodes and width > 1 and intermediate_indices is not None
+        else None,
     )
 
 
@@ -246,9 +249,10 @@ def _recurrent_rows(
         resumed = meta.has_initial_states[:contexts] if contexts else None
         offsets = meta.query_start_loc[: contexts + 1] if contexts else None
         long_bounds = meta.query_start_loc_long[: contexts + 1] if contexts else None
+        intermediate_indices = getattr(md.kv_cache_manager, "intermediate_state_indices", None)
         intermediate_rows = (
-            md.kv_cache_manager.intermediate_state_indices[:decodes]
-            if decodes and tokens_per_decode > 1
+            intermediate_indices[:decodes]
+            if decodes and tokens_per_decode > 1 and intermediate_indices is not None
             else None
         )
     ring_seeded = False
@@ -348,6 +352,7 @@ def _recurrent_rows(
             md._gdp_ctx_cu_cache = (contexts, ctx_tokens, longest, cu_cpu)
         pool, pool_slots = cache.temporal, slots[:contexts]
         gathered_fp32 = False
+        slots_cpu: Sequence[int] | torch.Tensor | None = None
         if pool.dtype != torch.float32:
             fp32_cache = getattr(md, "_gdp_fp32_state_cache", None)
             need_shape = (contexts, *pool.shape[1:])
@@ -367,7 +372,19 @@ def _recurrent_rows(
                 cache.temporal, pool, pool_slots, resumed, meta.use_initial_states
             )
             pool_slots = arange_i32[:contexts]
+            slots_cpu = range(contexts)
             gathered_fp32 = True
+        else:
+            meta_slots_cpu = getattr(meta, "state_indices_cpu", None)
+            if meta_slots_cpu is not None:
+                slots_cpu = meta_slots_cpu[:contexts]
+            else:
+                ctx_slots_cache = getattr(md, "_gdp_ctx_slots_cpu_cache", None)
+                if ctx_slots_cache is not None and ctx_slots_cache[0] == contexts:
+                    slots_cpu = ctx_slots_cache[1]
+                elif not torch.cuda.is_current_stream_capturing():
+                    slots_cpu = pool_slots.tolist()
+                    md._gdp_ctx_slots_cpu_cache = (contexts, slots_cpu)
         context = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], pool)
         prefilled = None
         if not core.batch_invariant and supports_chunked_prefill(*context, longest):
@@ -381,6 +398,7 @@ def _recurrent_rows(
                 longest=longest,
                 g_lin=g_lin[:ctx_tokens] if g_lin is not None else None,
                 skip_zero=gathered_fp32,
+                slots_cpu=slots_cpu,
             )
         if prefilled is None:
             prefill = gdp_ordered_prefill if supports_ordered_prefill(*context) else _prefill

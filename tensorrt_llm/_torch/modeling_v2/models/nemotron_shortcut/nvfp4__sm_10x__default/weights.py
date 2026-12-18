@@ -28,37 +28,10 @@ from ..manifest import (
 )
 from .ops import Fp8Projection, Nvfp4Projection
 
-_NVFP4_DRAFT_DENSE_SCALE_SUFFIX = {
-    "mtp_o": "_o_input_scale",
-    "mtp_shared_up": "_shared_up_input_scale",
-    "mtp_shared_down": "_shared_down_input_scale",
-}
-
 
 def _nvfp4_draft_experts() -> bool:
-    """Quantize excluded BF16 MTP routed experts to NVFP4 at load time.
-
-    Exists because checkpoints may leave repeated MTP draft experts unquantized in BF16 while
-    NVFP4 allows them to run on the Blackwell fused expert kernels. Default is on ("1"); set
-    ``TLLM_SHORTCUT_NVFP4_DRAFT_EXPERTS=0`` or ``FORCE_DETERMINISTIC=1`` to keep them in BF16.
-    """
-    return (
-        os.environ.get("TLLM_SHORTCUT_NVFP4_DRAFT_EXPERTS", "1") == "1"
-        and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
-    )
-
-
-def _nvfp4_draft_dense() -> bool:
-    """Quantize excluded BF16 MTP dense projections to NVFP4 at load time.
-
-    Exists to allow testing NVFP4 quantization of unquantized MTP dense layers without exporting a
-    new checkpoint. Default is off ("0"); set ``TLLM_SHORTCUT_NVFP4_DRAFT_DENSE=1`` (without
-    ``FORCE_DETERMINISTIC=1``) to enable load-time quantization.
-    """
-    return (
-        os.environ.get("TLLM_SHORTCUT_NVFP4_DRAFT_DENSE", "0") == "1"
-        and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
-    )
+    """Quantize excluded BF16 MTP routed experts to NVFP4 unless FORCE_DETERMINISTIC=1."""
+    return os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
 
 
 @dataclass
@@ -169,16 +142,6 @@ def projection_parts(
         ):
             raise ValueError(f"{name}: conflicting mixed-precision and exclusion rules")
         if not bank:
-            if (
-                allow_draft_quant
-                and _nvfp4_draft_dense()
-                and len(sources) == 1
-                and name in _NVFP4_DRAFT_DENSE_SCALE_SUFFIX
-                and shape[-1] % 64 == 0
-                and shape[-2] >= 128
-            ):
-                ((key, windows),) = sources.items()
-                return [Projection(name, key, "NVFP4", shape, windows, quantize_from_bf16=True)]
             return []
         # The mixed export stores unquantized draft experts one tensor per expert.
         ((key, windows),) = sources.items()
@@ -403,28 +366,6 @@ def _load_bf16_bank_as_nvfp4(
         w[name + "_weight_scale"][i].copy_(scales.reshape(-1).view(torch.uint8))
 
 
-def _load_bf16_dense_as_nvfp4(
-    part: Projection,
-    w: Mapping[str, torch.nn.Parameter],
-    weights: Mapping[str, Any],
-    input_scale: float,
-) -> None:
-    name = part.name
-    rows, cols = part.shape
-    padded = w[name].shape[0]
-    device = w[name].device
-    w[name + "_input_scale"].fill_(input_scale)
-    buf = torch.zeros((padded, cols), device=device, dtype=torch.bfloat16)
-    load_unquantized(
-        buf[:rows], [(part.source, src, dst, None) for src, dst in part.windows], weights
-    )
-    ws2 = buf[:rows].abs().amax().float().clamp_min(1e-12) / (6.0 * 448.0)
-    w[name + "_weight_scale_2"].copy_(ws2.reshape_as(w[name + "_weight_scale_2"]))
-    packed, scales = fp4_quantize(buf, ws2.reciprocal().reshape(1), 16, False, True)
-    w[name].copy_(packed)
-    w[name + "_weight_scale"].copy_(scales.reshape(-1).view(torch.uint8))
-
-
 def _read_host_expert_plane(
     name: str,
     expert: int,
@@ -561,20 +502,12 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
             continue
         load_unquantized(core.w[name], entries, weights)
     for part in deferred_bf16:
-        if part.is_bank:
-            suffix = (
-                "_experts_down_inv_input_scale"
-                if part.name.endswith("_experts_down")
-                else "_experts_up_inv_input_scale"
-            )
-            _load_bf16_bank_as_nvfp4(
-                part, core.w, weights, _trunk_scalar(core.w, suffix, 6.0 * 448.0)
-            )
-        else:
-            suffix = _NVFP4_DRAFT_DENSE_SCALE_SUFFIX[part.name]
-            _load_bf16_dense_as_nvfp4(
-                part, core.w, weights, _trunk_scalar(core.w, suffix, 1.0 / (6.0 * 448.0))
-            )
+        suffix = (
+            "_experts_down_inv_input_scale"
+            if part.name.endswith("_experts_down")
+            else "_experts_up_inv_input_scale"
+        )
+        _load_bf16_bank_as_nvfp4(part, core.w, weights, _trunk_scalar(core.w, suffix, 6.0 * 448.0))
     _share_experts(core, weights)
 
     head = model.lm_head

@@ -23,7 +23,12 @@ def nvfp4_fi_gemm_supported(
     out_dtype: torch.dtype,
 ) -> bool:
     """Return True when the FlashInfer CuTe-DSL NVFP4 GEMM path supports this shape."""
-    if _fi_mm_fp4 is None or out_dtype != torch.bfloat16:
+    if (
+        _fi_mm_fp4 is None
+        or out_dtype != torch.bfloat16
+        or not packed.is_cuda
+        or torch.cuda.get_device_capability(packed.device) not in ((10, 0), (10, 3))
+    ):
         return False
     m, half_k = packed.shape
     padded_n = weight.shape[0]

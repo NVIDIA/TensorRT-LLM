@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Mixed-precision text-generation target for Blackwell."""
+"""Mixed-precision text-generation target for Blackwell and Rubin."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from .ops import (
     Fp8Projection,
     Nvfp4Projection,
     fused_nvfp4_experts,
-    grouped_experts,
     grouped_quantized_experts,
     make_merged_fp8_outputs,
     nvfp4_low_m_available,
@@ -156,9 +155,19 @@ class Nvfp4Decoder(ShortcutDecoder):
     def _moe_views(self, prefix: str) -> dict[str, Any]:
         views = super()._moe_views(prefix)
         up, down = views["experts_up"], views["experts_down"]
+        placement = views.get("placement")
+        online_scales_uniform = (
+            placement is None
+            or not placement.online
+            or (
+                getattr(self, "uniform_expert_scales", {}).get(f"{prefix}experts_up", False)
+                and getattr(self, "uniform_expert_scales", {}).get(f"{prefix}experts_down", False)
+            )
+        )
         if (
             IS_CUTLASS_DSL_AVAILABLE
             and is_blackwell_datacenter()
+            and online_scales_uniform
             and isinstance(up, Nvfp4Projection)
             and isinstance(down, Nvfp4Projection)
             and up.weight.shape[0] > 0
@@ -177,38 +186,15 @@ class Nvfp4Decoder(ShortcutDecoder):
                 or self.model_config.moe_disable_finalize_fusion,
             )
         else:
-            views["expert_op"] = grouped_quantized_experts
+            views["use_nvfp4_ag"] = False
+            if not isinstance(up, torch.Tensor):
+                views["expert_op"] = grouped_quantized_experts
         return views
 
-    def _grouped_experts(
-        self,
-        x: torch.Tensor,
-        expert_ids: torch.Tensor,
-        scores: torch.Tensor,
-        up: Any,
-        down: Any,
-        ep_rank: int,
-        clamp: float,
-        *,
-        x_fp4: tuple[torch.Tensor, torch.Tensor] | None = None,
-        online: bool = False,
-    ) -> torch.Tensor:
-        # Online EPLB updates per-slot calibration in place, so keep it on the masked GEMM loop.
-        slots = None if (self.batch_invariant or online) else up.weight.shape[0] * self.moe_ep_size
-        return grouped_experts(
-            x,
-            expert_ids,
-            scores,
-            up,
-            down,
-            ep_rank,
-            clamp,
-            num_slots=slots,
-            x_fp4=x_fp4,
-            batch_invariant=self.batch_invariant,
-        )
+    _grouped_experts = staticmethod(grouped_quantized_experts)
 
 
 class ShortcutNvfp4ForCausalLM(ShortcutForCausalLM):
     decoder_cls = Nvfp4Decoder
     weight_loader = staticmethod(load)
+    supports_nvfp4_kv_cache = True

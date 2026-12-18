@@ -11,7 +11,7 @@ import torch
 from torch.nn import functional as F
 
 from .attention_metadata import attention_step_args
-from .decoder import add_rms_norm, embedding_ids, fused_rms_norm, rms_norm
+from .decoder import add_rms_norm, embedding_ids, fused_rms_norm
 from .kernels.dense.mtp_eh_norm import supports_mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm import mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm_fp8 import mtp_embed_eh_norm_fp8
@@ -19,16 +19,17 @@ from .ops.norm.mtp_embed_eh_norm_nvfp4 import mtp_embed_eh_norm_nvfp4
 
 
 def _embed_eh_norm_q(
+    core: Any,
     ids: torch.Tensor,
     embed_tokens: torch.Tensor,
     hidden_states: torch.Tensor,
     enorm: torch.Tensor,
     hnorm: torch.Tensor,
-    eps: float,
     plan: Any,
     fused: bool,
 ) -> tuple[torch.Tensor, Any]:
     """Fuse embedding lookup, dual RMSNorm, concatenation, and optional input quantization."""
+    eps = core.eps
     if fused and supports_mtp_embed_eh_norm(ids, embed_tokens, hidden_states, enorm, hnorm):
         rows = hidden_states.shape[0]
         if plan is not None and plan.wants(rows):
@@ -50,7 +51,7 @@ def _embed_eh_norm_q(
         fused_rms_norm(hidden_states, hnorm, eps, out=joined[:, width:])
         return joined, None
     joined = torch.cat(
-        (rms_norm(embedding, enorm, eps), rms_norm(hidden_states, hnorm, eps)),
+        (core._norm(embedding, enorm), core._norm(hidden_states, hnorm)),
         dim=-1,
     )
     return joined, None
@@ -128,15 +129,14 @@ class DraftLayer:
                     release_placement=False,
                 )
             return hidden_states
-
         fused = not core.batch_invariant
         joined, joined_q = _embed_eh_norm_q(
+            core,
             embedding_ids(input_ids),
             embed_tokens,
             hidden_states,
             weights["enorm"],
             weights["hnorm"],
-            core.eps,
             weights.get("plan_eh"),
             fused,
         )
@@ -158,6 +158,13 @@ class DraftLayer:
         if pick_rows is not None:
             x = x[pick_rows]
             mixed = mixed[pick_rows]
+        if core.batch_invariant:
+            x = x + mixed
+            moe_input = core._norm(x, weights["pre_moe_norm"])
+            x = x + core.moe(
+                weights, moe_input, moe_input, sizes, core.tp_reduce, release_placement=False
+            )
+            return core._norm(x, weights["final_norm"])
         # Both expert paths consume the post-attention state of this ordinary residual block.
         # Each residual addition runs in the norm that follows it.
         x, moe_input = add_rms_norm(x, (mixed,), weights["pre_moe_norm"], core.eps, fused=fused)

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import itertools
-import os
 import weakref
 from dataclasses import dataclass
 from typing import Any
@@ -31,7 +30,7 @@ from .ops.attention.index_split_lamport import (
 from .ops.attention.index_topk_rows import index_topk_rows
 from .ops.attention.index_topk_rows_fp16 import index_topk_rows_fp16
 from .ops.attention.index_topk_rows_unsorted import index_topk_rows_unsorted
-from .ops.attention.index_union import index_union, mtp_union_smem
+from .ops.attention.index_union import index_union
 from .ops.attention.qsa_paged_kv_store_nvfp4 import qsa_paged_kv_store_nvfp4
 from .ops.attention.qsa_paged_sparse_gqa_nvfp4 import qsa_paged_sparse_gqa_nvfp4
 from .ops.attention.union_sparse_attention import (
@@ -44,64 +43,13 @@ _PREFILL_ROWS = 16
 _DECODE_ROWS = 16
 _SCORE_COLS = 64
 _PREFILL_SCORE_BYTES = 1 << 30
+_DECODE_SCORE_BYTES = 1400 * (1 << 20)
 _UNION_BLOCK_N = 64
 _CONTEXT_BLOCK_N = 128
-
-# Skips per-row sorting before sparse decode attention because softmax reduction is order-invariant.
-# Default is on ("1"); set TLLM_SHORTCUT_UNSORTED_DECODE_ATTN=0 to sort decode indices ascending.
-_UNSORTED_DECODE_ATTN = os.environ.get("TLLM_SHORTCUT_UNSORTED_DECODE_ATTN", "1") == "1"
-
-# Caps the persistent decode index-score workspace in bytes per rank so long contexts fit in VRAM.
-# Default is 1400 MiB; lower TLLM_SHORTCUT_DECODE_SCORE_BYTES if KV cache headroom is tight.
-_DECODE_SCORE_BYTES = int(os.environ.get("TLLM_SHORTCUT_DECODE_SCORE_BYTES", str(1400 * (1 << 20))))
-
-# Enables union-tiled sparse attention and per-row SMEM sorting for NVFP4 K/V caches.
-# Default is on ("1"); set TLLM_SHORTCUT_UNION_ATTENTION=0 to keep the baseline per-row path.
-_UNION_ATTENTION = os.environ.get("TLLM_SHORTCUT_UNION_ATTENTION", "1") == "1"
-
-# Attends generation rows of one request over the union of their top-k indices instead of per-row.
-# Default is off ("0"); set TLLM_SHORTCUT_UNION_DECODE=1 to test union decoding on NVFP4 K/V.
-_UNION_DECODE = os.environ.get("TLLM_SHORTCUT_UNION_DECODE", "0") == "1"
-
-# Enables O(1)-in-seqlen SMEM union of MTP verification rows with a compact membership mask.
-# Default is off ("0"); set TLLM_SHORTCUT_MTP_UNION_DECODE=1 for large-batch MTP decode tuning.
-_MTP_UNION_DECODE = os.environ.get("TLLM_SHORTCUT_MTP_UNION_DECODE", "0") == "1"
-
-# Sets the minimum request count that activates the SMEM MTP decode union path.
-# Default is 64; adjust TLLM_SHORTCUT_MTP_UNION_MIN_REQS when tuning MTP union crossovers.
-_MTP_UNION_MIN_REQS = int(os.environ.get("TLLM_SHORTCUT_MTP_UNION_MIN_REQS", "64"))
-
-# Overrides the row height of Triton union prefill attention tiles when set to a positive integer.
-# Default is 0 (auto via rows_per_tile); set TLLM_SHORTCUT_UNION_PREFILL_ROWS for tile tuning.
-_UNION_PREFILL_ROWS = int(os.environ.get("TLLM_SHORTCUT_UNION_PREFILL_ROWS", "0"))
-
-# Enables the 2-CTA Blackwell CuTe DSL sparse context attention kernel over decoded FP16 K/V.
-# Default is on ("1"); set TLLM_SHORTCUT_CONTEXT_KERNEL=0 to use the Triton union kernel instead.
-_CONTEXT_KERNEL = os.environ.get("TLLM_SHORTCUT_CONTEXT_KERNEL", "1") == "1"
-
-# Splits decode index scoring and top-k across TP ranks and gathers selections via Lamport IPC.
-# Default is on ("1"); set TLLM_SHORTCUT_INDEX_SPLIT=0 to duplicate decode scoring on every TP rank.
-_INDEX_SPLIT = os.environ.get("TLLM_SHORTCUT_INDEX_SPLIT", "1") == "1"
-
-# Sets the minimum context length that activates TP decode index splitting past its gather latency.
-# Default is 32768; raise or lower TLLM_SHORTCUT_INDEX_SPLIT_MIN_SEQ to retune the crossover.
-_INDEX_SPLIT_MIN_SEQ = int(os.environ.get("TLLM_SHORTCUT_INDEX_SPLIT_MIN_SEQ", "32768"))
-
-# Uses FP16 index score buffers and FP16 self-sampling top-k on DEP/TP1 to halve score bandwidth.
-# Default is on ("1"); set TLLM_SHORTCUT_FP16_INDEX_LOGITS=0 to keep FP32 index scores everywhere.
-_FP16_INDEX_LOGITS = os.environ.get("TLLM_SHORTCUT_FP16_INDEX_LOGITS", "1") == "1"
-
-# Sets the minimum sequence length for FP16 index scores so short contexts keep FP32 precision.
-# Default is 4096; raise TLLM_SHORTCUT_FP16_INDEX_MIN_SEQ to restrict FP16 scores to longer prompts.
-_FP16_INDEX_MIN_SEQ = int(os.environ.get("TLLM_SHORTCUT_FP16_INDEX_MIN_SEQ", "4096"))
-
-# Caps total KV tokens*heads decoded into contiguous FP16 for unified mixed context+decode steps.
-# Default is 524288; lower TLLM_SHORTCUT_DENSE_KV_ALL_TOKENS if decoded K/V scratch is too large.
-_DENSE_KV_ALL_TOKENS = int(os.environ.get("TLLM_SHORTCUT_DENSE_KV_ALL_TOKENS", str(1 << 19)))
-
-# Caps context-only KV tokens*heads decoded into contiguous FP16 when mixed decode rows are long.
-# Default is 2097152; set TLLM_SHORTCUT_DENSE_KV_TOKENS=0 to disable dense FP16 K/V decoding.
-_DENSE_KV_TOKENS = int(os.environ.get("TLLM_SHORTCUT_DENSE_KV_TOKENS", str(1 << 21)))
+_INDEX_SPLIT_MIN_SEQ = 32768
+_FP16_INDEX_MIN_SEQ = 4096
+_DENSE_KV_ALL_TOKENS = 1 << 19
+_DENSE_KV_TOKENS = 1 << 21
 
 
 class _Layout:
@@ -150,11 +98,10 @@ class _Tiles:
     request: torch.Tensor | None
     max_rows: int
     splits: int = 1
-    sorted_rows: bool = False
+    per_row: bool = False
     kv_base: torch.Tensor | None = None
     block_n: int = _UNION_BLOCK_N
     items: bool = False
-    mtp_union: bool = False
 
 
 @dataclass
@@ -192,8 +139,6 @@ class _DecodeSplit:
     lengths: torch.Tensor
     tile_starts: torch.Tensor
     tile_sizes: torch.Tensor
-    attn_row0: torch.Tensor
-    attn_rows: torch.Tensor
     splits: int
     gathered: torch.Tensor
 
@@ -203,16 +148,8 @@ class _DecodeBuffers:
     indices: torch.Tensor
     pool_rows: torch.Tensor | None
     logits: torch.Tensor
-    bits: torch.Tensor | None = None
-    scratch: torch.Tensor | None = None
-    union: torch.Tensor | None = None
-    union_count: torch.Tensor | None = None
     row_starts: torch.Tensor | None = None
     gathered: torch.Tensor | None = None
-    mtp_scratch: torch.Tensor | None = None
-    mtp_union: torch.Tensor | None = None
-    mtp_mask: torch.Tensor | None = None
-    mtp_count: torch.Tensor | None = None
 
 
 _WARMED: dict[tuple[Any, ...], bool] = {}
@@ -224,24 +161,22 @@ def _union_kernels_run(
     page_size: int,
     topk: int,
     height: int,
-    decode: bool,
 ) -> bool:
-    """Check once per eager shape whether union sparse attention kernels compile and launch."""
-    key = (tuple(q.shape[1:]), q.stride(0), page_size, topk, height, decode, q.device.index)
+    """Check once per eager shape whether union sparse context kernels compile and launch."""
+    key = (tuple(q.shape[1:]), q.stride(0), page_size, topk, height, q.device.index)
     ok = _WARMED.get(key)
     if ok is not None:
         return ok
     if torch.cuda.is_current_stream_capturing():
         return True
     try:
-        _warm_union_kernels(q, planes, page_size, topk, height, decode)
+        _warm_union_kernels(q, planes, page_size, topk, height)
         ok = True
     except (RuntimeError, ValueError, ImportError, triton.OutOfResources) as error:
         ok = False
-        steps = "generation" if decode else "context"
         logger.warning(
             "Nemotron Shortcut union sparse attention: the per-row sparse attention serves the "
-            f"{steps} steps of this shape from now on, after {type(error).__name__}: {error}"
+            f"context steps of this shape from now on, after {type(error).__name__}: {error}"
         )
     _WARMED[key] = ok
     return ok
@@ -253,9 +188,8 @@ def _warm_union_kernels(
     page_size: int,
     topk: int,
     height: int,
-    decode: bool,
 ) -> None:
-    """Compile the union selection and sparse attention kernel variants before steady serving."""
+    """Compile the union selection and sparse context attention variants before steady serving."""
     k_data, v_data, k_scales, v_scales, _kv_scales, block_table = planes
     n = min(q.shape[0], page_size)
     i32 = dict(dtype=torch.int32, device=q.device)
@@ -268,35 +202,28 @@ def _warm_union_kernels(
     scratch = torch.empty(n, 2, **i32)
     union = torch.empty(n, topk, **i32)
     count = torch.empty(n, **i32)
-    rows = torch.arange(n, **i32)
-    ones = torch.ones(n, **i32)
-    index_union(indices, lengths, rows, ones, bits, scratch, union, count, pad=True)
     for expand in (False, True):
         index_union(indices, lengths, zero, tile_rows, bits, scratch, union, count, expand=expand)
-        if not decode:
-            index_union(
-                indices,
-                lengths,
-                zero,
-                tile_rows,
-                bits,
-                scratch,
-                union,
-                count,
-                expand=expand,
-                row_programs=n,
-            )
-    sources: list[Any] = [None]
-    if not decode:
-        decoded = decode_kv_nvfp4(
-            k_data, v_data, k_scales, v_scales, block_table, zero, tile_rows, zero, n, n
+        index_union(
+            indices,
+            lengths,
+            zero,
+            tile_rows,
+            bits,
+            scratch,
+            union,
+            count,
+            expand=expand,
+            row_programs=n,
         )
-        sources.append((*decoded, zero))
-        decode_kv_nvfp4(
-            k_data, v_data, k_scales, v_scales, block_table, zero, tile_rows, zero, n, n, True
-        )
+    decoded = decode_kv_nvfp4(
+        k_data, v_data, k_scales, v_scales, block_table, zero, tile_rows, zero, n, n
+    )
+    decode_kv_nvfp4(
+        k_data, v_data, k_scales, v_scales, block_table, zero, tile_rows, zero, n, n, True
+    )
+    sources: list[Any] = [None, (decoded, zero)]
     for causal in (True, False):
-        block_n = _UNION_BLOCK_N if decode and not causal else _CONTEXT_BLOCK_N
         for dense in sources:
             for splits in (1, 2):
                 union_sparse_attention_nvfp4(
@@ -314,31 +241,9 @@ def _warm_union_kernels(
                     height,
                     causal=causal,
                     splits=splits,
-                    block_n=block_n,
+                    block_n=_CONTEXT_BLOCK_N,
                     dense_kv=dense,
                 )
-    if decode and _MTP_UNION_DECODE:
-        cmask = torch.ones(1, topk, dtype=torch.uint8, device=q.device)
-        for splits in (1, 2):
-            union_sparse_attention_nvfp4(
-                q[:n],
-                *planes,
-                zero,
-                tile_rows,
-                zero,
-                lengths,
-                union,
-                count,
-                cmask,
-                page_size,
-                1.0,
-                height,
-                causal=False,
-                splits=splits,
-                block_n=_CONTEXT_BLOCK_N,
-                num_warps=8,
-                compact_mask=True,
-            )
 
 
 def _union_splits(num_tiles: int, num_sms: int, max_splits: int) -> int:
@@ -428,14 +333,7 @@ class IndexPlan:
     ) -> bool:
         """Return whether the union sparse attention kernels are ready for this step."""
         if self.num_ctx_tokens:
-            return _union_kernels_run(q, planes, page_size, self.topk, self.context_rows, False)
-        if _UNION_DECODE or (
-            _MTP_UNION_DECODE
-            and self.verify_width >= 2
-            and self.buffers is not None
-            and self.buffers.mtp_union is not None
-        ):
-            return _union_kernels_run(q, planes, page_size, self.topk, self.verify_width, True)
+            return _union_kernels_run(q, planes, page_size, self.topk, self.context_rows)
         return True
 
     def store(self, layer: int, keys: torch.Tensor) -> None:
@@ -670,7 +568,7 @@ class IndexPlan:
                 splits=tiles.splits,
                 block_n=tiles.block_n,
                 output=out,
-                dense_kv=None if decoded is None else (*decoded, tiles.kv_base),
+                dense_kv=None if decoded is None else (decoded, tiles.kv_base),
             )
             return out.flatten(1), None
 
@@ -691,23 +589,19 @@ class IndexPlan:
                 max_union_tiles = 0
                 for w in self.passes:
                     wt = w.attn
-                    if wt.sorted_rows and _UNSORTED_DECODE_ATTN and not self.batch_invariant:
+                    if wt.per_row:
                         continue
                     wn = w.end - w.start
                     w_tiles = wt.row0.numel()
                     max_union_tiles = max(max_union_tiles, w_tiles)
-                    if wt.sorted_rows:
-                        max_union_elems = max(max_union_elems, w_tiles * self.topk)
-                    else:
-                        ww = triton.cdiv(w.width, 32)
-                        max_bits_elems = max(max_bits_elems, wn * ww)
-                        max_scratch_elems = max(max_scratch_elems, w_tiles * 2 * ww)
-                        max_union_elems = max(
-                            max_union_elems, w_tiles * min(ww * 32, wt.max_rows * self.topk)
-                        )
+                    ww = triton.cdiv(w.width, 32)
+                    max_bits_elems = max(max_bits_elems, wn * ww)
+                    max_scratch_elems = max(max_scratch_elems, w_tiles * 2 * ww)
+                    max_union_elems = max(
+                        max_union_elems, w_tiles * min(ww * 32, wt.max_rows * self.topk)
+                    )
                 step_scratch = (
                     torch.zeros(max_n, dtype=torch.int32, device=q.device),
-                    torch.empty(1, 1, dtype=torch.int32, device=q.device),
                     torch.empty(max_logits_elems, dtype=l_dtype, device=q.device),
                     torch.empty(max_n, self.topk, dtype=torch.int32, device=q.device),
                     torch.empty(max_bits_elems, dtype=torch.int32, device=q.device)
@@ -727,7 +621,6 @@ class IndexPlan:
                 self._step_scratch = step_scratch
             (
                 zero_rs,
-                dummy_1x1,
                 step_logits,
                 step_indices,
                 step_bits,
@@ -744,31 +637,12 @@ class IndexPlan:
             tiles = work.attn
             buffers = self.buffers
             if buffers is None:
-                words = triton.cdiv(work.width, 32)
-                num_tiles = tiles.row0.numel()
                 aligned_w = triton.cdiv(work.width, l_align) * l_align
                 logits = step_logits[: n * aligned_w].view(n, aligned_w)[:, : work.width]
                 indices = step_indices[:n]
-                if tiles.sorted_rows:
-                    bits = dummy_1x1
-                    scratch = dummy_1x1
-                    if _UNSORTED_DECODE_ATTN and not self.batch_invariant:
-                        union = dummy_1x1
-                        union_count = dummy_1x1.view(-1)
-                    else:
-                        union = step_union[: num_tiles * self.topk].view(num_tiles, self.topk)
-                        union_count = step_ucnt[:num_tiles]
-                else:
-                    bits = step_bits[: n * words].view(n, words)
-                    scratch = step_scr[: num_tiles * 2 * words].view(num_tiles, 2 * words)
-                    cap = min(words * 32, tiles.max_rows * self.topk)
-                    union = step_union[: num_tiles * cap].view(num_tiles, cap)
-                    union_count = step_ucnt[:num_tiles]
                 row_starts = zero_rs[:n]
             else:
                 logits, indices = buffers.logits, buffers.indices[:n]
-                bits, scratch = buffers.bits, buffers.scratch
-                union, union_count = buffers.union, buffers.union_count
                 row_starts = buffers.row_starts[:n]
 
             if self.decode_split is not None:
@@ -790,34 +664,12 @@ class IndexPlan:
                 _run_unsorted_topk(
                     logits[:n_local], sp.lengths, indices[:n_local], row_starts[:n_local]
                 )
-                if _UNSORTED_DECODE_ATTN and not self.batch_invariant:
-                    selected = selection_lamport_allgather(
-                        indices[:n_local, : self.topk],
-                        sp.lam,
-                        dst_rows=sp.dst_rows,
-                        out=sp.gathered,
-                    )
-                else:
-                    index_union(
-                        indices[:n_local],
-                        sp.lengths,
-                        sp.attn_row0,
-                        sp.attn_rows,
-                        bits,
-                        scratch,
-                        union,
-                        union_count,
-                        pad=True,
-                        expand=False,
-                        row_programs=0,
-                        single_row=True,
-                    )
-                    selected = selection_lamport_allgather(
-                        union[:n_local, : self.topk],
-                        sp.lam,
-                        dst_rows=sp.dst_rows,
-                        out=sp.gathered,
-                    )
+                selected = selection_lamport_allgather(
+                    indices[:n_local, : self.topk],
+                    sp.lam,
+                    dst_rows=sp.dst_rows,
+                    out=sp.gathered,
+                )
                 result = qsa_paged_sparse_gqa_nvfp4(
                     q[rows],
                     *planes,
@@ -842,40 +694,7 @@ class IndexPlan:
             )
             _run_unsorted_topk(logits[:n], lengths, indices, row_starts)
 
-            if tiles.mtp_union and buffers is not None and buffers.mtp_union is not None:
-                n_req = tiles.row0.numel()
-                w = tiles.max_rows
-                mtp_union_smem(
-                    indices,
-                    buffers.mtp_scratch[:n_req],
-                    buffers.mtp_union[:n_req],
-                    buffers.mtp_mask[:n_req],
-                    buffers.mtp_count[:n_req],
-                    w,
-                )
-                union_sparse_attention_nvfp4(
-                    q[rows],
-                    *planes,
-                    tiles.row0,
-                    tiles.rows,
-                    tiles.request,
-                    lengths,
-                    buffers.mtp_union[:n_req],
-                    buffers.mtp_count[:n_req],
-                    buffers.mtp_mask[:n_req],
-                    page_size,
-                    scale,
-                    w,
-                    causal=False,
-                    splits=tiles.splits,
-                    block_n=tiles.block_n,
-                    num_warps=8,
-                    output=out[rows],
-                    compact_mask=True,
-                )
-                continue
-
-            if tiles.sorted_rows and _UNSORTED_DECODE_ATTN and not self.batch_invariant:
+            if tiles.per_row:
                 q_slice = q[rows]
                 use_fp8_o = (
                     plan_o is not None
@@ -909,6 +728,13 @@ class IndexPlan:
                 out[rows] = result
                 continue
 
+            words = triton.cdiv(work.width, 32)
+            num_tiles = tiles.row0.numel()
+            bits = step_bits[: n * words].view(n, words)
+            scratch = step_scr[: num_tiles * 2 * words].view(num_tiles, 2 * words)
+            cap = min(words * 32, tiles.max_rows * self.topk)
+            union = step_union[: num_tiles * cap].view(num_tiles, cap)
+            union_count = step_ucnt[:num_tiles]
             index_union(
                 indices,
                 lengths,
@@ -918,26 +744,10 @@ class IndexPlan:
                 scratch,
                 union,
                 union_count,
-                pad=tiles.sorted_rows,
-                expand=not tiles.sorted_rows and work.width <= tiles.max_rows * self.topk,
-                row_programs=tiles.max_rows
-                if (self.num_ctx_tokens and not tiles.sorted_rows)
-                else 0,
-                single_row=tiles.sorted_rows,
+                pad=False,
+                expand=work.width <= tiles.max_rows * self.topk,
+                row_programs=tiles.max_rows if self.num_ctx_tokens else 0,
             )
-            if tiles.sorted_rows:
-                result = qsa_paged_sparse_gqa_nvfp4(
-                    q[rows],
-                    *planes,
-                    union[:n, : self.topk],
-                    self.requests[rows],
-                    page_size,
-                    scale,
-                )
-                if len(self.passes) == 1:
-                    return result.flatten(1), None
-                out[rows] = result
-                continue
             if tiles.items:
                 _context_kernel.sparse_context_attention(
                     q_items[rows],
@@ -972,7 +782,7 @@ class IndexPlan:
                 output=out[rows],
                 dense_kv=None
                 if decoded is None or tiles.kv_base is None
-                else (*decoded, tiles.kv_base),
+                else (decoded, tiles.kv_base),
             )
         return out.flatten(1), None
 
@@ -1025,15 +835,14 @@ class IndexState:
         self.num_sms = num_sms
         self.batch_invariant = batch_invariant
         self.nvfp4_kv = nvfp4_kv
-        self.union = _UNION_ATTENTION and nvfp4_kv and not batch_invariant
-        self.context_rows = _UNION_PREFILL_ROWS or rows_per_tile(heads_per_kv)
+        self.union = nvfp4_kv and not batch_invariant
+        self.context_rows = rows_per_tile(heads_per_kv)
         self.heads_per_kv = heads_per_kv
         self.kv_heads = kv_heads
         self.head_dim = head_dim
         self.item_rows = 0
         if (
             self.union
-            and _CONTEXT_KERNEL
             and _context_kernel.supports(heads_per_kv, head_dim)
             and torch.cuda.is_available()
             and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
@@ -1047,9 +856,7 @@ class IndexState:
         self._buffers: _DecodeBuffers | None = None
         self._mapping = mapping
         self._split_enabled = (
-            _INDEX_SPLIT
-            and self.union
-            and not _UNION_DECODE
+            self.union
             and mapping is not None
             and not mapping.enable_attention_dp
             and mapping.tp_size in (2, 4)
@@ -1059,8 +866,7 @@ class IndexState:
 
     def _use_fp16_logits(self, width: int) -> bool:
         return (
-            _FP16_INDEX_LOGITS
-            and width >= _FP16_INDEX_MIN_SEQ
+            width >= _FP16_INDEX_MIN_SEQ
             and self.union
             and not self.batch_invariant
             and self._mapping is not None
@@ -1115,57 +921,8 @@ class IndexState:
             )[:, :width],
         )
         if self.union:
-            words = triton.cdiv(width, 32)
-            tiles = md.max_num_sequences if _UNION_DECODE else rows
-            cap = min(words * 32, max_width * self.topk) if _UNION_DECODE else self.topk
             buffers = self._buffers
-            if _UNION_DECODE:
-                buffers.bits = torch.empty(rows, words, dtype=torch.int32, device=device)
-                buffers.scratch = torch.empty(tiles, 2 * words, dtype=torch.int32, device=device)
-            else:
-                buffers.bits = torch.empty(1, 1, dtype=torch.int32, device=device)
-                buffers.scratch = torch.empty(1, 1, dtype=torch.int32, device=device)
-            buffers.union = torch.empty(tiles, cap, dtype=torch.int32, device=device)
-            buffers.union_count = torch.empty(tiles, dtype=torch.int32, device=device)
             buffers.row_starts = torch.zeros(rows, dtype=torch.int32, device=device)
-            if (
-                _MTP_UNION_DECODE
-                and not _UNION_DECODE
-                and self.nvfp4_kv
-                and not self.batch_invariant
-                and self._mapping is not None
-                and (self._mapping.enable_attention_dp or self._mapping.tp_size == 1)
-                and 2 <= max_width <= 4
-                and self.topk > 0
-                and (self.topk & (self.topk - 1)) == 0
-            ):
-                cap_m = triton.next_power_of_2(max_width * self.topk)
-                buffers.mtp_scratch = torch.empty(
-                    md.max_num_sequences, cap_m, dtype=torch.int32, device=device
-                )
-                buffers.mtp_union = torch.empty(
-                    md.max_num_sequences, max_width * self.topk, dtype=torch.int32, device=device
-                )
-                buffers.mtp_mask = torch.empty(
-                    md.max_num_sequences, max_width * self.topk, dtype=torch.uint8, device=device
-                )
-                buffers.mtp_count = torch.empty(
-                    md.max_num_sequences, dtype=torch.int32, device=device
-                )
-                warm_idx = torch.zeros((max_width, self.topk), dtype=torch.int32, device=device)
-                mtp_union_smem(
-                    warm_idx,
-                    buffers.mtp_scratch[:1],
-                    buffers.mtp_union[:1],
-                    buffers.mtp_mask[:1],
-                    buffers.mtp_count[:1],
-                    max_width,
-                )
-                torch.cuda.synchronize()
-                logger.info(
-                    "Nemotron Shortcut O(1) SMEM MTP decode union active: "
-                    f"w={max_width}, min_reqs={_MTP_UNION_MIN_REQS}, kv_heads={self.kv_heads}"
-                )
             if self._split_enabled and width >= _INDEX_SPLIT_MIN_SEQ:
                 tp_sz = self._mapping.tp_size
                 self._lam = build_selection_lamport(self._mapping, max(rows, tp_sz) * self.topk)
@@ -1208,28 +965,10 @@ class IndexState:
         splits = _union_splits(row0.numel(), self.num_sms, max(1, self.topk // _UNION_BLOCK_N))
         return _Tiles(row0, rows, request, max_rows, splits, block_n=block_n)
 
-    def _decode_attention_tiles(self, w: int, start: int, end: int) -> _Tiles:
-        """Build attention tiles for generation rows `[start, end)` at `w` rows per request."""
-        if _UNION_DECODE:
-            row0, sizes = self._decode_tiles[w]
-            n = (end - start) // w
-            return self._union_tiles(row0[:n], sizes[:n], self._requests[start // w : end // w], w)
-        if self._buffers is not None and self._buffers.mtp_union is not None and 2 <= w <= 4:
-            n_req = (end - start) // w
-            if n_req >= _MTP_UNION_MIN_REQS:
-                row0, sizes = self._decode_tiles[w]
-                splits = 1 if n_req >= 64 else 2
-                return _Tiles(
-                    row0[:n_req],
-                    sizes[:n_req],
-                    self._requests[start // w : end // w],
-                    w,
-                    splits,
-                    block_n=_CONTEXT_BLOCK_N,
-                    mtp_union=True,
-                )
+    def _decode_attention_tiles(self, start: int, end: int) -> _Tiles:
+        """Build per-row attention tiles for generation rows `[start, end)`."""
         row0, sizes = self._decode_tiles[1]
-        return _Tiles(row0[: end - start], sizes[: end - start], None, 1, sorted_rows=True)
+        return _Tiles(row0[: end - start], sizes[: end - start], None, 1, per_row=True)
 
     def _host_tiles(
         self, seq_lens: list[int], device: torch.device, kv_bases: list[int] | None
@@ -1363,7 +1102,7 @@ class IndexState:
                     pass_rows = pass_end - start
                     r0 = torch.arange(pass_rows, dtype=torch.int32, device=device)
                     rs = torch.ones(pass_rows, dtype=torch.int32, device=device)
-                    work.attn = _Tiles(r0, rs, None, 1, sorted_rows=True)
+                    work.attn = _Tiles(r0, rs, None, 1, per_row=True)
                 else:
                     m = len(attn)
                     tiles_at = grid[2 * n :].view(-1, m)
@@ -1404,7 +1143,7 @@ class IndexState:
         # exceeds top-k; deterministic mode keeps the same arithmetic on mixed prefill steps.
         sparse_step = width > self.topk or (self.batch_invariant and self._buffers is not None)
         all_dense = False
-        if self.union and _DENSE_KV_TOKENS and n_rows:
+        if self.union and n_rows:
             if kv_lens_all and sum(kv_lens_all) * self.kv_heads <= _DENSE_KV_ALL_TOKENS:
                 all_dense = True
                 cand_kv = kv_lens_all
@@ -1541,7 +1280,7 @@ class IndexState:
                     is_decode=True,
                 )
                 if self.union:
-                    work.attn = self._decode_attention_tiles(w, start, end)
+                    work.attn = self._decode_attention_tiles(start, end)
                 passes.append(work)
             if (
                 self._lam is not None
@@ -1552,11 +1291,9 @@ class IndexState:
                 b_total = n_rows // w
                 tp = self._lam.world
                 b_local = b_total // tp
-                n_local = b_local * w
                 own_rows, dst_rows = self._split_maps[(b_total, w)]
                 local_reqs = requests.index_select(0, own_rows)
                 local_lens = positions.index_select(0, own_rows) + 1
-                attn_r0, attn_rs = self._decode_tiles[1]
                 local_splits = min(
                     triton.cdiv(32 * self.num_sms, b_local), triton.cdiv(width, _SCORE_COLS)
                 )
@@ -1568,16 +1305,9 @@ class IndexState:
                     lengths=local_lens,
                     tile_starts=tile_row0[:b_local],
                     tile_sizes=tile_rows[:b_local],
-                    attn_row0=attn_r0[:n_local],
-                    attn_rows=attn_rs[:n_local],
                     splits=local_splits,
                     gathered=buffers.gathered[:n_rows],
                 )
-        elif self.union and _UNION_DECODE:
-            n = n_rows // w
-            causal_tiles = self._union_tiles(
-                tile_row0[:n], tile_rows[:n], self._requests[:n], w, block_n=_CONTEXT_BLOCK_N
-            )
         return IndexPlan(
             layout,
             md.kv_cache_block_offsets[layout.pool],

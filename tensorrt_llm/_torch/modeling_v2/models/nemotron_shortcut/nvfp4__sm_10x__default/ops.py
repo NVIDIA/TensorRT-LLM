@@ -23,7 +23,7 @@ from ..ops.gemm.fp8_merged_gemm import fp8_merged_gemm
 from ..ops.gemm.fp8_preq import fp8_preq_projection
 from ..ops.gemm.nvfp4 import nvfp4_masked_gemm
 from ..ops.gemm.nvfp4_fi_gemm import nvfp4_fi_gemm
-from ..ops.gemm.nvfp4_low_m_gemm import activation_table as _nvfp4_activation_table
+from ..ops.gemm.nvfp4_low_m_gemm import build_activation_table as _build_nvfp4_activation_table
 from ..ops.gemm.nvfp4_low_m_gemm import nvfp4_low_m_gemm
 from ..ops.gemm.nvfp4_preq_low_m_gemm import nvfp4_preq_low_m_gemm
 from ..ops.moe.nvfp4_fused_moe import nvfp4_fused_moe
@@ -43,22 +43,6 @@ __all__ = [
     "grouped_quantized_experts",
     "nvfp4_low_m_available",
 ]
-
-# Enables fused Blackwell NVFP4 MoE kernels (SmallM and grouped CuTe DSL) over the masked-GEMM
-# fallback. Default is on ("1"); set TLLM_SHORTCUT_FUSED_EXPERTS=0 to force the fallback loop.
-_FUSED_EXPERTS = os.environ.get("TLLM_SHORTCUT_FUSED_EXPERTS", "1") == "1"
-
-# Enables low-M decode dense NVFP4 and merged FP8 kernels on SM100/SM103. Default is on ("1");
-# set TLLM_SHORTCUT_LOWM_DENSE=0 to force standard quantize + GEMM kernels at all row counts.
-_LOW_M_DENSE = os.environ.get("TLLM_SHORTCUT_LOWM_DENSE", "1") == "1"
-
-# Routes M>32 dense NVFP4 projections through FlashInfer CuTe-DSL mm_fp4 with PDL enabled for
-# lower CUDA-graph latency on SM100/SM103. Default is on ("1"); set
-# TLLM_SHORTCUT_FI_CUTE_DSL_GEMM=0 or FORCE_DETERMINISTIC=1 to force catalog nvfp4_gemm.
-_FI_CUTE_DSL_GEMM = (
-    os.environ.get("TLLM_SHORTCUT_FI_CUTE_DSL_GEMM", "1") == "1"
-    and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
-)
 
 
 @dataclass(frozen=True)
@@ -139,7 +123,7 @@ def quant_plan(consumers: Sequence[Any]) -> QuantPlan | None:
 
 def nvfp4_low_m_available() -> bool:
     """Return whether the decode-row NVFP4 CuTe DSL kernel can run on the active device."""
-    if not _LOW_M_DENSE or not torch.cuda.is_available():
+    if not torch.cuda.is_available():
         return False
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -154,9 +138,22 @@ def _nvfp4_gemm_dispatch(
     alpha: torch.Tensor,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    if _FI_CUTE_DSL_GEMM:
+    if os.environ.get("FORCE_DETERMINISTIC", "0") != "1":
         return nvfp4_fi_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
     return nvfp4_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
+
+
+_NVFP4_ACT_TABLES: dict[tuple[float, torch.device], torch.Tensor] = {}
+
+
+def _cached_nvfp4_relu2_table(clamp: float, device: torch.device) -> torch.Tensor:
+    key = (float(clamp), device)
+    table = _NVFP4_ACT_TABLES.get(key)
+    if table is None:
+        table = _build_nvfp4_activation_table(lambda v: soft_clamped_relu2(v, clamp), device)
+        torch.cuda.current_stream(device).synchronize()
+        _NVFP4_ACT_TABLES[key] = table
+    return table
 
 
 def _nvfp4_low_m(
@@ -164,13 +161,7 @@ def _nvfp4_low_m(
 ) -> torch.Tensor | None:
     if x.dtype != torch.bfloat16 or x.data_ptr() % 16:
         return None
-    table = None
-    if relu2_clamp is not None:
-        table = _nvfp4_activation_table(
-            lambda v: soft_clamped_relu2(v, relu2_clamp),
-            ("clamped_relu2", float(relu2_clamp)),
-            x.device,
-        )
+    table = _cached_nvfp4_relu2_table(relu2_clamp, x.device) if relu2_clamp is not None else None
     return nvfp4_low_m_gemm(
         x, proj.weight, proj.block_scales, proj.inverse_input_scale, proj.alpha, table
     )
@@ -182,13 +173,7 @@ def _nvfp4_preq_low_m(
     x_sf: torch.Tensor,
     relu2_clamp: float | None = None,
 ) -> torch.Tensor | None:
-    table = None
-    if relu2_clamp is not None:
-        table = _nvfp4_activation_table(
-            lambda v: soft_clamped_relu2(v, relu2_clamp),
-            ("clamped_relu2", float(relu2_clamp)),
-            x_q.device,
-        )
+    table = _cached_nvfp4_relu2_table(relu2_clamp, x_q.device) if relu2_clamp is not None else None
     return nvfp4_preq_low_m_gemm(
         x_q,
         x_sf,
@@ -214,103 +199,18 @@ def grouped_experts(
     batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Compute the rank's FP32 routed-expert partial via SmallM, fused NVFP4, or masked GEMM."""
-    if (
-        _FUSED_EXPERTS
-        and num_slots is not None
-        and up.uniform_input_scale
-        and down.uniform_input_scale
-    ):
-        m_rows = expert_ids.shape[0]
-        hidden = up.weight.shape[2] * 2
-        if x_fp4 is not None:
-            x_q, x_sf = x_fp4
-            if not batch_invariant and small_m_supported(
-                m_rows,
-                expert_ids.shape[1],
-                hidden,
-                up.weight,
-                down.weight,
-                down.inverse_input_scale[:1],
-                up.alpha,
-                down.alpha,
-            ):
-                return small_m_nvfp4_preq_moe(
-                    x_q,
-                    x_sf,
-                    expert_ids,
-                    scores,
-                    up.weight,
-                    up.block_scales,
-                    up.alpha,
-                    down.weight,
-                    down.block_scales,
-                    down.inverse_input_scale[:1],
-                    down.alpha,
-                    down.out_features,
-                    ep_rank,
-                    clamp,
-                )
-            return nvfp4_fused_preq_moe(
-                x_q,
-                x_sf,
-                expert_ids,
-                scores,
-                up.weight,
-                up.block_scales,
-                up.alpha,
-                down.weight,
-                down.block_scales,
-                down.inverse_input_scale[:1],
-                down.alpha,
-                down.out_features,
-                num_slots,
-                ep_rank,
-                clamp,
-                batch_invariant,
-            )
-        if not batch_invariant and small_m_supported(
-            m_rows,
-            expert_ids.shape[1],
-            hidden,
-            up.weight,
-            down.weight,
-            down.inverse_input_scale[:1],
-            up.alpha,
-            down.alpha,
-        ):
-            return small_m_nvfp4_moe(
-                x,
-                expert_ids,
-                scores,
-                up.weight,
-                up.block_scales,
-                up.inverse_input_scale[:1],
-                up.alpha,
-                down.weight,
-                down.block_scales,
-                down.inverse_input_scale[:1],
-                down.alpha,
-                down.out_features,
-                ep_rank,
-                clamp,
-            )
-        return nvfp4_fused_moe(
+    if num_slots is not None and up.uniform_input_scale and down.uniform_input_scale:
+        return fused_nvfp4_experts(
             x,
             expert_ids,
             scores,
-            up.weight,
-            up.block_scales,
-            up.inverse_input_scale[:1],
-            up.alpha,
-            down.weight,
-            down.block_scales,
-            down.inverse_input_scale[:1],
-            down.alpha,
-            down.out_features,
-            num_slots,
+            up,
+            down,
             ep_rank,
             clamp,
-            batch_invariant,
+            num_slots=num_slots,
+            x_fp4=x_fp4,
+            batch_invariant=batch_invariant,
         )
     return grouped_quantized_experts(x, expert_ids, scores, up, down, ep_rank, clamp)
 
@@ -470,9 +370,38 @@ def fused_nvfp4_experts(
     x_fp4: tuple[torch.Tensor, torch.Tensor] | None = None,
     batch_invariant: bool = False,
 ) -> torch.Tensor:
-    """Run Blackwell grouped NVFP4 routed experts from BF16 or pre-quantized E2M1 activations."""
+    """Run Blackwell NVFP4 routed experts via SmallM, fused NVFP4, or masked GEMM."""
+    m_rows = expert_ids.shape[0]
+    hidden = up.weight.shape[2] * 2
+    use_small_m = not batch_invariant and small_m_supported(
+        m_rows,
+        expert_ids.shape[1],
+        hidden,
+        up.weight,
+        down.weight,
+        down.inverse_input_scale[:1],
+        up.alpha,
+        down.alpha,
+    )
     if x_fp4 is not None:
         x_q, x_sf = x_fp4
+        if use_small_m:
+            return small_m_nvfp4_preq_moe(
+                x_q,
+                x_sf,
+                expert_ids,
+                scores,
+                up.weight,
+                up.block_scales,
+                up.alpha,
+                down.weight,
+                down.block_scales,
+                down.inverse_input_scale[:1],
+                down.alpha,
+                down.out_features,
+                ep_rank,
+                clamp,
+            )
         return nvfp4_fused_preq_moe(
             x_q,
             x_sf,
@@ -490,6 +419,23 @@ def fused_nvfp4_experts(
             ep_rank,
             clamp,
             batch_invariant,
+        )
+    if use_small_m:
+        return small_m_nvfp4_moe(
+            x,
+            expert_ids,
+            scores,
+            up.weight,
+            up.block_scales,
+            up.inverse_input_scale[:1],
+            up.alpha,
+            down.weight,
+            down.block_scales,
+            down.inverse_input_scale[:1],
+            down.alpha,
+            down.out_features,
+            ep_rank,
+            clamp,
         )
     return nvfp4_fused_moe(
         x,

@@ -359,6 +359,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             trackers = self._get_state_buffer(
                 self.layer_offsets[self.mamba_pp_layers[0]], TRACKER_ROLE, torch.int32, [4]
             )
+            assert isinstance(self._speculative_state, GdpReplayState)
             self._speculative_state.bind_planes(layers, trackers)
         super()._setup_model_state()
 
@@ -385,6 +386,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             for request in generation
             if not request.is_dummy and request.py_request_id not in ready
         ]
+        assert isinstance(self._speculative_state, GdpReplayState)
         if arrived:
             state_slots = [self._request_id_to_state_index[request_id] for request_id in arrived]
             replay_slots = region.slots(arrived) if region is not None else state_slots
@@ -421,6 +423,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         return roles | self._gdp_replay_roles() if self._gdp_replay_spec is not None else roles
 
     def _gdp_replay_roles(self) -> frozenset[DataRole]:
+        assert self._gdp_replay_spec is not None
         return frozenset((*self._gdp_replay_spec.planes(), TRACKER_ROLE))
 
     @classmethod
