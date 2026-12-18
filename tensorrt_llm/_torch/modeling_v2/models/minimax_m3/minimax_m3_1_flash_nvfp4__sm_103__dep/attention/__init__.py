@@ -22,6 +22,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.step_hooks import msa_kv_update
 
+from ..layers.kernels import solopt_mxfp8_pins as _pins
 from . import producer as _producer
 from . import q8kv4_decode as _q8kv4_decode
 from .backend import runtime_hooks_fields
@@ -29,13 +30,26 @@ from .backend import runtime_hooks_fields
 if TYPE_CHECKING:
     from ..deployment import DepPlan
 
-__all__ = ["finalize", "install", "msa_kv_update", "prepare", "runtime_hooks_fields"]
+__all__ = [
+    "finalize",
+    "install",
+    "msa_kv_update",
+    "prepare",
+    "process_state",
+    "runtime_hooks_fields",
+]
 
 
 def prepare(plan: "DepPlan") -> None:
     """Fix the Q8KV4 decode plan's options for this deployment (the low-row KV split folded into the kernel at 32
     ranks), before any plan is built."""
     _q8kv4_decode.configure(plan.world_size)
+
+
+def process_state():
+    """The process-wide values `prepare` and `install` set: the Q8KV4 decode options and the weight-first GEMM
+    epilogue the producer's fold gives the MXFP8 pins."""
+    return ((_q8kv4_decode, "_configured"), (_pins, "_WF_EPILOGUE"))
 
 
 def install(model: torch.nn.Module, plan: "DepPlan") -> Dict[str, int]:

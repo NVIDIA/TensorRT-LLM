@@ -4,8 +4,8 @@
 
 * `prepare`: makes the MegaMoE op build `kernel.DepBlackwellMegaMoeKernel` for the process, before the base model
   builds its MoE layers, so every rank sizes the same symmetric workspace for it.
-* `prepared` / `release`: whether the process builds that class already, and the stock class put back for a
-  construction that fails after `prepare`.
+* `process_state`: the op's kernel class, the process-wide value `prepare` sets, for the ModelCore to put back when
+  its construction raises.
 * `install`: runs every MoE layer's backend as `backend.DepMegaMoe` with the launch-bucket ladder of
   `plan.megamoe_rungs` and, at 16 ranks, the expert placement of `plan.expert_placement`, and its routing method
   as `routing.DepRoutingMethod`; before the layers create their weights.
@@ -29,7 +29,7 @@ import torch
 from ..deployment import DepPlan
 from . import plan as _plan
 
-__all__ = ["finalize", "install", "prepare", "prepared", "release"]
+__all__ = ["finalize", "install", "prepare", "process_state"]
 
 
 def _experts_of(layer: torch.nn.Module):
@@ -49,18 +49,12 @@ def prepare(plan: DepPlan) -> None:
     install_kernel_class()
 
 
-def prepared() -> bool:
-    """Whether the MegaMoE op builds this ModelCore's kernel class in this process already."""
-    from .kernel import kernel_class_installed
+def process_state():
+    """The process-wide values `prepare` and `install` set: the MegaMoE op's Blackwell kernel class (`install` changes
+    the model's own modules only)."""
+    from tensorrt_llm._torch.moe.kernels import megamoe_kernels
 
-    return kernel_class_installed()
-
-
-def release() -> None:
-    """Make the MegaMoE op build its stock kernel class again; for a construction that failed after `prepare`."""
-    from .kernel import uninstall_kernel_class
-
-    uninstall_kernel_class()
+    return ((megamoe_kernels, "BlackwellInferenceMegaMoE"),)
 
 
 def install(model: torch.nn.Module, plan: DepPlan) -> Dict[str, int]:

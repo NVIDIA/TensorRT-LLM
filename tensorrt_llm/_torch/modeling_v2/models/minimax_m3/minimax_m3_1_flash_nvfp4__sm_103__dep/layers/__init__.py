@@ -22,6 +22,15 @@ def prepare(plan: DepPlan) -> None:
     """Nothing is installed process-wide before the base model is built."""
 
 
+def process_state():
+    """The process-wide values `install` sets: the router chain's launch form and the hand-offs' GEMM."""
+    return (
+        (m31_router_chain, "_CLUSTER_OK"),
+        (m31_router_chain, "_LANE_WEIGHTS"),
+        (handoff, "_GEMM_OVERRIDE"),
+    )
+
+
 def install(model, plan: DepPlan) -> Dict[str, int]:
     """Install the decode-step classes, load the router chain's launch form for this world size (outside any CUDA
     graph capture) and set the GEMM the MXFP8 hand-offs run."""

@@ -17,12 +17,14 @@ from __future__ import annotations
 
 from typing import Dict
 
+from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
 from tensorrt_llm._torch.speculative import dspark as _spec_dspark
+from tensorrt_llm._torch.speculative import interface as _spec_interface
 
 from . import drafter_mxfp8, glue, lmhead_tp, logits, markov, markov_vp, sampler, tail, worker
 from .step_fold import DepStepFold
 
-__all__ = ["finalize", "forward_start", "install", "prepare", "step_fold"]
+__all__ = ["finalize", "forward_start", "install", "prepare", "process_state", "step_fold"]
 
 
 def step_fold() -> DepStepFold:
@@ -37,6 +39,22 @@ def prepare(plan) -> None:
     markov.prepare()
     lmhead_tp.configure(plan.world_size)
     _spec_dspark.set_ancestral_block_override(markov.draw_block)
+
+
+def process_state():
+    """The process-wide values `prepare` sets: the sampler's and the ancestral block's ops, the LM head's wide group,
+    and the overrides it installs in the shared sampler, speculative interface and DSpark worker (`install` changes
+    the model's own modules only)."""
+    return (
+        *((sampler._State, name) for name in ("topp_op", "topp_ws_bytes", "softmax_op", "fill_op")),
+        *((markov._Ops, name) for name in ("pick", "draw", "proposal")),
+        (lmhead_tp, "_WIDE"),
+        (_sampler_flashinfer, "_TOP_P_RENORM_OVERRIDE"),
+        (_sampler_flashinfer, "_SOFTMAX_OVERRIDE"),
+        (_spec_interface, "_PADDING_FILL_OVERRIDE"),
+        (_spec_interface, "_CHEAP_PADDING_ROWS"),
+        (_spec_dspark, "_ANCESTRAL_BLOCK_OVERRIDE"),
+    )
 
 
 def install(model, plan) -> Dict[str, int]:

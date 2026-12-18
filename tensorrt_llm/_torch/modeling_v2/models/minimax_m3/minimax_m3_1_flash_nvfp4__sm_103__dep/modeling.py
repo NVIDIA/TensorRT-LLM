@@ -25,6 +25,7 @@ from . import megamoe as _megamoe
 from . import spec as _spec
 from .deployment import DepPlan, deployment_mismatch, megamoe_cap_refusal, moe_identity_refusals
 from .hooks import dep_runtime_hooks
+from .process_state import Snapshot
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -89,9 +90,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep(MiniMaxM3VLForConditionalGeneration
             raise NoTarget(
                 f"the MiniMax-M3.1-Flash sm_103 DEP ModelCore does not serve this deployment: {cap_refusal}"
             )
-        # The MegaMoE kernel class is set for the process; a construction that fails puts the stock class back if
-        # this construction set it.
-        sets_kernel_class = not _megamoe.prepared()
+        # The areas set process-wide values (their `process_state`); a construction that raises puts them back.
+        snapshot = Snapshot(slot for _, area in _AREAS for slot in area.process_state())
         try:
             for _, area in _AREAS:
                 area.prepare(plan)
@@ -109,8 +109,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep(MiniMaxM3VLForConditionalGeneration
             self._dep_plan = plan
             self._dep_installed = {name: area.install(self, plan) for name, area in _AREAS}
         except BaseException:
-            if sets_kernel_class:
-                _megamoe.release()
+            snapshot.restore()
             raise
         self._dep_transformed: Dict[str, int] = {}
         self._dep_finalized: Dict[str, Dict[str, int]] = {}
