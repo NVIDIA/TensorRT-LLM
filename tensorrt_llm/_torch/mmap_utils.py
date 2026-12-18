@@ -34,7 +34,7 @@ import os
 import struct
 import time
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 __all__ = [
     "madvise_range",
@@ -44,6 +44,11 @@ __all__ = [
     "release_file_page_cache",
     "page_cache_bytes",
     "wait_for_page_migration_to_settle",
+    "populate_tensor_pages",
+    "READ_AHEAD_DIRS",
+    "SAFETENSORS_MAX_HEADER_BYTES",
+    "read_safetensors_header_bytes",
+    "safetensors_layout_is_valid",
     "SafetensorsPreader",
 ]
 
@@ -58,6 +63,11 @@ _MADV_ADVICE_BY_MODE = {
     "populate_write": _MADV_POPULATE_WRITE,
 }
 _MMAP_FAILED = ctypes.c_void_p(-1).value
+
+
+@functools.cache
+def _libc() -> ctypes.CDLL:
+    return ctypes.CDLL("libc.so.6", use_errno=True)
 
 
 def madvise_range(addr: int, size: int, mode: str = "dontneed") -> None:
@@ -93,8 +103,7 @@ def madvise_range(addr: int, size: int, mode: str = "dontneed") -> None:
         advice = _MADV_ADVICE_BY_MODE[mode]
     except KeyError:
         raise ValueError(f"mode must be one of {sorted(_MADV_ADVICE_BY_MODE)}.")
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    ret = libc.madvise(ctypes.c_void_p(addr), ctypes.c_size_t(size), ctypes.c_int(advice))
+    ret = _libc().madvise(ctypes.c_void_p(addr), ctypes.c_size_t(size), ctypes.c_int(advice))
     if ret != 0:
         err = ctypes.get_errno()
         raise OSError(err, f"madvise() failed with errno={err}")
@@ -295,8 +304,9 @@ def populate_tensor_pages(tensor) -> None:
     if nbytes == 0:
         return
     start = tensor.data_ptr() & ~(mmap.PAGESIZE - 1)
+    end = -(-(tensor.data_ptr() + nbytes) // mmap.PAGESIZE) * mmap.PAGESIZE
     try:
-        madvise_range(start, tensor.data_ptr() + nbytes - start, "populate_read")
+        madvise_range(start, end - start, "populate_read")
     except OSError:
         pass
 
@@ -462,25 +472,34 @@ class SafetensorsPreader:
         import torch
 
         self.path, self._mapped = path, None
-        self._fd = os.open(path, os.O_RDONLY)  # one open per shard: a round trip on NFS
-        header = read_safetensors_header_bytes(self._fd, path)
-        self._header = json.loads(header)
-        self._header.pop("__metadata__", None)
-        self._data_start = 8 + len(header)
-        self._dtypes = dict(getattr(safetensors.torch, "_TYPES", {}), F8_E8M0=torch.float8_e8m0fnu)
-        # No size lookup: an fstat per shard is a server round trip on NFS. A short
-        # payload still fails at its read.
-        if not safetensors_layout_is_valid(self._header, None):
-            raise ValueError(f"invalid SafeTensors tensor layout in {path}")
-        for name, info in self._header.items():
-            begin, end = info["data_offsets"]
-            dtype = self._dtypes.get(info["dtype"])
-            if dtype is not None and end - begin != math.prod(info["shape"]) * dtype.itemsize:
-                raise ValueError(
-                    f"{name!r} in {path}: data_offsets span {end - begin} bytes, but its "
-                    f"{info['dtype']} shape {info['shape']} needs "
-                    f"{math.prod(info['shape']) * dtype.itemsize}"
-                )
+        # One open per shard: a round trip on NFS.
+        self._fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            header = read_safetensors_header_bytes(self._fd, path)
+            self._header = json.loads(header)
+            self._header.pop("__metadata__", None)
+            self._data_start = 8 + len(header)
+            self._dtypes = dict(
+                getattr(safetensors.torch, "_TYPES", {}), F8_E8M0=torch.float8_e8m0fnu
+            )
+            # No size lookup: an fstat per shard is a server round trip on NFS. A
+            # short payload still fails at its read.
+            if not safetensors_layout_is_valid(self._header, None):
+                raise ValueError(f"invalid SafeTensors tensor layout in {path}")
+            for name, info in self._header.items():
+                begin, end = info["data_offsets"]
+                dtype = self._dtypes.get(info["dtype"])
+                if dtype is None:  # safe_open rejects these at open too
+                    raise ValueError(f"{name!r} in {path}: unsupported dtype {info['dtype']}")
+                if end - begin != math.prod(info["shape"]) * dtype.itemsize:
+                    raise ValueError(
+                        f"{name!r} in {path}: data_offsets span {end - begin} bytes, but "
+                        f"its {info['dtype']} shape {info['shape']} needs "
+                        f"{math.prod(info['shape']) * dtype.itemsize}"
+                    )
+        except BaseException:
+            self.close()
+            raise
 
     def keys(self) -> list[str]:
         return sorted(self._header)
@@ -501,11 +520,13 @@ class SafetensorsPreader:
             _pread_into(self._fd, buf, offset)
         else:  # one loader thread would read a large tensor at one thread's speed
             chunk = _PREAD_CHUNK_BYTES
-            list(
-                _pread_pool().map(
-                    lambda s: _pread_into(self._fd, buf[s : s + chunk], offset + s), starts
-                )
-            )
+            reads = [
+                _pread_pool().submit(_pread_into, self._fd, buf[s : s + chunk], offset + s)
+                for s in starts
+            ]
+            wait(reads)  # none still reads the fd when an error reaches the caller
+            for read in reads:
+                read.result()
         return out
 
     def close(self) -> None:
@@ -569,7 +590,8 @@ class _PreadSlice:
         begin = self._info["data_offsets"][0] + rows[0] * row_bytes
         nbytes = (rows[1] - rows[0]) * row_bytes
         out = self._reader._read(begin, nbytes).view(dtype)
-        if shape and 0 < rows[1] - rows[0] < shape[0]:
+        # nbytes 0 would advise to the end of the file.
+        if shape and nbytes and 0 < rows[1] - rows[0] < shape[0]:
             # Only this rank reads these rows (expert or row parallel): drop
             # them, or under a page-cache cap they evict unread read-ahead pages.
             # Only a hint: the rows are already read, so a failure is ignored.

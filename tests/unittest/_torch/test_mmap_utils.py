@@ -17,7 +17,6 @@ import errno
 import json
 import mmap
 import os
-import resource
 import struct
 from pathlib import Path
 
@@ -55,19 +54,22 @@ def test_populate_file_pages_reports_exact_bounded_progress(tmp_path):
     if windows:
         assert max(windows) <= mmap.PAGESIZE
 
-    # populate_tensor_pages maps a fresh file-backed tensor (here starting and
-    # ending mid-page) up front, so reading it takes no page faults.
+
+def test_populate_tensor_pages_advises_the_whole_pages_it_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     torch = pytest.importorskip("torch")
-    data = os.urandom(64 * mmap.PAGESIZE)
-    file.write_bytes(data)
-    tensor = torch.from_file(str(file), size=len(data), dtype=torch.uint8)[1:-1]
+    page = mmap.PAGESIZE
+    tensor = torch.empty(4 * page, dtype=torch.uint8)[1:-1]  # starts and ends mid-page
+    advised = []
+    monkeypatch.setattr(mmap_utils, "madvise_range", lambda *args: advised.append(args))
+
     populate_tensor_pages(tensor)
-    populate_tensor_pages(tensor[:0])  # empty: no-op
-    before = resource.getrusage(resource.RUSAGE_THREAD).ru_minflt
-    checksum = int(tensor.numpy().sum(dtype="int64"))
-    faults = resource.getrusage(resource.RUSAGE_THREAD).ru_minflt - before
-    assert checksum == sum(data[1:-1])
-    assert faults < 32 or populated < len(payload)  # MADV_POPULATE_READ may be unavailable
+    populate_tensor_pages(tensor[:0])  # empty: no call
+
+    ((start, size, mode),) = advised
+    assert mode == "populate_read" and start % page == 0 and size % page == 0
+    assert start <= tensor.data_ptr() and tensor.data_ptr() + tensor.numel() <= start + size
 
 
 def test_populate_file_pages_rejects_bad_window_sizes(tmp_path):
@@ -297,6 +299,20 @@ def test_safetensors_header_checks(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="span 4 bytes"):
         SafetensorsPreader(str(short_span))
 
+    # Offsets that overlap or leave a gap, and a dtype torch has no type for.
+    for name, header in {
+        "overlap": {
+            "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+            "b": {"dtype": "U8", "shape": [4], "data_offsets": [2, 6]},
+        },
+        "gap": {"a": {"dtype": "U8", "shape": [4], "data_offsets": [2, 6]}},
+        "dtype": {"a": {"dtype": "F4", "shape": [4], "data_offsets": [0, 4]}},
+    }.items():
+        path = tmp_path / f"{name}.safetensors"
+        _write_safetensors(path, header, bytes(6))
+        with pytest.raises(ValueError, match="invalid SafeTensors|unsupported dtype"):
+            SafetensorsPreader(str(path))
+
 
 def test_safetensors_preader_reads_a_column_shard_slice_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -336,17 +352,21 @@ def test_safetensors_preader_ignores_a_failed_page_drop(
         raise OSError(errno.EINVAL, "posix_fadvise failed")
 
     monkeypatch.setattr(os, "posix_fadvise", fail, raising=False)
+    monkeypatch.setattr(mmap_utils, "_PREAD_CHUNK_BYTES", 16)  # three reads, one row each
     with SafetensorsPreader(str(path)) as reader:
         assert torch.equal(reader.get_slice("w")[2:5], weight[2:5])
 
 
-def test_safetensors_preader_raises_on_a_failed_read(tmp_path: Path) -> None:
+def test_safetensors_preader_raises_on_a_failed_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     torch = pytest.importorskip("torch")
     from safetensors.torch import save_file
 
     path = tmp_path / "w.safetensors"
     save_file({"w": torch.zeros(8, 4)}, str(path))
     path.write_bytes(path.read_bytes()[:-4])  # cut the payload short
+    monkeypatch.setattr(mmap_utils, "_PREAD_CHUNK_BYTES", 16)  # the second of two reads fails
 
     with SafetensorsPreader(str(path)) as reader, pytest.raises(EOFError):
         reader.get_slice("w")[6:]
