@@ -374,7 +374,7 @@ The docs build renders the full table under **Developer Guide > Telemetry**.
 | `speculative_config.decoding_type` | Speculative decoding mode discriminator (e.g. `User_Provided`); other arms expose their own numeric/boolean knobs under `speculative_config.*`. |
 | `speculative_config.spec_dec_variant` | Integer version of the algorithm within its `decoding_type` family (e.g. DFlash `1` vs. `2`); group by `decoding_type` first. `null` means the draft checkpoint was not read yet, e.g. a startup failure before a Hugging Face drafter finished downloading. |
 | `sparse_attention_config.algorithm` | Sparse attention algorithm discriminator; arm-specific knobs appear under `sparse_attention_config.*`. |
-| `reasoning_parser` | Only explicitly allowlisted parser names and `auto` are reported. Registering a parser does not add its name to the telemetry allowlist. |
+| `reasoning_parser` | Telemetry converts parser names to lowercase and reports only explicitly allowlisted names and `auto`. Registering a parser does not add its name to the telemetry allowlist. |
 
 `llmApiConfigMetaJson` describes the capture process itself. It includes
 contract/version fields, schema and manifest digests, source args class, field
