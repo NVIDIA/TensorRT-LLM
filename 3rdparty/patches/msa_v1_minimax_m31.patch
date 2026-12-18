@@ -2625,7 +2625,7 @@ index b47f591..1c00721 100644
  
    static cudaError_t run(IndexerGemmParams const &params, cudaStream_t stream) {
 diff --git a/inference/msa_v1/indexer/decode/q8kv4/interface.py b/inference/msa_v1/indexer/decode/q8kv4/interface.py
-index 4850a0f..7ac3db7 100644
+index 4850a0f..6e1aec8 100644
 --- a/inference/msa_v1/indexer/decode/q8kv4/interface.py
 +++ b/inference/msa_v1/indexer/decode/q8kv4/interface.py
 @@ -4,15 +4,11 @@ from __future__ import annotations
@@ -2647,7 +2647,37 @@ index 4850a0f..7ac3db7 100644
  
  
  def _check_workspace_buffer(workspace_buffer: torch.Tensor) -> None:
-@@ -273,7 +269,13 @@ class _BatchDecodeProxyScoreWrapper:
+@@ -61,6 +57,11 @@ class _BatchDecodeProxyScoreWrapper:
+ 
+     A wrapper instance is not safe for concurrent use from multiple streams.
+     Use one wrapper per concurrent stream.
++
++    Capture ``run()`` in CUDA Graphs only in CUDA Graph mode. There, the first ``plan()`` fixes the
++    plan, the index heads and the query length for the wrapper lifetime, so a later ``plan()`` never
++    replaces or frees the buffers a captured graph reads. Outside it, ``plan()`` binds the given
++    metadata and builds a new owned plan whenever the bound lengths change.
+     """
+ 
+     def __init__(
+@@ -135,6 +136,17 @@ class _BatchDecodeProxyScoreWrapper:
+             raise ValueError("num_index_heads must be 1, 2, or 4")
+         if type(query_length) is not int or not 1 <= query_length <= 16:
+             raise ValueError("query_length must be an integer in [1, 16]")
++        if self._use_cuda_graph and self._shared_plan is not None:
++            fixed_plan = None if self._owned_plan is not None else self._shared_plan
++            if (
++                shared_plan is not fixed_plan
++                or num_index_heads != self._num_index_heads
++                or query_length != self._query_length
++            ):
++                raise ValueError(
++                    "CUDA Graph mode fixes the shared plan, num_index_heads and query_length "
++                    "for the wrapper lifetime"
++                )
+         self._query_length = query_length
+         self._num_index_heads = num_index_heads
+         _check_metadata(page_table, seq_lens)
+@@ -273,7 +285,13 @@ class _BatchDecodeProxyScoreWrapper:
  
  
  class BatchDecodeIndexerWithPagedKVCacheWrapper:
@@ -2662,7 +2692,7 @@ index 4850a0f..7ac3db7 100644
  
      def __init__(
          self,
-@@ -291,7 +293,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -291,7 +309,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
          )
          self._proxy_scores: torch.Tensor | None = None
          self._num_valid_pages: torch.Tensor | None = None
@@ -2670,7 +2700,7 @@ index 4850a0f..7ac3db7 100644
  
      @staticmethod
      def workspace_size(batch_size: int) -> int:
-@@ -308,7 +309,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -308,7 +325,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
          query_length: int = 8,
          shared_plan: BatchDecodeIndexerPlan | None = None,
      ) -> None:
@@ -2679,7 +2709,7 @@ index 4850a0f..7ac3db7 100644
  
          self._proxy_score.plan(
              page_table,
-@@ -335,58 +336,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -335,58 +352,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
                  dtype=torch.float32,
                  **options,
              )

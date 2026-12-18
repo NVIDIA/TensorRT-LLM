@@ -12,6 +12,7 @@ import torch
 from msa_v1_q8kv4 import _build_utils
 from msa_v1_q8kv4.attention.decode.q8kv4 import jit as attention_jit
 from msa_v1_q8kv4.indexer.decode import plan as plan_module
+from msa_v1_q8kv4.indexer.decode.q8kv4 import interface as indexer_interface
 from msa_v1_q8kv4.indexer.decode.q8kv4 import jit as indexer_jit
 
 pytestmark = pytest.mark.cpu_only
@@ -205,3 +206,86 @@ def test_readiness_follows_the_capture_on_the_plan_device(captures):
         plan._require_updated()
     with captures.capture(1, device="cuda:0"):
         _refused(plan)
+
+
+class _FakeSharedPlan:
+    """A shared plan that accepts any binding."""
+
+    num_workers = 1
+
+    def __init__(self):
+        self._scheduler_buffer = torch.empty(4, dtype=torch.uint8)
+        self._seq_lens = torch.empty(2, dtype=torch.int32)
+
+    def _check_binding(self, seq_lens, *, max_pages, num_index_heads, query_length):
+        pass
+
+
+@pytest.fixture
+def graph_wrapper(monkeypatch):
+    """A CUDA Graph mode proxy-score wrapper on host buffers, with no extension or device behind it."""
+    monkeypatch.setattr(indexer_interface, "_check_metadata", lambda page_table, seq_lens: None)
+    monkeypatch.setattr(indexer_interface, "_is_capturing", lambda device: False)
+    monkeypatch.setattr(indexer_interface, "load_extension", lambda device, **kwargs: None)
+
+    class _OwnedPlan(_FakeSharedPlan):
+        def __init__(self, seq_lens, *, max_pages, num_index_heads, query_length, workspace_buffer):
+            super().__init__()
+            self._source_lengths = seq_lens
+            self.max_pages = max_pages
+            self.num_index_heads = num_index_heads
+            self.query_length = query_length
+
+        def update(self):
+            pass
+
+    monkeypatch.setattr(indexer_interface, "BatchDecodeIndexerPlan", _OwnedPlan)
+    page_table = torch.zeros(2, 4, dtype=torch.int32)
+    seq_lens = torch.zeros(2, dtype=torch.int32)
+    wrapper = indexer_interface._BatchDecodeProxyScoreWrapper(
+        use_cuda_graph=True, page_table_buffer=page_table, seq_lens_buffer=seq_lens
+    )
+    return wrapper, page_table, seq_lens
+
+
+_FIXED = "CUDA Graph mode fixes the shared plan"
+
+
+@pytest.mark.parametrize("change", ["num_index_heads", "query_length", "other_plan", "owned_plan"])
+def test_graph_mode_fixes_a_shared_plan_and_its_geometry(graph_wrapper, change):
+    wrapper, page_table, seq_lens = graph_wrapper
+    shared = _FakeSharedPlan()
+    planned = {"num_index_heads": 2, "query_length": 8, "shared_plan": shared}
+    wrapper.plan(page_table, seq_lens, **planned)
+    wrapper.plan(page_table, seq_lens, **planned)
+    replanned = dict(planned)
+    if change == "num_index_heads":
+        replanned["num_index_heads"] = 4
+    elif change == "query_length":
+        replanned["query_length"] = 4
+    elif change == "other_plan":
+        replanned["shared_plan"] = _FakeSharedPlan()
+    else:
+        replanned["shared_plan"] = None
+    with pytest.raises(ValueError, match=_FIXED):
+        wrapper.plan(page_table, seq_lens, **replanned)
+    assert wrapper._shared_plan is shared
+    assert (wrapper._num_index_heads, wrapper._query_length) == (2, 8)
+
+
+def test_graph_mode_keeps_its_owned_plan(graph_wrapper):
+    wrapper, page_table, seq_lens = graph_wrapper
+    wrapper.plan(page_table, seq_lens, num_index_heads=1, query_length=8)
+    owned = wrapper._shared_plan
+    wrapper.plan(page_table, seq_lens, num_index_heads=1, query_length=8)
+    assert wrapper._shared_plan is owned
+    for replanned in (
+        {"num_index_heads": 2},
+        {"query_length": 4},
+        {"shared_plan": _FakeSharedPlan()},
+    ):
+        with pytest.raises(ValueError, match=_FIXED):
+            wrapper.plan(
+                page_table, seq_lens, **{"num_index_heads": 1, "query_length": 8, **replanned}
+            )
+    assert wrapper._shared_plan is owned
