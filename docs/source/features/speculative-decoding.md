@@ -498,16 +498,6 @@ speculative_config:
     threshold: 4
 ```
 
-One-model speculative decoding covers MTP, EAGLE 3, PARD, DFlash and the other one-engine modes. In these modes, admission rejects a request that applies a penalty, a `logit_bias` or bad words unless the speculative config sets `enable_penalty: true`. A penalty applies when it is not neutral: `repetition_penalty` other than 1.0, or `presence_penalty` or `frequency_penalty` other than 0.0. The flag allocates the per-slot occurrence workspace up front, so you cannot turn it on per request. Set it for a deployment whose clients send any of these. See [Sampling](sampling.md) for what is supported and how it affects acceptance.
-
-```yaml
-# MTP with repetition / presence / frequency penalties
-speculative_config:
-  decoding_type: MTP
-  max_draft_len: 3
-  enable_penalty: true
-```
-
 ```{note}
 The field name `speculative_model_dir` can also be used as an alias for `speculative_config.speculative_model`. For example:
 
@@ -515,6 +505,22 @@ The field name `speculative_model_dir` can also be used as an alias for `specula
       decoding_type: Eagle3
       max_draft_len: 4
       speculative_model_dir: /path/to/draft/model
+```
+
+### Penalties, logit bias and bad words
+
+One-model speculative decoding covers MTP, EAGLE 3, PARD, DFlash, DSpark, Draft/Target and standalone SA. In these modes admission rejects a request that applies an occurrence penalty, an embedding bias or bad words unless the speculative config sets `enable_penalty: true`. An occurrence penalty applies when `repetition_penalty` is not 1.0, or `presence_penalty` or `frequency_penalty` is not 0.0. The bias is `embedding_bias` in the LLM API and `logit_bias` in the OpenAI API; bad words are `bad` and `bad_token_ids`.
+
+Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed acceptance for thinking and standalone SA reject these requests also when the flag is on. A request can bias at most 1024 tokens and carry at most 256 bad words of at most 16 tokens each. On a disaggregated generation server with Helix context parallelism, the penalties count only the tokens generated after the prompt.
+
+The flag is a prototype and applies to the whole deployment: it allocates the per-slot occurrence workspace up front, so a request cannot turn it on. It also slows requests that use none of these options: each decode step edits a float32 copy of the target logits, and the flag turns off the `temperature_only` CUDA graphs and vocabulary-sharded target sampling. Keep the flag off unless clients send these options. See [Sampling](sampling.md) for how each option affects acceptance.
+
+```yaml
+# MTP with penalties, logit_bias and bad words
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  enable_penalty: true
 ```
 
 ### CUDA graph sampling variants

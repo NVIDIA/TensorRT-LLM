@@ -155,8 +155,9 @@ modes.
 
 * Occurrence penalties are supported: `repetition_penalty`, `presence_penalty` and
   `frequency_penalty` discourage (or encourage) the model from reusing tokens it has
-  already seen. All three rewrite the logits before temperature scaling, driven by the
-  occurrence history of the prompt plus everything generated so far. Writing `c` for the
+  already seen. All three rewrite the logits before temperature scaling. They are driven
+  by the occurrence history of the prompt plus everything generated so far, with one
+  exception under Helix context parallelism, below. Writing `c` for the
   number of times a token has occurred in that history:
 
   * `repetition_penalty` (default `1.0`) rescales the logit of every token with `c > 0`:
@@ -190,12 +191,16 @@ modes.
     suffix automaton are not supported and such requests are rejected even when the flag is on. Only the
     target distribution is penalized; the draft model proposes from its unpenalized
     distribution, which leaves the sampled result unchanged but can lower the
-    acceptance rate as the penalty grows.
+    acceptance rate as the penalty grows. The exception: on a disaggregated generation
+    server with Helix context parallelism, each rank holds only its slice of the prompt.
+    Its history therefore holds only the tokens generated after the prompt. A penalized
+    request can then produce different tokens there than without Helix.
 
 * An embedding bias (`embedding_bias`, or `logit_bias` of the OpenAI API) is added to the
   logits before the penalties, and bad words (`bad`, `bad_token_ids`) are excluded from
   sampling after them: a single-token bad word always, a longer one when the sequence
-  (prompt included) ends with all of its tokens but the last.
+  (prompt included) ends with all of its tokens but the last. A request with a bias value
+  that is not finite in float32 (beyond about 3.4e38 in magnitude) is rejected at admission.
 
   * With one-model speculative decoding both must be enabled at deploy time with
     `enable_penalty: true` in the speculative decoding config, the flag that also enables
