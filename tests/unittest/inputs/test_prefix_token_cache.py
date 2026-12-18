@@ -641,14 +641,36 @@ def test_split_encode_needs_a_bos_added_token() -> None:
     assert not _cache().enable_split_encode(_MergeTokenizer())
 
 
-def test_split_encode_uses_the_tokenizer_while_the_backend_truncates() -> None:
+@pytest.mark.parametrize("added", ["x<s>y", "ab<"])
+def test_split_encode_refuses_an_added_token_that_spans_a_cut(added: str) -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    tokenizer.add_tokens([added])
+    assert not cache.enable_split_encode(tokenizer)
+    for prompt in _chat_turns(4):
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache.hits > 0 and cache.split_encodes == 0
+
+
+@pytest.mark.parametrize(
+    "set_state",
+    [
+        lambda backend: backend.enable_truncation(max_length=100000),
+        lambda backend: backend.enable_padding(length=4096),
+        lambda backend: setattr(backend, "encode_special_tokens", True),
+    ],
+    ids=["truncation", "padding", "encode_special_tokens"],
+)
+def test_split_encode_uses_the_tokenizer_while_the_backend_has_state(set_state) -> None:
     tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
     assert cache.enable_split_encode(tokenizer)
     turns = _chat_turns(4)
-    cache.encode(tokenizer, turns[0])  # verifies the split encoder
+    cache.encode(tokenizer, turns[0])  # Verifies the split encoder.
     for prompt in turns[1:]:
-        # Another caller left truncation on; the tokenizer's own call turns it off again.
-        tokenizer.backend_tokenizer.enable_truncation(max_length=100000)
+        # Another caller left the state set; the tokenizer's own call resets it.
+        set_state(tokenizer.backend_tokenizer)
         ids = cache.encode(tokenizer, prompt)
         assert ids == tokenizer(prompt, add_special_tokens=False)["input_ids"]
     assert cache.split_fallbacks == len(turns) - 1 and cache.split_encodes == 0
