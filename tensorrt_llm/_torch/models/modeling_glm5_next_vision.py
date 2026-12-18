@@ -947,9 +947,12 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                     "GLM-5.3-Flash image/video processing requires transformers==5.17.0. "
                     "For text-only inference on older Transformers, set disable_mm_encoder=True."
                 )
-            self._processor = AutoProcessor.from_pretrained(
+            processor = AutoProcessor.from_pretrained(
                 self.model_path, use_fast=self._use_fast, trust_remote_code=self._trust_remote_code
             )
+            if self._prefix_token_cache is not None:
+                self._init_media_tokenization_cache(processor)
+            self._processor = processor
         return self._processor
 
     @property

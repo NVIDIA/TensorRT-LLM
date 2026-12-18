@@ -60,7 +60,7 @@ from .multimodal_data import (MEDIA_MODALITIES, _to_host,
                               _update_serialized_item, serialize_item)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
-from .tokenization import tokenize_prompt
+from .tokenization import MediaTokenizer, tokenize_prompt
 from .video import (VideoFrameSampler, VideoSamplingSpec, bind_video_frame_plan,
                     video_metadata_records, video_processor_options)
 
@@ -386,6 +386,15 @@ class BaseMultimodalInputProcessor(ABC):
         self._prefix_token_cache_tokenizer = tokenizer
         self._prefix_token_cache = (create_prefix_token_cache(tokenizer)
                                     if enable_tokenization_cache else None)
+
+    def _init_media_tokenization_cache(self, processor: AutoProcessor) -> None:
+        """Cache expanded media text with the processor's own tokenizer."""
+        MediaTokenizer.install(processor)
+        if not isinstance(getattr(processor, "tokenizer", None), MediaTokenizer):
+            logger.warning_once(
+                f"Cannot cache media tokenization for {self._model_path}. "
+                "The processor or tokenizer is incompatible.",
+                key=("media_tokenization_cache", self._model_path))
 
     def get_prefix_token_cache(
             self) -> Optional[Tuple[PrefixTokenCache, OffsetTokenizer]]:

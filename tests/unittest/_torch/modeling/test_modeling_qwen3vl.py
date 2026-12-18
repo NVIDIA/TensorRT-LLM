@@ -68,6 +68,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
@@ -1650,17 +1651,22 @@ def _qwen_media_tokenizer():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3"])
+@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3", "qwen4"])
 def test_qwen_media_prefix_cache(model, monkeypatch) -> None:
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
+
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
-    base = _make_qwen_media_processor(model, _qwen_media_tokenizer())
+    base = _make_qwen_media_processor(
+        "qwen3" if model == "qwen4" else model, _qwen_media_tokenizer()
+    )
+    cls = Qwen4ExpInputProcessor if model == "qwen4" else type(base)
     outer = copy.deepcopy(base.processor.tokenizer)
     outer.add_tokens(["caller_only"])
 
     def make(enabled):
         hf = copy.deepcopy(base.processor)
         with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=hf):
-            return type(base)("unused", base.config, outer, enable_tokenization_cache=enabled)
+            return cls("unused", base.config, outer, enable_tokenization_cache=enabled)
 
     off, on = make(False), make(True)
     assert type(off.processor.tokenizer) is type(outer)
@@ -1718,7 +1724,7 @@ def test_qwen_media_prefix_cache_segments(monkeypatch) -> None:
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
     off = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
     on = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
-    modeling_qwen2vl._QwenMediaTokenizer.install(on.processor)
+    MediaTokenizer.install(on.processor)
     cache = on.processor.tokenizer._cache
     image = Image.new("RGB", (64, 64))
     large = Image.new("RGB", (128, 64))
@@ -1773,7 +1779,7 @@ def test_qwen_media_prefix_cache_eviction(monkeypatch) -> None:
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "2")
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "1")
     hf = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer()).processor
-    modeling_qwen2vl._QwenMediaTokenizer.install(hf)
+    MediaTokenizer.install(hf)
     cache = hf.tokenizer._cache
     tokenizer = hf.tokenizer._plain
     shared = "system<|im_start|>"
@@ -1814,7 +1820,7 @@ def test_qwen_media_prefix_cache_fast_backend() -> None:
                 for call in log.call_args_list
             )
 
-        assert isinstance(make(PreTrainedTokenizerFast, True), modeling_qwen2vl._QwenMediaTokenizer)
+        assert isinstance(make(PreTrainedTokenizerFast, True), MediaTokenizer)
         assert type(make(CustomTokenizer, False)) is CustomTokenizer
         assert warnings() == 0
         for _ in range(2):
@@ -1838,7 +1844,7 @@ def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
     positional.backend_tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme="first")
     for tokenizer in (overlap, bos, positional):
         hf = _make_qwen_media_processor("qwen3", tokenizer).processor
-        modeling_qwen2vl._QwenMediaTokenizer.install(hf)
+        MediaTokenizer.install(hf)
         assert hf.tokenizer is tokenizer
 
 

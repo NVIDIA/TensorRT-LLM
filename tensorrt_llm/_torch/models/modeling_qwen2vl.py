@@ -45,8 +45,6 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor,
                        support_multimodal_disaggregated)
-from ...inputs.prefix_token_cache import (BoundaryPrefixTokenCache,
-                                          PrefixTokenCacheConfig)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -96,96 +94,6 @@ PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/b
 
 if TYPE_CHECKING:
     from ..pyexecutor.llm_request import LlmRequest
-
-
-class _QwenMediaTokenizer:
-    """Reuse rendered history after HF expands the media placeholders."""
-
-    _VISION = "<|vision_start|>"
-    _MESSAGE = "<|im_start|>"
-    _MARKERS = (_MESSAGE, _VISION, "<|vision_end|>")
-
-    def __init__(self, tokenizer: AutoTokenizer) -> None:
-        self._tokenizer = tokenizer
-        # HF changes backend padding and truncation state for request options.
-        # Keep the default encodes independent of concurrent overrides.
-        self._plain = copy.deepcopy(tokenizer)
-        config = PrefixTokenCacheConfig.from_env()
-        self._min_chars = config.min_chars
-        self._cache = BoundaryPrefixTokenCache(config, self._MARKERS)
-
-    @classmethod
-    def install(cls, processor: AutoProcessor) -> None:
-        """Enable exact splits only for the stock Qwen tokenizer contract."""
-        from tokenizers import pre_tokenizers
-        from tokenizers.models import BPE
-        from tokenizers.normalizers import NFC
-        from tokenizers.processors import ByteLevel
-        from transformers import (PreTrainedTokenizerFast, Qwen2_5_VLProcessor,
-                                  Qwen2Tokenizer, Qwen2VLProcessor,
-                                  Qwen3VLProcessor)
-
-        if type(processor) not in (Qwen2VLProcessor, Qwen2_5_VLProcessor,
-                                   Qwen3VLProcessor):
-            return
-        tokenizer = processor.tokenizer
-        # A subclass can override encoding without changing its backend.
-        if (type(tokenizer) not in (Qwen2Tokenizer, PreTrainedTokenizerFast)
-                or not tokenizer.is_fast):
-            return
-        backend = tokenizer.backend_tokenizer
-        pre = backend.pre_tokenizer
-        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
-        post = backend.post_processor
-        if (not isinstance(backend.model, BPE)
-                or backend.model.dropout is not None
-                or not isinstance(backend.normalizer, NFC)
-                or len(parts) != 2
-                or not isinstance(parts[0], pre_tokenizers.Split)
-                or not isinstance(parts[1], pre_tokenizers.ByteLevel)
-                or parts[1].add_prefix_space
-                or (post is not None and not isinstance(post, ByteLevel))
-                or tokenizer.num_special_tokens_to_add() != 0
-                or tokenizer.pad_token_id is None or tokenizer.add_prefix_space
-                or tokenizer.split_special_tokens
-                or tokenizer.model_input_names !=
-                ["input_ids", "attention_mask"]):
-            return
-        # Every added token has one pair of brackets. No other token can
-        # consume either marker or overlap it across the split.
-        added = tokenizer.added_tokens_decoder.values()
-        if any(t.normalized or t.single_word or t.lstrip or t.rstrip
-               or not re.fullmatch(r"<[^<>]+>", t.content) for t in added):
-            return
-        if set(cls._MARKERS) <= {t.content for t in added}:
-            processor.tokenizer = cls(tokenizer)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._tokenizer, name)
-
-    def __repr__(self) -> str:
-        return repr(self._tokenizer)
-
-    def __len__(self) -> int:
-        return len(self._tokenizer)
-
-    def __call__(self, /, *args, **kwargs) -> Any:
-        # Check the merged HF options, including the checkpoint defaults.
-        text = args[0] if len(args) == 1 else None
-        if (isinstance(text, list) and len(text) == 1
-                and isinstance(text[0], str) and kwargs.get("padding") is True
-                and kwargs.get("return_token_type_ids", False) is False
-                and kwargs.get("return_tensors") is None and kwargs.keys() <= {
-                    "padding", "return_token_type_ids", "return_tensors"
-                }):
-            prompt = text[0]
-            vision = prompt.rfind(self._VISION)
-            message = prompt.rfind(self._MESSAGE)
-            if vision >= 0 and max(vision, message) >= self._min_chars:
-                ids = self._cache.encode(self._plain, prompt)
-                # Padding to the longest sequence adds nothing to a singleton.
-                return {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
-        return self._tokenizer(*args, **kwargs)
 
 
 def _qwen_processor_for_media(processor, kwargs, images, videos):
@@ -559,13 +467,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             use_fast=self.use_fast,
             trust_remote_code=trust_remote_code)
         if enable_tokenization_cache:
-            _QwenMediaTokenizer.install(self._processor)
-            if not isinstance(getattr(self._processor, "tokenizer", None),
-                              _QwenMediaTokenizer):
-                logger.warning_once(
-                    f"Cannot cache media tokenization for {model_path}. "
-                    "The processor or tokenizer is incompatible.",
-                    key=("qwen_media_tokenization_cache", model_path))
+            self._init_media_tokenization_cache(self._processor)
 
         # temporal patch size for video frames
         self.temporal_patch_size = getattr(self.config.vision_config,

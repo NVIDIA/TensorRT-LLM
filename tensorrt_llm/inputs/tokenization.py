@@ -22,14 +22,18 @@ a prompt tokenizes to the same ids no matter which of them produced it.
 from __future__ import annotations
 
 import copy
+import re
 import threading
 import weakref
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 from .._utils import nvtx_range_debug
-from .prefix_token_cache import PrefixTokenCache
+from .prefix_token_cache import BoundaryPrefixTokenCache, PrefixTokenCache, PrefixTokenCacheConfig
 
-__all__ = ["TIKTOKEN_ALLOWED_SPECIAL_TOKENS", "tokenize_prompt"]
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerFast, ProcessorMixin
+
+__all__ = ["TIKTOKEN_ALLOWED_SPECIAL_TOKENS", "MediaTokenizer", "tokenize_prompt"]
 
 # Special tokens a tiktoken-backed tokenizer must be told to allow in text.
 TIKTOKEN_ALLOWED_SPECIAL_TOKENS = {
@@ -50,6 +54,143 @@ TIKTOKEN_ALLOWED_SPECIAL_TOKENS = {
     "<|call|>",
     "<|reserved_200013|>",
 }
+
+
+class MediaTokenizer:
+    """Reuse rendered history after HF expands the media placeholders."""
+
+    _VISION = "<|vision_start|>"
+    _MESSAGE = "<|im_start|>"
+    _QWEN = (_MESSAGE, _VISION, "<|vision_end|>")
+    _GLM = (
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+        "<|begin_of_video|>",
+        "<|end_of_video|>",
+    )
+
+    def __init__(self, tokenizer: PreTrainedTokenizerFast, markers: tuple[str, ...]) -> None:
+        self._glm = markers == self._GLM
+        self._tokenizer = tokenizer
+        # HF changes backend padding and truncation state for request options.
+        # Keep the default encodes independent of concurrent overrides.
+        self._plain = copy.deepcopy(tokenizer)
+        config = PrefixTokenCacheConfig.from_env()
+        self._min_chars = config.min_chars
+        self._cache = BoundaryPrefixTokenCache(config, markers)
+
+    @classmethod
+    def install(cls, processor: ProcessorMixin) -> None:
+        """Install the adapter only for supported processor and tokenizer contracts."""
+        import transformers
+        from tokenizers import pre_tokenizers
+        from tokenizers.models import BPE
+        from tokenizers.normalizers import NFC
+        from tokenizers.processors import ByteLevel
+        from transformers import (
+            PreTrainedTokenizerFast,
+            Qwen2_5_VLProcessor,
+            Qwen2Tokenizer,
+            Qwen2VLProcessor,
+            Qwen3VLProcessor,
+        )
+
+        if type(processor) in (Qwen2VLProcessor, Qwen2_5_VLProcessor, Qwen3VLProcessor):
+            markers = cls._QWEN
+        elif type(processor) is getattr(transformers, "Glm5NextProcessor", None):
+            markers = cls._GLM
+        else:
+            return
+        tokenizer = processor.tokenizer
+        # A subclass can override encoding without changing its backend.
+        if (
+            type(tokenizer) not in (Qwen2Tokenizer, PreTrainedTokenizerFast)
+            or not tokenizer.is_fast
+        ):
+            return
+        backend = tokenizer.backend_tokenizer
+        pre = backend.pre_tokenizer
+        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
+        post = backend.post_processor
+        if (
+            not isinstance(backend.model, BPE)
+            or backend.model.dropout is not None
+            or (backend.normalizer is not None and not isinstance(backend.normalizer, NFC))
+            or len(parts) != 2
+            or not isinstance(parts[0], pre_tokenizers.Split)
+            or not isinstance(parts[1], pre_tokenizers.ByteLevel)
+            or parts[1].add_prefix_space
+            or (post is not None and not isinstance(post, ByteLevel))
+            or tokenizer.num_special_tokens_to_add() != 0
+            or tokenizer.pad_token_id is None
+            or tokenizer.add_prefix_space
+            or tokenizer.split_special_tokens
+            or tokenizer.model_input_names != ["input_ids", "attention_mask"]
+        ):
+            return
+        # A marker cannot overlap another added token. Plain tokens such as
+        # GLM's [gMASK] cannot cross either bracket of a marker.
+        added = tokenizer.added_tokens_decoder.values()
+        if any(
+            t.normalized
+            or t.single_word
+            or t.lstrip
+            or t.rstrip
+            or not re.fullmatch(r"<[^<>]+>|[^<>]+", t.content)
+            for t in added
+        ):
+            return
+        if set(markers) <= {t.content for t in added}:
+            processor.tokenizer = cls(tokenizer, markers)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tokenizer, name)
+
+    def __repr__(self) -> str:
+        return repr(self._tokenizer)
+
+    def __len__(self) -> int:
+        return len(self._tokenizer)
+
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
+        # Check the merged HF options, including the checkpoint defaults.
+        text = args[0] if len(args) == 1 else None
+        if isinstance(text, list) and len(text) == 1 and isinstance(text[0], str):
+            prompt = text[0]
+            if self._glm:
+                if (
+                    len(prompt) >= self._min_chars
+                    and kwargs.get("padding") is False
+                    and kwargs.get("return_token_type_ids") is False
+                    and isinstance(kwargs.get("padding_side"), str)
+                    and kwargs["padding_side"] == "left"
+                    and isinstance(kwargs.get("return_tensors"), str)
+                    and kwargs["return_tensors"] == "pt"
+                    and len(kwargs) == 4
+                ):
+                    from transformers import BatchEncoding
+
+                    return BatchEncoding(self._encode(prompt), tensor_type="pt")
+            elif (
+                kwargs.get("padding") is True
+                and kwargs.get("return_token_type_ids", False) is False
+                and kwargs.get("return_tensors") is None
+                and kwargs.keys() <= {"padding", "return_token_type_ids", "return_tensors"}
+            ):
+                vision = prompt.rfind(self._VISION)
+                message = prompt.rfind(self._MESSAGE)
+                if vision >= 0 and max(vision, message) >= self._min_chars:
+                    return self._encode(prompt)
+        return self._tokenizer(*args, **kwargs)
+
+    def _encode(self, prompt: str) -> dict[str, list[list[int]]]:
+        # Padding to the longest sequence adds nothing to a singleton.
+        ids = self._cache.encode(self._plain, prompt)
+        return {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
 
 
 # A fast tokenizer changes its own state to truncate (``enable_truncation``) and a later plain

@@ -102,9 +102,11 @@ fails loudly rather than silently disabling a feature you turned on.
   because routing failed (see below), and its occupancy, so a cache that is
   enabled but never hitting is visible in the server log.
 
-### Qwen-VL media requests
+### Media requests
 
-The same switch enables prefix reuse for compatible Qwen2-VL, Qwen2.5-VL and Qwen3-VL processors.
+The same switch enables reuse for compatible Qwen2-VL, Qwen2.5-VL, Qwen3-VL and GLM-5.3-Flash processors.
+This includes Qwen4-Exp checkpoints that use the stock Qwen3-VL processor.
+A processor that expands token IDs directly keeps its native path.
 Hugging Face expands the media placeholders first. The cache splits eligible prompts after isolated message and vision markers.
 Each segment uses one cache entry. Its entire expanded text must match for the processor to reuse its IDs.
 Dropping an image or editing a message preserves reuse of unchanged segments on either side.
