@@ -22,7 +22,8 @@ import os
 import re
 from enum import IntFlag, auto
 from functools import cached_property
-from typing import TYPE_CHECKING, Dict, Generator, List, Optional, Union
+from typing import (TYPE_CHECKING, Callable, Dict, Generator, List, Optional,
+                    Sequence, Tuple, Union)
 
 from pydantic import Field, PrivateAttr
 
@@ -167,6 +168,10 @@ class QuantConfig(StrictBaseModel):
         "Number of Philox rounds for stochastic rounding PRNG. Higher values give better randomness."
     )
 
+    _exclusion_source: Optional[Tuple[Callable[[str], str], Tuple[str, ...],
+                                      Tuple[str,
+                                            ...]]] = PrivateAttr(default=None)
+
     @cached_property
     def quant_mode(self) -> QuantModeWrapper:
         quant_mode_list = [
@@ -242,6 +247,23 @@ class QuantConfig(StrictBaseModel):
         else:
             return None
 
+    @staticmethod
+    def _matches_exclude_patterns(name: str, patterns: Sequence[str]) -> bool:
+        candidate = name
+        while True:
+            for exclude_module in patterns:
+                if exclude_module.startswith("re:"):
+                    if re.fullmatch(exclude_module[3:], candidate):
+                        return True
+                elif fnmatch.fnmatchcase(candidate, exclude_module):
+                    return True
+                elif exclude_module.endswith(".*") and fnmatch.fnmatchcase(
+                        candidate, exclude_module[:-2]):
+                    return True
+            if '.' not in candidate:
+                return False
+            candidate = candidate.rsplit('.', 1)[0]
+
     def is_module_excluded_from_quantization(self, name: str) -> bool:
         """Check if the module is excluded from quantization.
 
@@ -264,22 +286,21 @@ class QuantConfig(StrictBaseModel):
         Returns:
             bool: True if the module is excluded from quantization, False otherwise.
         """
-        if self.exclude_modules is None:
+        if self._exclusion_source is not None:
+            original_name, checkpoint_patterns, initial_remapped = (
+                self._exclusion_source)
+            if checkpoint_patterns and self._matches_exclude_patterns(
+                    original_name(name), checkpoint_patterns):
+                return True
+            current = self.exclude_modules or ()
+            added_or_rewritten = [
+                p for p in current if p not in initial_remapped
+            ]
+            return bool(added_or_rewritten) and self._matches_exclude_patterns(
+                name, added_or_rewritten)
+        if not self.exclude_modules:
             return False
-        candidate = name
-        while True:
-            for exclude_module in self.exclude_modules:
-                if exclude_module.startswith("re:"):
-                    if re.fullmatch(exclude_module[3:], candidate):
-                        return True
-                elif fnmatch.fnmatchcase(candidate, exclude_module):
-                    return True
-                elif exclude_module.endswith(".*") and fnmatch.fnmatchcase(
-                        candidate, exclude_module[:-2]):
-                    return True
-            if '.' not in candidate:
-                return False
-            candidate = candidate.rsplit('.', 1)[0]
+        return self._matches_exclude_patterns(name, self.exclude_modules)
 
     # NOTE: this is kept for backward compatibility with external libraries (e.g., modelopt).
     # For new code, prefer directly using QuantConfig(**config) instead.

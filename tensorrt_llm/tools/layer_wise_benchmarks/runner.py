@@ -648,18 +648,22 @@ class Runner:
     @staticmethod
     @contextlib.contextmanager
     def truncate_layers_ctx(
-        checkpoint_dir: str, num_layers: Optional[int], reads_checkpoint: bool = True
+        checkpoint_dir: str,
+        num_layers: Optional[int],
+        reads_checkpoint: bool = True,
+        *,
+        start_layer: int = 0,
     ):
-        """Build the model at ``checkpoint_dir`` with only its first ``num_layers`` decoder layers.
+        """Build the model at ``checkpoint_dir`` with decoder layers ``[start_layer, num_layers)``.
 
-        Inside the context its config, per-layer quantization config and checkpoint weights hide
-        layers ``num_layers..`` (see ``layer_truncation``); other checkpoints (a drafter) are
-        untouched. A modeling_v2 route that pins the checkpoint's shape and refuses the truncated
-        config routes again on the original one. With ``reads_checkpoint`` (any load format but
-        DUMMY), raises on exit if no checkpoint key was hidden, so a renamed loader hook cannot
-        silently build the full model.
+        Inside the context its config, per-layer quantization config and checkpoint weights keep
+        only layers ``[start_layer, stop)`` renumbered to ``0..stop-start_layer-1`` (see
+        ``layer_truncation``); other checkpoints (a drafter) are untouched. A modeling_v2 route that
+        pins the checkpoint's shape and refuses the sliced config routes again on the original one.
+        With ``reads_checkpoint`` (any load format but DUMMY), raises on exit if no checkpoint key
+        was hidden, so a renamed loader hook cannot silently build the full model.
         """
-        if num_layers is None:
+        if num_layers is None and start_layer == 0:
             yield
             return
         from tensorrt_llm._torch import model_config as model_config_module
@@ -668,12 +672,22 @@ class Runner:
 
         target = os.path.realpath(checkpoint_dir)
         total = layer_truncation.checkpoint_num_layers(checkpoint_dir)
-        if total is None or total <= num_layers:
+        stop = total if num_layers is None else num_layers
+        if (
+            total is None
+            or stop is None
+            or start_layer < 0
+            or start_layer >= stop
+            or stop > total
+            or (start_layer == 0 and stop == total)
+        ):
             raise ValueError(
-                f"{checkpoint_dir}: cannot truncate to {num_layers} layers; its config.json "
+                f"{checkpoint_dir}: cannot slice layers [{start_layer}, {stop}); its config.json "
                 f"states {total}"
             )
+        width = stop - start_layer
         hidden = [0]
+        defer_config_truncation = [0]
 
         def is_target(path) -> bool:
             return path is not None and os.path.realpath(str(path)) == target
@@ -686,32 +700,64 @@ class Runner:
 
         def load_pretrained_config(model_name_or_path, *args, **kwargs):
             config = load_pretrained_config_orig(model_name_or_path, *args, **kwargs)
-            if is_target(model_name_or_path):
-                cut = layer_truncation.truncate_config(config, num_layers)
-                logger.info(f"Layer-wise benchmarks: cut to {num_layers} layers: {', '.join(cut)}")
+            if is_target(model_name_or_path) and not defer_config_truncation[0]:
+                cut = layer_truncation.truncate_config(config, stop, start=start_layer)
+                logger.info(
+                    f"Layer-wise benchmarks: cut to [{start_layer}, {stop}) ({width} layers): "
+                    f"{', '.join(cut)}"
+                )
             return config
 
         def from_pretrained(cls, checkpoint_dir, *args, **kwargs):
-            model_config = from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
             if not is_target(checkpoint_dir):
-                return model_config
+                return from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
+            # Build per-layer quantization metadata (including config-derived maps such as
+            # MiniMax M3 and DeepSeek-V4 MTP filtering) in the original checkpoint namespace,
+            # then slice pretrained_config and remap quant_config_dict / exclude_modules once.
+            defer_config_truncation[0] += 1
+            try:
+                model_config = from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
+            finally:
+                defer_config_truncation[0] -= 1
+            pretrained_config = getattr(model_config, "pretrained_config", None)
+            if pretrained_config is not None:
+                cut = layer_truncation.truncate_config(pretrained_config, stop, start=start_layer)
+                if cut:
+                    logger.info(
+                        f"Layer-wise benchmarks: cut to [{start_layer}, {stop}) ({width} layers): "
+                        f"{', '.join(cut)}"
+                    )
             if model_config.quant_config_dict:
                 layer_truncation.filter_layer_keys(
-                    model_config.quant_config_dict, num_layers, total
+                    model_config.quant_config_dict, stop, total, start=start_layer
                 )
             quant_config = model_config.quant_config
             if quant_config is not None and quant_config.exclude_modules:
-                quant_config.exclude_modules = layer_truncation.renumber_layer_patterns(
-                    quant_config.exclude_modules, num_layers, total
+                # Evaluate glob and regex selectors in the original namespace.
+                # Model adapters that read literal indexed entries still need the sliced indices,
+                # and adapters that append or rewrite exclude_modules afterward are also honored.
+                checkpoint_patterns = tuple(quant_config.exclude_modules)
+                remapped = layer_truncation.renumber_layer_patterns(
+                    quant_config.exclude_modules, stop, total, start=start_layer
                 )
+                quant_config._exclusion_source = (
+                    functools.partial(
+                        layer_truncation.original_layer_name, n=stop, total=total, start=start_layer
+                    ),
+                    checkpoint_patterns,
+                    tuple(remapped),
+                )
+                quant_config.exclude_modules = remapped
             return model_config
 
         def copy_weights(model_load_weights, weights, *args, **kwargs):
-            dropped, moved = layer_truncation.filter_layer_keys(weights, num_layers, total)
+            dropped, moved = layer_truncation.filter_layer_keys(
+                weights, stop, total, start=start_layer
+            )
             hidden[0] += dropped
             logger.info(
-                f"Layer-wise benchmarks: hid {dropped} checkpoint tensors of layers "
-                f"{num_layers}..{total - 1}, renumbered {moved} past {total - 1}"
+                f"Layer-wise benchmarks: hid {dropped} checkpoint tensors outside "
+                f"[{start_layer}, {stop}), renumbered {moved}"
             )
             return copy_weights_orig(model_load_weights, weights, *args, **kwargs)
 
@@ -734,8 +780,8 @@ class Runner:
                     return route(config, *args, **kwargs)
                 except _router_index.NoTarget as why:
                     logger.info(
-                        f"Layer-wise benchmarks: the route refused the {num_layers}-layer config "
-                        f"({why}); routing on the checkpoint's config, building {num_layers} layers"
+                        f"Layer-wise benchmarks: the route refused the {width}-layer config "
+                        f"({why}); routing on the checkpoint's config, building [{start_layer}, {stop})"
                     )
                     with layer_truncation.untruncated(config.pretrained_config):
                         return route(config, *args, **kwargs)
