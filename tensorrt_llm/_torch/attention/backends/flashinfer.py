@@ -1434,6 +1434,16 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._host_paged_kv_indptr_decode: Optional[torch.Tensor] = None
         self._uses_full_generation_page_table = False
         self._max_num_blocks_per_seq = 0
+        self._fp8_k_nvfp4_v_tables: Optional[Dict[Optional[int], torch.Tensor]] = None
+        if getattr(self.kv_cache_manager, "is_fp8_k_nvfp4_v", False) is True:
+            if not hasattr(flashinfer, "paged_fp8_k_nvfp4_v_fmha"):
+                raise RuntimeError(
+                    "fp8_k_nvfp4_v requires a FlashInfer build with "
+                    "paged_fp8_k_nvfp4_v_fmha.")
+            if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+                raise ValueError("fp8_k_nvfp4_v requires SM100 or SM103.")
+            self._fp8_k_nvfp4_v_tables = {}
+        self._max_q_len = 0
 
         # VSWA (Variable Sliding Window Attention): models with per-layer
         # max_attention_window create separate V2 pool groups with independent
@@ -2133,6 +2143,15 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                                                               non_blocking=True)
             self._positions[:positions.size(0)].copy_(positions,
                                                       non_blocking=True)
+            if self._fp8_k_nvfp4_v_tables is not None:
+                # Keep lengths and page tables at stable addresses across graph replays.
+                if not use_full_generation_page_table:
+                    self._logical_kv_lens[:self.num_seqs].copy_(position_kv_lens)
+                self._max_q_len = int(self.seq_lens_kv.numpy().max())
+                self._write_xqa_block_tables(self._fp8_k_nvfp4_v_tables,
+                                             self.max_num_requests,
+                                             self.paged_kv_indptr[:-1],
+                                             self.num_blocks)
 
         # Re-plan MLA wrappers outside of forward/capture using the params
         # cached by prior warmup forwards. Forward still handles first-use or
@@ -2718,6 +2737,8 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
 
     def runs_without_host_plan(self,
                                metadata: FlashInferAttentionMetadata) -> bool:
+        if metadata._fp8_k_nvfp4_v_tables is not None:
+            return True
         # The XQA shared-KV draft step reads its lengths and block tables on the device.
         return (metadata._is_shared_kv_draft_view
                 and self.flashinfer_backend != "trtllm-gen")
@@ -2992,6 +3013,29 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
             if attention_mask_data is not None:
                 raise ValueError(
                     "Variable windows and dense masks are mutually exclusive")
+
+        if metadata._fp8_k_nvfp4_v_tables is not None:
+            from ..kernels.blackwell.fp8_k_nvfp4_v import append_and_attend
+
+            if (self.is_mla_enable or metadata.is_cross or k is None
+                    or v is None or latent_cache is not None
+                    or attention_mask_type != int(AttentionMaskType.causal)
+                    or attention_mask_data is not None or has_variable_window
+                    or attention_window_size not in (None, -1)):
+                raise ValueError(
+                    "fp8_k_nvfp4_v requires dense causal self-attention.")
+            q = q.view(-1, self.num_heads, self.head_dim)
+            table = metadata._fp8_k_nvfp4_v_tables[self._kv_pool_id(metadata)]
+            append_and_attend(
+                q, k.view(-1, self.num_kv_heads, self.head_dim),
+                v.view(-1, self.num_kv_heads, self.head_dim),
+                metadata.kv_cache_manager.get_buffers(self.layer_idx,
+                                                      kv_layout="HND"),
+                table[:metadata.num_seqs], metadata.batch_indices,
+                metadata.positions, metadata._logical_kv_lens[:metadata.num_seqs],
+                metadata.qo_indptr[:metadata.num_seqs + 1], metadata._max_q_len,
+                output.view_as(q), _softmax_scale(self.head_dim, self.q_scaling))
+            return
 
         # MLA dispatch
         if self.is_mla_enable:
@@ -3434,7 +3478,7 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
 
         output = forward_args.output
         xqa_out_scale = None
-        if output is None:
+        if output is None and metadata._fp8_k_nvfp4_v_tables is None:
             xqa_out_scale = self._xqa_fp8_out_scale(forward_args.out_scale,
                                                     metadata)
         if output is None:

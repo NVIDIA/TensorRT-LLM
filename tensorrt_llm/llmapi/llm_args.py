@@ -7858,7 +7858,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
     @classmethod
     def validate_dtype(cls, v: str):
         v = v.lower()
-        if v in ("auto", "fp8", "fp8_ds_mla",
+        if v in ("auto", "fp8", "fp8_ds_mla", "fp8_k_nvfp4_v",
                  "nvfp4") or v in _str_to_torch_dtype_dict.keys():
             return v
         if _MIXED_PRECISION_KV_DTYPE.match(v):
@@ -7866,7 +7866,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
 
         raise ValueError(
             'kv_cache_config.dtype must be one of "auto", "fp8", "fp8_ds_mla", '
-            '"nvfp4", "mixed_nvfp4_<fp8|float16|bfloat16>", or valid '
+            '"fp8_k_nvfp4_v", "nvfp4", "mixed_nvfp4_<fp8|float16|bfloat16>", or valid '
             'torch.dtype string')
 
     @property
@@ -10424,6 +10424,29 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def validate_fp8_k_nvfp4_v(self) -> 'TorchLlmArgs':
+        cache = self.kv_cache_config
+        if cache.dtype != "fp8_k_nvfp4_v":
+            return self
+        if (self.attn_backend.upper() != "FLASHINFER"
+                or cache.use_kv_cache_manager_v2 is not True
+                or cache.tokens_per_block != 64):
+            raise ValueError(
+                "fp8_k_nvfp4_v requires attn_backend='FLASHINFER', "
+                "use_kv_cache_manager_v2=True and tokens_per_block=64.")
+        if (self.sparse_attention_config is not None
+                or self.kv_cache_compression_config is not None
+                or self.kv_connector_config is not None
+                or self.speculative_config is not None
+                or self.max_beam_width != 1 or self.context_parallel_size != 1
+                or cache.enable_kv_pool_rebalance or self.sleep_config is not None):
+            raise ValueError(
+                "fp8_k_nvfp4_v requires dense single-beam attention without "
+                "speculation, context parallelism, connectors, compression, "
+                "pool rebalancing or sleep.")
+        return self
+
+    @model_validator(mode="after")
     def validate_mixed_precision_kv(self) -> 'TorchLlmArgs':
         """Reject what the mixed-precision KV cache and the cold-page window do not support."""
         hot = self.kv_cache_config.mixed_precision_kv is not None
@@ -11525,7 +11548,7 @@ class TorchLlmArgs(BaseLlmArgs):
         assert self.quant_config is not None
         if self.kv_cache_config.dtype == "auto":
             return self
-        elif self.kv_cache_config.dtype in ('fp8', 'fp8_ds_mla',
+        elif self.kv_cache_config.dtype in ('fp8', 'fp8_ds_mla', 'fp8_k_nvfp4_v',
                                             'mixed_nvfp4_fp8'):
             self.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
         elif self.kv_cache_config.dtype == 'nvfp4':
