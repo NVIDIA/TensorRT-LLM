@@ -888,6 +888,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         return True
 
+    @property
+    def engine_dead(self) -> bool:
+        """Whether the engine is known dead (a worker died or a fatal error was recorded).
+
+        ``_mark_engine_dead`` can set the sticky flag before the fatal error
+        is recorded, so check both.
+        """
+        return self._engine_dead or self._fatal_error is not None
+
     def _handle_send_timeout(self, error: BaseException) -> None:
         """Fail pending requests on bounded send timeout without unlinking live SHM.
 
