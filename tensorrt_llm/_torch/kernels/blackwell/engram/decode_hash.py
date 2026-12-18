@@ -171,10 +171,7 @@ class EngramDecodeHashKernel:
 
 
 class EngramDecodeRefreshKernel:
-    """One CTA runs ``engram_history_scatter``, then ``EngramDecodeHashKernel`` with
-    ``read_current_history`` for every layer; ``outputs`` rows past ``num_tokens`` are zero."""
-
-    num_threads = 256
+    """Refresh all layers in one launch. Keep dependent tokens in the same CTA."""
 
     def __init__(
         self,
@@ -182,6 +179,8 @@ class EngramDecodeRefreshKernel:
         pad_id: int,
         dead: int,
         has_mask: bool,
+        single_token: bool,
+        rows_per_cta: int,
     ):
         self.moduli = moduli
         self.layers = len(moduli)
@@ -190,6 +189,10 @@ class EngramDecodeRefreshKernel:
         self.pad_id = pad_id
         self.dead = dead
         self.has_mask = has_mask
+        self.num_threads = rows_per_cta
+        self.single_token = single_token
+        # Independent tokens can split the per-head remainders across orders.
+        self.order_blocks = self.max_ngram - 1 if single_token else 1
 
     @cute.jit
     def __call__(
@@ -215,7 +218,15 @@ class EngramDecodeRefreshKernel:
             multipliers,
             outputs,
             num_tokens,
-        ).launch(grid=[1, 1, 1], block=[self.num_threads, 1, 1], stream=stream)
+        ).launch(
+            grid=[
+                (outputs.shape[1] + self.num_threads - 1) // self.num_threads,
+                self.order_blocks,
+                1,
+            ],
+            block=[self.num_threads, 1, 1],
+            stream=stream,
+        )
 
     @cute.kernel
     def kernel(
@@ -231,7 +242,14 @@ class EngramDecodeRefreshKernel:
         num_tokens: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        for token in cutlass.range(tidx, num_tokens, self.num_threads, unroll=1):
+        cta, order, _ = cute.arch.block_idx()
+        token = cta * self.num_threads + tidx
+        compressed = Int64(self.dead)
+        position = Int64(-1)
+        row = Int64(0)
+        if token < num_tokens:
+            position = Int64(positions[token])
+            row = Int64(rows[token])
             raw = Int64(input_ids[token])
             if raw < 0:
                 raw = Int64(0)
@@ -241,33 +259,41 @@ class EngramDecodeRefreshKernel:
             if cutlass.const_expr(self.has_mask):
                 if Uint8(token_mask[token]) == 0:
                     compressed = Int64(self.dead)
-            _store_history(history, Int64(rows[token]), Int64(positions[token]), compressed)
-        cute.arch.sync_threads()
-        for token in cutlass.range(tidx, outputs.shape[1], self.num_threads, unroll=1):
+            compressed = Int64(Int32(compressed))
+            if order == 0:
+                _store_history(history, row, position, compressed)
+
+        # Draft tokens and repeated padding IDs must see the completed scatter.
+        if cutlass.const_expr(not self.single_token):
+            cute.arch.sync_threads()
+        if token < outputs.shape[1]:
             if token < num_tokens:
-                position = Int64(positions[token])
-                row = Int64(rows[token])
-                compressed = _load_history(history, row, position, Int64(self.dead))
-                for layer in cutlass.range_constexpr(self.layers):
-                    blocked = (position < 0) | (compressed == self.dead)
-                    source = compressed
+                if cutlass.const_expr(not self.single_token):
+                    compressed = _load_history(history, row, position, Int64(self.dead))
+                # All layers use the same masked prefix. Keep it in registers.
+                prefix = cute.make_rmem_tensor((self.max_ngram,), Int64)
+                blocked = (position < 0) | (compressed == self.dead)
+                if blocked:
+                    compressed = Int64(self.pad_id)
+                prefix[0] = compressed
+                for offset in cutlass.range_constexpr(1, self.max_ngram):
+                    source = _load_history(history, row, position - offset, Int64(self.dead))
+                    blocked = blocked | (source == self.dead)
                     if blocked:
                         source = Int64(self.pad_id)
-                    mix = source * Int64(multipliers[layer, 0])
+                    prefix[offset] = source
+                for layer in cutlass.range_constexpr(self.layers):
+                    mix = prefix[0] * Int64(multipliers[layer, 0])
                     for offset in cutlass.range_constexpr(1, self.max_ngram):
-                        previous = position - offset
-                        source = _load_history(history, row, previous, Int64(self.dead))
-                        blocked = blocked | (previous < 0) | (source == self.dead)
-                        if blocked:
-                            source = Int64(self.pad_id)
-                        mix = mix ^ (source * Int64(multipliers[layer, offset]))
-                        for head in cutlass.range_constexpr(self.n_head):
-                            modulus = self.moduli[layer][offset - 1][head]
-                            remainder = mix % Int64(modulus)
-                            if remainder < 0:
-                                remainder = remainder + modulus
-                            outputs[layer, token, (offset - 1) * self.n_head + head] = remainder
-            else:
+                        mix = mix ^ (prefix[offset] * Int64(multipliers[layer, offset]))
+                        if order == (offset - 1) % self.order_blocks:
+                            for head in cutlass.range_constexpr(self.n_head):
+                                modulus = self.moduli[layer][offset - 1][head]
+                                remainder = mix % Int64(modulus)
+                                if remainder < 0:
+                                    remainder = remainder + modulus
+                                outputs[layer, token, (offset - 1) * self.n_head + head] = remainder
+            elif order == 0:
                 for layer in cutlass.range_constexpr(self.layers):
                     for column in cutlass.range_constexpr((self.max_ngram - 1) * self.n_head):
                         outputs[layer, token, column] = Int64(0)
@@ -348,6 +374,9 @@ def compile_engram_decode_refresh(
     ids_dtype: torch.dtype,
     positions_dtype: torch.dtype,
     use_ring_history: bool = False,
+    *,
+    single_token: bool,
+    rows_per_cta: int,
 ):
     """Compile the one-launch scatter + hashes of ``len(moduli)`` layers (TVM-FFI calling)."""
     tokens = cute.sym_int()
@@ -375,7 +404,7 @@ def compile_engram_decode_refresh(
         Int64, (layers, cute.sym_int(), orders * heads), stride_order=(2, 1, 0)
     )
     return cute.compile(
-        EngramDecodeRefreshKernel(moduli, pad_id, dead, has_mask),
+        EngramDecodeRefreshKernel(moduli, pad_id, dead, has_mask, single_token, rows_per_cta),
         input_ids,
         positions,
         rows,
