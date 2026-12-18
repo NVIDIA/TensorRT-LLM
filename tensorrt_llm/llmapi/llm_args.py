@@ -9096,6 +9096,7 @@ class BaseLlmArgs(StrictBaseModel):
             config_dict = {}
         elif not isinstance(config_dict, dict):
             raise ConfigInputError("Configuration file root must be a mapping.")
+        resolve_beam_scale_path(config_dict, yaml_path)
         return cls(**config_dict)
 
     @field_validator("gpus_per_node", mode='before')
@@ -10025,6 +10026,16 @@ class TorchLlmArgs(BaseLlmArgs):
         "Keep the whole embedding table on every tensor-parallel rank instead of a vocabulary shard, so a "
         "lookup needs no all-reduce (costs vocab_size x hidden_size more memory per GPU). Used by "
         "Qwen3-Next / Qwen3.5 models without attention DP.",
+        status="prototype")
+
+    beam_kv_cache_scale_file: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        telemetry=False,
+        description=
+        "Path to the calibrated FP8 KV-cache scale JSON for Beam NVFP4. "
+        "Relative paths in a serving YAML are resolved beside that YAML. "
+        "TRTLLM_MODELING_V2_KV_CACHE_SCALES overrides this file.",
         status="prototype")
 
     checkpoint_loader: Optional[object] = Field(
@@ -11374,15 +11385,22 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
-        beam_loader = self.checkpoint_format == "beam_nvfp4"
-        if self.checkpoint_loader is not None:
-            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
-                BeamNvfp4CheckpointLoader
-            beam_loader = isinstance(self.checkpoint_loader,
-                                     BeamNvfp4CheckpointLoader)
-        if beam_loader and self.modeling_v2 != "require":
-            raise ValueError(
-                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
+        # Older Beam recipes named the former checkpoint loader explicitly.
+        if self.checkpoint_format == "beam_nvfp4":
+            if self.modeling_v2 != "require":
+                raise ValueError(
+                    "Beam NVFP4 checkpoint loading requires modeling_v2='require'"
+                )
+            self.checkpoint_format = CheckpointFormat.HF
+        if self.beam_kv_cache_scale_file is not None:
+            if (self.checkpoint_format != CheckpointFormat.HF
+                    or self.modeling_v2 != "require"
+                    or self.kv_cache_config.dtype != "fp8"):
+                raise ValueError(
+                    "beam_kv_cache_scale_file requires the default HF format, "
+                    "modeling_v2='require' and kv_cache_config.dtype='fp8'")
+            self.beam_kv_cache_scale_file = os.path.abspath(
+                self.beam_kv_cache_scale_file)
         return self
 
     @model_validator(mode="after")
@@ -11671,6 +11689,15 @@ def build_cli_config(config_name: str, **values: Any) -> BaseModel:
     })
 
 
+def resolve_beam_scale_path(config: dict, yaml_path: Union[str, Path,
+                                                           None]) -> None:
+    """Resolve the recipe's calibration file before passing arguments to workers."""
+    path = config.get("beam_kv_cache_scale_file")
+    if yaml_path is not None and isinstance(path, str) and path:
+        config["beam_kv_cache_scale_file"] = str(
+            (Path(yaml_path).absolute().parent / path).resolve())
+
+
 def update_llm_args_with_extra_dict(
         llm_args: Dict,
         llm_args_dict: Dict,
@@ -11687,6 +11714,7 @@ def update_llm_args_with_extra_dict(
     If `explicit_cli_keys` is None, YAML wins on conflicts.
     """
     llm_args_dict = dict(llm_args_dict)
+    resolve_beam_scale_path(llm_args_dict, extra_llm_api_options)
 
     # CLI scalar -> nested KvCacheConfig field. Callers add the CLI scalar
     # name to `explicit_cli_keys` to make it win over YAML's same-named

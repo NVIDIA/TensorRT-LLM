@@ -15623,19 +15623,21 @@ class PyExecutor:
             request.py_encoder_output_ready_event = None
         group = getattr(request, "py_sequence_group", None)
         # A request terminated only to be paused resumes later: not retired.
-        group_ended_and_retired = (
+        group_retired = (
             group is not None
             and (request.is_finished
                  or request.state == LlmRequestState.DISAGG_TRANS_ERROR)
-            and (group.size == 1 or group.retire(request.py_request_id))
-            and group.error_sent is True)
+            and (group.size == 1 or group.retire(request.py_request_id)))
+        group_ended_and_retired = group_retired and group.error_sent is True
         if group_ended_and_retired:
             self._ended_sequence_groups().pop(id(group), None)
-        if self.gather_all_responses or self.dist.rank == 0:
-            self._response_channel.release(request.py_request_id)
+        # All sequences share the parent's Ray queue, even if the parent finishes first.
+        release_queue = group is None or group.size == 1 or group_retired
+        if release_queue and (self.gather_all_responses or self.dist.rank == 0):
+            key = (request.parent_request_id if getattr(
+                request, "is_child", False) else request.py_request_id)
+            self._response_channel.release(key)
             if group_ended_and_retired:
-                key = (request.parent_request_id if getattr(
-                    request, "is_child", False) else request.py_request_id)
                 if self._staged_responses:
                     # A staged response of the group must still meet the
                     # closed key.

@@ -261,6 +261,38 @@ class TestConfigDatabaseSync(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one latency and throughput"):
             RecipeList.model_validate(duplicate_profile)
 
+    def test_beam_recipes_link_to_setup_instead_of_generating_commands(self) -> None:
+        curated = REPO_ROOT / "examples/configs/curated/lookup.yaml"
+        recipes = _module.CuratedRecipeList.from_yaml(curated)
+        beam = [entry for entry in recipes if entry.arch == "BeamForCausalLM"]
+        self.assertEqual(len(beam), 3)
+        guide = Path("docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md")
+        self.assertIn(guide.name, (REPO_ROOT / guide.with_name("index.rst")).read_text())
+        content = (REPO_ROOT / guide).read_text()
+        commands = {row.config_path for row in _module.build_curated_rows(curated)}
+        for entry in beam:
+            self.assertNotIn(entry.config_path, commands)
+            self.assertEqual(entry.recipe_page, guide.as_posix())
+            self.assertIn(f"](../../../{entry.config_path})", content)
+            config = Path(entry.config_path)
+            scales = yaml.safe_load((REPO_ROOT / config).read_text()).get(
+                "beam_kv_cache_scale_file"
+            )
+            if scales:
+                scale_file = config.parent / scales
+                self.assertTrue((REPO_ROOT / scale_file).is_file())
+                self.assertIn(f"](../../../{scale_file.as_posix()})", content)
+        for key, value in (
+            ("config_path", "examples/configs/curated/missing.yaml"),
+            ("recipe_page", "docs/source/missing.md"),
+            ("recipe_page", "docs/source/../../outside.md"),
+            ("config_path", "/abs/example.yaml"),
+            ("recipe_page", "docs/source/../../README.md"),
+            ("config_path", str(REPO_ROOT / beam[0].config_path)),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                _module.CuratedRecipeList.model_validate([{**beam[0].model_dump(), key: value}])
+
     def test_config_database_tests_sync(self):
         """Test that config database test files are synchronized with lookup.yaml.
 

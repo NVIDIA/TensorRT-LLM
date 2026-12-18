@@ -41,7 +41,7 @@ from .dflash_attention import (
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
 )
-from .interface import SpecMetadata, SpecWorkerBase
+from .interface import SpecMetadata, SpecWorkerBase, draft_uses_target_offsets
 from .spec_tail_kernels import (
     DraftBlockPlacement,
     decode_draft_block_table,
@@ -92,7 +92,8 @@ def host_counted_block_width(attn_metadata) -> Optional[int]:
 _PAGED_ATTENTION_BACKENDS = ("TRTLLM", "FA4")
 
 if TYPE_CHECKING:
-    from ...llmapi.llm_args import DFlashDecodingConfig
+    from ...llmapi.llm_args import DecodingBaseConfig, DFlashDecodingConfig
+    from ..pyexecutor.resource_manager import KVCacheManager
 
 
 def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
@@ -584,6 +585,23 @@ def dflash_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) -
     any config-derived reconstruction drifts from what ctx_len is clamped to.
     """
     return int(max_ctx) + max(int(block_size), int(max_draft_len) + 1)
+
+
+def check_draft_pool_reserve(
+    spec_config: "DecodingBaseConfig",
+    block_width: int,
+    draft_kv_cache_manager: KVCacheManagerV2,
+) -> None:
+    """Check that the unified cache fits all proposals, the bonus token and the next block."""
+    needed = spec_config.max_draft_len + 1 + block_width
+    available = getattr(draft_kv_cache_manager, "_generation_kv_capacity_headroom", None)
+    if available is None or available < needed:
+        raise RuntimeError(
+            f"DFlash: the draft KV cache manager {type(draft_kv_cache_manager).__name__} "
+            f"provides {available} positions of capacity headroom; "
+            f"the drafter's noise block needs {needed}. A shorter allocation writes the "
+            "block through block-table entries the manager never allocated."
+        )
 
 
 def dflash_allocated_ctx_limit(
@@ -1428,7 +1446,15 @@ class DFlashWorker(SpecWorkerBase):
                 f"scales it down linearly too."
             )
 
-    def _managed_ctx_pool(self, draft_kv_cache_manager, L, nkv, hd, dtype, kv_factor=2):
+    def _managed_ctx_pool(
+        self,
+        draft_kv_cache_manager: "KVCacheManager | KVCacheManagerV2 | None",
+        L: int,
+        nkv: int,
+        hd: int,
+        dtype: torch.dtype,
+        kv_factor: int = 2,
+    ) -> list[torch.Tensor] | None:
         """Per-layer views of the draft KV cache manager's pool, or None.
 
         The manager already funds a pool sized from the drafter's own config
@@ -1456,7 +1482,7 @@ class DFlashWorker(SpecWorkerBase):
         if len(layer_ids) != L:
             logger.warning(
                 f"DFlash: KV cache manager exposes {len(layer_ids)} draft layers "
-                f"but the drafter has {L}; using the private ctx arena."
+                f"but the drafter has {L}."
             )
             return None
         self._ctx_layer_ids = layer_ids
@@ -1468,12 +1494,9 @@ class DFlashWorker(SpecWorkerBase):
         expected = (kv_factor, nkv, base.size(-2), hd)
         for i, layer in enumerate(layers):
             if tuple(layer.shape[1:]) != expected or layer.dtype != dtype:
-                # Fall back rather than fail: the private arena is what every
-                # DFlash model shipped with, so an unrecognized pool costs the
-                # old memory footprint, not the run.
                 logger.warning(
                     f"DFlash: draft KV pool layer {i} is {tuple(layer.shape)} / {layer.dtype}, "
-                    f"not {('pages',) + expected} / {dtype}; using the private ctx arena."
+                    f"not {('pages',) + expected} / {dtype}."
                 )
                 return None
         logger.info(
@@ -1658,9 +1681,7 @@ class DFlashWorker(SpecWorkerBase):
         addressed through its block offsets (``kv_cache_block_offsets``): the draft KV cache manager
         is the target's. A subclass whose drafter keeps its own block tables there says no.
         """
-        return draft_kv_cache_manager is not None and draft_kv_cache_manager is getattr(
-            attn_metadata, "kv_cache_manager", None
-        )
+        return draft_uses_target_offsets(attn_metadata, draft_kv_cache_manager)
 
     def _uses_fused_paged_latent_prepare(self, draft_model, kv_factor: int) -> bool:
         """Whether the fused paged-latent preparation prepares this drafter's steps.
@@ -1906,7 +1927,15 @@ class DFlashWorker(SpecWorkerBase):
             else:
                 # Nothing reserved: pages come from the manager's per-request
                 # block table one iteration at a time, so the footprint follows
-                # the sequences served rather than max_batch x max_seq_len.
+                # the sequences served rather than max_batch x max_seq_len. Each
+                # step's allocation must therefore cover the noise block too.
+                if self._ctx_unified_cache:
+                    check_draft_pool_reserve(
+                        self.spec_config, self._compute_block_size, draft_kv_cache_manager
+                    )
+                # Separate draft mirrors retain the upstream bounded-context path:
+                # their reserve need not include the complete next draft block.
+                # Shared target/draft caches must preserve the received prompt in full.
                 self._ctx_kv_buf = pool
                 self._ctx_kv_ptrs = torch.tensor(
                     [layer.data_ptr() for layer in pool], dtype=torch.int64, device="cuda"

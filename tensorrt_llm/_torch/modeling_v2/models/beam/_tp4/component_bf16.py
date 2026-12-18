@@ -64,15 +64,16 @@ from tensorrt_llm._torch.modeling_v2.models.beam.ops.residual.beam_depth_residua
     beam_depth_residual,
     depth_scales,
 )
+from tensorrt_llm.bindings import DataType
 from tensorrt_llm.functional import AllReduceFusionOp
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 
 from .. import _attention, dispatch_combine
 from .._constants import ROUTER_EPS
 from .._constants import SM as _SM
+from .._kv_cache_scales import fp8_kv_scale_pairs
 from .._load import load_failure_details
-from .._validation import check_positions, explicit_device
-from .layout_bf16 import (
+from .._tp4.layout_bf16 import (
     EMBED,
     FINAL_NORM,
     HEAD,
@@ -83,6 +84,7 @@ from .layout_bf16 import (
     check_rank,
     tensor_specs,
 )
+from .._validation import check_positions, explicit_device
 from .loader_bf16 import CheckpointFormatError, SafetensorsCatalog, TileReader, read_slice_into
 
 #: Default tokens per call; the representative cases use at most 129. A caller that runs longer
@@ -92,6 +94,25 @@ MAX_TOKENS = 1024
 
 class LoadError(RuntimeError):
     """A load failed on at least one rank; the component is not usable on any rank."""
+
+
+def capturing() -> bool:
+    """Whether the current CUDA stream is capturing a graph; False where CUDA is unavailable."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def check_eager_diagnostics() -> None:
+    """Raise ``RuntimeError`` under CUDA graph capture: diagnostic validation reads the device back.
+
+    Diagnostic mode (``TRTLLM_MODELING_V2_VALIDATE``) compares device values on the host and
+    agrees on host digests across ranks, so it is an eager-execution mode; a captured graph
+    would bake one capture-time answer into every replay. Serve with CUDA graphs off to use it.
+    """
+    if capturing():
+        raise RuntimeError(
+            f"diagnostic validation ({MODELING_V2_VALIDATE_ENV}) reads device values back and runs "
+            "eagerly only; it cannot run under CUDA graph capture"
+        )
 
 
 def check_max_tokens(max_tokens: int) -> int:
@@ -167,6 +188,7 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         self.usable = False
         self.load_record: Optional[dict] = None
         self._init_diagnostics()
+        self._init_kv_cache_mode()
 
     def _init_collectives(self) -> None:
         args = allreduce_group_args(self.mapping)
@@ -183,6 +205,54 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         )
         self._allgather = partial(
             allgather, sizes=None, group=args["group"], process_group=args["process_group"]
+        )
+
+    def _init_kv_cache_mode(self) -> None:
+        """BF16 KV cache until ``set_kv_cache_fp8``."""
+        self.kv_cache_dtype = DataType.BF16
+        self.kv_cache_scales: Optional[tuple] = None
+        self._kv_scale_quant_orig: Optional[torch.Tensor] = None
+        self._kv_scale_orig_quant: Optional[torch.Tensor] = None
+
+    def set_kv_cache_fp8(self, scales: Sequence[float]) -> None:
+        """Read and write an FP8 KV cache with one FP32 scale per logical layer, K and V alike.
+
+        ``scales[l]`` is logical layer ``l``'s scale ``s`` (every one of the model's layers,
+        finite and positive): the attention op stores ``e4m3(x * (1/s))`` and reads ``code *
+        s``, with ``kv_scale_orig_quant = [1/s]`` and ``kv_scale_quant_orig = [s]``. The cache
+        must then be an FP8 ``KVCacheManagerV2``. Fixed for the component's lifetime: a later
+        call must repeat the scales exactly (a pool's codes are only valid under them). The
+        FP32 pair the op uses must be finite and normal (``fp8_kv_scale_pairs``).
+        """
+        values = tuple(float(s) for s in scales)
+        num_layers = self.schedule.num_layers
+        if len(values) != num_layers or not all(0.0 < s < float("inf") for s in values):
+            raise ValueError(
+                f"an FP8 KV cache needs {num_layers} finite positive per-layer scales, got "
+                f"{list(values)}"
+            )
+        quant_orig, orig_quant = fp8_kv_scale_pairs(
+            values, "target KV-cache scales", device=self.device
+        )
+        if self.kv_cache_scales is not None:
+            if self.kv_cache_scales != values:
+                raise ValueError(
+                    f"the KV-cache scales are fixed at {list(self.kv_cache_scales)}; got "
+                    f"{list(values)}"
+                )
+            return
+        self._kv_scale_quant_orig = quant_orig
+        self._kv_scale_orig_quant = orig_quant
+        self.kv_cache_scales = values
+        self.kv_cache_dtype = DataType.FP8
+
+    def kv_scale_args(self, layer: int) -> Optional[tuple]:
+        """``(kv_scale_orig_quant, kv_scale_quant_orig)`` of ``layer`` for the op; None for BF16."""
+        if self.kv_cache_scales is None:
+            return None
+        return (
+            self._kv_scale_orig_quant[layer : layer + 1],
+            self._kv_scale_quant_orig[layer : layer + 1],
         )
 
     def _allocate_storage(self) -> None:
@@ -389,6 +459,7 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         Diagnostic (``self.diagnostics``): host hashing of device copies and one all-gather,
         called on every rank alike or on none.
         """
+        check_eager_diagnostics()
         digests = []
         for t in tensors:
             h = hashlib.sha256(f"{t.dtype}{list(t.shape)}".encode())
@@ -405,10 +476,17 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
     # ------------------------------------------------------------------ computations
 
     @torch.no_grad()
-    def embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+    def embed(self, token_ids: torch.Tensor, *, ids_admitted: bool = False) -> torch.Tensor:
         """Global token ids ``[T]`` int64 -> replicated embeddings ``[T, hidden]`` bf16."""
         self._check_usable()
-        _check_ids(token_ids, self.config["vocab_size"], self.device, self.max_tokens)
+        _check_ids(
+            token_ids,
+            self.config["vocab_size"],
+            self.device,
+            self.max_tokens,
+            values_on_host=not ids_admitted and not capturing(),
+        )
+
         lo, hi = self.vocab_interval
         inside = (token_ids >= lo) & (token_ids < hi)
         local = nn.functional.embedding(
@@ -426,6 +504,8 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         positions: torch.Tensor,
         md: TrtllmAttentionMetadata,
         *,
+        generation_rows: int = 1,
+        extra_kv_tokens: int = 0,
         call_checked: bool = False,
     ) -> torch.Tensor:
         """Normalized input ``[T, hidden]`` -> attention output after the one o_proj all-reduce.
@@ -447,6 +527,9 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
                 layer_idx=layer,
                 num_kv_heads=self.local_kv_heads,
                 head_dim=self.head_dim,
+                generation_rows=generation_rows,
+                extra_kv_tokens=extra_kv_tokens,
+                kv_cache_dtype=self.kv_cache_dtype,
             )
         step = _attention.step_args(md, layer)
         sliding = self.schedule.is_sliding(layer)
@@ -468,6 +551,8 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
             eps=self.eps,
             rope_theta=self.rope_theta if sliding else None,
             window=self.window if sliding else step["max_seq_len"],
+            generation_rows=generation_rows,
+            kv_scales=self.kv_scale_args(layer),
         )
         out = self.all_reduce(part)
         return out
@@ -537,6 +622,8 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
         positions: torch.Tensor,
         md: TrtllmAttentionMetadata,
         *,
+        generation_rows: int = 1,
+        extra_kv_tokens: int = 0,
         call_checked: bool = False,
     ) -> torch.Tensor:
         """One decoder block of logical layer ``layer`` on ``x`` ``[T, hidden]``, one engine step.
@@ -554,6 +641,8 @@ class BeamCheckpointLayoutBf16Sm103Tp4(nn.Module):
             h,
             positions,
             md,
+            generation_rows=generation_rows,
+            extra_kv_tokens=extra_kv_tokens,
             call_checked=call_checked,
         )
         pa = flashinfer_rmsnorm(a, self.tensor(p + "post_attention_layernorm.weight"), self.eps)
@@ -604,14 +693,30 @@ def _check_hidden(
 
 
 def _check_ids(
-    ids: torch.Tensor, vocab: int, device: torch.device, max_tokens: int = MAX_TOKENS
+    ids: torch.Tensor,
+    vocab: int,
+    device: torch.device,
+    max_tokens: int = MAX_TOKENS,
+    *,
+    values_on_host: bool = True,
 ) -> None:
+    """Refuse token ids of the wrong kind, count or device, or with a value outside ``[0, vocab)``.
+
+    The kind, count and device are host metadata. The values are compared on the device and
+    either read back (``values_on_host``: ``ValueError``) or asserted asynchronously on the
+    device, which reads nothing back and fails the CUDA context on an out-of-range id.
+    """
     if not isinstance(ids, torch.Tensor) or ids.dtype != torch.int64 or ids.dim() != 1:
         raise ValueError("token ids must be a 1-D torch.int64 tensor")
     if ids.device != device or not 1 <= ids.shape[0] <= max_tokens:
         raise ValueError(f"token ids must hold 1..{max_tokens} ids on the component's device")
-    if bool(((ids < 0) | (ids >= vocab)).any()):
-        raise ValueError(f"token ids must be in [0, {vocab})")
+    if values_on_host:
+        if bool(((ids < 0) | (ids >= vocab)).any()):
+            raise ValueError(f"token ids must be in [0, {vocab})")
+    else:
+        torch._assert_async(
+            ((ids >= 0) & (ids < vocab)).all(), f"token ids must be in [0, {vocab})"
+        )
 
 
 __all__ = [

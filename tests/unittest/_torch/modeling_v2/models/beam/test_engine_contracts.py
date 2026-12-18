@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
@@ -16,7 +17,6 @@ from tensorrt_llm._torch.modeling_v2.models.beam import routing
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (
     layout as nvfp4_layout,
 )
-from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import weights
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.model import (
     MAX_NUM_TOKENS,
 )
@@ -27,11 +27,23 @@ from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.m
 pytestmark = pytest.mark.cpu_only
 
 
+def test_beam_requires_v2_cache():
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.llmapi.llm_utils import _resolve_kv_cache_manager_v2_auto
+
+    args = NS(
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto"), cache_transceiver_config=None
+    )
+    assert _resolve_kv_cache_manager_v2_auto(args, Target) is True
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is True
+    args.kv_cache_config.use_kv_cache_manager_v2 = False
+    with pytest.raises(ValueError, match="requires KV cache manager v2"):
+        _resolve_kv_cache_manager_v2_auto(args, Target)
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("cuda_graph_config", object()),
-        ("disable_overlap_scheduler", False),
         ("load_format", "dummy"),
         ("max_beam_width", 2),
         ("attn_backend", "FLASHINFER"),
@@ -47,6 +59,15 @@ def test_unsupported_engine_option_is_refused(field, value):
     assert routing.engine_refusal(NS(**{field: value})) is not None
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("graph", [None, object()])
+def test_decode_graphs_and_overlap_are_independent_options(graph, overlap):
+    assert (
+        routing.engine_refusal(NS(cuda_graph_config=graph, disable_overlap_scheduler=not overlap))
+        is None
+    )
+
+
 def test_engine_reports_all_refusals_and_accepts_auto_enum():
     load_format = Enum("LoadFormat", "AUTO DUMMY", start=0)
     assert routing.engine_refusal(NS(load_format=load_format.AUTO, max_num_tokens=8192)) is None
@@ -57,6 +78,7 @@ def test_engine_reports_all_refusals_and_accepts_auto_enum():
 @pytest.fixture
 def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
     model_config = NS(
+        extra_attrs={},
         pretrained_config=NS(
             num_hidden_layers=52,
             hidden_size=5120,
@@ -75,7 +97,7 @@ def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
         spec_config=None,
     )
     llm_args = NS(
-        checkpoint_format="beam_nvfp4",
+        checkpoint_format="HF",
         kv_cache_config=NS(dtype="auto"),
         cuda_graph_config=None,
         disable_overlap_scheduler=True,
@@ -84,27 +106,6 @@ def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
     reads = []
     monkeypatch.setattr(nvfp4_layout, "check_checkpoint", lambda path: reads.append(path))
     return model_config, llm_args, reads
-
-
-def test_route_requires_loader_before_reading_checkpoint(route_setup) -> None:
-    model_config, llm_args, reads = route_setup
-    llm_args.checkpoint_format = None
-    for bad_loader in (None, object()):
-        llm_args.checkpoint_loader = bad_loader
-        with pytest.raises(NoTarget, match="checkpoint_loader=BeamNvfp4CheckpointLoader"):
-            routing.route(model_config, llm_args, (10, 3))
-    assert reads == []
-    llm_args.checkpoint_loader = object.__new__(weights.BeamNvfp4CheckpointLoader)
-    assert routing.route(model_config, llm_args, (10, 3)) is Target
-    llm_args.checkpoint_loader = None
-    llm_args.checkpoint_format = "beam_nvfp4"
-    assert routing.route(model_config, llm_args, (10, 3)) is Target
-    assert reads == [None, None]
-    # A per-instance loader overrides the named format in ModelLoader.
-    llm_args.checkpoint_loader = object()
-    with pytest.raises(NoTarget, match="checkpoint_loader=BeamNvfp4CheckpointLoader"):
-        routing.route(model_config, llm_args, (10, 3))
-    assert reads == [None, None]
 
 
 @pytest.mark.parametrize("pretrained_quant", [None, {}, NS()], ids=["none", "dict", "object"])
@@ -170,7 +171,6 @@ def test_pretrained_quantization_takes_precedence_over_fallback(
 @pytest.mark.parametrize(
     "field,value,message",
     [
-        ("cuda_graph_config", object(), "CUDA graphs are not supported by this eager Beam target"),
         ("torch_compile_config", object(), "torch_compile_config must be None"),
         ("prefill_cuda_graph_backend", "piecewise", "prefill_cuda_graph_backend must be disabled"),
         ("prefill_cuda_graph_backend", "breakable", "prefill_cuda_graph_backend must be disabled"),
@@ -178,11 +178,6 @@ def test_pretrained_quantization_takes_precedence_over_fallback(
             "prefill_cuda_graph_backend",
             Enum("PrefillBackend", {"BREAKABLE": "breakable"}).BREAKABLE,
             "prefill_cuda_graph_backend must be disabled",
-        ),
-        (
-            "disable_overlap_scheduler",
-            False,
-            "the overlap scheduler is not supported by this eager Beam target",
         ),
         ("load_format", "dummy", "load_format must be auto"),
         ("max_beam_width", 2, "max_beam_width must be 1"),
@@ -242,3 +237,53 @@ def test_route_checks_paged_context_page_size(route_setup, page_size, chunked, r
     else:
         assert routing.route(config, args, (10, 3)) is Target
         assert reads == [None]
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_shared_vocabulary_modules_reuse_target_weights(
+    rank: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from torch.nn.modules.module import register_module_parameter_registration_hook
+
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.modules import linear
+    from tensorrt_llm.mapping import Mapping
+
+    # Keep the native wrappers and sharding logic; only GPU resources are simulated.
+    workspace = torch.empty(1, dtype=torch.int64)
+    monkeypatch.setattr(ops, "get_allreduce_workspace", lambda mapping: workspace)
+    monkeypatch.setattr(ops.MNNVLAllReduce, "is_mnnvl", lambda *args, **kwargs: False)
+    monkeypatch.setattr(linear, "get_sm_version", lambda: 103)
+
+    rows, hidden = 37984, 8
+    interval = (rank * rows, (rank + 1) * rows)
+    shards = {
+        name: torch.nn.Parameter(torch.empty(rows, hidden, dtype=torch.bfloat16))
+        for name in (nvfp4_layout.EMBED, nvfp4_layout.HEAD)
+    }
+    target = NS(
+        model=NS(
+            usable=True,
+            vocab_size=4 * rows,
+            hidden=hidden,
+            vocab_interval=interval,
+            tensor=shards.__getitem__,
+        ),
+        model_config=NS(mapping=Mapping(world_size=4, tp_size=4, rank=rank)),
+    )
+    placeholder_devices = {}
+
+    def record_weight(module, name, param):
+        if name == "weight" and param is not None and all(param is not w for w in shards.values()):
+            placeholder_devices.setdefault(module, []).append(param.device.type)
+
+    with register_module_parameter_registration_hook(record_weight):
+        embed, head = Target.shared_vocabulary_modules(target)
+
+    assert (embed.vocab_start_index, embed.vocab_end_index) == interval
+    for module, name in ((embed, nvfp4_layout.EMBED), (head, nvfp4_layout.HEAD)):
+        assert set(placeholder_devices[module]) == {"meta"}
+        assert module.weight is shards[name]
+        assert module.tp_sharding == interval
+        assert module.all_reduce.workspace is workspace
+        assert all(not t.is_meta for t in (*module.parameters(), *module.buffers()))

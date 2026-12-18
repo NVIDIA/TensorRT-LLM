@@ -31,7 +31,7 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative.utils import get_draft_kv_cache_manager
+from tensorrt_llm._torch.speculative.utils import get_draft_request_manager
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
@@ -234,7 +234,7 @@ class EngineRunner:
             kv_reserve_draft_tokens=config.max_draft_loop_tokens,
             use_mrope=config.use_mrope,
             max_beam_width=config.max_beam_width,
-            draft_kv_cache_manager=get_draft_kv_cache_manager(
+            draft_kv_cache_manager=get_draft_request_manager(
                 config.spec_config, self.resource_manager
             ),
             **factory._dummy_request_kwargs(self.resource_manager, batch_size),

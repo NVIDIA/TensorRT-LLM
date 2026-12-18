@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Beam NVFP4 target with the DFlash2 drafter and FP8 target KV and BF16 draft KV,
+# aggregated serving on one node of four GB300 GPUs. Steps, inputs, limits and requests:
+# docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md
+#
+#   trtllm-serve <TARGET_CHECKPOINT> --config beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml \
+#     --chat_template <TARGET_CHECKPOINT>/chat_template.jinja
+#
+# Replace <DRAFTER_CHECKPOINT> below with the DFlash2 drafter directory.
+modeling_v2: require
+beam_kv_cache_scale_file: beam-1.0-nvfp4-dflash2-kv-scales.json
+reasoning_parser: beam_harmony_text
+tensor_parallel_size: 4
+moe_tensor_parallel_size: 4
+moe_expert_parallel_size: 1
+enable_chunked_prefill: true
+cuda_graph_config:
+  batch_sizes: [1, 2, 4, 8, 16, 32, 64]
+  enable_padding: true
+max_batch_size: 64
+max_seq_len: 1048576
+kv_cache_config:
+  enable_partial_reuse: false
+  max_tokens: 4456448
+  dtype: fp8
+speculative_config:
+  decoding_type: DFlash
+  max_draft_len: 7
+  speculative_model: <DRAFTER_CHECKPOINT>
+  attention_backend: TRTLLM
