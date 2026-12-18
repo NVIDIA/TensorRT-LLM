@@ -10,7 +10,8 @@ It deliberately does NOT come from ``request.py_decoding_iter``: under the
 overlap scheduler ``_forward_step`` (which populates this state) runs before
 the previous batch's ``_update_requests``, which is what increments that
 field, so a request in adjacent batches would be seen at the same iteration
-twice. ``_rng_window_counter`` counts the windows actually handed out instead.
+twice. ``_rng_state`` (the shared ``_SeedManager``) counts the offset windows
+actually handed out instead.
 
 These tests call ``_take_rng_window_offsets``, the part of
 ``_populate_request_rng_state`` that owns the counter, without allocating the
@@ -104,17 +105,26 @@ def test_seeded_counter_is_keyed_by_slot_not_batch_position() -> None:
 
 def test_seeded_slot_reuse_resets_the_stream() -> None:
     # A seeded request must be reproducible regardless of what previously ran
-    # on its slot: when a recycled slot shows up under a new request id, the
-    # counter restarts at 0 instead of continuing the finished request's
-    # stream.
+    # on its slot: when a recycled slot shows up under a new request id (whether
+    # directly or after an unseeded occupant), the counter restarts at 0 instead
+    # of continuing the finished request's stream.
     meta = _meta()
     first = _request(0, seed=7, request_id=1)
     assert _offsets(meta, [first]) == [0]
     assert _offsets(meta, [first]) == [WINDOW]
-    # First request finishes; a new seeded request lands on the same slot.
-    second = _request(0, seed=7, request_id=2)
+    # An unseeded request occupies slot 0 in between, taking from the shared
+    # unseeded counter without corrupting slot reuse semantics.
+    mid_unseeded = _request(0, seed=None, request_id=99)
+    assert _offsets(meta, [mid_unseeded]) == [BASE]
+    # A new seeded request lands on the same slot (even reusing request_id=1
+    # after slot eviction) and starts cleanly at 0.
+    second = _request(0, seed=7, request_id=1)
     assert _offsets(meta, [second]) == [0]
     assert _offsets(meta, [second]) == [WINDOW]
+    # Direct seeded -> seeded reuse on the same slot also resets to 0.
+    third = _request(0, seed=7, request_id=2)
+    assert _offsets(meta, [third]) == [0]
+    assert _offsets(meta, [third]) == [WINDOW]
 
 
 def test_seeded_slot_reuse_reset_leaves_other_counters_alone() -> None:
@@ -191,11 +201,12 @@ def test_dummy_requests_do_not_perturb_seeded_slots() -> None:
 
 def test_graph_copy_shares_the_counters() -> None:
     # create_cuda_graph_metadata shallow-copies, and the copies are reseated as
-    # the live spec_metadata on replay. A per-copy counter would restart the
-    # stream on every graph replay.
+    # the live spec_metadata on replay. Both views must share one _SeedManager
+    # instance so graph replay continues the eager stream instead of restarting.
     meta = _meta()
     graph_meta = meta.create_cuda_graph_metadata(4)
     assert graph_meta is not meta
+    assert graph_meta._rng_state is meta._rng_state
 
     assert _offsets(meta, [_request(0, seed=7)]) == [0]
     # The replayed graph copy continues the same stream, not a fresh one.
