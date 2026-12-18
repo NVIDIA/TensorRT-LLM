@@ -392,7 +392,8 @@ def _strict_arguments(tool: Tool) -> st.JSONSchemaFormat:
     arguments = st.JSONSchemaFormat(json_schema=schema, style="kimi_k3_xml")
     try:
         validator = jsonschema.validators.validator_for(schema, default=jsonschema.Draft7Validator)
-        validator.check_schema(schema, format_checker=None)
+        # Concrete jsonschema validators accept this option to disable format checks on the schema.
+        validator.check_schema(schema, format_checker=None)  # pyrefly: ignore [unexpected-keyword]
         xgrammar.Grammar.from_structural_tag(st.StructuralTag(format=arguments))
     except (jsonschema.SchemaError, RuntimeError, ValueError) as exc:
         raise ValueError(

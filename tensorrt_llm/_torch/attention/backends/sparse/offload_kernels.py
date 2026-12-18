@@ -578,13 +578,16 @@ def merge_head_selections(
         or kv_block_indexes.shape[1] > 8
     ):
         raise ValueError("masks must match the selection width and cover at most 8 KV heads")
+    query_stride, head_stride, index_stride = kv_block_indexes.stride()
     _merge_head_selections_kernel[(kv_block_indexes.shape[0],)](
         kv_block_indexes,
         seq_lens,
         selected,
         units,
         masks if masks is not None else selected,
-        *kv_block_indexes.stride(),
+        query_stride,
+        head_stride,
+        index_stride,
         kv_block_indexes.shape[2],
         width,
         unit_tokens,

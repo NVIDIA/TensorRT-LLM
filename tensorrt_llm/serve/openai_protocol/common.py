@@ -161,7 +161,7 @@ class DisaggregatedParams(OpenAIBaseModel):
     first_gen_log_probs: Optional[List] = None
     first_gen_logits: Optional[List] = None
     ctx_request_id: Optional[int] = None
-    encoded_opaque_state: Optional[str] = None
+    encoded_opaque_state: Optional[str] = Field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
     disagg_request_id: Optional[int] = Field(default=None, ge=0, strict=True)
     ctx_dp_rank: Optional[int] = None

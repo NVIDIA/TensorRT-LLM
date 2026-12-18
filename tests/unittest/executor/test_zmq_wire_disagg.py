@@ -35,6 +35,7 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.executor.zmq_wire import (
     RawTensor,
+    StrictProtoWireError,
     ZmqLogprob,
     ZmqStepResponse,
     ZmqStepResult,
@@ -597,17 +598,20 @@ def test_unsupported_disagg_state_is_reported() -> None:
     embeds = _request(
         [1, 2], types.SimpleNamespace(request_type="context_only", prompt_embeds=object())
     )
-    for req in (tail, handles, unknown, embeds):
+    for req in (tail, unknown, embeds):
         assert unsupported_request_reason(req) is not None
         with pytest.raises(DisaggNotSupportedError):
             encode_generation_requests([req])
+    assert unsupported_request_reason(handles) is None
+    with pytest.raises(TypeError, match="external tensor handle"):
+        encode_generation_requests([handles])
 
     assert unsupported_result_reason(ZmqStepResult()) is None
     assert unsupported_result_reason(ZmqStepResult(mm_embedding_handles=[])) is None
     assert unsupported_result_reason(_context_result()) is None
     res = ZmqStepResult(output_token_ids=[[5]], mm_embedding_handles=[{"handle": 1}])
     assert unsupported_result_reason(res) is not None
-    with pytest.raises(DisaggNotSupportedError):
+    with pytest.raises(TypeError, match="external tensor handle"):
         encode_step_responses([ZmqStepResponse(1, 1, result=res)], frame_seq=1)
 
 
@@ -811,7 +815,7 @@ def test_proxy_carries_disaggregated_requests(mode: str) -> None:
     reset_global_wire_stats()
 
 
-def test_proxy_falls_back_only_for_state_without_a_field() -> None:
+def test_proxy_rejects_an_invalid_external_tensor_in_strict_mode() -> None:
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
         reset_global_wire_stats,
@@ -825,7 +829,7 @@ def test_proxy_falls_back_only_for_state_without_a_field() -> None:
     )
     assert proxy_send_request(q, req, mode="auto") is False
     assert q.sent == [] and get_global_wire_stats()["pickle_fallbacks"] == 1
-    with pytest.raises(DisaggNotSupportedError):
+    with pytest.raises(StrictProtoWireError, match="external tensor handle"):
         proxy_send_request(q, req, mode="strict")
     assert q.sent == []
     reset_global_wire_stats()
@@ -871,8 +875,9 @@ def test_worker_publishes_context_done_and_frontend_adopts_handoff() -> None:
     reset_global_wire_stats()
 
 
-def test_worker_falls_back_only_for_results_without_a_field() -> None:
+def test_auto_worker_falls_back_for_malformed_results() -> None:
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
         reset_global_wire_stats,
         worker_publish_responses,
     )
@@ -881,6 +886,7 @@ def test_worker_falls_back_only_for_results_without_a_field() -> None:
     reset_global_wire_stats()
     lane = _CapQueue(key)
     worker = _fake_worker(result_queue=lane)
+    worker._wire_external_tensor_result_clients = {2}
     batch = [
         _EngineResponse(1, 1, _context_result()),
         _EngineResponse(
@@ -890,10 +896,11 @@ def test_worker_falls_back_only_for_results_without_a_field() -> None:
     # auto: the whole batch takes the pickle path before any state changes.
     assert worker_publish_responses(worker, batch, mode="auto") is False
     assert lane.sent == [] and worker.popped == []
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
     reset_global_wire_stats()
 
 
-def test_strict_worker_fails_only_the_request_whose_result_has_no_field() -> None:
+def test_strict_worker_fails_only_the_request_with_a_malformed_result() -> None:
     from tensorrt_llm.executor.utils import ErrorResponse
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         reset_global_wire_stats,
@@ -905,7 +912,9 @@ def test_strict_worker_fails_only_the_request_whose_result_has_no_field() -> Non
     reset_global_wire_stats()
     lane = _CapQueue(key)
     aborted: list[int] = []
-    worker = _fake_worker(result_queue=lane, abort_request=aborted.append)
+    worker = _fake_worker(
+        result_queue=lane, abort_request=aborted.append, _wire_external_tensor_result_clients={2}
+    )
     batch = [
         _EngineResponse(1, 1, _context_result()),
         _EngineResponse(
@@ -931,7 +940,7 @@ def test_strict_worker_fails_only_the_request_whose_result_has_no_field() -> Non
 
 
 @pytest.mark.parametrize("mode", ["auto", "strict"])
-def test_worker_skips_the_field_check_for_responses_it_will_not_publish(mode: str) -> None:
+def test_worker_skips_descriptor_validation_for_responses_it_will_not_publish(mode: str) -> None:
     from tensorrt_llm.executor.utils import ErrorResponse
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         reset_global_wire_stats,
@@ -955,7 +964,7 @@ def test_worker_skips_the_field_check_for_responses_it_will_not_publish(mode: st
     mm_result = ZmqStepResult(output_token_ids=[[3]], mm_embedding_handles=[{"h": 1}])
     batch = [_EngineResponse(2, 2, mm_result), _EngineResponse(3, 3, mm_result)]
     # Request 3 is dropped and request 2 is replaced by the background error, so neither result
-    # is published and neither falls back or is refused for its uncarried field.
+    # is published and neither falls back or is refused for its invalid descriptor.
     assert worker_publish_responses(worker, batch, mode=mode) is True
     assert aborted == []
     (frame,) = lane.sent
@@ -2838,7 +2847,7 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
             multimodal_params={"multimodal_data": mm_data},
         )
         with pytest.raises(TypeError):
-            encode_generation_requests([req])
+            encode_generation_requests([req], legacy_multimodal=True)
         rebuilt = SharedTensorContainer.from_dict(local_handle).get_local_view()
         assert rebuilt is tensor_val
 
@@ -2864,7 +2873,7 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
         multimodal_params={"multimodal_data": {"bad.key": 1}},
     )
     with pytest.raises(TypeError):
-        encode_generation_requests([req_ok, req_fail])
+        encode_generation_requests([req_ok, req_fail], legacy_multimodal=True)
     rebuilt_batch = SharedTensorContainer.from_dict(batch_handle).get_local_view()
     assert rebuilt_batch is tensor_batch
 
@@ -2913,13 +2922,13 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
         },
     )
     with pytest.raises(StrictProtoWireError, match="REBUILD_CUDA"):
-        encode_generation_requests([req_cuda])
+        encode_generation_requests([req_cuda], legacy_multimodal=True)
     assert cuda_from_dict_calls == []
     rebuilt_mid = SharedTensorContainer.from_dict(mid_local_handle).get_local_view()
     assert rebuilt_mid is tensor_mid
 
     # Case 4: Real CPU SharedTensorContainer (REBUILD_CPU) survives both pre-validation failure
-    # (e.g., None sibling field like Nemotron-H video_size=None) and post-resolution mid-batch
+    # (e.g., an unsupported sibling object) and post-encode
     # failure via proxy_send_request auto-mode fallback without ENOENT on later restoration.
     try:
         import torch
@@ -2931,22 +2940,22 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
         from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
         from tensorrt_llm.sampling_params import SamplingParams
 
-        # 4a. Sibling None field triggers pre-validation TypeError before touching REBUILD_CPU.
+        # 4a. An unsupported sibling triggers TypeError without consuming the REBUILD_CPU handle.
         src_cpu = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-        mm_none = MultimodalParams(
-            multimodal_data={"image": {"pixel_values": src_cpu.clone(), "video_size": None}}
+        mm_bad = MultimodalParams(
+            multimodal_data={"image": {"pixel_values": src_cpu.clone(), "bad_object": object()}}
         )
-        mm_none.to_handle("multimodal_data")
-        req_none = GenerationRequest(
+        mm_bad.to_handle("multimodal_data")
+        req_bad = GenerationRequest(
             [1, 2, 3],
             sampling_params=SamplingParams(max_tokens=4),
-            multimodal_params=mm_none,
+            multimodal_params=mm_bad,
         ).set_id(1106)
         q_dummy = types.SimpleNamespace(hmac_key=b"k" * 32, send_raw=lambda _raw: None)
-        assert proxy_send_request(q_dummy, req_none, mode="auto") is False
+        assert proxy_send_request(q_dummy, req_bad, mode="auto") is False
         # Worker-side pickle fallback must still restore the CPU tensor without ENOENT.
-        mm_none.to_tensor("multimodal_data")
-        assert torch.equal(mm_none.multimodal_data["image"]["pixel_values"], src_cpu)
+        mm_bad.to_tensor("multimodal_data")
+        assert torch.equal(mm_bad.multimodal_data["image"]["pixel_values"], src_cpu)
 
         # 4b. Sibling REBUILD_CUDA handle triggers StrictProtoWireError before touching REBUILD_CPU.
         src_cpu2 = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -2971,8 +2980,16 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
         mm_mix.to_tensor("multimodal_data")
         assert torch.equal(mm_mix.multimodal_data["image"]["pixel_values"], src_cpu2)
 
-        # 4c. Post-resolution failure (e.g., closed request_sender returning sent == 0 after
-        # REBUILD_CPU was already resolved) re-exports a valid CPU handle so fallback succeeds.
+        # 4c. A legacy encode materializes REBUILD_CPU. Rolling back through proxy_send_request
+        # when request_sender declines the frame re-exports the tensor back to a usable handle.
+        class _DecliningSender:
+            def __init__(self) -> None:
+                self.received: list[object] = []
+
+            def send(self, frame: object, **_kwargs: object) -> bool:
+                self.received.append(frame)
+                return False
+
         src_cpu3 = torch.arange(16, dtype=torch.float32).reshape(4, 4)
         mm_closed = MultimodalParams(multimodal_data={"image": {"pixel_values": src_cpu3.clone()}})
         mm_closed.to_handle("multimodal_data")
@@ -2981,11 +2998,18 @@ def test_encode_multimodal_preserves_local_shared_tensor_handles_and_wraps_cuda_
             sampling_params=SamplingParams(max_tokens=4),
             multimodal_params=mm_closed,
         ).set_id(1108)
-        closed_sender = types.SimpleNamespace(send=lambda _f, on_drop=None: False)
+        declining_sender = _DecliningSender()
         assert (
-            proxy_send_request(q_dummy, req_closed, mode="auto", request_sender=closed_sender)
+            proxy_send_request(
+                q_dummy,
+                req_closed,
+                mode="auto",
+                request_sender=declining_sender,
+                peer_protocol_minor=2,
+            )
             is False
         )
+        assert len(declining_sender.received) == 1
         mm_closed.to_tensor("multimodal_data")
         assert torch.equal(mm_closed.multimodal_data["image"]["pixel_values"], src_cpu3)
 

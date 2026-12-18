@@ -15,7 +15,7 @@
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 class DisaggScheduleStyle(IntEnum):
     CONTEXT_FIRST = 0
     GENERATION_FIRST = 1
+
+
+SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
 
 
 @dataclass(slots=True, kw_only=True)
@@ -74,7 +77,7 @@ class DisaggregatedParams:
     first_gen_log_probs: Optional[List] = None
     first_gen_logits: Optional[List] = None
     ctx_request_id: Optional[int] = None
-    opaque_state: Optional[bytes] = None
+    opaque_state: Optional[bytes] = field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
     # If disagg_request_id is set, both context and generation requests will use it as underlying request id.
     disagg_request_id: Optional[int] = None
@@ -100,6 +103,15 @@ class DisaggregatedParams:
     prompt_embeds: Optional["PromptEmbeds"] = None
 
     def get_context_phase_params(self) -> tllme.ContextPhaseParams:
+        if (
+            isinstance(self.opaque_state, (bytes, bytearray, memoryview))
+            and memoryview(self.opaque_state)[: len(SIGNED_HANDOFF_OPAQUE_MAGIC)].tobytes()
+            == SIGNED_HANDOFF_OPAQUE_MAGIC
+        ):
+            raise ValueError(
+                "SignedHandoff-wrapped opaque_state is only valid for remote gRPC "
+                "disaggregated serving and cannot be passed to native ContextPhaseParams."
+            )
         # Prefer disagg_request_id over ctx_request_id
         request_id = (
             self.disagg_request_id if self.disagg_request_id is not None else self.ctx_request_id
