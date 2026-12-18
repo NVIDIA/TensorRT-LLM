@@ -718,7 +718,12 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
                 "as it may select unsupported kernels.",
             )
 
-        if (head_dim_qk, head_dim_v, tokens_per_block) in cls.SLOWER_MLA_GENERATION_KERNELS:
+        from .selection import is_fmha_perf_gate_bypassed
+
+        if (
+            not is_fmha_perf_gate_bypassed()
+            and (head_dim_qk, head_dim_v, tokens_per_block) in cls.SLOWER_MLA_GENERATION_KERNELS
+        ):
             return (
                 False,
                 f"[Generation][MLA] slower TRTLLM-GEN decode kernel for "

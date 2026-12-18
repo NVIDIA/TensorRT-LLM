@@ -30,7 +30,7 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
-from .interface import FmhaPhase
+from .interface import FmhaCompileCost, FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .registry import fmha_lib
 
@@ -186,6 +186,8 @@ def launch_mla_split_kv_plan(
 @fmha_lib("cute_dsl_mla")
 class CuteDslMlaFmha(PhasedFmha):
     """Blackwell CuTe DSL FMHA library for decode-only MLA."""
+
+    compile_cost = FmhaCompileCost.FAST_JIT
 
     @staticmethod
     def _get_fp8_scales(

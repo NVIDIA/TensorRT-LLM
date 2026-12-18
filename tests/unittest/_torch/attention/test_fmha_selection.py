@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,7 +27,17 @@ from fmha_test_utils import FakeAttention, FakeFmha, FakePhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
 from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
 from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
-from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
+from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
+    FMHA_GLOBAL_AUTOTUNE_ENV,
+    FMHA_GLOBAL_CACHE_PATH_ENV,
+    FMHA_GLOBAL_SELECTOR_ENV,
+    FmhaLatencyCache,
+    FmhaLiveBenchmarkConfig,
+    FmhaLiveTuner,
+    FmhaProfileKey,
+    GlobalFmhaSelector,
+)
+from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost, FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.fmha.selection import (
     FmhaRuleCondition,
@@ -35,6 +46,7 @@ from tensorrt_llm._torch.attention.backends.fmha.selection import (
     FmhaSelectionRule,
     FmhaSelector,
     expand_fmha_lib_names,
+    is_fmha_perf_gate_bypassed,
 )
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
@@ -57,6 +69,7 @@ def _make_metadata(
     use_spec_decoding: bool = False,
     tokens_per_block: int = 32,
     beam_width: int = 1,
+    kv_lens: torch.Tensor | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         num_contexts=num_contexts,
@@ -65,6 +78,7 @@ def _make_metadata(
         use_spec_decoding=use_spec_decoding,
         tokens_per_block=tokens_per_block,
         beam_width=beam_width,
+        kv_lens=kv_lens,
         fmha_plan_caches={},
     )
 
@@ -780,3 +794,543 @@ def test_deepseek_r1_example_rules_split_sm103_and_sm100_ranking() -> None:
     )
     ranked_sm100_64, _ = cfg.fmha_selector.rank_library_names(ctx_sm100_64, expanded)
     assert ranked_sm100_64[0] == "cute_dsl_mla"
+
+
+def _make_perf_gated_phased_cls(
+    cls_name: str,
+    supported_phases: set[FmhaPhase | None],
+    events: list[tuple],
+    *,
+    capable: bool = True,
+    perf_favorable: bool = True,
+    compile_cost: FmhaCompileCost = FmhaCompileCost.PREBUILT,
+) -> type[FakePhasedFmha]:
+    def _predicate(metadata, phase):
+        if not capable:
+            return False
+        if not perf_favorable and not is_fmha_perf_gate_bypassed():
+            return False
+        return True
+
+    def __init__(self, attn: FakeAttention) -> None:
+        FakePhasedFmha.__init__(
+            self,
+            attn,
+            supported_phases,
+            cls_name,
+            events,
+            support_predicate=_predicate,
+        )
+
+    return type(
+        cls_name,
+        (FakePhasedFmha,),
+        {"__init__": __init__, "compile_cost": compile_cost},
+    )
+
+
+def _patch_registry(monkeypatch: pytest.MonkeyPatch, registry: dict[str, type]) -> None:
+    monkeypatch.setattr(fmha_registry, "FMHA_LIBS", registry)
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setattr(fmha_manager, "_is_fmha_cache_enabled", lambda: True)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+
+
+def test_can_support_decouples_perf_gates_and_compile_cost_tiers() -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla import CuteDslMlaFmha
+    from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
+        FlashInferTrtllmGenFmha,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
+
+    assert FmhaCompileCost.PREBUILT.rank < FmhaCompileCost.FAST_JIT.rank
+    assert FmhaCompileCost.FAST_JIT.rank < FmhaCompileCost.SLOW_JIT.rank
+    assert CuteDslMlaFmha.compile_cost is FmhaCompileCost.FAST_JIT
+    assert PrimsTSFmha.compile_cost is FmhaCompileCost.SLOW_JIT
+    assert FlashInferTrtllmGenFmha.compile_cost is FmhaCompileCost.PREBUILT
+
+    events: list[tuple] = []
+    gated_cls = _make_perf_gated_phased_cls(
+        "PerfGatedFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=False,
+    )
+    incapable_cls = _make_perf_gated_phased_cls(
+        "IncapableFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=False,
+        perf_favorable=True,
+    )
+    attn = FakeAttention()
+    q = torch.empty((4, 128), dtype=torch.bfloat16)
+    metadata = _make_metadata(num_contexts=0, num_generations=4)
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    gated = gated_cls(attn)
+    incapable = incapable_cls(attn)
+    assert is_fmha_perf_gate_bypassed() is False
+    assert gated.is_supported(q, None, None, metadata, fwd, phase=FmhaPhase.GENERATION) is False
+    assert gated.can_support(q, None, None, metadata, fwd, phase=FmhaPhase.GENERATION) is True
+    assert incapable.can_support(q, None, None, metadata, fwd, phase=FmhaPhase.GENERATION) is False
+    assert is_fmha_perf_gate_bypassed() is False
+
+
+def test_selection_policy_kv_len_bucketing_and_bypass_perf_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple] = []
+    short_kv_cls = _make_perf_gated_phased_cls(
+        "ShortKvFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    long_kv_cls = _make_perf_gated_phased_cls(
+        "LongKvGatedFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=False,
+    )
+    incapable_cls = _make_perf_gated_phased_cls(
+        "IncapableBypassFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=False,
+        perf_favorable=False,
+    )
+    _patch_registry(
+        monkeypatch,
+        {
+            "short_kv": short_kv_cls,
+            "long_kv": long_kv_cls,
+            "incapable": incapable_cls,
+        },
+    )
+
+    policy = FmhaSelectionPolicy(
+        name="kv_len_split_policy",
+        rules=(
+            FmhaSelectionRule(
+                id="short_kv_rule",
+                phase=FmhaPhase.GENERATION,
+                priority=200,
+                when=FmhaRuleCondition(max_kv_len=2048),
+                prefer=("short_kv",),
+            ),
+            FmhaSelectionRule(
+                id="long_kv_rule",
+                phase=FmhaPhase.GENERATION,
+                priority=200,
+                when=FmhaRuleCondition(min_kv_len=2049),
+                prefer=("incapable", "long_kv"),
+                bypass_perf_gate=True,
+            ),
+        ),
+    )
+    roundtripped = FmhaSelectionPolicy.from_dict(policy.to_dict())
+    assert roundtripped.kv_len_boundaries() == (2047, 2048, 2049, 2050)
+    assert roundtripped.rules[1].bypass_perf_gate is True
+
+    attn = FakeAttention()
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["short_kv", "incapable", "long_kv"],
+        use_fmha_libs_env=False,
+        fmha_selector=roundtripped,
+    )
+    q = torch.empty((8, 128), dtype=torch.bfloat16)
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    # Short KV (1024) selects short_kv.
+    meta_short = _make_metadata(
+        num_contexts=0,
+        num_generations=8,
+        kv_lens=torch.full((8,), 1024, dtype=torch.int32),
+    )
+    sel_short = manager.select(attn, q, None, None, meta_short, fwd)
+    assert type(sel_short).__name__ == "ShortKvFmha"
+
+    # Long KV (16384) maps to a distinct cache bucket, skips incapable even with bypass_perf_gate,
+    # and selects long_kv despite its internal perf gate returning False.
+    meta_long = _make_metadata(
+        num_contexts=0,
+        num_generations=8,
+        kv_lens=torch.full((8,), 16384, dtype=torch.int32),
+    )
+    sel_long = manager.select(attn, q, None, None, meta_long, fwd)
+    assert type(sel_long).__name__ == "LongKvGatedFmha"
+
+    # Confirm short_kv cache entry was not polluted by long_kv.
+    assert type(manager.select(attn, q, None, None, meta_short, fwd)).__name__ == "ShortKvFmha"
+    assert len(manager._cache) == 2
+
+
+def test_global_selector_selects_fastest_feasible_regardless_of_lib_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple] = []
+    lib_a = _make_perf_gated_phased_cls(
+        "LibAFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    lib_b = _make_perf_gated_phased_cls(
+        "LibBFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=False,
+    )
+    lib_c = _make_perf_gated_phased_cls(
+        "LibCFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=False,
+        perf_favorable=True,
+    )
+    _patch_registry(monkeypatch, {"lib_a": lib_a, "lib_b": lib_b, "lib_c": lib_c})
+
+    attn = FakeAttention()
+    q = torch.empty((8, 128), dtype=torch.bfloat16)
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    meta_1k = _make_metadata(
+        num_contexts=0,
+        num_generations=8,
+        kv_lens=torch.full((8,), 1024, dtype=torch.int32),
+    )
+    meta_16k = _make_metadata(
+        num_contexts=0,
+        num_generations=8,
+        kv_lens=torch.full((8,), 16384, dtype=torch.int32),
+    )
+    meta_32k = _make_metadata(
+        num_contexts=0,
+        num_generations=8,
+        kv_lens=torch.full((8,), 32768, dtype=torch.int32),
+    )
+
+    ctx_1k = FmhaSelectionContext.from_request(
+        attn, q, meta_1k, fwd, phase=FmhaPhase.GENERATION, sm_version=103
+    )
+    ctx_16k = FmhaSelectionContext.from_request(
+        attn, q, meta_16k, fwd, phase=FmhaPhase.GENERATION, sm_version=103
+    )
+
+    cache = FmhaLatencyCache(env_fingerprint="test-env")
+    # At 1K KV, lib_a is faster (13.7 us vs 16.0 us); lib_c is fastest in cache but incapable.
+    cache.record_many(
+        FmhaProfileKey.from_context(ctx_1k),
+        {"lib_a": 13.7, "lib_b": 16.0, "lib_c": 5.0},
+    )
+    # At 16K KV, lib_b is faster (19.0 us vs 25.0 us) even though lib_b is listed AFTER lib_a
+    # and its internal perf gate returns False.
+    cache.record_many(
+        FmhaProfileKey.from_context(ctx_16k),
+        {"lib_a": 25.0, "lib_b": 19.0, "lib_c": 5.0},
+    )
+
+    selector = GlobalFmhaSelector(latency_cache=cache, env_fingerprint="test-env")
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["lib_c", "lib_a", "lib_b"],
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+
+    sel_1k = manager.select(attn, q, None, None, meta_1k, fwd)
+    assert type(sel_1k).__name__ == "LibAFmha"
+    trace_1k = manager.explain_selection(attn, q, None, None, meta_1k, fwd)
+    assert trace_1k.selected == "lib_a"
+    assert trace_1k.selection_tier == "cache_exact"
+    assert trace_1k.scores_us == {"lib_a": 13.7, "lib_b": 16.0}
+
+    sel_16k = manager.select(attn, q, None, None, meta_16k, fwd)
+    assert type(sel_16k).__name__ == "LibBFmha"
+    trace_16k = manager.explain_selection(attn, q, None, None, meta_16k, fwd)
+    assert trace_16k.selected == "lib_b"
+    assert trace_16k.selection_tier == "cache_exact"
+
+    # Unseen 32K bucket falls back to nearest measured prior (16K -> lib_b).
+    sel_32k = manager.select(attn, q, None, None, meta_32k, fwd)
+    assert type(sel_32k).__name__ == "LibBFmha"
+    trace_32k = manager.explain_selection(attn, q, None, None, meta_32k, fwd)
+    assert trace_32k.selection_tier == "cache_nearest"
+
+
+def test_global_selector_live_tuning_compile_cost_guard_and_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple] = []
+    slow_jit_cls = _make_perf_gated_phased_cls(
+        "SlowJitFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+        compile_cost=FmhaCompileCost.SLOW_JIT,
+    )
+    prebuilt_cls = _make_perf_gated_phased_cls(
+        "PrebuiltFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+        compile_cost=FmhaCompileCost.PREBUILT,
+    )
+    fast_jit_cls = _make_perf_gated_phased_cls(
+        "FastJitFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=False,
+        compile_cost=FmhaCompileCost.FAST_JIT,
+    )
+    _patch_registry(
+        monkeypatch,
+        {
+            "slow_jit": slow_jit_cls,
+            "prebuilt": prebuilt_cls,
+            "fast_jit": fast_jit_cls,
+        },
+    )
+
+    bench_calls: list[list[str]] = []
+
+    def _fake_bench(eligible, q, k, v, metadata, forward_args, phase):
+        names = [type(c).__name__ for c in eligible]
+        bench_calls.append(names)
+        return {"prebuilt": 24.5, "fast_jit": 18.2}
+
+    cache_file = tmp_path / "fmha_latency_cache.json"
+    tuner = FmhaLiveTuner(
+        FmhaLiveBenchmarkConfig(max_compile_cost=FmhaCompileCost.FAST_JIT),
+        benchmark_fn=_fake_bench,
+    )
+    selector = GlobalFmhaSelector(
+        cache_path=cache_file,
+        enable_live_tuning=True,
+        live_tuner=tuner,
+        max_compile_cost=FmhaCompileCost.FAST_JIT,
+        env_fingerprint="sm103:GB300:trtllm1.0",
+    )
+
+    attn = FakeAttention()
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["slow_jit", "prebuilt", "fast_jit"],
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+    q = torch.empty((16, 128), dtype=torch.bfloat16)
+    meta = _make_metadata(
+        num_contexts=0,
+        num_generations=16,
+        kv_lens=torch.full((16,), 16384, dtype=torch.int32),
+    )
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    selected = manager.select(attn, q, None, None, meta, fwd)
+    assert type(selected).__name__ == "FastJitFmha"
+    assert len(bench_calls) == 1
+    assert bench_calls[0] == ["PrebuiltFmha", "FastJitFmha"]
+    assert cache_file.is_file()
+
+    # Reload into a new selector with the same fingerprint: exact cache hit, no re-benchmark.
+    reloaded = GlobalFmhaSelector(
+        cache_path=cache_file,
+        enable_live_tuning=True,
+        live_tuner=tuner,
+        env_fingerprint="sm103:GB300:trtllm1.0",
+    )
+    manager2 = FmhaManager(
+        attn,
+        fmha_libs=["slow_jit", "prebuilt", "fast_jit"],
+        use_fmha_libs_env=False,
+        fmha_selector=reloaded,
+    )
+    assert type(manager2.select(attn, q, None, None, meta, fwd)).__name__ == "FastJitFmha"
+    assert len(bench_calls) == 1
+
+    # Different hardware/build fingerprint safely invalidates stale entries on load.
+    mismatched = GlobalFmhaSelector(
+        cache_path=cache_file,
+        enable_live_tuning=False,
+        env_fingerprint="sm100:B200:trtllm1.0",
+    )
+    assert len(mismatched.latency_cache) == 0
+
+
+def test_global_selector_benchmark_ingestion_and_mixed_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple] = []
+    ctx_slow = _make_perf_gated_phased_cls("CtxSlowFmha", {FmhaPhase.CONTEXT}, events)
+    ctx_fast = _make_perf_gated_phased_cls("CtxFastFmha", {FmhaPhase.CONTEXT}, events)
+    gen_slow = _make_perf_gated_phased_cls("GenSlowFmha", {FmhaPhase.GENERATION}, events)
+    gen_fast = _make_perf_gated_phased_cls(
+        "GenFastFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        perf_favorable=False,
+    )
+    _patch_registry(
+        monkeypatch,
+        {
+            "ctx_slow": ctx_slow,
+            "ctx_fast": ctx_fast,
+            "gen_slow": gen_slow,
+            "gen_fast": gen_fast,
+        },
+    )
+
+    attn = FakeAttention()
+    q = torch.empty((12, 128), dtype=torch.bfloat16)
+    meta = _make_metadata(
+        num_contexts=2,
+        num_generations=4,
+        num_ctx_tokens=8,
+        kv_lens=torch.full((6,), 4096, dtype=torch.int32),
+    )
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
+    ctx_ctx = FmhaSelectionContext.from_request(
+        attn, q, meta, fwd, phase=FmhaPhase.CONTEXT, sm_version=103
+    )
+    ctx_gen = FmhaSelectionContext.from_request(
+        attn, q, meta, fwd, phase=FmhaPhase.GENERATION, sm_version=103
+    )
+
+    bench_payload = {
+        "metadata": {"sm_version": 103},
+        "records": [
+            {
+                "phase": "context",
+                "is_mla": ctx_ctx.is_mla,
+                "num_heads": ctx_ctx.num_heads,
+                "num_kv_heads": ctx_ctx.num_kv_heads,
+                "head_dim": ctx_ctx.head_dim,
+                "v_head_dim": ctx_ctx.v_head_dim,
+                "has_fp8_kv_cache": ctx_ctx.has_fp8_kv_cache,
+                "has_fp4_kv_cache": ctx_ctx.has_fp4_kv_cache,
+                "q_dtype": ctx_ctx.q_dtype,
+                "output_dtype": ctx_ctx.output_dtype,
+                "tokens_per_block": ctx_ctx.tokens_per_block,
+                "batch_size": ctx_ctx.context_batch_size,
+                "seq_len_q": 0,
+                "kv_len": 4096,
+                "candidates": {
+                    "ctx_slow": {"supported": True, "median_us": 42.0},
+                    "ctx_fast": {"supported": True, "median_us": 28.0},
+                    "gen_fast": {"supported": False, "median_us": 1.0},
+                },
+            },
+            {
+                "phase": "generation",
+                "is_mla": ctx_gen.is_mla,
+                "num_heads": ctx_gen.num_heads,
+                "num_kv_heads": ctx_gen.num_kv_heads,
+                "head_dim": ctx_gen.head_dim,
+                "v_head_dim": ctx_gen.v_head_dim,
+                "has_fp8_kv_cache": ctx_gen.has_fp8_kv_cache,
+                "has_fp4_kv_cache": ctx_gen.has_fp4_kv_cache,
+                "q_dtype": ctx_gen.q_dtype,
+                "output_dtype": ctx_gen.output_dtype,
+                "tokens_per_block": ctx_gen.tokens_per_block,
+                "batch_size": ctx_gen.generation_batch_size,
+                "seq_len_q": ctx_gen.generation_seq_len_q,
+                "kv_len": 4096,
+                "candidates": {
+                    "gen_slow": {"supported": True, "median_us": 30.0},
+                    "gen_fast": {"supported": True, "median_us": 17.5},
+                },
+            },
+        ],
+    }
+    bench_file = tmp_path / "bench_results.json"
+    bench_file.write_text(json.dumps(bench_payload), encoding="utf-8")
+
+    selector = GlobalFmhaSelector.from_benchmark_file(bench_file)
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["ctx_slow", "gen_slow", "ctx_fast", "gen_fast"],
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+
+    selected = manager.select(attn, q, None, None, meta, fwd)
+    assert isinstance(selected, CombinedFmha)
+    assert type(selected._context_impl).__name__ == "CtxFastFmha"
+    assert type(selected._generation_impl).__name__ == "GenFastFmha"
+
+
+def test_global_selector_mla_path_and_from_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple] = []
+    mla_first = _make_perf_gated_phased_cls(
+        "MlaFirstFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    mla_second = _make_perf_gated_phased_cls(
+        "MlaSecondFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=False,
+    )
+    _patch_registry(monkeypatch, {"mla_first": mla_first, "mla_second": mla_second})
+
+    attn = FakeAttention()
+    attn.is_mla_enable = True
+    q = torch.empty((4, 128), dtype=torch.bfloat16)
+    meta = _make_metadata(
+        num_contexts=0,
+        num_generations=4,
+        kv_lens=torch.full((4,), 16384, dtype=torch.int32),
+    )
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    ctx = FmhaSelectionContext.from_request(
+        attn, q, meta, fwd, phase=FmhaPhase.GENERATION, sm_version=103
+    )
+    cache = FmhaLatencyCache(env_fingerprint="mla-env")
+    cache.record_many(
+        FmhaProfileKey.from_context(ctx),
+        {"mla_first": 21.0, "mla_second": 14.5},
+    )
+    selector = GlobalFmhaSelector(latency_cache=cache, env_fingerprint="mla-env")
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["mla_first", "mla_second"],
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+
+    selected = manager.select(attn, q, None, None, meta, fwd)
+    assert type(selected).__name__ == "MlaSecondFmha"
+
+    # Verify opt-in environment factory.
+    monkeypatch.delenv(FMHA_GLOBAL_SELECTOR_ENV, raising=False)
+    assert GlobalFmhaSelector.from_env() is None
+
+    cache_path = tmp_path / "env_cache.json"
+    monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
+    monkeypatch.setenv(FMHA_GLOBAL_AUTOTUNE_ENV, "true")
+    monkeypatch.setenv(FMHA_GLOBAL_CACHE_PATH_ENV, str(cache_path))
+    env_selector = GlobalFmhaSelector.from_env()
+    assert env_selector is not None
+    assert env_selector.enable_live_tuning is True
+    assert env_selector.cache_path == cache_path

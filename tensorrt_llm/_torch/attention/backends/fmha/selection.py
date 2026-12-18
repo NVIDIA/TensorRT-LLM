@@ -173,6 +173,38 @@ def _as_optional_int(value: Any, field_name: str) -> int | None:
     return value
 
 
+def _extract_max_kv_len(
+    metadata: TrtllmAttentionMetadata,
+    phase: FmhaPhase | None = None,
+) -> int:
+    """Extract the active batch's max KV length on CPU without GPU synchronization."""
+    num_ctx = int(getattr(metadata, "num_contexts", 0) or 0)
+    num_gen = int(getattr(metadata, "num_generations", 0) or 0)
+    total = num_ctx + num_gen
+    if total <= 0:
+        return 0
+    for attr in ("kv_lens_runtime", "kv_lens", "host_past_key_value_lengths"):
+        tensor = getattr(metadata, attr, None)
+        if (
+            tensor is None
+            or not hasattr(tensor, "numel")
+            or not hasattr(tensor, "max")
+            or getattr(tensor, "is_cuda", False)
+        ):
+            continue
+        if tensor.numel() == 0:
+            continue
+        if phase == FmhaPhase.CONTEXT and num_ctx > 0:
+            view = tensor[: min(num_ctx, tensor.numel())]
+        elif phase == FmhaPhase.GENERATION and num_gen > 0 and tensor.numel() >= total:
+            view = tensor[num_ctx:total]
+        else:
+            view = tensor[: min(total, tensor.numel())]
+        if view.numel() > 0:
+            return max(0, int(view.max().item()))
+    return 0
+
+
 @dataclass(frozen=True)
 class FmhaSelectionContext:
     """Layer and request features evaluated during FMHA kernel selection.
@@ -201,6 +233,7 @@ class FmhaSelectionContext:
     context_batch_size: int = 0
     generation_batch_size: int = 0
     generation_seq_len_q: int = 0
+    max_kv_len: int = 0
     generation_rows_uniform: bool = True
     attention_mask_type: str = "causal"
     q_dtype: str | None = None
@@ -226,6 +259,7 @@ class FmhaSelectionContext:
         context_batch_size: int | None = None,
         generation_batch_size: int | None = None,
         generation_seq_len_q: int | None = None,
+        max_kv_len: int | None = None,
         generation_rows_uniform: bool = True,
         attention_mask_type: str | None = None,
         sm_version: int | None = None,
@@ -281,6 +315,9 @@ class FmhaSelectionContext:
         if tokens_per_block is not None:
             tokens_per_block = int(tokens_per_block)
 
+        if max_kv_len is None:
+            max_kv_len = _extract_max_kv_len(metadata, phase=phase)
+
         head_dim = int(getattr(attn, "head_dim", 0) or 0)
         v_head_dim = int(getattr(attn, "v_head_dim", None) or head_dim)
         num_heads = int(getattr(attn, "num_heads", 0) or 0)
@@ -304,6 +341,7 @@ class FmhaSelectionContext:
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
             generation_seq_len_q=generation_seq_len_q,
+            max_kv_len=max_kv_len,
             generation_rows_uniform=bool(generation_rows_uniform),
             attention_mask_type=attention_mask_type,
             q_dtype=_normalize_dtype_name(getattr(q, "dtype", None)),
@@ -359,6 +397,8 @@ class FmhaRuleCondition:
     max_generation_batch_size: int | None = None
     min_generation_seq_len_q: int | None = None
     max_generation_seq_len_q: int | None = None
+    min_kv_len: int | None = None
+    max_kv_len: int | None = None
     generation_rows_uniform: bool | None = None
     attention_mask_types: tuple[str, ...] | None = None
     q_dtypes: tuple[str, ...] | None = None
@@ -441,6 +481,10 @@ class FmhaRuleCondition:
             and ctx.generation_seq_len_q > self.max_generation_seq_len_q
         ):
             return False
+        if self.min_kv_len is not None and ctx.max_kv_len < self.min_kv_len:
+            return False
+        if self.max_kv_len is not None and ctx.max_kv_len > self.max_kv_len:
+            return False
         if (
             self.generation_rows_uniform is not None
             and ctx.generation_rows_uniform != self.generation_rows_uniform
@@ -518,6 +562,18 @@ class FmhaRuleCondition:
                 boundaries.add(value + 1)
         return tuple(sorted(boundaries))
 
+    def kv_len_boundaries(self) -> tuple[int, ...]:
+        """KV-length thresholds that must stay distinct in the cache grid."""
+        raw = (self.min_kv_len, self.max_kv_len)
+        boundaries: set[int] = set()
+        for value in raw:
+            if value is not None and value > 0:
+                boundaries.add(value)
+                if value > 1:
+                    boundaries.add(value - 1)
+                boundaries.add(value + 1)
+        return tuple(sorted(boundaries))
+
     def validate(self) -> list[str]:
         """Check internal consistency of numeric bounds."""
         errors: list[str] = []
@@ -527,6 +583,7 @@ class FmhaRuleCondition:
             ("min_context_batch_size", "max_context_batch_size"),
             ("min_generation_batch_size", "max_generation_batch_size"),
             ("min_generation_seq_len_q", "max_generation_seq_len_q"),
+            ("min_kv_len", "max_kv_len"),
         )
         for lo_name, hi_name in pairs:
             lo = getattr(self, lo_name)
@@ -593,6 +650,8 @@ class FmhaRuleCondition:
             "max_generation_batch_size",
             "min_generation_seq_len_q",
             "max_generation_seq_len_q",
+            "min_kv_len",
+            "max_kv_len",
         }
 
         kwargs: dict[str, Any] = {}
@@ -626,6 +685,7 @@ class FmhaSelectionRule:
     derived_from: tuple[str, ...] = ()
     evidence: str = ""
     enabled: bool = True
+    bypass_perf_gate: bool = False
 
     def __post_init__(self) -> None:
         if not self.id or not isinstance(self.id, str):
@@ -677,6 +737,8 @@ class FmhaSelectionRule:
             out["evidence"] = self.evidence
         if not self.enabled:
             out["enabled"] = False
+        if self.bypass_perf_gate:
+            out["bypass_perf_gate"] = True
         return out
 
     @classmethod
@@ -693,6 +755,7 @@ class FmhaSelectionRule:
             "derived_from",
             "evidence",
             "enabled",
+            "bypass_perf_gate",
         }
         unknown = sorted(set(data.keys()) - allowed)
         if unknown:
@@ -713,6 +776,7 @@ class FmhaSelectionRule:
             derived_from=tuple(data.get("derived_from", ())),
             evidence=str(data.get("evidence", "")),
             enabled=bool(data.get("enabled", True)),
+            bypass_perf_gate=bool(data.get("bypass_perf_gate", False)),
         )
 
 
@@ -739,6 +803,8 @@ class FmhaSelectionTrace:
     rejected: tuple[tuple[str, str], ...]
     selected: str | None
     phase_traces: dict[str, FmhaSelectionTrace] = field(default_factory=dict)
+    selection_tier: str = ""
+    scores_us: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -871,6 +937,22 @@ class FmhaSelectionPolicy:
             if rule.enabled:
                 boundaries.update(rule.when.seq_len_q_boundaries())
         return tuple(sorted(boundaries))
+
+    def kv_len_boundaries(self) -> tuple[int, ...]:
+        """Collect all KV-length thresholds referenced by enabled rules."""
+        boundaries: set[int] = set()
+        for rule in self.rules:
+            if rule.enabled:
+                boundaries.update(rule.when.kv_len_boundaries())
+        return tuple(sorted(boundaries))
+
+    def bypass_perf_gate_libs(self, context: FmhaSelectionContext) -> frozenset[str]:
+        """Return library names whose hardcoded perf gates are bypassed for ``context``."""
+        libs: set[str] = set()
+        for rule in self.match_rules(context):
+            if rule.bypass_perf_gate:
+                libs.update(expand_fmha_lib_names(rule.prefer))
+        return frozenset(libs)
 
     def validate(
         self,

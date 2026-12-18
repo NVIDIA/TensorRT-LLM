@@ -42,7 +42,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import ceil_div, pad_up
 from tensorrt_llm.quantization.mode import QuantMode
 
-from .interface import FmhaPhase
+from .interface import FmhaCompileCost, FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts_mla_warmup import _MlaContextPlan, _MlaDecodePlan, _scale_profile
 from .registry import fmha_lib
@@ -347,6 +347,7 @@ class PrimsTSFmha(PhasedFmha):
 
     supports_per_tensor_fp8 = True
     supports_vc_attention = True
+    compile_cost = FmhaCompileCost.SLOW_JIT
 
     SUPPORTED_SMS = frozenset({100, 103, 107})
     SUPPORTED_MLA_SMS = frozenset({100, 103, 107})

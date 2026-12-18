@@ -23,8 +23,23 @@ from .flashinfer_sparse_mla import FlashInferSparseMlaFmha
 from .flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from .fmha_v2 import FmhaV2Fmha
 from .fp4_mla import Fp4MlaFmha
+from .global_selector import (
+    FMHA_GLOBAL_AUTOTUNE_ENV,
+    FMHA_GLOBAL_CACHE_PATH_ENV,
+    FMHA_GLOBAL_CACHE_SCHEMA_VERSION,
+    FMHA_GLOBAL_KV_LEN_BUCKETS,
+    FMHA_GLOBAL_SELECTOR_ENV,
+    FmhaGlobalDecision,
+    FmhaLatencyCache,
+    FmhaLiveBenchmarkConfig,
+    FmhaLiveTuner,
+    FmhaProfileKey,
+    GlobalFmhaSelector,
+    default_env_fingerprint,
+    normalize_kv_len_bucket,
+)
 from .gqa_decode import GqaDecodeFmha
-from .interface import Fmha, FmhaPhase
+from .interface import Fmha, FmhaCompileCost, FmhaPhase
 from .mmha import MmhaFmha
 from .msa_decode import MsaDecodeFmha
 from .msa_prefill import MsaPrefillFmha
@@ -66,6 +81,11 @@ __all__ = [
     "CuteDslMlaFmha",
     "DEFAULT_FMHA_LIBS",
     "FMHA_BYPASS_PERF_GATE_ENV",
+    "FMHA_GLOBAL_AUTOTUNE_ENV",
+    "FMHA_GLOBAL_CACHE_PATH_ENV",
+    "FMHA_GLOBAL_CACHE_SCHEMA_VERSION",
+    "FMHA_GLOBAL_KV_LEN_BUCKETS",
+    "FMHA_GLOBAL_SELECTOR_ENV",
     "FMHA_LIBS",
     "FMHA_LIB_GROUPS",
     "FMHA_SELECTION_SCHEMA_VERSION",
@@ -75,8 +95,14 @@ __all__ = [
     "FlashMlaFmha",
     "Fmha",
     "FmhaCls",
+    "FmhaCompileCost",
+    "FmhaGlobalDecision",
+    "FmhaLatencyCache",
+    "FmhaLiveBenchmarkConfig",
+    "FmhaLiveTuner",
     "FmhaParams",
     "FmhaPhase",
+    "FmhaProfileKey",
     "FmhaRuleCondition",
     "FmhaSelectionContext",
     "FmhaSelectionPolicy",
@@ -85,6 +111,7 @@ __all__ = [
     "FmhaSelector",
     "FmhaV2Fmha",
     "Fp4MlaFmha",
+    "GlobalFmhaSelector",
     "GqaDecodeFmha",
     "MmhaFmha",
     "MsaDecodeFmha",
@@ -98,9 +125,11 @@ __all__ = [
     "UnfusedFmha",
     "XqaFmha",
     "bypass_fmha_perf_gates",
+    "default_env_fingerprint",
     "expand_fmha_lib_names",
     "fmha_lib",
     "fmha_lib_name",
     "get_enabled_fmha_lib_classes",
     "is_fmha_perf_gate_bypassed",
+    "normalize_kv_len_bucket",
 ]
