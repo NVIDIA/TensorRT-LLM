@@ -26,6 +26,7 @@ from __future__ import annotations
 import atexit
 import os
 import time
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional, Tuple, cast
@@ -500,20 +501,27 @@ class MistralLarge4TpModelingV2(DecoderModel):
         )
         mapping = self.model_config.mapping
         self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
-        if self.tp_size in ISS_WORLD_SIZES and hist_topk_supported(mapping):
+        iss_l_thresh = default_iss_min_ctx_len(self.tp_size)
+        spec_cfg = self.model_config.spec_config
+        draft_headroom = int(spec_cfg.max_draft_len or 0) if spec_cfg is not None else 0
+        iss_reachable = self.rope_rows <= 0 or (self.rope_rows + draft_headroom) > iss_l_thresh
+        if self.tp_size in ISS_WORLD_SIZES and iss_reachable and hist_topk_supported(mapping):
             self._hist_workspace = get_hist_topk_workspace(mapping)
             if self.tp_rank == 0:
                 logger.info(
-                    f"[ML4-ISS] workspace ready: tp_size={self.tp_size}, "
-                    f"l_thresh={default_iss_min_ctx_len(self.tp_size)}"
+                    f"[ML4-ISS] workspace ready: tp_size={self.tp_size}, l_thresh={iss_l_thresh}"
                 )
+                ws_ref = weakref.ref(self._hist_workspace)
 
                 def _log_iss_exit(
-                    ws=self._hist_workspace,
+                    ws_ref=ws_ref,
                     stats=self._iss_stats,
                     n_idx=len(self.indexer_layers),
                     tp=self.tp_size,
                 ) -> None:
+                    ws = ws_ref()
+                    if ws is None:
+                        return
                     try:
                         exchanges = int(ws.state[:2].view(torch.int64).item()) // 64
                         logger.info(
@@ -1269,6 +1277,7 @@ class DecodeTarget(_TpTargetBase):
 
         self._moe_locality_mode = "none"
         dev = self._norm0.device
+        is_context_role = normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE")) == "context"
         if dev.type == "cuda":
             moe_loc_req, max_decode_rows, use_cuda_graph = _resolve_tp_ugpu_gate(core.model_config)
             ugpu_info = _weights.place_target_ugpu_weights(
@@ -1282,9 +1291,12 @@ class DecodeTarget(_TpTargetBase):
             if ugpu_info is not None:
                 self._moe_locality_mode = ugpu_info.moe_locality_mode
             _precompile_target_gemv(core, self._layers)
-        self._moe_states, self._moe_layers = _build_moe_engines(
-            core, self._layers, dev, self._moe_locality_mode
-        )
+        if is_context_role:
+            self._moe_states, self._moe_layers = {}, {}
+        else:
+            self._moe_states, self._moe_layers = _build_moe_engines(
+                core, self._layers, dev, self._moe_locality_mode
+            )
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -2077,7 +2089,8 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tp(
                     f"got tp_mode={lm_head.tp_mode!r}, gather_output={lm_head.gather_output}, "
                     f"padding_size={lm_head.padding_size}, dtype={lm_head.weight.dtype}"
                 )
-            if mapping.tp_size <= 8:
+            lm_head_out_dtype = getattr(lm_head, "dtype", None) or lm_head.weight.dtype
+            if mapping.tp_size <= 8 and lm_head_out_dtype == torch.bfloat16:
                 self._logits_gather = build_logits_gather(
                     _LOGITS_GATHER_ROWS,
                     self.lm_head.weight.shape[0],

@@ -144,11 +144,15 @@ class FlashMlaSparseCtxTp(OpWrapper):
         k = torch.cat((nope.to(torch.bfloat16).float(), rope), dim=1).view(
             rows, idx_topk, q_live.shape[-1]
         )
+        valid = sel_l >= 0
+        k_safe = torch.where(valid[:, :, None], k, 0.0)
         with true_fp32_matmul():
-            logits = (torch.matmul(q_live.float(), k.transpose(1, 2)) * softmax_scale).masked_fill(
-                ~(sel_l >= 0)[:, None, :], float("-inf")
-            )
-            out = torch.matmul(torch.softmax(logits, dim=-1), k[..., :_NOPE])
+            logits = (
+                torch.matmul(q_live.float(), k_safe.transpose(1, 2)) * softmax_scale
+            ).masked_fill(~valid[:, None, :], float("-inf"))
+            probs = torch.softmax(logits, dim=-1)
+            probs = torch.where(valid.any(dim=-1)[:, None, None], probs, 0.0)
+            out = torch.matmul(probs, k_safe[..., :_NOPE])
         return out.to(lat_out.dtype)
 
     def is_valid(

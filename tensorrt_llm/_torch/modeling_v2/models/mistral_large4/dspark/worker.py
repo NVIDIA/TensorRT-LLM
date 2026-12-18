@@ -63,6 +63,9 @@ class MistralLarge4DSparkWorker(DSparkWorker):
     """``DSparkWorker`` for the Mistral Large 4 drafter; see the module docstring."""
 
     # Class-level defaults keep lightweight test instances built with ``object.__new__`` safe.
+    # NOTE: Do NOT add a class-level default for `_step_draft_model` — `nn.Module.__setattr__`
+    # routes `nn.Module` values into `self._modules`, so a class attribute `None` would shadow
+    # `self._modules["_step_draft_model"]` on ordinary attribute lookup. Store it in a 1-slot list.
     _vocab_parallel: Optional[VocabParallelSelection] = None
     _markov_tp_exchange = None
     _d2t = None
@@ -71,7 +74,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
     _ctx_projection_stream: Optional[torch.cuda.Stream] = None
     _ctx_proj_fork_event: Optional[torch.cuda.Event] = None
     _ctx_proj_join_event: Optional[torch.cuda.Event] = None
-    _step_draft_model: Optional[nn.Module] = None
+    _step_draft_holder: Optional[list] = None
     _step_total_target_tokens: int = 0
 
     def __init__(self, *args, **kwargs) -> None:
@@ -81,7 +84,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         self._ctx_projection_stream = None
         self._ctx_proj_fork_event = None
         self._ctx_proj_join_event = None
-        self._step_draft_model = None
+        self._step_draft_holder = None
         self._step_total_target_tokens = 0
 
     # ---- vocab-parallel soft-capped target & RNN-Markov draft binding ----
@@ -313,18 +316,24 @@ class MistralLarge4DSparkWorker(DSparkWorker):
                     projected.to(cache_dtype), positions
                 )
                 join_ev.record(aux)
+            if not torch.cuda.is_current_stream_capturing():
+                positions.record_stream(aux)
+                for tensor in (k_new, v_new):
+                    if tensor is not None:
+                        tensor.record_stream(main)
+            # Keep `draft_model`, `positions`, and `projected` alive until after
+            # `main.wait_event(join_ev)` so CUDA-graph pool reuse on `main` cannot clobber
+            # `aux` operands while in flight.
+            return {
+                "ev": join_ev,
+                "k": k_new,
+                "v": v_new,
+                "keep": (draft_model, positions, projected),
+            }
         except Exception:
             join_ev.record(aux)
             main.wait_event(join_ev)
             raise
-        if not torch.cuda.is_current_stream_capturing():
-            positions.record_stream(aux)
-            for tensor in (k_new, v_new):
-                if tensor is not None:
-                    tensor.record_stream(main)
-        # Keep `positions` and `projected` alive until after `main.wait_event(join_ev)` so
-        # CUDA-graph pool reuse on `main` cannot clobber `aux` operands while in flight.
-        return {"ev": join_ev, "k": k_new, "v": v_new, "keep": (positions, projected)}
 
     def _drain_pending_ctx_projection(self) -> None:
         pending = self._pending_ctx_projection
@@ -362,7 +371,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         ):
             logits = logits.gather()
             sharded_in = None
-        self._step_draft_model = draft_model
+        self._step_draft_holder = [draft_model] if draft_model is not None else None
         self._step_total_target_tokens = input_ids.shape[0]
         self._pending_ctx_projection = None
         try:
@@ -378,7 +387,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             )
         finally:
             self._drain_pending_ctx_projection()
-            self._step_draft_model = None
+            self._step_draft_holder = None
             self._step_total_target_tokens = 0
             vp = self._vocab_parallel
             if vp is not None and isinstance(vp.head, SoftcapVocabParallelHead):
@@ -408,7 +417,8 @@ class MistralLarge4DSparkWorker(DSparkWorker):
     def sample_and_accept_draft_tokens(self, logits, attn_metadata, spec_metadata):
         num_contexts = attn_metadata.num_contexts
         num_gens = attn_metadata.num_seqs - num_contexts
-        draft_model = self._step_draft_model
+        holder = self._step_draft_holder
+        draft_model = holder[0] if holder else None
         if (
             draft_model is not None
             and num_contexts == 0

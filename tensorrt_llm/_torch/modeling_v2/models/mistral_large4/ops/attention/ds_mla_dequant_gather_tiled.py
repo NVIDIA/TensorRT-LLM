@@ -144,6 +144,16 @@ class DsMlaDequantGatherTiled(DsMlaDequantGather):
     ) -> torch.Tensor:
         n = kv_req.shape[0]
         if n:
+            if (
+                kv_req.stride(-1) != 1
+                or kv_pos.stride(-1) != 1
+                or block_table.stride(-1) != 1
+                or out.stride(-1) != 1
+            ):
+                raise ValueError(
+                    "ds_mla_dequant_gather_tiled: kv_req, kv_pos, block_table, and out must "
+                    "have unit last-dimension stride"
+                )
             _gather_tiled_kernel[(triton.cdiv(n, ROWS),)](
                 pool, pool.shape[1], row, kv_req, kv_pos, block_table, block_table.stride(0),
                 out, out.stride(0), n, TPB=pool.shape[2], ROWS=ROWS, num_warps=WARPS,

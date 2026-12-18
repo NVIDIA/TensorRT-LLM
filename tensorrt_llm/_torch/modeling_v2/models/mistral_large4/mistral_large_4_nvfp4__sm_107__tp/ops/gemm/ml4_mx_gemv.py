@@ -159,6 +159,8 @@ def serves(
     cfg: Optional[tuple] = None,
 ) -> bool:
     """Whether :data:`ml4_mx_gemv` / :data:`ml4_mx_gemv_swiglu` serves ``[M, K] x [N, K]^T``."""
+    if n <= 0 or k <= 0 or n % 128 != 0 or k % 128 != 0:
+        return False
     resolved = cfg or get_config(n, k, m)
     if resolved is None:
         return False
@@ -337,6 +339,11 @@ def _run(
         else:
             ar_ws, ar_flags, ar_rank, ar_world, ar_maxt, ar_push = ar
             ar_mode = 0
+        if ar_mode != 0:
+            raise ValueError(
+                f"ml4_mx_gemv: unsupported fused allreduce mode {ar_mode}; "
+                "3-slot Lamport signal_state only supports mode 0"
+            )
         if ar_push == 2:
             trigger_early = False
 

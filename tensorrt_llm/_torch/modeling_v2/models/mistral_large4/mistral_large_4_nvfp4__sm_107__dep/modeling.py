@@ -970,7 +970,8 @@ class PrefillTarget:
         core = self.core
         rows = x.shape[0]
         q_size = rows * _FLASH_MLA_HEADS * core.lat_dim
-        ws_size = core.ctx_workspace_rows * core.lat_dim if tc else 0
+        ws_row_cap = max((g.n_kv for g in ctx.groups), default=0) if (tc and ctx is not None) else 0
+        ws_size = ws_row_cap * core.lat_dim
         buf = torch.empty([q_size + ws_size], dtype=torch.bfloat16, device=x.device)
         fq = buf[:q_size].view(rows, _FLASH_MLA_HEADS, core.lat_dim)
         q = cute_dsl_fp8_block_scale_linear(x, L.wq, L.wq_s)
@@ -990,7 +991,7 @@ class PrefillTarget:
             )  # fmt: skip
         attn_out = buf[: rows * core.heads * core.v_dim].view(rows, core.heads * core.v_dim)
         if tc:
-            ws_rows = buf[q_size:].view(core.ctx_workspace_rows, core.lat_dim)
+            ws_rows = buf[q_size:].view(ws_row_cap, core.lat_dim)
             self._attn_ctx(step, L, fq[:tc], attn_out[:tc], req_idx, topk_buf, ctx, ws_rows)
         if rows > tc:
             slots = convert_req_index_to_global(

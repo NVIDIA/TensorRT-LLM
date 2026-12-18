@@ -511,6 +511,10 @@ class LocalityMap:
         dom = [-1] * self.num_sms
         for k, sms in enumerate(self._domain_sms):
             for s in sms:
+                if not (0 <= s < self.num_sms):
+                    raise RuntimeError(
+                        f"locality: probed SM id {s} out of bounds for {self.num_sms} active SMs"
+                    )
                 if dom[s] != -1:
                     raise RuntimeError(f"locality: SM {s} probed in two domains")
                 dom[s] = k

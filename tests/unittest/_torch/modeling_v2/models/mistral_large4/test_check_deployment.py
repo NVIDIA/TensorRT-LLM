@@ -879,17 +879,19 @@ def test_dspark_worker_gates_and_drains_aux_projection(monkeypatch) -> None:
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import worker as wmod
 
     worker = object.__new__(wmod.MistralLarge4DSparkWorker)
-    worker._step_draft_model = object()
+    torch.nn.Module.__init__(worker)
+    real_draft = torch.nn.Linear(4, 4)
+    worker._step_draft_holder = [real_draft]
     worker._step_total_target_tokens = 4
     worker._pending_ctx_projection = None
     worker.guided_decoder = None
 
-    launched: list[int] = []
+    launched: list[object] = []
     monkeypatch.setattr(worker, "_fused_gen_prepare_applies", lambda _sm: False)
     monkeypatch.setattr(
         worker,
         "_launch_gen_ctx_projection",
-        lambda *args, **kwargs: launched.append(1) or {"ev": None},
+        lambda dm, *args, **kwargs: launched.append(dm) or {"ev": None},
     )
     monkeypatch.setattr(
         wmod.DSparkWorker,
@@ -900,6 +902,12 @@ def test_dspark_worker_gates_and_drains_aux_projection(monkeypatch) -> None:
     sm = SimpleNamespace(runtime_draft_len=3)
     assert worker.sample_and_accept_draft_tokens(None, am, sm) == "base_result"
     assert launched == []
+
+    # When `_fused_gen_prepare_applies` is True and `draft_model` is a real `nn.Module`,
+    # `_step_draft_holder` delivers it cleanly (no nn.Module class-default shadowing).
+    monkeypatch.setattr(worker, "_fused_gen_prepare_applies", lambda _sm: True)
+    assert worker.sample_and_accept_draft_tokens(None, am, sm) == "base_result"
+    assert launched == [real_draft]
 
     # Now verify aux stream is joined on exception mid-projection (use a fresh worker so the
     # earlier monkeypatch on `_launch_gen_ctx_projection` does not shadow the real method).
@@ -1189,3 +1197,93 @@ def test_dspark_worker_caps_sharded_logits_for_target_logprobs(monkeypatch) -> N
     )
     assert sharded2.local is raw
     assert out2["logits"] is raw
+
+
+def test_possible_blocker_hardening_guards() -> None:
+    """CPU checks for PB#11 (sparse ctx ref NaN safety), PB#21/23 (`ml4_mx_gemv` alignment &
+    ar_mode), and PB#24 (`ds_mla_dequant_gather_tiled` unit-stride guard)."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
+        flash_mla_sparse_ctx as dep_ctx_op,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
+        flash_mla_sparse_ctx as tp_ctx_op,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.gemm import (  # noqa: E501
+        ml4_mx_gemv as gemv_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather_tiled import (  # noqa: E501
+        ds_mla_dequant_gather_tiled as gather_op,
+    )
+
+    # PB#23: serves() enforces N and K multiples of 128 even when cfg is explicit.
+    assert gemv_mod.serves(130, 6144, 1, cfg=(2, 2)) is False
+    assert gemv_mod.serves(6144, 130, 1, cfg=(2, 2)) is False
+    assert gemv_mod.serves(6144, 6144, 1, cfg=(2, 2)) is True
+
+    # PB#21: ar_mode != 0 is rejected before compilation.
+    x = torch.zeros((1, 128), dtype=torch.bfloat16)
+    w = torch.zeros((128, 128), dtype=torch.float8_e4m3fn)
+    ws = torch.zeros((128,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="unsupported fused allreduce mode"):
+        gemv_mod._run(x, w, ws, cfg=(1, 1), ar=(0, 0, 0, 4, 8, 1, 1))
+
+    # PB#24: non-unit-stride inputs rejected at __call__ boundary.
+    pool = torch.zeros((2, 1, 32, 656), dtype=torch.uint8)
+    bt = torch.zeros((2, 4), dtype=torch.int32)
+    out = torch.zeros((2, 576), dtype=torch.bfloat16)
+    strided_req = torch.zeros((4,), dtype=torch.int32)[::2]
+    pos = torch.zeros((2,), dtype=torch.int32)
+    with pytest.raises(ValueError, match="unit last-dimension stride"):
+        gather_op(pool, 0, strided_req, pos, bt, out)
+
+    # PB#11: DEP and TP sparse-ctx reference ignore NaNs in unselected slot 0 and handle all-pad rows.
+    pool_nan = torch.zeros((1, 1, 4, 656), dtype=torch.uint8)
+    # Poison slot 0's fp32 scale bytes [512:528] with NaN (0xFF bytes).
+    pool_nan[0, 0, 0, 512:528] = 0xFF
+    # Slot 1 has finite codes=1.0 (e4m3 0x38) and scale=1.0 (fp32 0x3f800000).
+    pool_nan[0, 0, 1, :512] = 0x38
+    pool_nan[0, 0, 1, 512:528].view(torch.float32).fill_(1.0)
+    fused_q = torch.ones((2, 2, 576), dtype=torch.bfloat16)
+    bt1 = torch.zeros((1, 1), dtype=torch.int32)
+    req1 = torch.zeros((2,), dtype=torch.int32)
+    # Row 0 selects only slot 1 (slot 0 unselected); Row 1 is all -1 padding.
+    sel = torch.tensor([[1, -1], [-1, -1]], dtype=torch.int32)
+    dep_ref = dep_ctx_op.reference(
+        fused_q,
+        pool_nan,
+        torch.empty(0),
+        bt1,
+        req1,
+        sel,
+        softmax_scale=1.0 / (576**0.5),
+        group=SimpleNamespace(),
+        ws_rows=torch.empty(0),
+        sched={},
+        pool_row=0,
+        tokens_per_block=4,
+        stride_factor=4,
+        idx_topk=2,
+        recompute_idx=False,
+    )
+    assert bool(torch.isfinite(dep_ref).all())
+    assert bool((dep_ref[1] == 0).all())
+    lat_out = torch.empty((2, 2, 512), dtype=torch.bfloat16)
+    tp_ref = tp_ctx_op.reference(
+        fused_q,
+        pool_nan,
+        torch.empty(0),
+        bt1,
+        req1,
+        sel,
+        softmax_scale=1.0 / (576**0.5),
+        lat_out=lat_out,
+        ctx=SimpleNamespace(),
+        kv_source=0,
+        shared_source=False,
+        pool_row=0,
+        tokens_per_block=4,
+        stride_factor=4,
+        idx_topk=2,
+    )
+    assert bool(torch.isfinite(tp_ref).all())
+    assert bool((tp_ref[1] == 0).all())
