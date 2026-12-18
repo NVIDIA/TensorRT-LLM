@@ -43,7 +43,7 @@ from tensorrt_llm._torch.visual_gen.models.wan.utils_wan import (
 from tensorrt_llm._torch.visual_gen.modules.rms_norm import RMSNormTPAware
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
 from tensorrt_llm._torch.visual_gen.token_order import TokenReorder, resolve_token_order
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -677,7 +677,7 @@ class WanBlock(nn.Module):
         # Prepare frequencies for Attention
         freqs = (freqs_cos, freqs_sin) if freqs_cos is not None and freqs_sin is not None else None
 
-        attn1_kwargs = {}
+        attn1_kwargs = {"token_tags": Modality.VISUAL}
         if self.to_gate_compress is not None:
             attn1_kwargs["gate_compress"] = self.to_gate_compress(normed)
         if self.to_gate_fine is not None:
@@ -763,6 +763,8 @@ class WanBlock(nn.Module):
             seq_len=seq_len,
             kv_seq_len=encoder_hidden_states_text.shape[1],
             timestep=timestep,
+            token_tags=Modality.VISUAL,
+            kv_token_tags=Modality.TEXT,
         )
 
         # I2V: image cross-attention
@@ -778,6 +780,8 @@ class WanBlock(nn.Module):
                 seq_len=seq_len,
                 kv_seq_len=encoder_hidden_states_img.shape[1],
                 timestep=timestep,
+                token_tags=Modality.VISUAL,
+                kv_token_tags=Modality.VISUAL,
             )
             attn2_output = attn2_output + attn_img_output
 

@@ -15,7 +15,7 @@
 """DeCo-Attention for VisualGen diffusion attention.
 
 The CuTe DSL kernels take BF16 Q in [B, SQ, H, 128] layout and K/V in [B, SK, Hkv, 128]
-layout. Cross-attention can take token_tags [SQ] for Q and kv_token_tags [SK] for K.
+layout. Each call must pass ``token_tags``. Cross-attention must also pass ``kv_token_tags``.
 Explicit cross-attention layers send key padding masks to VANILLA to preserve holes.
 Other calls read the mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
@@ -161,6 +161,14 @@ class DeCoAttention(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Return attention over Q [B, SQ, H, D] and K/V [B, SK, Hkv, D] in [B, SQ, H, D] layout."""
+        token_tags, kv_token_tags = deco_attention.kernel_tags(
+            kwargs.get("token_tags"),
+            kwargs.get("kv_token_tags"),
+            q.shape[1],
+            k.shape[1],
+            q.device,
+            cross_attention=self.is_cross_attention,
+        )
         key_padding_mask = kwargs.get("key_padding_mask")
         if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
             raise ValueError(
@@ -172,7 +180,6 @@ class DeCoAttention(AttentionBackend):
             attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
             reason = self._fallback_reason(q, k, v, attention_mask, key_padding_mask)
             if reason is None:
-                token_tags, kv_token_tags = kwargs.get("token_tags"), kwargs.get("kv_token_tags")
                 return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags)
             if not self._noted_unquantized:
                 self._note_unquantized(reason)
@@ -255,18 +262,7 @@ class DeCoAttention(AttentionBackend):
         assert kernels is not None
         kernels.capture_graph(q.device)
         batch_size, seq_len, num_heads, _ = q.shape
-        if token_tags is not None and token_tags.numel() != seq_len:
-            raise ValueError(
-                f"DeCo-Attention got {token_tags.numel()} query token tags for {seq_len} queries."
-            )
-        if kv_token_tags is not None and kv_token_tags.numel() != k.shape[1]:
-            raise ValueError(
-                f"DeCo-Attention got {kv_token_tags.numel()} key token tags for {k.shape[1]} keys."
-            )
         shared_sequence = self._shares_qk_sequence(q, k, kv_token_tags)
-        if not shared_sequence and token_tags is not None and kv_token_tags is None:
-            # The Gram helper shares tags by default. Zero tags sample K uniformly.
-            kv_token_tags = torch.zeros(k.shape[1], dtype=torch.int32, device=q.device)
         valid_lengths = None
         if key_padding_mask is not None:
             valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(

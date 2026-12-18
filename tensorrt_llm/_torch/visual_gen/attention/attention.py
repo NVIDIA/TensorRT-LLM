@@ -953,7 +953,7 @@ class Attention(nn.Module):
                 self._fp8_qkv_producer
                 and self.attention_quantization_enabled
                 and encoder_hidden_states is None
-                and not kwargs
+                and kwargs.keys() <= {"token_tags", "kv_token_tags"}
                 and qkv.dtype == torch.bfloat16
             ):
                 out = self._fp8_self_attention(qkv, freqs_cos, freqs_sin)

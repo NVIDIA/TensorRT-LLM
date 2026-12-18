@@ -30,6 +30,7 @@ from .api import (
 from .inputs import (
     basis_inputs,
     capture_graph,
+    kernel_tags,
     modality_grams,
     modality_grams_and_k_mean,
     modality_k_mean,
@@ -46,6 +47,7 @@ __all__ = [
     "basis_inputs",
     "capture_graph",
     "default_rank",
+    "kernel_tags",
     "max_comp_channels",
     "min_seq_len",
     "modality_grams",

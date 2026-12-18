@@ -43,7 +43,7 @@ from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import (
 )
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
-from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
+from tensorrt_llm._torch.visual_gen.utils import Modality, SequenceSharder, modality_tags
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -322,6 +322,7 @@ class Flux2TransformerBlock(nn.Module):
         img_mod: Tuple[Tuple[torch.Tensor, ...], ...],
         txt_mod: Tuple[Tuple[torch.Tensor, ...], ...],
         timestep: Optional[torch.Tensor] = None,
+        token_tags: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -355,6 +356,7 @@ class Flux2TransformerBlock(nn.Module):
             encoder_hidden_states=encoder_hidden_states,
             image_rotary_emb=image_rotary_emb,
             timestep=timestep,
+            token_tags=token_tags,
         )
 
         # Attention residual with gate
@@ -437,6 +439,7 @@ class Flux2SingleTransformerBlock(nn.Module):
         image_rotary_emb: Tuple[torch.Tensor, torch.Tensor],
         mod: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         timestep: Optional[torch.Tensor] = None,
+        token_tags: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -461,6 +464,7 @@ class Flux2SingleTransformerBlock(nn.Module):
             hidden_states,
             image_rotary_emb=image_rotary_emb,
             timestep=timestep,
+            token_tags=token_tags,
         )
 
         # Residual with gate
@@ -779,6 +783,12 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
         encoder_hidden_states = self.sharder.shard(encoder_hidden_states, dim=1)
         # Update txt_seq_len to local (sharded) length for single-stream split.
         txt_seq_len = encoder_hidden_states.shape[1]
+        # Ulysses gathers the [text | image] shards of all ranks in rank order.
+        token_tags = modality_tags(
+            *[(Modality.TEXT, txt_seq_len), (Modality.VISUAL, hidden_states.shape[1])]
+            * self.sharder.size,
+            device=hidden_states.device,
+        )
 
         # Compute RoPE embeddings (4-axis, from potentially sharded IDs)
         ids = torch.cat([txt_ids, img_ids], dim=0)
@@ -798,6 +808,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
                 img_mod=img_mod,
                 txt_mod=txt_mod,
                 timestep=attention_timestep,
+                token_tags=token_tags,
             )
 
         # Concatenate for single-stream blocks
@@ -810,6 +821,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
                 image_rotary_emb=image_rotary_emb,
                 mod=single_mod[0],  # Single tuple of (shift, scale, gate)
                 timestep=attention_timestep,
+                token_tags=token_tags,
             )
 
         # Extract image features (discard text)
