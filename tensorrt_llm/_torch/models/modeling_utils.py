@@ -554,6 +554,10 @@ def apply_layerwise_kv_cache_quant_config(
             continue
         if len({recipe[key] for key in aliases}) != 1:
             raise ValueError(f"Conflicting KV-cache formats for {name!r}.")
+        if not hasattr(getattr(module, "qkv_proj", None), "quant_config"):
+            raise ValueError(
+                f"Layer {name!r} needs a QKV projection with a quantization config."
+            )
         unresolved.difference_update(aliases)
         for component in (module, module.qkv_proj):
             quant_config = component.quant_config or QuantConfig()

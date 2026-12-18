@@ -80,7 +80,9 @@ The PyTorch backend uses unit FP8 KV scales.
 For Nemotron-H, use attention names such as `backbone.layers.5.mixer` from the checkpoint.
 Keep the original layer numbers. Recurrent layers retain their own state layout.
 
-Use dense Qwen3 or Nemotron-H with the TRTLLM attention backend, head dimension 128 and 32 or 64 tokens per block.
+The recipe works with full-context GQA and MQA decoders that use standard TRTLLM attention and independent KV per layer.
+Examples include compatible Llama, Qwen3 and Qwen3 MoE configurations.
+Each attention layer must use head dimension 128. Use 32 or 64 tokens per block.
 NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding or external cache transfer.
 
 Set `kv_cache_config.host_cache_size` in bytes to enable built-in host offload.
