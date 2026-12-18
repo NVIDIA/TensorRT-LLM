@@ -3,7 +3,6 @@
 """Cross-host peer memory requirements of the Mistral Large 4 Lamport kernels."""
 
 import ctypes
-import socket
 
 import pynvml
 import torch
@@ -11,6 +10,7 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cuda.bindings import driver as cuda
 
+from tensorrt_llm._torch.distributed import peer_buffers
 from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm._utils import CUASSERT
 from tensorrt_llm.profiler import pynvml_context
@@ -59,10 +59,11 @@ def _gather(value, world: int) -> list:
 
 def check_lamport_topology(buffer: torch.Tensor, world: int) -> None:
     """Agree on reachability before any rank enters symmetric-memory rendezvous."""
-    host = socket.gethostname()
-    hosts = _gather(host, world)
-    if len(set(hosts)) == 1:
+    placement = _gather(peer_buffers.peer_host_info(), world)
+    host_ids = peer_buffers.peer_host_ids(placement)
+    if len(set(host_ids)) == 1:
         return
+    hosts = [name for name, _ in placement]
 
     domain = backend = handle = error = None
     try:
@@ -88,8 +89,9 @@ def check_lamport_topology(buffer: torch.Tensor, world: int) -> None:
     # strand peers. Other symmetric-memory backends manage their own handle exchange.
     if backend != "CUDA":
         return
+    local_host = host_ids[dist.get_rank()]
     for rank, (_, _, handle, _) in enumerate(peers):
-        if hosts[rank] == host:
+        if host_ids[rank] == local_host:
             continue
         try:
             (imported,) = CUASSERT(cuda.cuMemImportFromShareableHandle(bytearray(handle), _FABRIC))
@@ -100,21 +102,3 @@ def check_lamport_topology(buffer: torch.Tensor, world: int) -> None:
     for rank, detail in enumerate(_gather(error, world)):
         if detail:
             raise RuntimeError(f"{_REQUIREMENT}. Rank {rank} on {hosts[rank]}: {detail}")
-
-
-def probe_worker_lamport_placement() -> tuple[str, str, bool]:
-    """Return this MPI worker's ``(hostname, device_name, fabric_supported)``."""
-    from mpi4py import MPI
-
-    # Match the executor's binding even when each host exposes more GPUs than it runs ranks.
-    count = torch.cuda.device_count()
-    if count <= 0:
-        raise RuntimeError(f"no CUDA devices visible on {socket.gethostname()}")
-    ordinal = MPI.COMM_WORLD.Get_rank() % count
-    (device,) = CUASSERT(cuda.cuDeviceGet(ordinal))
-    (fabric,) = CUASSERT(
-        cuda.cuDeviceGetAttribute(
-            cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device
-        )
-    )
-    return socket.gethostname(), torch.cuda.get_device_name(ordinal), bool(fabric)

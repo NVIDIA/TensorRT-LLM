@@ -514,6 +514,42 @@ def worker_main(
         from .zmq_wire.worker_bridge import reset_worker_wire_state
         reset_worker_wire_state()
 
+    # Synchronous ack channel back to the proxy for control requests
+    # (start_profile / stop_profile). Connected on first use rather
+    # than at startup: the proxy only binds its end when profiling is
+    # actually requested, and it passes the address on the request,
+    # so a deployment that never profiles never creates this socket.
+    profile_ack_queue = None
+
+    def send_profile_ack(
+        kind: str,
+        err: str | ValueError | None,
+        req: StartProfileRequest | StopProfileRequest,
+    ) -> None:
+        nonlocal profile_ack_queue
+        addr = getattr(req, "ack_addr", None)
+        if addr is None:
+            return
+        if profile_ack_queue is None:
+            profile_ack_queue = IpcQueue(
+                addr,
+                is_server=False,
+                name="worker_profile_ack_queue",
+                serve_engine_wire_enabled=(serve_engine_wire_mode != "off"),
+                serve_engine_wire_strict=(serve_engine_wire_mode == "strict"))
+        request_id = getattr(req, "request_id", None)
+        if serve_engine_wire_mode != "off":
+            from .zmq_wire.worker_bridge import send_profile_ack_frame
+            if send_profile_ack_frame(
+                    profile_ack_queue,
+                    kind,
+                    err,
+                    request_id=request_id,
+                    strict=(serve_engine_wire_mode == "strict")):
+                return
+        profile_ack_queue.put((kind, err, request_id))
+
+    worker_init_status_queue = request_queue = None
     if is_leader:
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
@@ -536,42 +572,6 @@ def worker_main(
             is_server=False,
             name="worker_resource_governor_queue"
         ) if worker_queues.resource_governor_queue_addr else None
-        # Synchronous ack channel back to the proxy for control requests
-        # (start_profile / stop_profile). Connected on first use rather
-        # than at startup: the proxy only binds its end when profiling is
-        # actually requested, and it passes the address on the request,
-        # so a deployment that never profiles never creates this socket.
-        profile_ack_queue = None
-
-        def send_profile_ack(
-            kind: str,
-            err: str | ValueError | None,
-            req: StartProfileRequest | StopProfileRequest,
-        ) -> None:
-            nonlocal profile_ack_queue
-            addr = getattr(req, "ack_addr", None)
-            if addr is None:
-                return
-            if profile_ack_queue is None:
-                profile_ack_queue = IpcQueue(
-                    addr,
-                    is_server=False,
-                    name="worker_profile_ack_queue",
-                    serve_engine_wire_enabled=(serve_engine_wire_mode != "off"),
-                    serve_engine_wire_strict=(
-                        serve_engine_wire_mode == "strict"))
-            request_id = getattr(req, "request_id", None)
-            if serve_engine_wire_mode != "off":
-                from .zmq_wire.worker_bridge import send_profile_ack_frame
-                if send_profile_ack_frame(
-                        profile_ack_queue,
-                        kind,
-                        err,
-                        request_id=request_id,
-                        strict=(serve_engine_wire_mode == "strict")):
-                    return
-            profile_ack_queue.put((kind, err, request_id))
-
         if postproc_worker_config.enabled:
             # IPC queues for sending inputs to the postprocess parallel
             # processes, each one is a PAIR zmq socket

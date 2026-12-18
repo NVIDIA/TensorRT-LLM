@@ -72,6 +72,9 @@ class _FakeTransferWorker:
     def sweep_stale_req_infos(self) -> None:
         self.sweep_count += 1
 
+    def drain_rank_info_replies(self) -> None:
+        pass
+
 
 class _FakeSession:
     def __init__(

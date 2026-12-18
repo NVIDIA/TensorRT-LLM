@@ -357,11 +357,11 @@ def test_tp_still_waits_for_all_shards() -> None:
         req = _request(42)
         manager.request_finished(req, [5])
         worker.get_finished.return_value = ([42], [])
-        gather.return_value = [([42], []), ([], [])]
+        gather.return_value = [([42], [], False), ([], [], False)]
         assert manager.get_finished() == []
         assert manager.has_pending_transfers(42)
         worker.get_finished.return_value = ([], [])
-        gather.return_value = [([42], []), ([42], [])]
+        gather.return_value = [([42], [], False), ([42], [], False)]
         assert manager.get_finished() == [req]
 
 
