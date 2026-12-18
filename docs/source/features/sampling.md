@@ -187,8 +187,9 @@ modes.
     with `enable_penalty: true` in the speculative decoding config, because they need
     an occurrence workspace that is allocated up front. While the flag is off, a
     request that sets any of the three is rejected at admission rather than decoded
-    without them. Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-    suffix automaton are not supported and such requests are rejected even when the flag is on. Only the
+    without them. Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed
+    acceptance for thinking and suffix automaton are not supported. Such requests are
+    rejected even when the flag is on. Only the
     target distribution is penalized; the draft model proposes from its unpenalized
     distribution, which leaves the sampled result unchanged but can lower the
     acceptance rate as the penalty grows. The exception: on a disaggregated generation
@@ -207,12 +208,15 @@ modes.
     the occurrence penalties; while it is off, a request that sets either is rejected at
     admission. A request may bias at most 1024 tokens and carry at most 256 bad words of
     at most 16 tokens each; a request beyond these limits is rejected at admission.
-    Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-    SA are not supported, and such requests are rejected even when the flag is on. Both
+    Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed acceptance for
+    thinking and SA are not supported. Such requests are rejected even when the flag is on. Both
     exact-match verification and rejection sampling verify against the edited target
     distribution, so the sampled result is the one of non-speculative decoding. The
     draft model proposes from its unedited distribution, which can lower the acceptance
-    rate: a draft token that is a bad word is never accepted.
+    rate: a draft token that is a bad word is never accepted. On a disaggregated generation
+    server with Helix context parallelism, each rank matches a multi-token bad word against
+    its own slice of the prompt. The ranks can then disagree on a word that starts in the
+    prompt.
 
 * If `no_repeat_ngram_size = n` is specified, any token that would recreate an `n`-gram already
   present in the sequence (prompt included) is excluded from sampling. `None` or `0` disables
