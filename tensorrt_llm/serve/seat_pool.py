@@ -22,11 +22,11 @@ they joined this queue. With ``max_wait_s``, a request that has waited that long
 arrival goes ahead of every request that has not, earliest arrival first (``(arrival, seq)``,
 the order of the generation server's ``AgingPriorityWaitingQueue``).
 
-With ``order="shortest_previous_turn"`` the request priority is not used. Each request of a
+With order shortest_previous_turn, the request priority is not used. Each request of a
 conversation (its routing id) is sized by the seconds the conversation's previous request held a
-seat, from its placement to its finish, and the waiters that are not aged go shortest first, ties
-in arrival order. A request without such a size (the first of its conversation, or one without a
-conversation) keeps its arrival position: no request that arrived after it goes ahead of it.
+seat, from placement to finish. Waiters that are not aged go shortest first, ties in arrival
+order. A request without a size, the first of its conversation or one without a conversation,
+keeps its arrival position: no request that arrived after it goes ahead of it.
 
 A request that comes from a finished context phase carries ``orig_elapsed_s``, its time since it
 reached the orchestrator: its wait counts from that arrival. With ``kv_transfer_timeout_s`` (the
@@ -59,12 +59,12 @@ STATS_LOG_PERIOD_S = 30.0
 KV_DEADLINE_MARGIN = 0.05
 # A heap is rebuilt from its live waiters once its removed entries outnumber them by this much.
 _COMPACT_SLACK = 64
-# Queue orders: by request priority, or by the length of the conversation's previous request.
+# Queue orders: by request priority, or by the seat time of the conversation's previous request.
 ORDER_PRIORITY = "priority"
 ORDER_SHORTEST_PREVIOUS_TURN = "shortest_previous_turn"
 QUEUE_ORDERS = (ORDER_PRIORITY, ORDER_SHORTEST_PREVIOUS_TURN)
-# Conversations whose previous request length ``shortest_previous_turn`` remembers (least recent
-# dropped first).
+# The most conversations shortest_previous_turn keeps a seat time for; the least recently updated
+# one is dropped first.
 MAX_SIZED_CONVERSATIONS = 100000
 
 
@@ -101,8 +101,8 @@ class Waiter:
     entered: float = 0.0
     # False once it left the queue; its heap entries are then skipped.
     queued: bool = True
-    # Its conversation (routing id), and with ``shortest_previous_turn`` the seconds that
-    # conversation's previous request held a seat (None: unknown, it keeps its arrival position).
+    # With shortest_previous_turn: its conversation (routing id) and the seconds that
+    # conversation's previous request held a seat, or None if unknown.
     conversation_id: Optional[str] = None
     size_s: Optional[float] = None
 
@@ -110,8 +110,8 @@ class Waiter:
 class _Bucket:
     """The waiters that exclude one server: by (-priority, seq) and by (arrival, seq).
 
-    With ``by_size`` the waiters with a size are ordered by ((size, arrival), seq) in
-    ``by_priority`` and those without one by (arrival, seq) in ``unsized``.
+    With by_size, waiters with a size are ordered by ((size, arrival), seq) in by_priority and
+    those without one by (arrival, seq) in unsized.
     """
 
     __slots__ = ("by_priority", "by_arrival", "unsized", "by_size", "live")
@@ -171,7 +171,7 @@ class _Bucket:
         return self._top(self.by_priority)
 
     def shortest(self) -> Tuple[Optional[Waiter], Optional[Waiter]]:
-        """With ``by_size``: its shortest sized waiter and its earliest unsized one."""
+        """With by_size: its shortest sized waiter and its earliest unsized one."""
         return self._top(self.by_priority), self._top(self.unsized)
 
 
@@ -394,7 +394,7 @@ class SeatPool:
     def _pick_shortest(
         self, free_servers: Sequence[str], now: float
     ) -> Optional[Tuple[Waiter, List[str]]]:
-        """:meth:`pick` for ``shortest_previous_turn``.
+        """:meth:`pick` for shortest_previous_turn.
 
         Aged waiters go first, earliest arrival first. Otherwise the shortest sized waiter goes,
         unless an unsized waiter arrived no later than it: the earliest such one goes then.

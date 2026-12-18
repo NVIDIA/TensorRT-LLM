@@ -737,9 +737,9 @@ def _serve_schema() -> dict:
 def _router_schema(router_type: dict) -> dict:
     """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
-    Mirrors extract_disagg_cfg() (``max_queue_wait_s`` and ``queue_order`` need ``max_requests_per_server``),
-    create_router() (pooling needs the ``load_balancing`` type, matched case-insensitively),
-    PooledLoadBalancingRouter (no ``use_tokens``) and SeatPool (seats an integer >= 1, wait > 0, one of its
+    Mirrors extract_disagg_cfg() (max_queue_wait_s and queue_order need max_requests_per_server),
+    create_router() (pooling needs the load_balancing type, matched case-insensitively),
+    PooledLoadBalancingRouter (no use_tokens) and SeatPool (seats an integer >= 1, wait > 0, one of its
     queue orders). A null value is unset, as at runtime.
     """
     from tensorrt_llm.serve.seat_pool import QUEUE_ORDERS

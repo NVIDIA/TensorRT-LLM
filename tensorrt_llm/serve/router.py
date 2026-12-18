@@ -1011,10 +1011,9 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     round-robin among ties); otherwise it waits in one queue (:class:`SeatPool`), and
     each finished request gives its seat to the first waiter in order: the highest
     request priority first, ties in arrival order, and with ``max_queue_wait_s`` the
-    requests that waited that long first. With ``queue_order="shortest_previous_turn"``
-    the waiters that are not aged go by the seconds their conversation's previous request
-    held a seat, shortest first, and a request without one keeps its arrival position
-    (see :mod:`seat_pool`). In disaggregated serving the coordinator owns the queue; its
+    requests that waited that long first. With queue_order shortest_previous_turn, the
+    waiters that are not aged go by their conversation's previous seat time instead (see
+    :mod:`seat_pool`). In disaggregated serving the coordinator owns the queue; its
     ``select`` waits for the seat outside the reservation lock.
 
     A request whose context phase has finished (``disaggregated_params.orig_elapsed_s``
@@ -1170,7 +1169,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         return getattr(params, "orig_elapsed_s", None)
 
     def _conversation_id(self, request: OpenAIRequest) -> Optional[str]:
-        """The request's routing id, read only with ``shortest_previous_turn``."""
+        """The request's routing id with shortest_previous_turn, else None."""
         if (not self._by_previous_turn
                 or getattr(request, "conversation_params", None) is None):
             return None
@@ -1179,7 +1178,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     def routing_key(self, request: OpenAIRequest) -> dict:
         """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``.
 
-        With ``shortest_previous_turn`` also the request's ``conversation_id``.
+        With shortest_previous_turn, also the request's conversation_id.
         """
         key = super().routing_key(request)
         key["priority"] = priority_or_default(self._request_priority(request))

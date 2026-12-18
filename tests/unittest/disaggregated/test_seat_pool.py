@@ -221,7 +221,7 @@ def test_pool_skips_excluded_server():
 
 
 def _seat_turn(pool: SeatPool, clock: _Clock, rid: int, conv: str, seconds: float) -> None:
-    """Run one request of ``conv`` that holds its seat ``seconds``."""
+    """Run one request of conversation conv that holds its seat for the given seconds."""
     pool.add(rid, None, None, None, conversation_id=conv)
     waiter, _ = pool.pick(["s"])
     assert waiter.rid == rid
@@ -236,14 +236,14 @@ def test_pool_shortest_previous_turn_order():
     pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
     for rid, (conv, seconds) in enumerate([("a", 9.0), ("b", 1.0), ("c", 4.0)]):
         _seat_turn(pool, clock, 100 + rid, conv, seconds)
-    pool.add(1, 0.9, None, None, conversation_id="a")  # priority is not used
+    pool.add(1, 0.9, None, None, conversation_id="a")  # Priority is not used.
     clock.now += 1
-    pool.add(2, None, None, None, conversation_id="new")  # no size: arrival position
+    pool.add(2, None, None, None, conversation_id="new")  # No size: arrival position.
     clock.now += 1
     pool.add(3, None, None, None, conversation_id="c")
     pool.add(4, None, None, None, conversation_id="b")
     clock.now += 1
-    pool.add(5, None, None, None)  # no conversation: arrival position
+    pool.add(5, None, None, None)  # No conversation: arrival position.
     order = []
     while len(pool):
         waiter, _ = pool.pick(["s"])
@@ -262,12 +262,12 @@ def test_pool_shortest_previous_turn_ages_and_sizes_on_success_only():
     waiter, _ = pool.pick(["s"])
     pool.record_grant(waiter)
     clock.now += 50.0
-    pool.release(102, success=False)  # a failed request keeps the previous size
+    pool.release(102, success=False)  # A failed request keeps the previous size.
     pool.add(1, None, None, None, conversation_id="long")
     clock.now += 10.0
     pool.add(2, None, None, None, conversation_id="short")
     assert pool.pick(["s"])[0].rid == 2
-    clock.now += 20.0  # request 1 has waited 30 s
+    clock.now += 20.0  # Request 1 has waited 30 s.
     waiter, _ = pool.pick(["s"])
     pool.record_grant(waiter)
     assert waiter.rid == 1 and pool.aged == 1
