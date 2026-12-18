@@ -298,6 +298,71 @@ def test_sampling_override_no_cli_falls_back_to_yaml():
     assert out.stop == ["</s>"]
 
 
+# gen_kwargs of lm-eval's LongBench tasks (longbench_v1).
+LONGBENCH_GEN_KWARGS = {
+    "max_gen_toks": 32,
+    "temperature": 1,
+    "do_sample": False,
+    "until": [],
+}
+
+
+@pytest.mark.parametrize(
+    "sampling_params",
+    [None, SamplingParams(max_tokens=1024)],
+    ids=["no_caller_params", "caller_params"],
+)
+def test_do_sample_false_decodes_greedily(sampling_params):
+    """do_sample=False means greedy decoding whatever the temperature.
+
+    lm-eval's HF and vLLM backends decode the LongBench tasks greedily.
+    """
+    wrapper = _make_lm_eval_wrapper(sampling_params=sampling_params, sampling_override=False)
+    out = wrapper._get_sampling_params(dict(LONGBENCH_GEN_KWARGS))
+    assert out.temperature == 0.0
+    assert out._greedy_decoding
+    assert out.max_tokens == 32
+
+
+def test_do_sample_true_keeps_task_temperature():
+    wrapper = _make_lm_eval_wrapper(sampling_params=None, sampling_override=False)
+    gen_kwargs = {"temperature": 0.6, "do_sample": True, "max_gen_toks": 64}
+    out = wrapper._get_sampling_params(gen_kwargs)
+    assert out.temperature == 0.6
+    assert not out._greedy_decoding
+
+
+def test_do_sample_false_keeps_cli_sampling_override():
+    """With sampling_override, the CLI's sampling recipe still wins."""
+    sp = SamplingParams(max_tokens=1024, temperature=1.0, top_p=0.95)
+    wrapper = _make_lm_eval_wrapper(sampling_params=sp, sampling_override=True)
+    out = wrapper._get_sampling_params(dict(LONGBENCH_GEN_KWARGS))
+    assert out.temperature == 1.0
+    assert out.top_p == 0.95
+
+
+def test_get_sampling_params_leaves_request_gen_kwargs_intact():
+    """lm-eval passes one gen_kwargs dict for every repeat of a request.
+
+    Every repeat must get the task's settings, and the dict lm-eval logs
+    with the samples must keep them.
+    """
+    wrapper = _make_lm_eval_wrapper(sampling_params=None, sampling_override=False)
+    gen_kwargs = {
+        "until": ["</s>"],
+        "do_sample": False,
+        "temperature": 0.0,
+        "max_gen_toks": 32768,
+    }
+    expected = dict(gen_kwargs)
+    for _ in range(2):
+        out = wrapper._get_sampling_params(gen_kwargs)
+        assert out.max_tokens == 32768
+        assert out.stop == ["</s>"]
+        assert out.temperature == 0.0
+    assert gen_kwargs == expected
+
+
 # ===========================================================================
 # reasoning_parser: scored on the response, not its reasoning
 # ===========================================================================
@@ -1691,6 +1756,7 @@ def test_e2e_windowed_matches_final_score(monkeypatch):
 
 from tensorrt_llm.evaluate.post_processing import (  # noqa: E402
     extract_kimi_k3_mmmu_answer,
+    extract_mmmu_answer,
     strip_thinking,
     strip_thinking_and_extract_mmmu_answer,
 )
@@ -1826,6 +1892,38 @@ def test_k3_channel_extracting_to_nothing_falls_back_to_cascade():
     """
     out = _k3_output("Elimination shows the answer is (B).", "** **")
     assert extract_kimi_k3_mmmu_answer(out) == "B"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("The answer is clearly (B).", "The answer is clearly (B)."),
+        ("The answer is approximately 12.5 cm.", "The answer is approximately 12.5 cm."),
+        ("Answer: about 3 kg", "Answer: about 3 kg"),
+        ("The answer is (C) 50.4 kip.", "C"),
+        ("the answer is b", "B"),
+    ],
+)
+def test_mmmu_answer_phrase_ignores_letters_inside_words(text, expected):
+    """``answer is`` followed by a word must not yield that word's first letter.
+
+    Text without a standalone letter is passed through for lm-eval's parser.
+    """
+    assert extract_mmmu_answer(text) == expected
+
+
+@pytest.mark.parametrize(
+    "last_line, expected",
+    [
+        ("The sample was collected in the USA.", "The sample was collected in the USA."),
+        ("So the final choice is (D).", "D"),
+        ("Therefore\n\nE", "E"),
+    ],
+)
+def test_mmmu_trailing_option_ignores_last_letter_of_word(last_line, expected):
+    """A long response ending in a word such as ``USA.`` is not option A."""
+    text = "Step-by-step reasoning about the figure. " * 4 + "\n" + last_line
+    assert extract_mmmu_answer(text) == expected
 
 
 # ===========================================================================

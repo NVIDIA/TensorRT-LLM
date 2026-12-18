@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import functools
 import json
 from typing import Any, Dict, List, Optional
 
@@ -12,11 +11,14 @@ import jsonschema
 import xgrammar
 from xgrammar import structural_tag as st
 
-from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.extensions.kimi_k3 import KimiK3ServingExtension
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
 from tensorrt_llm.serve.parsers.tool.base_tool_parser import BaseToolParser
-from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import KimiK3ToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import (
+    KimiK3ToolParser,
+    _json_schema_compiles,
+    _without_negative_lower_bounds,
+)
 from tensorrt_llm.serve.serving_extensions import RequiredToolChoiceMode, register_serving_extension
 
 
@@ -229,62 +231,6 @@ def _standalone_schema(schema: Dict[str, Any], root: Dict[str, Any]) -> Dict[str
     if needs_parameters:
         document["$defs"] = {**document.get("$defs", {}), _PARAMETERS_DEF: parameters}
     return document
-
-
-# JSON-schema keywords whose values are subschemas: a map of them, one, or a list.
-_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
-_SUBSCHEMA_ONE = (
-    "items",
-    "additionalProperties",
-    "additionalItems",
-    "contains",
-    "not",
-    "if",
-    "then",
-    "else",
-    "propertyNames",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-)
-_SUBSCHEMA_LISTS = ("items", "prefixItems", "anyOf", "oneOf", "allOf")
-
-
-def _without_negative_lower_bounds(schema: Any) -> Any:
-    """``schema`` without a negative ``minimum`` / ``exclusiveMinimum`` in it or its subschemas.
-
-    xgrammar's range regex for a negative lower bound admits a bare "-" and rejects in-range negative numbers;
-    without the bound the grammar still enforces the type. Only schema positions are rewritten: the values of other
-    keywords (``enum``, ``const``, ``default``, ``examples``, ...) are kept as they are.
-    """
-    if not isinstance(schema, dict):
-        return schema
-    out = {}
-    for key, value in schema.items():
-        if (
-            key in ("minimum", "exclusiveMinimum")
-            and isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and value < 0
-        ):
-            continue
-        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
-            value = {name: _without_negative_lower_bounds(sub) for name, sub in value.items()}
-        elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
-            value = [_without_negative_lower_bounds(sub) for sub in value]
-        elif key in _SUBSCHEMA_ONE and isinstance(value, dict):
-            value = _without_negative_lower_bounds(value)
-        out[key] = value
-    return out
-
-
-@functools.lru_cache(maxsize=1024)
-def _json_schema_compiles(document: str) -> bool:
-    try:
-        xgrammar.Grammar.from_json_schema(document)
-    except (RuntimeError, ValueError, TypeError) as e:
-        logger.warning(f"kimi_k3 required-tool grammar: keeping a parameter unconstrained, {e}")
-        return False
-    return True
 
 
 def _raw_string_content(schema: Dict[str, Any]) -> Any:

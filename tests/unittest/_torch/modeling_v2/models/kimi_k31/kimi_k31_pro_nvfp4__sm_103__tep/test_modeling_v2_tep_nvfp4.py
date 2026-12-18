@@ -652,7 +652,8 @@ def test_tep8_dspark_projection_tiles() -> None:
 
 @pytest.mark.cpu_only
 def test_tep8_target_logprob_dependencies(monkeypatch) -> None:
-    """Score after acceptance and join after scoring. Order failures after the complete step."""
+    """Check the rows after the target, score after acceptance and join after scoring. Order failures after the
+    complete step."""
     from contextlib import nullcontext
 
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__tep.ops.spec import (
@@ -661,7 +662,7 @@ def test_tep8_target_logprob_dependencies(monkeypatch) -> None:
 
     events = []
     caller = object()
-    scorer = object()
+    scorer = SimpleNamespace(wait_stream=lambda stream: events.append(("wait_stream", stream)))
 
     def event():
         return SimpleNamespace(
@@ -683,6 +684,9 @@ def test_tep8_target_logprob_dependencies(monkeypatch) -> None:
         sharded_target_logits=True,
     )
     step = dict(attn_metadata=attn, spec_metadata=spec, logits=None)
+    monkeypatch.setattr(
+        dspark._spec_interface, "_nonfinite_row_flags", lambda *args: events.append("check")
+    )
     monkeypatch.setattr(dspark, "do_multi_stream", lambda: True)
     monkeypatch.setattr(dspark, "is_in_breakable_cuda_graph", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: caller)
@@ -700,18 +704,19 @@ def test_tep8_target_logprob_dependencies(monkeypatch) -> None:
 
     monkeypatch.setattr(worker, "_verify_and_draft", verify)
     worker.run_with_logprobs(**step)
+    fork = [("wait_stream", caller), "check"]
     join = [("wait", scorer), "score", ("record", scorer), ("wait", caller)]
-    assert events == [("record", caller), "draft", *join]
+    assert events == [*fork, ("record", caller), "draft", *join]
 
     events.clear()
     worker._k31_pending_finish = object()
     worker.run_with_logprobs(**step)
-    assert events == ["draft", ("record", caller), *join]
+    assert events == [*fork, "draft", ("record", caller), *join]
 
     events.clear()
     spec.can_hold_logprob_request = False
     worker.run_with_logprobs(**step)
-    assert events == ["draft", "score"]
+    assert events == ["check", "draft", "score"]
 
     def fail(**kwargs):
         verify(**kwargs)
@@ -724,6 +729,7 @@ def test_tep8_target_logprob_dependencies(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="draft failure"):
         worker.run_with_logprobs(**step)
     assert events == [
+        *fork,
         ("record", caller),
         "draft",
         ("record", caller),

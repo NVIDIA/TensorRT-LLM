@@ -79,9 +79,17 @@ _TARGET_CLASSES = {
 _MLA_LAYERS = (*range(3, 91, 4), 91, 92)
 
 
+@pytest.fixture
+def _rubin_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate the deployment in routing without enabling Rubin kernel imports on the CPU host."""
+    monkeypatch.setattr(routing, "_rubin_helpers_available", lambda: True)
+
+
 def _text_config():
     return SimpleNamespace(
         model_type="kimi_k3",
+        routed_expert_hidden_size=3584,
+        moe_intermediate_size=3072,
         mla_use_output_gate=True,
         attn_res_block_size=12,
         linear_attn_config={"full_attn_layers": [i + 1 for i in _MLA_LAYERS]},
@@ -170,6 +178,7 @@ def _route_name(model_config, llm_args) -> str:
     return routing._check_sm107(model_config, llm_args)
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 @pytest.mark.parametrize("stem", sorted(_RECIPE_TARGETS))
 @pytest.mark.parametrize("role", ["ctx", "gen"])
 def test_each_recipe_role_routes_to_its_target(stem, role):
@@ -179,6 +188,7 @@ def test_each_recipe_role_routes_to_its_target(stem, role):
     assert _route_name(_model_config(_mapping(worker)), args) == expected
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 def test_context_servers_of_a_dwdp12_recipe_route_to_tp1():
     """A recipe with 12 context servers (DWDP12): the layout of each is still one rank."""
     worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
@@ -206,6 +216,59 @@ _FC12 = SimpleNamespace(
     dwdp_config=None,
     kv_cache_config=SimpleNamespace(dtype="nvfp4"),
 )
+
+
+@pytest.mark.usefixtures("_rubin_helpers")
+@pytest.mark.parametrize(
+    "tp, hidden, intermediate, reason",
+    [
+        (2, 3584, 3056, "16 .* MoE TP"),
+        (2, 3584, 3200, "padded intermediate=1600"),
+        (1, 3456, 3072, "hidden_size=3456"),
+        (2, 3584, 448, None),
+        (1, 3584, 3056, None),
+    ],
+)
+def test_helix8_cutedsl_expert_widths(
+    tp: int, hidden: int, intermediate: int, reason: str | None
+) -> None:
+    config = _model_config(_helix8(tp, 8 // tp))
+    text = config.pretrained_config.text_config
+    text.routed_expert_hidden_size = hidden
+    text.moe_intermediate_size = intermediate
+    if reason:
+        with pytest.raises(NoTarget, match=reason):
+            _route_name(config, _FC12)
+    else:
+        recipe = _HELIX8_TP2EP4_RECIPE if tp == 2 else _HELIX8_EP8_RECIPE
+        assert _route_name(config, _FC12) == _RECIPE_TARGETS[recipe][1]
+
+
+@pytest.mark.parametrize("role", ["ctx", "gen"])
+def test_cutedsl_declines_missing_rubin_helpers(role: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same recipe uses grouped GEMM on TP1 and fused FC12 on Helix8."""
+    from tensorrt_llm._torch import cute_dsl_utils
+
+    worker = _worker(_HELIX8_TP2EP4_RECIPE, role)
+    config, args = _model_config(_mapping(worker)), _llm_args(worker)
+    expected = _RECIPE_TARGETS[_HELIX8_TP2EP4_RECIPE][0 if role == "ctx" else 1]
+
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", False)
+    with pytest.raises(NoTarget, match="Rubin CuTe DSL helpers"):
+        _route_name(config, args)
+
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+    assert _route_name(config, args) == expected
+
+
+@pytest.mark.usefixtures("_rubin_helpers")
+def test_tp1_declines_partial_rubin_activation_scale_rows() -> None:
+    worker = _worker(_HELIX8_TP2EP4_RECIPE, "ctx")
+    config = _model_config(_mapping(worker))
+    config.pretrained_config.text_config.routed_expert_hidden_size = 3456
+    with pytest.raises(NoTarget, match="256-aligned hidden_size"):
+        _route_name(config, _llm_args(worker))
 
 
 @pytest.mark.parametrize(
@@ -331,6 +394,7 @@ def test_constructor_unsupported_configs_get_no_target(model_fields, llm_fields,
         _route_name(model_config, llm_args)
 
 
+@pytest.mark.usefixtures("_rubin_helpers")
 def test_route_returns_the_target_class_only_on_sm107():
     worker = _worker(_HELIX8_EP8_RECIPE, "gen")
     model_config, llm_args = _model_config(_mapping(worker)), _llm_args(worker)

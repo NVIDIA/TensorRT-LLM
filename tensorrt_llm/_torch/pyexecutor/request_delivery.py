@@ -39,13 +39,15 @@ class ResponseChannel:
     def register(self, request_ids: Iterable[int], result_wait_queue: ActorHandle) -> None:
         """Forward the requests' future responses to a Ray result wait queue.
 
+        Register each request before publishing it to the consumer.
+        The request queue orders this write before the lookup in ``route``.
+
         Args:
             request_ids: The requests whose responses the queue receives.
             result_wait_queue: The Ray actor that ``publish`` hands each response to.
         """
-        with self.response_cv:
-            for request_id in request_ids:
-                self.result_wait_queues[request_id] = result_wait_queue
+        for request_id in request_ids:
+            self.result_wait_queues[request_id] = result_wait_queue
 
     def release(self, request_id: int) -> None:
         """Stop forwarding a finished request's responses.
