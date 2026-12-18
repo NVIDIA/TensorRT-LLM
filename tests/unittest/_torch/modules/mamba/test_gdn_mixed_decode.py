@@ -35,6 +35,57 @@ def _make_layer() -> Qwen3NextGatedDeltaNet:
     return layer
 
 
+@torch.inference_mode()
+def test_zero_draft_without_replay_updates_gdn_base_state() -> None:
+    """A target-only step must update convolution and recurrent state in place."""
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode
+
+    torch.manual_seed(42)
+    layer = _make_layer()
+    layer.layer_idx = 0
+    layer.key_dim = layer.key_dim_per_tp
+    qkv = torch.randn(1, 2048, device="cuda", dtype=torch.bfloat16) * 0.1
+    gates = torch.randn(1, 8, device="cuda", dtype=torch.bfloat16) * 0.1
+    conv = torch.randn(1, 2048, 3, device="cuda", dtype=torch.bfloat16) * 0.1
+    state = torch.randn(1, 8, 128, 128, device="cuda", dtype=torch.float32) * 0.1
+
+    def run(
+        spec_metadata: SimpleNamespace | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cache = SimpleNamespace(
+            conv=conv.clone(),
+            temporal=state.clone(),
+            intermediate_conv_window=conv.new_empty((1, 4, 2048, 3)),
+            intermediate_ssm=state.new_empty((1, 4, 8, 128, 128)),
+        )
+        manager = SimpleNamespace(
+            gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
+            is_speculative=lambda: spec_metadata is not None,
+            intermediate_state_indices=torch.zeros(1, device="cuda", dtype=torch.int32),
+            mamba_layer_cache=lambda _: cache,
+        )
+        attn = SimpleNamespace(
+            num_contexts=0,
+            seq_lens=torch.ones(1, dtype=torch.int32),
+            num_ctx_tokens=0,
+            num_tokens=1,
+            kv_cache_manager=manager,
+        )
+        metadata = GDNMambaMetadata(max_batch_size=1, chunk_size=64)
+        metadata.state_indices.zero_()
+        metadata.replay_state_indices = metadata.state_indices
+        metadata.prepare_steady_gen_step(attn)
+        output = layer.forward_core(qkv.clone(), gates, gates, attn, metadata, spec_metadata)
+        return output, cache.conv, cache.temporal
+
+    expected = run(None)
+    actual = run(SimpleNamespace(runtime_draft_len=0))
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    assert not torch.equal(actual[1], conv)
+    assert not torch.equal(actual[2], state)
+
+
 @pytest.fixture(params=["flashinfer", "triton", "flashinfer_workspace"])
 def prefill_backend(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch

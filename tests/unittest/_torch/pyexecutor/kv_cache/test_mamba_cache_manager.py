@@ -2258,7 +2258,7 @@ def test_promote_mamba_state_fuses_replay_bookkeeping(
         replay_pnat=replay_pnat,
         replay_cache_buf_idx=replay_cache_buf_idx,
         dummy_request_mask=dummy_request_mask,
-        replay_step_width=4,
+        step_width=4,
         replay_history_size=MIN_REPLAY_HISTORY_SIZE,
     )
 
@@ -2306,7 +2306,7 @@ def test_promote_mamba_state_advances_replay_rows_at_replay_slots():
             replay_pnat=replay_pnat,
             replay_cache_buf_idx=replay_cache_buf_idx,
             dummy_request_mask=dummy_request_mask,
-            replay_step_width=4,
+            step_width=4,
             replay_history_size=MIN_REPLAY_HISTORY_SIZE,
             **kwargs,
         )
@@ -2389,7 +2389,7 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     assert kwargs["replay_pnat"] is mgr.prev_num_accepted_tokens
     assert kwargs["replay_cache_buf_idx"] is mgr.cache_buf_idx
     assert kwargs["dummy_request_mask"].tolist() == [False, True]
-    assert kwargs["replay_step_width"] == 4
+    assert kwargs["step_width"] == 4
     assert kwargs["replay_history_size"] == MIN_REPLAY_HISTORY_SIZE
     # The replay slots are the destination state slots.
     assert kwargs.get("replay_indices") is None

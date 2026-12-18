@@ -65,6 +65,7 @@ def _fresh_dynamo_cache():
 class _GdnReplayCacheManager:
     mamba2_verify_mode = Mamba2VerifyMode.REPLAY
     gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY
+    supports_dynamic_draft_len = False
     use_gdn_cached_replay_all_layer_commit = True
 
     @staticmethod
@@ -111,6 +112,7 @@ def test_replay_mode_uses_one_metadata_query(monkeypatch, metadata_cls, enabled,
     class Manager:
         mamba2_verify_mode = Mamba2VerifyMode.REPLAY if enabled else Mamba2VerifyMode.INTERMEDIATE
         gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY if enabled else GDNVerifyMode.INTERMEDIATE
+        supports_dynamic_draft_len = False
         use_gdn_cached_replay_all_layer_commit = False
         get_replay_state_update_metadata = Mock(return_value=replay if enabled else None)
 
@@ -494,6 +496,7 @@ class TestMamba2Metadata:
         class ReplayCacheManager:
             mamba2_verify_mode = Mamba2VerifyMode.REPLAY
             gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY
+            supports_dynamic_draft_len = False
             use_gdn_cached_replay_all_layer_commit = False
 
             def __init__(self):

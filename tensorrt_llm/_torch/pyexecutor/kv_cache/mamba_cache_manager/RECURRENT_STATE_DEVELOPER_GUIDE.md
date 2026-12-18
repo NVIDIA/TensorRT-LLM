@@ -493,7 +493,8 @@ Rules:
   auxiliary phase, so a worker that raises no auxiliary phase sends no event for it.
 - **Steps without drafts.** After sampling, `skip_drafting()` raises only `BASE_STATE`, and only
   for a batch with generation requests whose cache sets `commits_every_generation_step` to true.
-  The default on `BaseResourceManager` is false. KDA MTP replay verifies even single-token steps.
+  The default on `BaseResourceManager` is false. KDA MTP replay and variable-width GDN replay
+  verify and commit even single-token steps. A GDN step without replay updates base state in place.
 - **Only the last pipeline-parallel rank raises the event.** The worker is part of the model's
   epilogue, which the other ranks skip, so their managers keep the state as the verification
   wrote it.

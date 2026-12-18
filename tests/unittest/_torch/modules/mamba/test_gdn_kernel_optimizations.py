@@ -950,7 +950,9 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 4])
-def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch, tokens):
+def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(
+    monkeypatch: pytest.MonkeyPatch, tokens: int
+) -> None:
     """GDN MTP replay reads the checkpoint and Conv state at the state slots, the
     history at the replay slots, and hands the kernel per-request [T, C] raw rows."""
     from tensorrt_llm._torch.modules.fla.cache_manager import ReplayStateUpdateMetadata
@@ -1009,21 +1011,6 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch, tok
     assert output.shape == (num_decodes, tokens, heads, 8)
     assert calls["history_window"] == 16
     assert calls["candidate_x"].stride(0) == capacity * channels
-    with pytest.raises(AssertionError, match="exceeds allocated capacity"):
-        layer._replay_verify(
-            raw_x=raw_x,
-            b="beta",
-            a="decay",
-            conv_states="conv",
-            ssm_states="pool",
-            state_indices=torch.tensor([3, 1, 5], dtype=torch.int32),
-            replay_indices=torch.tensor([4, 2, 0], dtype=torch.int32),
-            num_decodes=num_decodes,
-            draft_token_num=capacity + 1,
-            replay_metadata=ReplayStateUpdateMetadata(history_len, None, capacity, 16),
-            layer_cache=layer_cache,
-            is_dummy=is_dummy,
-        )
 
 
 def test_gdn_mtp_replay_in_mixed_step_takes_the_raw_decode_rows(monkeypatch):
@@ -1668,43 +1655,9 @@ def test_fused_gdn_post_conv_linear_gate():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("backend", ["cached", "ring", "fused", "mtp"])
-def test_gdn_schedule_requires_variable_width_replay(backend):
-    """Decline fixed-width replay backends before a scheduled generation step."""
-    from tensorrt_llm._torch.modules.fla.cache_manager import (
-        GDNCachedReplayState,
-        GDNFlashInferRingReplayState,
-        GDNMtpReplayState,
-    )
-
-    if backend == "mtp":
-        state = GDNMtpReplayState(4)
-    elif backend == "ring":
-        state = GDNFlashInferRingReplayState(4)
-    else:
-        state = GDNCachedReplayState(4)
-    state.fused_verify = backend == "fused"
-    layout = SimpleNamespace(
-        spec_config=SimpleNamespace(draft_len_schedule={1: 3, 2: 1, 3: 0}),
-        mamba_pp_layers=[0],
-        n_groups_per_rank=1,
-    )
-    if backend in ("mtp", "cached", "fused"):
-        state.validate(layout)
-    else:
-        with pytest.raises(
-            ValueError, match="schedules require GDN MTP replay or Triton-format cached replay"
-        ):
-            state.validate(layout)
-    # Fixed-width deployments retain their existing backend choices.
-    layout.spec_config.draft_len_schedule = None
-    state.validate(layout)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("backend", ["intermediate", "mtp", "cached", "ring", "fused"])
+@pytest.mark.parametrize("backend", ["intermediate", "mtp", "cached", "ring"])
 @pytest.mark.parametrize("family", ["qwen35", "qwen4_exp"])
-def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
+def test_gdn_mtp_zero_draft_step_commits_target_state(backend: str, family: str) -> None:
     """Zero drafts still advance GDN replay history and the Conv checkpoint."""
     from tensorrt_llm._torch.modules.fla.cache_manager import (
         GDNCachedReplayState,
@@ -1721,8 +1674,10 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
     class Manager(manager_cls):
         accepted_counts: torch.Tensor | None = None
 
-        def update_mamba_states(self, **kwargs):
-            self.accepted_counts = kwargs["num_accepted_tokens"]
+        def update_mamba_states(
+            self, *, num_accepted_tokens: torch.Tensor, **kwargs: object
+        ) -> None:
+            self.accepted_counts = num_accepted_tokens
 
     manager = object.__new__(Manager)
     if backend == "intermediate":
@@ -1733,9 +1688,8 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
         state = GDNFlashInferRingReplayState(4)
     else:
         state = GDNCachedReplayState(4)
-        state.fused_verify = backend == "fused"
     manager._speculative_state = state
-    replay = backend in ("mtp", "cached", "fused")
+    replay = backend in ("mtp", "cached")
     manager.accepted_counts = None
     worker = SimpleNamespace(
         _execute_guided_decoder_if_present=lambda logits: None,
@@ -1761,7 +1715,9 @@ def test_gdn_mtp_zero_draft_step_commits_target_state(backend, family):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("num_contexts", [0, 1])
-def test_gdn_replay_metadata_uses_decode_width_in_mixed_batches(monkeypatch, num_contexts):
+def test_gdn_replay_metadata_uses_decode_width_in_mixed_batches(
+    monkeypatch: pytest.MonkeyPatch, num_contexts: int
+) -> None:
     from tensorrt_llm._torch.modules.fla import gdn_metadata
     from tensorrt_llm._torch.modules.fla.cache_manager import ReplayStateUpdateMetadata
 
@@ -1791,16 +1747,30 @@ def test_gdn_replay_metadata_uses_decode_width_in_mixed_batches(monkeypatch, num
         num_tokens=7 * num_contexts + 3 * (3 - num_contexts),
     )
     metadata._prepare_replay_work_items(attn)
-    assert metadata.replay_active_width == calls["active_width"] == 3
+    assert metadata.replay_active_width == calls["step_width"] == 3
     assert metadata.replay_num_decodes == 3 - num_contexts
     assert calls["args"][1].tolist() == list(range(num_contexts, 3))
     assert calls["args"][2].tolist() == list(range(4 + num_contexts, 7))
     assert replay.replay_step_width == 8
+    assert metadata.replay_step_width(2) == 3
+    with pytest.raises(RuntimeError, match="does not match runtime draft length"):
+        metadata.replay_step_width(3)
+
+    attn.num_tokens = attn.num_ctx_tokens + 9 * (3 - num_contexts)
+    with pytest.raises(RuntimeError, match="exceeds allocated capacity"):
+        metadata._prepare_replay_work_items(attn)
+
+    manager.supports_dynamic_draft_len = False
+    attn.num_tokens = attn.num_ctx_tokens + 3 * (3 - num_contexts)
+    with pytest.raises(RuntimeError, match="requires a fixed verification width"):
+        metadata._prepare_replay_work_items(attn)
 
 
 @skip_no_cuda
 @pytest.mark.parametrize("schedule,expected", [(None, (7,)), ({2: 6, 4: 3, 6: 1, 8: 0}, (2, 4, 7))])
-def test_gdn_tcgen05_selects_scheduled_widths(schedule, expected):
+def test_gdn_tcgen05_selects_scheduled_widths(
+    schedule: dict[int, int] | None, expected: tuple[int, ...]
+) -> None:
     from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 
     config = Qwen3NextConfig(
@@ -1827,7 +1797,7 @@ def test_gdn_tcgen05_selects_scheduled_widths(schedule, expected):
 
 
 @pytest.mark.cpu_only
-def test_gdn_fused_inproj_uses_active_width_view(monkeypatch):
+def test_gdn_fused_inproj_uses_active_width_view(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.modules.mamba import gdn_mixer
 
     layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
@@ -1844,14 +1814,18 @@ def test_gdn_fused_inproj_uses_active_width_view(monkeypatch):
     calls = {}
     monkeypatch.setattr(gdn_mixer, "low_m_gemm_dispatcher", lambda _: object())
 
-    def project(hidden_states, h_fp8, conv):
+    def project(
+        hidden_states: torch.Tensor, h_fp8: torch.Tensor | None, conv: dict[str, object]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         calls.update(conv)
         return torch.zeros(6, 16), torch.zeros(6, 4)
 
     layer._lowm_in_proj = project
     layer._fused_verify_replay_norm = lambda *args: "verified"
     assert layer._fused_verify_inproj(torch.empty(6, 2), None, plan) == "verified"
-    assert calls["windows"].shape == (5, 2, 8, 3)
-    assert calls["windows"].stride() == windows.stride()
-    assert calls["windows"].data_ptr() == windows.data_ptr()
+    active_windows = calls["windows"]
+    assert isinstance(active_windows, torch.Tensor)
+    assert active_windows.shape == (5, 2, 8, 3)
+    assert active_windows.stride() == windows.stride()
+    assert active_windows.data_ptr() == windows.data_ptr()
     assert calls["tokens"] == 2

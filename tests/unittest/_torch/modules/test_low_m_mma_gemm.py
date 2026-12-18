@@ -314,7 +314,7 @@ def test_shared_expert_race_candidates_launch(inter, m=128):
         (True, 2, False, 3, 8),
     ],
 )
-def test_gdn_conv_epilogue_bitwise(tp16, n, pad, t, capacity):
+def test_gdn_conv_epilogue_bitwise(tp16: bool, n: int, pad: bool, t: int, capacity: int) -> None:
     """The conv epilogue equals the plain launch + Triton causal_conv1d_update bitwise (conv outputs, raw z / ba
     columns, windows, states). A padded request (slot -1) touches no window or state; a perturbed conv weight is
     detected."""

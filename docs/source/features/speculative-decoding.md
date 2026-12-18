@@ -420,6 +420,11 @@ For a cutoff at batch size four with three draft tokens, replace the example's s
 
 Other drafting configurations differ:
 
+* On the built-in GDN models, linear MTP schedules require the V2 KV cache manager for replay.
+  GDN MTP replay, Triton cached replay, and fused verification support scheduled widths.
+  FlashInfer ring replay requires a fixed draft length, including when using an acceptance-rate cutoff.
+  With `TRTLLM_USE_GDN_FLASHINFER_REPLAY=1`, an incompatible request falls back to Triton.
+  The `force` setting reports an error. Modeling V2 targets apply their own routing restrictions.
 * Deprecated NGram honors `max_concurrency`, but its drafter interprets schedule keys as lower bounds instead of the upper bounds described above. Do not use `draft_len_schedule` with NGram.
 * Deprecated user-provided drafting returns the supplied drafter unchanged. Fields on `UserProvidedDecodingConfig` are not forwarded to it; configure a custom `Drafter` directly and account for its schedule semantics.
 * DSpark does not implement these batch-size controls. Do not rely on either field to adjust or disable DSpark drafting.
