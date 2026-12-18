@@ -8,10 +8,15 @@ from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple, Type
+from unittest.mock import Mock, call
 
+import pytest
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
+from _torch.pyexecutor.llm_request_factory import make_llm_request
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig, PreTrainedModel
 from typing_extensions import NotRequired, TypedDict
 from utils.llm_data import llm_models_root
@@ -25,6 +30,7 @@ from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
+from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
     is_nemotron_hybrid,
@@ -34,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import CppMambaHybridCacheManager
 from tensorrt_llm._utils import str_dtype_to_torch
+from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.inputs import (
     create_input_processor,
     create_input_processor_with_hash,
@@ -43,6 +50,89 @@ from tensorrt_llm.inputs import (
 from tensorrt_llm.inputs.multimodal import MultimodalParams, MultimodalRuntimeData
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+
+
+def tiny_text_config() -> dict:
+    """Return a fresh zero-layer decoder config for CPU constructor tests."""
+    return dict(
+        hidden_size=16,
+        vocab_size=32,
+        num_hidden_layers=0,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        max_position_embeddings=32,
+        rms_norm_eps=1e-6,
+    )
+
+
+def tiny_qwen_vision_config(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """Keep the shared Qwen vision tower on CPU without its CUDA rotary table."""
+    from tensorrt_llm._torch.models import modeling_qwen2vl
+
+    monkeypatch.setattr(modeling_qwen2vl, "RotaryEmbedding", torch.nn.Identity)
+    return dict(
+        depth=0,
+        hidden_size=16,
+        num_heads=1,
+        out_hidden_size=16,
+        patch_size=2,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        in_channels=3,
+        fullatt_block_indexes=[],
+        window_size=8,
+    )
+
+
+def check_multimodal_constructor_admission(
+    architecture: str, config: PretrainedConfig, *, deferred_encoder: bool = False
+) -> torch.nn.Module:
+    """Check both tower settings and return the worker that admits only text in a mixed batch."""
+    config.architectures = [architecture]
+    config.dtype = torch.bfloat16
+    model_cls = get_registered_model_class(architecture)
+    assert model_cls is not None
+
+    def build_model(disable_mm_encoder: bool) -> torch.nn.Module:
+        model = model_cls(
+            ModelConfig(pretrained_config=deepcopy(config), disable_mm_encoder=disable_mm_encoder),
+            disable_fuse_rope=True,
+        )
+        if deferred_encoder:
+            model.load_weights({})
+        return model
+
+    model = build_model(True)
+    assert model.mm_encoder is None
+    assert build_model(False).mm_encoder is not None
+    check_media_admission(model)
+    return model
+
+
+def check_media_admission(model: torch.nn.Module) -> None:
+    """Check that a worker without an encoder rejects each media request and admits text."""
+    image, video, text = requests = [
+        make_llm_request(i, RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION, max_tokens=1)
+        for i in range(3)
+    ]
+    image.py_multimodal_data = {"image": {"pixel_values": torch.ones(1)}}
+    video.py_multimodal_data = {"video": {"pixel_values_videos": torch.ones(1)}}
+    errors = Mock()
+    executor = make_partial_executor(
+        model_engine=SimpleNamespace(model=model),
+        _fetch_new_requests=Mock(return_value=requests),
+        _handle_errors=errors,
+        _validate_request_budget=Mock(),
+    )
+    assert executor._fetch_and_activate_new_requests() == [text]
+    assert errors.call_args_list == [
+        call(
+            f"{type(model).__name__} has no local multimodal encoder for {modality}",
+            requests=[request],
+            charge_budget=False,
+        )
+        for request, modality in ((image, "image"), (video, "video"))
+    ]
 
 
 class MultimodalForwardInputs(TypedDict):
@@ -78,7 +168,6 @@ class MultimodalScenario:
             "text",
             "multiple_image",
             "mixture_text_image",
-            "audio",
         ]
         if self.modality not in valid_modalities:
             raise ValueError(
@@ -101,6 +190,11 @@ class MultimodalScenario:
 
 class TestModelingMultimodal(unittest.TestCase, ABC):
     cuda_graph_use_mrope = False
+    # Prompt tokens that the video scenario's KV cache and attention metadata hold.
+    video_token_budget = 16384
+    # The TRT-LLM processor keeps the loader's video frames and their source times.
+    # The HF reference then receives the same frames and metadata without sampling again.
+    hf_video_keeps_loader_frames = False
 
     @abstractmethod
     def get_model_config(self) -> Dict:
@@ -171,14 +265,6 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         elif modality == "text":
             prompts = ["Who invented the internet?"]
             media = []
-        elif modality == "audio":
-            prompts = ["What is the audio content?"]
-            audio_data_root = Path(
-                os.path.join(
-                    llm_models_root(), "multimodals", "Phi-4-multimodal-instruct", "examples"
-                )
-            )
-            media = [str(audio_data_root / "what_is_shown_in_this_image.wav")]
         else:
             raise ValueError(
                 f"Invalid modality: {modality}. "
@@ -280,7 +366,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         batch_size = 16
 
         if scenario.modality == "video":
-            max_seq_len = 16384
+            max_seq_len = self.video_token_budget
         else:
             max_seq_len = 8192
 
@@ -490,6 +576,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
 
         images = []
         videos = None
+        video_kwargs = {}
 
         if modality in ["image", "multiple_image"]:
             images = [input["multi_modal_data"]["image"] for input in inputs]
@@ -500,6 +587,13 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         elif modality == "video":
             images = None
             videos = [input["multi_modal_data"][f"{modality}"][0].frames for input in inputs]
+            if self.hf_video_keeps_loader_frames:
+                video_kwargs = {
+                    "video_metadata": [
+                        input["multi_modal_data"][modality][0].metadata for input in inputs
+                    ],
+                    "do_sample_frames": False,
+                }
         elif modality == "text":
             # For text-only modality, no images or videos needed
             pass
@@ -520,6 +614,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             padding=True,
             return_tensors="pt",
             do_rescale=False,
+            **video_kwargs,
         ).to(self.device)
         # Transformers 5.5.x's `compute_3d_position_ids` raises a ValueError when
         # multimodal grids are passed without `mm_token_type_ids`. The processor
@@ -691,7 +786,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         if scenario.chunked_prefill:
             return 128
         elif scenario.modality == "video":
-            return 16384
+            return self.video_token_budget
         else:
             return 8192
 

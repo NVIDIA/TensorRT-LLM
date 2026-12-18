@@ -11,8 +11,9 @@ for the others:
 * layer (``wrap_peer_write_attention``, at construction): an FA4 adapter and a runtime that
   owns the exchange;
 * group (``UlyssesPeerWrite.prepare``, collective, once the weights are loaded): the Ulysses
-  group is the world group, on one node, with 2, 4 or 8 ranks, SM100 on every rank, peer
-  access, native peer atomics and symmetric memory;
+  group is the world group with 2, 4 or 8 ranks, SM100, SM103 or SM107 on every rank, on one
+  node with peer access and native peer atomics or on nodes of one multi-node NVLink domain,
+  and symmetric memory;
 * call (``_peer_write_decline``): BF16, batch 1, heads divisible by the ranks, a power-of-two
   head dimension, no autograd, no adapter input besides the key-padding mask.
 
@@ -26,12 +27,13 @@ projects Q/K/V locally and hands them to the exchange. The kernel is compiled at
 ``prepare`` has accepted the layer's group (``H3UlyssesPeerWriteExchanges.prepare``): a group
 that ``prepare`` declines compiles nothing.
 
-An FA4 layer of the wrapper with at least two heads a rank also returns the output of all its
-heads but the last to the peers that own its rows by copy engine, while the last head attends
-(``_peer_write_attend_ce_output``); the output store kernel carries what is left.
+On SM100, an FA4 layer of the wrapper with at least two heads a rank also returns the output
+of all its heads but the last to the peers that own its rows by copy engine, while the last
+head attends (``_peer_write_attend_ce_output``); the output store kernel carries what is left.
 ``_select_ce_output`` decides this per layer at construction and
 ``H3FA4Attention.last_head_apart_decline`` per sequence length; a layer or a length that does
-not qualify attends all heads in one call and returns the whole output with the store kernel.
+not qualify, and every call of a group that spans hosts, attends all heads in one call and
+returns the whole output with the store kernel.
 
 Only a pipeline prepares the exchange (``H3PipelineBase.post_load_weights``), so a model built
 without one keeps the all-to-all exchange. There is no CUDA-graph check for the same reason:
@@ -67,6 +69,7 @@ _PEER_WRITE_KWARGS = frozenset({"batch_size", "seq_len", "seq_len_kv", "key_padd
 _KEEPS_ALL_TO_ALL = "keeps the all-to-all exchange"
 _KEEPS_LOCAL_QKV = "projects Q/K/V locally instead of storing them from the QKV GEMM"
 _KEEPS_OUTPUT_STORE = "returns its whole output with the store kernel"
+_CE_OUTPUT_SPANS_HOSTS = "the group spans hosts"
 # Shapes whose output-return answer stays cached. The key holds the sequence length, and a
 # server sees many of them.
 _MAX_CE_OUTPUT_SHAPES = 64
@@ -125,7 +128,7 @@ class H3UlyssesPeerWriteExchanges:
         self._push_layers.setdefault(layer.peer_write, []).append(layer)
         self._warm_push(layer.peer_write)
 
-    def prepare(self) -> None:
+    def prepare(self, cross_host_geometry: tuple[int, int, int] | None = None) -> None:
         """Collectively decide, per group, whether its ranks can use the exchange.
 
         Every rank calls it at the same point of loading and outside compiled code: after the
@@ -134,9 +137,15 @@ class H3UlyssesPeerWriteExchanges:
         Then, on this rank alone, the PUSH kernel is compiled for every accepted group with
         layers that push (``add_push_layer``). A compile error is raised here, as a load error
         of this rank. A declined group compiles nothing.
+
+        Args:
+            cross_host_geometry: Full packed row budget, QKV heads and head dimension for the
+                fixed cross-host reservation. Omit it to let the first exchange reserve.
         """
         for exchange in self.exchanges.values():
             exchange.prepare()
+            if cross_host_geometry is not None:
+                exchange.reserve_cross_host(*cross_host_geometry)
         # Behind the collectives of every group of this runtime: a rank that raises here leaves
         # no peer in one of them.
         for exchange in list(self._push_layers):
@@ -312,13 +321,17 @@ class H3UlyssesPeerWriteAttention(H3UlyssesAttention):
         barriers either way.
         """
         exchange = self.peer_write
-        # One answer per shape: the adapter asks the device for its architecture and SM count.
-        shape = (q.shape, k.shape[1], q.device)
-        if shape not in self._ce_output_declines:
-            if len(self._ce_output_declines) >= _MAX_CE_OUTPUT_SHAPES:
-                self._ce_output_declines.clear()
-            self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
-        reason = self._ce_output_declines[shape]
+        if exchange.spans_hosts:
+            # No run has shown copy-engine copies reaching the peers' mappings on other hosts.
+            reason = _CE_OUTPUT_SPANS_HOSTS
+        else:
+            # One answer per shape: the adapter asks the device for its architecture and SMs.
+            shape = (q.shape, k.shape[1], q.device)
+            if shape not in self._ce_output_declines:
+                if len(self._ce_output_declines) >= _MAX_CE_OUTPUT_SHAPES:
+                    self._ce_output_declines.clear()
+                self._ce_output_declines[shape] = self.inner.last_head_apart_decline(q, k)
+            reason = self._ce_output_declines[shape]
         if reason is not None:
             _log_decline(self.group, _KEEPS_OUTPUT_STORE, reason)
             out = self.inner.forward(q=q, k=k, v=v, **kwargs)
@@ -453,12 +466,15 @@ def _select_ce_output(inner: Any) -> bool:
     """Whether a peer-write layer returns the output of its first heads by copy engine.
 
     FA4 is the adapter that can attend its last head apart, and a rank with one head has no
-    head group to return ahead of it. How the output travels is the sending rank's business:
-    the receive buffers and the barrier are the same either way.
+    head group to return ahead of it. SM100 only: FA4's key split is known there alone, so
+    ``last_head_apart_decline`` declines every call on another GPU. How the output travels is
+    the sending rank's business: the receive buffers and the barrier are the same either way.
 
     Args:
         inner: Local-head H3 attention adapter.
     """
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+        return False
     return type(inner) is H3FA4Attention and inner.num_heads >= 2
 
 

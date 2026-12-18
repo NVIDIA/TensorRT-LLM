@@ -23,6 +23,7 @@ from tensorrt_llm.serve.responses_utils import \
     create_response_non_store as responses_api_create_response_non_store
 
 from .._utils import nvtx_range_debug
+from ..disaggregated_params import DisaggregatedParams as LlmDisaggregatedParams
 from ..executor import (DetokenizedGenerationResultBase, GenerationResult,
                         GenerationResultBase)
 from ..executor.request import PostprocArgs
@@ -38,6 +39,8 @@ from ..llmapi.reasoning_parser import (BaseReasoningParser,
 from ..llmapi.tokenizer import TransformersTokenizer
 # yapf: disable
 from .chat_utils import make_tool_call_id
+from .disagg_auth import (is_context_only_disagg_params,
+                          redact_response_opaque_state)
 from .harmony_adapter import (handle_non_streaming_response,
                               handle_streaming_response)
 from .openai_protocol import (ChatCompletionLogProbs,
@@ -52,17 +55,29 @@ from .openai_protocol import (ChatCompletionLogProbs,
                               CompletionResponse, CompletionResponseChoice,
                               CompletionResponseStreamChoice,
                               CompletionStreamResponse, DeltaFunctionCall,
-                              DeltaMessage, DeltaToolCall, FunctionCall,
-                              PromptTokensDetails, ResponsesRequest,
-                              ResponsesResponse, SpeculativeDecodingStats,
-                              StreamOptions, ToolCall, UsageInfo,
-                              to_disaggregated_params)
+                              DeltaMessage, DeltaToolCall, DisaggregatedParams,
+                              FunctionCall, PromptTokensDetails,
+                              ResponsesRequest, ResponsesResponse,
+                              SpeculativeDecodingStats, StreamOptions, ToolCall,
+                              UsageInfo, to_disaggregated_params)
 from .tool_parser.base_tool_parser import (BaseToolParser,
                                            warn_if_tool_call_unparsed)
 from .tool_parser.core_types import StreamingParseResult, ToolCallItem
 from .tool_parser.tool_parser_factory import ToolParserFactory
 
 # yapf: enable
+
+
+def _response_disaggregated_params(
+    tllm_disagg_params: LlmDisaggregatedParams | None,
+) -> DisaggregatedParams | None:
+    """Convert response handoff params, keeping opaque state only for context_only."""
+    if tllm_disagg_params is None:
+        return None
+    disaggregated_params = to_disaggregated_params(tllm_disagg_params)
+    if not is_context_only_disagg_params(disaggregated_params):
+        disaggregated_params.encoded_opaque_state = None
+    return disaggregated_params
 
 
 def _ctx_usage_from_outputs(outputs: List[Any]) -> Optional[UsageInfo]:
@@ -527,6 +542,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         # A constrained forced call skips the reasoning parser: the prompt ends
         # inside the tool call and guided decoding allows only the arguments
         # value, so none of the output is reasoning.
+        reasoning_delta_text = None
         if not constrained_forced_call:
             delta_text, reasoning_delta_text = apply_reasoning_parser(
                 args, i, delta_text, True, finished=emit_finish)
@@ -822,7 +838,7 @@ def chat_response_post_processor(
                                   content=text,
                                   reasoning_content=reasoning_text,
                                   tool_calls=tool_calls)
-        disaggregated_params = to_disaggregated_params(
+        disaggregated_params = _response_disaggregated_params(
             output.disaggregated_params)
         if (disaggregated_params is not None and args.chat_template_kwargs
                 and args.reasoning_parser
@@ -1154,7 +1170,7 @@ def completion_response_post_processor(
         text = output.text
         if args.echo:
             text = args.prompt + text
-        disaggregated_params = to_disaggregated_params(
+        disaggregated_params = _response_disaggregated_params(
             output.disaggregated_params)
         choice = CompletionResponseChoice(
             text=text if args.detokenize else "",
@@ -1241,7 +1257,7 @@ def chat_harmony_post_processor(
     )
     ctx_usage = _ctx_usage_for_postproc(args, rsp.outputs)
     rewrite_usage_response_from_ctx(response, ctx_usage)
-    return response
+    return redact_response_opaque_state(response, preserve_context_only=True)
 
 
 @nvtx_range_debug("chat_harmony_streaming_post_processor")
@@ -1304,7 +1320,7 @@ class ResponsesAPIPostprocArgs(PostprocArgs):
 def responses_api_post_processor(
         rsp: GenerationResult,
         args: ResponsesAPIPostprocArgs) -> ResponsesResponse:
-    return responses_api_create_response_non_store(
+    response = responses_api_create_response_non_store(
         generation_result=rsp,
         request=args.request,
         sampling_params=args.sampling_params,
@@ -1315,6 +1331,9 @@ def responses_api_post_processor(
         num_prompt_tokens=args.usage_num_prompt_tokens(),
         tokenizer=args.tokenizer,
     )
+    if not is_context_only_disagg_params(args.request.disaggregated_params):
+        response = redact_response_opaque_state(response)
+    return response
 
 
 @nvtx_range_debug("responses_api_streaming_post_processor")

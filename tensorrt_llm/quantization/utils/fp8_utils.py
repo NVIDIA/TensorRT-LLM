@@ -609,13 +609,22 @@ def silu_and_mul_masked_post_quant_fwd(
     # limit is a no-op clamp rather than collapsing all activations to 0.
     has_swiglu_limit = swiglu_limit is not None and swiglu_limit > 0.0
     swiglu_limit_value = float(swiglu_limit) if has_swiglu_limit else 0.0
+    input_g_stride, input_m_stride, input_k_stride = input.stride()
+    output_g_stride, output_m_stride, output_k_stride = output.stride()
+    scale_g_stride, scale_k_stride, scale_m_stride = output_scale.stride()
     _silu_and_mul_post_quant_kernel[grid](
         input,
-        *input.stride(),
+        input_g_stride,
+        input_m_stride,
+        input_k_stride,
         output,
-        *output.stride(),
+        output_g_stride,
+        output_m_stride,
+        output_k_stride,
         output_scale,
-        *output_scale.stride(),
+        scale_g_stride,
+        scale_k_stride,
+        scale_m_stride,
         masked_m,
         k,
         fp8_max,
@@ -775,13 +784,22 @@ def per_token_quant_and_transform(
         BLOCK_NUM_PER_EXPERT,
         b,
     )
+    input_g_stride, input_m_stride, input_k_stride = input.stride()
+    output_g_stride, output_m_stride, output_k_stride = output.stride()
+    scale_g_stride, scale_k_stride, scale_m_stride = output_scale.stride()
     _per_token_quant_and_transform_kernel[grid](
         input,
-        *input.stride(),
+        input_g_stride,
+        input_m_stride,
+        input_k_stride,
         output,
-        *output.stride(),
+        output_g_stride,
+        output_m_stride,
+        output_k_stride,
         output_scale,
-        *output_scale.stride(),
+        scale_g_stride,
+        scale_k_stride,
+        scale_m_stride,
         m,
         k,
         fp8_max,
