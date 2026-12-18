@@ -494,6 +494,9 @@ stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
 dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
 `csa2_stage_dequant_sm103`), work-balanced multi-request paged MQA full
 logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
+native FP4 paged MQA split rows from 256 rows for two and three queries
+(only pairs can publish, when the table spans all candidate blocks) and FP32 scheduling
+tactics for two, three, four and six queries,
 the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
 projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`),
 prefill prefix-key gather (`csa2_prefix_gather_sm103`, 256-bit transfers
@@ -513,6 +516,8 @@ It also disables index RoPE packing, mHC input reuse, O-B scheduling and the SM1
 Fallbacks include CuTe DSL, DeepGEMM, native FMHA with FP8 staging for 17–64 rows, and Triton RMSNorm and InvRoPE MXFP8.
 Some fallback reductions can differ by up to one BF16 ULP.
 Restart workers after changing the setting to refresh graph nodes and workspace reservations.
+The FP4 schedules preserve the FP32 reduction order. Each 32-head row doubles
+the first 24 ReLU values and halves their weights, including on the static path.
 
 The same switch also disables incremental page-table updates across batch sizes,
 packed uploads of changed rows, and the attention-DP unchanged-page check.

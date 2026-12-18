@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MegaMoE adaptive EPLB execution and staged routing."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pynvml
@@ -20,6 +21,97 @@ from tensorrt_llm._torch.moe.kernels.megamoe_scheduler.sami.geometry import Bund
 pytestmark = pytest.mark.cpu_only
 
 IMPL = mm.TrtllmCutedslMegaMoeNvfp4Impl
+
+
+@pytest.mark.parametrize("fail,expected", [(0, [1, 2, 3]), (1, [0]), (2, [1, 2]), (3, [1, 2, 0])])
+def test_megamoe_collective_profile(fail: int, expected: list[int]) -> None:
+    from tensorrt_llm._torch.autotuner import AutoTuner, _CollectiveReplayError
+
+    votes = []
+
+    def gather(stage: int) -> list[int]:
+        votes.append(stage)
+        return [stage, 0 if fail == stage == 2 else stage]
+
+    error = _CollectiveReplayError if fail == 2 else RuntimeError
+    with pytest.raises(error) if fail else nullcontext():
+        with AutoTuner._collective_profile(gather) as checkpoint:
+            if fail == 1:
+                raise MemoryError
+            checkpoint(1)
+            checkpoint(2)
+            if fail == 3:
+                raise MemoryError
+    assert votes == expected
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_megamoe_submission_timeout_stops_profiling(monkeypatch, graph):
+    from tensorrt_llm._torch.autotuner import AutoTuner, TuningConfig, _CollectiveReplayError
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not graph and not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    # Avoid the profiling cache's CUDA queries and share this tuner with the eager runner.
+    tuner = object.__new__(AutoTuner)
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    attempts = []
+
+    def gather(code):
+        if code == (2 if graph else 1):
+            raise TimeoutError("injected submission timeout")
+        return [code]
+
+    def forward(inputs, profile_vote):
+        profile_vote("enqueue")
+
+    runner = SimpleNamespace(forward=forward, get_valid_tactics=lambda *_: [1, 2])
+
+    def profile(tactic, **kwargs):
+        attempts.append(tactic)
+        if graph:
+            with tuner._collective_profile(gather) as checkpoint:
+                checkpoint(1)
+                checkpoint(2)
+        else:
+            op.Sm100MegaMoENvfp4Runner.__call__(runner, [], coordinate=True)
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    monkeypatch.setattr(tuner, "profile_votes", gather)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: pytest.fail("unsafe wait"))
+    with pytest.raises(_CollectiveReplayError) as exc:
+        tuner._profile_runners_impl("test", [runner], [], None, TuningConfig(), deal=False)
+    assert isinstance(exc.value.__cause__, TimeoutError) and attempts == [1]
+
+
+@pytest.mark.parametrize("world", [8, 16])
+def test_megamoe_reserves_both_helper_layouts(monkeypatch: pytest.MonkeyPatch, world: int) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    def probe(
+        *, num_experts_per_rank: int, helper_expert_count: int = 0, **kwargs
+    ) -> op.MegaMoeKernelProperties:
+        assert num_experts_per_rank == 384 // world + 1
+        size = 2048 if bool(helper_expert_count) == (world == 16) else 1024
+        return op.MegaMoeKernelProperties(
+            shared_workspace_bytes=size, supports_direct_inputs=False, masks_invalid_routes=False
+        )
+
+    monkeypatch.setattr(op, "query_megamoe_kernel_properties", probe)
+    layer = _sizing_backend(monkeypatch, home_only=False)
+    layer.expert_size_per_partition = 384 // world
+    layer.compute_slot_count = layer.expert_size_per_partition + 1
+    layer.apply_topk_in_fc1 = True
+    layer.intermediate_size_per_partition = 2304
+    layer.expand_intermediate_size_per_partition = 4608
+    layer.act_clamp = layer.activation_type = None
+    layer._use_in_kernel_fc2_reduce = lambda _: False
+    assert IMPL._kernel_properties(layer, 256, world).shared_workspace_bytes == 2048
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    flash = IMPL._resolve_maxt_buckets(4096, flash_decode=True)
+    assert flash == [64, 96, 128, 192, 256, 512, 1024, 4096]
+    assert IMPL._resolve_maxt_buckets(4096) == [256, 1024, 4096]
 
 
 def test_clock_uses_the_visible_devices_uuid(monkeypatch):
