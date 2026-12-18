@@ -14818,7 +14818,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 Copyright 2023-2024 Google LLC. All rights reserved.
 Copyright 2023 Google LLC.  All rights reserved.
-Copyright 2024 Google LLC.  All rights reserved.
 Copyright 2025 Google LLC.  All rights reserved.
 Copyright 2026 Google LLC.  All rights reserved.
 ```
