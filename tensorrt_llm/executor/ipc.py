@@ -1182,5 +1182,6 @@ class FusedIpcQueue:
             self._send_thread.join()
             self._send_thread = None
 
-        if enable_llm_debug():
+        # The debug hook may already be cleared when __del__ calls close().
+        if enable_llm_debug is not None and enable_llm_debug():
             self.print_fuse_stats()

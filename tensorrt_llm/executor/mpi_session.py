@@ -740,6 +740,13 @@ class MpiPoolSession(MpiSession):
                                         mpi_info=self._mpi_info)
 
     def __del__(self):
+        if getattr(self, "mpi_pool", None) is None:
+            return
+        if sys is None or logger is None:
+            # Module teardown can also clear the logger and worker wait helpers.
+            self.mpi_pool.shutdown(wait=False)
+            self.mpi_pool = None
+            return
         self.shutdown_abort()
 
     def __reduce__(self):

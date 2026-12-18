@@ -35,6 +35,15 @@ from tensorrt_llm.executor.ipc import SERVE_ENGINE_FRAME_MAGIC, RawServeEngineFr
 pytestmark = pytest.mark.cpu_only
 
 
+def test_fused_queue_finalizer_with_cleared_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+    queue = ipc_module.FusedIpcQueue(address=("inproc://finalizer", None), is_server=True)
+    monkeypatch.setattr(ipc_module, "enable_llm_debug", None)
+
+    queue.__del__()
+    assert queue.queue.socket is None
+    assert queue.queue.context is None
+
+
 @pytest.fixture(params=[zmq.PAIR, zmq.ROUTER], ids=["pair", "router"])
 def async_queue_pair(request: pytest.FixtureRequest) -> Iterator[tuple[ZeroMqQueue, ZeroMqQueue]]:
     """Provide real HMAC queues for single-frame and multipart receives.
