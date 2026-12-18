@@ -59,7 +59,8 @@ UPLOAD_PATH = env.uploadPath ? env.uploadPath : "sw-tensorrt-generic/llm-artifac
 
 // Credential with which the read helper reads from artifactory.nvidia.com: the publishing
 // credential, the one the pipelines publish build artifacts and test results with and that
-// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
+// trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc. The Release Check binds the
+// same credential for confidentiality-scan.
 LLM_ARTIFACTS_CREDENTIALS_ID = trtllm_utils.llmArtifactsLocation("aws").credential
 
 // The exit status of jenkins/scripts/read_test_results.sh when a listing failed or a name could
@@ -231,27 +232,6 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
-// Version-controlled Tier 2 application policy. Coverage decisions are evaluated
-// for every eligible PR, but only these authors receive coverage-based narrowing.
-// Keep the policy in the infra-owned Groovy boundary so rollout requires infra review.
-@Field
-def CBTS_COVERAGE_PILOT_USERS = [
-    "crazydemo",
-    "QiJune",
-    "sunnyqgg",
-    "Barry-Delaney",
-    "xxi-nv",
-    "leslie-fang25",
-    "rosong11",
-    "tongyuantongyu",
-    "jieli-matrix",
-    "StanleySun639",
-    "xinhe-nv",
-    "ruodil",
-    "fredricz-20070104",
-    "yufeiwu-nv",
-    "yingguo-trt",
-] as Set
 @Field
 def OSS_COMPLIANCE_FILE_CHANGED = "oss_compliance_file_changed"
 // `/bot run` key that opts a single run into BOLT consume.
@@ -919,15 +899,25 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/tensorrt_llm_internal_cutlass_kernels_static.tar.xz",
                     "*/triton_kernels/*.py"
                 ]
-                sh """#!/bin/bash
-                    set -eo pipefail
-                    cd ${LLM_ROOT}
-                    # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
-                    find . -type f \\
-                        ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
-                        -not -path "./scan.log" \\
-                        -exec confidentiality-scan {} + 2>&1 | tee scan.log
-                """.stripIndent()
+                // confidentiality-scan reads AWS_ARTIFACTORY_USER and AWS_ARTIFACTORY_PASS to
+                // authenticate when it downloads its scanning tools from artifactory.nvidia.com.
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: LLM_ARTIFACTS_CREDENTIALS_ID,
+                        usernameVariable: 'AWS_ARTIFACTORY_USER',
+                        passwordVariable: 'AWS_ARTIFACTORY_PASS'
+                    )
+                ]) {
+                    sh """#!/bin/bash
+                        set -eo pipefail
+                        cd ${LLM_ROOT}
+                        # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
+                        find . -type f \\
+                            ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
+                            -not -path "./scan.log" \\
+                            -exec confidentiality-scan {} + 2>&1 | tee scan.log
+                    """.stripIndent()
+                }
             } catch (InterruptedException e) {
                 throw e
             } catch (Exception e) {
@@ -1372,7 +1362,6 @@ def getAutoTriggerTagList(pipeline, testFilter, globalVars) {
         "tests/integration/defs/triton_server/": ["-Triton-"],
         "triton_backend/": ["-Triton-"],
         "cpp/kernels/fmha_v2/": ["-FMHA-"],
-        "tensorrt_llm/_torch/models/modeling_gpt_oss.py": ["-GptOss-"],
     ]
     for (file in changedFileList) {
         for (String key : specialFileToTagMap.keySet()) {
@@ -1449,7 +1438,6 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             pipeline.echo("CBTS: falling back to command-selected stages because CLI dependencies are unavailable")
             return null
         }
-        def coveragePilotEligible = false
         // Ask Python which file patterns need diffs, fetch them.
         def patternsOut = sh(
             script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
@@ -1489,9 +1477,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             def residualPath = "${LLM_ROOT}/cbts_coverage_residual.json"
             writeFile file: residualPath,
                       text: groovy.json.JsonOutput.toJson(result.coverage_residual_files)
-            def coverageContext = _cbtsCoverageAudit(pipeline, globalVars, residualPath)
-            def coverageDb = coverageContext?.db
-            coveragePilotEligible = coverageContext?.pilotEligible ?: false
+            def coverageDb = _cbtsCoverageAudit(pipeline, globalVars, residualPath)
             if (coverageDb?.meta) {
                 def coverageCmd = mainCmd + " --coverage-db-meta ${coverageDb.meta}"
                 if (coverageDb.path) {
@@ -1511,29 +1497,17 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             pipeline.echo("CBTS: deferring — Python returned scope=null. " +
                           "Reasons: ${result.reasons.join('; ')}")
             _cbtsReportDecision(pipeline, globalVars, "fallback", "", output,
-                                false, false, false, coveragePilotEligible)
+                                false, false, false)
             return null
         }
         def runStatus = (testFilter[(IS_POST_MERGE)] ?: false) ? "post_merge" : "pre_merge"
         def multiGpuRequired = (testFilter[(MULTI_GPU_FILE_CHANGED)] ?: false) as boolean
         def multiGpuLabelGateOpen = multiGpuRequired &&
             _cbtsMultiGpuLabelGateOpen(pipeline, globalVars)
-        def coverageShadow = result.scope == "coverage" && !coveragePilotEligible
-        // Applied decisions pass the uploaded test DB to L0_Test. Shadow
-        // decisions save the same artifact but return null below, so L0_Test
-        // keeps using the baseline test DB.
-        if (result.test_db_dir_override || coverageShadow) {
+        if (result.test_db_dir_override) {
             try {
-                def archiveFiles = []
-                if (result.test_db_dir_override) {
-                    archiveFiles.add(result.test_db_dir_override)
-                }
-                if (coverageShadow) {
-                    writeFile file: "${LLM_ROOT}/cbts_shadow_decision.json", text: output
-                    archiveFiles.add("cbts_shadow_decision.json")
-                }
                 // Tar/upload from the workspace: rtUpload patterns are workspace-relative; /tmp uploads 0 files.
-                sh "tar czf ${LLM_ROOT}/cbts_test_db.tar.gz -C ${LLM_ROOT} ${archiveFiles.join(' ')}"
+                sh "tar czf ${LLM_ROOT}/cbts_test_db.tar.gz -C ${LLM_ROOT} ${result.test_db_dir_override}"
                 trtllm_utils.uploadArtifacts("${LLM_ROOT}/cbts_test_db.tar.gz",
                     trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/cbts/"), "aws")
                 // Set only once the archive is published: the test stages read the archive
@@ -1546,30 +1520,10 @@ def getCbtsResult(pipeline, testFilter, globalVars)
                 pipeline.echo("CBTS Layer 3: artifact upload failed (non-fatal): ${e.message}")
             }
         }
-        if (coverageShadow) {
-            if (result.cbts_test_db_artifact_path) {
-                try {
-                    def reportedDecision = new groovy.json.JsonSlurper().parseText(output)
-                    reportedDecision.shadow_selection_artifact_path = result.cbts_test_db_artifact_path
-                    output = groovy.json.JsonOutput.toJson(reportedDecision)
-                } catch (InterruptedException e) {
-                    throw e
-                } catch (Exception e) {
-                    pipeline.echo("CBTS: shadow artifact path annotation failed (non-fatal): ${e.message}")
-                }
-            }
-            pipeline.echo("CBTS: shadow coverage decision — scope=${result.scope}, " +
-                          "stages=${result.affected_stages.size()}; baseline remains active")
-            _cbtsReportDecision(pipeline, globalVars, runStatus, "", output,
-                                multiGpuRequired, multiGpuLabelGateOpen, false,
-                                coveragePilotEligible)
-            return null
-        }
         pipeline.echo("CBTS: scope=${result.scope}, " +
                       "stages=${result.affected_stages.size()}")
         _cbtsReportDecision(pipeline, globalVars, runStatus, "", output,
-                            multiGpuRequired, multiGpuLabelGateOpen, true,
-                            coveragePilotEligible)
+                            multiGpuRequired, multiGpuLabelGateOpen, true)
         return result
     } catch (InterruptedException e) {
         throw e
@@ -1596,25 +1550,32 @@ def _cbtsMultiGpuLabelGateOpen(pipeline, globalVars)
     }
 }
 
-def _cbtsCoverageDecline(boolean pilotEligible, String reason)
+def _cbtsCoverageDecline(String reason)
 {
     return [
-        db: [
-            compatibility: "unknown",
-            decline_reason: "coverage tier declined: ${reason}",
-        ],
-        pilotEligible: pilotEligible,
+        compatibility: "unknown",
+        decline_reason: "coverage tier declined: ${reason}",
     ]
 }
 
-// Resolve pilot application eligibility, then fetch and audit the touch DB for
-// every Tier-2 residual. Returns {db, pilotEligible}; a compatibility decline
-// remains in db without a path so it is observable in shadow and pilot modes.
+// Return the Tier 2 DB metadata, a decline reason, or null on an unexpected error.
 def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
 {
-    def pilotEligible = false
+    if ((env.CBTS_DISABLE_COVERAGE_SELECTION ?: "").trim().equalsIgnoreCase("true")) {
+        pipeline.echo("CBTS audit: Tier 2 disabled by CBTS_DISABLE_COVERAGE_SELECTION")
+        return _cbtsCoverageDecline("disabled by CBTS_DISABLE_COVERAGE_SELECTION")
+    }
+
     def artifactoryNetrc = ""
     try {
+        // Read the original payload because globalVars supplies main when target_branch is absent.
+        def botTargetBranch = env.gitlabTriggerPhrase ?
+            readJSON(text: env.gitlabTriggerPhrase, returnPojo: true).get('target_branch') : null
+        def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: botTargetBranch)
+        if (targetBranch != "main") {
+            pipeline.echo("CBTS audit: Tier 2 supports PRs that target main only; target branch is ${targetBranch}")
+            return _cbtsCoverageDecline("Tier 2 supports PRs that target main only")
+        }
         // artifact.py resolves, downloads and merges the x86/SBSA DBs; paths come back
         // ${LLM_ROOT}-relative, matching the main.py caller's `cd ${LLM_ROOT}`.
         // The checked-out revision is the PR head; its merge base is what drift is measured against.
@@ -1622,8 +1583,7 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
         def prNumber = _cbtsPrNumber(globalVars)
         if (!(prHead ==~ /[0-9a-fA-F]{40}/) || !(prNumber ==~ /[1-9]\d*/)) {
             pipeline.echo("CBTS audit: PR number/head unavailable; cannot make coverage DB selection repeatable")
-            return _cbtsCoverageDecline(
-                pilotEligible, "PR identity unavailable for coverage DB pin")
+            return _cbtsCoverageDecline("PR identity unavailable for coverage DB pin")
         }
 
         // artifact.py reads the coverage DB pin, build_info.txt, and the coverage archives with
@@ -1646,20 +1606,12 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
         ]
 
         def readyJson = ""
-        def prAuthor = ""
         def pinPlanJson = ""
         withCredentials([usernamePassword(
             credentialsId: 'github-cred-trtllm-ci',
             usernameVariable: 'NOT_USED_YET',
             passwordVariable: 'GITHUB_API_TOKEN'),
         ]) {
-            prAuthor = sh(
-                script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                        "python3 -m cbts.command coverage pilot",
-                returnStdout: true,
-            ).trim()
-            pilotEligible = prAuthor && CBTS_COVERAGE_PILOT_USERS.any { it.equalsIgnoreCase(prAuthor) }
-            pipeline.echo("CBTS coverage pilot: pr_author=${prAuthor ?: 'unknown'}, eligible=${pilotEligible}")
             withEnv(artifactEnv) {
                 pinPlanJson = sh(
                     script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
@@ -1672,12 +1624,12 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
         }
         if (!pinPlanJson) {
             pipeline.echo("CBTS audit: coverage DB pin could not be resolved")
-            return _cbtsCoverageDecline(pilotEligible, "coverage DB pin could not be resolved")
+            return _cbtsCoverageDecline("coverage DB pin could not be resolved")
         }
         def pinPlan = new groovy.json.JsonSlurper().parseText(pinPlanJson)
         if (pinPlan.status != "ready") {
             pipeline.echo("CBTS audit: ${pinPlan.decline_reason ?: 'coverage DB pin declined'}")
-            return [db: pinPlan, pilotEligible: pilotEligible]
+            return pinPlan
         }
 
         if (pinPlan.pin_upload_required) {
@@ -1690,7 +1642,7 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
                 throw e
             } catch (Exception e) {
                 pipeline.echo("CBTS audit: coverage DB pin upload failed (${e.message})")
-                return _cbtsCoverageDecline(pilotEligible, "coverage DB pin upload failed")
+                return _cbtsCoverageDecline("coverage DB pin upload failed")
             }
         } else {
             pipeline.echo("CBTS audit: reusing pinned coverage DB build ${pinPlan.build}")
@@ -1716,22 +1668,22 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
         }
         if (!readyJson) {
             pipeline.echo("CBTS audit: no coverage DB could be prepared — Tier 2 decision unavailable")
-            return _cbtsCoverageDecline(pilotEligible, "coverage DB could not be prepared")
+            return _cbtsCoverageDecline("coverage DB could not be prepared")
         }
         def ready = new groovy.json.JsonSlurper().parseText(readyJson)
         if (!ready.path) {
             pipeline.echo("CBTS audit: Tier-2 residual compatibility check did not pass")
-            return [db: ready, pilotEligible: pilotEligible]
+            return ready
         }
         pipeline.echo("CBTS audit: Tier-2 residual applies cleanly to the selected coverage DB")
         sh("cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
            "python3 -m cbts.command coverage selection audit --db ${ready.path}")
-        return [db: ready, pilotEligible: pilotEligible]
+        return ready
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
         pipeline.echo("CBTS audit: skipped (non-fatal): ${e.message}")
-        return [db: null, pilotEligible: pilotEligible]
+        return null
     } finally {
         if (artifactoryNetrc) {
             sh(label: "Remove Artifactory netrc", script: "rm -f '${artifactoryNetrc}'")
@@ -1758,7 +1710,7 @@ def _cbtsPrNumber(globalVars)
 // and the approval-label gate is open at CBTS decision time.
 def _cbtsReportDecision(pipeline, globalVars, String status, String reason, String decisionJson,
                         boolean multiGpuRequired = false, boolean multiGpuLabelGateOpen = false,
-                        boolean cbtsApplied = false, boolean coveragePilotEligible = false)
+                        boolean cbtsApplied = false)
 {
     try {
         def args = "--status ${status}"
@@ -1770,9 +1722,6 @@ def _cbtsReportDecision(pipeline, globalVars, String status, String reason, Stri
         }
         if (cbtsApplied) {
             args += " --cbts-applied"
-        }
-        if (coveragePilotEligible) {
-            args += " --coverage-pilot-eligible"
         }
         if (decisionJson != null) {
             pipeline.writeFile(file: "${LLM_ROOT}/cbts_decision.json", text: decisionJson)
@@ -2057,6 +2006,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
+        "tests/unittest/_torch/visual_gen/conftest.py",
         "tests/unittest/_torch/visual_gen/multi_gpu/",
         "tests/unittest/disaggregated/",
         "tests/unittest/llmapi/test_llm_multi_gpu.py",
@@ -2899,8 +2849,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 // and post-merge consumers; case-level narrowing happens later
                 // in L0_Test.groovy::launchTestJobs (Layer 2) and renderTestDB
                 // (Layer 3).
-                // Nightly publishes the PackageSanityCheck wheel, while this
-                // build still provides the source tar consumed by test runners.
+                // Build provides the source tarballs and release wheels consumed below.
                 def testStageName = "[Build-x86_64] Remote Run"
                 def buildInfraIncomplete = false
                 stage(testStageName) {

@@ -270,6 +270,24 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn("trtllm_utils.uploadArtifacts(", audit)
         self.assertNotIn("curl --noproxy", audit)
 
+    def test_cbts_coverage_checks_job_switch_and_target_before_preparing_artifacts(self) -> None:
+        audit = _function_body(L0_PARENT, "_cbtsCoverageAudit", "_cbtsPrNumber")
+
+        switch = audit.index("env.CBTS_DISABLE_COVERAGE_SELECTION")
+        disabled = audit.index("return _cbtsCoverageDecline(", switch)
+        self.assertLess(disabled, audit.index("readJSON("))
+        self.assertIn("readJSON(text: env.gitlabTriggerPhrase, returnPojo: true)", audit)
+        self.assertIn(".get('target_branch') : null", audit)
+        self.assertIn("env.gitlabTargetBranch ?: (env.gitlabBranch ?: botTargetBranch)", audit)
+        self.assertNotIn("globalVars[TARGET_BRANCH]", audit)
+        gate = audit.index('if (targetBranch != "main")')
+        decline = audit.index(
+            'return _cbtsCoverageDecline("Tier 2 supports PRs that target main only")', gate
+        )
+        self.assertLess(decline, audit.index("def prHead"))
+        self.assertLess(decline, audit.index("trtllm_utils.writeArtifactoryNetrc("))
+        self.assertLess(decline, audit.index("--resolve-pin"))
+
 
 if __name__ == "__main__":
     unittest.main()

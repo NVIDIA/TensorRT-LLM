@@ -62,9 +62,13 @@ the regression allows:
 - **Workload**: the smallest model, layer count, inputs, and parameter matrix
   that reach the code path; dummy weights (`load_format="dummy"`) when real
   weights are not under test.
-- **Devices**: no GPU when possible (`cpu_only`); multi-GPU or multi-node only
-  when that behavior is under test; the cheapest GPU type that can run it, and
-  one GPU type unless the code path differs by hardware.
+- **Devices**: use `cpu_only` when no GPU is required. Request multi-GPU or
+  multi-node hardware only when the test exercises distributed behavior. For
+  hardware-agnostic single-GPU tests, prefer `l0_a100.yml` > `l0_h100.yml` >
+  `l0_b200.yml` / `l0_b300.yml` (see [GPU selection guidance](README.md#how-to-choose-whether-a-gpu-is-needed-and-which-gpu-type)).
+  Do not place hardware-agnostic tests on limited Blossom pools (`L40S`,
+  `GH200`, `RTX Pro 6000D`, `RTX 5080`, `RTX 5090`, `DGX H200`). Run on one
+  GPU type unless the code path differs by hardware.
 - **Memory and setup**: cap the KV cache (90% of free GPU memory by default) so
   tests can share a GPU; share model loads and servers across cases.
 - **Report**: measured runtime, GPU type, and GPU count in the PR description.

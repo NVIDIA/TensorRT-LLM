@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from fastapi import UploadFile
 from pydantic import AliasChoices, Field, field_validator, model_validator
 
+from tensorrt_llm.media.encoding import X264Preset
 from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
 from tensorrt_llm.visual_gen.params import MediaRole
 
@@ -328,6 +329,23 @@ class VideoGenerationRequest(OpenAIBaseModel):
     max_sequence_length: Optional[int] = Field(default=None, gt=0)
     negative_prompt: Optional[str] = None
 
+    # MP4 encoder settings of this request; unset fields keep the server's
+    # defaults.
+    x264_preset: Optional[X264Preset] = Field(
+        default=None,
+        description=(
+            "libx264 preset of this request's MP4. Defaults to the "
+            "server's TRTLLM_VIDEO_ENCODING_X264_PRESET, else medium."),
+    )
+    x264_crf: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=51,
+        strict=True,
+        description=("libx264 constant rate factor of this request's MP4, 0 to "
+                     "51. Defaults to 23."),
+    )
+
     # Model-specific overflow
     extra_params: Optional[Dict[str, Any]] = Field(
         default=None,
@@ -416,11 +434,12 @@ class VideoJob(OpenAIBaseModel):
         exclude=True,
         description="Server-side saved path (internal; excluded from the wire)."
     )
-    output_paths: Optional[List[str]] = Field(
-        default=None,
+    output_paths: List[str] = Field(
+        default_factory=list,
         exclude=True,
         description=
-        "Server-side paths for n>1 (internal; excluded from the wire).")
+        ("Server-side paths of the files the job wrote (internal; excluded from the wire). "
+         "A delete removes these files and no other."))
     # exclude=True internal timings, never on the wire (status/list
     # model_dump() stays status-only). ``request_started`` carries the
     # steady-clock ``server_arrival_time``; the background task computes
