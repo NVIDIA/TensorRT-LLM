@@ -1139,7 +1139,7 @@ index 9b5dd59..d59a88a 100644
                                  /*M=*/128,
                                  /*N=*/16, cute::UMMA::Major::K, cute::UMMA::Major::K>>;
 diff --git a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp
-index 16928bc..88968f0 100644
+index 16928bc..ec1ccb6 100644
 --- a/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp
 +++ b/inference/msa_v1/attention/decode/q8kv4/csrc/include/sm100/collective/sm100_fmha_softmax_tma_warpspecialized.hpp
 @@ -20,6 +20,17 @@
@@ -1160,7 +1160,42 @@ index 16928bc..88968f0 100644
  template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
    using Storage = SharedStorage<Traits>;
    using Params = Sm100FmhaFwdKernelParams<Traits>;
-@@ -330,8 +341,8 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+@@ -137,10 +148,21 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+     Sm100FmhaNamedBarrier::sync(128, kReductionBarrierId);
+   }
+ 
++  // Column-max reduction slot of a tile. Consecutive tiles alternate between two slots: the
++  // atomicMax into a slot two tiles later is ordered after this tile's read by the intervening
++  // tile's warpgroup barrier, so no barrier is needed after the read.
++  CUTLASS_DEVICE static uint32_t *reduction_slot(Storage &storage, int s_stage) {
++    return reinterpret_cast<uint32_t *>((s_stage & 1) == 0 ? storage.smem_softmax_red0.data
++                                                           : storage.smem_softmax_red1.data);
++  }
++
+   CUTLASS_DEVICE static void init_reduction_smem(Storage &storage, int warp_group_lane) {
+-    uint32_t *smem = reinterpret_cast<uint32_t *>(storage.smem_softmax_red0.data);
++    // Every thread has read the previous item's last column max before either slot is reset.
++    warpgroup_sync();
+     if (warp_group_lane < Traits::kHeadGroup) {
+-      smem[warp_group_lane] = float_to_ordered_uint(-FLT_MAX);
++      uint32_t const neg_max = float_to_ordered_uint(-FLT_MAX);
++      reduction_slot(storage, 0)[warp_group_lane] = neg_max;
++      reduction_slot(storage, 1)[warp_group_lane] = neg_max;
+     }
+     warpgroup_sync();
+   }
+@@ -230,8 +252,8 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+   }
+ 
+   CUTLASS_DEVICE static void reduce_col_max(Storage &storage, ColumnFragment &values,
+-                                            int warp_group_lane) {
+-    uint32_t *smem = reinterpret_cast<uint32_t *>(storage.smem_softmax_red0.data);
++                                            int warp_group_lane, int s_stage) {
++    uint32_t *smem = reduction_slot(storage, s_stage);
+     if constexpr (Traits::kHeadGroup == 8) {
+       int const col_base = (warp_group_lane & 3) * kColumnsPerThread;
+       int const row_idx = (warp_group_lane & 31) / 4;
+@@ -330,8 +352,8 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
        CUTLASS_PRAGMA_UNROLL
        for (int row = 0; row < 4; ++row) {
          float2 const p = ffma2(make_f32x2(qk[row * 2], qk[row * 2 + 1]), scale2, neg_scaled_max01);
@@ -1171,7 +1206,7 @@ index 16928bc..88968f0 100644
        }
        PackedPFragment regs_p;
        CUTLASS_PRAGMA_UNROLL
-@@ -349,36 +360,36 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+@@ -349,36 +371,36 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
        float2 p23 = ffma2(make_f32x2(qk[2], qk[3]), scale2, neg_scaled_max01);
        PackedPFragment regs_p;
  
@@ -1224,17 +1259,18 @@ index 16928bc..88968f0 100644
        regs_p[1] = pack_float4_to_e4m3(qk[4], qk[5], qk[6], qk[7]);
        regs_p[2] = pack_float4_to_e4m3(qk[8], qk[9], qk[10], qk[11]);
        regs_p[3] = pack_float4_to_e4m3(qk[12], qk[13], qk[14], qk[15]);
-@@ -468,7 +479,9 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+@@ -468,7 +490,9 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
        apply_dense_tail_mask(qk, tile, kv_len, warp_group_lane);
      }
      local_col_max(new_max, qk);
+-    reduce_col_max(storage, new_max, warp_group_lane);
 +#if !(MSA_ABL & 16)
-     reduce_col_max(storage, new_max, warp_group_lane);
++    reduce_col_max(storage, new_max, warp_group_lane, s_stage);
 +#endif
  
      ColumnFragment corr;
      make_corr(old_max, new_max, scale_softmax_log2, corr);
-@@ -480,9 +493,11 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
+@@ -480,9 +504,11 @@ template <class Traits> struct Sm100FmhaSoftmaxTmaWarpspecialized {
        for (int i = 0; i < kColumnsPerThread; ++i) {
          scale[i] = corr[i];
        }
