@@ -72,7 +72,7 @@ class PersistentMoeEngine:
     #: Whether the engine's FC2 runs a K tail: an intermediate size that is not a multiple of ``tile_k`` (but of 128)
     #: takes ``ceil(inter / tile_k)`` stages, the last one's K past ``inter`` zero-filled (the subclass loads it so).
     k2_tail_ok: bool = False
-    release: Release = Release.END
+    release: Release | None = Release.END
     # Launched as a programmatic dependent (TRTLLM_ENABLE_PDL); set by launch() before compiling.
     use_pdl: bool = True
 
@@ -313,9 +313,11 @@ def launch(
     device: torch.device,
     spare_sms: int = 0,
     tail_args: tuple = (),
+    *,
+    ctas_per_sm: int = 1,
 ) -> None:
     """Compile ``make_engine()`` once per ``key`` (the engine class and its compile-time configuration) and the PDL
-    setting, and launch it with ``args`` on the current stream, one CTA per SM of ``device`` but ``spare_sms`` and the
+    setting. Launch on the current stream with ``ctas_per_sm`` CTAs per SM, excluding ``spare_sms`` and the
     SMs ``cute_dsl_utils.sm_reserve()`` keeps out of every persistent grid (the grid size is a launch argument; the
     units balance over any grid). ``tail_args`` follow the stream (an engine option's parameters). The first call of a
     key must precede CUDA graph capture."""
@@ -325,7 +327,8 @@ def launch(
     use_pdl = get_env_enable_pdl()
     key = (*key, use_pdl)
     grid_ctas = Int32(
-        torch.cuda.get_device_properties(device).multi_processor_count - spare_sms - sm_reserve()
+        (torch.cuda.get_device_properties(device).multi_processor_count - spare_sms - sm_reserve())
+        * ctas_per_sm
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     fn = _COMPILED.get(key)

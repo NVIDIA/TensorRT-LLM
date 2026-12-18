@@ -901,8 +901,7 @@ def test_gdn_cached_replay_with_separate_replay_slots_matches_coupled(N, history
 
 @pytest.mark.cpu_only
 def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monkeypatch) -> None:
-    """`_GDN_COMMIT_TUNE` only fills unspecified launch parameters and `commit_num_warps` is
-    derived from the final `commit_block_v`."""
+    """Only opted-in callers get tuned defaults. The final block size determines the warp count."""
     from tensorrt_llm._torch.modules.fla import cached_replay
 
     N, num_layers, slots, H, HV, K, V, hist = 32, 2, 32, 8, 32, 128, 128, 8
@@ -922,7 +921,6 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
 
             return _launch
 
-    monkeypatch.setattr(cached_replay, "_GDN_COMMIT_TUNE", True)
     monkeypatch.setattr(cached_replay, "_cached_replay_layered_commit_kernel", _FakeKernel())
     monkeypatch.setattr(
         torch.cuda,
@@ -939,6 +937,7 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
         replay_work_items=work_items,
         n_writes=n_writes,
         history_size=hist,
+        tune_small_batch_commit=True,
         persistent_waves=1,
         commit_block_v=128,
         commit_pipeline_stages=1,
@@ -959,15 +958,16 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
         replay_work_items=work_items,
         n_writes=n_writes,
         history_size=hist,
+        tune_small_batch_commit=True,
     )
     grid, kw = launches[-1]
+    assert kw["USE_L2_STATE_CACHE"] and kw["USE_L2_STREAMING_INPUTS"]
     assert kw["BV"] == 64
     assert kw["PIPE_STAGES"] == 3 and kw["num_stages"] == 3
     assert kw["num_warps"] == 2
     assert grid == (528,) and kw["NUM_PERSISTENT"] == 528
 
     # With tuning disabled, unspecified args fall back to untuned defaults (BV=128, stages=1, waves=2).
-    monkeypatch.setattr(cached_replay, "_GDN_COMMIT_TUNE", False)
     cached_replay.commit_gdn_cached_replay_history_layers(
         ssm_states=ssm_states,
         old_u=old_u,
@@ -982,3 +982,4 @@ def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monk
     assert kw["PIPE_STAGES"] == 1 and kw["num_stages"] == 1
     assert kw["num_warps"] == 8
     assert grid == (264,) and kw["NUM_PERSISTENT"] == 264
+    assert not kw["USE_L2_STATE_CACHE"] and not kw["USE_L2_STREAMING_INPUTS"]

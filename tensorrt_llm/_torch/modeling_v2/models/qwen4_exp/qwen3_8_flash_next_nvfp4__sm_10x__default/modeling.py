@@ -206,6 +206,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_o
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     MAX_CERTIFIED_TOKENS as _MOE_MAX_ROWS,
 )
+from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_sort import moe_sort
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.fused_sigmoid_mul_inplace import (
@@ -588,7 +589,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_route_front__d
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_route_front__decode import (
     routed_rows as _routed_rows,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_sort import moe_sort
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_unpermute_inplace import (
     moe_unpermute_inplace,
 )

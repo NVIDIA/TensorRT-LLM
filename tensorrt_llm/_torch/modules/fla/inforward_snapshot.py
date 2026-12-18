@@ -30,11 +30,9 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import _host_slots_to_device
-from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
 _CHUNK_U64 = 512  # 4096 bytes per CTA
-_RING_DEPTH = 8
 
 
 @triton.jit
@@ -109,7 +107,8 @@ class InforwardSnapshots:
     itself to the methods that read its recurrent-state pools and caches.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, fused_restore: bool = False) -> None:
+        self._fused_restore = fused_restore
         # Staging rows per batch; 0 when the path does not apply.
         self.rows = 0
         # The longest tail, and the fewest chunk tokens before P (the
@@ -125,10 +124,6 @@ class InforwardSnapshots:
         # Cached fused multi-buffer restore plan (replaces 76+ index_copy_ launches with 1).
         self._fused_plan_key: tuple | None = None
         self._fused_plan: tuple | None = None
-        self._pin_ring_slots: list[torch.Tensor] = []
-        self._pin_ring_rows: list[torch.Tensor] = []
-        self._pin_ring_events: list[torch.cuda.Event] = []
-        self._ring_idx: int = 0
 
     @staticmethod
     def max_tail_of(manager: MambaHybridCacheManagerV2) -> int:
@@ -303,16 +298,37 @@ class InforwardSnapshots:
         buffers += list(zip(manager.all_conv_states, self._stage_conv.unbind(0)))
         buffers += extra_buffers
         device = self._stage_ssm.device
-        plan_key = tuple(
-            (p.data_ptr(), s.data_ptr(), p.stride(0), s.stride(0), s.numel(), tuple(s.shape[1:]))
-            for p, s in buffers
-        )
-        if self._fused_plan_key != plan_key:
-            self._build_fused_plan(buffers, device, plan_key)
-        dst_ptrs, src_ptrs, dst_s, src_s, row_lens, w_buf, w_off, fallback_idx = self._fused_plan
         n = len(slots)
         with torch.cuda.stream(manager._stream):
-            slot_index, row_index = self._upload_indices(slots, rows, device, manager._stream)
+            slot_index = _host_slots_to_device(slots, device)
+            if not self._fused_restore:
+                leading = rows == list(range(n))
+                row_index = None if leading else _host_slots_to_device(rows, device)
+                for pool, stage in buffers:
+                    src = stage[:n] if row_index is None else stage.index_select(0, row_index)
+                    pool.index_copy_(0, slot_index, src)
+                return
+
+            plan_key = tuple(
+                (
+                    p.data_ptr(),
+                    s.data_ptr(),
+                    p.stride(),
+                    s.stride(),
+                    p.dtype,
+                    s.dtype,
+                    p.shape,
+                    s.shape,
+                )
+                for p, s in buffers
+            )
+            if self._fused_plan_key != plan_key:
+                self._build_fused_plan(buffers, device, plan_key)
+            assert self._fused_plan is not None
+            dst_ptrs, src_ptrs, dst_s, src_s, row_lens, w_buf, w_off, fallback_idx = (
+                self._fused_plan
+            )
+            row_index = _host_slots_to_device(rows, device)
             if w_buf.numel() > 0:
                 for t in (dst_ptrs, src_ptrs, dst_s, src_s, row_lens, w_buf, w_off):
                     t.record_stream(manager._stream)
@@ -390,37 +406,6 @@ class InforwardSnapshots:
             fallback_idx,
         )
         self._fused_plan_key = plan_key
-        cap = max(self.rows, 8)
-        if not self._pin_ring_slots or self._pin_ring_slots[0].shape[0] < cap:
-            self._pin_ring_slots = [
-                torch.empty(cap, dtype=torch.int64, pin_memory=prefer_pinned())
-                for _ in range(_RING_DEPTH)
-            ]
-            self._pin_ring_rows = [
-                torch.empty(cap, dtype=torch.int64, pin_memory=prefer_pinned())
-                for _ in range(_RING_DEPTH)
-            ]
-            self._pin_ring_events = [torch.cuda.Event() for _ in range(_RING_DEPTH)]
-
-    def _upload_indices(
-        self, slots: list[int], rows: list[int], device: torch.device, stream: torch.cuda.Stream
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        n = len(slots)
-        if n > self._pin_ring_slots[0].shape[0]:
-            return _host_slots_to_device(slots, device), _host_slots_to_device(rows, device)
-        ri = self._ring_idx
-        self._ring_idx = (ri + 1) % _RING_DEPTH
-        ev = self._pin_ring_events[ri]
-        ev.synchronize()
-        ps = self._pin_ring_slots[ri][:n]
-        pr = self._pin_ring_rows[ri][:n]
-        for i in range(n):
-            ps[i] = slots[i]
-            pr[i] = rows[i]
-        s_dev = ps.to(device, non_blocking=True)
-        r_dev = pr.to(device, non_blocking=True)
-        ev.record(stream)
-        return s_dev, r_dev
 
     def shutdown(self) -> None:
         self.rows = 0
@@ -429,9 +414,6 @@ class InforwardSnapshots:
         self._stage_conv = None
         self._fused_plan_key = None
         self._fused_plan = None
-        self._pin_ring_slots = []
-        self._pin_ring_rows = []
-        self._pin_ring_events = []
 
 
 class InforwardSnapshotHost:

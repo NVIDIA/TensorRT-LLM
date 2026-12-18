@@ -121,7 +121,7 @@ from .py_executor import PyExecutor, PyExecutorResources
 from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
                                KVCacheManager, PeftCacheManager,
                                ResourceManager, ResourceManagerType)
-from .runtime_hooks import RuntimeHooks, runtime_hooks_of
+from .runtime_hooks import runtime_hooks_of
 from .sampler import TorchSampler
 from .sampler.penalties import PenaltyStore
 from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
@@ -4869,11 +4869,9 @@ class KvCacheCreator:
         """
         config = self._llm_args.kv_cache_compression_config
         model = getattr(self._model_engine, "model", None)
-        hooks = getattr(model, "runtime_hooks",
-                        None) if model is not None else None
-        model_codec = (hooks.cold_page_codec
-                       if isinstance(hooks, RuntimeHooks) else None)
-        if config is None and model_codec is not None:
+        model_codec = (runtime_hooks_of(model).cold_page_codec
+                       if config is None else None)
+        if model_codec is not None:
             # The model's own codec (RuntimeHooks.cold_page_codec), built once like the
             # configured cold-page provider against the unstripped config so estimation's
             # stripped offload budgets do not suppress a tier-dependent codec factory.
@@ -5689,6 +5687,9 @@ def _create_kv_cache_manager(
     elif (getattr(sparse_attention_config, "algorithm", None) == "csa2"
           or is_mla(config)):
         if getattr(sparse_attention_config, "algorithm", None) == "csa2":
+            from ..attention.backends.sparse import params as sparse_params
+            manager_extra_kwargs["indexer_logits_budget"] = (
+                sparse_params.csa2_indexer_logits_budget(_model_config))
             manager_extra_kwargs["context_swa_layer_limit"] = (
                 _model_config.extra_attrs.get("csa2_context_swa_layer_limit"))
             manager_extra_kwargs["encoder_replay"] = (

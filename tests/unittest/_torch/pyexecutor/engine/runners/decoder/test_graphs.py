@@ -1325,6 +1325,7 @@ def test_mrope_dummy_slot_fill_skips_rows_that_hold_it(monkeypatch) -> None:
     another buffer or a capture fill again. A skip writes nothing (the sentinel stays)."""
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     runner = object.__new__(CUDAGraphRunner)
+    runner.clear = Mock()  # This fixture allocates no graph pool.
     runner._mrope_dummy_rows = None
     buf = torch.zeros(16, dtype=torch.long)
     fill = runner._fill_mrope_dummy_slots
@@ -1336,6 +1337,9 @@ def test_mrope_dummy_slot_fill_skips_rows_that_hold_it(monkeypatch) -> None:
     fill(buf, 4, 7)  # the rows hold the slot: skipped
     fill(buf, 2, 7)  # fewer rows: skipped
     assert int(buf[0]) == -1
+    runner.on_engine_memory_change()
+    fill(buf, 4, 7)
+    assert buf[:4].tolist() == [7] * 4
     fill(buf, 8, 7)  # more rows: filled
     assert buf[:8].tolist() == [7] * 8
     buf[0] = -1

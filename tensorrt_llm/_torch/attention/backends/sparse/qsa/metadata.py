@@ -3,6 +3,7 @@
 """Attention metadata for QSA sparse attention."""
 
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -35,6 +36,63 @@ _QSA_COPY_TRUNC = os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_TRUNC", "1").strip()
     "no",
     "off",
 )
+
+
+class _ChangedRowRing:
+    """Own the row indices until Triton has finished reading them through UVA."""
+
+    _SLOTS = 16
+
+    def __init__(self, capacity: int, device: torch.device) -> None:
+        self.events: list[Optional[torch.cuda.Event]] = [None] * self._SLOTS
+        self.device = device
+        self.slot = 0
+        self.host = torch.empty(
+            (self._SLOTS, capacity),
+            dtype=torch.int32,
+            pin_memory=device.type == "cuda" and prefer_pinned(),
+        )
+        # Confidential Compute may require staging instead of a direct UVA read.
+        self.staging = (
+            torch.empty_like(self.host, device=device)
+            if device.type == "cuda" and not self.host.is_pinned()
+            else None
+        )
+
+    def drain(self) -> None:
+        for i, event in enumerate(self.events):
+            if event is not None:
+                event.synchronize()
+                self.events[i] = None
+
+    def __del__(self) -> None:
+        # The host allocator cannot see a raw Triton load, even on the last step.
+        if sys.is_finalizing():
+            return
+        try:
+            self.drain()
+        except RuntimeError:
+            # CUDA can shut down before the last metadata object is collected.
+            pass
+
+    def prepare(self, rows: list[int]) -> torch.Tensor:
+        event = self.events[self.slot]
+        if event is not None:
+            event.synchronize()
+        host = self.host[self.slot, : len(rows)]
+        host.numpy()[:] = rows
+        if self.staging is None:
+            return host
+        return self.staging[self.slot, : len(rows)].copy_(host)
+
+    def record(self) -> None:
+        if self.device.type == "cuda":
+            event = self.events[self.slot]
+            if event is None:
+                event = torch.cuda.Event()
+                self.events[self.slot] = event
+            event.record(torch.cuda.current_stream(self.device))
+        self.slot = (self.slot + 1) % self._SLOTS
 
 
 # Keep inherited dataclass fields while intercepting one QSA-only constructor arg.
@@ -432,7 +490,9 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             and self._steady_decode_config_supported()
         )
 
-    def prepare_steady_decode_step(self, kv_lens, prompt_lens=None) -> None:
+    def prepare_steady_decode_step(
+        self, kv_lens: list[int], prompt_lens: Optional[list[int]] = None
+    ) -> None:
         """``prepare()`` of a steady decode step (requires ``supports_steady_decode_step``): the parent's
         steady step (KV lengths from the staging kernel, a manager's block offsets copied only when its
         ``batch_block_table_key`` changed; ``prompt_lens`` as the parent takes them), then QSA's device
@@ -462,11 +522,14 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             self._qsa_prev_req_ids = [None, None]
         last = tuple(self._steady_block_table_keys)
         if replay_gap:
-            fused = self._copy_changed_block_offsets(last, kv_lens)
+            fused, precomputed = self._copy_changed_block_offsets(last, kv_lens)
         else:
             self._qsa_prev_req_ids = [None, None]
             fused = (False, False)
-        super().prepare_steady_decode_step(kv_lens, prompt_lens)
+            precomputed = (None, None)
+        super().prepare_steady_decode_step(
+            kv_lens, prompt_lens, precomputed_block_table_keys=precomputed
+        )
         if not self.qsa_has_local_layers:
             return
         new = tuple(self._steady_block_table_keys)
@@ -487,14 +550,16 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         if not replay_gap:
             self._refresh_qsa_token_mapping()
 
-    def _copy_changed_block_offsets(self, last: tuple, kv_lens=None) -> tuple[bool, bool]:
-        """Before the parent's steady step: for each manager whose ``batch_block_table_key`` changed (and is
-        not None), its block-offset copy and QSA unscale in one launch (``triton_qsa_copy_block_offsets``),
-        where its copy is ``KVCacheManagerV2``'s plain one. The key is then recorded, so the parent skips its
-        own copy of that table. Returns, per manager (target, draft), whether its table was taken here."""
+    def _copy_changed_block_offsets(
+        self, last: tuple, kv_lens: Optional[list[int]] = None
+    ) -> tuple[tuple[bool, bool], tuple[object, object]]:
+        """Fuse the block-offset copy and QSA unscale for changed tables that support a plain copy.
+
+        Return the copy flags and the keys for the target and draft managers, in that order.
+        Record each copied key so the parent skips that copy.
+        """
         if getattr(self, "beam_width", 1) != 1:
-            self._precomputed_steady_block_table_keys = None
-            return False, False
+            return (False, False), (None, None)
         managers = (self.kv_cache_manager, self.draft_kv_cache_manager)
         offsets = (self.kv_cache_block_offsets, self.draft_kv_cache_block_offsets)
         tables = (
@@ -512,32 +577,13 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         keys = list(last)
         taken = [False, False]
         precomputed: list = [None, None]
-        has_pre = False
-        plain_cache = getattr(self, "_plain_copy_cache", None)
-        if plain_cache is None:
-            plain_cache = {}
-            self._plain_copy_cache = plain_cache
         for i, (manager, block_offsets, table) in enumerate(zip(managers, offsets, tables)):
             if manager is None or table is None:
                 continue
-            # Check the active CUDA stream outside the cache on every step so a
-            # stream switch cannot bypass stream equality via a cached True.
-            mgr_stream = getattr(getattr(manager, "_stream", None), "cuda_stream", None)
-            if mgr_stream is not None and mgr_stream != torch.cuda.current_stream().cuda_stream:
-                continue
-            cache_k = (
-                id(manager),
-                tuple(block_offsets.shape) if block_offsets is not None else None,
-            )
-            is_plain = plain_cache.get(cache_k)
-            if is_plain is None:
-                is_plain = _plain_block_offsets_copy(manager, block_offsets)
-                plain_cache[cache_k] = is_plain
-            if not is_plain:
+            if not _plain_block_offsets_copy(manager, block_offsets):
                 continue
             key = manager.batch_block_table_key(self.request_ids)
             precomputed[i] = key
-            has_pre = True
             if key is None or key == last[i]:
                 continue
             qsa_table, pool, scale = table
@@ -552,6 +598,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             _lw = None
             _cs = 0
             _chg_t = None
+            ring = None
             _prev_rids = getattr(self, "_qsa_prev_req_ids", None)
             if _prev_rids is None:
                 _prev_rids = [None, None]
@@ -582,52 +629,21 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                     _cs = max(0, _min_bc - 4)
                     _lw = _max_bc + 4
                     if len(_chg) < num_seqs:
-                        _bufs = getattr(self, "_qsa_chg_host_bufs", None)
-                        if _bufs is None or _bufs[0][0].shape[0] < num_seqs:
-                            _cap = max(512, num_seqs)
-                            _bufs = [
-                                [
-                                    torch.empty(
-                                        (_cap,), dtype=torch.int32, pin_memory=prefer_pinned()
-                                    )
-                                    for _ in range(16)
-                                ]
-                                for _ in range(2)
-                            ]
-                            self._qsa_chg_host_bufs = _bufs
-                            self._qsa_chg_host_idx = [0, 0]
-                            self._qsa_chg_dev_bufs = None
-                        _slot = self._qsa_chg_host_idx[i]
-                        self._qsa_chg_host_idx[i] = (_slot + 1) & 15
-                        _b = _bufs[i][_slot]
-                        for _ci, _rv in enumerate(_chg):
-                            _b[_ci] = _rv
-                        _chg_t = _b[: len(_chg)]
-                        # Triton dereferences changed_seqs on the GPU; when pinned
-                        # host memory is unavailable (e.g. Confidential Compute),
-                        # stage the slice onto a CUDA buffer on block_offsets.device.
-                        if block_offsets.is_cuda and not _chg_t.is_pinned():
-                            _dev_bufs = getattr(self, "_qsa_chg_dev_bufs", None)
-                            if (
-                                _dev_bufs is None
-                                or _dev_bufs[0][0].shape[0] < _b.shape[0]
-                                or _dev_bufs[0][0].device != block_offsets.device
-                            ):
-                                _dev_bufs = [
-                                    [
-                                        torch.empty(
-                                            (_b.shape[0],),
-                                            dtype=torch.int32,
-                                            device=block_offsets.device,
-                                        )
-                                        for _ in range(16)
-                                    ]
-                                    for _ in range(2)
-                                ]
-                                self._qsa_chg_dev_bufs = _dev_bufs
-                            _db = _dev_bufs[i][_slot][: len(_chg)]
-                            _db.copy_(_chg_t)
-                            _chg_t = _db
+                        rings = getattr(self, "_qsa_changed_rows", None)
+                        if rings is None:
+                            rings = self._qsa_changed_rows = [None, None]
+                        ring = rings[i]
+                        if (
+                            ring is None
+                            or ring.host.shape[1] < num_seqs
+                            or ring.device != block_offsets.device
+                        ):
+                            if ring is not None:
+                                ring.drain()
+                            ring = rings[i] = _ChangedRowRing(
+                                max(512, num_seqs), block_offsets.device
+                            )
+                        _chg_t = ring.prepare(_chg)
             if (
                 _lw is None
                 and _QSA_COPY_TRUNC
@@ -655,12 +671,13 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 col_start=_cs,
                 changed_seqs=_chg_t,
             )
+            if ring is not None:
+                ring.record()
             _prev_rids[i] = _cur_rids
             keys[i] = key
             taken[i] = True
         self._steady_block_table_keys = tuple(keys)
-        self._precomputed_steady_block_table_keys = tuple(precomputed) if has_pre else None
-        return taken[0], taken[1]
+        return (taken[0], taken[1]), (precomputed[0], precomputed[1])
 
     def on_update_kv_lens(self) -> None:
         """Refresh row limits after speculative decoding advances KV lengths."""
@@ -683,43 +700,10 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         self.on_update_kv_lens()
 
 
-def _plain_block_offsets_copy(manager, block_offsets: Optional[torch.Tensor]) -> bool:
-    """Whether ``manager.copy_batch_block_offsets`` of a beam-1 generation batch into ``block_offsets`` is
-    ``KVCacheManagerV2``'s plain host-table copy (``copy_batch_block_offsets_to_device`` on the current
-    stream), which ``triton_qsa_copy_block_offsets`` reproduces: not overridden, no per-layer page tables,
-    no device expansion, not cross KV, contiguous int32 tables of one width, a width whole native 4-entry
-    packs cover (the native copy's last partial pack is not a plain copy)."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-        CacheTypeCpp,
-        KVCacheManagerV2,
-    )
-
-    if type(manager).copy_batch_block_offsets is not KVCacheManagerV2.copy_batch_block_offsets:
-        return False
-    materializer = getattr(manager, "_page_table_materializer", None)
-    if (
-        getattr(manager, "_use_per_layer_page_tables", True)
-        or materializer is None
-        or materializer.uses_device_expansion
-        or manager.kv_cache_type == CacheTypeCpp.CROSS
-    ):
-        return False
-    host = manager.host_kv_cache_block_offsets
-    return (
-        block_offsets is not None
-        and block_offsets.dtype == torch.int32
-        and host.dtype == torch.int32
-        and block_offsets.dim() == 4
-        and host.dim() == 4
-        and block_offsets.is_contiguous()
-        and host.is_contiguous()
-        and block_offsets.shape[0] == host.shape[0]
-        and block_offsets.shape[2] == 2
-        and host.shape[2] == 2
-        and block_offsets.shape[3] == host.shape[3]
-        and host.shape[3] % 4 == 0
-        and manager._stream.cuda_stream == torch.cuda.current_stream().cuda_stream
-    )
+def _plain_block_offsets_copy(manager: object, block_offsets: Optional[torch.Tensor]) -> bool:
+    """Require an explicit capability from the manager that owns the destination."""
+    can_fuse = getattr(manager, "can_fuse_block_offsets_copy", None)
+    return can_fuse is not None and can_fuse(block_offsets)
 
 
 __all__ = ["QSAAttentionMetadata"]

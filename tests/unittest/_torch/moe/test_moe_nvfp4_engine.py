@@ -185,6 +185,7 @@ def _engine(
     tile_k=256,
     release_after_wait=False,
     spare_sms=0,
+    fc2_chunk=1,
 ):
     from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
 
@@ -217,6 +218,7 @@ def _engine(
         tile_k=tile_k,
         release_after_wait=release_after_wait,
         spare_sms=spare_sms,
+        fc2_chunk=fc2_chunk,
     )
     torch.cuda.synchronize()
     return out, h, hsf, e2p
@@ -277,6 +279,32 @@ def test_engine_hook_tiles_bit_for_bit(m, release_after_wait, state):
         release_after_wait=release_after_wait,
     )
     assert torch.equal(out[e2p[valid].long()].view(torch.int16), ref.view(torch.int16))
+
+
+def test_stock_decode_segment_widths():
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import n_max_for
+
+    assert [n_max_for(m) for m in (16, 17, 224, 225)] == [16, 32, 32, 64]
+
+
+def test_persistent_launch_rejects_cold_capture(monkeypatch):
+    from tensorrt_llm._torch.kernels.blackwell import moe_persistent_engine as pe
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="before CUDA graph capture"):
+        pe.launch(lambda: None, (type(None),), (), torch.device("cuda"), ctas_per_sm=2)
+
+
+def test_fc2_chunk_crosses_segment_boundary(state):
+    """Ticket 32 in chunk [30, 31, 32] needs a different FC1 completion counter."""
+    ex = _experts()
+    xq, xsf, ids, _ = _inputs(64, ex, seed=31)
+    args = (ex, xq, xsf, ids, 8, 16, state)
+    ref, _, _, e2p = _engine(*args)
+    valid = e2p[e2p >= 0].long()
+    assert valid.numel() > 8
+    actual, _, _, _ = _engine(*args, fc2_chunk=3)
+    assert torch.equal(actual[valid].view(torch.int16), ref[valid].view(torch.int16))
 
 
 @pytest.mark.parametrize("m", [448, 896])
@@ -1070,6 +1098,63 @@ def test_engine_routes_before_releasing_its_dependents(m, release_after_wait, st
         )
 
 
+@pytest.mark.parametrize("release_after_wait", [False, True])
+@pytest.mark.parametrize("fc2_chunk", [1, 3])
+def test_ownk_routes_before_releasing_its_dependents(
+    monkeypatch, state, release_after_wait, fc2_chunk
+):
+    """A no-wait PDL consumer must see CTA 0's packed outputs across the persistent grid."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    m, tile = 63, 32
+    ex = _experts()
+    xq, xsf, ids, weights = _inputs(m, ex, seed=101)
+    # Only a few experts work, so most CTAs can release their dependents early.
+    ids[:] = torch.arange(TOPK, device="cuda")
+    packed = torch.zeros((m, 24), dtype=torch.int16, device="cuda")
+    packed[:, :TOPK] = ids
+    packed[:, TOPK : 2 * TOPK] = weights.view(torch.int16)
+    views, _ = _tables(ids, tile)
+    e2p = torch.empty_like(ids)
+    wts = torch.empty_like(weights)
+    got = torch.empty((m * TOPK, 2), dtype=torch.int32, device="cuda")
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    reader = cute.compile(_pdl_table_reader(), Int64(0), Int64(0), Int64(0), Int32(0), stream)
+    for poison in (-7, 0x2AAA) * 4:
+        e2p.fill_(poison)
+        wts.view(torch.int16).fill_(poison)
+        got.fill_(poison)
+        torch.cuda.synchronize()
+        _engine_on(
+            ex,
+            xq,
+            xsf,
+            views,
+            tile,
+            state,
+            poison,
+            sync=False,
+            release_after_wait=release_after_wait,
+            fc2_chunk=fc2_chunk,
+            ownk_lg=packed,
+            ownk_e2p=e2p,
+            ownk_wts=wts,
+        )
+        reader(
+            Int64(e2p.data_ptr()),
+            Int64(wts.data_ptr()),
+            Int64(got.data_ptr()),
+            Int32(m * TOPK),
+            stream,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(got[:, 0], views[0][: m * TOPK])
+        assert torch.equal(got[:, 1], weights.view(torch.int16).flatten().int() & 0xFFFF)
+
+
 def _ref_route(logits, top_k):
     """Host routing of BF16 ``logits`` for ``top_k``: ids by reduceTopK key (equal logits to the smaller expert) and
     the weights with the route front's arithmetic (exp of v - v0, warp-butterfly sum, divide, round to BF16)."""
@@ -1142,6 +1227,44 @@ def test_engine_routes_another_top_k(m, top_k, tile, state):
         ex, xq, xsf, r_ids, tile, n_max, state, tile_k=tile_k_for(n_max, H, INTER)
     )
     assert torch.equal(out[rows].view(torch.int16), ref[rows].view(torch.int16))
+
+
+def test_route_front_supports_pdl_scheduling_flags():
+    from tensorrt_llm._torch.kernels.blackwell.moe_route_front import MoeRouteFrontKernel
+
+    for lean in (False, True):
+        config = dict(
+            num_rows=16,
+            k_extent=H,
+            num_experts=E,
+            top_k=TOPK,
+            num_local=E_LOCAL,
+            tile=8,
+            a_stride=H,
+            use_pdl=True,
+            lean=lean,
+            early=not lean,
+            lean_wait=lean,
+        )
+        assert MoeRouteFrontKernel.supports(**config)
+        kernel = MoeRouteFrontKernel(**config)
+        assert kernel.early == (not lean) and kernel.lean_wait == lean
+        assert not MoeRouteFrontKernel.supports(**{**config, "top_k": 1})
+
+
+def test_engine_prefetch_bounds():
+    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import MoeNvfp4Engine
+
+    tile_k = 256
+    args = (H, INTER, 32, 4, 8, tile_k, -1)
+    tiles = H // tile_k
+    engine = MoeNvfp4Engine(*args, pf_ktiles=tiles, pf_units=0)
+    assert engine.release is None
+    for invalid in (-1, tiles + 1):
+        with pytest.raises(ValueError, match="pf_ktiles"):
+            MoeNvfp4Engine(*args, pf_ktiles=invalid)
+    with pytest.raises(ValueError, match="pf_units"):
+        MoeNvfp4Engine(*args, pf_units=-1)
 
 
 def test_engine_route_bounds():
@@ -1249,7 +1372,7 @@ def test_ring_budget_keeps_the_tuned_stage_counts():
 
 @pytest.mark.parametrize(
     "m,top_k,n_max,flat_outputs",
-    [(16, 10, 16, False), (16, 10, 16, True), (42, 8, 32, False)],
+    [(16, 10, 16, False), (16, 10, 16, True), (42, 8, 32, False), (42, 8, 32, True)],
 )
 def test_ownk_routing_matches_host_tables(m, top_k, n_max, flat_outputs, state):
     """Owned-expert packed routing (``ownk_lg``) writes the exact BF16 weights, int32 segment
@@ -1318,6 +1441,7 @@ def test_ownk_routing_matches_host_tables(m, top_k, n_max, flat_outputs, state):
         n_max=n_max,
         tile_k=512,
         ownk_lg=ownk_lg,
+        ownk_top_k=top_k if flat_outputs else None,
         ownk_local_start=0,
         ownk_e2p=ownk_e2p,
         ownk_wts=ownk_wts,
@@ -1330,7 +1454,7 @@ def test_ownk_routing_matches_host_tables(m, top_k, n_max, flat_outputs, state):
     assert torch.equal(out[rows].view(torch.int16), ref[rows].view(torch.int16))
 
 
-def test_ownk_routing_validates_layout_and_output_contracts():
+def test_ownk_routing_validates_layout_and_output_contracts(monkeypatch):
     """``moe_nvfp4_engine`` rejects padded-row ``ownk_lg`` views, undersized or non-contiguous
     outputs, and device/dtype mismatches before launching the kernel."""
     from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
@@ -1354,12 +1478,23 @@ def test_ownk_routing_validates_layout_and_output_contracts():
     valid_e2p = torch.empty((m, top_k), dtype=torch.int32, device=dev)
     valid_wts = torch.empty((m, top_k), dtype=torch.bfloat16, device=dev)
 
-    def _call(ownk_lg=valid_lg, ownk_e2p=valid_e2p, ownk_wts=valid_wts, xq_in=xq, **extra):
+    def _call(
+        ownk_lg=valid_lg,
+        ownk_e2p=valid_e2p,
+        ownk_wts=valid_wts,
+        xq_in=xq,
+        scratch=h,
+        scales=hsf,
+        result=out,
+        n_max=16,
+        table=dummy,
+        **extra,
+    ):
         moe_nvfp4_engine(
             xq_in,
             xsf,
             dummy,
-            dummy,
+            table,
             dummy,
             dummy,
             w31,
@@ -1369,12 +1504,12 @@ def test_ownk_routing_validates_layout_and_output_contracts():
             sc,
             sc,
             sc,
-            h,
-            hsf,
-            out,
+            scratch,
+            scales,
+            result,
             state,
             tile=16,
-            n_max=16,
+            n_max=n_max,
             tile_k=256,
             ownk_lg=ownk_lg,
             ownk_local_start=0,
@@ -1382,6 +1517,43 @@ def test_ownk_routing_validates_layout_and_output_contracts():
             ownk_wts=ownk_wts,
             **extra,
         )
+
+    with pytest.raises(ValueError, match="shared memory per CTA"):
+        _call(ownk_lg=None, num_stages_override=100)
+
+    # Two stages fit exactly without s_pick. Candidate routing needs its own
+    # 64 x top_k int32 array even when density falls back to one CTA per SM.
+    from tensorrt_llm._torch import cute_dsl_utils
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cute_dsl_utils, "smem_optin_bytes", lambda device: 14336 + 2 * 22528)
+        with pytest.raises(ValueError, match="shared memory per CTA"):
+            _call(
+                ownk_lg=None,
+                candidates=torch.empty((m, 2, top_k), dtype=torch.int32, device=dev),
+                ctas_per_sm=2,
+                num_stages_override=2,
+            )
+
+    # An output's spare capacity cannot tell us where packed weights start.
+    with pytest.raises(ValueError, match="explicit ownk_top_k"):
+        _call(ownk_e2p=valid_e2p.flatten(), ownk_wts=valid_wts.flatten())
+    with pytest.raises(ValueError, match="width"):
+        _call(ownk_top_k=8)
+    with pytest.raises(ValueError, match="SEG_CAP"):
+        _call(ownk_lg=None, n_max=24, table=dummy.expand(1024))
+
+    # Five padded segments of 16 rows for 20 picks over four experts.
+    slots = 5 * 16
+    full_h = h.new_empty((slots, inter // 2))
+    full_sf = hsf.new_empty(slots * inter // 16)
+    full_out = out.new_empty((slots, h_dim))
+    with pytest.raises(ValueError, match="contiguous h "):
+        _call(scratch=full_h[:-1], scales=full_sf, result=full_out)
+    with pytest.raises(ValueError, match="contiguous hsf "):
+        _call(scratch=full_h, scales=full_sf[:-1], result=full_out)
+    with pytest.raises(ValueError, match="contiguous out "):
+        _call(scratch=full_h, scales=full_sf, result=full_out[:-1])
 
     # Padded two-row view [2, 24] with row stride 32 (and single-row padded view [1, 24])
     padded_lg = torch.zeros((m, 32), dtype=torch.int16, device=dev)[:, :24]
@@ -1396,6 +1568,7 @@ def test_ownk_routing_validates_layout_and_output_contracts():
         _call(ownk_e2p=torch.empty((m - 1, top_k), dtype=torch.int32, device=dev))
     with pytest.raises(ValueError, match="ownk_e2p"):
         _call(
+            ownk_top_k=top_k,
             ownk_e2p=torch.empty((m * top_k - 1,), dtype=torch.int32, device=dev),
             ownk_wts=torch.empty((m * top_k,), dtype=torch.bfloat16, device=dev),
         )
@@ -1405,6 +1578,7 @@ def test_ownk_routing_validates_layout_and_output_contracts():
         _call(ownk_wts=torch.empty((m, top_k - 2), dtype=torch.bfloat16, device=dev))
     with pytest.raises(ValueError, match="ownk_wts"):
         _call(
+            ownk_top_k=top_k,
             ownk_e2p=torch.empty((m * top_k,), dtype=torch.int32, device=dev),
             ownk_wts=torch.empty((m * top_k - 1,), dtype=torch.bfloat16, device=dev),
         )
@@ -1418,6 +1592,7 @@ def test_ownk_routing_validates_layout_and_output_contracts():
         _call(ownk_wts=padded_wts)
     with pytest.raises(ValueError, match="stride"):
         _call(
+            ownk_top_k=top_k,
             ownk_e2p=torch.empty((m * top_k * 2,), dtype=torch.int32, device=dev)[::2],
             ownk_wts=torch.empty((m * top_k,), dtype=torch.bfloat16, device=dev),
         )

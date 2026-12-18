@@ -45,6 +45,8 @@ l0_gb300:
   - unittest/_torch/modules/test_engram_history_uploads.py
   - unittest/_torch/modules/test_engram_replay.py
   - unittest/_torch/modules/test_mhc.py::test_fused_hc_lagged_matches_eager_composition
+  - unittest/_torch/modules/test_mhc.py::test_hi768_sinkhorn_capture_isolation
+  - unittest/_torch/modules/test_mhc.py::test_single_pass_boundary_side_stream_sinkhorn_cuda_graph
   # MiniMax-M3 resident/offload parity and native cache lifecycle.
   - unittest/_torch/attention/sparse/msa/test_minimax_m3_offload.py
   # CSA2 kernel, indexer, chunked prefill and prefix-cache parity on Grace Blackwell.

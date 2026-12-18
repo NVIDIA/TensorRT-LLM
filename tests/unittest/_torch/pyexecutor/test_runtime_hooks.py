@@ -1021,7 +1021,11 @@ def test_cold_page_codec_reused_and_respects_config_precedence(monkeypatch):
     assert second is sentinel_model_codec
     assert codec_calls == [est_cfg]
 
-    # Explicit kv_cache_compression_config takes precedence over RuntimeHooks.cold_page_codec.
+    model.runtime_hooks = object()
+    with pytest.raises(TypeError, match="runtime_hooks must be a RuntimeHooks"):
+        creator._create_kv_cache_compression_manager(real_cfg)
+
+    # Explicit configuration bypasses even an invalid model declaration.
     cfg_calls = []
     monkeypatch.setattr(
         _util,

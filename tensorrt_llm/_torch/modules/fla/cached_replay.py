@@ -1,7 +1,6 @@
-import os
-
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+
 from typing import Optional
 
 import torch
@@ -12,15 +11,6 @@ import triton.language.extra.libdevice as tldevice
 from tensorrt_llm._torch.modules.fla.op import exp
 from tensorrt_llm._torch.modules.fla.utils import input_guard
 from tensorrt_llm._utils import get_sm_version
-
-#: On by default (opt-out with =0): tuned commit tile/stages for K=V=128 bf16 GDN replay.
-_GDN_COMMIT_TUNE = os.environ.get("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
-)
-
 
 _SMALL_GRID_HEAD_TILES = 512
 _BV16_MAX_HEAD_TILES = 64
@@ -639,6 +629,7 @@ def commit_gdn_cached_replay_history_layers(
     commit_block_v: Optional[int] = None,
     commit_num_warps: Optional[int] = None,
     commit_pipeline_stages: Optional[int] = None,
+    tune_small_batch_commit: bool = False,
 ) -> None:
     """Advance all local layer checkpoints from cached replay histories.
 
@@ -648,6 +639,9 @@ def commit_gdn_cached_replay_history_layers(
     views (for dtype and shape) and one descriptor row per layer. Work items of
     width ``REPLAY_WORK_ITEM_WIDTH`` address the history by their replay slot;
     narrower rows by their state slot.
+
+    Set ``tune_small_batch_commit`` to use the small-batch BF16 launch configuration.
+    Explicit launch parameters take precedence.
     """
     from tensorrt_llm._torch.modules.mamba.replay_metadata import REPLAY_WORK_REPLAY_SLOT
 
@@ -740,7 +734,7 @@ def commit_gdn_cached_replay_history_layers(
         use_tuned_bf16_mapping and per_layer_head_tiles <= _SMALL_GRID_HEAD_TILES
     )
     use_gdn_commit_tune = (
-        _GDN_COMMIT_TUNE
+        tune_small_batch_commit
         and K == 128
         and V == 128
         and ssm_states.dtype == torch.bfloat16

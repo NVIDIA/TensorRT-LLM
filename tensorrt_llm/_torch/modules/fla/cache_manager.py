@@ -525,6 +525,7 @@ class GDNCachedReplayState(GDNReplayState):
     @override
     def __init__(self, tokens_per_gen_step: int) -> None:
         super().__init__(tokens_per_gen_step)
+        self.tune_small_batch_commit = False
         # Stacked [layer, slot, ...] tensors, or per-layer views of pool
         # buffers that are not evenly spaced across layers.
         self.old_x: torch.Tensor | list[torch.Tensor] | None = None
@@ -730,6 +731,7 @@ class GDNCachedReplayState(GDNReplayState):
             n_writes=mamba_metadata.replay_n_writes,
             history_size=self.replay_history_size,
             history_descriptors=self._history_descriptors,
+            tune_small_batch_commit=self.tune_small_batch_commit,
         )
 
     @override
