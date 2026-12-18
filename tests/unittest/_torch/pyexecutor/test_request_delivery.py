@@ -1,14 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor import request_delivery
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    ExecutorRequestQueue,
+    RequestQueueItem,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
+from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import ScheduledEncoderExecutor
+from tensorrt_llm.bindings.executor import Request
 
 pytestmark = pytest.mark.cpu_only
 
@@ -103,6 +115,81 @@ def test_await_single_raises_on_clean_shutdown_without_marking_delivery():
         _await_single(channel, 3, None, shutdown=True, delivered=delivered)
 
     assert not delivered.is_set()
+
+
+def _request(client_id: int) -> ExecutorRequest:
+    return ExecutorRequest.adapt(Request(input_token_ids=[1], max_tokens=1, client_id=client_id))
+
+
+@pytest.mark.parametrize("executor_type", [ScheduledEncoderExecutor, PyExecutor])
+def test_forwards_rejection_before_enqueue_returns(
+    monkeypatch: pytest.MonkeyPatch,
+    executor_type: type[ScheduledEncoderExecutor] | type[PyExecutor],
+) -> None:
+    executor = object.__new__(executor_type)
+    channel = executor._response_channel = ResponseChannel()
+    requests = ExecutorRequestQueue(Mock(), 1, False, 0)
+    if isinstance(executor, ScheduledEncoderExecutor):
+        executor._request_queue = requests
+    else:
+        executor.executor_request_queue = requests
+    wait_queue = _WaitQueue()
+    put = requests.request_queue.put
+
+    def reject_immediately(item: RequestQueueItem) -> None:
+        put(item)
+        queued = requests.request_queue.get_nowait()
+        if isinstance(executor, ScheduledEncoderExecutor):
+            executor._respond_with_errors([(queued, "rejected")])
+        else:
+            assert queued.request is not None
+            response = LlmResponse(
+                request_id=queued.id, error_msg="rejected", client_id=queued.request.client_id
+            )
+            channel.publish([(queued.id, response)])
+            channel.release(queued.id)
+
+    monkeypatch.setattr(requests.request_queue, "put", reject_immediately)
+    request_id = executor.enqueue_request(_request(70), result_wait_queue=wait_queue)
+
+    (response,) = _await_single(channel, request_id, timeout=0)
+    assert response.error_msg == "rejected"
+    assert wait_queue.received == [(70, response)]
+    assert not channel.result_wait_queues
+
+
+def test_enqueue_does_not_wait_for_response_delivery() -> None:
+    executor = object.__new__(PyExecutor)
+    channel = executor._response_channel = ResponseChannel()
+    requests = executor.executor_request_queue = ExecutorRequestQueue(Mock(), 1, False, 0)
+    wait_queue = _WaitQueue()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with channel.response_cv:
+            future = pool.submit(
+                executor.enqueue_request, _request(70), result_wait_queue=wait_queue
+            )
+            request_id = future.result(timeout=5)
+
+    assert requests.request_queue.get_nowait().id == request_id
+    assert channel.result_wait_queues == {request_id: wait_queue}
+
+
+def test_partial_batch_keeps_only_the_queued_waiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    executor = object.__new__(PyExecutor)
+    channel = executor._response_channel = ResponseChannel()
+    requests = executor.executor_request_queue = ExecutorRequestQueue(Mock(), 2, False, 0)
+    wait_queue = _WaitQueue()
+    pending = requests.request_queue = queue.Queue(maxsize=1)
+    monkeypatch.setattr(pending, "put", partial(pending.put, block=False))
+    with pytest.raises(queue.Full):
+        executor.enqueue_requests([_request(70), _request(80)], result_wait_queue=wait_queue)
+
+    first = pending.get_nowait()
+    assert channel.result_wait_queues == {first.id: wait_queue}
+    response = _response(first.id, client_id=70)
+    channel.publish([(first.id, response)])
+    assert wait_queue.received == [(70, response)]
 
 
 def test_registered_wait_queue_receives_responses_until_released():

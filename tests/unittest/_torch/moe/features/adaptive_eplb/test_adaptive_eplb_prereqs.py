@@ -99,28 +99,34 @@ def test_an_exact_tactic_of_the_slot_geometry_wins_over_the_home_one():
 def _eplb_mode(architecture: str, **balancer):
     """``moe_load_balancer_mode`` of ``architecture`` over 16 EP ranks with the load balancer
     config ``balancer``."""
-    names = ["moe_model_arch_list", "adaptive_only_moe_model_arch_list", "_balances_architecture"]
+    names = [
+        "moe_model_arch_list",
+        "adaptive_only_moe_model_arch_list",
+        "per_layer_dynamic_only_moe_model_arch_list",
+        "_balances_architecture",
+    ]
     namespace = _load(LOAD_BALANCER, [*names, "moe_load_balancer_mode"], {"Optional": object})
     config = SimpleNamespace(
         moe_load_balancer=SimpleNamespace(**balancer),
         pretrained_config=SimpleNamespace(architectures=[architecture]),
     )
-    mapping = SimpleNamespace(moe_ep_size=16, moe_cluster_size=1)
+    mapping = SimpleNamespace(moe_ep_size=16, moe_cluster_size=1, moe_tp_size=1)
     return namespace["moe_load_balancer_mode"](config, mapping)
 
 
 _STATIC = dict(mode="standard", layer_updates_per_iter=0)
 
 
-def test_the_engine_balances_kimi_k31_under_adaptive_eplb_only():
-    """Kimi K3.1 runs adaptive EPLB through the engine's balancer. Under the other modes the engine
-    creates none for it, as before adaptive EPLB: its targets read a static expert placement
-    themselves, and the targets' EPLB mode check sees no ``static`` mode to refuse."""
+def test_the_engine_balances_kimi_k31_under_adaptive_and_per_layer_dynamic_eplb_only():
+    """Kimi K3.1 runs adaptive and per-layer dynamic EPLB through the engine's balancer. Under
+    standard EPLB the engine creates none for it, as before adaptive EPLB: its targets read a
+    static expert placement themselves, and the targets' EPLB mode check sees no ``static`` mode
+    to refuse."""
     k31 = "KimiK31ForConditionalGeneration"
     assert _eplb_mode(k31, mode="adaptive") == "adaptive"
+    assert _eplb_mode(k31, mode="per_layer_dynamic") == "per_layer_dynamic"
     assert _eplb_mode(k31, **_STATIC) is None
     assert _eplb_mode(k31, mode="standard", layer_updates_per_iter=1) is None
-    assert _eplb_mode(k31, mode="per_layer_dynamic") is None
     # Kimi K3, in moe_model_arch_list, is balanced under every mode.
     k3 = "KimiK3ForConditionalGeneration"
     assert _eplb_mode(k3, **_STATIC) == "static"
