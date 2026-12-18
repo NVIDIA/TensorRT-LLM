@@ -231,6 +231,28 @@ def test_unknown_vendor_header_under_fetchcontent_build_dir_retained(
     assert versions == {}
 
 
+def test_unregistered_header_under_in_tree_fetchcontent_build_dir_retained(
+    matcher: PatternMatcher,
+) -> None:
+    base = f"/work/{REPO_ROOT.name}/cpp/build/_deps"
+    paths = [
+        f"{base}/grpc-build/unregistered.h",
+        f"{base}/grpc-build/include/custom_header.h",
+        f"{base}/grpc-build/third_party/leaf_vendor.h",
+        f"{base}/protobuf-build/unregistered.h",
+        f"{base}/cutlass-build/unregistered.h",
+        f"{base}/c-ares-build/unregistered.h",
+    ]
+    mapper = DependencyMapper(METADATA_DIR, use_system_resolver=False)
+    for path in paths:
+        assert matcher.match(path) is None
+        assert mapper.map_file(path) is None
+
+    kept, versions = filter_ignored_deps(paths, METADATA_DIR, use_system_resolver=False)
+    assert kept == paths
+    assert versions == {}
+
+
 def test_filter_ignored_deps_preserves_unevidenced_build_archives() -> None:
     grpc_archive = f"/work/{REPO_ROOT.name}/cpp/build/_deps/grpc-build/libgrpc++_unsecure.a"
     cares_archive = (

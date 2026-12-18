@@ -303,22 +303,25 @@ class PatternMatcher:
             )
 
         match_strategy = "path_alias"
-        if fc_build_dep is not None and is_archive:
-            # Map FetchContent build archives to their dependency, not tensorrt-llm.
-            # Release filtering then checks independent source evidence before skipping.
+        if fc_build_dep is not None:
+            # Prevent ancestor aliases (such as "<repo>/cpp" -> "tensorrt-llm")
+            # from swallowing unregistered files under _deps/<name>-build/.
             parsed = parse_fetchcontent_path(file_path)
             if parsed is not None:
                 prefix_parts = [p for p in file_path[: parsed[3]].split("/") if p]
                 best_pos = len(prefix_parts) - 1
                 best_len = 2
-                match_strategy = "fetchcontent_build_archive"
-                best_match = DependencyMapping(
-                    file_path=file_path,
-                    dependency=fc_build_dep,
-                    version=self._get_version(fc_build_dep, file_path),
-                    confidence="medium",
-                    strategy=match_strategy,
-                )
+                if is_archive:
+                    # Map FetchContent build archives to their dependency, not tensorrt-llm.
+                    # Release filtering then checks independent source evidence before skipping.
+                    match_strategy = "fetchcontent_build_archive"
+                    best_match = DependencyMapping(
+                        file_path=file_path,
+                        dependency=fc_build_dep,
+                        version=self._get_version(fc_build_dep, file_path),
+                        confidence="medium",
+                        strategy=match_strategy,
+                    )
 
         for pattern, dep in self.path_aliases.items():
             pattern_parts = pattern.strip("/").split("/")
