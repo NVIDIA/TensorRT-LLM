@@ -551,10 +551,10 @@ class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl
             # ``ConfigurableMoE.forward`` always fills ``output_dtype``, so this
             # only narrows the type for anything driving ``run_moe`` without it.
             if ctx.output_dtype is None:
-                high_precision = (torch.float16, torch.bfloat16, torch.float32)
                 cutlass_output_dtype = (
                     ctx.x.dtype
-                    if isinstance(ctx.x, torch.Tensor) and ctx.x.dtype in high_precision
+                    if isinstance(ctx.x, torch.Tensor)
+                    and ctx.x.dtype in (torch.float16, torch.bfloat16, torch.float32)
                     else torch.bfloat16
                 )
                 ctx = replace(ctx, output_dtype=cutlass_output_dtype)
