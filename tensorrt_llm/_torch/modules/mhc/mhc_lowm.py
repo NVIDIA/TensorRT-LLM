@@ -966,10 +966,18 @@ def mhc_post_collapse_norm(
 
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
 
-    # SM103 Hardware-Cluster (C=5/3/2, bit-exact with CuTe for H=5120, M<=48, post_update=True,
-    # including skip_bf16 quant mode 2 and lossless BF16 MoE folds without shared live-row bounds).
-    # Larger M, non-post-update, shared live-row folds, and other hidden widths stay on CuTe unless
-    # out_sq_buf or l2_prefetch selects SM103 v256 (within 1 BF16 ULP of CuTe).
+    # SM103 post-update uses hardware clusters at H=5120 and M<=48 or TMA for eligible M=32 folds.
+    # M=128 TMA folds materialize BF16. CuTe provides the optional FP32 sum of squares.
+    mid_tma_fold = (
+        m == 128
+        and norm_eps >= 2.0**-126
+        and quant in (None, "mxfp8")
+        and not skip_bf16
+        and out_sq_buf is None
+        and (fold_mode == "shared_add" or fold_topk == 6)
+    )
+    # Folds outside these shapes stay on CuTe. Calls without a fold can also use SM103 v256
+    # for out_sq_buf or l2_prefetch (within 1 BF16 ULP of CuTe).
     sm103_prefer = (
         (m <= 48 and hidden == 5120 and post_update)
         or (fold_mode is not None and not fold_shared_live_rows)
@@ -999,7 +1007,7 @@ def mhc_post_collapse_norm(
                 and fold_mode in ("bf16", "bf16_two", "shared_add")
                 and post_update
                 and hidden == 5120
-                and m <= 48
+                and (m <= 48 or (mid_tma_fold and _vectors(m, hidden) == 1))
                 and rows_addr % 16 == 0
             )
         )
