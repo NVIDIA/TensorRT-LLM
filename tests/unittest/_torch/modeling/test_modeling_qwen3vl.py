@@ -1665,6 +1665,7 @@ def test_qwen_media_prefix_cache(model, monkeypatch) -> None:
 
     off, on = make(False), make(True)
     assert type(off.processor.tokenizer) is type(outer)
+    assert repr(on.processor.tokenizer) == repr(off.processor.tokenizer)
     assert off.get_prefix_token_cache() is None
     cache = on.processor.tokenizer._cache
     assert cache is not on.get_prefix_token_cache()[0]
@@ -1763,8 +1764,45 @@ def test_qwen_media_prefix_cache_checkpoints(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_fast_backend() -> None:
+    from transformers import BatchEncoding, PreTrainedTokenizerFast
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        def __call__(self, *args, **kwargs) -> BatchEncoding:
+            return super().__call__(*args, return_length=True, **kwargs)
+
+    outer = _qwen_media_tokenizer()
+
+    def make(cls: type, enabled: bool) -> object:
+        tokenizer = cls(tokenizer_object=outer.backend_tokenizer, pad_token=outer.pad_token)
+        base = _make_qwen_media_processor("qwen3", tokenizer)
+        with patch.object(
+            modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=base.processor
+        ):
+            return type(base)(
+                "unused", base.config, outer, enable_tokenization_cache=enabled
+            ).processor.tokenizer
+
+    logger = modeling_qwen2vl.logger
+    with patch.object(logger, "_appeared_keys", set()), patch.object(logger, "log") as log:
+
+        def warnings() -> int:
+            return sum(
+                call.args[0] == logger.WARNING and "media tokenization" in call.args[1]
+                for call in log.call_args_list
+            )
+
+        assert isinstance(make(PreTrainedTokenizerFast, True), modeling_qwen2vl._QwenMediaTokenizer)
+        assert type(make(CustomTokenizer, False)) is CustomTokenizer
+        assert warnings() == 0
+        for _ in range(2):
+            assert type(make(CustomTokenizer, True)) is CustomTokenizer
+        assert warnings() == 1
+
+
+@pytest.mark.cpu_only
 def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
-    from tokenizers import AddedToken
+    from tokenizers import AddedToken, pre_tokenizers
     from tokenizers.processors import TemplateProcessing
 
     overlap = _qwen_media_tokenizer()
@@ -1774,7 +1812,9 @@ def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
         single="<|im_start|> $A",
         special_tokens=[("<|im_start|>", bos.convert_tokens_to_ids("<|im_start|>"))],
     )
-    for tokenizer in (overlap, bos):
+    positional = _qwen_media_tokenizer()
+    positional.backend_tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme="first")
+    for tokenizer in (overlap, bos, positional):
         hf = _make_qwen_media_processor("qwen3", tokenizer).processor
         modeling_qwen2vl._QwenMediaTokenizer.install(hf)
         assert hf.tokenizer is tokenizer

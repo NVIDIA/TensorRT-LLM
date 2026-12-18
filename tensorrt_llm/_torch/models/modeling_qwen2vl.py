@@ -117,23 +117,33 @@ class _QwenMediaTokenizer:
     @classmethod
     def install(cls, processor: AutoProcessor) -> None:
         """Enable exact splits only for the stock Qwen tokenizer contract."""
+        from tokenizers import pre_tokenizers
         from tokenizers.models import BPE
         from tokenizers.normalizers import NFC
         from tokenizers.processors import ByteLevel
-        from transformers import (Qwen2_5_VLProcessor, Qwen2Tokenizer,
-                                  Qwen2VLProcessor, Qwen3VLProcessor)
+        from transformers import (PreTrainedTokenizerFast, Qwen2_5_VLProcessor,
+                                  Qwen2Tokenizer, Qwen2VLProcessor,
+                                  Qwen3VLProcessor)
 
         if type(processor) not in (Qwen2VLProcessor, Qwen2_5_VLProcessor,
                                    Qwen3VLProcessor):
             return
         tokenizer = processor.tokenizer
-        if type(tokenizer) is not Qwen2Tokenizer or not tokenizer.is_fast:
+        # A subclass can override encoding without changing its backend.
+        if (type(tokenizer) not in (Qwen2Tokenizer, PreTrainedTokenizerFast)
+                or not tokenizer.is_fast):
             return
         backend = tokenizer.backend_tokenizer
+        pre = backend.pre_tokenizer
+        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
         post = backend.post_processor
         if (not isinstance(backend.model, BPE)
                 or backend.model.dropout is not None
                 or not isinstance(backend.normalizer, NFC)
+                or len(parts) != 2
+                or not isinstance(parts[0], pre_tokenizers.Split)
+                or not isinstance(parts[1], pre_tokenizers.ByteLevel)
+                or parts[1].add_prefix_space
                 or (post is not None and not isinstance(post, ByteLevel))
                 or tokenizer.num_special_tokens_to_add() != 0
                 or tokenizer.pad_token_id is None or tokenizer.add_prefix_space
@@ -152,6 +162,9 @@ class _QwenMediaTokenizer:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._tokenizer, name)
+
+    def __repr__(self) -> str:
+        return repr(self._tokenizer)
 
     def __len__(self) -> int:
         return len(self._tokenizer)
@@ -553,6 +566,12 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             trust_remote_code=trust_remote_code)
         if enable_tokenization_cache:
             _QwenMediaTokenizer.install(self._processor)
+            if not isinstance(getattr(self._processor, "tokenizer", None),
+                              _QwenMediaTokenizer):
+                logger.warning_once(
+                    f"Cannot cache media tokenization for {model_path}. "
+                    "The processor or tokenizer is incompatible.",
+                    key=("qwen_media_tokenization_cache", model_path))
 
         # temporal patch size for video frames
         self.temporal_patch_size = getattr(self.config.vision_config,
