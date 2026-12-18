@@ -90,6 +90,10 @@ class NixlTransferStatus(TransferStatus):
             sleep_time = min(sleep_time * 2, max_sleep_time)
         return status == TransferState.DONE
 
+    def is_unquiesced(self) -> bool:
+        """This agent has no direct peer copy, so no transfer is unquiesced."""
+        return False
+
 
 class NixlTransferAgent(BaseTransferAgent):
     """NixlTransferAgent using Python nixl library."""

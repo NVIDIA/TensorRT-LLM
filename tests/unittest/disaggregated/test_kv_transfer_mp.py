@@ -183,6 +183,11 @@ def _assert_owned_session_settled(session: TxSession | RxSession) -> None:
     assert session.close()
 
 
+def _direct_submits(stats: dict) -> int:
+    """The writes that direct peer copy submitted, with either copy method."""
+    return stats["sm_kernel_submits"] + stats["copy_engine_submits"]
+
+
 def _wait_until_peers_mapped(transfer_worker: TransferWorker) -> None:
     """Wait until the context agent maps the KV pool of every generation rank that it loaded."""
     agent = transfer_worker._agent
@@ -685,8 +690,10 @@ def worker_fn(
     )
 
     # Request 1 starts the mapping of the generation KV pools; its writes can fall back to NIXL.
+    stats_before: dict = {}
     if expect_direct_copy:
         _wait_until_peers_mapped(transfer_worker)
+        stats_before = transfer_worker._agent.direct_peer_copy_stats()
 
     # Request 2 (with different length)
     unique_rid_2 = broadcast_int(random.getrandbits(63) if rank == 0 else None, src=0)
@@ -695,7 +702,9 @@ def worker_fn(
     )
     if expect_direct_copy:
         stats = transfer_worker._agent.direct_peer_copy_stats()
-        assert stats["sm_kernel_submits"] + stats["copy_engine_submits"] > 0, stats
+        # Every peer is mapped, so each write of request 2 goes direct.
+        assert _direct_submits(stats) > _direct_submits(stats_before), (stats_before, stats)
+        assert stats["fallbacks"] == stats_before["fallbacks"], (stats_before, stats)
 
     if rank == 0:
         print(f"\n[Rank {rank}] All requests verified successfully!")

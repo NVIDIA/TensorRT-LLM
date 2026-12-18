@@ -735,20 +735,24 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             )
         explicit_fields = getattr(cache_transceiver_config, "model_fields_set",
                                   ())
-        ignored_nixl_fields = sorted(field for field in (
-            "nixl_progress_thread_delay_us",
-            "nixl_num_workers",
-            "enable_nixl_numa_affinity",
-        ) if field in explicit_fields or (
-            field == "nixl_num_workers"
-            and cache_transceiver_config.nixl_num_workers is not None
-        ) or (
-            field == "nixl_progress_thread_delay_us" and
-            cache_transceiver_config.nixl_progress_thread_delay_us is not None))
-        if ignored_nixl_fields:
+        ignored_fields = [
+            field for field in (
+                "nixl_progress_thread_delay_us",
+                "nixl_num_workers",
+                "enable_nixl_numa_affinity",
+            ) if field in explicit_fields or (
+                field == "nixl_num_workers"
+                and cache_transceiver_config.nixl_num_workers is not None) or
+            (field == "nixl_progress_thread_delay_us" and
+             cache_transceiver_config.nixl_progress_thread_delay_us is not None)
+        ]
+        # resolve_direct_peer_copy turns it on for the C++ transceiver only for `enable: true`.
+        if cache_transceiver_config.direct_peer_copy is not None:
+            ignored_fields.append("direct_peer_copy")
+        if ignored_fields:
             logger.warning(
-                f"{', '.join(ignored_nixl_fields)} "
-                f"{'is' if len(ignored_nixl_fields) == 1 else 'are'} only supported by "
+                f"{', '.join(sorted(ignored_fields))} "
+                f"{'is' if len(ignored_fields) == 1 else 'are'} only supported by "
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
 

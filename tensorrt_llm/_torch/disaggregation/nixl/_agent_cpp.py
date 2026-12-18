@@ -115,6 +115,15 @@ class BindingsNixlTransferStatus(TransferStatus):
         wait = getattr(self._cpp_status, "wait_for_bounce_scatter_drain", None)
         return wait is not None and wait(timeout_ms)
 
+    def is_unquiesced(self) -> bool:
+        """Whether a failed direct peer copy ended without proof that its copy stopped.
+
+        NIXL and bounce transfers always return False, and so does a binding without direct peer
+        copy.
+        """
+        is_unquiesced = getattr(self._cpp_status, "is_unquiesced", None)
+        return is_unquiesced is not None and is_unquiesced()
+
     def last_status_str(self) -> str:
         get = getattr(self._cpp_status, "get_last_status_str", None)
         return get() if get is not None else "<unavailable>"
