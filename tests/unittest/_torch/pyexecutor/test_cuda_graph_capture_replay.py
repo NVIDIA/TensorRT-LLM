@@ -361,6 +361,7 @@ class TestCaptureReplayStaticTensors:
             attn_metadata: object,
             moe_graph_padding: torch.Tensor | None,
         ) -> torch.Tensor:
+            assert moe_graph_padding is None
             return input_ids.clone() + position_ids.clone()
 
         decoder = DecoderRunner.__new__(DecoderRunner)

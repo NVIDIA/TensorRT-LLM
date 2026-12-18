@@ -61,6 +61,9 @@ class CuratedRecipe(BaseModel):
     scenario: str = Field(default="", description="Deployment scenario label")
     gpu_compatibility: str = Field(default="Any", description="Compatible GPU families")
     disagg: bool = Field(default=False, description="Requires disaggregated serving")
+    recipe_page: str | None = Field(
+        default=None, description="Deployment guide for recipes that require additional setup"
+    )
 
     @field_validator("config_path")
     @classmethod
@@ -69,6 +72,17 @@ class CuratedRecipe(BaseModel):
         if p.is_absolute() or ".." in p.parts:
             raise ValueError(f"Invalid config path: {v}")
         return v
+
+    @model_validator(mode="after")
+    def _validate_recipe_files(self) -> "CuratedRecipe":
+        if self.recipe_page is not None:
+            page = Path(self.recipe_page)
+            if not page.is_relative_to("docs/source") or ".." in page.parts or page.suffix != ".md":
+                raise ValueError(f"Invalid recipe page: {page}")
+            for path in (self.recipe_page, self.config_path):
+                if not (REPO_ROOT / path).is_file():
+                    raise ValueError(f"Missing recipe file: {path}")
+        return self
 
 
 class CuratedRecipeList(RootModel[list[CuratedRecipe]]):

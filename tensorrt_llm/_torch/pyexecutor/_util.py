@@ -53,7 +53,6 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
-from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
 from ..attention.backends import get_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
@@ -108,7 +107,8 @@ from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
                                            KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
-                                           _resolve_v2_max_attention_window_vec)
+                                           _resolve_v2_max_attention_window_vec,
+                                           kv_cache_buffer_roles)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
@@ -1116,6 +1116,16 @@ def _derive_v2_layer_type_attention_windows(
     return derived_windows
 
 
+def _kv_cache_dtype(
+        quant_config: Optional[QuantConfig],
+        fallback_dtype: torch.dtype) -> tensorrt_llm.bindings.DataType:
+    if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
+        return tensorrt_llm.bindings.DataType.FP8
+    if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache():
+        return tensorrt_llm.bindings.DataType.NVFP4
+    return str_dtype_to_binding(torch_dtype_to_str(fallback_dtype))
+
+
 def _get_num_storage_pool_groups(layer_specs: Sequence[KVCacheLayerSpec],
                                  tokens_per_block: int) -> int:
     """Count the pool groups KVCacheManagerV2 creates for explicit layer specs.
@@ -1644,6 +1654,11 @@ class KvCacheCreator:
                             kv_cache_config)
                     extra_kwargs["shared_draft_block_width"] = (
                         self._unified_drafter_block_width())
+        # Plain V2 reads all windows from explicit specs. A target-only check
+        # would reject valid pool ratios that also cover draft windows.
+        has_complete_layer_specs = (manager_cls is KVCacheManagerV2
+                                    and bool(extra_kwargs.get("layer_specs")))
+        if not is_draft and not has_complete_layer_specs:
             derived_windows = _derive_v2_layer_type_attention_windows(
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
             if derived_windows is not None:
@@ -3117,6 +3132,12 @@ class KvCacheCreator:
                 else "DFlash")
 
     def _should_unify_dflash_kv_cache(self) -> bool:
+        # Cost estimation and allocation must use the same layout, even if
+        # the environment or the live pool ratio changes between them.
+        return self._unified_draft_kv
+
+    @functools.cached_property
+    def _unified_draft_kv(self) -> bool:
         """Whether this run can place target and DFlash or standalone DSpark
         layers in one V2 manager.
 
@@ -3126,14 +3147,18 @@ class KvCacheCreator:
         manager's disaggregated workers must all decide alike, so a setting
         each worker sets on its own raises here instead of falling back.
         """
+        sharing_requested = False
+        if self._is_disagg:
+            default = "auto" if self._kv_cache_manager_hosts_draft_layers(
+            ) else None
+            sharing_requested = os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV",
+                                               default) in ("1", "auto")
         blocker, worker_local = self._dflash_unify_blocker_and_scope()
         if blocker is not None:
-            if (worker_local and self._is_disagg
-                    and os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV") != "0"):
+            if worker_local and sharing_requested:
                 raise ValueError(
                     f"{self._unified_drafter_name()}: disaggregated workers "
-                    "keep the draft KV in the target's KV cache manager "
-                    "unless TRTLLM_DISAGG_SHARED_DRAFT_KV=0, but on this "
+                    "are configured to share draft KV, but on this "
                     f"worker {blocker}. Change that setting, or set "
                     "TRTLLM_DISAGG_SHARED_DRAFT_KV=0 on every worker to keep "
                     "a separate draft KV cache.")
@@ -3145,10 +3170,7 @@ class KvCacheCreator:
                     f"KV cache: {blocker}.",
                     key="dflash_hosting_manager_blocker")
             return False
-        default = "auto" if self._kv_cache_manager_hosts_draft_layers(
-        ) else None
-        return not (self._is_disagg and os.environ.get(
-            "TRTLLM_DISAGG_SHARED_DRAFT_KV", default) not in ("1", "auto"))
+        return not self._is_disagg or sharing_requested
 
     def _kv_cache_manager_v2_flag(self, attr: str) -> bool:
         """Read a boolean class declaration on the selected V2 KV cache manager class."""
@@ -3209,8 +3231,23 @@ class KvCacheCreator:
         hosts_draft_layers = self._kv_cache_manager_hosts_draft_layers()
         blocker = self._dflash_shared_unify_blocker(
             defer_worker_local=hosts_draft_layers)
-        if blocker is not None or not hosts_draft_layers:
+        if blocker is not None:
             return blocker, False
+        if getattr(self._kv_cache_config, "enable_swa_scratch_reuse", False):
+            return (
+                "enable_swa_scratch_reuse requires a separate draft KV cache "
+                "because managed draft context cannot read SWA scratch pages"
+            ), True
+        if not hosts_draft_layers:
+            # Hybrid managers size their own layer groups. The plain manager
+            # builds explicit target and draft specs with the same reuse policy.
+            if (self._kv_cache_manager_cls is KVCacheManagerV2
+                    and getattr(self, "_pool_ratio_in", None) is not None):
+                blocker = self._draft_pool_ratio_blocker(
+                    self._unified_target_windows(self._kv_cache_config,
+                                                 self._unification_max_seq_len),
+                    self._unified_draft_windows())
+            return blocker, blocker is not None
         blocker = self._hosting_worker_local_blocker()
         return blocker, blocker is not None
 
@@ -3250,7 +3287,7 @@ class KvCacheCreator:
                          and self._unified_drafter_reads_helix_pages())):
             return (f"context_parallel_size is {self._mapping.cp_size} and the "
                     "drafter does not read a helix-sharded context")
-        if self._llm_args.attn_backend != "TRTLLM":
+        if self._llm_args.attn_backend.upper() != "TRTLLM":
             return f"the target attn_backend is {self._llm_args.attn_backend}, not TRTLLM"
         if _has_variable_kv_cache_geometry(
                 self._model_engine.model.model_config):
@@ -3261,9 +3298,8 @@ class KvCacheCreator:
                 return "retained-token mixed-precision KV cache is enabled"
             if self._llm_args.kv_cache_compression_config is not None:
                 return "KV cache compression is enabled"
-        # Specialized managers add cache roles and lifecycle protocols that an
-        # external drafter cannot yet describe. Keep their existing fallback
-        # unless the manager hosts explicit draft layer specs.
+        # The target manager must host explicit draft layers or support
+        # appending them to its own cache layout.
         if (not hosts_draft_layers
                 and not self._unified_target_manager_cls_supported()):
             return (f"the target's {self._kv_cache_manager_cls.__name__} "
@@ -3383,6 +3419,31 @@ class KvCacheCreator:
                     "only with the HND K/V layout")
         return None
 
+    def _unified_target_windows(self, kv_cache_config: KvCacheConfig,
+                                max_seq_len: int) -> List[Optional[int]]:
+        target = self._model_engine.model.model_config
+        windows = kv_cache_config.max_attention_window
+        if windows is None:
+            if self._kv_cache_manager_cls is KVCacheManagerV2:
+                # A single configured pool keeps the target's full-window default,
+                # even while estimation clears pool_ratio. A multi-pool ratio
+                # sizes the combined specs; checking its arity on the target
+                # alone would discard valid SWA groups before adding the drafter.
+                ratio = getattr(self, "_pool_ratio_in", None)
+                target_ratio = ratio if ratio is not None and len(
+                    ratio) == 1 else None
+                if getattr(kv_cache_config, "pool_ratio", None) != target_ratio:
+                    kv_cache_config = copy.copy(kv_cache_config)
+                    kv_cache_config.pool_ratio = target_ratio
+            windows = _derive_v2_layer_type_attention_windows(
+                kv_cache_config, self._kv_cache_manager_cls, target,
+                max_seq_len)
+        local_layers = list(
+            self._mapping.pp_layers(
+                int(target.pretrained_config.num_hidden_layers)))
+        return _resolve_v2_max_attention_window_vec(windows, max_seq_len,
+                                                    local_layers)
+
     def _hosting_worker_local_blocker(self) -> Optional[str]:
         """Why a hosting manager would refuse this worker's own settings, or None."""
         blocker = self._parallelism_or_kv_format_blocker()
@@ -3391,30 +3452,26 @@ class KvCacheCreator:
         draft_windows = self._unified_draft_windows()
         if len(set(draft_windows)) > 1:
             return "the draft layers use different attention windows"
-        target_model_config = self._model_engine.model.model_config
-        target_window_config = self._kv_cache_config.max_attention_window
-        if target_window_config is None:
-            target_window_config = _derive_v2_layer_type_attention_windows(
-                self._kv_cache_config, self._kv_cache_manager_cls,
-                target_model_config, self._unification_max_seq_len)
-        target_windows = _resolve_v2_max_attention_window_vec(
-            target_window_config, self._unification_max_seq_len,
-            list(
-                self._mapping.pp_layers(
-                    int(target_model_config.pretrained_config.num_hidden_layers)
-                )))
+        target_windows = self._unified_target_windows(
+            self._kv_cache_config, self._unification_max_seq_len)
         # Layer specs carry no sinks and share one reuse policy, so equal
         # windows put draft and target layers in one lifecycle.
         if set(draft_windows) & set(target_windows):
             return ("the draft layers would share a KV cache lifecycle with "
                     "target layers")
+        return self._draft_pool_ratio_blocker(target_windows, draft_windows)
+
+    def _draft_pool_ratio_blocker(
+            self, target_windows: Sequence[Optional[int]],
+            draft_windows: Sequence[Optional[int]]) -> Optional[str]:
         # The configured ratio, not the one estimation may clear meanwhile.
         pool_ratio = getattr(self, "_pool_ratio_in", None)
-        num_lifecycles = len(set(target_windows)) + len(set(draft_windows))
+        num_lifecycles = len(set(target_windows).union(draft_windows))
         if pool_ratio is not None and len(pool_ratio) != num_lifecycles:
             return (
                 f"kv_cache_config.pool_ratio has {len(pool_ratio)} entries, "
-                f"not one per lifecycle ({num_lifecycles})")
+                f"not one per lifecycle ({num_lifecycles}) across target and draft layers"
+            )
         return None
 
     @staticmethod
@@ -3470,32 +3527,10 @@ class KvCacheCreator:
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-        dtype = self._layer_spec_dtype(model_config, fallback_dtype)
+        dtype = _kv_cache_dtype(model_config.quant_config, fallback_dtype)
         # Attention DP replicates attention weights, so every rank holds all heads.
         tp_size = config_utils.kv_cache_tp_size(self._mapping)
         return ceil_div(heads, tp_size), head_dim, dtype, k_only
-
-    @staticmethod
-    def _layer_spec_dtype(model_config: ModelConfig, fallback_dtype) -> object:
-        quant_config = model_config.quant_config
-        if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
-        ):
-            return tensorrt_llm.bindings.DataType.FP8
-        if quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(
-        ):
-            return tensorrt_llm.bindings.DataType.NVFP4
-        return str_dtype_to_binding(torch_dtype_to_str(fallback_dtype))
-
-    @staticmethod
-    def _layer_spec_roles(dtype, *, k_only: bool) -> tuple:
-        roles = [Role.KEY]
-        if not k_only:
-            roles.append(Role.VALUE)
-        if dtype == tensorrt_llm.bindings.DataType.NVFP4:
-            roles.append(Role.KEY_BLOCK_SCALE)
-            if not k_only:
-                roles.append(Role.VALUE_BLOCK_SCALE)
-        return tuple(roles)
 
     def _build_unified_dflash_layer_specs(
             self,
@@ -3518,19 +3553,8 @@ class KvCacheCreator:
         target_heads, target_head_dim, target_dtype, target_k_only = (
             self._dflash_kv_layout(target_model_config,
                                    self._model_engine.model.config.torch_dtype))
-        target_window_config = kv_cache_config.max_attention_window
-        if target_window_config is None:
-            target_window_config = _derive_v2_layer_type_attention_windows(
-                kv_cache_config,
-                self._kv_cache_manager_cls,
-                target_model_config,
-                self._max_seq_len,
-            )
-        target_windows = _resolve_v2_max_attention_window_vec(
-            target_window_config,
-            self._max_seq_len,
-            target_local_ids,
-        )
+        target_windows = self._unified_target_windows(kv_cache_config,
+                                                      self._max_seq_len)
 
         specs = [
             KVCacheLayerSpec(
@@ -3539,10 +3563,9 @@ class KvCacheCreator:
                 dtype=target_dtype,
                 num_kv_heads=target_heads,
                 head_dim=target_head_dim,
-                buffer_roles=self._layer_spec_roles(target_dtype,
-                                                    k_only=target_k_only),
+                buffer_roles=kv_cache_buffer_roles(target_dtype,
+                                                   k_only=target_k_only),
                 sliding_window_size=window,
-                reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(target_local_ids, target_windows)
         ]
         return (*specs, *draft_specs)
@@ -3573,10 +3596,9 @@ class KvCacheCreator:
                 dtype=draft_dtype,
                 num_kv_heads=draft_heads,
                 head_dim=draft_head_dim,
-                buffer_roles=self._layer_spec_roles(draft_dtype,
-                                                    k_only=draft_k_only),
+                buffer_roles=kv_cache_buffer_roles(draft_dtype,
+                                                   k_only=draft_k_only),
                 sliding_window_size=window,
-                reuse_policy=ReusePolicy.REQUIRED,
             ) for layer_id, window in zip(draft_local_ids, draft_windows))
 
     @functools.cached_property
@@ -4047,7 +4069,12 @@ class KvCacheCreator:
         if estimating_kv_cache and uses_vswa_kv_cache_layout(
                 max_attention_window):
             max_attention_window = None
-        update = {"max_attention_window": max_attention_window}
+        # Scratch pages belong to target prefill; the private draft manager
+        # needs persistent pages for its managed context.
+        update = {
+            "max_attention_window": max_attention_window,
+            "enable_swa_scratch_reuse": False
+        }
         if (kv_cache_config.mixed_precision_kv is not None and
                 not self._speculative_config.spec_dec_mode.is_mtp_one_model()):
             # MTP layers use mixed-precision KV like the target; a drafter with
@@ -5457,7 +5484,9 @@ def _create_kv_cache_manager(
     # Keep estimation storage full-context unless distinct page layouts require
     # windowed storage (Gemma4). Enable automatic windowing for the final manager.
     derived_windows = None
-    if (not is_draft and kv_cache_type
+    if (not is_draft
+            and not (kv_cache_manager_cls is KVCacheManagerV2 and layer_specs)
+            and kv_cache_type
             == tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF
             and (not estimating_kv_cache
                  or _has_variable_kv_cache_geometry(_model_config))):
@@ -5482,13 +5511,7 @@ def _create_kv_cache_manager(
         kv_cache_config = copy.copy(kv_cache_config)
         kv_cache_config.max_attention_window = derived_windows
 
-    if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
-        kv_cache_dtype = tensorrt_llm.bindings.DataType.FP8
-    elif quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(
-    ):
-        kv_cache_dtype = tensorrt_llm.bindings.DataType.NVFP4
-    else:
-        kv_cache_dtype = str_dtype_to_binding(torch_dtype_to_str(dtype))
+    kv_cache_dtype = _kv_cache_dtype(quant_config, dtype)
 
     # Use provided num_layers if available, otherwise use config.
     # When layer_mask is set (e.g., KV sharing), num_layers for the cache

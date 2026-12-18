@@ -33,6 +33,42 @@ from tensorrt_llm.bindings import DataType
 pytestmark = pytest.mark.cpu_only
 
 
+def test_guided_decoder_installation() -> None:
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    decoder = Mock(spec=CapturableGuidedDecoder)
+    target = Target.__new__(Target)
+    torch.nn.Module.__init__(target)
+    target.spec_worker = None
+    assert target.set_guided_decoder(decoder) is False
+
+    worker = DFlashWorker.__new__(DFlashWorker)
+    torch.nn.Module.__init__(worker)
+    target.spec_worker = worker
+    assert target.set_guided_decoder(decoder) is True
+    assert worker.guided_decoder is decoder
+
+
+def test_draft_position_capacity():
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
+        _draft_position_capacity,
+    )
+
+    spec = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True),
+        max_draft_len=7,
+        tokens_per_gen_step=8,
+    )
+    limit = 1 << 20
+    # Two overlapping steps add 14 rows, the KV manager adds six, then the
+    # last draft block can address another eight positions.
+    assert _draft_position_capacity(limit, limit, spec) == limit + 14 + 6 + 8
+    assert _draft_position_capacity(8192, limit, spec) == limit
+    with pytest.raises(ValueError, match="drafter supports"):
+        _draft_position_capacity(limit, limit - 1, spec)
+
+
 @pytest.mark.parametrize(
     "ids,end_id,lora,valid",
     [
@@ -60,9 +96,50 @@ def test_request_rejected_before_batch_execution(ids, end_id, lora, valid):
             Target.validate_request(target, request)
 
 
-def test_default_weight_loader_is_refused_explicitly():
-    with pytest.raises(ValueError, match="BeamNvfp4CheckpointLoader"):
-        Target.load_weights(SimpleNamespace(), {})
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_auto_load_populates_packed_target_once(with_draft, monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        construct_checkpoint_loader,
+        load_model_from_auto_load_format,
+    )
+
+    target = Target.__new__(Target)
+    target.load_checkpoint = Mock()
+    target.load_draft_weights = Mock()
+    loader = construct_checkpoint_loader(None, "HF")
+    spec = SimpleNamespace(needs_separate_draft_weights=True, speculative_model="draft")
+    tensors = {"draft.weight": torch.ones(1)}
+
+    def read_draft(path, **kwargs):
+        target.load_checkpoint.assert_called_once_with("checkpoint")
+        assert path == "draft"
+        return tensors
+
+    read = Mock(side_effect=read_draft)
+    monkeypatch.setattr(loader, "load_weights", read)
+    monkeypatch.setattr(loader, "get_initialized_draft_weight_mapper", Mock(return_value=None))
+    load_model_from_auto_load_format(
+        loader,
+        "checkpoint",
+        model_config=Mock(),
+        model=target,
+        mapping=Mock(),
+        llm_args=None,
+        spec_config=spec if with_draft else None,
+        source_identity=None,
+        qualification=None,
+        metrics={},
+        startup_metadata={},
+    )
+    target.load_checkpoint.assert_called_once_with("checkpoint")
+    if with_draft:
+        read.assert_called_once()
+        target.load_draft_weights.assert_called_once_with(tensors)
+    else:
+        read.assert_not_called()
+        target.load_draft_weights.assert_not_called()
+    with pytest.raises(ValueError, match="load_checkpoint"):
+        target.load_weights({})
 
 
 @pytest.mark.parametrize("diagnostics", [False, True])
@@ -72,16 +149,24 @@ def test_checkpoint_digests_follow_diagnostic_mode(diagnostics, tmp_path) -> Non
     load = Mock(return_value=record)
     target = SimpleNamespace(
         checkpoint_dir=checkpoint,
+        model_config=SimpleNamespace(extra_attrs={}, mapping=None),
         model=SimpleNamespace(diagnostics=diagnostics, load=load),
+        draft_model=None,
+        load_record=None,
+        kv_cache_quant_algo=None,
     )
+    target._check_kv_cache_scales = Mock()
+    target._apply_kv_cache_scales = Target._apply_kv_cache_scales.__get__(target)
     assert Target.load_checkpoint(target, checkpoint) is record
     load.assert_called_once_with(checkpoint, record_digests=diagnostics)
+    assert target.load_record is record
 
 
 @pytest.mark.parametrize("length", [128, 512, 8192])
 @pytest.mark.parametrize("retention", ["sliding", "full", "normalized", "extended"])
 def test_cache_allows_estimator_and_short_sequence_geometry(length, retention):
     component = SimpleNamespace(
+        kv_cache_dtype=DataType.BF16,
         head_dim=128,
         local_kv_heads=2,
         window=512,
@@ -104,6 +189,7 @@ def test_cache_allows_estimator_and_short_sequence_geometry(length, retention):
 )
 def test_cache_rejects_incompatible_retention(length, layer, window):
     component = SimpleNamespace(
+        kv_cache_dtype=DataType.BF16,
         head_dim=128,
         local_kv_heads=2,
         window=512,
@@ -169,7 +255,7 @@ def test_quantization_file_precedes_inline_recipe(tmp_path):
 
 @pytest.mark.parametrize("scheme", ["FP8", "NVFP4", "unknown", {"type": "float", "num_bits": 8}])
 def test_flat_recipe_never_silently_disables_requested_kv_quantization(recipe_specs, scheme):
-    with pytest.raises(ValueError, match="BF16 KV cache"):
+    with pytest.raises(ValueError, match="kv_cache_scheme"):
         nvfp4_layout.check_recipe(
             dict(
                 quant_method="modelopt", quant_algo="NVFP4", group_size=16, kv_cache_scheme=scheme
