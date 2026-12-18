@@ -9875,7 +9875,12 @@ class PyExecutor:
         mgr = self.kv_cache_manager
         # Prefetch can run independently of deferred closes. Neither may
         # retain or acquire pages while adjust() moves them.
-        mgr.drain_host_helper_work()
+        drain_host_helper = getattr(mgr, "drain_host_helper_work", None)
+        if drain_host_helper is not None:
+            drain_host_helper()
+        elif self._defer_generation_only_release:
+            # adjust() moves pages; a deferred close must not hold any.
+            mgr.flush_deferred_closes()
 
         paused: List[LlmRequest] = []
         for req in self.active_requests:
@@ -14863,7 +14868,10 @@ class PyExecutor:
     def _stop_kv_host_helper(self) -> None:
         try:
             if self._is_kv_manager_v2:
-                self.kv_cache_manager.stop_host_helper()
+                stop_host_helper = getattr(self.kv_cache_manager,
+                                           "stop_host_helper", None)
+                if stop_host_helper is not None:
+                    stop_host_helper()
         finally:
             self._kv_host_helper = None
             if self._defer_generation_only_release:
