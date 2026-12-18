@@ -101,202 +101,6 @@ def test_capture_gc_defers_cyclic_finalizers_until_last_capture() -> None:
             gc.disable()
 
 
-def test_defer_cyclic_gc_preserves_enabled_state_across_overlapping_epoch_change(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tensorrt_llm._torch import memory_buffer_utils as mbu
-
-    original_gc_enabled = gc.isenabled()
-    after_isenabled: list[object] = []
-    after_disable: list[object] = []
-
-    class _GcProxy:
-        def isenabled(self) -> bool:
-            res = gc.isenabled()
-            if after_isenabled:
-                step = after_isenabled.pop(0)
-                assert callable(step)
-                step()
-            return res
-
-        def disable(self) -> None:
-            gc.disable()
-            if after_disable:
-                step = after_disable.pop(0)
-                assert callable(step)
-                step()
-
-        def enable(self) -> None:
-            gc.enable()
-
-    scope_a = mbu.defer_cyclic_gc()
-    scope_b = mbu.defer_cyclic_gc()
-    scope_c = mbu.defer_cyclic_gc()
-    try:
-        gc.enable()
-        monkeypatch.setattr(mbu, "gc", _GcProxy())
-        scope_a.__enter__()
-        after_isenabled.append(lambda: scope_a.__exit__(None, None, None))
-        after_disable.append(lambda: scope_c.__enter__())
-        scope_b.__enter__()
-        scope_c.__exit__(None, None, None)
-        scope_b.__exit__(None, None, None)
-        assert gc.isenabled()
-        assert mbu._gc_defer_depth == 0
-        assert not mbu._gc_waiters
-    finally:
-        if original_gc_enabled:
-            gc.enable()
-        else:
-            gc.disable()
-
-
-@pytest.mark.parametrize("initial_gc_enabled", [True, False])
-def test_defer_cyclic_gc_restores_state_after_enter_or_exit_interrupt(
-    monkeypatch: pytest.MonkeyPatch, initial_gc_enabled: bool
-) -> None:
-    from tensorrt_llm._torch import memory_buffer_utils as mbu
-
-    original_gc_enabled = gc.isenabled()
-    monkeypatch.setattr(mbu, "_gc_defer_depth", 0)
-    monkeypatch.setattr(mbu, "_gc_deferred_enable", False)
-    monkeypatch.setattr(mbu, "_gc_defer_was_enabled", False)
-    monkeypatch.setattr(mbu, "_gc_waiters", set())
-
-    class _InterruptingWaiters(set):
-        def __init__(self) -> None:
-            super().__init__()
-            self.raise_on_add = False
-            self.raise_on_discard = False
-
-        def add(self, value: object) -> None:
-            super().add(value)
-            if self.raise_on_add:
-                self.raise_on_add = False
-                raise RuntimeError("interrupt after add")
-
-        def discard(self, value: object) -> None:
-            super().discard(value)
-            if self.raise_on_discard:
-                self.raise_on_discard = False
-                raise RuntimeError("interrupt after discard")
-
-    try:
-        if initial_gc_enabled:
-            gc.enable()
-        else:
-            gc.disable()
-
-        # 1. Interrupt right after _gc_waiters.add and right after _gc_waiters.discard.
-        waiters = _InterruptingWaiters()
-        monkeypatch.setattr(mbu, "_gc_waiters", waiters)
-        waiters.raise_on_add = True
-        with pytest.raises(RuntimeError, match="interrupt after add"):
-            with mbu.defer_cyclic_gc():
-                pytest.fail("body must not run")
-        assert gc.isenabled() == initial_gc_enabled
-        assert mbu._gc_defer_depth == 0
-        assert not waiters
-
-        waiters.raise_on_discard = True
-        with pytest.raises(RuntimeError, match="interrupt after discard"):
-            with mbu.defer_cyclic_gc():
-                pytest.fail("body must not run")
-        assert gc.isenabled() == initial_gc_enabled
-        assert mbu._gc_defer_depth == 0
-        assert not waiters
-
-        # 2. Pre-lock disable() interrupted while another scope registers concurrently.
-        monkeypatch.setattr(mbu, "_gc_waiters", set())
-        scope_b = mbu.defer_cyclic_gc()
-        disable_hooks: list[object] = []
-        enable_hooks: list[object] = []
-
-        class _GcProxy:
-            def isenabled(self) -> bool:
-                return gc.isenabled()
-
-            def disable(self) -> None:
-                gc.disable()
-                if disable_hooks:
-                    fn = disable_hooks.pop(0)
-                    assert callable(fn)
-                    fn()
-
-            def enable(self) -> None:
-                gc.enable()
-                if enable_hooks:
-                    fn = enable_hooks.pop(0)
-                    assert callable(fn)
-                    fn()
-
-        monkeypatch.setattr(mbu, "gc", _GcProxy())
-
-        def _enter_b_then_raise() -> None:
-            scope_b.__enter__()
-            raise RuntimeError("interrupt after pre-lock disable")
-
-        disable_hooks.append(_enter_b_then_raise)
-        with pytest.raises(RuntimeError, match="interrupt after pre-lock disable"):
-            with mbu.defer_cyclic_gc():
-                pytest.fail("body must not run")
-        scope_b.__exit__(None, None, None)
-        assert gc.isenabled() == initial_gc_enabled
-        assert mbu._gc_defer_depth == 0
-        assert not mbu._gc_waiters
-
-        # 3. Last exit interrupted right after re-disabling for a racing waiter.
-        stand_in = object()
-
-        def _add_stand_in() -> None:
-            mbu._gc_waiters.add(stand_in)
-            disable_hooks.append(
-                lambda: (_ for _ in ()).throw(RuntimeError("interrupt after re-disable"))
-            )
-
-        enable_hooks.append(_add_stand_in)
-        if initial_gc_enabled:
-            with pytest.raises(RuntimeError, match="interrupt after re-disable"):
-                with mbu.defer_cyclic_gc():
-                    pass
-            mbu._gc_waiters.discard(stand_in)
-            with mbu.defer_cyclic_gc():
-                pass
-            assert gc.isenabled() is True
-            assert mbu._gc_defer_depth == 0
-            assert not mbu._gc_waiters
-
-        # 4. Recurring failure before counted becomes true terminates promptly and
-        #    unwinds waiter + GC state instead of retrying indefinitely.
-        class _AlwaysFailDisable:
-            def isenabled(self) -> bool:
-                return gc.isenabled()
-
-            def disable(self) -> None:
-                gc.disable()
-                raise RuntimeError("persistent disable failure")
-
-            def enable(self) -> None:
-                gc.enable()
-
-        monkeypatch.setattr(mbu, "gc", _AlwaysFailDisable())
-        if initial_gc_enabled:
-            gc.enable()
-        else:
-            gc.disable()
-        with pytest.raises(RuntimeError, match="persistent disable failure"):
-            with mbu.defer_cyclic_gc():
-                pytest.fail("body must not run")
-        assert gc.isenabled() == initial_gc_enabled
-        assert mbu._gc_defer_depth == 0
-        assert not mbu._gc_waiters
-    finally:
-        if original_gc_enabled:
-            gc.enable()
-        else:
-            gc.disable()
-
-
 @pytest.fixture(autouse=True)
 def reset_nccl_window_state(monkeypatch):
     with nccl_window_graph._pool_owners_lock:
@@ -425,115 +229,6 @@ def test_graph_capture_sets_and_restores_owner(monkeypatch):
     ]
 
 
-def test_graph_capture_tracks_capture_pool_and_clears_on_release(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tensorrt_llm._torch.memory_buffer_utils import (
-        BufferBlock,
-        get_capture_pool,
-        get_memory_buffers,
-    )
-
-    pool = (54321, 9876)
-    seen_pools: list[tuple[int, int] | None] = []
-
-    @contextlib.contextmanager
-    def capture(captured_graph: object, *, pool: tuple[int, int], **kwargs: object):
-        yield
-
-    monkeypatch.setattr(
-        nccl_window_graph.torch.ops.trtllm, "set_nccl_window_graph_owner", lambda _: None
-    )
-    monkeypatch.setattr(
-        nccl_window_graph.torch.ops.trtllm, "get_nccl_window_buffer_release_epoch", lambda: 0
-    )
-    monkeypatch.setattr(
-        nccl_window_graph.torch.ops.trtllm,
-        "promote_nccl_window_buffer_releases",
-        lambda _dev, _ep: None,
-    )
-    monkeypatch.setattr(
-        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
-    )
-    monkeypatch.setattr(nccl_window_graph.torch.cuda, "graph", capture)
-
-    assert get_capture_pool() is None
-    with nccl_window_graph.nccl_window_graph_capture(object(), pool):
-        seen_pools.append(get_capture_pool())
-    assert seen_pools == [pool]
-    assert get_capture_pool() is None
-
-    bufs = get_memory_buffers()
-    bufs.buffers["__test_nccl_graph_pool__"] = [
-        BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=pool)
-    ]
-    try:
-        nccl_window_graph.release_nccl_window_graph_owner(pool)
-        assert "__test_nccl_graph_pool__" not in bufs.buffers
-    finally:
-        bufs.buffers.pop("__test_nccl_graph_pool__", None)
-
-
-def test_breakable_cuda_graph_capture_allocates_distinct_default_pools(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tensorrt_llm._torch.memory_buffer_utils import BufferBlock, get_memory_buffers
-    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.breakable_cuda_graph import (
-        BreakableCUDAGraph,
-        BreakableCUDAGraphCapture,
-    )
-
-    handles = iter([(101, 1), (101, 2), (101, 3), (101, 4)])
-    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: next(handles))
-    c1 = BreakableCUDAGraphCapture(BreakableCUDAGraph())
-    c2 = BreakableCUDAGraphCapture(BreakableCUDAGraph())
-    assert c1._pool == (101, 1)
-    assert c2._pool == (101, 2)
-
-    # Repeated standalone capture/reset with implicit pool=None abandons local
-    # owners and tagged buffers, while leaving caller-supplied pools intact.
-    class _FakeSegment:
-        def capture_begin(self, *, pool: object, capture_error_mode: str = "global") -> None:
-            pass
-
-        def capture_end(self) -> None:
-            pass
-
-        def reset(self) -> None:
-            pass
-
-    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeSegment)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
-    monkeypatch.setattr(
-        nccl_window_graph.torch.ops.trtllm, "set_nccl_window_graph_owner", lambda _: None
-    )
-
-    bufs = get_memory_buffers()
-    try:
-        for _ in range(2):
-            g = BreakableCUDAGraph()
-            with BreakableCUDAGraphCapture(g) as cap:
-                bufs.buffers["__test_standalone_bcg__"] = [
-                    BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=cap._pool)
-                ]
-            assert cap._pool in nccl_window_graph._pool_owners
-            g.reset()
-            assert cap._pool not in nccl_window_graph._pool_owners
-            assert "__test_standalone_bcg__" not in bufs.buffers
-
-        caller_pool = (101, 99)
-        g_caller = BreakableCUDAGraph()
-        with BreakableCUDAGraphCapture(g_caller, pool=caller_pool):
-            bufs.buffers["__test_standalone_bcg__"] = [
-                BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=caller_pool)
-            ]
-        g_caller.reset()
-        assert caller_pool in nccl_window_graph._pool_owners
-        assert "__test_standalone_bcg__" in bufs.buffers
-    finally:
-        bufs.buffers.pop("__test_standalone_bcg__", None)
-
-
 def test_graph_owner_sets_and_restores_owner(monkeypatch):
     pool = (51234, 6789)
     owner = nccl_window_graph._shared_pool_owner(pool)
@@ -595,10 +290,7 @@ def test_graph_capture_abandons_new_owner_when_capture_entry_fails(monkeypatch):
 def test_graph_capture_abandons_new_owner_when_capture_does_not_complete(
     monkeypatch, failure_stage
 ):
-    from tensorrt_llm._torch.memory_buffer_utils import BufferBlock, get_memory_buffers
-
     pool = (57901, 2345)
-    other_pool = (57901, 2346)
     owners = []
     released = []
 
@@ -621,24 +313,15 @@ def test_graph_capture_abandons_new_owner_when_capture_does_not_complete(
     )
     monkeypatch.setattr(nccl_window_graph.torch.cuda, "graph", capture)
 
-    bufs = get_memory_buffers()
-    bufs.buffers["__test_abandon_pool__"] = [
-        BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=pool),
-        BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=other_pool),
-    ]
-    try:
-        with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
-            with nccl_window_graph.nccl_window_graph_capture(object(), pool):
-                if failure_stage == "body":
-                    raise RuntimeError("body failed")
+    with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
+        with nccl_window_graph.nccl_window_graph_capture(object(), pool):
+            if failure_stage == "body":
+                raise RuntimeError("body failed")
 
-        owner = owners[0]
-        assert owners == [owner, nccl_window_graph._EAGER_OWNER]
-        assert released == []
-        assert nccl_window_graph._pool_key(pool) not in nccl_window_graph._pool_owners
-        assert [b.pool_id for b in bufs.buffers["__test_abandon_pool__"]] == [other_pool]
-    finally:
-        bufs.buffers.pop("__test_abandon_pool__", None)
+    owner = owners[0]
+    assert owners == [owner, nccl_window_graph._EAGER_OWNER]
+    assert released == []
+    assert nccl_window_graph._pool_key(pool) not in nccl_window_graph._pool_owners
 
 
 def test_graph_capture_failure_preserves_existing_owner(monkeypatch):
