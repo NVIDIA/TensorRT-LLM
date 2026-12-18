@@ -3210,157 +3210,168 @@ class K31MoE(nn.Module):
         router_logits = routed_in = None
         caller = torch.cuda.current_stream()
         critical = self._critical_path_stream(m)
-        if critical is not None:
-            critical.wait_stream(caller)
-            torch.cuda.set_stream(critical)
-        if m <= 32:
-            cols = self._front_shared_cols if m <= 16 else 0
-            capturing = torch.cuda.is_current_stream_capturing()
-            local = self.routed_experts.expert_size_per_partition
-            if (
-                self._front_fold is not None
-                and _k31_front.runner_sort_fits(m, local, _K31_FRONT_FOLD_TILE)
-                and not (
-                    capturing
-                    and not _k31_front.is_compiled(
-                        m,
-                        self._front_tp,
-                        cols,
-                        hidden_states.device,
-                        *self._front_caps,
-                        runner_sort=True,
-                    )
-                )
-            ):
-                # The front also writes the runner sort of this rank's experts; the CuTe DSL GEMMs leave the expert
-                # rows unfinalized and the fused tail folds the top-k weighted sum.
-                fork_shared = (
-                    self._front_tp == 8
-                    and local == 896
-                    and m >= 6
-                    and capturing
-                    and do_multi_stream()
-                    and not torch.compiler.is_compiling()
-                    and self.shared_expert_stream is not None
-                    and not fused_tail.pushes_shared_early(m)
-                )
-                if fork_shared:
-                    # Issue the routed front first. The shared expert only needs the input from the preceding mix.
-                    self.moe_main_event.record()
-                ids, weights, x_fp8, x_sf, act, prerouted = _k31_front.moe_front_runner_sort(
-                    hidden_states,
-                    self._front_w,
-                    self.gate.e_score_correction_bias,
-                    float(self.gate.routed_scaling_factor),
-                    self._front_ws,
-                    cols,
-                    *self._front_caps,
-                    _K31_FRONT_FOLD_TILE,
-                    self.routed_experts.slot_start,
-                    local,
-                )
-                folded = (ids, weights, x_fp8, x_sf, prerouted)
-                if fork_shared:
-                    with torch.cuda.stream(self.shared_expert_stream):
-                        self.moe_main_event.wait()
-                        shared_partial = self.shared_experts.low_m_forward(
-                            hidden_states, reduce=False
+        # Every exit from the switched region restores the caller's stream: an exception in the head, the routed
+        # or shared experts must not leave the priority stream current on this thread.
+        try:
+            if critical is not None:
+                critical.wait_stream(caller)
+                torch.cuda.set_stream(critical)
+            if m <= 32:
+                cols = self._front_shared_cols if m <= 16 else 0
+                capturing = torch.cuda.is_current_stream_capturing()
+                local = self.routed_experts.expert_size_per_partition
+                if (
+                    self._front_fold is not None
+                    and _k31_front.runner_sort_fits(m, local, _K31_FRONT_FOLD_TILE)
+                    # Over the MoE token budget the routed experts would split the front's routing into chunks: the
+                    # `else` branch below returns None and the unfused forward chunks these rows instead.
+                    and m <= self.routed_experts.moe_max_num_tokens
+                    and not (
+                        capturing
+                        and not _k31_front.is_compiled(
+                            m,
+                            self._front_tp,
+                            cols,
+                            hidden_states.device,
+                            *self._front_caps,
+                            runner_sort=True,
                         )
-                        self.moe_shared_event.record()
-            else:
-                self_sorted = self._front_fold is not None and not _k31_front.runner_sort_fits(
-                    m, local, _K31_FRONT_FOLD_TILE
-                )
-                if not self_sorted and m > self.routed_experts.moe_max_num_tokens:
-                    # The routed experts take the front's routing as one pre-routed call, which the MoE token
-                    # budget would split into chunks: the unfused forward chunks these rows instead.
-                    return None
-                if capturing and not _k31_front.is_compiled(
-                    m, self._front_tp, cols, hidden_states.device, *self._front_caps
-                ):
-                    return None
-                ids, weights, x_fp8, x_sf, act = _k31_front.moe_front(
-                    hidden_states,
-                    self._front_w,
-                    self.gate.e_score_correction_bias,
-                    float(self.gate.routed_scaling_factor),
-                    self._front_ws,
-                    cols,
-                    *self._front_caps,
-                )
-                if self_sorted:
-                    # More local experts than the front's runner sort covers (MoE TP4 x EP2 at TP8): the CuTe DSL
-                    # experts sort the front's routing themselves, with the front's tiles, and the fused tail still
-                    # folds the top-k weighted sum.
-                    logger.info_once(
-                        f"Kimi K3.1 MoE front: the CuTe DSL experts sort {local} local experts "
-                        "themselves, top-k sum folded into the fused tail",
-                        key="k31_moe_front_self_sorted_fold",
                     )
-                    folded = (ids, weights, x_fp8, x_sf, None)
-                else:
-                    front_routed = (ids, weights, x_fp8, x_sf)
-            # The routed experts take the front's routing and quantized input: these two are not read.
-            router_logits = hidden_states.new_empty((m, 896), dtype=torch.float32)
-            routed_in = hidden_states.new_empty((m, 3584))
-        shard = m > _K31_FRONT_FOLD_MAX_ROWS and self._head_shard_serves(m, hidden_states)
-        early_routing = not shard and self._early_routing(m)
-        if m > 32 and not early_routing and not shard:
-            router_logits, routed_in = self._replicated_head(hidden_states)
-
-        def _routed_output():
-            f, logits, latent = folded, router_logits, routed_in
-            if early_routing:
-                # issued here, after the shared expert's fork: the shared expert runs beside the router / latent GEMMs
-                f, logits, latent = self._early_routed_head(hidden_states)
-            elif shard:
-                # issued here, after the shared expert's fork, like the early routing
-                if self._head_shard_bias is not None and (
-                    self._front_tp != 32 or m >= _K31_TP32_HEAD_FOLD_MIN_ROWS
                 ):
-                    f = self._sharded_head_routed(hidden_states)
+                    # The front also writes the runner sort of this rank's experts; the CuTe DSL GEMMs leave the expert
+                    # rows unfinalized and the fused tail folds the top-k weighted sum.
+                    fork_shared = (
+                        self._front_tp == 8
+                        and local == 896
+                        and m >= 6
+                        and capturing
+                        and do_multi_stream()
+                        and not torch.compiler.is_compiling()
+                        and self.shared_expert_stream is not None
+                        and not fused_tail.pushes_shared_early(m)
+                    )
+                    if fork_shared:
+                        # Issue the routed front first. The shared expert only needs the input from the preceding mix.
+                        self.moe_main_event.record()
+                    ids, weights, x_fp8, x_sf, act, prerouted = _k31_front.moe_front_runner_sort(
+                        hidden_states,
+                        self._front_w,
+                        self.gate.e_score_correction_bias,
+                        float(self.gate.routed_scaling_factor),
+                        self._front_ws,
+                        cols,
+                        *self._front_caps,
+                        _K31_FRONT_FOLD_TILE,
+                        self.routed_experts.slot_start,
+                        local,
+                    )
+                    folded = (ids, weights, x_fp8, x_sf, prerouted)
+                    if fork_shared:
+                        with torch.cuda.stream(self.shared_expert_stream):
+                            self.moe_main_event.wait()
+                            shared_partial = self.shared_experts.low_m_forward(
+                                hidden_states, reduce=False
+                            )
+                            self.moe_shared_event.record()
                 else:
-                    logits, latent = self._sharded_head(hidden_states)
-            y = None
-            if f is not None:
-                y = self._folded_routed_output(*f)
-            elif self._front_fold is not None and m > _K31_FRONT_FOLD_MAX_ROWS:
-                y = self._prologue_folded_routed_output(latent, logits)
-            if y is None:
-                y = self.routed_experts(latent, logits, routed=front_routed)
-            return y
+                    self_sorted = self._front_fold is not None and not _k31_front.runner_sort_fits(
+                        m, local, _K31_FRONT_FOLD_TILE
+                    )
+                    if not self_sorted and m > self.routed_experts.moe_max_num_tokens:
+                        # The routed experts take the front's routing as one pre-routed call, which the MoE token
+                        # budget would split into chunks: the unfused forward chunks these rows instead.
+                        return None
+                    if capturing and not _k31_front.is_compiled(
+                        m, self._front_tp, cols, hidden_states.device, *self._front_caps
+                    ):
+                        return None
+                    ids, weights, x_fp8, x_sf, act = _k31_front.moe_front(
+                        hidden_states,
+                        self._front_w,
+                        self.gate.e_score_correction_bias,
+                        float(self.gate.routed_scaling_factor),
+                        self._front_ws,
+                        cols,
+                        *self._front_caps,
+                    )
+                    if self_sorted:
+                        # More local experts than the front's runner sort covers (MoE TP4 x EP2 at TP8): the CuTe DSL
+                        # experts sort the front's routing themselves, with the front's tiles, and the fused tail still
+                        # folds the top-k weighted sum.
+                        logger.info_once(
+                            f"Kimi K3.1 MoE front: the CuTe DSL experts sort {local} local experts "
+                            "themselves, top-k sum folded into the fused tail",
+                            key="k31_moe_front_self_sorted_fold",
+                        )
+                        folded = (ids, weights, x_fp8, x_sf, None)
+                    else:
+                        front_routed = (ids, weights, x_fp8, x_sf)
+                # The routed experts take the front's routing and quantized input: these two are not read.
+                router_logits = hidden_states.new_empty((m, 896), dtype=torch.float32)
+                routed_in = hidden_states.new_empty((m, 3584))
+            shard = m > _K31_FRONT_FOLD_MAX_ROWS and self._head_shard_serves(m, hidden_states)
+            early_routing = not shard and self._early_routing(m)
+            if m > 32 and not early_routing and not shard:
+                router_logits, routed_in = self._replicated_head(hidden_states)
 
-        # The tail's shared reduce-scatter is pushed from the shared expert's stream while the routed experts run (the
-        # same stores and sums as the tail's own push). Only under CUDA-graph capture, where the two branches overlap:
-        # run in order, the extra launch would sit on the critical path.
-        push_shared = fused_tail.pushes_shared_early(m) and torch.cuda.is_current_stream_capturing()
+            def _routed_output():
+                f, logits, latent = folded, router_logits, routed_in
+                if early_routing:
+                    # issued here, after the shared expert's fork: the shared expert runs beside the router /
+                    # latent GEMMs
+                    f, logits, latent = self._early_routed_head(hidden_states)
+                elif shard:
+                    # issued here, after the shared expert's fork, like the early routing
+                    if self._head_shard_bias is not None and (
+                        self._front_tp != 32 or m >= _K31_TP32_HEAD_FOLD_MIN_ROWS
+                    ):
+                        f = self._sharded_head_routed(hidden_states)
+                    else:
+                        logits, latent = self._sharded_head(hidden_states)
+                y = None
+                if f is not None:
+                    y = self._folded_routed_output(*f)
+                elif self._front_fold is not None and m > _K31_FRONT_FOLD_MAX_ROWS:
+                    y = self._prologue_folded_routed_output(latent, logits)
+                if y is None:
+                    y = self.routed_experts(latent, logits, routed=front_routed)
+                return y
 
-        def _shared_output():
-            if cols:
-                out = self.shared_experts.low_m_down(act, reduce=False)
-            else:
-                out = self.shared_experts.low_m_forward(hidden_states, reduce=False)
-            if push_shared:
-                k31_latent_moe_tail_push_shared(out, fused_tail)
-            return out
-
-        shared_stream = self.shared_expert_stream
-        if critical is None and _k31_shared_on_priority_stream(self._front_tp, m):
-            shared_stream = _k31_moe_priority_stream() or shared_stream
-        if shared_partial is None:
-            routed_partial, shared_partial = maybe_execute_in_parallel(
-                _routed_output,
-                _shared_output,
-                self.moe_main_event,
-                self.moe_shared_event,
-                shared_stream,
-                disable_on_compile=True,
+            # The tail's shared reduce-scatter is pushed from the shared expert's stream while the routed experts
+            # run (the same stores and sums as the tail's own push). Only under CUDA-graph capture, where the two
+            # branches overlap: run in order, the extra launch would sit on the critical path.
+            push_shared = (
+                fused_tail.pushes_shared_early(m) and torch.cuda.is_current_stream_capturing()
             )
-        else:
-            routed_partial = _routed_output()
-            self.moe_shared_event.wait()
+
+            def _shared_output():
+                if cols:
+                    out = self.shared_experts.low_m_down(act, reduce=False)
+                else:
+                    out = self.shared_experts.low_m_forward(hidden_states, reduce=False)
+                if push_shared:
+                    k31_latent_moe_tail_push_shared(out, fused_tail)
+                return out
+
+            shared_stream = self.shared_expert_stream
+            if critical is None and _k31_shared_on_priority_stream(self._front_tp, m):
+                shared_stream = _k31_moe_priority_stream() or shared_stream
+            if shared_partial is None:
+                routed_partial, shared_partial = maybe_execute_in_parallel(
+                    _routed_output,
+                    _shared_output,
+                    self.moe_main_event,
+                    self.moe_shared_event,
+                    shared_stream,
+                    disable_on_compile=True,
+                )
+            else:
+                routed_partial = _routed_output()
+                self.moe_shared_event.wait()
+        finally:
+            if critical is not None:
+                torch.cuda.set_stream(caller)
         if critical is not None:
-            torch.cuda.set_stream(caller)
             caller.wait_stream(critical)
         tail = k31_latent_moe_tail_to_mailbox if to_mailbox else k31_latent_moe_tail
         return tail(
@@ -4907,7 +4918,8 @@ def dflash2_draft_config(model_config: ModelConfig, spec_config) -> ModelConfig:
     group), the target's KV-cache dtype and the target's shared ``extra_attrs``."""
     draft_config = ModelConfig.from_pretrained(
         spec_config.speculative_model,
-        trust_remote_code=True,
+        # The operator's opt-in (routing stores it on the spec config), as for the target.
+        trust_remote_code=bool(getattr(spec_config, "_k31_trust_remote_code", False)),
         attn_backend=model_config.attn_backend,
         moe_backend=(
             model_config.moe_backend

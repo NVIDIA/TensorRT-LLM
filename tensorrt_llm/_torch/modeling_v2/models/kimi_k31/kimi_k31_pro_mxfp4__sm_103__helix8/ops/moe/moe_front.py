@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Kimi K3.1 sharded MoE front (router + latent_down + top-16 + MXFP8, optional shared gate_up + SiTU)
-through the family's ``moe_front`` kernel."""
+through the family's ``moe_front`` kernel.
+
+This file started as a copy of the ``tep`` target's ``ops/moe/moe_front.py`` and is kept separate from it: here the
+``reference`` is plain PyTorch (the router GEMM, the top-16 and the MXFP8 quantization, checked against the native
+op) where the ``tep`` reference runs the native router-GEMM and quantization ops, and the runner sort is an op of its
+own (``MoeFrontRunnerSort``, with its own ``CELLS`` and a reference) where the ``tep`` copy has a plain function.
+The kernel call itself is the same.
+"""
 
 from __future__ import annotations
 
@@ -38,6 +45,43 @@ def _cell(world: int, rows: int, why: str, shared: bool = False) -> Cell:
             scale=2.5,
         ),
     )
+
+
+#: Experts one token routes to, and the MXFP8 group width / largest finite E4M3 value of the quantization.
+TOP_K = 16
+_MX_GROUP = 32
+_E4M3_MAX = 448.0
+
+
+def _route_top16(
+    logits: torch.Tensor, bias: torch.Tensor, routed_scaling_factor: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The routing of ``kimi_k3_noaux_tc_mxfp8_quant`` in plain PyTorch: ``(ids int32 [M, 16], weights bf16
+    [M, 16])`` from the FP32 router ``logits`` [M, 896]. The experts are the 16 largest ``sigmoid(logit) + bias``
+    (no expert groups); a weight is the expert's sigmoid score over the sum of the 16 scores, scaled by
+    ``routed_scaling_factor``."""
+    scores = torch.sigmoid(logits)
+    ids = torch.topk(scores + bias, TOP_K, dim=-1).indices
+    picked = scores.gather(1, ids)
+    weights = picked * routed_scaling_factor / (picked.sum(dim=-1, keepdim=True) + 1e-20)
+    return ids.to(torch.int32), weights.to(torch.bfloat16)
+
+
+def _quantize_mxfp8(latent: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8 of the BF16 ``latent`` [M, 3584] in plain PyTorch, as the quantization of
+    ``kimi_k3_noaux_tc_mxfp8_quant`` does it: groups of 32 along the row, each with an E8M0 scale (a power of two,
+    rounded up from the group's largest magnitude / 448) and the elements divided by it, to E4M3.
+    Returns ``(x_fp8 e4m3 [M, 3584], x_sf uint8 [M, 112])``."""
+    rows, cols = latent.shape
+    groups = latent.float().reshape(rows, cols // _MX_GROUP, _MX_GROUP)
+    wanted = groups.abs().amax(dim=-1) / _E4M3_MAX
+    # ceil(log2(wanted)) without a log: wanted = mantissa * 2^exponent with mantissa in [0.5, 1).
+    mantissa, exponent = torch.frexp(wanted)
+    ceil_log2 = torch.where(mantissa == 0.5, exponent - 1, exponent)
+    biased = (ceil_log2 + 127).clamp(0, 254)
+    scale = torch.exp2((biased - 127).float())
+    quantized = (groups / scale.unsqueeze(-1)).clamp(-_E4M3_MAX, _E4M3_MAX)
+    return quantized.to(torch.float8_e4m3fn).reshape(rows, cols), biased.to(torch.uint8)
 
 
 class MoeFront(OpWrapper):
@@ -129,31 +173,31 @@ class MoeFront(OpWrapper):
         gate_cap: float,
         linear_cap: float,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """The replicated path the target runs today, on every rank.
+        """A plain-PyTorch computation of the same, on every rank.
 
         The documented collective exception to mirroring ``__call__``: it takes the unsharded
-        weights instead of this rank's packed slice and no workspace. FP32 router logits through
-        ``dsv3_router_gemm_op``, the BF16 latent through ``dsv3_fused_a_gemm_op`` (the latent_down
-        projection), ``kimi_k3_noaux_tc_mxfp8_quant`` on both; with ``shared_gate_up_shard``
-        (this rank's ``[2 I, 7168]`` gate rows then up rows) the SiTU of its product, FP32 math
-        rounded to BF16.
+        weights instead of this rank's packed slice and no workspace. The FP32 router logits and the latent_down
+        projection (rounded to BF16) are FP32 matmuls of the BF16 operands, the routing is :func:`_route_top16` and
+        the quantization :func:`_quantize_mxfp8`; with ``shared_gate_up_shard`` (this rank's ``[2 I, 7168]`` gate
+        rows then up rows) the SiTU of its product, FP32 math rounded to BF16. The kernel sums over K in another
+        order (split over ranks and eight K slices), so compare it within the tolerances in the class docstring.
         """
-        trt = torch.ops.trtllm
-        logits = trt.dsv3_router_gemm_op(x, router_weight.t(), None, torch.float32)
-        latent = trt.dsv3_fused_a_gemm_op(x, latent_down_weight.t(), None, None)
-        ids, weights, x_fp8, x_sf = trt.kimi_k3_noaux_tc_mxfp8_quant(
-            logits, e_score_correction_bias, latent, float(routed_scaling_factor)
-        )
+        with true_fp32_matmul():
+            xf = x.float()
+            logits = xf @ router_weight.float().t()
+            latent = (xf @ latent_down_weight.float().t()).to(torch.bfloat16)
+        ids, weights = _route_top16(logits, e_score_correction_bias, float(routed_scaling_factor))
+        x_fp8, x_sf = _quantize_mxfp8(latent)
         shared = None
         if shared_gate_up_shard is not None:
             with true_fp32_matmul():
-                gu = (x.float() @ shared_gate_up_shard.float().t()).to(torch.bfloat16).float()
+                gu = (xf @ shared_gate_up_shard.float().t()).to(torch.bfloat16).float()
             inter = gu.shape[1] // 2
             gate, up = gu[:, :inter], gu[:, inter:]
             g = gate_cap * torch.tanh(gate / gate_cap) * torch.sigmoid(gate)
             u = linear_cap * torch.tanh(up / linear_cap)
             shared = (g * u).to(torch.bfloat16)
-        return ids, weights, x_fp8, x_sf.view(torch.uint8).reshape(x.shape[0], -1), shared
+        return ids, weights, x_fp8, x_sf, shared
 
     def is_valid(
         self,
@@ -247,35 +291,201 @@ def runner_sort_fits(num_tokens: int, local_num_experts: int, tile: int) -> bool
     return _front is not None and _front.runner_sort_fits(num_tokens, local_num_experts, tile)
 
 
-def moe_front_runner_sort(
-    x: torch.Tensor,
-    front_weight: torch.Tensor,
-    e_score_correction_bias: torch.Tensor,
-    routed_scaling_factor: float,
-    workspace: dict,
-    shared_cols: int,
-    gate_cap: float,
-    linear_cap: float,
-    tile: int,
-    local_expert_offset: int,
-    local_num_experts: int,
-) -> tuple:
-    """``moe_front`` that also writes the TRTLLM-Gen MXFP4 runner's routing of this rank's local experts:
-    ``(ids, weights, x_fp8, x_sf, shared, prerouted)`` with ``prerouted`` = ``[expanded_idx_to_permuted_idx,
-    permuted_idx_to_token_idx, total_num_padded_tokens, tile_idx_to_expert_idx, tile_idx_to_mn_limit,
-    num_non_exiting_tiles]`` for token tiles of ``tile`` rows (the layout ``k31_w4a8_moe_cute`` takes as
-    ``prerouted``). The first five outputs are ``moe_front``'s, bit for bit."""
-    return _front.run_moe_front(
-        x,
-        front_weight,
-        e_score_correction_bias,
-        float(routed_scaling_factor),
-        workspace,
-        shared_cols=shared_cols,
-        gate_cap=float(gate_cap),
-        linear_cap=float(linear_cap),
-        sort=(int(tile), int(local_expert_offset), int(local_num_experts), NUM_EXPERTS),
+def sort_reference(
+    ids: torch.Tensor, local_expert_offset: int, local_num_experts: int, tile: int
+) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, torch.Tensor, int]:
+    """The TRTLLM-Gen runner's routing of one rank's local experts, in plain PyTorch, from the top-16 ``ids``
+    ``[M, 16]`` (int32) a front call returned: ``(expanded_idx_to_permuted_idx [M * 16], permuted_idx_to_token_idx
+    [num_tiles * tile], total_num_padded_tokens, tile_idx_to_expert_idx [num_tiles], tile_idx_to_mn_limit
+    [num_tiles], num_tiles)``.
+
+    A routed row (``token * 16 + k``, the expanded index) whose expert lies in ``[local_expert_offset,
+    local_expert_offset + local_num_experts)`` goes to its local expert's slot: the expert's rows are in expanded
+    order, each expert's block is padded to whole tiles of ``tile`` rows and the blocks follow in local expert order
+    (an expert with no rows has no tile). The permuted index of a row is its block's start plus its position in the
+    block; rows of other ranks' experts get -1 (the table is ``-1`` where a permuted slot holds no row)."""
+    rows = ids.shape[0]
+    local = ids.reshape(-1).long() - local_expert_offset
+    expanded = torch.nonzero((local >= 0) & (local < local_num_experts)).flatten()
+    expert = local[expanded]
+    counts = torch.bincount(expert, minlength=local_num_experts)[:local_num_experts]
+    tiles = (counts + tile - 1) // tile
+    start = (torch.cumsum(tiles, 0) - tiles) * tile
+    num_tiles = int(tiles.sum())
+    order = torch.argsort(expert * (rows * TOP_K) + expanded)
+    expanded_sorted, expert_sorted = expanded[order], expert[order]
+    position = torch.arange(expanded_sorted.numel(), device=ids.device)
+    permuted = start[expert_sorted] + position - (torch.cumsum(counts, 0) - counts)[expert_sorted]
+    to_permuted = torch.full((rows * TOP_K,), -1, dtype=torch.int32, device=ids.device)
+    to_permuted[expanded_sorted] = permuted.int()
+    to_token = torch.full((num_tiles * tile,), -1, dtype=torch.int32, device=ids.device)
+    to_token[permuted] = (expanded_sorted // TOP_K).int()
+    tile_expert = torch.repeat_interleave(torch.arange(local_num_experts, device=ids.device), tiles)
+    tile_limit = torch.minimum(
+        (torch.arange(num_tiles, device=ids.device) + 1) * tile,
+        start[tile_expert] + counts[tile_expert],
+    )
+    return (
+        to_permuted,
+        to_token,
+        num_tiles * tile,
+        tile_expert.int(),
+        tile_limit.int(),
+        num_tiles,
     )
 
+
+def _sort_cell(
+    rows: int, why: str, tile: int, offset: int, local: int, shared: bool = False
+) -> Cell:
+    cell = _cell(4, rows, why, shared=shared)
+    return Cell(why=why, spec=dict(cell.spec, tile=tile, offset=offset, local=local))
+
+
+class MoeFrontRunnerSort(OpWrapper):
+    """:class:`MoeFront` that also writes the TRTLLM-Gen MXFP4 runner's routing of this rank's local experts.
+
+    ``__call__`` returns ``(ids, weights, x_fp8, x_sf, shared, prerouted)``: ``moe_front``'s five outputs, bit for
+    bit, and ``prerouted`` = ``[expanded_idx_to_permuted_idx, permuted_idx_to_token_idx, total_num_padded_tokens,
+    tile_idx_to_expert_idx, tile_idx_to_mn_limit, num_non_exiting_tiles]`` for token tiles of ``tile`` rows over
+    the ``local_num_experts`` experts from ``local_expert_offset`` (the layout ``k31_w4a8_moe_cute`` takes as
+    ``prerouted``: the decoder's fold path at 6..32 rows consumes it directly, so a wrong slot sends a routed row
+    to the wrong local expert).
+
+    ``reference`` is :meth:`MoeFront.reference`'s five outputs and ``None`` for ``prerouted``: the tables follow the
+    order of the experts in each row of the kernel's ``ids`` (a top-16 whose order may differ from the reference's),
+    so they are gated by :func:`sort_reference` on the ``ids`` of the call itself, at every cell's offset.
+    """
+
+    ARCHS = frozenset({Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        _sort_cell(1, "one decode row, all experts local, tile 8", tile=8, offset=0, local=896),
+        _sort_cell(
+            6, "one request x 6 rows, all experts local, tile 8", tile=8, offset=0, local=896
+        ),
+        _sort_cell(
+            24, "TEP16 B4 verify (24 rows), MoE TP8 x EP1: tile 16", tile=16, offset=0, local=896
+        ),
+        _sort_cell(
+            6,
+            "MoE TP4 x EP2: the second rank's 448 local experts (nonzero offset)",
+            tile=8,
+            offset=448,
+            local=448,
+        ),
+        _sort_cell(
+            24,
+            "MoE TP2 x EP4: the third rank's 224 local experts (nonzero offset)",
+            tile=16,
+            offset=448,
+            local=224,
+        ),
+        _sort_cell(
+            32,
+            "the front's row limit, the last rank of EP8: 112 experts from 784",
+            tile=16,
+            offset=784,
+            local=112,
+        ),
+    )
+
+    note = """
+    The first five outputs are gated as ``MoeFront``'s; the tables by ``sort_reference`` on the call's own ids.
+    ``tile`` is a token tile of the experts' GEMMs (``runner_sort_fits`` says whether the kernel serves a
+    ``(rows, local_num_experts, tile)``); the experts sort themselves above its limits.
+    """
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        front_weight: torch.Tensor,
+        e_score_correction_bias: torch.Tensor,
+        routed_scaling_factor: float,
+        workspace: dict,
+        shared_cols: int,
+        gate_cap: float,
+        linear_cap: float,
+        tile: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+    ) -> tuple:
+        return _front.run_moe_front(
+            x,
+            front_weight,
+            e_score_correction_bias,
+            float(routed_scaling_factor),
+            workspace,
+            shared_cols=shared_cols,
+            gate_cap=float(gate_cap),
+            linear_cap=float(linear_cap),
+            sort=(int(tile), int(local_expert_offset), int(local_num_experts), NUM_EXPERTS),
+        )
+
+    def reference(
+        self,
+        x: torch.Tensor,
+        latent_down_weight: torch.Tensor,
+        router_weight: torch.Tensor,
+        e_score_correction_bias: torch.Tensor,
+        routed_scaling_factor: float,
+        shared_gate_up_shard: Optional[torch.Tensor],
+        gate_cap: float,
+        linear_cap: float,
+        tile: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+    ) -> tuple:
+        """:meth:`MoeFront.reference`'s outputs and ``None`` for ``prerouted`` (see the class docstring); like it,
+        it takes the unsharded weights instead of this rank's packed slice and no workspace."""
+        return (
+            *moe_front.reference(
+                x,
+                latent_down_weight,
+                router_weight,
+                e_score_correction_bias,
+                routed_scaling_factor,
+                shared_gate_up_shard,
+                gate_cap,
+                linear_cap,
+            ),
+            None,
+        )
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        front_weight: torch.Tensor,
+        e_score_correction_bias: torch.Tensor,
+        routed_scaling_factor: float,
+        workspace: dict,
+        shared_cols: int,
+        gate_cap: float,
+        linear_cap: float,
+        tile: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+    ) -> None:
+        moe_front.is_valid(
+            x,
+            front_weight,
+            e_score_correction_bias,
+            routed_scaling_factor,
+            workspace,
+            shared_cols,
+            gate_cap,
+            linear_cap,
+        )
+        assert (
+            0 <= local_expert_offset and local_expert_offset + local_num_experts <= NUM_EXPERTS
+        ), "the local experts must lie within the 896 routed experts"
+        assert runner_sort_fits(x.shape[0], local_num_experts, tile), (
+            f"the runner sort does not serve {x.shape[0]} rows over {local_num_experts} local experts "
+            f"with tiles of {tile} rows"
+        )
+
+
+#: ``moe_front`` that also writes the runner's routing of this rank's local experts (:class:`MoeFrontRunnerSort`).
+moe_front_runner_sort = MoeFrontRunnerSort()
 
 moe_front = MoeFront()
