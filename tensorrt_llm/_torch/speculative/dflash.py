@@ -2642,16 +2642,19 @@ class DFlashWorker(SpecWorkerBase):
         ctx_store: bool = False,
         prefill_store: bool = False,
         qk_norm_rope_append: bool = False,
+        qkv_norm_rope_append: bool = False,
     ) -> None:
         """Declare which installed hooks write a draft KV pool in another dtype than the drafter's activations
         (draft_kv_dtype) themselves: the fused context store, the fused prefill store, the draft model's fused q / k
-        norm + RoPE + append. Each then takes its stock inputs (in the activation dtype) and must leave the pool exactly
-        as the stock conversion (`dflash_kv_for_pool`) and write would; the others stand down on such a pool (the
-        default)."""
+        norm + RoPE + append, the draft model's fused q | k | v projection + norm + RoPE + append. Each then takes its
+        stock inputs (in the activation dtype) and must leave the pool exactly as the stock conversion
+        (`dflash_kv_for_pool`) and write would; the others stand down on such a pool (the default)."""
         self._ctx_store_writes_pool_dtype = bool(ctx_store)
         self._prefill_store_writes_pool_dtype = bool(prefill_store)
         if hasattr(draft_model, "_dflash_qk_append_writes_pool_dtype"):
             draft_model._dflash_qk_append_writes_pool_dtype = bool(qk_norm_rope_append)
+        if hasattr(draft_model, "_dflash_qkv_append_writes_pool_dtype"):
+            draft_model._dflash_qkv_append_writes_pool_dtype = bool(qkv_norm_rope_append)
 
     def _ctx_input_dtype(self) -> torch.dtype:
         """Dtype the stored context is projected in: the cache's own, or the drafter's activation dtype when the pool

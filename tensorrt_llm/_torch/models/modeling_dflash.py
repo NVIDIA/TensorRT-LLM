@@ -1743,9 +1743,11 @@ class DFlashForCausalLM(nn.Module):
     # allocates the draft pool in it; only torch.float8_e4m3fn on the TRTLLM backend's K/V pool is supported, whose
     # block K/V are converted (saturating, unit scale) on append. Set by a model before the KV cache is created.
     draft_kv_dtype: Optional[torch.dtype] = None
-    # Whether the installed fused q / k norm + RoPE + append writes such a pool's dtype itself
-    # (DFlashWorker.enable_pool_dtype_writers); otherwise it stands down on such a pool.
+    # Whether the installed fused q / k norm + RoPE + append, and the installed fused q | k | v projection + norm +
+    # RoPE + append, write such a pool's dtype themselves (DFlashWorker.enable_pool_dtype_writers); otherwise each
+    # stands down on such a pool.
     _dflash_qk_append_writes_pool_dtype = False
+    _dflash_qkv_append_writes_pool_dtype = False
 
     def _get_cos_sin_cache(self) -> torch.Tensor:
         """Return the flashinfer-style cos/sin cache for the drafter.
@@ -2435,6 +2437,7 @@ class DFlashForCausalLM(nn.Module):
                 self._dflash_fused_qkv_norm_rope_append is not None
                 and use_fused_rope
                 and self.dflash_attention_backend == "TRTLLM"
+                and (not kv_converts or self._dflash_qkv_append_writes_pool_dtype)
             ):
                 assert paged_layout is not None
                 _, _, _, kv_indices, kv_indptr, _ = paged_layout
