@@ -352,6 +352,26 @@ class SkipSoftmaxScheduler:
             disabled_until_timestep=disabled_until_timestep,
         )
 
+    def resolve_thresholds(
+        self,
+        *,
+        timestep: Any = None,
+        graph_phase: Optional[int] = None,
+    ) -> tuple[float, float]:
+        """Return the prefill and decode thresholds for this step.
+
+        Use the caller's graph phase when available. Reading the timestep
+        tensor during CUDA graph capture would synchronize the device.
+        """
+        if graph_phase is None:
+            graph_phase = graph_phase_for_timestep(
+                timestep,
+                disabled_until_timestep=self.disabled_until_timestep,
+            )
+        if graph_phase == 0:
+            return 0.0, 0.0
+        return self.threshold_scale_factor_prefill, self.threshold_scale_factor_decode
+
     def get_runtime_params(
         self,
         *,
@@ -359,26 +379,13 @@ class SkipSoftmaxScheduler:
         timestep: Any = None,
         graph_phase: Optional[int] = None,
     ) -> SparseRuntimeParams:
-        """Set skip-softmax thresholds on the supplied per-call parameters or a new instance.
-
-        ``graph_phase`` lets a caller that already resolved the dense-prefix
-        phase host-side (the CUDA-graph runner does, to build its key) pass it
-        in, so this never has to read ``timestep`` -- a ``.item()`` on a CUDA
-        tensor -- while a graph is being captured.
-        """
+        """Set skip-softmax thresholds on the supplied per-call parameters or a new instance."""
         if runtime_params is None:
             runtime_params = SparseRuntimeParams()
-        if graph_phase is None:
-            graph_phase = graph_phase_for_timestep(
-                timestep,
-                disabled_until_timestep=self.disabled_until_timestep,
-            )
-        if graph_phase == 0:
-            runtime_params.threshold_scale_factor_prefill = 0.0
-            runtime_params.threshold_scale_factor_decode = 0.0
-        else:
-            runtime_params.threshold_scale_factor_prefill = self.threshold_scale_factor_prefill
-            runtime_params.threshold_scale_factor_decode = self.threshold_scale_factor_decode
+        (
+            runtime_params.threshold_scale_factor_prefill,
+            runtime_params.threshold_scale_factor_decode,
+        ) = self.resolve_thresholds(timestep=timestep, graph_phase=graph_phase)
         return runtime_params
 
 
