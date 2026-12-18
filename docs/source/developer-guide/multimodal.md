@@ -39,7 +39,7 @@ Text-only requests do not need a Params aggregate. Live cache references and
 CUDA events stay in the executor rather than the cross-process payload.
 
 The worker converts the processor-side `multimodal_input` to C++ fields and
-preserves it for resubmission and disaggregated responses. Persistent encoder
+preserves it for resubmission and encoder responses. Persistent encoder
 caching lazily reconstructs a Python `MultimodalInput` per request. Selected
 inputs copy this wrapper before slicing its hashes. Prefill and termination
 cleanup clear the executor-owned copy.
