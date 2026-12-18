@@ -87,6 +87,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import KvCacheBlockReuse, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     NoTarget,
@@ -102,6 +103,8 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCache
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -826,6 +829,16 @@ def _check_construction(model_config: ModelConfig) -> None:
         raise NoTarget("the tp16_moetp16ep1 target needs other settings: " + "; ".join(unmet))
 
 
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """The breakable prefill graph, whose segments the KDA core runs eagerly between.
+
+    Nothing in the target is written for torch.compile, which the piecewise graph needs.
+    """
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+@KvCacheBlockReuse.unsupported()
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp16ep1(
     DecoderModelForCausalLM[KimiLinearModel, PretrainedConfig]
 ):
@@ -882,6 +895,8 @@ class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp16ep1(
         model_config._frozen = False
         model_config.pretrained_config = self.config
         model_config._frozen = True
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.load(self, weights)
@@ -1062,10 +1077,11 @@ class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp16ep1(
         resource_manager=None,
         **kwargs,
     ) -> torch.Tensor:
-        if kwargs.pop("multimodal_params", None):
-            raise ValueError(
-                "this Kimi K3 target is text only: it loads no vision tower, and a request carried image input"
-            )
+        multimodal_params = kwargs.pop("multimodal_params", None) or []
+        if any(
+            p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal_params
+        ):
+            raise ValueError("this Kimi K3 target is text only and cannot process multimodal input")
         if not self._step_checked:
             self._check_step_contract(attn_metadata)
         hidden_states = self.model(

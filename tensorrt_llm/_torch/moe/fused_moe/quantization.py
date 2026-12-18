@@ -20,7 +20,7 @@ import threading
 from abc import ABC, abstractmethod
 from enum import Enum, auto
 from typing import (Callable, Dict, Iterable, Iterator, List, NamedTuple,
-                    Optional, Tuple, Union)
+                    Optional, Tuple)
 
 import torch
 import torch.nn.functional as F
@@ -30,20 +30,24 @@ from tensorrt_llm._torch.mmap_utils import advise_tensor_pageout
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (TensorParallelMode,
                                                 load_weight_shard)
+from tensorrt_llm._torch.moe.core.cutedsl import weights as cutedsl_weights
+from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as trtllm_gen_nvfp4
+from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
+    trtllmgen_maybe_get_cached_w2_permute_indices,
+    trtllmgen_maybe_get_cached_w3_w1_permute_indices)
 from tensorrt_llm._torch.utils import (ActivationType,
                                        replace_parameter_and_save_metadata,
                                        swizzle_sf, unswizzle_sf)
 from tensorrt_llm._utils import (get_sm_version, is_device_integrated,
                                  is_sm_100f, is_sm_120f)
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 from tensorrt_llm.quantization.functional import \
     preprocess_weights_for_mixed_gemm
 from tensorrt_llm.quantization.utils.fp4_utils import (
     NVFP4_PLUS_SF_VEC_SIZE, NVFP4_SF_VEC_SIZE, e8m0_to_ue5m3, float4_e2m1x2,
-    float4_sf_dtype, get_reorder_rows_for_gated_act_gemm_row_indices,
-    get_shuffle_matrix_a_row_indices, get_shuffle_matrix_sf_a_row_indices,
-    nvfp4_scaling_vector_size)
+    float4_sf_dtype, nvfp4_scaling_vector_size)
 from tensorrt_llm.quantization.utils.fp8_utils import (
     resmooth_to_fp8_e8m0, transform_sf_into_required_layout)
 
@@ -144,63 +148,6 @@ class FusedMoEQuantScalesMXFP8(NamedTuple):
     fc2_weight_block_scale: torch.Tensor
 
 
-def trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-        dst_w3_w1_weight: torch.Tensor,
-        cache_permute_indices: Dict[tuple, torch.Tensor],
-        epilogue_tile_m: int,
-        num_elts_per_sf: Union[None, int] = None,
-        is_gated_act_gemm: bool = True) -> torch.Tensor:
-    # The gated flag is part of the key. The quant methods keep one cache per
-    # class, so a gated layer and a non-gated one with the same w3/w1 shape
-    # would otherwise share an entry, and the second would get the row order
-    # of the first.
-    gated = bool(is_gated_act_gemm)
-    key = (dst_w3_w1_weight.shape, "w31", int(num_elts_per_sf or -1), gated)
-
-    if key not in cache_permute_indices:
-        # Get permute indices and chain them together
-        if is_gated_act_gemm:
-            permute0 = get_reorder_rows_for_gated_act_gemm_row_indices(
-                dst_w3_w1_weight)
-        else:
-            permute0 = torch.arange(dst_w3_w1_weight.shape[0], dtype=torch.long)
-        if num_elts_per_sf is None:
-            permute1 = get_shuffle_matrix_a_row_indices(
-                dst_w3_w1_weight, epilogue_tile_m=epilogue_tile_m)
-        else:
-            permute1 = get_shuffle_matrix_sf_a_row_indices(
-                dst_w3_w1_weight,
-                epilogue_tile_m=epilogue_tile_m,
-                num_elts_per_sf=num_elts_per_sf)
-        # Memoize permute indices as recompute is **very** costly
-        cache_permute_indices[key] = permute0[permute1].to(
-            dst_w3_w1_weight.device)
-    permute_indices = cache_permute_indices[key]
-    return permute_indices
-
-
-def trtllmgen_maybe_get_cached_w2_permute_indices(
-        dst_w2_weight: torch.Tensor,
-        cache_permute_indices: Dict[tuple[tuple[int, int, int], str],
-                                    torch.Tensor],
-        epilogue_tile_m: int,
-        num_elts_per_sf: Union[None, int] = None) -> torch.Tensor:
-    key = (dst_w2_weight.shape, "w2", int(num_elts_per_sf or -1))
-    if key not in cache_permute_indices:
-        if num_elts_per_sf is None:
-            permute_indices = (get_shuffle_matrix_a_row_indices(
-                dst_w2_weight, epilogue_tile_m).to(dst_w2_weight.device))
-        else:
-            permute_indices = (get_shuffle_matrix_sf_a_row_indices(
-                dst_w2_weight,
-                epilogue_tile_m=epilogue_tile_m,
-                num_elts_per_sf=num_elts_per_sf).to(dst_w2_weight.device))
-        # Memoize permute indices as recompute is **very** costly
-        cache_permute_indices[key] = permute_indices
-    permute_indices = cache_permute_indices[key]
-    return permute_indices
-
-
 def maybe_pad_for_mxfp4(weight: torch.Tensor,
                         col_alignment: int,
                         row_alignment: Optional[int] = None) -> torch.Tensor:
@@ -273,39 +220,8 @@ def _slice_logical_tp_shard(module: torch.nn.Module, tensor: torch.Tensor,
     return _pad_tensor_to_shape(shard, tuple(dst_shape)).to(device)
 
 
-def interleave_linear_and_gate(x: torch.Tensor,
-                               group_size: int = 64,
-                               dim: int = -1) -> torch.Tensor:
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
-
-
-def interleave_gate_and_linear(x: torch.Tensor,
-                               group_size: int = 16,
-                               dim: int = -1) -> torch.Tensor:
-    """Interleave a ``[linear | gate]`` FC1 tensor into ``[gate, linear]`` groups.
-
-    Same input contract as ``interleave_linear_and_gate`` (the two halves of
-    ``dim`` are the linear/up and gate projections), but every group of
-    ``group_size`` rows leads with the gate half. ``group_size=16`` is the FC1
-    B / block-scale row order the Rubin (SM107) NVFP4 CuTe DSL kernels read.
-    """
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.flip(dim).transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
+interleave_linear_and_gate = cutedsl_weights.interleave_linear_and_gate
+interleave_gate_and_linear = cutedsl_weights.interleave_gate_and_linear
 
 
 class EplbSupportStatus(Enum):
@@ -493,6 +409,7 @@ class FusedMoEMethodBase(ABC):
         for local_slot_id, expert_id in enumerate(load_expert_ids):
             # expert_idx is the local slot index of current rank
             expert_idx = local_slot_id
+            w1_bias = w3_bias = w2_bias = None
 
             if weight_loading_mode in [
                     MoEWeightLoadingMode.VANILLA,
@@ -576,6 +493,8 @@ class FusedMoEMethodBase(ABC):
                 raise NotImplementedError(
                     f"Partial loading is not supported for {type(self).__name__}"
                 )
+        self._check_checkpoint_weights(module, weights, allow_partial_loading)
+
         additional_kargs = {}
         if "allow_partial_loading" in inspect.getfullargspec(
                 self.load_expert_weights_to_dst).args:
@@ -617,6 +536,7 @@ class FusedMoEMethodBase(ABC):
                     device='cpu')
                 setattr(module, 'local_shared_w2_tensors',
                         local_shared_w2_tensors)
+            local_shared_w3_w1_bias_tensors = local_shared_w2_bias_tensors = None
             if module.bias:
                 if getattr(module, 'local_shared_w3_w1_bias_tensors',
                            None) is not None:
@@ -728,6 +648,21 @@ class FusedMoEMethodBase(ABC):
     def post_load_weights(self, module: torch.nn.Module) -> None:
         self.transform_weights(module)
         self.cache_derived_state(module)
+
+    def _check_checkpoint_weights(self, module: torch.nn.Module, weights: Dict,
+                                  allow_partial_loading: bool) -> None:
+        """Refuse a checkpoint bucket this method cannot load.
+
+        ``load_weights`` calls it before it writes anything, so a refused
+        bucket leaves the module's weights and scales as they were. Raises
+        ``ValueError``; accepts every bucket here.
+
+        Args:
+            module: The MoE module being loaded.
+            weights: The checkpoint tensors of this bucket.
+            allow_partial_loading: Whether the bucket may hold only part of
+                each expert.
+        """
 
     def load_quant_scales(self, module: torch.nn.Module, weights: List[Dict]):
         pass
@@ -2114,7 +2049,12 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
         assert self.device.type == "cuda"
 
         # fc31 scales
+        all_w3_w1_weight_scale_2_greater = all_w2_weight_scale_2 = None
         w4a8_custom = module.weight_loading_mode == MoEWeightLoadingMode.W4A8_CUSTOM
+        has_pre_quant_scale = (module.sm_version != 90
+                               or module.quant_config.pre_quant_scale
+                               or 'pre_quant_scale'
+                               not in module.quant_config.model_fields_set)
         if w4a8_custom:
             weight_scale_name = "weight_scale_inv"
         else:
@@ -2148,31 +2088,6 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 (torch.ones_like(module.fc31_alpha, device=self.device) *
                  all_w3_w1_input_scales_max).float())
         else:
-            # In vanilla ckpt (at least from ModelOpt), per-tensor input_scale and per-channel pre_quant_scale are separately stored
-            all_w3_pre_quant_scales = [
-                load_weight_shard(weights[f"{expert_id}.w3.pre_quant_scale"],
-                                  module.tp_size,
-                                  module.tp_rank,
-                                  TensorParallelMode.ROW,
-                                  device=self.device)
-                for expert_id in module.initial_local_expert_ids
-            ]
-            all_w1_pre_quant_scales = [
-                load_weight_shard(weights[f"{expert_id}.w1.pre_quant_scale"],
-                                  module.tp_size,
-                                  module.tp_rank,
-                                  TensorParallelMode.ROW,
-                                  device=self.device)
-                for expert_id in module.initial_local_expert_ids
-            ]
-            all_w3_w1_pre_quant_scales_greater = torch.max(
-                torch.stack([
-                    torch.stack(all_w3_pre_quant_scales),
-                    torch.stack(all_w1_pre_quant_scales)
-                ]).to(module.dtype),
-                dim=0,
-            ).values.permute(1, 0)
-
             all_w3_w1_input_scales_greater = torch.max(
                 torch.stack([
                     torch.stack(all_w3_input_scales),
@@ -2180,14 +2095,39 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 ]).to(module.dtype),
                 dim=0,
             ).values
-
-            all_w3_w1_pre_quant_scales_div_input_scales = (
-                all_w3_w1_pre_quant_scales_greater *
-                (1 / all_w3_w1_input_scales_greater.reshape(
-                    1, module.expert_size_per_partition).float()))
-
-            module.fc31_act_scale.data.copy_(
-                all_w3_w1_pre_quant_scales_div_input_scales.permute(1, 0))
+            input_scale_reciprocals = 1 / all_w3_w1_input_scales_greater.reshape(
+                module.expert_size_per_partition, 1).float()
+            if has_pre_quant_scale:
+                all_w3_pre_quant_scales = [
+                    load_weight_shard(
+                        weights[f"{expert_id}.w3.pre_quant_scale"],
+                        module.tp_size,
+                        module.tp_rank,
+                        TensorParallelMode.ROW,
+                        device=self.device)
+                    for expert_id in module.initial_local_expert_ids
+                ]
+                all_w1_pre_quant_scales = [
+                    load_weight_shard(
+                        weights[f"{expert_id}.w1.pre_quant_scale"],
+                        module.tp_size,
+                        module.tp_rank,
+                        TensorParallelMode.ROW,
+                        device=self.device)
+                    for expert_id in module.initial_local_expert_ids
+                ]
+                all_w3_w1_pre_quant_scales_greater = torch.max(
+                    torch.stack([
+                        torch.stack(all_w3_pre_quant_scales),
+                        torch.stack(all_w1_pre_quant_scales)
+                    ]).to(module.dtype),
+                    dim=0,
+                ).values
+                module.fc31_act_scale.data.copy_(
+                    all_w3_w1_pre_quant_scales_greater *
+                    input_scale_reciprocals)
+            else:
+                module.fc31_act_scale.data.copy_(input_scale_reciprocals)
             # In vanilla ckpt (at least from ModelOpt), per-tensor weight_scale_2 is separately stored
             all_w3_weight_scale_2 = [
                 load_weight_shard(weights[f"{expert_id}.w3.weight_scale_2"],
@@ -2276,26 +2216,27 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 (torch.ones_like(module.fc2_alpha, device=self.device) *
                  all_w2_input_scales_max).float())
         else:
-            # In vanilla ckpt (at least from ModelOpt), per-tensor input_scale and per-channel pre_quant_scale are separately stored
-            all_w2_pre_quant_scales = [
-                load_weight_shard(weights[f"{expert_id}.w2.pre_quant_scale"],
-                                  module.tp_size,
-                                  module.tp_rank,
-                                  TensorParallelMode.COLUMN,
-                                  device=self.device)
-                for expert_id in module.initial_local_expert_ids
-            ]
-            all_w2_pre_quant_scales = torch.stack(all_w2_pre_quant_scales).to(
-                module.dtype)
             all_w2_input_scales = torch.stack(all_w2_input_scales).to(
                 module.dtype)
-            all_w2_pre_quant_scales_div_input_scales = (
-                all_w2_pre_quant_scales.permute(1, 0) *
-                (1 / (all_w2_input_scales.reshape(
-                    module.expert_size_per_partition).float()))).permute(1, 0)
-            module.fc2_act_scale.data.copy_(
-                all_w2_pre_quant_scales_div_input_scales.reshape(
-                    module.fc2_act_scale.shape))
+            input_scale_reciprocals = 1 / all_w2_input_scales.reshape(
+                module.expert_size_per_partition, 1, 1).float()
+            if has_pre_quant_scale:
+                all_w2_pre_quant_scales = [
+                    load_weight_shard(
+                        weights[f"{expert_id}.w2.pre_quant_scale"],
+                        module.tp_size,
+                        module.tp_rank,
+                        TensorParallelMode.COLUMN,
+                        device=self.device)
+                    for expert_id in module.initial_local_expert_ids
+                ]
+                all_w2_pre_quant_scales = torch.stack(
+                    all_w2_pre_quant_scales).to(module.dtype)
+                module.fc2_act_scale.data.copy_(
+                    all_w2_pre_quant_scales.unsqueeze(-1) *
+                    input_scale_reciprocals)
+            else:
+                module.fc2_act_scale.data.copy_(input_scale_reciprocals)
             # In vanilla ckpt (at least from ModelOpt), per-tensor weight_scale_2 is separately stored
             all_w2_weight_scale_2 = [
                 load_weight_shard(weights[f"{expert_id}.w2.weight_scale_2"],
@@ -2905,6 +2846,20 @@ class NVFP4FusedMoEMethod(FusedMoEMethodBase):
                     "pre_quant_scale (NVFP4_AWQ / NVFP4_ARC) is not supported "
                     "with non-gated activations.")
 
+        self._check_expert_scales(module,
+                                  global_expert_id,
+                                  block_scales={
+                                      "w1": w1_weight_scale,
+                                      "w2": w2_weight_scale,
+                                      "w3": w3_weight_scale
+                                  },
+                                  has_global_scale={
+                                      "w1": w1_weight_scale_2 is not None,
+                                      "w2": w2_weight_scale_2 is not None,
+                                      "w3": w3_weight_scale_2 is not None
+                                  },
+                                  complete=("w1", "w2", "w3"))
+
         # Cutlass stages the two halves of w3_w1 per expert and needs the slot
         # id as the staging key; other backends write straight through.
         w3_w1_weight_kargs = {}
@@ -2969,6 +2924,111 @@ class NVFP4FusedMoEMethod(FusedMoEMethodBase):
         # by the load_weights this path replaces.
         module._weights_loaded = True
         module._streamed_expert_slots.add(local_slot_id)
+
+    def _check_expert_scales(self, module: torch.nn.Module, expert_id: int,
+                             block_scales: Dict[str, Optional[torch.Tensor]],
+                             has_global_scale: Dict[str, bool],
+                             complete: Tuple[str, ...]) -> None:
+        """Refuse a checkpoint expert whose scales this method would misload.
+
+        The scale loaders take what they are given without a shape check:
+        most of them zero-pad a block scale that is narrower than its
+        destination, which leaves the blocks past its end with a zero scale,
+        so an expert stored in another format (an MXFP4 expert has one E8M0
+        scale per 32 inputs and no global scales) would load without an error
+        and compute garbage.
+
+        Args:
+            module: The MoE module being loaded.
+            expert_id: The checkpoint expert, for the messages.
+            block_scales: ``{projection: block scale or None}`` of what the
+                load carries; every block scale given must be a 2-D tensor
+                with one column per ``module.scaling_vector_size`` inputs.
+            has_global_scale: ``{projection: whether the load carries its
+                weight_scale_2}``.
+            complete: The projections that must carry their block scale and,
+                when the checkpoint has global scales, their weight_scale_2,
+                which every alpha is computed from.
+        """
+        projections = {"w1": module.hidden_size, "w2": module.intermediate_size}
+        if module.is_gated_activation:
+            projections["w3"] = module.hidden_size
+        method = type(self).__name__
+        svs = module.scaling_vector_size
+        for proj, in_features in projections.items():
+            name = f"{expert_id}.{proj}.weight_scale"
+            scale = block_scales.get(proj)
+            if scale is None:
+                if proj in complete:
+                    raise ValueError(
+                        f"MoE layer {module.layer_idx}: the checkpoint has no "
+                        f"{name}; {method} needs one block scale per {svs} "
+                        f"inputs.")
+            else:
+                needed = ceil_div(in_features, svs)
+                if scale.dim() != 2:
+                    raise ValueError(
+                        f"MoE layer {module.layer_idx}: {name} has shape "
+                        f"{tuple(scale.shape)}; {method} expects a 2-D block "
+                        f"scale with {needed} columns.")
+                if scale.shape[-1] < needed:
+                    raise ValueError(
+                        f"MoE layer {module.layer_idx}: {name} has shape "
+                        f"{tuple(scale.shape)}; {method} expects one scale "
+                        f"per {svs} inputs, {needed} columns for {in_features} "
+                        f"inputs. The checkpoint stores these experts in a "
+                        f"different quantization format (e.g. MXFP4, one "
+                        f"scale per 32 inputs) than the one configured for "
+                        f"this layer.")
+            if (proj in complete and self.checkpoint_has_global_scales
+                    and not has_global_scale.get(proj, False)):
+                raise ValueError(
+                    f"MoE layer {module.layer_idx}: the checkpoint has no "
+                    f"{expert_id}.{proj}.weight_scale_2; {method} needs the "
+                    f"global weight scale of every projection.")
+
+    def _check_checkpoint_expert(self,
+                                 module: torch.nn.Module,
+                                 weights: Dict,
+                                 expert_id: int,
+                                 require_complete: bool = True) -> None:
+        """``_check_expert_scales`` for one expert of a checkpoint dict.
+
+        Every block scale ``weights`` carries is checked. With
+        ``require_complete``, as on a full load, each projection whose weight
+        ``weights`` carries also needs its block scale and global scale; a
+        partial reload may send a weight and its scales in different buckets,
+        so it only has the widths of its scales checked.
+        """
+        if module.weight_loading_mode != MoEWeightLoadingMode.VANILLA:
+            return
+        projections = ("w1", "w2", "w3")
+        self._check_expert_scales(
+            module,
+            expert_id,
+            block_scales={
+                proj: weights.get(f"{expert_id}.{proj}.weight_scale")
+                for proj in projections
+            },
+            has_global_scale={
+                proj: f"{expert_id}.{proj}.weight_scale_2" in weights
+                for proj in projections
+            },
+            complete=tuple(proj for proj in projections if require_complete
+                           and f"{expert_id}.{proj}.weight" in weights))
+
+    def _check_checkpoint_weights(self, module: torch.nn.Module, weights: Dict,
+                                  allow_partial_loading: bool) -> None:
+        """``_check_checkpoint_expert`` for every expert this rank loads."""
+        expert_ids = list(module.initial_local_expert_ids)
+        if self.need_load_shared_weights(module):
+            expert_ids += module.layer_load_balancer.get_load_expert_ids()
+        for expert_id in dict.fromkeys(expert_ids):
+            self._check_checkpoint_expert(
+                module,
+                weights,
+                expert_id,
+                require_complete=not allow_partial_loading)
 
     def load_fp4_weight_block_scales(
             self,
@@ -4031,9 +4091,7 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         Blackwell kernels consume ``[up64, gate64]`` groups. Weights and their
         block scales go through the same permutation.
         """
-        if get_sm_version() == 107:
-            return interleave_gate_and_linear(x, group_size=16, dim=0)
-        return interleave_linear_and_gate(x, group_size=64, dim=0)
+        return cutedsl_weights.pack_nvfp4_fc1_rows(x, sm=get_sm_version())
 
     @staticmethod
     def _interleave_w3_w1_weight(dst_w3_w1_weight: torch.Tensor):
@@ -4149,7 +4207,8 @@ class NVFP4PlusCuteDslFusedMoEMethod(NVFP4CuteDslFusedMoEMethod):
     unsupported_scale_suffixes = ("input_scale", "weight_scale_2",
                                   "pre_quant_scale")
 
-    def load_quant_scales(self, module: torch.nn.Module, weights: Dict) -> None:
+    def _check_checkpoint_weights(self, module: torch.nn.Module, weights: Dict,
+                                  allow_partial_loading: bool) -> None:
         unsupported = sorted(key for key in weights
                              if key.endswith(self.unsupported_scale_suffixes))
         if unsupported:
@@ -4158,7 +4217,8 @@ class NVFP4PlusCuteDslFusedMoEMethod(NVFP4CuteDslFusedMoEMethod):
                 "input_scale, weight_scale_2 or pre_quant_scale, but this "
                 f"checkpoint has {', '.join(unsupported[:3])}"
                 f"{' ...' if len(unsupported) > 3 else ''}")
-        super().load_quant_scales(module, weights)
+        super()._check_checkpoint_weights(module, weights,
+                                          allow_partial_loading)
 
     def load_expert_w3_w1_weight_scale_nvfp4(
             self,
@@ -4326,7 +4386,7 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # CUDA-graph workspace must match the stored tensors.
         b12x_intermediate_size = w2_in_dim
 
-        module.b12x_wrapper = B12xMoEWrapper(
+        wrapper = B12xMoEWrapper(
             num_experts=module.num_experts,
             top_k=module.routing_method.experts_per_token,
             hidden_size=module.hidden_size,
@@ -4337,7 +4397,9 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             quant_mode="w4a16" if is_w4a16_nvfp4 else "nvfp4",
         )
 
-        # Replace the wrapper's per-instance output buffer with a shared one.
+        # Replace the wrapper's per-instance output buffer with a shared one
+        # before overwriting ``module.b12x_wrapper`` so a same-layer refit
+        # keeps the existing weak-pool entry and output address alive.
         # Layers run sequentially on a single stream, and a multi-chunk forward
         # copies every chunk but the last out of it, the trailing ``torch.cat``
         # the last (the backend declares ``run_moe_reuses_buffers``), so a
@@ -4345,15 +4407,15 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # ``(num_moe_layers - 1) * max_num_tokens * hidden_size * 2`` bytes —
         # ~2.5 GB on Nemotron-Super-120B with ``max_num_tokens=2048``,
         # ``hidden=8192``, bf16, 80 MoE layers.
-        if module.b12x_wrapper._moe_output is not None:
-            buf = module.b12x_wrapper._moe_output
+        if wrapper._moe_output is not None:
+            buf = wrapper._moe_output
             key = (buf.shape[0], buf.shape[1], buf.dtype, str(buf.device))
-            shared = _SHARED_MOE_OUTPUT_BUF.get(key)
-            if shared is None:
-                _SHARED_MOE_OUTPUT_BUF[key] = buf
-            else:
+            shared = _SHARED_MOE_OUTPUT_BUF.setdefault(key, buf)
+            if shared is not buf:
                 # Free the freshly allocated buffer; reuse the existing one.
-                module.b12x_wrapper._moe_output = shared
+                wrapper._moe_output = shared
+
+        module.b12x_wrapper = wrapper
 
         logger.info_once(
             f"NVFP4CuteDslB12xFusedMoEMethod active: hidden={module.hidden_size}, "
@@ -5677,7 +5739,7 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
 
     # Cache the permute indices during weight loading to avoid recompute
     # This assumes the same input shape always results in the same permute indices
-    _cache_permute_indices: Dict[torch.Size, torch.Tensor] = {}
+    _cache_permute_indices: dict[tuple, torch.Tensor] = {}
 
     def create_weights(self,
                        module: torch.nn.Module,
@@ -5760,24 +5822,13 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
     def _shuffle_w3_w1_weight(self, module: torch.nn.Module,
                               dst_w3_w1_weight: torch.Tensor):
         """Apply trtllm-gen specific shuffle to the w3_w1 weight buffer."""
-        # FIXME: this depends on the kernel internals
-        epilogue_tile_m = 128
-
         dst_on_gpu = dst_w3_w1_weight.device.type == "cuda"
         dst_w3_w1_weight_gpu = dst_w3_w1_weight if dst_on_gpu else dst_w3_w1_weight.cuda(
         )
-
-        permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-            dst_w3_w1_weight_gpu, self._cache_permute_indices, epilogue_tile_m)
-
-        # Shuffle the weight according to permute indices
-        processed_w31_weight_shard = torch.ops.trtllm.shuffle_matrix(
+        trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
             dst_w3_w1_weight_gpu,
-            permute_indices.to(dst_w3_w1_weight_gpu.device))
-
-        # Copy the result into device buffer
-        dst_w3_w1_weight_gpu.copy_(
-            processed_w31_weight_shard.view(dst_w3_w1_weight_gpu.dtype))
+            is_gated=True,
+            cache=self._cache_permute_indices)
         if not dst_on_gpu:
             dst_w3_w1_weight.copy_(dst_w3_w1_weight_gpu)
 
@@ -5804,20 +5855,11 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
 
     def _shuffle_w2_weight(self, dst_w2_weight: torch.Tensor):
         """Apply trtllm-gen specific shuffle to the w2 weight buffer."""
-        # FIXME: this depends on the kernel internals
-        epilogue_tile_m = 128
-
         dst_on_gpu = dst_w2_weight.device.type == "cuda"
         dst_w2_weight_gpu = dst_w2_weight if dst_on_gpu else dst_w2_weight.cuda(
         )
-
-        permute_indices = trtllmgen_maybe_get_cached_w2_permute_indices(
-            dst_w2_weight_gpu, self._cache_permute_indices, epilogue_tile_m)
-
-        processed = torch.ops.trtllm.shuffle_matrix(
-            dst_w2_weight_gpu, permute_indices.to(dst_w2_weight_gpu.device))
-
-        dst_w2_weight_gpu.copy_(processed.view(dst_w2_weight_gpu.dtype))
+        trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc2_weight_inplace(
+            dst_w2_weight_gpu, cache=self._cache_permute_indices)
         if not dst_on_gpu:
             dst_w2_weight.copy_(dst_w2_weight_gpu)
 
@@ -5892,7 +5934,16 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         dst_w3_w1_weight_scale_gpu = dst_w3_w1_weight_scale if dst_on_gpu else dst_w3_w1_weight_scale.cuda(
         )
 
-        # Get permute indices
+        # Group-16 NVFP4 uses the shared MoE core; W4A8 NVFP4 FP8 uses group-32 below.
+        if num_elts_per_sf == 16:
+            trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc1_scale_inplace(
+                dst_w3_w1_weight_scale_gpu,
+                is_gated=is_gated_act_gemm,
+                cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w3_w1_weight_scale.copy_(dst_w3_w1_weight_scale_gpu)
+            return
+
         permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
             dst_w3_w1_weight_scale_gpu.view(float4_sf_dtype),
             self._cache_permute_indices,
@@ -5940,7 +5991,14 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         dst_w2_weight_scale_gpu = dst_w2_weight_scale if dst_on_gpu else dst_w2_weight_scale.cuda(
         )
 
-        # Get permute indices
+        # Group-16 NVFP4 uses the shared MoE core; W4A8 NVFP4 FP8 uses group-32 below.
+        if num_elts_per_sf == 16:
+            trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc2_scale_inplace(
+                dst_w2_weight_scale_gpu, cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w2_weight_scale.copy_(dst_w2_weight_scale_gpu)
+            return
+
         permute_indices = trtllmgen_maybe_get_cached_w2_permute_indices(
             dst_w2_weight_scale_gpu.view(float4_sf_dtype),
             self._cache_permute_indices,
@@ -6350,19 +6408,10 @@ class NVFP4TRTLLMGenFusedMoEMethod(NVFP4TRTLLMGenFusedMoEBaseMethod):
     def _shuffle_w3_w1_weight(self, module: torch.nn.Module,
                               dst_w3_w1_weight_gpu: torch.Tensor):
         """Apply trtllm-gen specific shuffle to the w3_w1 weight buffer (with gated act support)."""
-        epilogue_tile_m = 128
-
-        permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        trtllm_gen_nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
             dst_w3_w1_weight_gpu,
-            self._cache_permute_indices,
-            epilogue_tile_m,
-            is_gated_act_gemm=module.is_gated_activation)
-
-        processed = torch.ops.trtllm.shuffle_matrix(
-            dst_w3_w1_weight_gpu,
-            permute_indices.to(dst_w3_w1_weight_gpu.device))
-
-        dst_w3_w1_weight_gpu.copy_(processed.view(dst_w3_w1_weight_gpu.dtype))
+            is_gated=module.is_gated_activation,
+            cache=self._cache_permute_indices)
 
     def load_expert_w2_weight(self,
                               module: torch.nn.Module,
@@ -6484,37 +6533,6 @@ class NVFP4TRTLLMGenFusedMoEMethod(NVFP4TRTLLMGenFusedMoEBaseMethod):
 
         # Shuffle + interleave deferred to process_weights_after_loading().
 
-    def _shuffle_and_interleave_w3_w1_weight_scale(
-            self,
-            dst_w3_w1_weight_scale: torch.Tensor,
-            num_elts_per_sf: int = 16,
-            is_gated_act_gemm: bool = True):
-        """Apply trtllm-gen specific shuffle + interleave to w3_w1 weight scale buffer (with gated act support)."""
-        orig_shape = dst_w3_w1_weight_scale.shape
-        epilogue_tile_m = 128
-
-        dst_on_gpu = dst_w3_w1_weight_scale.device.type == "cuda"
-        dst_w3_w1_weight_scale_gpu = dst_w3_w1_weight_scale if dst_on_gpu else dst_w3_w1_weight_scale.cuda(
-        )
-
-        permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-            dst_w3_w1_weight_scale_gpu.view(float4_sf_dtype),
-            self._cache_permute_indices,
-            epilogue_tile_m,
-            num_elts_per_sf=num_elts_per_sf,
-            is_gated_act_gemm=is_gated_act_gemm)
-
-        w3_w1_weight_scale = torch.ops.trtllm.shuffle_matrix(
-            dst_w3_w1_weight_scale_gpu.view(float4_sf_dtype), permute_indices)
-
-        processed = torch.ops.trtllm.block_scale_interleave(
-            w3_w1_weight_scale.view(float4_sf_dtype).reshape(orig_shape))
-
-        dst_w3_w1_weight_scale_gpu.copy_(
-            processed.view(self.block_scales_dtype).reshape(orig_shape))
-        if not dst_on_gpu:
-            dst_w3_w1_weight_scale.copy_(dst_w3_w1_weight_scale_gpu)
-
     def load_expert_w2_weight_scale_nvfp4(self,
                                           module: torch.nn.Module,
                                           w2_weight_scale: torch.Tensor,
@@ -6546,35 +6564,6 @@ class NVFP4TRTLLMGenFusedMoEMethod(NVFP4TRTLLMGenFusedMoEBaseMethod):
         # Shuffle + interleave deferred to process_weights_after_loading().
         dst_w2_weight_scale.copy_(
             w2_weight_scale.view(dst_w2_weight_scale.dtype))
-
-    def _shuffle_and_interleave_w2_weight_scale(self,
-                                                dst_w2_weight_scale: torch.
-                                                Tensor,
-                                                num_elts_per_sf: int = 16):
-        """Apply trtllm-gen specific shuffle + interleave to w2 weight scale buffer."""
-        orig_shape = dst_w2_weight_scale.shape
-        epilogue_tile_m = 128
-
-        dst_on_gpu = dst_w2_weight_scale.device.type == "cuda"
-        dst_w2_weight_scale_gpu = dst_w2_weight_scale if dst_on_gpu else dst_w2_weight_scale.cuda(
-        )
-
-        permute_indices = trtllmgen_maybe_get_cached_w2_permute_indices(
-            dst_w2_weight_scale_gpu.view(float4_sf_dtype),
-            self._cache_permute_indices,
-            epilogue_tile_m,
-            num_elts_per_sf=num_elts_per_sf)
-
-        w_shuffled = torch.ops.trtllm.shuffle_matrix(
-            dst_w2_weight_scale_gpu.view(dtype=float4_sf_dtype),
-            permute_indices)
-
-        processed = torch.ops.trtllm.block_scale_interleave(w_shuffled)
-
-        dst_w2_weight_scale_gpu.copy_(
-            processed.view(self.block_scales_dtype).reshape(orig_shape))
-        if not dst_on_gpu:
-            dst_w2_weight_scale.copy_(dst_w2_weight_scale_gpu)
 
     def _shuffle_all_experts(self,
                              module: torch.nn.Module,
@@ -7391,6 +7380,19 @@ class MXFP8CuteDslFusedMoEMethod(MXFP8CutlassFusedMoEMethod):
     def _reset_interleave_state(module: torch.nn.Module) -> None:
         # Local slots whose FC1 block scales are in the kernel layout.
         module._cute_dsl_mxfp8_w3_w1_scale_interleaved = set()
+
+    @staticmethod
+    def mark_all_slots_in_kernel_layout(module: torch.nn.Module) -> None:
+        """Record every local slot's FC1 block scales as interleaved.
+
+        For a module that has just written its full FC1 block scales in the
+        kernel layout itself (gate/up interleaved, swizzled), as a finalize
+        leaves them, so that a later refit of one projection's scales
+        deinterleaves a slot before overwriting half of it. The FC1 weight
+        needs no record: it is always in the kernel layout.
+        """
+        module._cute_dsl_mxfp8_w3_w1_scale_interleaved = set(
+            range(module.expert_size_per_partition))
 
     def load_expert_w3_w1_weight(self,
                                  module: torch.nn.Module,

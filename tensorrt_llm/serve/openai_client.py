@@ -16,7 +16,6 @@
 import asyncio
 import errno
 import json
-import os
 import time
 import traceback
 from abc import ABC, abstractmethod
@@ -44,11 +43,13 @@ from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.conversation_id import get_request_conversation_id
 from tensorrt_llm.serve.disagg_auth import (
     build_internal_disagg_auth_headers,
     build_subagent_affinity_headers,
     request_requires_internal_disagg_auth,
+    sanitize_opaque_state_text,
 )
 from tensorrt_llm.serve.multi_frontend import frontend_of_conversation
 from tensorrt_llm.serve.openai_protocol import (
@@ -63,8 +64,12 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.perf_metrics import (
     _PERF_METRICS_HEADER_BUDGET_BYTES,
+    CTX_CHUNK_METRICS_HEADER,
     RETURN_METRICS_HEADER,
+    SERVER_TIMING_HEADER,
     SSE_METRICS_EVENT,
+    START_END_TIME_HEADER,
+    STEP_METRICS_HEADER,
     ClientMetricsCollector,
     adjusted_clock_from_headers,
     build_metrics_record_from_headers,
@@ -82,6 +87,7 @@ from tensorrt_llm.serve.router import ReservationNotFoundError, Router
 # msgpack and flagged with the X-TRTLLM-Msgpack header.
 _msgpack_encoder = msgspec.msgpack.Encoder()
 MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
+_SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
 # A Responses stream opens with these events before the model emits anything.
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
@@ -439,7 +445,7 @@ class OpenAIHttpClient(OpenAIClient):
             timeout=aiohttp.ClientTimeout(total=timeout_secs),
             max_field_size=_PERF_METRICS_HEADER_BUDGET_BYTES,
         )
-        self._no_retry = os.getenv("TRTLLM_DISAGG_NO_RETRY", "0") == "1"
+        self._no_retry = envs.TRTLLM_DISAGG_NO_RETRY
         self._max_retries = 0 if self._no_retry else max_retries
         if self._no_retry:
             logger.info(
@@ -800,6 +806,8 @@ class OpenAIHttpClient(OpenAIClient):
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
+                    if chunk == _SSE_DONE_EVENT:
+                        success = True
                     yield chunk
             success = True
         finally:
@@ -891,8 +899,8 @@ class OpenAIHttpClient(OpenAIClient):
             headers.update(self._get_request_headers(request))
             response_started = False
             streaming_status_rejected = False
+            lines_yielded = 0
             try:
-                lines_yielded = 0
                 start_time = get_steady_clock_now_in_seconds()
                 async with self._post(
                     url,
@@ -1003,20 +1011,22 @@ class OpenAIHttpClient(OpenAIClient):
                 # to carry the response body up; the retry budget here is meant
                 # for transport failures, not for server-side rejections.
                 # 408 and 429 are transient, not deterministic: keep them retryable.
+                safe_error = sanitize_opaque_state_text(str(e))
+                safe_tb = sanitize_opaque_state_text(traceback.format_exc())
                 if (
                     isinstance(e, aiohttp.ClientResponseError)
                     and 400 <= e.status < 500
                     and e.status not in (408, 429)
                 ):
                     logger.error(
-                        f"Client error to {url}: {e} - not retrying, {e.status} is deterministic",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - not retrying, {e.status} is deterministic",
+                        safe_tb,
                     )
                     raise
                 if lines_yielded > 0:
                     logger.error(
-                        f"Client error to {url}: {e} - cannot retry since {lines_yielded} lines were yielded",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - cannot retry since {lines_yielded} lines were yielded",
+                        safe_tb,
                     )
                     raise
                 # Once the generation server may have accepted a generation leg,
@@ -1028,9 +1038,9 @@ class OpenAIHttpClient(OpenAIClient):
                     response_started or not isinstance(e, _GENERATION_LEG_RETRYABLE_ERRORS)
                 ):
                     logger.error(
-                        f"Client error to {url}: {e} - not retrying a generation request "
+                        f"Client error to {url}: {safe_error} - not retrying a generation request "
                         "the generation server may have accepted",
-                        traceback.format_exc(),
+                        safe_tb,
                     )
                     raise
                 # ServerDisconnectedError and connection resets can result from
@@ -1048,20 +1058,21 @@ class OpenAIHttpClient(OpenAIClient):
                     effective_max = max(max_retries, _TRANSIENT_TCP_BUDGET)
                 if retry >= effective_max:
                     logger.error(
-                        f"Client error to {url}: {e} - last retry {retry} of {effective_max}failed",
-                        traceback.format_exc(),
+                        f"Client error to {url}: {safe_error} - last retry {retry} of {effective_max}failed",
+                        safe_tb,
                     )
                     raise
                 logger.error(
-                    f"{self._role} client error to {url}: {e} - retry {retry} of {effective_max}",
-                    traceback.format_exc(),
+                    f"{self._role} client error to {url}: {safe_error} - retry {retry} of {effective_max}",
+                    safe_tb,
                 )
                 await self._router.renew_request(request, req_id=req_id)
                 await asyncio.sleep(self._retry_interval_sec)
                 self._metrics_collector.retry_requests.inc()
             except Exception as e:
                 logger.error(
-                    f"Unexpected error while processing {self._role} request to {url}: {e}"
+                    f"Unexpected error while processing {self._role} request to {url}: "
+                    f"{sanitize_opaque_state_text(str(e))}"
                 )
                 raise
 
@@ -1079,6 +1090,9 @@ class OpenAIHttpClient(OpenAIClient):
         assert "text/event-stream" in http_response.headers.get("Content-Type", ""), (
             "Response is not streaming"
         )
+        # Also read by the except block below.
+        pending = b""
+        metrics_event = b""
         try:
             last_token_time = start_time
             chunk_count = 0
@@ -1087,8 +1101,6 @@ class OpenAIHttpClient(OpenAIClient):
             awaiting_output = isinstance(request, ResponsesRequest)
             marker = f"event: {SSE_METRICS_EVENT}\n".encode()
             event_delimiter = b"\n\n"
-            pending = b""
-            metrics_event = b""
             async for chunk in http_response.content.iter_any():
                 now_time = get_steady_clock_now_in_seconds()
                 if awaiting_output and chunk:
@@ -1117,47 +1129,67 @@ class OpenAIHttpClient(OpenAIClient):
                 pending += chunk
                 marker_index = pending.find(marker)
                 if marker_index >= 0:
-                    if marker_index:
-                        yield pending[:marker_index]
                     metrics_event = pending[marker_index:]
-                    pending = b""
-                    continue
+                    pending = pending[:marker_index]
                 event_end = pending.rfind(event_delimiter)
                 if event_end >= 0:
-                    emit_size = event_end + len(event_delimiter)
-                    yield pending[:emit_size]
-                    pending = pending[emit_size:]
+                    complete_end = event_end + len(event_delimiter)
+                    # Hold back [DONE]; it is forwarded after on_resp_done.
+                    ready = pending[:complete_end].removesuffix(_SSE_DONE_EVENT)
+                    if ready:
+                        yield ready
+                        pending = pending[len(ready) :]
                 await asyncio.sleep(0)
 
-            if pending:
-                yield pending
-            if hooks and metrics_event:
-                data_prefix = b"data: "
-                data_index = metrics_event.find(data_prefix)
-                if data_index >= 0:
-                    data = metrics_event[data_index + len(data_prefix) :].split(b"\n", 1)[0]
-                    try:
-                        headers = json.loads(data)
-                        metrics = build_metrics_record_from_headers(
-                            headers,
-                            _metrics_phase(self._role),
-                            adjusted_clock=response_clock,
-                        )
-                    except (TypeError, ValueError) as error:
-                        logger.warning("Ignoring malformed perf metrics event: %s", error)
-                        metrics = None
-                    if metrics:
-                        hooks.on_perf_metrics(server, _metrics_phase(self._role), metrics)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            safe_error = sanitize_opaque_state_text(str(e))
+            if not pending.startswith(_SSE_DONE_EVENT):
+                logger.error(f"{self._role} client {server} error: {safe_error}")
+                raise
+            # The upstream broke after [DONE], while its trailing metrics event was
+            # arriving. The client has every token, so end its stream normally.
+            logger.warning(f"{self._role} client {server} error after [DONE]: {safe_error}")
+            # Forward only the held [DONE]; drop any partial metrics trailer.
+            pending = _SSE_DONE_EVENT
 
-            if hooks:
-                hooks.on_resp_done(server, request, None)
-            self._metrics_collector.complete_latency_seconds.observe(
-                get_steady_clock_now_in_seconds() - start_time
-            )
-        except aiohttp.ClientError as e:
-            # a client error is expected when the response stream is done if the connector has close=True
-            logger.error(f"{self._role} client {server} error: {e}")
-            raise
+        if hooks and metrics_event:
+            data_prefix = b"data: "
+            data_index = metrics_event.find(data_prefix)
+            if data_index >= 0:
+                data = metrics_event[data_index + len(data_prefix) :].split(b"\n", 1)[0]
+                try:
+                    headers = json.loads(data)
+                    if not isinstance(headers, dict):
+                        raise TypeError("perf metrics payload must be a JSON object")
+                    for header in (
+                        SERVER_TIMING_HEADER,
+                        START_END_TIME_HEADER,
+                        STEP_METRICS_HEADER,
+                        CTX_CHUNK_METRICS_HEADER,
+                    ):
+                        if header in headers and not isinstance(headers[header], str):
+                            raise TypeError(f"perf metrics header {header} must be a string")
+                    metrics = build_metrics_record_from_headers(
+                        headers,
+                        _metrics_phase(self._role),
+                        adjusted_clock=response_clock,
+                    )
+                except (TypeError, ValueError) as error:
+                    logger.warning("Ignoring malformed perf metrics event: %s", error)
+                    metrics = None
+                if metrics:
+                    hooks.on_perf_metrics(server, _metrics_phase(self._role), metrics)
+
+        if hooks:
+            hooks.on_resp_done(server, request, None)
+        # pending holds the held-back [DONE]. Clients disconnect at [DONE], and that
+        # cancels this generator, so forward it only after on_resp_done has recorded
+        # the request.
+        self._metrics_collector.complete_latency_seconds.observe(
+            get_steady_clock_now_in_seconds() - start_time
+        )
+        if pending:
+            yield pending
 
     async def _finish_request(
         self,

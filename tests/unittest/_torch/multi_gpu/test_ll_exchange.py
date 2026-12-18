@@ -357,9 +357,28 @@ def _sample_accept(tp):
         )
         return fused_strict_accept(tokens, draft, nc, b, force)
 
-    def fused(logits, temps, draft, nc, b, seed, force):
+    def fused(
+        logits: torch.Tensor,
+        temps: torch.Tensor,
+        draft: torch.Tensor,
+        nc: int,
+        b: int,
+        seed: torch.Tensor,
+        force: tuple | None,
+        real_rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         return sample_and_strict_accept(
-            ex, logits, rank * SHARD, temps, seed, GREEDY_TEMPERATURE_THRESHOLD, draft, nc, b, force
+            ex,
+            logits,
+            rank * SHARD,
+            temps,
+            seed,
+            GREEDY_TEMPERATURE_THRESHOLD,
+            draft,
+            nc,
+            b,
+            force,
+            real_draft_rows=real_rows,
         )
 
     def check(a, b, nc, what):
@@ -384,8 +403,16 @@ def _sample_accept(tp):
             for step, (nc, ng) in enumerate(((0, 5), (2, 3), (0, 8), (1, 0))):
                 logits, temps, draft = inputs(nc, ng, step)
                 b = nc + ng
+                real = None
+                if tp == 2 and nc and ng and force_kind == "draw":
+                    # The first generation row must reject its first draft.
+                    temps[nc] = 0
+                    draft[0, 0] = (draft[0, 0] + 1) % vocab
+                    real = torch.arange(ng, device="cuda") != 0
                 ref = stock(logits, temps, draft, nc, b, seeds[0], force_of(0))
-                got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1))
+                if real is not None:
+                    ref[1][nc] = 1
+                got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1), real)
                 assert got is not None
                 torch.cuda.synchronize()
                 check(ref, got, nc, (force_kind, step))
@@ -513,7 +540,9 @@ def _rope_gather(tp):
     scale = torch.tensor([0.05], device="cuda")
     inv_scale = 1.0 / scale
 
-    def call_inputs(q_len, b, seed):
+    def call_inputs(
+        q_len, b, seed
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         g = torch.Generator(device="cuda").manual_seed(seed)
         seq = torch.randint(q_len, page * max_pages, (b,), generator=g, device="cuda").to(
             torch.int32
@@ -924,7 +953,11 @@ def test_group_exchange_is_cached_per_gather_head_dim(monkeypatch):
             transport="ipc", gather_head_dim=gather_head_dim, num_channels=num_channels
         )
 
-    monkeypatch.setattr(ll_exchange.TPGroupExchange, "create", classmethod(create))
+    monkeypatch.setattr(
+        ll_exchange.TPGroupExchange,
+        "create",
+        (classmethod(create)),
+    )
     monkeypatch.setattr(ll_exchange, "_GROUP_EXCHANGES", {})
     mapping = SimpleNamespace(tp_group=[0, 1], tp_rank=0, tp_size=2)
     a = ll_exchange.get_tp_group_exchange(mapping, 2, 1 << 20, 64, 3, gather_head_dim=256)

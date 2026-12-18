@@ -22,7 +22,9 @@
 // run wherever that is possible.
 
 #include "kvCacheManagerV2TestUtils.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/batch.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/blockRadixTree.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 
@@ -44,6 +46,52 @@ namespace
 using namespace tensorrt_llm::batch_manager::kv_cache_manager_v2;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeConfig;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeTieredConfig;
+
+TEST(KvCacheManagerV2ConcurrencyTest, QueuedSleepChecksPoisonBeforeShutdownState)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    {
+        auto manager = std::make_shared<KvCacheManager>(makeConfig());
+        manager->shutdown();
+        std::promise<void> started;
+        std::future<void> release;
+        {
+            auto const lock = manager->lockExclusive();
+            release = std::async(std::launch::async,
+                [&]
+                {
+                    started.set_value();
+                    manager->releaseGpuMemory(/*discard=*/true);
+                });
+            started.get_future().wait();
+            EXPECT_EQ(release.wait_for(std::chrono::milliseconds{50}), std::future_status::timeout);
+            Poison::set("QueuedSleepChecksPoisonBeforeShutdownState", "simulated invariant violation");
+            EXPECT_THROW(manager->validateMemoryRelease(false), CorruptedError);
+            EXPECT_THROW(manager->materializeGpuMemory(false), CorruptedError);
+            EXPECT_THROW((void) manager->isMemoryReady(), CorruptedError);
+        }
+        EXPECT_THROW(release.get(), CorruptedError);
+    }
+    EXPECT_TRUE(takePoison().has_value());
+}
+
+TEST(KvCacheManagerV2ConcurrencyTest, PoisonedDisposalUnregistersSleepObservers)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    {
+        auto manager = std::make_shared<KvCacheManager>(makeConfig());
+        {
+            auto cache = manager->createKvCache();
+            Batch batch(*manager, nullptr, {}, /*maxBatchSize=*/1, /*maxBlocksPerSeq=*/1);
+            EXPECT_EQ(KvCacheIntrospection::livingCacheAndBatchCounts(*manager), std::make_pair(size_t{1}, size_t{1}));
+            Poison::set("PoisonedDisposalUnregistersSleepObservers", "simulated invariant violation");
+        }
+        EXPECT_EQ(KvCacheIntrospection::livingCacheAndBatchCounts(*manager), std::make_pair(size_t{0}, size_t{0}));
+        EXPECT_TRUE(Poison::poisoned());
+        EXPECT_NO_THROW(manager->shutdown());
+    }
+    EXPECT_TRUE(takePoison().has_value());
+}
 
 TEST(KvCacheManagerV2ConcurrencyTest, LevelStatsAreConservedAcrossConcurrentDrains)
 {

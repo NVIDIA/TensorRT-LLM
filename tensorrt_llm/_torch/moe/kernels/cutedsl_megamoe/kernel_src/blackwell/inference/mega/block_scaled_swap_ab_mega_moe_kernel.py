@@ -1,9 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Fused pull-dispatch MegaMoE kernel composition for Blackwell."""
 
 import hashlib
 import os
 
-from typing import ClassVar, Optional, Tuple
+from typing import ClassVar, Optional, Tuple, Union
 
 import cuda.bindings.driver as cuda
 
@@ -25,6 +27,7 @@ from .....helpers.device_workspace import DeviceWorkspace
 from .....helpers.dlb_expert_count import resolve_dlb_expert_counts
 from .....helpers.fc2_ready_geometry import derive_fc2_ready_geometry
 from .....helpers.iket_compat import iket
+from .....helpers.live_rows import live_rows_at
 from .....helpers.megamoe_aot import make_megamoe_aot_callable
 from .....helpers.route_reset import ClearInvalidRoutes
 from .....helpers.smem_workspace import SmemWorkspace
@@ -66,6 +69,7 @@ def _internode_component():
 
 # One-round push dispatch: EP width from which it pays (EP8 measured slower) and the largest bucket.
 _ONE_ROUND_MIN_WORLD_SIZE = 16
+_ONE_ROUND_PULL_MIN_TOKENS = 96
 _ONE_ROUND_MAX_TOKENS_PER_RANK = 256
 
 _aot_symbol_prefix = "blackwell_mega_moe_aot"
@@ -95,7 +99,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
     scheduler_consumer_thread_count: ClassVar[int] = 7 * 32
     epilogue_register_count: ClassVar[int] = 256
     scheduler_register_count: ClassVar[int] = 72
-    # PDL lets the kernel start while its dispatch router still runs; the op clears it for eager launches.
+    # PDL lets the kernel start while its dispatch router still runs; the op clears it for
+    # non-graph eager launches without helper experts and whenever TRTLLM_ENABLE_PDL=0.
     use_pdl = True
 
     @classmethod
@@ -153,10 +158,16 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "token_back_ready_granularity": OptionalRequirement(str),
             "reduce_topk_in_kernel": bool,
             "skip_topk_reduce": OptionalRequirement(bool),
+            "skip_topk_reduce_clear_invalid": OptionalRequirement(bool),
             "helper_expert_count": OptionalRequirement(int),
+            "ready_generation_from_device": OptionalRequirement(bool),
             # > 0: the router maps this many experts' staged ids to slots and counts them (adaptive load balancer;
             # communication/nvlink_domain/adaptive_route.py). 0 (the default) builds the kernel without it.
             "adaptive_route_experts": OptionalRequirement(int),
+            # True with a fused shared expert: its tiles cover only the live rows of the forward's live-row word
+            # (helpers/live_rows.py), the shared_live_word operand, as the staged routes do; False (the default)
+            # covers all shared_num_tokens rows.
+            "shared_live_rows": OptionalRequirement(bool),
             "total_helper_slots": OptionalRequirement(int),
             # Master switch of the internode code paths (False: main's NVLink-domain kernel), the
             # component selection it implies ("nvlink" / "internode_gin") and the internode
@@ -177,6 +188,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             # Combine dedup: fc2_done poll backoff cap in ns (default 1000; MEGA_DEDUP_WAIT_SLEEP_MAX_NS overrides).
             "dedup_poll_max_sleep_ns": OptionalRequirement(int),
             "ring_token_blocks": OptionalRequirement(Optional[int]),
+            "nvlink_barrier_mode": OptionalRequirement(str),
+            "grid_sync_spin_ns": OptionalRequirement(int),
+            "sm_arch": OptionalRequirement(Optional[str]),
+            "sm103_flash": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -212,8 +227,15 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self.shared_intermediate_size = problem_desc.get("shared_intermediate_size")
         self.shared_gate_up_clamp = problem_desc.get("shared_gate_up_clamp")
         self.fuse_shared = self.shared_intermediate_size is not None
+        self.shared_live_rows = bool(impl_desc.get("shared_live_rows", False))
+        if self.shared_live_rows and not self.fuse_shared:
+            raise ValueError("shared_live_rows bounds the fused shared expert: it needs shared_intermediate_size.")
+        if self.shared_live_rows:
+            # The word's address travels with the shared expert's other kernel arguments.
+            self._shared_param_keys = type(self)._shared_param_keys + ("live_word",)
         # Set by _init_shared_expert once the scheduler is known.
         self.shared_fc2_claims = False
+        # SM103 Flash can also use a one-round metadata exchange and pull rows below EP16.
         # One-round push dispatch (``_OneRoundRouter``) for buckets of at most 256 tokens per rank at EP16 and
         # wider replaces the size broadcast, the metadata push and the token-in pull with one push round. FC1 reads
         # the same bytes. At EP8 the pushes cost more than the round trips they save. Its router does not carry
@@ -252,7 +274,13 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # ring, which applies the router's limits with the settings the router gets.
         self.comm_stage_depths = tuple(impl_desc.get("comm_stage_depths", (1, 1)))
         self.skip_topk_reduce = impl_desc.get("skip_topk_reduce", False)
+        self.skip_topk_reduce_clear_invalid = impl_desc.get("skip_topk_reduce_clear_invalid", True)
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
+        self.ready_generation_from_device = impl_desc.get("ready_generation_from_device", False)
+        if type(self.ready_generation_from_device) is not bool:
+            raise TypeError("ready_generation_from_device must be an exact bool")
+        if self.ready_generation_from_device and self.helper_expert_count <= 0:
+            raise ValueError("device READY generation requires helper_expert_count > 0")
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
         # Opt-in persistent scheduler for the separate top-k reduce.
@@ -292,6 +320,17 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
 
         self.occupancy = 1
         self.architecture = "sm_100"
+        self.sm_arch = impl_desc.get("sm_arch")
+        self.rank_reduce = self.combine_dedup and self.sm_arch != "sm_103"
+        if self.combine_dedup and not self.rank_reduce and self.reduce_topk_in_kernel:
+            raise ValueError("SM103 combine_dedup requires the ordered top-k reduction.")
+        requested_grid_sync_spin_ns = impl_desc.get("grid_sync_spin_ns")
+        requested_barrier_mode = str(impl_desc.get("nvlink_barrier_mode", "lockfree_double_buffered"))
+        if requested_barrier_mode not in ("standard", "lockfree", "lockfree_double_buffered"):
+            raise ValueError(
+                f"Unsupported nvlink_barrier_mode {requested_barrier_mode!r}; "
+                "expected 'standard', 'lockfree', or 'lockfree_double_buffered'."
+            )
         self.local_expert_count = self.expert_count // self.world_size
         if self.helper_expert_count > 0:
             helper_topology = derive_helper_weight_ready_topology(
@@ -353,6 +392,36 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 "preferred_cluster_count and fallback_cluster_count."
             )
 
+        sm103 = (
+            self.sm_arch == "sm_103"
+            and impl_desc.get("sm103_flash", False)
+            and self.quant_kind is QuantKind.nvfp4
+            and self.combine_format.name == "bf16"
+            and self.world_size <= 32
+            and not self.helper_expert_count
+            and not self.requested_ring_token_blocks
+            and not self.internode
+        )
+        self.mid_megamoe_opt = sm103 and 64 <= self.max_tokens_per_rank <= 256 and not self.combine_dedup
+        self.mid_drain_opt = self.mid_megamoe_opt and self.token_back_mode == "epi_warps"  # nosec B105
+        self.one_round_pull = (
+            self.mid_megamoe_opt
+            and self.max_tokens_per_rank >= _ONE_ROUND_PULL_MIN_TOKENS
+            and self.topk <= _OneRoundRouter.max_topk
+            and self.local_expert_count <= _OneRoundRouter.max_local_experts
+            and self.apply_topk_at_fc1
+            and not self.fc1_activation_per_token_scale
+        )
+        self.one_round_dispatch = self.one_round_dispatch or self.one_round_pull
+        high = sm103 and 512 <= self.max_tokens_per_rank <= 1536
+        spin = 8 if self.mid_megamoe_opt else 128 if high else None
+        self.spin_ns_override = spin or 150
+        self.sched_stages = 4 if high else 2
+        self.ultra96 = (
+            sm103 and self.use_2cta_instrs and self.mma_tiler_mnk[2] == 256
+            and ((high and self.mma_tiler_mnk[1] == 256)
+                 or (self.mid_megamoe_opt and self.mma_tiler_mnk[1] == 128))
+        )
         self._validate_geometry()
         # Ring workspace (0: off). The per-launch pools on the way of a routed token are sized for
         # ring_token_blocks token blocks instead of the worst-case routed tokens: the dispatched-token pool, the
@@ -426,6 +495,28 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 * self.cluster_shape_mn[0]
                 * self.cluster_shape_mn[1]
             )
+        # Resolve NVLink barrier mode with fail-closed guards:
+        # - standard, internode, combine_dedup, or world_size > 32 -> standard (0 ns spin, acquire-loop spin_wait)
+        # - persistent topk_reduce resolves topk_reduce_counter_region on host (read_epoch=False),
+        #   so local_tail_parity must not double-buffer local tail_reset -> downgrade V6 to V5.
+        if (
+            requested_barrier_mode == "standard"
+            or self.internode
+            or self.combine_dedup
+            or self.world_size > 32
+        ):
+            self.nvlink_barrier_mode = "standard"
+        elif requested_barrier_mode == "lockfree_double_buffered" and self.topk_reduce_persistent:
+            self.nvlink_barrier_mode = "lockfree"
+        else:
+            self.nvlink_barrier_mode = requested_barrier_mode
+        default_spin_ns = 0 if self.nvlink_barrier_mode == "standard" else 64
+        self.grid_sync_spin_ns = max(
+            0,
+            int(default_spin_ns if requested_grid_sync_spin_ns is None else requested_grid_sync_spin_ns),
+        )
+        self.relaxed_poll = self.nvlink_barrier_mode != "standard"
+
         token_comm_impl_desc = ImplDesc(
             {
                 **impl_desc,
@@ -437,11 +528,17 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 "promised_launchable_sm_count": self.mixed_cga_config.total_cta_cnt,
                 "token_back_schedule_mode": self.token_back_schedule_mode,
                 "tail_parity": self.tail_parity,
+                "nvlink_barrier_mode": self.nvlink_barrier_mode,
+                "grid_sync_spin_ns": self.grid_sync_spin_ns,
                 "one_round_dispatch": self.one_round_dispatch,
+                "one_round_pull": self.one_round_pull,
+                "sm103_mid_router": self.mid_megamoe_opt,
+                "tight_spin": self.mid_megamoe_opt,
                 "one_round_cta_count": self.one_round_cta_count,
-                # sm_100 / sm_103 have no fma.f32x2.bf16x2: the dedup combine reduce widens bf16 first.
+                # Blackwell lacks fma.f32x2.bf16x2. SM103 bypasses the rank subtotal entirely.
                 **(
                     {
+                        "preserve_topk": not self.rank_reduce,
                         "dedup_mixed_precision_fma": False,
                         "dedup_epilogue_tail_combine": self.dedup_epilogue_tail_combine,
                         "dedup_copies_per_fill": self.dedup_copies_per_fill,
@@ -516,6 +613,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 # Combine dedup: the FC2 epilogue scatters rows into TokenCommDedup's order buffer.
                 **(
                     {
+                        "preserve_topk": not self.rank_reduce,
                         "dedup_world_size": self.world_size,
                         "dedup_topk": self.topk,
                         "dedup_chunk_bytes": self.token_comm.order_chunk_bytes,
@@ -525,6 +623,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     else {}
                 ),
                 "token_back_ready_granularity": self.fc2_ready_granularity,
+                "relaxed_poll": self.relaxed_poll,
+                "spin_ns_override": self.spin_ns_override,
+                "mainloop_spin_ns": spin or 500,
+                "sched_stages": self.sched_stages,
+                "mid_drain_opt": self.mid_drain_opt,
+                "ultra96": self.ultra96,
             }
         )
         scheduler_type = (
@@ -564,11 +668,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             if self.reduce_topk_in_kernel or self.skip_topk_reduce
             # Dedup: weights are folded at FC1; sum the rank slots named by the valid-rank mask.
             else TopkReduceDedup(self.hidden_size, self.world_size, self.combine_format)
-            if self.combine_dedup
+            if self.rank_reduce
             else TopkReduce(
                 self.hidden_size,
                 self.topk,
                 self.combine_format,
+                sm_arch=self.sm_arch,
                 num_experts=routed_ids,
                 internode=internode_reduce,
                 persistent=self.topk_reduce_persistent,
@@ -1006,7 +1111,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
 
         device_workspace = DeviceWorkspace(separate_tmp=self.separate_tmp_buffer)
         if self.tail_parity:
-            device_workspace.enable_tail_parity()
+            device_workspace.enable_tail_parity(
+                local_tail_parity=bool(getattr(self.token_comm, "use_local_tail_parity", False))
+            )
         device_workspace.register(
             self.fc1_output_region,
             self.epilogue.fc1_output_dtype,
@@ -1148,7 +1255,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"{dtype_name(self.a_dtype)}_{dtype_name(self.b_dtype)}_{dtype_name(self.acc_dtype)}_"
             f"sfvec{self.sf_vec_size}_a{self.a_major_mode.name.lower()}_b{self.b_major_mode.name.lower()}_"
             f"e{self.expert_count}_ep{self.world_size}_topk{self.topk}_"
-            f"helpers{self.helper_expert_count}_"
+            f"helpers{self.helper_expert_count}{'_genptr' if self.ready_generation_from_device else ''}_"
             f"topkidx{dtype_name(self.topk_index_dtype)}_"
             f"h{self.hidden_size}_i{self.intermediate_gateup_size}_maxtoken{self.max_tokens_per_rank}_"
             f"tile{tile}_cluster{cluster}_{'2cta' if self.use_2cta_instrs else '1cta'}_"
@@ -1163,7 +1270,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"combine{self.combine_format.name}_clamp{self.gate_up_clamp}_"
             # The SiTU betas are codegen-time constants, so they must key the compiled kernel.
             f"situ{self.situ_beta}x{self.situ_linear_beta}_"
-            f"swiglu{self.swiglu_alpha}x{self.swiglu_beta}_skipreduce{self.skip_topk_reduce}_"
+            f"swiglu{self.swiglu_alpha}x{self.swiglu_beta}_skipreduce{self.skip_topk_reduce}"
+            f"{'_noclear' if self.skip_topk_reduce and not self.skip_topk_reduce_clear_invalid else ''}_"
             f"persistent{self.topk_reduce_persistent}_"
             f"{'apply_topk_fc1' if self.apply_topk_at_fc1 else 'apply_topk_fc2'}_"
             f"{'inkernel_redg' if self.reduce_topk_in_kernel else 'separate_reduce'}"
@@ -1198,12 +1306,28 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             + ("_diagskiptb" if self._diag_skip_token_back else "")
             # The ring size is baked into the pool layouts and the slot arithmetic.
             + (f"_ring{self.ring_token_blocks}_v1" if self.ring_token_blocks else "")
+            + (f"_nvlbar_{self.nvlink_barrier_mode}" if self.nvlink_barrier_mode != "standard" else "")
+            + (f"_gss{self.grid_sync_spin_ns}" if self.grid_sync_spin_ns > 0 or self.nvlink_barrier_mode != "standard" else "")
+            + (
+                f"_sm103_sst{self.sched_stages}_spin{self.spin_ns_override}_u96{int(self.ultra96)}"
+                f"_pull{int(self.one_round_pull)}_mid{int(self.mid_megamoe_opt)}"
+                if self.sm_arch == "sm_103" else ""
+            )
+            + ("_fc2wr" if getattr(self.epilogue, "fc2_wait_read", False) else "")
+            + (
+                f"_{self.sm_arch}"
+                if self.sm_arch is not None and self.combine_format.is_quantized
+                else ""
+            )
         )
 
     def _shared_name_suffix(self) -> str:
         if not self.fuse_shared:
             return ""
-        return f"_sharedfp8i{self.shared_intermediate_size}clamp{self.shared_gate_up_clamp}"
+        return (
+            f"_sharedfp8i{self.shared_intermediate_size}clamp{self.shared_gate_up_clamp}"
+            + ("_live_v1" if self.shared_live_rows else "")
+        )
 
     default_dedup_poll_max_sleep_ns: ClassVar[int] = 1000
 
@@ -1301,7 +1425,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     AddressSpace.gmem,
                     assumed_align=8,
                 ),
-                hot_expert_weight_ready_generation=cutlass.Uint64(1),
+                hot_expert_weight_ready_generation=(
+                    make_ptr(cutlass.Uint64, 0, AddressSpace.gmem, assumed_align=8)
+                    if self.ready_generation_from_device else cutlass.Uint64(1)
+                ),
             )
         if self.adaptive_route_experts:
             fake_arguments.update(
@@ -1346,6 +1473,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 ),
                 shared_num_tokens=Int32(0),
             )
+            if self.shared_live_rows:
+                fake_arguments.update(shared_live_word=Int64(0))
         if self.fc1_activation_per_token_scale:
             # Local (tokens,) fp32 read by the router on the source rank; only in the ABI when enabled.
             fake_arguments.update(
@@ -1424,7 +1553,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         shared_activation_sf: Optional[cute.Tensor] = None,  # (packed scale factors,)
         shared_num_tokens: Optional[Int32] = None,
         hot_expert_weight_ready_flags: Optional[cute.Pointer] = None,  # uint64[EP]
-        hot_expert_weight_ready_generation: Optional[cutlass.Uint64] = None,
+        hot_expert_weight_ready_generation: Optional[Union[cute.Pointer, cutlass.Uint64]] = None,
         gin_dev_comm=None,  # nccl.core.device.cute.DevComm; internode component with enable_nccl_gin only
         gin_window=None,  # nccl.core.device.cute.Window over the symmetric (LSA) workspace arena
         gin_shared_window_offset: Optional[Int64] = None,  # byte offset of shared_workspace inside gin_window (None: 0)
@@ -1447,8 +1576,13 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         adaptive_route_live_word: Optional[Int64] = None,
         adaptive_route_stats_tokens: Optional[Int32] = None,
         adaptive_route_stats_first: Optional[Int32] = None,
+        # Iff shared_live_rows: the device address of the forward's live-row word (int32). The shared expert's tiles
+        # and its term in the top-k reduce cover the live rows of shared_num_tokens only.
+        shared_live_word: Optional[Int64] = None,
     ) -> None:
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
+        if cutlass.const_expr((shared_live_word is not None) != self.shared_live_rows):
+            raise ValueError("shared_live_word is passed iff the kernel is built with shared_live_rows.")
         if cutlass.const_expr(self.combine_dedup):
             # TopkReduceDedup stores 256-bit rows: the caller declares 32 B (as on Rubin).
             check_reduce_operand_alignment(output_activation=output_activation)
@@ -1520,6 +1654,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     f"fc1_activation_per_token_scale has {scale_rows} entries but topk_indices has {token_rows} rows."
                 )
 
+        if cutlass.const_expr(
+            self.helper_expert_count > 0
+            and self.ready_generation_from_device
+            != isinstance(hot_expert_weight_ready_generation, cute.Pointer)
+        ):
+            raise TypeError("READY generation argument does not match the kernel ABI mode")
         helper_ready_bundle = (
             hot_expert_weight_ready_flags,
             hot_expert_weight_ready_generation,
@@ -1588,6 +1728,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             router_activation_sf,
             fc1_activation_per_token_scale,
             tmp_buffer=tmp_buffer,
+            **({"router_pdl": self.use_pdl} if self.one_round_dispatch else {}),
             # Only an adaptive-route kernel passes the argument: every other router keeps its signature.
             **(
                 dict(
@@ -1610,8 +1751,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         self._device_workspace.assign_device_members(
             local_workspace, shared_workspace, tmp_buffer, read_epoch=False
         )
-        # Only external partial-output consumers need invalid rows cleared.
-        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.skip_topk_reduce):
+        # Only external partial-output consumers that do not mask routes need invalid rows cleared.
+        if cutlass.const_expr(
+            not self.reduce_topk_in_kernel
+            and self.skip_topk_reduce
+            and self.skip_topk_reduce_clear_invalid
+        ):
             self._route_reset(
                 topk_indices,
                 self.token_comm.pre_reduced_activation_tensor(self._device_workspace),
@@ -1728,7 +1873,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             pre_reduced_activation = self.token_comm.pre_reduced_activation_tensor(self._device_workspace)
             pre_reduced_activation_sf = self.token_comm.pre_reduced_activation_sf_tensor(self._device_workspace)
         dedup_valid_rank_mask = None
-        if cutlass.const_expr(self.combine_dedup):
+        if cutlass.const_expr(self.rank_reduce):
             dedup_valid_rank_mask = self.token_comm.valid_rank_mask_tensor(self._device_workspace)
         # Internode combine inputs of TopkReduce, resolved while the workspace members are bound.
         combine_landing = self.token_comm.combine_landing_tensor(self._device_workspace)
@@ -1802,6 +1947,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 self.epilogue.prepare_shared_tma_store_params(shared_tensors["fc2_b"])
             )
             shared_params["num_tokens"] = Int32(shared_num_tokens)
+            if cutlass.const_expr(self.shared_live_rows):
+                shared_params["live_word"] = Int64(shared_live_word)
             shared_params = tuple(shared_params[key] for key in self._shared_param_keys)
 
         grid = self.scheduler.get_grid_shape(max_active_clusters=self.launch_cluster_count)
@@ -1870,7 +2017,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             )
         if cutlass.const_expr(self.topk_reduce_persistent != (num_valid_tokens is not None)):
             raise ValueError("num_valid_tokens is required exactly when topk_reduce_persistent=True.")
-        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.combine_dedup):
+        if cutlass.const_expr(not self.reduce_topk_in_kernel and self.rank_reduce):
             # Weights are already folded at FC1; sum the rank slots named by the valid-rank mask.
             self._topk_reduce(pre_reduced_activation, dedup_valid_rank_mask, output_activation, stream)
         elif cutlass.const_expr(not self.reduce_topk_in_kernel and not self.skip_topk_reduce):
@@ -1882,6 +2029,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 )
                 shared_term = self._device_workspace.tensor(self.shared_output_region)
                 self._device_workspace.remove_device_members()
+            shared_bound_args = {}
+            if cutlass.const_expr(self.shared_live_rows):
+                shared_bound_args = dict(shared_live_word=Int64(shared_live_word), shared_rows=Int32(shared_num_tokens))
             if cutlass.const_expr(self.topk_reduce_persistent):
                 # Fixed grid; the token count is read from device memory
                 # (num_valid_tokens), so one captured launch covers every T.
@@ -1895,6 +2045,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     num_tokens_dev=num_valid_tokens,
                     topk_indices=topk_indices,
                     shared_term=shared_term,
+                    **shared_bound_args,
+                    use_pdl=self.use_pdl,
                 )
             else:
                 self._topk_reduce(
@@ -1908,6 +2060,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     topk_indices=topk_indices,
                     local_rank=local_rank,
                     shared_term=shared_term,
+                    **shared_bound_args,
+                    use_pdl=self.use_pdl and (not self.internode),
                 )
 
     @cute.jit
@@ -1994,7 +2148,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         fc1_norm_const: Optional[cute.Tensor],
         shared_params: Optional[tuple],
         hot_expert_weight_ready_flags: Optional[cute.Pointer],
-        hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
+        hot_expert_weight_ready_generation: Optional[Union[cute.Pointer, cutlass.Uint64]],
         gin_dev_comm,
         gin_window,
         gin_shared_window_offset,  # Optional[Int64]: None without GIN resources
@@ -2028,6 +2182,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         shared = None
         if cutlass.const_expr(self.fuse_shared):
             shared = dict(zip(self._shared_param_keys, shared_params))
+            if cutlass.const_expr(self.shared_live_rows):
+                # Every use of the shared row count (gate/up and down tiles, the claimed down-projection tiles)
+                # reads this one bound, so no tile covers a row past it.
+                shared["num_tokens"] = live_rows_at(shared["live_word"], shared["num_tokens"])
             shared_fc1_done_counter = self._device_workspace.tensor(
                 SharedExpertTileSchedule.done_counter_region
             )
@@ -2144,6 +2302,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             sf_vec_size=self.sf_vec_size,
             fc1_done_counter_pointer=fc1_done_counter.iterator,
             fc2_spin_threshold=fc2_spin_threshold,
+            spin_ns_override=self.spin_ns_override,
             fc1_ready_counter_pointer=self.token_comm.fc1_ready_counter_pointer(self._device_workspace),
             ring_token_blocks=self.ring_token_blocks,
             ring_data_rows_per_block=self.token_comm.tokens_per_fc1_ready_slot if self.ring_token_blocks else 0,
@@ -2213,8 +2372,14 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             work_tile = scheduler.gen_next_work()
             iket.range_pop()
             helper_ready_latched = Int32(0)
+            metadata_ready = Boolean(False)
             while work_tile.is_valid_tile:
                 iket.range_push("scheduler.publish_work")
+                if cutlass.const_expr(self.mid_drain_opt):
+                    # Early FC2 address generation reads metadata before its accumulator wait.
+                    if not metadata_ready and work_tile.phase == Int32(BlockPhase.Linear2):
+                        self.token_comm._router.wait_for_metadata_ready(self._device_workspace)
+                        metadata_ready = Boolean(True)
                 prepared_tile = kernel_extension.prepare_work_tile(work_tile)
                 if cutlass.const_expr(helper_weight_ready_gate is not None):
                     helper_ready_latched = helper_weight_ready_gate.wait_before_first_helper_publish(
@@ -2374,7 +2539,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     iket.range_pop()
                 finalize_barrier.arrive_and_wait()
                 iket.range_push("mega.tail_reset")
-                self.token_comm.reset_tail()
+                self.token_comm.reset_tail(pdl_after_drain=self.use_pdl)
                 iket.range_pop()
             elif cutlass.const_expr(self.token_back_mode in ("standalone_warps", "hybrid_warps")):  # nosec B105
                 iket.range_push("mega.token_back_standalone")
@@ -2387,3 +2552,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 self.token_comm.relay_warp_body(self._smem_workspace, smem_base)
         self.token_comm.remove_device_members()
         self._device_workspace.remove_device_members()
+
+
+BlockScaledSwapAbMegaMoeKernel._kernel.set_name_prefix(
+    BlockScaledSwapAbMegaMoeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

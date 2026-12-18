@@ -385,6 +385,26 @@ class PrometheusExposure:
                 "to host by the prefetch mechanism. "
                 "Resets only when the serving process restarts."),
             labelnames=iteration_labelnames)
+        self.kv_cache_alignment_forfeited_connector_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_alignment_forfeited_connector_tokens_total",
+            documentation=(
+                "Process-lifetime total locally reusable prompt tokens that a "
+                "whole-block KV connector's alignment gave up, and that the "
+                "connector then served. Reported only when a connector requires "
+                "block-aligned reuse. Resets only when the serving process "
+                "restarts."),
+            labelnames=iteration_labelnames)
+        self.kv_cache_alignment_forfeited_recomputed_tokens_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_alignment_forfeited_recomputed_tokens_total",
+            documentation=
+            ("Process-lifetime total locally reusable prompt tokens that a "
+             "whole-block KV connector's alignment gave up, and that were "
+             "recomputed because the connector did not serve them. Reported "
+             "only when a connector requires block-aligned reuse. Resets only "
+             "when the serving process restarts."),
+            labelnames=iteration_labelnames)
         self.kv_cache_intra_device_copy_bytes_total = Counter(
             name=self.metric_prefix + "kv_cache_intra_device_copy_bytes_total",
             documentation=
@@ -676,6 +696,13 @@ class PrometheusExposure:
             name=self.metric_prefix + "spec_decode_num_accepted_tokens_total",
             documentation=
             "Total number of accepted tokens in speculative decoding",
+            labelnames=self.labels.keys())
+        self.counter_spec_decode_num_drafts = Counter(
+            name=self.metric_prefix + "spec_decode_num_drafts_total",
+            documentation=(
+                "Total request verification rounds with draft tokens. "
+                "Use with spec_decode_num_accepted_tokens_total to compute "
+                "mean acceptance length: 1 + accepted / rounds."),
             labelnames=self.labels.keys())
         self.spec_decode_acceptance_length = Gauge(
             name=self.metric_prefix + "spec_decode_acceptance_length",
@@ -1475,8 +1502,17 @@ class PrometheusExposure:
                 self._log_gauge(self.avg_decoded_tokens_per_iter,
                                 ifb_stats["avgNumDecodedTokensPerIter"])
 
-        # Speculative decoding stats are copied from rank 0 by ADP fanout.
-        if spec_stats := iteration_stats.get("specDecodingStats"):
+        # Export speculative decoding counters from the rank-0 report.
+        spec_stats = iteration_stats.get("specDecodingStats")
+        if spec_stats is not None:
+            # Expose zero counters even when the report contains only rejected drafts.
+            self.counter_spec_decode_num_draft_tokens.labels(**self.labels)
+            self.counter_spec_decode_num_accepted_tokens.labels(**self.labels)
+            self.counter_spec_decode_num_drafts.labels(**self.labels)
+            rounds = spec_stats.get("numRequestsWithDraftTokens", 0)
+            if rounds > 0:
+                self._log_counter(self.counter_spec_decode_num_drafts, {},
+                                  rounds)
             if "numDraftTokens" in spec_stats:
                 draft_tokens = spec_stats["numDraftTokens"]
                 if draft_tokens > 0:
@@ -1773,6 +1809,15 @@ class PrometheusExposure:
             iteration_stats.get("kvCacheLevelTiers"), rank)
         self._log_connector_cached_tokens(
             iteration_stats.get("iterConnectorCachedTokens"), rank)
+        for key, counter in (
+            ("iterAlignmentForfeitedConnectorTokens",
+             self.kv_cache_alignment_forfeited_connector_tokens_total),
+            ("iterAlignmentForfeitedRecomputedTokens",
+             self.kv_cache_alignment_forfeited_recomputed_tokens_total),
+        ):
+            count = iteration_stats.get(key)
+            if count:
+                self._log_counter(counter, rank_labels, count)
 
         kv_iter = iteration_stats.get("kvCacheIterationStats")
         kv_iter_by_lifecycle = iteration_stats.get(

@@ -1,9 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import gc
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
-from utils.llm_data import llm_models_root
+from transformers import LlamaConfig
 
 from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.speculative.speculation_gate import SpeculationGate
@@ -11,8 +28,35 @@ from tensorrt_llm.llmapi import CudaGraphConfig, Eagle3DecodingConfig, KvCacheCo
 from tensorrt_llm.logger import logger
 
 
+def _build_tiny_eagle3_dirs(tmp_path: Path) -> tuple[Path, Path]:
+    """Create tiny 4-layer Llama target + 1-layer Eagle3 draft configs for dummy-weight runs."""
+    target_dir = tmp_path / "target"
+    draft_dir = tmp_path / "draft"
+    config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=128,
+        vocab_size=256,
+        max_position_embeddings=128,
+        bos_token_id=1,
+        eos_token_id=2,
+        pad_token_id=0,
+        torch_dtype="bfloat16",
+    )
+    config.save_pretrained(target_dir)
+    config.architectures = ["LlamaForCausalLMEagle3"]
+    config.num_hidden_layers = 1
+    config.draft_vocab_size = 256
+    config.save_pretrained(draft_dir)
+    return target_dir, draft_dir
+
+
 @pytest.fixture(scope="function")
-def enforce_single_worker(monkeypatch):
+def enforce_single_worker(monkeypatch: pytest.MonkeyPatch):
     """Mock functions don't work with multiple processes, so we enforce single worker."""
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
     yield
@@ -22,14 +66,8 @@ def enforce_single_worker(monkeypatch):
 # when the average acceptance rate drops below the threshold.
 # This test uses a mock to simulate low acceptance rates and verifies
 # that the spec gate triggers and disables speculation.
-@pytest.mark.high_cuda_memory
-def test_spec_gate_e2e(enforce_single_worker):
-    total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-    if total_mem_gb < 35:
-        pytest.skip("Not enough memory to load target + draft model")
-    models_path = llm_models_root()
-    eagle_model_dir = f"{models_path}/EAGLE3-LLaMA3.1-Instruct-8B"
-    target_model_dir = f"{models_path}/llama-3.1-model/Llama-3.1-8B-Instruct"
+def test_spec_gate_e2e(enforce_single_worker, tmp_path: Path):
+    target_model_dir, eagle_model_dir = _build_tiny_eagle3_dirs(tmp_path)
 
     max_batch_size = 3
     max_draft_len = 4
@@ -37,7 +75,7 @@ def test_spec_gate_e2e(enforce_single_worker):
     acceptance_rate_threshold = 0.6
     kv_cache_config = KvCacheConfig(
         enable_block_reuse=False,
-        free_gpu_memory_fraction=0.6,
+        max_tokens=1024,
     )
     cuda_graph_config = CudaGraphConfig(batch_sizes=[1])
 
@@ -49,7 +87,10 @@ def test_spec_gate_e2e(enforce_single_worker):
         kv_cache_config=kv_cache_config,
         cuda_graph_config=cuda_graph_config,
         enable_chunked_prefill=False,
-        max_num_tokens=8192,
+        max_seq_len=128,
+        max_num_tokens=128,
+        load_format="dummy",
+        skip_tokenizer_init=True,
     )
 
     spec_config = Eagle3DecodingConfig(
@@ -57,14 +98,16 @@ def test_spec_gate_e2e(enforce_single_worker):
         speculative_model=eagle_model_dir,
         acceptance_rate_window_size=acceptance_rate_window_size,
         acceptance_rate_threshold=acceptance_rate_threshold,
+        load_format="dummy",
+        eagle3_layers_to_capture={0, 1, 2},
     )
 
     prompts = [
-        "The capital of France is",
-        "The president of the United States is",
-        "What is the capital of Australia?",
+        [1, 3, 5, 7],
+        [1, 4, 6, 8],
+        [1, 2, 9, 11],
     ]
-    sampling_params = SamplingParams(max_tokens=20, temperature=0)
+    sampling_params = SamplingParams(max_tokens=16, temperature=0, end_id=-1)
 
     # Track calls to record_acceptance_rate and the disabled state.
     gate_state = {"record_calls": [], "gate_disabled": False}
@@ -137,6 +180,9 @@ def test_spec_gate_e2e(enforce_single_worker):
         )
     finally:
         llm_spec.shutdown()
+        del llm_spec
+        gc.collect(2)
+        torch.cuda.empty_cache()
 
 
 @pytest.mark.cpu_only

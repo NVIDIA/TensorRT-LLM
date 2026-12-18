@@ -354,6 +354,8 @@ class GlmImageAttention(Attention):
         dtype: Optional[torch.dtype] = None,
         config: Optional[DiffusionModelConfig] = None,
         layer_idx: int = 0,
+        *,
+        module_name: Optional[str] = None,
     ) -> None:
         config = config or DiffusionModelConfig()
         super().__init__(
@@ -364,6 +366,8 @@ class GlmImageAttention(Attention):
             qk_norm_mode="per_head",
             qkv_mode=QKVMode.FUSE_QKV,
             qk_norm=False,
+            layer_idx=layer_idx,
+            module_name=module_name,
         )
 
         self.heads = num_attention_heads
@@ -487,7 +491,13 @@ class GlmImageTransformerBlock(torch.nn.Module):
         # 1. Attention
         self.norm1 = GlmImageAdaLayerNormZero(time_embed_dim, dim, model_config=config)
         self.attn1 = GlmImageAttention(
-            dim, num_attention_heads, attention_head_dim, dtype, config, layer_idx
+            dim,
+            num_attention_heads,
+            attention_head_dim,
+            dtype=dtype,
+            config=config,
+            layer_idx=layer_idx,
+            module_name=f"transformer_blocks.{layer_idx}.attn1",
         )
 
         # 2. Feedforward

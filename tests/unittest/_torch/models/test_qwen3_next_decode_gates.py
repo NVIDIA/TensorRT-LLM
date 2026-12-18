@@ -58,7 +58,9 @@ def _config(mapping: Mapping, extra_attrs=None, spec_rows=None, batch_sizes=(1, 
 
 
 # Qwen3.5's declarations on the shared class (the Qwen3.5 classes' own __init__ only normalizes the quant config).
-_Q35 = type("_Q35", (Qwen3NextForCausalLM,), {"decode_kernels": True, "prefill_kernels": True})
+class _Q35(Qwen3NextForCausalLM):
+    decode_kernels = True
+    prefill_kernels = True
 
 
 def _build(model_cls: type, config) -> None:

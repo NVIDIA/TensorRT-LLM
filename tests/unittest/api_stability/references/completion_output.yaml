@@ -24,7 +24,7 @@ properties:
     annotation: int
     default: inspect._empty
   logprobs_diff:
-    annotation: list[dict[int, tensorrt_llm.executor.result.Logprob]] | list[float]
+    annotation: list[dict[int, tensorrt_llm.executor.logprobs.Logprob]] | list[float]
     default: inspect._empty
   text_diff:
     annotation: str
@@ -34,4 +34,7 @@ properties:
     default: inspect._empty
   routed_experts:
     annotation: Optional[torch.Tensor]
+    default: inspect._empty
+  postprocess_result:
+    annotation: Any
     default: inspect._empty

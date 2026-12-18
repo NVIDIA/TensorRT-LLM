@@ -42,7 +42,14 @@ def cpu_buffers(monkeypatch):
         kwargs["device"] = "cpu"
         return empty(*args, **kwargs)
 
+    zeros = torch.zeros
+
+    def cpu_zeros(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return zeros(*args, **kwargs)
+
     monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch, "zeros", cpu_zeros)
 
 
 def _metadata(layers=(3, 1)):

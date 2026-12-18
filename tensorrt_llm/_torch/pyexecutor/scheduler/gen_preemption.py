@@ -67,7 +67,6 @@ def unsupported_headroom_reason(config, llm_args) -> Optional[str]:
         if not resolved_kv_cache_manager_is_v2(
             kv_cache_config,
             getattr(llm_args, "max_beam_width", None),
-            enable_sleep=getattr(llm_args, "sleep_config", None) is not None,
         ):
             return "needs the KV cache manager V2 scheduler"
     return None
@@ -401,8 +400,7 @@ def _unsupported(ex) -> Optional[str]:
         if mgr is not None:
             name = type(mgr).__name__
             pools.append((f"{name} index pool", getattr(mgr, "max_admissible_sequences", None)))
-            if hasattr(mgr, "_max_resident_sequences"):
-                pools.append((f"{name} recurrent state pool", mgr._max_resident_sequences()))
+            pools.append((f"{name} recurrent state pool", mgr.recurrent_sequence_capacity))
     for name, size in pools:
         if isinstance(size, int) and size < need:
             return f"the {name} holds {size} requests, fewer than active + paused cap = {need}"

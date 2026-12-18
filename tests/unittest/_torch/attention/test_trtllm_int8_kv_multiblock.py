@@ -32,7 +32,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PredefinedAttentionMask,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -158,6 +158,7 @@ def _generation_step(kv_dtype, num_heads, num_kv_heads, head_dim, cached, q_len,
         quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.INT8) if int8 else None,
     )
     if int8:
+        assert isinstance(attn, TrtllmAttention)
         attn.kv_cache_scaling_factor.fill_(KV_SCALE)
         attn.kv_scale_quant_orig = attn.kv_cache_scaling_factor
         attn.kv_scale_orig_quant = 1.0 / attn.kv_cache_scaling_factor

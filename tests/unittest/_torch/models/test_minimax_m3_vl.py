@@ -2683,7 +2683,7 @@ def _serve_style_prompt(tokenizer, text: str, media: Dict[str, list]) -> dict:
     }
 
 
-def _tokenizer_only_processor(monkeypatch, auto_processor_result):
+def _tokenizer_only_processor(monkeypatch, auto_processor_result, *, tokenizer=None):
     """Construct the input processor while recording AutoProcessor loads."""
     loads = []
 
@@ -2699,7 +2699,9 @@ def _tokenizer_only_processor(monkeypatch, auto_processor_result):
         vocab_size=200_064,
         text_config=SimpleNamespace(torch_dtype=torch.bfloat16),
     )
-    proc = cls(model_path="/m3-model-dir", config=config, tokenizer=_WordTokenizer())
+    if tokenizer is None:
+        tokenizer = _WordTokenizer()
+    proc = cls(model_path="/m3-model-dir", config=config, tokenizer=tokenizer)
     return proc, loads
 
 
@@ -2729,6 +2731,42 @@ def test_text_request_needs_no_hf_processor(monkeypatch):
         assert ids == [7, _VS_TOK, _IMG_TOK, _VE_TOK]
         assert extra["multimodal_data"]["image"]["pixel_values"].dtype == torch.bfloat16
     assert len(loads) == 1 and proc.processor is valid
+
+
+@pytest.mark.cpu_only
+def test_truncating_text_request_preserves_fast_tokenizer_state(monkeypatch):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {
+        "[UNK]": 0,
+        "why": 1,
+        "is": 2,
+        "blue": 3,
+        MINIMAX_M3_VL_VISION_START_TOKEN: 4,
+        MINIMAX_M3_VL_VISION_END_TOKEN: 5,
+    }
+    backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    proc, loads = _tokenizer_only_processor(
+        monkeypatch, _ValidImageProcessor(), tokenizer=tokenizer
+    )
+
+    ids, extra = proc.call_with_text_prompt(
+        {"prompt": "why is blue"},
+        SimpleNamespace(add_special_tokens=False, truncate_prompt_tokens=2),
+    )
+
+    assert ids == [1, 2] and extra is None
+    assert tokenizer.backend_tokenizer.truncation is None
+    full_ids, _ = proc.call_with_text_prompt(
+        {"prompt": "why is blue"}, SimpleNamespace(add_special_tokens=False)
+    )
+    assert full_ids == [1, 2, 3]
+    assert loads == []
 
 
 @pytest.mark.cpu_only

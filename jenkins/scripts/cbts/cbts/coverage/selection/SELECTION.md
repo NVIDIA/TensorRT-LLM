@@ -275,19 +275,25 @@ Trailing `ISOLATION` directives are removed from the lookup identity, like `TIME
 annotations. Kept entries retain their original directives so Jenkins still runs them in isolation.
 Matching the normalized identity does not bypass impact or capture-completeness checks.
 
-A block is left untouched unless every stage family it serves is instrumented — coverage is
-collected on single-GPU post-merge stages only, so blocks belonging to multi-GPU or
-Post-Merge-only stages are never pruned.
+A block is left untouched unless every stage family it serves has coverage. Single-node
+single-GPU and multi-GPU stages can both be narrowed, including Post-Merge-only stages when
+scheduled. Blocks shared with multi-node stages are never pruned.
 
-Single-GPU stages left with nothing go into `coverage_dropped_stages`. Multi-GPU stages are
-omitted here and re-added by Groovy under the `MULTI_GPU_FILE_CHANGED` gate.
+Single-node stages left with nothing go into `coverage_dropped_stages`. Remaining multi-GPU
+stages are included in `affected_stages` and can have their splits resized. Groovy intersects
+the selection with the baseline-eligible stages, preserving the multi-GPU scheduling gates.
+Missing or untrusted coverage keeps cases running; empty stages are not re-added at baseline.
 
 ## 8. Where the DB comes from
 
-Only one producer exists: the `LLM/main/L0_PostMerge` job. After each architecture's single-GPU
-stages finish, it uploads `cbts_pystart_report_x86_64.tar.gz` and
-`cbts_pystart_report_SBSA.tar.gz`. Every pair therefore describes one revision of `main`
-(`artifact.COVERAGE_BRANCH`). The later full-report tarball is not used for test selection.
+The `LLM/main/L0_PostMerge` job can contain builds from main and release branches.
+Selection accepts only builds whose `build_info.txt` records `branch=main`.
+Missing branch metadata or another branch makes a build ineligible.
+Selection uses only the final
+`cbts_pystart_report.tar.gz`, which includes single-node single-GPU and multi-GPU coverage.
+A build with only early architecture archives is skipped. The compact DB in the final report
+is validated and used directly. Each accepted candidate describes one revision of `main`
+(`artifact.COVERAGE_BRANCH`).
 
 ### 8.1 Resolution
 
@@ -296,15 +302,16 @@ run Tier 1                                      → Tier-2 residual paths
 GitHub compare main...<PR head>                 → PR base commit
 read helper, pin at <PR number>/<PR head>:
    read                                          → reuse its coverage build
-   absent from both locations                    → resolve the newest build below
+   absent                                        → resolve the newest build below
    refused / failed in transfer / malformed      → decline Tier 2
 when no pin:
    Jenkins REST lastBuild                        → newest build number N
    for b in N .. N-49:                            (_MAX_PROBE)
-      read helper --exists, both tarballs         → skip b unless both exist,
+      read helper --exists, final report          → skip b when absent,
                                                     or when a read fails in transfer
-      GET build_info.txt, parse `commit=`         → sha; skip when absent
-      first complete pair with a known sha        → latest coverage DB
+      GET build_info.txt, check `branch=main`     → skip other or unknown branches
+      parse `commit=`                            → sha; skip when absent
+      first accepted final report with a sha     → latest coverage DB
    Python writes the build/commit pin locally
    Jenkins uploads that file                      → stable for this PR head
 compare <sha>...<PR base>                        → record topology and absolute distance
@@ -317,7 +324,7 @@ cherry-pick it onto the DB revision
 
 The pin lives under
 `LLM/main/cbts/coverage-db-pins/v1/<PR number>/<PR head>/cbts_db_pin.json`. A new PR head has no
-pin and therefore receives the freshest complete pair available at its first CBTS run. Repeated
+pin and therefore receives the freshest eligible main report at its first CBTS run. Repeated
 `/bot run` commands for the same head reuse that build even after newer post-merge DBs appear.
 `artifact.py --resolve-pin` owns pin lookup, schema validation, build selection, local pin
 creation, and fail-closed reasons. It reads the pin with the read helper
@@ -326,11 +333,12 @@ identity and uses Jenkins' authenticated artifact uploader when Python reports
 `pin_upload_required`. Lookup, validation,
 and first-write upload fail closed; CBTS never silently substitutes a newer build when a pin
 cannot be read or written. Preparation also verifies that the pinned build's `build_info.txt`
-still names the commit recorded in the pin, so an overwritten or corrupted build cannot silently
-change a repeated run.
+still records `branch=main` and the pinned commit. This prevents silent changes to repeated runs.
+A pinned build without a final report declines Tier 2; it does not
+switch to early archives or another build.
 
-Requiring the architecture pair prevents the selector from narrowing only one CPU architecture.
-For an unpinned head, builds are probed newest first and the first complete pair with commit
+The final report covers both CPU architectures. Early architecture archives are not selection inputs.
+For an unpinned head, builds are probed newest first. The first final report with main branch and commit
 metadata is the only DB considered. The selector does not substitute an older DB merely because
 it is closer to the PR base or because the selected DB conflicts with the PR diff.
 
@@ -382,7 +390,7 @@ large DB artifacts are downloaded. If it passes, Tier 2 uses the original forge 
 
 After Tier 1 computes the residual, `--resolve-pin FILE` returns a reuse/create/decline plan.
 Groovy uploads `FILE` only for a create plan, before any large download. `--prepare DIR --build
-BUILD --paths-json PATH` then resolves the PR base, validates the pinned pair's residual
+BUILD --paths-json PATH` then resolves the PR base, validates the pinned report's residual
 compatibility, downloads both tarballs with the read helper, unpacks their identically named
 SQLite files separately, and unions them with `compact_db.merge_databases`.
 It writes the selection JSON

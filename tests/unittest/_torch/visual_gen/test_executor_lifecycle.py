@@ -161,9 +161,11 @@ def _rendezvous_worker(**worker_kwargs) -> None:
         ref_slot_specs={},
         cleanup=MagicMock(),
     )
+    # The engine log line reads settings this stand-in does not have; it is tested on its own.
     with (
         patch.object(executor_module.torch.cuda, "is_available", return_value=False),
         patch.object(executor_module, "PipelineLoader") as loader,
+        patch.object(executor_module.DiffusionExecutor, "_log_engine"),
     ):
         loader.return_value.load.return_value = pipeline
         run_diffusion_worker(**worker_kwargs)
@@ -870,7 +872,8 @@ def test_background_thread_start_failure_releases_rendezvous_port(
         clients.append(client)
         master_ports.append(client.master_port)
         start_thread = thread.start
-        wait_started = thread._started.wait
+        started: threading.Event = vars(thread)["_started"]
+        wait_started = started.wait
         threads.append((thread, wait_started))
         wait_ready = client.event_loop_ready.wait
 
@@ -881,13 +884,12 @@ def test_background_thread_start_failure_releases_rendezvous_port(
         monkeypatch.setattr(client.event_loop_ready, "wait", resume_and_wait_ready)
         if startup_state in ("before-ident", "identified"):
             if startup_state == "before-ident":
-                publish_start = thread._bootstrap_inner
                 pause_target = thread
                 pause_method = "_bootstrap_inner"
             else:
-                publish_start = thread._started.set
-                pause_target = thread._started
+                pause_target = started
                 pause_method = "set"
+            publish_start = getattr(pause_target, pause_method)
 
             def pause_bootstrap() -> None:
                 bootstrap_entered.set()
@@ -897,11 +899,11 @@ def test_background_thread_start_failure_releases_rendezvous_port(
             def interrupt_wait(timeout=None):
                 assert bootstrap_entered.wait(timeout=_COLD_SPAWN_TIMEOUT)
                 assert (thread.ident is None) == (startup_state == "before-ident")
-                assert not thread._started.is_set()
+                assert not started.is_set()
                 raise startup_error
 
             monkeypatch.setattr(pause_target, pause_method, pause_bootstrap)
-            monkeypatch.setattr(thread._started, "wait", interrupt_wait)
+            monkeypatch.setattr(started, "wait", interrupt_wait)
         else:
 
             def interrupt_start() -> None:
@@ -1326,6 +1328,7 @@ def test_worker_failure_completes_pending_response_with_error() -> None:
     finally:
         loop.close()
 
+    assert isinstance(response, executor_module.DiffusionResponse)
     assert response.request_id == 123
     assert response.error_msg == client._worker_failure
 
@@ -1371,6 +1374,7 @@ def test_worker_failure_sync_response_does_not_require_event_loop() -> None:
 
     response = client.await_responses_sync(123)
 
+    assert isinstance(response, executor_module.DiffusionResponse)
     assert response.request_id == 123
     assert response.error_msg == client._worker_failure
 

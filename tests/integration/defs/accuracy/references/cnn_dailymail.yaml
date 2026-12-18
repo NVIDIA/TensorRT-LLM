@@ -58,12 +58,6 @@ google/gemma-7b:
     accuracy: 19.357
   - quant_algo: W4A16_AWQ
     accuracy: 20.283
-nvidia/Nemotron-Mini-4B-Instruct:
-  - quant_algo: FP8
-    accuracy: 25.247
-  - quant_algo: FP8
-    kv_cache_quant_algo: FP8
-    accuracy: 25.72
 deepseek-ai/DeepSeek-V3-Lite:
   - accuracy: 26.465
   - quant_algo: NVFP4

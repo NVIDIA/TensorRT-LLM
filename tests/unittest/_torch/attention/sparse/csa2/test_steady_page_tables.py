@@ -13,7 +13,12 @@ import numpy as np
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import cache_manager, kernel
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
+    cache_manager,
+    host_prep,
+    kernel,
+    sm103_support,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     BAD_PAGE_INDEX,
     CSA2CacheManager,
@@ -21,8 +26,15 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
+    Role,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     ATTENTION_DP_DUMMY_REQUEST_ID,
     LlmRequest,
@@ -34,6 +46,7 @@ from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
 
 DRAFT_LEN = 5
 BLOCK = 128
@@ -43,10 +56,17 @@ skip_pre_blackwell = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0),
     reason="This test requires Blackwell or newer",
 )
+requires_sm103 = pytest.mark.skipif(
+    not torch.cuda.is_available() or not sm103_support.is_sm103_device(torch.cuda.current_device()),
+    reason="SM103 CSA2 page-table path",
+)
 
 
-def _manager(attention_dp, disaggregated, scratch, block=BLOCK):
-    return CSA2CacheManager(
+def _manager(attention_dp, disaggregated, scratch, block=BLOCK, *, draft_stages=0):
+    spec_config = DSparkDecodingConfig(max_draft_len=DRAFT_LEN)
+    if draft_stages:
+        spec_config.__dict__["draft_is_embedded_in_target"] = True
+    manager = CSA2CacheManager(
         KvCacheConfig(
             max_gpu_total_bytes=512 << 20,
             host_cache_size=0,
@@ -65,14 +85,32 @@ def _manager(attention_dp, disaggregated, scratch, block=BLOCK):
         dtype=DataType.BF16,
         vocab_size=8192,
         layout=CSA2Layout((0, 2, 2, 1), (1, 3), (1, 3), window_size=128, index_topk=4),
-        spec_config=DSparkDecodingConfig(max_draft_len=DRAFT_LEN),
+        pretrained_config=SimpleNamespace(sliding_window=128),
+        spec_config=spec_config,
+        layer_specs=[
+            KVCacheLayerSpec(
+                global_layer_id=4 + stage,
+                owner=KVCacheLayerOwner.DRAFT,
+                dtype=DataType.BF16,
+                num_kv_heads=1,
+                head_dim=512,
+                buffer_roles=(Role.KEY,),
+                sliding_window_size=129,
+                reuse_policy=ReusePolicy.PRIVATE,
+            )
+            for stage in range(draft_stages)
+        ]
+        or None,
     )
+    for layer_id in manager.draft_layer_ids:
+        assert manager.get_layer_cache_spec(layer_id).reuse_policy is ReusePolicy.PRIVATE
+    return manager
 
 
-def _metadata(manager):
+def _metadata(manager, max_tokens=None):
     return CSA2TrtllmMetadata(
         max_num_requests=manager.max_batch_size,
-        max_num_tokens=manager.max_num_tokens,
+        max_num_tokens=max_tokens or manager.max_num_tokens,
         kv_cache_manager=manager,
     )
 
@@ -168,6 +206,9 @@ def _forward_inputs(metadata, count):
         "block_offsets": metadata.kv_cache_block_offsets[:, :count],
         "positions": metadata.csa2_positions,
     }
+    draft = metadata.kv_cache_manager.draft_page_table()
+    if draft is not None:
+        outputs["draft_pages"] = draft[:count]
     for name in (
         "csa2_global_page_tables",
         "_csa2_swa_page_tables",
@@ -220,10 +261,12 @@ def _always_convert(manager):
         np.maximum(manager._swa_table_live, live[1], out=manager._swa_table_live)
         return written
 
+    serials = manager._table_writes.copy()
     manager.compute_batch_page_tables = full
     try:
         yield
     finally:
+        manager._table_writes[:] = serials
         del manager.compute_batch_page_tables
 
 
@@ -419,7 +462,8 @@ def _run_mixed_adp_preparation(rank: int, rendezvous: str) -> None:
             assert steady.called == (rank == 0 and index == 0)
             graph.replay()
             outputs.append(_clone(output))
-        _assert_identical(*outputs, "mixed attention-DP replay")
+        observed, expected = outputs
+        _assert_identical(observed, expected, "mixed attention-DP replay")
         assert len(exchanges) == 4 and exchanges[-2] == exchanges[-1]
     finally:
         for request in active:
@@ -462,7 +506,9 @@ def test_steady_decode_reuses_converted_tables(
 ):
     rng = random.Random(seed)
     conversions = _counted_conversions(monkeypatch)
-    manager = _manager(attention_dp, disaggregated, scratch, block)
+    manager = _manager(
+        attention_dp, disaggregated, scratch, block, draft_stages=3 if attention_dp else 0
+    )
     reusing, converting = _Executor(manager), _Executor(manager)
     active, pending, padding = [], {}, None
     next_id, previous_ids = 1, None
@@ -513,6 +559,16 @@ def test_steady_decode_reuses_converted_tables(
             if tables[2] is not None:
                 assert np.array_equal(tables[2], expected_tables[2])
             _assert_identical(observed, expected, step)
+            if "draft_pages" in observed and transient is None:
+                pages = manager.get_batch_cache_indices(
+                    [batch[0].py_request_id], manager.draft_layer_ids[0]
+                )[0]
+                mapped = next(column for column, page in enumerate(pages) if page >= 0)
+                unmapped = next(
+                    (column for column, page in enumerate(pages) if page < 0), len(pages)
+                )
+                assert observed["draft_pages"][0, mapped].item() == pages[mapped]
+                assert observed["draft_pages"][0, unmapped].item() == -1
             ids = [r.py_request_id for r in batch]
             stats["steps"] += 1
             stats["skipped"] += not converted
@@ -539,6 +595,46 @@ def test_steady_decode_reuses_converted_tables(
 
 
 @skip_pre_blackwell
+@torch.inference_mode()
+def test_draft_conversion_keeps_holes_with_scratch_enabled():
+    manager = _manager(False, True, True, 2 * BLOCK, draft_stages=3)
+    try:
+        _admit(manager, 1, 300)
+        params = manager._device_batch_page_params
+        host = params.cpu()
+        draft = manager._draft_page_table_index
+        scratch_table = next(index for index, row in enumerate(host) if row[4] > 0)
+        base = torch.full((int(host[:, 0].max()) + 1, 1, 3), -1, dtype=torch.int32, device="cuda")
+        base[:, :, 0] = 7
+        rows = torch.zeros(1, dtype=torch.int32, device="cuda")
+        ranges = torch.tensor(
+            [[[1, 2]]] * (int(host[:, 3].max()) + 1), dtype=torch.int32, device="cuda"
+        )
+        slots = torch.full((*ranges.shape[:2], 1), 23, dtype=torch.int32, device="cuda")
+        out = torch.empty((len(host), 1, 3), dtype=torch.int32, device="cuda")
+        kernel.convert_page_tables(base, rows, params, out, -1, ranges, slots)
+        assert out[draft, 0, 1].item() == -1
+        assert (
+            out[scratch_table, 0, 1].item() == 23 * host[scratch_table, 1] + host[scratch_table, 2]
+        )
+        _admit(manager, 2, 900)
+        manager.compute_batch_page_tables([1], 0)
+        table = manager.draft_page_table()
+        original = table[0].clone()
+        assert manager.compute_batch_page_tables([1], 0) is None
+        pages = manager.get_batch_cache_indices([2], manager.draft_layer_ids[0])[0]
+        assert len(pages) > manager.kv_cache_map[1].num_blocks
+        # A fallback batch shares the graph-stable table address with the next conversion.
+        with manager.overwrite_draft_page_table(1):
+            table[0, : len(pages)] = torch.tensor(pages, device=table.device, dtype=table.dtype)
+        assert not manager.draft_page_table_prepared([1])
+        assert manager.compute_batch_page_tables([1], 0) is not None
+        torch.testing.assert_close(table[0], original)
+    finally:
+        manager.shutdown()
+
+
+@skip_pre_blackwell
 @pytest.mark.parametrize(
     "block,seed,scratch",
     [(BLOCK, 0, False), (2 * BLOCK, 1, True)],
@@ -552,10 +648,24 @@ def test_steady_spec_steps_match_full_prepare(monkeypatch, scratch, seed, block)
     hits, joins = [], []
     predicate = CSA2TrtllmMetadata._steady_generation_step
 
+    native = host_prep.decode_page_changes
+    masks = []
+
+    def check_pages(*args) -> np.ndarray | bool | None:
+        if len(hits) % 2:
+            return None
+        result = native(*args)
+        assert result is not None
+        masks.append(isinstance(result, np.ndarray))
+        return result
+
+    monkeypatch.setattr(host_prep, "decode_page_changes", check_pages)
+
     def counted(self, snapshot):
         hit = predicate(self, snapshot)
         hits.append(hit is not None)
-        joins.append(isinstance(hit, np.ndarray) and bool((hit < 0).any()))
+        rows = None if hit is None else hit[0]
+        joins.append(isinstance(rows, np.ndarray) and bool((rows < 0).any()))
         return hit
 
     monkeypatch.setattr(CSA2TrtllmMetadata, "_steady_generation_step", counted)
@@ -601,6 +711,7 @@ def test_steady_spec_steps_match_full_prepare(monkeypatch, scratch, seed, block)
                 for r in active
                 if rng.random() < 0.97
             )
+        assert any(masks) and any(hits[1::2])
         assert sum(hits) > len(hits) // 2 and any(joins), (sum(hits), len(hits), sum(joins))
     finally:
         for request in active:
@@ -892,7 +1003,7 @@ def test_row_bounded_page_tables_match_full_width(monkeypatch, attention_dp):
     """Page tables converted and copied per row's live columns, with one long request among short
     ones, read what full-width conversions and copies write in every eager and graph step."""
     rng = random.Random(0)
-    narrowed = {"convert": 0, "copy": 0}
+    narrowed = {"convert": 0, "copy": 0, "indexed": 0}
     convert, copy_tables = kernel.convert_page_tables, kernel.copy_tables_
 
     def narrower(kind, columns, width):
@@ -904,9 +1015,13 @@ def test_row_bounded_page_tables_match_full_width(monkeypatch, attention_dp):
         narrower("convert", kwargs.get("row_columns"), out.shape[-1])
         return convert(base, rows, params, out, *args, **kwargs)
 
-    def counted_copy(descriptors, max_rows, max_columns, row_columns=None):
-        narrower("copy", row_columns, max_columns)
-        return copy_tables(descriptors, max_rows, max_columns, row_columns)
+    def counted_copy(descriptors, max_rows, max_columns, row_columns=None, row_indices=None):
+        if row_indices is not None and max_rows < len(manager._batch_rows):
+            narrowed["indexed"] += 1
+            narrowed["copy"] += 1
+        else:
+            narrower("copy", row_columns, max_columns)
+        return copy_tables(descriptors, max_rows, max_columns, row_columns, row_indices)
 
     monkeypatch.setattr(kernel, "convert_page_tables", counted_convert)
     monkeypatch.setattr(kernel, "copy_tables_", counted_copy)
@@ -946,6 +1061,164 @@ def test_row_bounded_page_tables_match_full_width(monkeypatch, attention_dp):
             pending.update((r.py_request_id, rng.randrange(DRAFT_LEN + 1)) for r in active)
         if is_blackwell_datacenter():
             assert narrowed["convert"] > 20 and narrowed["copy"] > 20, narrowed
+        if manager._use_delta_tables:
+            assert narrowed["indexed"] > 0
+    finally:
+        for request in active:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_dynamic_batch_changed_rows() -> None:
+    caches = [object() for _ in range(4)]
+    rows = np.arange(4, dtype=np.int32)
+    versions = [2**63 + 1, 2**63, 1, 1]
+    dst = torch.empty((2, 4, 8), dtype=torch.int32, device="cpu")
+    before = (rows, caches, versions, None, dst)
+
+    def changed(current: tuple) -> np.ndarray | None:
+        return cache_manager._changed_rows(current, before, allow_length_change=True)
+
+    prefix = (rows[:3], caches[:3], versions[:3], None, dst[:, :3])
+    assert cache_manager._changed_rows(prefix, before) is None
+    assert np.array_equal(changed(prefix), [])
+    assert np.array_equal(
+        cache_manager._changed_rows(before, prefix, allow_length_change=True), [3]
+    )
+    assert np.array_equal(
+        changed((rows[:3], caches[:3], [2**63, *versions[1:3]], None, dst[:, :3])), [0]
+    )
+    assert np.array_equal(changed((rows, [*caches[:3], object()], versions, None, dst)), [3])
+    assert np.array_equal(changed((rows[::-1], *before[1:])), rows)
+    assert changed((*prefix[:3], (), prefix[4])) is None
+    assert changed((*prefix[:4], dst[:, 1:])) is None
+    assert changed((*prefix[:4], dst[:, :3, ::2])) is None
+
+
+@pytest.mark.cpu_only
+def test_dynamic_batch_view_and_serial_misses() -> None:
+    bounds = cache_manager.PageTableBounds(track_overlaps=True, allow_same_view=True)
+    target = torch.empty((2, 2), device="cpu")
+    live = np.ones(2, dtype=np.int64)
+    for other in (target.T, target.flatten(), target.view(torch.int32), target[1:]):
+        bounds.record(target, live)
+        assert bounds.claim(other) is None
+        assert bounds.get(target) is None
+    bounds.record(target.view_as(target), live)
+    assert bounds.claim(target) is None
+    targets = (target, target.clone())
+    bounds.record(target, live, live)
+    assert bounds.changed_rows(targets, live) is None
+    bounds.record(targets[1], live, live.copy())
+    assert bounds.changed_rows(targets, live) is None
+    bounds.record(targets[1], live, live)
+    assert bounds.changed_rows(targets, live[:1]) is None
+    assert np.array_equal(bounds.changed_rows(targets, live), [])
+
+
+@requires_sm103
+@torch.inference_mode()
+def test_dynamic_batch_adp_changed_rows_across_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _manager(True, False, False, draft_stages=1)
+    active = []
+    try:
+        ids = list(range(1, MAX_BATCH + 1))
+        active.extend(_admit(manager, i, BLOCK * i) for i in ids)
+        shape = (manager.num_attention_op_pools, MAX_BATCH, 2, manager.max_blocks_per_seq)
+        dst = torch.empty(shape, dtype=torch.int32, device="cuda")
+        manager.copy_batch_block_offsets(dst, ids, 1, 0, len(ids))
+        # The converter writes the SWA prefix directly to dst.
+        swa_layers = len(manager.pp_layers)
+        expected, tables = dst.clone(), manager._batch_page_tables.clone()
+        with patch.object(manager, "_fast_copy_index", side_effect=AssertionError):
+            manager.copy_batch_block_offsets(dst, ids, 1, 0, len(ids))
+        assert manager._unchanged_page_exit
+        streams = (torch.cuda.Stream(), torch.cuda.Stream())
+        for stream in streams:
+            stream.wait_stream(torch.cuda.current_stream())
+        conversions = _counted_conversions(monkeypatch)
+        snapshots = []
+        # Only the last row changes. Exercise the upload ring repeatedly without a host fence.
+        for step in range(12):
+            order = ids[:-1] if step % 3 == 0 else ids[:-1] + [ids[step % len(ids)]]
+            with torch.cuda.stream(streams[step % 2]):
+                event = manager._base_rows_read[manager._base_rows_slot]
+                stream = cache_manager.current_cuda_stream()
+                with (
+                    patch.object(stream, "wait_event", wraps=stream.wait_event) as wait,
+                    patch.object(event, "record", wraps=event.record) as record,
+                ):
+                    manager.copy_batch_block_offsets(dst, order, 1, 0, len(order))
+                    wait.assert_any_call(event)
+                    record.assert_called_once_with(stream)
+                with manager.page_table_read():
+                    snapshots.append((order, dst.clone(), manager._batch_page_tables.clone()))
+        for stream in streams:
+            torch.cuda.current_stream().wait_stream(stream)
+        assert conversions == [True] * 8
+        assert manager._changed_uploader is not None
+        for order, offsets, converted in snapshots:
+            index = [i - 1 for i in order]
+            assert torch.equal(offsets[:, : len(order)], expected[:, index])
+            assert (offsets[:, len(order) :] == BAD_PAGE_INDEX).all()
+            assert torch.equal(converted[swa_layers:], tables[swa_layers:, index])
+
+        # A version change alone must defeat the ADP exit, including with an active copy plan.
+        order, _, last_tables = snapshots[-1]
+        versions = [manager.kv_cache_map[i].page_storage_version for i in order]
+        versions[2] += 1
+        copier = device_copy.DeviceCopier(device_copy.CopyPlan(), dst.device)
+        with device_copy.active(copier):
+            manager.compute_batch_page_tables(
+                order,
+                0,
+                swa_out=dst[:swa_layers, :, 0],
+                swa_live=manager._block_offsets_live.claim(dst),
+                page_versions=versions,
+            )
+        assert conversions == [True] * 9
+        assert torch.equal(manager._batch_page_tables, last_tables)
+    finally:
+        for request in active:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@requires_sm103
+@torch.inference_mode()
+def test_dynamic_batch_owner_copy_after_intervening_conversion() -> None:
+    manager = _manager(True, False, False)
+    active = []
+    try:
+        active.extend(_admit(manager, i, BLOCK * i) for i in range(1, MAX_BATCH + 1))
+        # Use distinct metadata destinations even when small graph arenas share storage.
+        base = _metadata(manager, max_tokens=8192)
+        buffers = Buffers()
+        metadata = base.create_cuda_graph_metadata(MAX_BATCH, buffers=buffers)
+        smaller = base.create_cuda_graph_metadata(MAX_BATCH - 1, buffers=buffers)
+        assert metadata.kv_cache_block_offsets is not smaller.kv_cache_block_offsets
+        assert metadata.kv_cache_block_offsets.is_set_to(smaller.kv_cache_block_offsets)
+        _prepare(metadata, *_generation_batch(manager, active))
+        # The larger bucket misses a shrink and a reordered row. On growth the manager
+        # converts only the new tail, but this bucket still needs both changed rows.
+        active[1], active[-1] = active[-1], active[1]
+        manager.take_page_table_stats()
+        _prepare(smaller, *_generation_batch(manager, active[:-1]))
+        batch, starts = _generation_batch(manager, active)
+        with (
+            patch.object(kernel, "copy_tables_", wraps=kernel.copy_tables_) as copy_tables,
+            patch.object(manager, "page_table_read", wraps=manager.page_table_read) as read,
+        ):
+            _prepare(metadata, batch, starts)
+        read.assert_called_once()
+        assert manager.take_page_table_stats()[:3] == (0, 2, 0)
+        assert copy_tables.call_args.kwargs["row_indices"].tolist() == [1, MAX_BATCH - 1]
+        observed = _clone(_forward_inputs(metadata, len(batch)))
+        full = _metadata(manager, max_tokens=8192)
+        with _always_convert(manager):
+            _prepare(full, batch, starts)
+        _assert_identical(observed, _forward_inputs(full, len(batch)), 0)
     finally:
         for request in active:
             manager.free_resources(request)

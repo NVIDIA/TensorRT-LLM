@@ -12,7 +12,7 @@ Multimodal preprocessing and execution share `MultimodalParams`, defined in
 |---|---|
 | `MultimodalParams.multimodal_data` | Processed model inputs, embeddings or shared-tensor handles, and model-specific auxiliary data. |
 | `MultimodalParams.item_metadata` | Reads the single `MultimodalItemMetadata` record in `multimodal_data`. |
-| `MultimodalItemMetadata` | Prompt-ordered item references, optional encoder costs and output row counts, and input partitions. |
+| `MultimodalItemMetadata` | Prompt-ordered item references, optional encoder costs and output lengths, and input partitions. |
 | `MultimodalItemPartition` | Describes one field's item axis and optional packed lengths, inside `item_metadata.input_partitions`. |
 | `MultimodalInput` | Hashes, prompt positions, and exact runs converted into existing C++ request fields. |
 | `MultimodalRuntimeData` | Derived information for the current LLM forward or prefill chunk. |
@@ -49,7 +49,7 @@ Execution paths retain their CUDA event synchronization responsibilities.
 
 Side-stream prefetch stages a request's encoder inputs, MRoPE positions, and
 embeddings on its own CUDA stream. Input preparation of the first chunk that
-reads them, through its multimodal rows or its MRoPE positions or delta, waits
+reads them, through its multimodal embeddings or its MRoPE positions or delta, waits
 for the prefetch event and calls `record_stream` on every CUDA tensor in the
 request's multimodal data. A chunk that reads none leaves the event on the
 request.
@@ -66,41 +66,76 @@ selection keeps them until the request's next chunk completes.
 `item_refs` identifies processed items by modality and modality-local index, in
 prompt order. A processed item is not necessarily one original media object or
 one tensor. Prompt token counts, physical encoder token costs, and output
-embedding rows are distinct quantities.
+embedding lengths are distinct quantities.
 
 Input preparation publishes the common record directly. The frontend's
 `mm_item_order` is consumed during preprocessing; execution reads only
-`item_metadata.item_refs`. Output row counts live in
+`item_metadata.item_refs`. Output lengths live in
 `item_metadata.output_embedding_lengths`. Admission, full-request and selected-item
 encoding, cache keys, and encoder output export all read the same record.
 The encoder-result boundary exports lengths as lists.
 
-Item refs, costs, and output rows are immutable tuples; the constructor also
+Item refs, costs, and output lengths are immutable tuples. The constructor also
 accepts lists. Encoder state references this record without copying its lengths.
 Producers fill input partitions before admission and validate contracts at
 producer/admission boundaries, avoiding repeated validation per forward.
 
-Partitions describe how to select processed fields: shared fields have no item
-axis, batched fields have an item axis, and packed fields also provide host-side
-per-item lengths. Contiguous tensor selections can share storage; reordered
-selections may copy. Treat shared input storage as read-only. Model hooks and
-`EncoderGroup` still own compatible batching, padding, masks, encoder arguments,
-and output fusion.
+Use `MultimodalItemPartition.batched(axis)` when each index selects one item.
+Use `MultimodalItemPartition.packed(item_lengths, axis)` for concatenated items
+with host-side lengths. Both default to axis zero. Use
+`MultimodalItemPartition.shared()` for a value that passes through unsliced
+and must match across payloads to batch. Contiguous tensor selections can
+share storage. Reordered selections may copy. Treat shared input storage as
+read-only.
+
+The default `MultimodalModelMixin.encode_multimodal_inputs` runs the model's
+`mm_encoder_groups`.
+An `EncoderGroup` with `build_batched_input=None` passes the declared fields
+to the tower as keyword arguments. Each call batches compatible items of one
+modality across requests. It concatenates tensors along the declared item axis
+on their existing device and passes a single tensor through directly. Different
+non-item dimensions, dtypes, devices, or shared values require separate calls.
+A tower that needs a different layout can keep its custom builder. The runtime
+restores the embeddings to each request's prompt order.
+
+With encoder data parallelism, each replica batches its assigned items across
+requests. For item-scheduled encoding, the scheduler transfers the selected
+inputs after placement. When attention-DP ranks share an encoder TP pass,
+each owner transfers its inputs before sharing them. Both paths return the
+embeddings in scheduler order to the request owner.
+
+The item scheduler and grouped encoders use the token capacity of the startup
+encoder batch and the configured encoder item limit. For example, if the
+largest dummy image costs 12,100 patches and the budget is 16,384, only one
+such image fits. Runtime batches then have a 12,100-patch limit. When startup
+skips encoder profiling, the configured token budget applies. Grouped encoders
+apply both limits between request payloads. Custom builders split oversized
+multi-item requests at item boundaries when the model can select individual
+items. An indivisible payload that exceeds a limit or has unknown encoder cost
+runs alone.
 
 ## Processor Hooks
 
 Processors implement
 `get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order=None)` and
 return `MultimodalItemMetadata`. Generic preparation supplies prompt order and
-known output rows; model processors add encoder costs and input partitions.
-Partial model records retain known prompt rows. Conflicting order or rows fail
-at input preparation. Gemma4 and Nemotron add partitions; Qwen and Mistral also
-provide physical encoder costs.
+known output lengths. Model processors can add encoder costs and input partitions.
+Media that still need encoding must come from `LLM.preprocess()`.
 
-Unknown costs or row counts remain `None`. Common metadata does not enable item
-scheduling: models can supply order and output rows with
-`encoder_token_lengths=None` and keep full-request encoding. Model capability
-and configuration decide whether items are scheduled separately.
+You can submit each result once, directly or after serialization and
+restoration while the producing process is alive, and build token-only
+inputs by hand. A full-request encoder can determine output lengths during
+forward. When a model declares `mm_encoder_groups`, admission requires exact
+per-item output lengths for media that need encoding in those groups. Overrides
+of `validate_multimodal_request_data` should call
+`super().validate_multimodal_request_data(mm_data)` to keep this check. Models
+that derive item views from native inputs can build their groups inside
+`encode_multimodal_inputs`. The standalone encoder also requires exact output
+lengths at admission to export per-item embeddings.
+
+Unknown costs or output lengths remain `None`. Models can supply item order and
+output lengths with `encoder_token_lengths=None` and keep full-request encoding.
+Model capability and configuration decide whether items are scheduled separately.
 
 Custom processors must use this common hook and type. The former
 `get_mm_encoder_item_metadata` hook, `MultimodalEncoderItemMetadata` tuple, and
@@ -109,15 +144,76 @@ Params order/length fallbacks have been removed.
 A processor that accepts caller-attached embeddings (`multi_modal_embeddings`)
 stores the same record in the `multimodal_data` that
 `_attach_multimodal_embeddings_impl` returns, under
-`MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with each item's attached rows as
-`output_embedding_lengths`. The wrapper keys each item by the content of those
-rows, by any metadata passed with them (such as Qwen-VL's `image_grid_thw`,
-which sets the item's positions), and by its `multi_modal_uuids` entry when one
+`MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with the number of attached embeddings
+per item in `output_embedding_lengths`. The wrapper keys each item by the content
+of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
+which sets the item's positions), and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
 requests fail for a processor that returns no record. Llama 4 is an exception
-for reuse: its forward does not drop the cached embedding rows, so a request
+for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
+
+## Video frame selection
+
+One frame plan decides which source frames a video delivers. The loader runs
+it before it decodes an encoded file, and `prepare_video_inputs` runs it on a
+complete clip that arrives decoded, so a video URL and the same video decoded
+in full give the same frames unless the media cap is lower. The HF processor
+then gets the delivered frames with `do_sample_frames=False` and one source
+record per clip: the source frame count, the source FPS and the source index of
+each delivered frame. Timestamps, M-RoPE positions and cache keys come from
+that record.
+
+A model opts in with one declaration on its input processor:
+
+```python
+from tensorrt_llm.inputs.video import VideoFrameSampler
+
+
+class MyInputProcessor(BaseMultimodalInputProcessor):
+    video_frame_sampler = VideoFrameSampler()
+```
+
+`VideoFrameSampler()` runs the checkpoint's HF `sample_frames` on a copy of
+the video processor. `VideoFrameSampler(default_enabled=False)` keeps the
+frames of a decoded clip unless the request asks for sampling (Cosmos3). A
+rule whose cost scales with the source frame count, which the container header
+sets, needs a subclass that overrides `select` (GLM5-Next). Without a
+declaration, the loader decodes uniform frames and the processor keeps them.
+
+| Option | Meaning | Precedence |
+|---|---|---|
+| `media_io_kwargs.video.num_frames` | The most frames decoded from one video. Zero or less sets no cap. | The request, the server's `--media_io_kwargs`, the model's `get_preferred_media_io_kwargs()`, then 10 (8 in `default_multimodal_input_loader`). |
+| `media_io_kwargs.video.fps` | The most frames decoded per source second. Zero or less sets no cap. | As above. The default is 30. |
+| `mm_processor_kwargs` `num_frames` or `fps` | The target of the model's rule, in HF meanings. Set at most one. | The request's target replaces the checkpoint's. |
+| `mm_processor_kwargs` `min_frames`, `max_frames` | The range of the rule's frame count. | The request, then the checkpoint. |
+| `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
+| `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
+
+The media options are caps: the cap lowers the rule's own `num_frames` and
+`max_frames`, so the rule still places the frames, and a cap never adds
+frames. Some other serving engines treat fps as a target; here a target rate
+goes in `mm_processor_kwargs.fps`. Each `mm_processor_kwargs` option above can
+be given directly or in `videos_kwargs`, and both spellings give the same cache
+key. As in HF, a `videos_kwargs` mapping keeps other direct options, such as
+`do_resize`, from applying to videos, and the cache key keeps that difference.
+A clip that arrives already sampled keeps its frames: the options apply
+to encoded videos and to complete clips, which hold every source frame in
+order or carry neither a source frame count nor source indices. A decoded clip
+has no media cap.
+
+A rate needs the source clock. A decoded clip whose record has neither FPS nor
+duration keeps its frames under a rate target; the HF rule of the Qwen3-VL
+family assumes 24 FPS instead. GLM5-Next samples by rate: a `num_frames` target
+turns its rule on, and the checkpoint's rate still places the frames.
+
+The generic `load_video()` helper decodes uniform frames. A caller with model
+context, such as the Video-MME evaluator, passes
+`select_video_frames=INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor, mm_processor_kwargs, clip)`,
+where `clip` is the video's position among the request's videos.
+trtllm-serve's chat route, `default_multimodal_input_loader(mm_processor_kwargs=...)`
+and `async_build_multimodal_prompt(input_processor=...)` bind it themselves.
 
 ## Onboarding a Model
 
@@ -131,15 +227,30 @@ encoder costs or inferring item axes from matching tensor sizes.
 
 | Capability | Required information |
 |---|---|
-| Common request metadata | `item_refs` in prompt order. Unknown encoder costs and output rows stay `None`. |
-| Grouped output assembly | Exact `output_embedding_lengths`; `EncoderGroup` needs them to split and reorder rows. |
-| Item scheduling | Exact positive `encoder_token_lengths`, output row counts, and an item-selection implementation. |
-| Persistent item caching | Output row counts and stable content/processor hashes. Partial hits also require correct item selection. |
+| Common request metadata | `item_refs` in prompt order. Unknown encoder costs and output lengths stay `None`. |
+| Grouped output assembly | Exact `output_embedding_lengths` to split and reorder embeddings. |
+| Item scheduling | Exact positive `encoder_token_lengths`, output lengths, and an item-selection implementation. |
+| Persistent item caching | Output lengths and stable content/processor hashes. Partial hits also require correct item selection. |
+
+Setting `disable_mm_encoder: true` makes a worker reject raw image, video, and
+audio input during prefill; only that request fails.
+`TLLM_MULTIMODAL_DISAGGREGATED=1` sets the flag on every worker except the
+dedicated encoder worker (`mm_encoder_only`). Text and position or grid metadata
+pass this admission check, except that a Modeling V2 target rejects every media
+entry. A model must declare `support_mm_disagg` to accept attached embeddings on
+such a worker, as Llama 4 does. Encoder/prefill handoff also requires the
+processor's prefill hook and the `support_multimodal_disaggregated` decorator.
+
+The flag also turns off the encoder cache, item scheduling, and the default
+encoder memory profile. Models that read it skip building their encoder. Some
+implementations still load encoder weights, including Gemma 3 and 4,
+MiniCPM-V 4.6, Phi-4-MM, Whisper, and MiniMax-M3 VL (including M3.1 DEP). VILA
+builds its tower in the input processor. These workers still reject raw media.
 
 Startup profiling calls `get_dummy_mm_data` directly, bypassing the normal
 processor wrapper. For grouped encoders, its returned data must include the
 common `MultimodalItemMetadata` record with item references and exact output
-row counts.
+lengths.
 
 For example, a processor for a full-request audio encoder can return:
 
@@ -147,21 +258,21 @@ For example, a processor for a full-request audio encoder can return:
 return MultimodalItemMetadata(
     item_refs=[("audio", 0)],
     encoder_token_lengths=None,
-    output_embedding_lengths=[num_output_rows],
+    output_embedding_lengths=[num_output_embeddings],
 )
 ```
 
 This supports output assembly without declaring schedulable encoder costs.
-If output row counts are unknown too, the model must resolve them before using
+If output lengths are unknown too, the model must resolve them before using
 grouped assembly or item caching. A model-specific full-request encoder can
 compute those counts from its result. Metadata alone never enables scheduling.
 
-To opt in, the model sets `supports_mm_encoder_item_scheduling = True` and
-implements `encode_multimodal_inputs` and item selection. The engine also
-checks `disable_mm_encoder`, the scheduling policy, and supported combinations
-in `mm_item_scheduling_enabled()` and
+To opt in, the model sets `supports_mm_encoder_item_scheduling = True`, supports
+item selection, and either declares encoder groups or overrides
+`encode_multimodal_inputs`. The engine also checks `disable_mm_encoder`, the
+scheduling policy, and supported combinations in `mm_item_scheduling_enabled()` and
 `validate_mm_encoder_scheduling_compatibility()`. Under item scheduling, missing
-costs or output rows fail admission; they do not silently switch one request to
+costs or output lengths fail admission; they do not silently switch one request to
 full-request encoding. Keep the capability disabled until the model can supply
 the complete scheduling contract.
 
@@ -173,9 +284,9 @@ For example, two audio items with two and one clips use:
 ```python
 input_partitions = {
     "audio": {
-        "input_audio_features": MultimodalItemPartition(item_lengths=(2, 1)),
-        "feature_attention_mask": MultimodalItemPartition(item_lengths=(2, 1)),
-        "audio_num_clips": MultimodalItemPartition(),
+        "input_audio_features": MultimodalItemPartition.packed((2, 1)),
+        "feature_attention_mask": MultimodalItemPartition.packed((2, 1)),
+        "audio_num_clips": MultimodalItemPartition.batched(),
     },
 }
 ```
@@ -205,9 +316,9 @@ encoding if independent item execution is not possible. Separate audio and
 video references imply that either may be selected independently.
 
 Use `after_full_multimodal_embeddings` for request-level preparation after
-cache lookup or encoding. Its tensors are not always full-request tensors: a
-mixed batch containing item-scheduled chunk outputs already gathers active
-rows. Use `after_active_multimodal_embeddings` for row-dependent transforms,
+cache lookup or encoding. A mixed batch containing item-scheduled chunk outputs
+already gathers the active embeddings. Use `after_active_multimodal_embeddings`
+for transforms that depend on the active embeddings,
 such as splitting Qwen3-VL deepstack features, immediately before fusion.
 
 Model-specific auxiliary values belong in `multimodal_data`. Declare their
@@ -228,6 +339,10 @@ to attach embeddings or shared-tensor handles. See
 `DisaggregatedParams` remains the transport envelope used by external
 orchestrators such as Dynamo. The prefill processor still rebuilds model-specific
 prompt layout; its local Params result does not replace the wire protocol.
+If `LLM.preprocess` or `LLM.generate_async` raises during frontend setup before
+executor submission, it releases the multimodal exports carried by
+`disaggregated_params` (or `inputs.multimodal_params`); callers must not
+resubmit or release them again.
 Custom E/P hooks must follow the tuple return contract. Review Python hook
 compatibility separately from transport fields when changing this interface.
 

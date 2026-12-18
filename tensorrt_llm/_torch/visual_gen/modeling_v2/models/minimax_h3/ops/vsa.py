@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""H3 mixed-modality VSA routing for TRTLLM and CuTe DSL sparse attention.
+"""H3 mixed-modality VSA tile routing shared by routed attention adapters.
 
 The FastH3 inference contract uses 64-token (4, 4, 4) video tiles, dense
 text/audio segments, and a learned additive compression gate.
@@ -13,8 +13,6 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ....catalog.attention.prims_routed_attention import PrimsRoutes
-
 
 @dataclass
 class H3VSAMetadata:
@@ -24,6 +22,14 @@ class H3VSAMetadata:
     valid_bits: torch.Tensor
     prefix_tiles: int
     sparsity: float
+
+
+@dataclass
+class H3VSARoutes:
+    """Backend-neutral VSA tile selections consumed by block-sparse attention adapters."""
+
+    selected: torch.Tensor
+    metadata: H3VSAMetadata
 
 
 def build_h3_vsa_metadata(segments, sparsity, device):
@@ -65,58 +71,6 @@ def build_h3_vsa_metadata(segments, sparsity, device):
     )
 
 
-def _cutedsl_fine(q, k, v, selected, metadata):
-    from ....catalog.attention.block_sparse_attention import (
-        block_sparse_attention,
-        is_block_sparse_attention_supported,
-    )
-
-    if (
-        q.dtype != k.dtype
-        or q.dtype != v.dtype
-        or not is_block_sparse_attention_supported(q.device, dtype=q.dtype, head_dim=q.shape[-1])
-    ):
-        raise ValueError(
-            "H3 CUTEDSL VSA requires matching FP16/BF16 tensors with head_dim=128 on SM100, SM103, or SM107."
-        )
-    batch, _, heads, _ = q.shape
-    ntiles = metadata.sizes.numel()
-    prefix = metadata.prefix_tiles
-    # Prefix queries are dense; video queries retain the prefix plus selected video tiles.
-    indices = torch.zeros((batch, heads, ntiles, ntiles), device=q.device, dtype=torch.int32)
-    indices[:, :, :prefix] = torch.arange(ntiles, device=q.device, dtype=torch.int32)
-    indices[:, :, prefix:, :prefix] = torch.arange(prefix, device=q.device, dtype=torch.int32)
-    indices[:, :, prefix:, prefix : prefix + selected.shape[-1]] = selected[:, :, prefix:]
-    counts = torch.full(
-        (batch, heads, ntiles), prefix + selected.shape[-1], device=q.device, dtype=torch.int32
-    )
-    counts[:, :, :prefix] = ntiles
-    # The kernel shares a route count across each pair of query tiles. Duplicate
-    # boundary queries so dense and sparse groups each have an even tile count.
-    query_tiles = list(range(prefix))
-    if prefix % 2:
-        query_tiles.append(prefix - 1)
-    query_tiles.extend(range(prefix, ntiles))
-    if (ntiles - prefix) % 2:
-        query_tiles.append(ntiles - 1)
-    query_tiles = torch.tensor(query_tiles, device=q.device)
-    restore = torch.arange(ntiles, device=q.device)
-    restore[prefix:] += prefix % 2
-    queries = q.view(batch, ntiles, 64, heads, -1).index_select(1, query_tiles).flatten(1, 2)
-    fine, _ = block_sparse_attention(
-        *[x.transpose(1, 2).contiguous() for x in (queries, k, v)],
-        q2k_idx=indices.index_select(2, query_tiles),
-        q2k_num=counts.index_select(2, query_tiles),
-        variable_block_sizes=metadata.sizes.to(torch.int32),
-    )
-    return (
-        fine.transpose(1, 2)
-        .reshape(batch, -1, 64, heads, q.shape[-1])
-        .index_select(1, restore)
-        .flatten(1, 2)
-    )
-
-
 class H3VideoSparseAttention(OpWrapper):
     """Mixed-modality tile routing with dense prefix rows and learned coarse values."""
 
@@ -128,14 +82,12 @@ class H3VideoSparseAttention(OpWrapper):
         ),
     )
 
-    def __call__(self, q, k, v, gate, metadata, attention, *, backend="TRTLLM"):
+    def __call__(self, q, k, v, gate, metadata, attention):
         """Execute trained H3 selection, sparse fine attention and coarse merge."""
         if q.ndim != 4 or q.shape != k.shape or q.shape != v.shape or gate.shape != q.shape:
             raise ValueError("H3 VSA requires matching BSHD Q/K/V and compression gate.")
         if q.shape[1] != metadata.inverse.numel():
             raise ValueError("H3 VSA metadata does not match the packed sequence.")
-        if backend not in ("TRTLLM", "CUTEDSL"):
-            raise ValueError(f"Unsupported H3 VSA backend: {backend}")
         batch, _, heads, dim = q.shape
         ntiles = metadata.sizes.numel()
         valid = (metadata.source >= 0).view(1, -1, 1, 1)
@@ -154,27 +106,7 @@ class H3VideoSparseAttention(OpWrapper):
         prefix = metadata.prefix_tiles
         topk = max(1, math.ceil((1 - metadata.sparsity) * (ntiles - prefix)))
         selected = scores[..., prefix:].topk(topk, dim=-1).indices + prefix
-        if backend == "CUTEDSL":
-            fine = _cutedsl_fine(qt, kt, vt, selected, metadata)
-            fine = fine.index_select(1, metadata.inverse)
-            coarse = coarse.index_select(1, metadata.inverse // 64)
-            return torch.addcmul(fine, coarse, gate)
-        mask = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, selected, True)
-        mask[..., :prefix] = True
-        mask[:, :, :prefix, :] = True
-        counts = mask.sum(-1, dtype=torch.int32)
-        ends = counts.flatten().cumsum(0, dtype=torch.int32).view(batch, heads, -1)
-        starts = ends - counts
-        indptr = torch.cat((starts, ends[..., -1:]), dim=-1).contiguous()
-        indices = mask.nonzero()[:, -1].to(torch.int32).contiguous()
-        routes = PrimsRoutes(
-            q_block_size=64,
-            kv_block_size=64,
-            max_blocks_per_row=ntiles,
-            block_indptr=indptr,
-            block_indices=indices,
-            kv_valid_bits=metadata.valid_bits[None].expand(batch, -1).contiguous(),
-        )
+        routes = H3VSARoutes(selected=selected, metadata=metadata)
         fine = attention(
             qt.flatten(2),
             kt.flatten(2),
@@ -185,7 +117,8 @@ class H3VideoSparseAttention(OpWrapper):
         coarse = coarse.index_select(1, metadata.inverse // 64)
         return torch.addcmul(fine, coarse, gate)
 
-    def reference(self, q, k, v, gate, metadata, attention, *, backend="TRTLLM"):
+    def reference(self, q, k, v, gate, metadata, attention):
+        del attention
         indices = metadata.source.view(-1, 64)
         valid = indices >= 0
 

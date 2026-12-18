@@ -74,14 +74,9 @@ beside itself.
 HAND-OVER
 =========
 
-::
-
-    <spool>/handover/acks/<allocation>.json   the job a driver submitted to follow <allocation>
-
 ``handover_lead`` before its allocation ends a watcher is in hand-over (its status record's
-``handover``): it holds each GPU job that would not finish in time, and the operator loop asks
-for a successor until an ack names one. An ack is keyed by the allocation it follows, so a later
-ack for the next allocation never replaces it. A ready successor also starts hand-over before
+``handover``): it holds each GPU job that would not finish in time so the operator loop can start
+a successor session. A ready successor also starts hand-over before
 the alert window, so long jobs can use a fresh allocation. The old watcher admits nothing more
 and exits when its existing jobs are done. Every pass judges the successor again: one that
 stopped heart-beating is dropped, and the watcher stays and admits again as if none had come.
@@ -137,11 +132,9 @@ from typing import Any, Callable, Iterable, Mapping
 try:
     from ..files import read_json, write_json_atomic, write_text_atomic
     from . import provenance as _provenance
-    from . import rebuild as _rebuild
 except ImportError:  # run by path: the sibling modules are on sys.path[0]
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import provenance as _provenance  # type: ignore[no-redef]
-    import rebuild as _rebuild  # type: ignore[no-redef]
     from files import read_json, write_json_atomic, write_text_atomic
 
 # --------------------------------------------------------------------------- protocol
@@ -427,9 +420,28 @@ def job_spec_from_script(name: str, text: str, submitted: float = 0.0) -> JobSpe
     return spec
 
 
+#: Root-container permissions that never attach a child process to the outer Slurm/PMIx allocation.
+MPI_SETTINGS_KEPT = (
+    "OMPI_ALLOW_RUN_AS_ROOT",
+    "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
+    "PRTE_ALLOW_RUN_AS_ROOT",
+    "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM",
+)
+DECLARED_MPI_VARS_ENV = "MV2FLOW_DECLARED_MPI_VARS"
+MPI_SETTING_PREFIXES = ("OMPI_MCA_", "PMIX_MCA_", "PRTE_MCA_", "OMPI_ALLOW_", "PRTE_ALLOW_")
+
+
+def _declared_mpi_kept(env: Mapping[str, str]) -> frozenset[str]:
+    names = env.get(DECLARED_MPI_VARS_ENV, "").split(",")
+    return frozenset(MPI_SETTINGS_KEPT).union(
+        k for k in names if k.startswith(MPI_SETTING_PREFIXES)
+    )
+
+
 def scrub_environment(env: Mapping[str, str]) -> dict[str, str]:
     """``env`` without the variables that attach a process to the allocation's MPI job."""
-    return {k: v for k, v in env.items() if not SCRUB_PATTERN.match(k)}
+    kept = _declared_mpi_kept(env)
+    return {k: v for k, v in env.items() if not SCRUB_PATTERN.match(k) or k in kept}
 
 
 #: What a lead keeps of the allocation in the jobs it runs: the job's identity.
@@ -442,10 +454,12 @@ _LEAD_DROPPED = re.compile(r"^(PMI|PMIX|OMPI|PRTE|PALS|MPI)")
 
 def lead_environment(env: Mapping[str, str]) -> dict[str, str]:
     """``env`` for a job the lead runs: the allocation's identity, nothing of a task or step."""
+    kept = _declared_mpi_kept(env)
     return {
         k: v
         for k, v in env.items()
-        if not _LEAD_DROPPED.match(k) and (not k.startswith("SLURM") or LEAD_KEPT.match(k))
+        if (not _LEAD_DROPPED.match(k) or k in kept)
+        and (not k.startswith("SLURM") or LEAD_KEPT.match(k))
     }
 
 
@@ -771,7 +785,6 @@ class RunningJob:
     kill_sent_at: float | None = None
     unsafe_pids: tuple[int, ...] = ()
     rss_gb: float = 0.0
-    pids: tuple[int, ...] = ()
     log_size: int = 0
     last_progress: float = 0.0
     failure_line: str = ""
@@ -828,8 +841,6 @@ class Scheduler:
         self._device_reading: Mapping[str, int] | None = None
         self._device_read = False
         self._device_read_epoch = 0.0
-        #: This pass's native locations by job tree (see _admission_hold).
-        self._native_seen: dict[str, list[str]] = {}
         #: The multi-node job this node drains for, while it forms (see _serve_gangs).
         self._reserved_for = ""
         self.paths.ensure()
@@ -1041,7 +1052,6 @@ class Scheduler:
         pending = self._scan_pending()
         self._last_pending = []
         self.pending_reasons = {}
-        self._native_seen = {}
         if self._device_quarantine and now - self._device_read_epoch >= DEVICE_RECHECK_S:
             self._read_device_memory(now)
         blocked_by: str | None = None
@@ -1227,37 +1237,9 @@ class Scheduler:
         """Why this job must wait whatever the devices say; ``None`` if it may start.
 
         These holds never block the jobs ranked below: they are about the job
-        itself (the session is ending, the native build it loads is being
-        rebuilt), not about a resource it shares with them.
+        itself (the session is ending), not about a resource it shares with them.
         """
-        hold = self._handover_hold(spec, now)
-        if hold is not None:
-            return hold
-        if spec.holds_gpus:
-            for marker in _rebuild.active_announcements(self.paths.root, now):
-                # A job that names no tree imports whatever the session's
-                # interpreter resolves, which is most often the tree being
-                # rebuilt, so it waits too.
-                if spec.tree and not _rebuild.loads_rebuilt(
-                    spec.tree, marker, self._native_locations(spec.tree)
-                ):
-                    continue
-                linked = (
-                    f"; {spec.tree} shares its native build"
-                    if spec.tree and not _rebuild.same_tree(spec.tree, marker.get("tree"))
-                    else ""
-                )
-                return Hold(
-                    f"native rebuild of {marker.get('tree')} in progress since "
-                    f"{utc_iso(float(marker.get('started', now)))} on {marker.get('host')}" + linked
-                )
-        return None
-
-    def _native_locations(self, tree: str) -> list[str]:
-        """Where ``tree``'s native build really is, resolved once a pass."""
-        if tree not in self._native_seen:
-            self._native_seen[tree] = _rebuild.native_locations(tree)
-        return self._native_seen[tree]
+        return self._handover_hold(spec, now)
 
     # -------------------------------------------------------------- hand-over
 
@@ -1591,6 +1573,10 @@ class Scheduler:
         )
         if spec.owner:
             env["MV2FLOW_JOB_PREFIX"] = spec.owner
+        if not self.config.lead and env.get("TRITON_CACHE_DIR"):
+            cache_dir = env["TRITON_CACHE_DIR"].rstrip("/")
+            if not cache_dir.endswith(f"/{self.host}"):
+                env["TRITON_CACHE_DIR"] = f"{cache_dir}/{self.host}"
         python_path = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
         if spec.tree:
             # The working directory comes first on an MPI worker's sys.path,
@@ -1706,7 +1692,6 @@ class Scheduler:
         pids = job_processes(job.proc.pid, table) if table else []
         if leader_rc is None and job.proc.pid not in pids:
             pids.append(job.proc.pid)
-        job.pids = tuple(pids)
         job.rss_gb = sum(rss_bytes(pid) for pid in pids) / _GB
 
         self._track_progress(job, now)
@@ -1733,7 +1718,6 @@ class Scheduler:
                 table, str(self.paths.root), job.spec.name, self.watcher_id
             )
             pids = sorted(set(pids) | set(escaped))
-            job.pids = tuple(pids)
 
         live = [pid for pid in pids if pid != job.proc.pid or leader_rc is None]
         safe = [pid for pid in live if pid not in job.unsafe_pids]
@@ -1889,7 +1873,8 @@ class Scheduler:
             job.receipt_written = True
             return
         verdict = job.verdict or Verdict(RC_LAUNCH_FAILED, "launch_failed")
-        if verdict.reason == "exit":
+        if verdict.reason in ("exit", "wall_limit"):
+            # A partial timeout may still contribute completed files to delivery.
             verdict = self._judge_provenance(job, verdict)
             job.verdict = verdict
         record = self._record(
@@ -1927,7 +1912,7 @@ class Scheduler:
             return verdict
         self._log(job, f"mixed checkout: {judged.message}")
         return Verdict(
-            verdict.rc if verdict.rc != 0 else RC_MIXED_CHECKOUT,
+            RC_MIXED_CHECKOUT if verdict.rc in (0, RC_WALL_LIMIT) else verdict.rc,
             "mixed_checkout",
             f"{judged.message}. The processes of this job did not all run the code "
             f"under test, so its result describes no single tree.",
@@ -2255,6 +2240,7 @@ __all__ = [
     "JobSpec",
     "KILL_GRACE_S",
     "MAX_RERUNS",
+    "MPI_SETTINGS_KEPT",
     "NAME_PATTERN",
     "POLL_S",
     "RC_CANCELLED",

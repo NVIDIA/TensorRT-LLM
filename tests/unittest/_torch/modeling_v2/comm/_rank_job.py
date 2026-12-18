@@ -13,8 +13,9 @@ launcher in a fresh interpreter, and turns its exit code into an assertion.
 
 Fresh interpreter is required, not tidiness: the launcher owns the deadline
 that kills a wedged collective's process sessions, and it must carry no CUDA
-or torch.distributed state of its own -- a pytest process that has imported
-``tensorrt_llm`` does.
+context or process group of its own -- a pytest process that has imported
+``tensorrt_llm`` does. The only torch.distributed object the launcher holds is
+the ranks' rendezvous store.
 
 Everything here is started **by file path**: the ranks reach the catalog by
 absolute import, so neither half needs a package context. This tree does not

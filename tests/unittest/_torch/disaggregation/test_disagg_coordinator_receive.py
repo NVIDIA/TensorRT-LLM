@@ -40,6 +40,10 @@ from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_h
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import (
+    FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpeculativeDecodingMode,
+)
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.executor import (
@@ -588,6 +592,7 @@ class _GenRequest(TransferRequest):
             decoding_iter=0,
             py_decoding_iter=0,
             py_draft_tokens=None,
+            py_spec_sampling_params=None,
             py_beam_width=1,
             py_seq_slot=None,
             context_phase_params=SimpleNamespace(first_gen_tokens=[40 + rid], draft_tokens=None),
@@ -693,13 +698,15 @@ def test_try_finish_gen_receive_declines_requests_that_did_not_complete(state) -
 
 
 def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyExecutor:
-    """Bare executor whose receive tail runs for real over ``coordinator``.
+    """Build an executor that runs the receive tail over ``coordinator``.
 
     Seq-slot preparation, sampler setup, each finish attempt and the
     first-token logprobs step append to ``events`` in call order; the two
     batch-level steps record the request states they observed.
     """
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
 
     def record_batch(name):
@@ -777,6 +784,55 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     executor._handle_errors.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "mode, rejection, ctx_drafts, expected, temperature",
+    [
+        (SpeculativeDecodingMode.MTP, False, [5], [5, 0, 0], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5], [5, 0, 0], 0.0),
+        (SpeculativeDecodingMode.MTP, True, None, [0, 0, 0], 1.0),
+        (SpeculativeDecodingMode.DFLASH, False, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.SA, False, [0, 0, 0], [0, 0, 0], 1.0),
+    ],
+)
+def test_receive_tail_sets_the_first_draft_tokens(
+    mode: SpeculativeDecodingMode,
+    rejection: bool,
+    ctx_drafts: list[int] | None,
+    expected: list[int],
+    temperature: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep received IDs and use natural acceptance even for a full handoff."""
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2")
+    h = CoordinatorHarness()
+    events = []
+    executor = _executor_over(h.coordinator, events)
+    executor.enable_spec_decode = True
+    executor.model_engine = SimpleNamespace(
+        spec_config=SimpleNamespace(use_rejection_sampling=rejection, spec_dec_mode=mode),
+        max_total_draft_tokens=3,
+    )
+    request = _GenRequest(
+        1,
+        events=events,
+        context_phase_params=SimpleNamespace(first_gen_tokens=[41], draft_tokens=ctx_drafts),
+        # Read under rejection sampling to tell a greedy request from a sampled one.
+        sampling_config=SimpleNamespace(
+            temperature=temperature, top_k=None, top_p=None, min_p=None, seed=None
+        ),
+    )
+    _received(h, request)
+
+    executor._prepare_disagg_gen_transmission_complete(_batch(request))
+
+    assert request.py_draft_tokens == expected
+    assert request.py_real_draft_len == 0
+    assert request.py_received_draft_len == len(ctx_drafts or [])
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is rejection
+    assert request.new_tokens == [(41, 0)]
+
+
 @pytest.mark.parametrize("coordinator_kind", ["real", "noop"])
 def test_receive_tail_does_nothing_without_a_completed_receive(coordinator_kind) -> None:
     """With nothing to finish the batch-level preparation is skipped and no
@@ -784,6 +840,7 @@ def test_receive_tail_does_nothing_without_a_completed_receive(coordinator_kind)
     that reports itself complete but whose receive this coordinator never
     started is not visited, and the no-op coordinator reports nothing."""
     events = []
+    receiving = None
     if coordinator_kind == "real":
         h = CoordinatorHarness()
         coordinator = h.coordinator
@@ -896,8 +953,10 @@ class _ClosingRequest(_GenRequest):
 def _closing_executor(
     coordinator: DisaggTransferCoordinator, active, attention_dp=False, max_seq_len=64, cp_size=1
 ) -> PyExecutor:
-    """Bare executor over ``coordinator`` whose response and termination sinks are mocks."""
+    """Build an executor with mock response and termination sinks."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
     executor.active_requests = list(active)
     executor.enable_attention_dp = attention_dp
@@ -1490,6 +1549,8 @@ def _adp_stats_rank(
     stats for ``pending_iters``; fanned-out rows reach ``_append_stats_rows``,
     a mock."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor.enable_iter_perf_stats = executor.enable_attention_dp = True
 
     executor.disable_overlap_scheduler = True
@@ -1560,7 +1621,7 @@ def test_adp_close_out_stats_are_published_before_the_idle_wait(
 
     assert _published_adp_rows(executors[0]) == published
     executors[1]._append_stats_rows.assert_not_called()
-    assert [len(executor.dist.calls) for executor in executors] == [exchanges] * 2
+    assert [len(group.rank(rank).calls) for rank in range(len(executors))] == [exchanges] * 2
     pending = [executor._adp_iter_stats.next_payload() is not None for executor in executors]
     assert pending == [not idle_wait_follows] * 2
 
@@ -1581,8 +1642,8 @@ def test_adp_idle_stats_exchanges_do_not_wait_for_helix_cp_peers() -> None:
 
     assert _published_adp_rows(executors[0]) == [(7, 0), (7, 1)]
     tp_exchanges = [
-        sum(collective == "tp_allgather" for collective, _ in executor.dist.calls)
-        for executor in executors
+        sum(collective == "tp_allgather" for collective, _ in group.rank(rank).calls)
+        for rank in range(len(executors))
     ]
     # Rank 0's group: one exchange to reach its peer, one to fan out, one that
     # shows rank 0 has nothing left.

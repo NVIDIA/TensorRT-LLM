@@ -66,6 +66,19 @@ option(ENABLE_MULTI_DEVICE
        "Enable building with multi device support (requires NCCL, MPI,...)" ON)
 option(ENABLE_UCX "Enable building with UCX (Uniform Communication X) support"
        ON)
+option(ENABLE_NANOBIND_PROFILING
+       "Emit PyTorch profiler regions around TensorRT-LLM nanobind calls" OFF)
+option(ENABLE_NCCL_PROFILING
+       "Emit PyTorch profiler regions around NcclCommunicatorOp send/recv calls"
+       OFF)
+if(ENABLE_NANOBIND_PROFILING AND NOT BUILD_PYT)
+  message(FATAL_ERROR "ENABLE_NANOBIND_PROFILING requires BUILD_PYT=ON")
+endif()
+if(ENABLE_NCCL_PROFILING AND (NOT BUILD_PYT OR NOT ENABLE_MULTI_DEVICE))
+  message(
+    FATAL_ERROR
+      "ENABLE_NCCL_PROFILING requires BUILD_PYT=ON and ENABLE_MULTI_DEVICE=ON")
+endif()
 option(NVRTC_DYNAMIC_LINKING "Link against the dynamic NVRTC libraries" OFF)
 option(CUBLAS_DYNAMIC_LINKING
        "Link against the dynamic cublas/cublasLt libraries" ON)
@@ -497,6 +510,16 @@ else()
   # warning C4100: 'c': unreferenced formal parameter
 
   set(CMAKE_CXX_FLAGS "/wd4996 /wd4505 /wd4100 ${CMAKE_CXX_FLAGS}")
+endif()
+
+# GCC 15 and newer report -Warray-bounds and -Wstringop-overflow on code that
+# GCC 13 accepts. A report depends on the optimizer, so unrelated code in the
+# same function can add or remove it. These two warnings stay visible, and
+# WARNING_IS_ERROR does not make them errors.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION
+                                            VERSION_GREATER_EQUAL 15)
+  set(CMAKE_CXX_FLAGS
+      "-Wno-error=array-bounds -Wno-error=stringop-overflow ${CMAKE_CXX_FLAGS}")
 endif()
 
 # A Windows header file defines max() and min() macros, which break our macro

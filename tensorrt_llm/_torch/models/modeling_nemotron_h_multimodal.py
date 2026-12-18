@@ -2,8 +2,9 @@
 import copy
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
+from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -67,7 +68,6 @@ from .modeling_multimodal_mixin import (
     encode_multimodal_by_groups,
 )
 from .modeling_multimodal_utils import (
-    _is_mm_disagg,
     filter_mm_token_from_input_ids,
     find_input_mm_embeds,
     fuse_input_embeds,
@@ -77,8 +77,12 @@ from .modeling_multimodal_utils import (
 )
 from .modeling_nemotron_h import NemotronHForCausalLM
 from .modeling_parakeet import ParakeetExtractor, ProjectedParakeet
-from .modeling_radio import RADIOVisionModel, calc_seq_lens
-from .modeling_utils import register_auto_model, register_vision_encoder
+from .modeling_radio import RADIOVisionModel, calc_seq_len, calc_seq_lens, radio_prefix_token_counts
+from .modeling_utils import (
+    register_auto_model,
+    register_vision_encoder,
+    resolve_text_recurrent_state_dtype,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
@@ -1148,6 +1152,7 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
                     EncoderGroup(("video",), partial(_encoder_fn, modality="video"), pack),
                 ),
                 multimodal_params,
+                self,
             )
         ]
 
@@ -1171,6 +1176,37 @@ class NemotronHMultimodalInputProcessor(
         mm_item_order: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[MultimodalItemMetadata]:
         metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        image = multimodal_data.get("image")
+        if metadata is not None and image and all(m == "image" for m, _ in metadata.item_refs):
+            prefix = self._image_prefix_tokens
+            pixels = image.get("pixel_values")
+            if prefix is None:
+                return metadata
+            if (sizes := image.get("image_sizes")) is not None:
+                if len(sizes) == len(metadata.item_refs):
+                    costs = calc_seq_lens(sizes, self.patch_size)
+                    return replace(
+                        metadata,
+                        encoder_token_lengths=[costs[i] + prefix for _, i in metadata.item_refs],
+                    )
+            elif isinstance(pixels, torch.Tensor) and pixels.ndim == 4:
+                size = (pixels.shape[-2], pixels.shape[-1])
+                tile_cost = calc_seq_len(size, self.patch_size) + prefix
+                if len(metadata.item_refs) == 1:
+                    return replace(metadata, encoder_token_lengths=[len(pixels) * tile_cost])
+                # Fixed tiles each produce the same number of projected tokens.
+                lengths = metadata.output_embedding_lengths
+                tokens = calc_seq_len(size, self.spatial_merge_size)
+                if (
+                    lengths is not None
+                    and tokens > 0
+                    and sum(lengths) == len(pixels) * tokens
+                    and all(length > 0 and length % tokens == 0 for length in lengths)
+                ):
+                    return replace(
+                        metadata,
+                        encoder_token_lengths=[length // tokens * tile_cost for length in lengths],
+                    )
         audio = multimodal_data.get("audio")
         # EVS merge also carries full prompt IDs for image/audio requests.
         # Selecting individual items would require rebuilding that prompt stream.
@@ -1182,15 +1218,15 @@ class NemotronHMultimodalInputProcessor(
                 return metadata
             clip_counts = clip_counts.cpu()
             audio["audio_num_clips"] = clip_counts
-            clips = tuple(clip_counts.tolist())
+            clips = clip_counts.tolist()
             item_count = sum(m == "audio" for m, _ in metadata.item_refs)
             if len(clips) == item_count:
-                packed = MultimodalItemPartition(item_lengths=clips)
+                packed = MultimodalItemPartition.packed(clips)
                 metadata.input_partitions["audio"] = {
                     "input_audio_features": packed,
                     "feature_attention_mask": packed,
                     "audio_output_lengths": packed,
-                    "audio_num_clips": MultimodalItemPartition(),
+                    "audio_num_clips": MultimodalItemPartition.batched(),
                 }
         return metadata
 
@@ -1274,6 +1310,11 @@ class NemotronHMultimodalInputProcessor(
         # Detect dynamic resolution from config.
         self.dynamic_tiler = None
         vision_args = getattr(getattr(config, "vision_config", None), "args", None)
+        self._image_prefix_tokens = (
+            sum(radio_prefix_token_counts(SimpleNamespace(**vision_args)))
+            if isinstance(vision_args, dict) and "cls_token_per_teacher" in vision_args
+            else None
+        )
         if isinstance(vision_args, dict) and "min_num_patches" in vision_args:
             pixel_shuffle_version = config.ps_version
             if pixel_shuffle_version != "v2":
@@ -2981,8 +3022,8 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         # to be the LLM-only config and no longer has vision_config /
         # sound_config / force_image_size / etc.
         mm_pretrained = self._mm_model_config.pretrained_config
-        # Normal workers own encoders. MM E/P handoff uses attached embeddings.
-        is_multimodal_encoder_worker = not _is_mm_disagg()
+        # A worker without encoders uses attached embeddings.
+        is_multimodal_encoder_worker = not self._mm_model_config.disable_mm_encoder
         if self.vision_encoder is None and is_multimodal_encoder_worker:
             self.vision_encoder = NemotronHVisionEncoder(self._mm_model_config).eval().to("cuda")
         sound_config = getattr(mm_pretrained, "sound_config", None)
@@ -3071,16 +3112,38 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
-    @classmethod
+    get_recurrent_state_dtype = staticmethod(
+        partial(resolve_text_recurrent_state_dtype, text_field="llm_config")
+    )
+
+    @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the NemotronH language-model config nested under ``llm_config``."""
+        return getattr(pretrained_config, "llm_config", None) or pretrained_config
+
+    @staticmethod
     def get_recurrent_state_spec(
-        cls,
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
     ) -> "RecurrentStateSpec":
         """Return the NemotronH backbone's declaration, read from ``llm_config``."""
-        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
         return NemotronHForCausalLM.get_recurrent_state_spec(llm_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the NemotronH backbone's cache manager class."""
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
+        return NemotronHForCausalLM.get_recurrent_kv_cache_manager_cls(llm_config)
+
+    @staticmethod
+    def get_mamba_lora_projection_dims(
+        pretrained_config: Any,
+    ) -> Optional[tuple[int, int]]:
+        """Return the NemotronH backbone's global Mamba2 LoRA projection dims."""
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
+        return NemotronHForCausalLM.get_mamba_lora_projection_dims(llm_config)
 
     def post_config(self):
         # use llm.config as config for pytorch model engine
@@ -3213,6 +3276,12 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         )
         if needs_sound_encoder and self.sound_encoder is None:
             raise ValueError("Raw audio inputs require a local Nemotron sound encoder.")
+
+    @property
+    def slices_attached_embeddings(self) -> bool:
+        """EVS refreshes raw videos' row counts only in the forward, so with a
+        vision encoder a batch must not mix chunk-local attachments with them."""
+        return self.video_pruning_rate <= 0 or self.vision_encoder is None
 
     def merge_evs_mm_embeds(
         self,
@@ -3502,15 +3571,6 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
             EncoderGroup(("audio",), self._encode_audio_group, pack),
         )
 
-    def encode_multimodal_inputs(
-        self, multimodal_params: List[MultimodalParams], **_: Any
-    ) -> torch.Tensor:
-        # Raw encoder hook per the `MultimodalModelMixin` contract. Cache
-        # bookkeeping belongs to callers (`_get_or_encode_multimodal_embeddings`,
-        # `_dispatch_cross_iter_prefetch`), not here — wrapping in
-        # `get_multimodal_embeddings` would double-cache.
-        return encode_multimodal_by_groups(self.mm_encoder_groups, list(multimodal_params))
-
     @torch.inference_mode()
     def forward(
         self,
@@ -3546,7 +3606,7 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
             if raw_ctx_params:
                 self._check_encoders_exist(raw_ctx_params)
                 mm_embedding = get_multimodal_embeddings(
-                    encoder_forward_fn=partial(encode_multimodal_by_groups, self.mm_encoder_groups),
+                    encoder_forward_fn=self.encode_multimodal_inputs,
                     multimodal_params=ctx_params,
                 )
             # E/P prefill: encoder already ran; use attached embeddings.

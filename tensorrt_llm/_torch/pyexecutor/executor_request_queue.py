@@ -7,16 +7,23 @@ import enum
 import queue
 import threading
 import time
-from typing import Callable, Iterable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Literal, Optional
 
 import numpy as np
 
 from tensorrt_llm.bindings.executor import Request
-from tensorrt_llm.llmapi.disagg_utils import get_local_request_id
+from tensorrt_llm.disaggregated_params import get_local_request_id
 
 from ..distributed import Distributed
 from .llm_request import ExecutorRequest
 from .request_utils import get_num_child_requests
+
+if TYPE_CHECKING:
+    from ray.actor import ActorHandle
+
+    from .request_delivery import ResponseChannel
+
+    _ResultWaiter = tuple[ResponseChannel, ActorHandle]
 
 SHUTDOWN_REQUEST_ID = -1
 CONTROL_REQUEST_ID = -2
@@ -76,6 +83,9 @@ class RequestQueueItem:
     # that owns such a request (see RequestBroadcaster).
     num_input_tokens: Optional[int] = None
     prompt_token_ids: Optional[np.ndarray] = None
+    # When the broadcast skips prompt IDs, merge_helix_requests uses
+    # num_input_tokens to reconstruct this rank's positions and placeholders.
+    gen_skip_prompt: bool = False
 
     def __post_init__(self) -> None:
         # Normalize bound inputs before any queue, ADP, or broadcast handoff.
@@ -141,10 +151,108 @@ class ExecutorRequestQueue:
         self.start_times = {}
         self.active = True
         self.admission_state = RequestAdmissionState.RUNNING
+        self._admission_failure_reason: Literal["checkpoint",
+                                                "sleep_wakeup"] | None = None
         self._pending_sleep_tags: frozenset[str] = frozenset()
         self._parked_tags: frozenset[str] = frozenset()
         self._pending_wakeup_tags: frozenset[str] = frozenset()
+        self._checkpoint_session: Optional[str] = None
+        self._checkpoint_validation_token: Optional[str] = None
         self.batch_wait_timeout_ms = batch_wait_timeout_ms
+        # Optional predicate: when it returns True on a non-blocking fetch, the
+        # batch_wait_timeout_ms wait for more requests is skipped.
+        self.skip_batch_wait_when: Optional[Callable[[], bool]] = None
+
+    def close_checkpoint_admission(self, session: str) -> None:
+        """Latch public admission independently of memory sleep/wakeup.
+
+        Args:
+            session: Nonempty source or restore session owning the gate.
+
+        Raises:
+            ValueError: If the session is empty.
+            RuntimeError: If another session already owns the gate.
+        """
+        if not session:
+            raise ValueError("Checkpoint session must not be empty.")
+        with self.enqueue_lock:
+            if self.admission_state is not RequestAdmissionState.RUNNING:
+                raise RuntimeError(
+                    "Checkpoint requires resident, running memory.")
+            if self._checkpoint_session not in (None, session):
+                raise RuntimeError("Another checkpoint session owns admission.")
+            self._checkpoint_session = session
+
+    def bind_checkpoint_restore(self, source_session: str,
+                                restore_session: str) -> None:
+        """Replace captured gate ownership with a fresh restore session.
+
+        Args:
+            source_session: Session stored in the captured worker.
+            restore_session: Fresh destination session supplied outside the image.
+
+        Raises:
+            ValueError: If the destination does not have a fresh identity.
+            RuntimeError: If the source does not own the closed gate.
+        """
+        if not restore_session or source_session == restore_session:
+            raise ValueError("Restore requires a fresh checkpoint session.")
+        with self.enqueue_lock:
+            if self._checkpoint_session != source_session:
+                raise RuntimeError("Stale checkpoint source session.")
+            self._checkpoint_session = restore_session
+            self._checkpoint_validation_token = None
+
+    def set_checkpoint_validation(self, session: str,
+                                  token: Optional[str]) -> None:
+        """Allow one private validation request without opening public admission.
+
+        Args:
+            session: Current owner of the closed gate.
+            token: Unpredictable one-use token, or None to retire the allowance.
+
+        Raises:
+            RuntimeError: If the session does not own the gate.
+            ValueError: If an empty token is supplied.
+        """
+        if token is not None and not token:
+            raise ValueError("Validation token must not be empty.")
+        with self.enqueue_lock:
+            if self._checkpoint_session != session:
+                raise RuntimeError("Stale checkpoint validation session.")
+            self._checkpoint_validation_token = token
+
+    def open_checkpoint_admission(self, session: str) -> None:
+        """Release the gate after its owner has validated the complete cohort.
+
+        Args:
+            session: Validated restore session owning the gate.
+
+        Raises:
+            RuntimeError: If identity, memory state, or validation is incomplete.
+        """
+        with self.enqueue_lock:
+            if self._checkpoint_session != session:
+                raise RuntimeError("Stale checkpoint activation session.")
+            if (self.admission_state is not RequestAdmissionState.RUNNING
+                    or self._checkpoint_validation_token is not None):
+                raise RuntimeError(
+                    "Checkpoint activation requires usable memory "
+                    "and retired private validation.")
+            self._checkpoint_session = None
+
+    def checkpoint_admission_closed(self) -> bool:
+        """Return whether a checkpoint session still owns admission."""
+        with self.enqueue_lock:
+            return self._checkpoint_session is not None
+
+    def fail_checkpoint(self) -> None:
+        """Revoke all admission atomically, including during restore rebinding."""
+        with self.enqueue_lock:
+            self.admission_state = RequestAdmissionState.FAILED
+            if self._admission_failure_reason is None:
+                self._admission_failure_reason = "checkpoint"
+            self._checkpoint_validation_token = None
 
     def _transition_admission_state(
         self,
@@ -161,6 +269,9 @@ class ExecutorRequestQueue:
     def begin_sleep_transition(self, tags: Iterable[str]) -> None:
         """Close admission before the executor starts draining for sleep."""
         with self.enqueue_lock:
+            if self._checkpoint_session is not None:
+                raise RuntimeError(
+                    "Checkpoint owns the resident memory lifecycle.")
             sleep_tags = frozenset(tags)
             self._transition_admission_state(
                 RequestAdmissionState.RUNNING,
@@ -226,11 +337,21 @@ class ExecutorRequestQueue:
         """Permanently close admission after sleep/wakeup may have mutated state."""
         with self.enqueue_lock:
             self.admission_state = RequestAdmissionState.FAILED
+            if self._admission_failure_reason is None:
+                self._admission_failure_reason = "sleep_wakeup"
 
-    def get_memory_status(self) -> tuple[RequestAdmissionState, frozenset[str]]:
-        """Return an atomic snapshot of admission state and parked tags."""
+    def get_memory_status(
+        self
+    ) -> tuple[RequestAdmissionState, frozenset[str],
+               Literal["checkpoint", "sleep_wakeup"] | None]:
+        """Return admission state, parked tags and the first failure category.
+
+        Returns:
+            Atomic memory status, including None before admission fails.
+        """
         with self.enqueue_lock:
-            return self.admission_state, self._parked_tags
+            return (self.admission_state, self._parked_tags,
+                    self._admission_failure_reason)
 
     def get_admission_state(self) -> RequestAdmissionState:
         with self.enqueue_lock:
@@ -262,14 +383,30 @@ class ExecutorRequestQueue:
 
         return child_req_ids
 
-    def _enqueue_impl(self, requests: Iterable[ExecutorRequest]) -> List[int]:
+    def _enqueue_impl(
+        self,
+        requests: Iterable[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
         req_ids = []
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
             if self.admission_state is not RequestAdmissionState.RUNNING:
+                reason = (f" ({self._admission_failure_reason})"
+                          if self._admission_failure_reason else "")
                 raise RuntimeError(
                     "Cannot enqueue requests while executor admission is "
-                    f"{self.admission_state.value}")
+                    f"{self.admission_state.value}{reason}")
+            if self._checkpoint_session is not None:
+                requests = list(requests)
+                if (len(requests) != 1
+                        or self._checkpoint_validation_token is None or getattr(
+                            requests[0], "py_checkpoint_validation_token",
+                            None) != self._checkpoint_validation_token):
+                    raise RuntimeError("Checkpoint lifecycle has closed "
+                                       "public request admission.")
+                self._checkpoint_validation_token = None
             start_time = time.time()
             for request in requests:
                 req_id = self._get_request_id(request)
@@ -284,21 +421,48 @@ class ExecutorRequestQueue:
                     num_input_tokens=request.num_input_tokens)
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
-                self.request_queue.put(item)
+                if waiter is not None:
+                    # The consumer can finish the request before put returns.
+                    channel, result_wait_queue = waiter
+                    channel.register([req_id], result_wait_queue)
+                try:
+                    self.request_queue.put(item)
+                except BaseException:
+                    if waiter is not None:
+                        waiter[0].release(req_id)
+                    raise
                 req_ids.append(req_id)
         return req_ids
 
-    def enqueue_requests(self, requests: List[ExecutorRequest]) -> List[int]:
-        """
-        Enqueue new requests
-        """
-        return self._enqueue_impl(requests)
+    def enqueue_requests(
+        self,
+        requests: list[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
+        """Queue requests and return their ids in order.
 
-    def enqueue_request(self, request: ExecutorRequest) -> int:
+        If an insertion fails, earlier requests stay queued and keep their registrations.
+
+        Args:
+            requests: Requests to admit.
+            waiter: Response channel and Ray result queue for each request.
         """
-        Enqueue a new request.
+        return self._enqueue_impl(requests, waiter=waiter)
+
+    def enqueue_request(
+        self,
+        request: ExecutorRequest,
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> int:
+        """Queue one request and return its id.
+
+        Args:
+            request: Request to admit.
+            waiter: Response channel and Ray result queue for the request.
         """
-        return self._enqueue_impl([request])[0]
+        return self._enqueue_impl([request], waiter=waiter)[0]
 
     def enqueue_cancel_request(self, req_id: int):
         with self.enqueue_lock:
@@ -330,11 +494,22 @@ class ExecutorRequestQueue:
                 and item.cancel_context_client_id is None
             }
 
-    def enqueue_control_request(self,
-                                drain: bool = True,
-                                control_id: Optional[str] = None):
+    def has_pending_non_cancellation_requests(self) -> bool:
+        """Check for executable work; late cancellation needs no retained KV owner."""
+        with self.request_queue.mutex:
+            return any(not item.is_canceled_request
+                       for item in self.request_queue.queue)
+
+    def enqueue_control_request(
+            self,
+            drain: bool = True,
+            control_id: Optional[str] = None,
+            checkpoint_session: Optional[str] = None) -> None:
         """Enqueue a control-action sentinel. See ``PyExecutor.control_action``."""
         with self.enqueue_lock:
+            if self._checkpoint_session != checkpoint_session:
+                raise RuntimeError(
+                    "Checkpoint owns the scheduler control boundary.")
             self.request_queue.put(
                 RequestQueueItem(id=CONTROL_REQUEST_ID,
                                  control_requires_drain=drain,
@@ -345,6 +520,9 @@ class ExecutorRequestQueue:
         every TP/PP rank via ``RequestBroadcaster`` so all PyExecutor
         instances apply the window in lockstep (not just the leader)."""
         with self.enqueue_lock:
+            if self._checkpoint_session is not None:
+                raise RuntimeError(
+                    "Profiling is unavailable during checkpoint operations.")
             self.request_queue.put(
                 RequestQueueItem(id=PROFILE_START_REQUEST_ID,
                                  profile_config=profile_config))
@@ -352,6 +530,9 @@ class ExecutorRequestQueue:
     def enqueue_profile_stop_request(self):
         """Enqueue a profile-stop control item. Broadcasted to every rank."""
         with self.enqueue_lock:
+            if self._checkpoint_session is not None:
+                raise RuntimeError(
+                    "Profiling is unavailable during checkpoint operations.")
             self.request_queue.put(RequestQueueItem(id=PROFILE_STOP_REQUEST_ID))
 
     def enqueue_benchmark_stage_vote_request(self):
@@ -368,7 +549,8 @@ class ExecutorRequestQueue:
     def can_enqueue_request(self) -> bool:
         with self.enqueue_lock:
             return (self.active and self.dist.rank == 0
-                    and self.admission_state is RequestAdmissionState.RUNNING)
+                    and self.admission_state is RequestAdmissionState.RUNNING
+                    and self._checkpoint_session is None)
 
     def can_enqueue_control_request(self) -> bool:
         """Return whether rank zero can enqueue shutdown/control sentinels."""
@@ -428,6 +610,13 @@ class ExecutorRequestQueue:
             pass
 
         if not wait_for_batch or self.batch_wait_timeout_ms == 0:
+            return items
+
+        # A non-blocking fetch returns what the queue holds when the caller
+        # already has work for its next step.
+        if (timeout_secs is not None and timeout_secs <= 0
+                and self.skip_batch_wait_when is not None
+                and self.skip_batch_wait_when()):
             return items
 
         if len(items) >= self.max_batch_size:

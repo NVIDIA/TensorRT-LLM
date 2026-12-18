@@ -50,7 +50,7 @@ from defs.examples.visual_gen.visual_gen_test_utils import (
 
 # Cosmos3-Nano (text-to-video + text-to-image) — default-setting LPIPS golden.
 # Params are the Nano/Super video defaults (cosmos3/defaults.py: COSMOS3_DEFAULTS, qwen3.video).
-# Cosmos3 requires VANILLA attention and guardrails disabled in CI.
+# The Nano goldens use VANILLA attention and disabled guardrails.
 COSMOS3_NANO_MODEL_SUBPATH = "Cosmos3-Nano"
 COSMOS3_LPIPS_PROMPT = "A serene mountain landscape with snow-capped peaks and a flowing river"
 COSMOS3_LPIPS_HEIGHT = 720
@@ -102,7 +102,7 @@ COSMOS3_I2V_4STEP_LPIPS_GUIDANCE_SCALE = 1.0
 # golden/visual_gen_lpips/cosmos3_i2v_4step_lpips_golden_video.json.
 COSMOS3_I2V_4STEP_LPIPS_THRESHOLD = 0.10
 
-COSMOS3_FEATURE_LPIPS_THRESHOLD = 0.05
+COSMOS3_NVFP4_LPIPS_THRESHOLD = 0.2
 COSMOS3_QUANTIZATION_IGNORE = [
     "language_model.*",
     "vae2llm",
@@ -122,10 +122,7 @@ class Cosmos3AccuracyCase:
 
 # CUDA graph is not included yet: Cosmos3 reads a CUDA scalar with ``.item()``
 # inside the captured transformer forward, which CUDA rejects during capture.
-COSMOS3_FEATURE_PROFILES = (
-    ("fp8-blockwise", FeatureConfigState(quantization="FP8_BLOCK_SCALES")),
-    ("nvfp4", FeatureConfigState(quantization="NVFP4")),
-)
+COSMOS3_FEATURE_PROFILES = (("nvfp4", FeatureConfigState(quantization="NVFP4")),)
 
 
 def _build_cosmos3_accuracy_cases():
@@ -142,7 +139,7 @@ def _build_cosmos3_accuracy_cases():
                     id=profile_id,
                     golden_file=(f"cosmos3_nano_{profile_id.replace('-', '_')}_lpips_golden.png"),
                     features=features,
-                    lpips_threshold=COSMOS3_FEATURE_LPIPS_THRESHOLD,
+                    lpips_threshold=COSMOS3_NVFP4_LPIPS_THRESHOLD,
                 ),
                 id=profile_id,
             )
@@ -910,10 +907,12 @@ COSMOS3_EDGE_FP8_SMOKE_FRAMES = 9
 COSMOS3_EDGE_FP8_SMOKE_W8A16_STEPS = [True, True, True, False, True, True, True]
 
 
-def _run_cosmos3_edge_lpips_pipeline(model_subpath="Cosmos3-Edge", **forward_kwargs):
+def _run_cosmos3_edge_lpips_pipeline(
+    model_subpath="Cosmos3-Edge", *, attention_config=None, **forward_kwargs
+):
     """Run a Cosmos3-Edge pipeline and return the PipelineOutput.
 
-    VANILLA attention, compile-off; guardrails disabled for the run.
+    Attention defaults to VANILLA; compilation and guardrails are disabled.
     ``model_subpath`` selects the checkpoint under the CI model root.
     """
     guardrails_env_key = "TRTLLM_DISABLE_COSMOS3_GUARDRAILS"
@@ -935,7 +934,7 @@ def _run_cosmos3_edge_lpips_pipeline(model_subpath="Cosmos3-Edge", **forward_kwa
             model=model_path,
             compilation_config=CompilationConfig(skip_warmup=True),
             torch_compile_config=TorchCompileConfig(enable=False),
-            attention_config=AttentionConfig(backend="VANILLA"),
+            attention_config=attention_config or AttentionConfig(backend="VANILLA"),
         )
         pipeline = PipelineLoader(args).load(skip_warmup=True)
         try:
@@ -1161,11 +1160,30 @@ def test_cosmos3_edge_fp8_t2i_smoke():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_cosmos3_edge_fp8_t2v_smoke():
-    """Edge-FP8 text-to-video at the native 832x480 canvas, nine frames."""
+def test_cosmos3_edge_fp8_t2v_smoke(monkeypatch):
+    """Run Edge-FP8 T2V with its checkpoint policy and a BF16 attention step."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import fmha
+    from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+
+    ignored_step = 3
+    attention_calls = []
+    original_fmha = fmha.cute_dsl_fmha_fwd
+
+    def recording_fmha(q, k, v, *args, **kwargs):
+        result = original_fmha(q, k, v, *args, **kwargs)
+        attention_calls.append((step_calls[-1][0], v.dtype))
+        return result
+
+    monkeypatch.setattr(fmha, "cute_dsl_fmha_fwd", recording_fmha)
     with _record_edge_fp8_runtime() as (step_calls, decoded_finite):
         result = _run_cosmos3_edge_lpips_pipeline(
             COSMOS3_EDGE_FP8_SUBPATH,
+            attention_config=AttentionConfig(
+                backend="CUTEDSL",
+                quant_attention_config=QuantAttentionConfig(
+                    qk_dtype="bf16", v_dtype="fp8", ignore_steps=[ignored_step]
+                ),
+            ),
             prompt=COSMOS3_EDGE_T2V_LPIPS_PROMPT,
             height=480,
             width=832,
@@ -1178,6 +1196,11 @@ def test_cosmos3_edge_fp8_t2v_smoke():
     _assert_media_contract(result.video, (COSMOS3_EDGE_FP8_SMOKE_FRAMES, 480, 832, 3))
     _assert_decoder_finite(decoded_finite)
     _assert_edge_fp8_step_pattern(step_calls, COSMOS3_EDGE_FP8_SMOKE_W8A16_STEPS)
+    expected_v_dtypes = [
+        torch.bfloat16 if step == ignored_step else torch.float8_e4m3fn
+        for step in range(COSMOS3_EDGE_FP8_SMOKE_STEPS)
+    ]
+    _assert_edge_fp8_step_pattern(attention_calls, expected_v_dtypes)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

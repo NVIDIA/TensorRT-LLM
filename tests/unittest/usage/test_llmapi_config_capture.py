@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import json
 from enum import Enum
 from pathlib import Path
@@ -110,6 +111,9 @@ def test_collect_llm_api_config_allows_only_explicit_categorical_values():
     assert meta["capturable_field_count"] == 4
     assert meta["excluded_field_count"] == 2
     assert meta["unsafe_excluded"] is True
+
+    mixed_case, _ = _loads_payloads(_StringConfig(backend="PyTorch"))
+    assert "backend" not in mixed_case
 
 
 def test_non_scalar_allowed_value_fails_manifest_build_loudly():
@@ -652,26 +656,90 @@ def test_collect_llm_api_config_captures_transceiver_runtime_categorical():
         assert meta["capture_succeeded"] is True
 
 
-def test_collect_llm_api_config_redacts_out_of_allowlist_categorical_str():
+def _builtin_reasoning_parser_names() -> set[str]:
+    """Read built-in declarations even if the factory forgot to import a parser module."""
+    llmapi = Path(__file__).resolve().parents[3] / "tensorrt_llm" / "llmapi"
+    sources = [llmapi / "reasoning_parser.py", *(llmapi / "reasoning").rglob("*.py")]
+    names: set[str] = set()
+    for source in sources:
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call):
+                    continue
+                if ast.unparse(decorator.func).split(".")[-1] != "register_reasoning_parser":
+                    continue
+                for key in decorator.args:
+                    assert isinstance(key, ast.Constant) and isinstance(key.value, str), (
+                        f"Expected a literal parser name at {source}:{key.lineno}. "
+                        "Update the built-in parser discovery test if the registration syntax changed."
+                    )
+                    names.add(key.value)
+    return names
+
+
+def test_reasoning_parser_telemetry_allowlist_matches_builtins():
+    """Require built-ins to register, but ignore extra registrations from plugins and tests."""
+    from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+    from tensorrt_llm.usage.llmapi_config import build_capture_manifest
+
+    builtins = _builtin_reasoning_parser_names()
+    unregistered = builtins - ReasoningParserFactory.keys()
+    assert not unregistered, (
+        f"Unregistered built-in reasoning parsers: {sorted(unregistered)}. "
+        "Check that the factory imports their modules."
+    )
+
+    entry = next(
+        field for field in build_capture_manifest(TorchLlmArgs) if field.path == "reasoning_parser"
+    )
+    expected = builtins | {"auto"}
+    allowed = set(entry.allowed_values)
+    assert allowed == expected, (
+        f"Missing parser names: {sorted(expected - allowed)}. "
+        f"Unexpected parser names: {sorted(allowed - expected)}. "
+        "Review the reasoning_parser allowlist in llm_args.py with the telemetry owners. "
+        "Regenerate the manifest, serving schemas and telemetry reference after changes."
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("deepseek-r1", "deepseek-r1"),
+        ("GLM45", "glm45"),
+        ("Qwen3", "qwen3"),
+        ("DeepSeek-R1", "deepseek-r1"),
+    ],
+)
+def test_reasoning_parser_capture_matches_factory_lookup(name: str, expected: str) -> None:
+    args = TorchLlmArgs(
+        model="/customer/private/Llama",
+        skip_tokenizer_init=True,
+        reasoning_parser=name,
+    )
+
+    config, _ = _loads_payloads(args)
+
+    assert config["reasoning_parser"] == expected
+    assert args.reasoning_parser == name
+
+
+@pytest.mark.parametrize("name", ["MyCustomParser", "not-a-real-parser-/customer/secret"])
+def test_collect_llm_api_config_redacts_out_of_allowlist_categorical_str(name: str) -> None:
     """The reasoning-parser allowlist rejects arbitrary strings."""
     args = TorchLlmArgs(
         model="/customer/private/Llama",
         skip_tokenizer_init=True,
-        reasoning_parser="not-a-real-parser-/customer/secret",
+        reasoning_parser=name,
     )
 
     config, meta = _loads_payloads(args)
 
     assert "reasoning_parser" not in config
     assert meta["unsafe_excluded"] is True
-    # An in-allowlist value is captured.
-    args_ok = TorchLlmArgs(
-        model="/customer/private/Llama",
-        skip_tokenizer_init=True,
-        reasoning_parser="deepseek-r1",
-    )
-    config_ok, _ = _loads_payloads(args_ok)
-    assert config_ok["reasoning_parser"] == "deepseek-r1"
 
 
 def test_collect_llm_api_config_captures_gms_load_format():
@@ -913,6 +981,7 @@ def test_manifest_includes_safe_load_balancer_fields():
         "moe_config.load_balancer.layer_updates_per_iter",
         "moe_config.load_balancer.mode",
         "moe_config.load_balancer.num_slots",
+        "moe_config.load_balancer.planner",
     } <= paths
     assert "moe_config.load_balancer.initial_global_assignments" not in paths
 
