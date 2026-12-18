@@ -167,6 +167,15 @@ def test_direct_eager_bypasses_dispatcher_in_eager_and_keeps_modes(
     torch.testing.assert_close(compiled(torch.zeros(3)), torch.full((3,), 2.0))
     assert op._op in targets
 
+    # torch.fx.symbolic_trace passes Proxy objects and must record the registered op.
+    class SymbolicTraceMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return op(x) * 2
+
+    traced = torch.fx.symbolic_trace(SymbolicTraceMod())
+    traced_targets = [n.target for n in traced.graph.nodes if n.op == "call_function"]
+    assert op._op in traced_targets
+
     # FakeTensorMode and standalone FakeTensors route through the dispatcher.
     with FakeTensorMode():
         fake_in = torch.empty(3)
@@ -237,6 +246,21 @@ def test_direct_eager_honors_disable_grad_and_validate_mode(
     assert isinstance(returns_input, torch.library.CustomOpDef)
     with pytest.raises(RuntimeError, match="alias"):
         returns_input(torch.zeros(3))
+
+    fp4_op = fast_custom_op_module._FAST_OPS.get("trtllm::cute_dsl_fp4_paged_mqa_logits")
+    if fp4_op is not None:
+        with FakeTensorMode(), pytest.raises(RuntimeError, match="emission buffers"):
+            fp4_op(
+                torch.empty((1, 1, 32, 64), dtype=torch.uint8),
+                torch.empty((1, 1, 32), dtype=torch.int32),
+                torch.empty((4, 64, 1, 68), dtype=torch.uint8),
+                torch.empty((1, 32), dtype=torch.float32),
+                torch.empty((1,), dtype=torch.int32),
+                torch.empty((1, 4), dtype=torch.int32),
+                torch.empty((5, 2), dtype=torch.int32),
+                256,
+                block_max32_out=torch.empty((1, 8), dtype=torch.float32),
+            )
 
 
 def test_validate_mode_restores_the_alias_check(monkeypatch: pytest.MonkeyPatch) -> None:

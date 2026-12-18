@@ -14039,6 +14039,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
     ) -> torch.Tensor:
         """Run the SM100-family CuTe DSL FP4 paged MQA logits kernel.
 
+        Note:
+            Optional emission buffers (``block_max_out``, ``seed_thr``, ``cand_out``,
+            ``cand_idx_out``, ``cand_ctl_out``, ``cand_cur_out``, ``block_max32_out``)
+            are written in place outside ``mutates_args`` and must be omitted in
+            compiled calls (rejected during compilation/fake tracing).
+
         Args:
             q: Packed FP4 query tensor ``[B, next_n, H, D // 2]`` ``uint8``.
             sf_q: Query scale factors ``[B, next_n, H]`` ``int32`` (4 UE8M0 packed per token).
@@ -14170,6 +14176,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if any(buf is not None
+               for buf in (block_max_out, seed_thr, cand_out, cand_idx_out,
+                           cand_ctl_out, cand_cur_out, block_max32_out)):
+            raise RuntimeError(
+                "trtllm::cute_dsl_fp4_paged_mqa_logits does not support optional "
+                "emission buffers during compilation or fake/meta tracing because "
+                "they are written in place outside mutates_args.")
         B = q.shape[0]
         next_n = q.shape[1]
         rows = B * next_n * (q.shape[2] // row_heads if row_heads else 1)

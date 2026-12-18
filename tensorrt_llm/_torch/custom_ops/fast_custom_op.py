@@ -43,10 +43,13 @@ Differences from ``@torch.library.custom_op``:
 Port an op only when it is called outside CUDA graphs on a default
 configuration often enough for the per-call saving to matter, it has a fake,
 and every tensor it writes is either declared in ``mutates_args`` or freshly
-allocated. ``trtllm::fused_moe`` and ``trtllm::fp4_block_scale_moe_runner``
-are the exceptions: they write an optional output buffer they cannot declare,
-because torch.compile cannot functionalize a mutating op that returns a tensor
-list, so callers pass that buffer only outside compiled graphs.
+allocated. ``trtllm::fused_moe``, ``trtllm::fp4_block_scale_moe_runner``, and
+``trtllm::cute_dsl_fp4_paged_mqa_logits`` are the exceptions: they write
+optional output/emission buffers they cannot declare in ``mutates_args``
+(the MoE ops return a tensor list that ``torch.compile`` cannot functionalize
+when mutating, and ``cute_dsl_fp4_paged_mqa_logits`` has optional
+``None``-defaulted emission buffers that ``torch.library`` cannot declare in
+``mutates_args``), so compiled calls must omit those buffers.
 """
 
 from __future__ import annotations
@@ -65,6 +68,7 @@ _is_torch_function_mode_enabled = torch._C._is_torch_function_mode_enabled
 _peek_functorch_stack = torch._C._functorch.peek_interpreter_stack
 _is_jit_tracing = torch.jit.is_tracing
 _profiler_enabled = torch.autograd._profiler_enabled
+_has_torch_function = torch._C._has_torch_function
 
 _LIBS: dict[tuple[str, str], Library] = {}
 
@@ -131,37 +135,13 @@ def _can_run_direct_eager(
         or _peek_functorch_stack() is not None
         or _is_jit_tracing()
         or _profiler_enabled()
+        or _has_torch_function(args)
+        or (kwargs and _has_torch_function(tuple(kwargs.values())))
     ):
         return False
-    for val in args:
-        val_type = type(val)
-        if val_type is _Tensor:
-            if cuda_only:
-                if not val.is_cuda:
-                    return False
-            elif allowed_devices is None:
-                if val.is_meta:
-                    return False
-            elif val.device.type not in allowed_devices:
-                return False
-        elif isinstance(val, _Tensor):
-            return False
-        elif val_type is list or val_type is tuple:
-            for item in val:
-                item_type = type(item)
-                if item_type is _Tensor:
-                    if cuda_only:
-                        if not item.is_cuda:
-                            return False
-                    elif allowed_devices is None:
-                        if item.is_meta:
-                            return False
-                    elif item.device.type not in allowed_devices:
-                        return False
-                elif isinstance(item, _Tensor):
-                    return False
-    if kwargs:
-        for val in kwargs.values():
+    groups = (args, kwargs.values()) if kwargs else (args,)
+    for group in groups:
+        for val in group:
             val_type = type(val)
             if val_type is _Tensor:
                 if cuda_only:
@@ -175,6 +155,8 @@ def _can_run_direct_eager(
             elif isinstance(val, _Tensor):
                 return False
             elif val_type is list or val_type is tuple:
+                if _has_torch_function(val):
+                    return False
                 for item in val:
                     item_type = type(item)
                     if item_type is _Tensor:
@@ -216,9 +198,10 @@ def fast_custom_op(
         as ``custom_op`` does for every op.
       direct_eager: when True, ``FastCustomOp.__call__`` invokes the Python
         kernel directly in plain eager mode (bypassing the C++ dispatcher) and
-        falls back to the dispatcher for compilation, FakeTensor/meta/subclass
-        tracing, TorchDispatch/TorchFunction modes, functorch transforms, JIT
-        tracing, profiling, mismatched device types, and
+        falls back to the dispatcher for compilation, ``torch.fx.symbolic_trace``
+        and ``__torch_function__`` proxies, FakeTensor/meta/subclass tracing,
+        TorchDispatch/TorchFunction modes, functorch transforms, JIT tracing,
+        profiling, mismatched device types, and
         ``TLLM_VALIDATE_CUSTOM_OPS=1``.
 
     With ``TLLM_VALIDATE_CUSTOM_OPS=1`` set when the decorator runs, this
