@@ -15,6 +15,7 @@
 """The checkpoint page-cache release after loading, across the ranks of a node."""
 
 import os
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -67,21 +68,36 @@ def _configure_lustre_env(
     monkeypatch: pytest.MonkeyPatch,
     *,
     lru_max_age_ms: int | None,
-    lustre_root: Path | None = None,
+    lustre_files: Iterable[Path] = (),
 ) -> None:
-    """Point mmap_utils at synthetic /sys and /proc files under tmp_path."""
+    """Point mmap_utils at a synthetic sysfs dir and stub ``_fd_fs_type`` by inode."""
     ns_dir = tmp_path / "sys_lustre_namespaces"
     if lru_max_age_ms is not None:
         (ns_dir / "ns-0").mkdir(parents=True, exist_ok=True)
         (ns_dir / "ns-0" / "lru_max_age").write_text(f"{lru_max_age_ms}\n")
     monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(ns_dir))
 
-    mounts = tmp_path / "proc_mounts"
-    lines = ["dev / ext4 rw 0 0\n"]
-    if lustre_root is not None:
-        lines.append(f"lustre-src {lustre_root.resolve()} lustre rw 0 0\n")
-    mounts.write_text("".join(lines))
-    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+    lustre_inodes = {(path.stat().st_dev, path.stat().st_ino) for path in lustre_files}
+
+    def fake_fd_fs_type(fd: int) -> int:
+        file_stat = os.fstat(fd)
+        if (file_stat.st_dev, file_stat.st_ino) in lustre_inodes:
+            return mmap_utils._LUSTRE_SUPER_MAGIC
+        return 0xEF53
+
+    monkeypatch.setattr(mmap_utils, "_fd_fs_type", fake_fd_fs_type)
+
+
+def _spy_fadvise(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record inodes advised with ``POSIX_FADV_DONTNEED`` without mocking release_file_page_cache."""
+    advised_inodes: list[int] = []
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda fd, _offset, _length, _advice: advised_inodes.append(os.fstat(fd).st_ino),
+    )
+    monkeypatch.setattr(model_loader, "wait_for_page_migration_to_settle", lambda: 0.0)
+    return advised_inodes
 
 
 @pytest.fixture
@@ -162,7 +178,7 @@ def test_off_unless_the_variable_is_1_or_auto(
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
     ckpt_dir.mkdir(parents=True)
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000)
     monkeypatch.setattr(model_loader, "local_mpi_comm", _unexpected)
 
     assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
@@ -181,12 +197,13 @@ def test_auto_mode_fast_paths_off_without_lustre_client(
 
 
 def test_auto_mode_drops_only_lustre_files_when_lock_age_is_within_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(_ENV, "auto")
     monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
     _page_cache(monkeypatch, 5 << 30, 1 << 30)
+    advised_inodes = _spy_fadvise(monkeypatch)
 
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
@@ -203,7 +220,9 @@ def test_auto_mode_drops_only_lustre_files_when_lock_age_is_within_limit(
     local_file.write_bytes(b"w")
     symlink_ckpt = tmp_path / "ckpt_link"
     symlink_ckpt.symlink_to(ckpt_dir)
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(
+        tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_files=[ckpt_file, draft_file]
+    )
 
     calls: list[str] = []
     comm = _FakeNodeComm(0, [[str(local_dir), str(draft_dir)]], calls)
@@ -212,17 +231,18 @@ def test_auto_mode_drops_only_lustre_files_when_lock_age_is_within_limit(
     seconds = model_loader._release_checkpoint_page_cache([str(symlink_ckpt)])
 
     assert calls == ["allgather", "barrier", "bcast"]
-    assert released["files"] == sorted([str(ckpt_file.resolve()), str(draft_file.resolve())])
+    assert set(advised_inodes) == {ckpt_file.stat().st_ino, draft_file.stat().st_ino}
     assert seconds is not None and seconds >= 0
 
 
 def test_auto_mode_drops_lustre_shards_symlinked_from_local_view_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(_ENV, "auto")
     monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
     _page_cache(monkeypatch, 5 << 30, 1 << 30)
+    advised_inodes = _spy_fadvise(monkeypatch)
 
     lustre_root = tmp_path / "shared_fs"
     orig_ckpt = lustre_root / "orig_model"
@@ -234,7 +254,7 @@ def test_auto_mode_drops_lustre_shards_symlinked_from_local_view_dir(
     local_view.mkdir(parents=True)
     (local_view / "config.json").write_text("{}")
     (local_view / shard.name).symlink_to(shard)
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_files=[shard])
 
     calls: list[str] = []
     comm = _FakeNodeComm(0, [], calls)
@@ -243,7 +263,7 @@ def test_auto_mode_drops_lustre_shards_symlinked_from_local_view_dir(
     seconds = model_loader._release_checkpoint_page_cache([str(local_view)])
 
     assert calls == ["allgather", "barrier", "bcast"]
-    assert released["files"] == [str(shard.resolve())]
+    assert advised_inodes == [shard.stat().st_ino]
     assert seconds is not None and seconds >= 0
 
 
@@ -255,7 +275,7 @@ def test_auto_mode_skips_when_lustre_lock_age_exceeds_limit(
     ckpt_dir = lustre_root / "ckpt"
     ckpt_dir.mkdir(parents=True)
     (ckpt_dir / "model.safetensors").write_bytes(b"w")
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_001, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_001)
 
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
@@ -265,24 +285,23 @@ def test_auto_mode_skips_when_lustre_lock_age_exceeds_limit(
 
 
 def test_auto_mode_skips_non_lustre_paths_on_short_lock_lustre_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(_ENV, "auto")
     monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
-    lustre_root = tmp_path / "shared_fs"
+    advised_inodes = _spy_fadvise(monkeypatch)
     local_dir = tmp_path / "local_ckpt"
-    lustre_root.mkdir(parents=True)
     local_dir.mkdir(parents=True)
     (local_dir / "model.safetensors").write_bytes(b"w")
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000)
 
     calls: list[str] = []
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
 
     assert model_loader._release_checkpoint_page_cache([str(local_dir)]) is None
-    assert released["files"] is None
+    assert advised_inodes == []
     assert calls == ["allgather", "barrier", "bcast"]
 
 
@@ -293,7 +312,7 @@ def test_auto_mode_bcast_runs_when_the_drop_fails(
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
     ckpt_dir.mkdir(parents=True)
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000)
 
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
@@ -345,7 +364,7 @@ def test_auto_mode_non_dropper_rank_uses_broadcast_result(
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
     ckpt_dir.mkdir(parents=True)
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000)
 
     comm = _FakeNodeComm(1, [[str(ckpt_dir)]], calls, bcast_result=root_dropped)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
@@ -475,7 +494,7 @@ def test_auto_mode_normalizes_whitespace_and_case(
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
     ckpt_dir.mkdir(parents=True)
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000)
 
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
@@ -493,7 +512,7 @@ def test_auto_mode_returns_none_when_drop_skips_on_os_error(
     lustre_root = tmp_path / "shared_fs"
     ckpt_dir = lustre_root / "ckpt"
     ckpt_dir.mkdir(parents=True)
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000)
 
     comm = _FakeNodeComm(0, [], calls)
     monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
@@ -504,19 +523,27 @@ def test_auto_mode_returns_none_when_drop_skips_on_os_error(
 
 
 def test_auto_mode_returns_none_when_no_file_bytes_are_advised(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: dict
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(_ENV, "auto")
     monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
     monkeypatch.setattr(model_loader, "mpi_world_size", lambda: 1)
-    lustre_root = tmp_path / "shared_fs"
-    ckpt_dir = lustre_root / "ckpt"
-    ckpt_dir.mkdir(parents=True)
-    (ckpt_dir / "model.safetensors").write_bytes(b"weights")
-    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+    waited = False
 
-    released["advised"] = 0
+    def fake_wait() -> float:
+        nonlocal waited
+        waited = True
+        return 0.0
+
+    advised_inodes = _spy_fadvise(monkeypatch)
+    monkeypatch.setattr(model_loader, "wait_for_page_migration_to_settle", fake_wait)
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    empty_file = ckpt_dir / "empty.safetensors"
+    empty_file.write_bytes(b"")
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_files=[empty_file])
+
     _page_cache(monkeypatch, 5 << 30, 5 << 30)
     recorded: list[str] = []
     comm = _FakeNodeComm(0, [], recorded)
@@ -524,8 +551,8 @@ def test_auto_mode_returns_none_when_no_file_bytes_are_advised(
 
     assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
     assert recorded == ["allgather", "barrier", "bcast"]
-    assert released["files"] == [str((ckpt_dir / "model.safetensors").resolve())]
-    assert not released["waited"]
+    assert advised_inodes == [empty_file.stat().st_ino]
+    assert not waited
 
 
 def test_release_normalizes_mixed_str_and_path_checkpoint_dirs(

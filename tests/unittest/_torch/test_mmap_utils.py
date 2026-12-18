@@ -21,9 +21,7 @@ import pytest
 
 from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.mmap_utils import (
-    filter_lustre_paths,
     has_lustre_client,
-    is_lustre_path,
     lustre_lock_max_age_ms,
     page_cache_bytes,
     populate_file_pages,
@@ -296,141 +294,70 @@ def test_lustre_lock_max_age_ms_returns_none_without_valid_entries(
     assert lustre_lock_max_age_ms() is None
 
 
-def test_is_lustre_path_uses_longest_mount_and_resolves_symlinks(
+def test_release_file_page_cache_lustre_only_uses_real_fstatfs_to_skip_local_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    resolved_tmp = tmp_path.resolve()
-    scratch_root = resolved_tmp / "scratch"
-    model_dir = scratch_root / "models" / "ckpt"
-    submount_dir = scratch_root / "models" / "ro_image"
-    local_dir = tmp_path / "local"
-    model_dir.mkdir(parents=True)
-    submount_dir.mkdir(parents=True)
-    local_dir.mkdir(parents=True)
-    symlink = tmp_path / "lustre_link"
-    symlink.symlink_to(scratch_root)
+    local_file = tmp_path / "local.safetensors"
+    local_file.write_bytes(b"x" * 4096)
+    fd = os.open(local_file, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        fs_type = mmap_utils._fd_fs_type(fd)
+    finally:
+        os.close(fd)
+    assert fs_type is not None and fs_type > 0
 
-    mounts = tmp_path / "mounts"
-    mounts.write_text(
-        f"dev / ext4 rw 0 0\n"
-        f"lustre-src {scratch_root} lustre rw 0 0\n"
-        f"squashfuse {submount_dir} fuse.squashfuse ro 0 0\n"
+    advised: list[int] = []
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda advised_fd, _offset, _length, _advice: advised.append(os.fstat(advised_fd).st_ino),
     )
-    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
 
-    assert is_lustre_path(str(model_dir)) is True
-    assert is_lustre_path(str(symlink / "models" / "ckpt")) is True
-    assert is_lustre_path(str(submount_dir)) is False
-    assert is_lustre_path(str(local_dir)) is False
+    result = release_file_page_cache([str(local_file)], lustre_only=True)
+    if fs_type == mmap_utils._LUSTRE_SUPER_MAGIC:
+        assert result == 4096
+        assert advised == [local_file.stat().st_ino]
+    else:
+        assert result == 0
+        assert advised == []
 
 
-def test_is_lustre_path_prefers_later_overmount_entry(
+def test_release_file_page_cache_lustre_only_advises_only_lustre_inodes_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shared_root = tmp_path.resolve() / "shared"
-    model_dir = shared_root / "ckpt"
-    model_dir.mkdir(parents=True)
-
-    mounts = tmp_path / "mounts"
-    mounts.write_text(
-        f"dev / ext4 rw 0 0\n"
-        f"/dev/nvme0n1 {shared_root} ext4 rw 0 0\n"
-        f"lustre-src {shared_root} lustre rw 0 0\n"
-    )
-    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
-
-    assert is_lustre_path(str(model_dir)) is True
-
-
-def test_is_lustre_path_drops_child_mount_shadowed_by_later_parent_mount(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    resolved_tmp = tmp_path.resolve()
-    parent_dir = resolved_tmp / "data"
-    sibling_dir = resolved_tmp / "data2"
-    child_dir = parent_dir / "models"
-    ckpt_dir = child_dir / "ckpt"
-    ckpt_dir.mkdir(parents=True)
-    sibling_dir.mkdir(parents=True)
-
-    mounts = tmp_path / "mounts_shadowed"
-    mounts.write_text(
-        f"dev / ext4 rw 0 0\n"
-        f"lustre-src {child_dir} lustre rw 0 0\n"
-        f"/dev/nvme0n1 {sibling_dir} ext4 rw 0 0\n"
-    )
-    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
-    assert is_lustre_path(str(ckpt_dir)) is True
-
-    mounts.write_text(
-        f"dev / ext4 rw 0 0\n"
-        f"lustre-src {child_dir} lustre rw 0 0\n"
-        f"/dev/nvme0n1 {sibling_dir} ext4 rw 0 0\n"
-        f"/dev/nvme0n2 {parent_dir} ext4 rw 0 0\n"
-    )
-    assert is_lustre_path(str(ckpt_dir)) is False
-
-    # A subsequent child mount on top of the parent overmount takes effect again.
-    mounts.write_text(
-        f"dev / ext4 rw 0 0\n"
-        f"lustre-src {child_dir} lustre rw 0 0\n"
-        f"/dev/nvme0n2 {parent_dir} ext4 rw 0 0\n"
-        f"lustre-src {child_dir} lustre rw 0 0\n"
-    )
-    assert is_lustre_path(str(ckpt_dir)) is True
-
-
-def test_is_lustre_path_preserves_non_ascii_whitespace_in_mount_point(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    nbsp_root = tmp_path.resolve() / "lus\u00a0tre"
-    ckpt_dir = nbsp_root / "ckpt"
-    ckpt_dir.mkdir(parents=True)
-
-    mounts = tmp_path / "mounts_nbsp"
-    mounts.write_text(f"dev / ext4 rw 0 0\nlustre-src {nbsp_root} lustre rw 0 0\n")
-    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
-
-    assert is_lustre_path(str(ckpt_dir)) is True
-
-
-def test_is_lustre_path_handles_non_utf8_mount_entries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    base_bytes = os.fsencode(tmp_path.resolve())
-    lustre_dir_bytes = base_bytes + b"/lus\xe9"
-    ckpt_dir_bytes = lustre_dir_bytes + b"/ckpt"
-    os.makedirs(ckpt_dir_bytes)
-
-    mounts = tmp_path / "mounts_non_utf8"
-    mounts.write_bytes(
-        b"dev / ext4 rw 0 0\n"
-        b"tmpfs " + base_bytes + b"/mnt_\xe9 tmpfs rw 0 0\n"
-        b"lustre-src " + lustre_dir_bytes + b" lustre rw 0 0\n"
-    )
-    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
-
-    assert is_lustre_path(os.fsdecode(ckpt_dir_bytes)) is True
-
-
-def test_filter_lustre_paths_resolves_symlinks_and_deduplicates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    resolved_tmp = tmp_path.resolve()
-    lustre_root = resolved_tmp / "lustre_fs"
-    shard = lustre_root / "model.safetensors"
+    lustre_root = tmp_path / "lustre_fs"
     lustre_root.mkdir(parents=True)
-    shard.write_bytes(b"weights")
+    shard = lustre_root / "model.safetensors"
+    shard.write_bytes(b"w" * 3000)
 
-    local_view = resolved_tmp / "local_view"
+    local_view = tmp_path / "local_view"
     local_view.mkdir(parents=True)
     local_cfg = local_view / "config.json"
-    local_cfg.write_text("{}")
+    local_cfg.write_bytes(b"c" * 500)
+    unknown_fs = local_view / "unknown.bin"
+    unknown_fs.write_bytes(b"u" * 700)
     shard_link = local_view / "model.safetensors"
     shard_link.symlink_to(shard)
 
-    mounts = tmp_path / "mounts_filter"
-    mounts.write_text(f"dev / ext4 rw 0 0\nlustre-src {lustre_root} lustre rw 0 0\n")
-    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+    fs_by_inode: dict[int, int | None] = {
+        shard.stat().st_ino: mmap_utils._LUSTRE_SUPER_MAGIC,
+        local_cfg.stat().st_ino: 0xEF53,
+        unknown_fs.stat().st_ino: None,
+    }
+    monkeypatch.setattr(mmap_utils, "_fd_fs_type", lambda fd: fs_by_inode.get(os.fstat(fd).st_ino))
 
-    assert filter_lustre_paths([str(local_cfg), str(shard_link), str(shard)]) == [str(shard)]
+    advised: list[tuple[int, int, int, int]] = []
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda fd, offset, length, advice: advised.append(
+            (os.fstat(fd).st_ino, offset, length, advice)
+        ),
+    )
+
+    result = release_file_page_cache(
+        [str(local_cfg), str(unknown_fs), str(shard_link), str(shard)],
+        lustre_only=True,
+    )
+    assert result == 3000
+    assert advised == [(shard.stat().st_ino, 0, 0, os.POSIX_FADV_DONTNEED)]

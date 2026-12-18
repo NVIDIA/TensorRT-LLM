@@ -46,8 +46,7 @@ from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
 from ..mmap_utils import (AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS,
-                          RELEASE_CHECKPOINT_PAGE_CACHE_ENV,
-                          filter_lustre_paths, has_lustre_client,
+                          RELEASE_CHECKPOINT_PAGE_CACHE_ENV, has_lustre_client,
                           lustre_lock_max_age_ms, page_cache_bytes,
                           release_file_page_cache,
                           wait_for_page_migration_to_settle)
@@ -1181,10 +1180,11 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str],
                              lustre_only: bool = False) -> bool:
     """Drop the page cache of the top-level files in ``checkpoint_dirs``.
 
-    When ``lustre_only`` is True, filters the enumerated entries to resolved
-    paths on a Lustre mount (so symlinks from a local checkpoint view directory
-    to Lustre-backed weight shards are released while local files are skipped)
-    and returns False if no Lustre-backed files are found.
+    When ``lustre_only`` is True, checks each opened file's actual filesystem
+    via ``fstatfs`` before advising eviction (so symlinks from a local
+    checkpoint view directory to Lustre-backed weight shards are released while
+    local files are skipped) and returns False if no Lustre-backed file bytes
+    were advised.
 
     Then waits for the page migration that follows to settle, unless the files
     total less than 1 GiB. The wait depends on the files' size, not on how
@@ -1201,13 +1201,12 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str],
     except OSError as error:
         logger.warning(f"Skipping the checkpoint page-cache release: {error}")
         return False
-    if lustre_only:
-        files = filter_lustre_paths(files)
     if not files:
         return False
     start = time.monotonic()
     cached_before = page_cache_bytes()
-    advised_bytes = release_file_page_cache(files)
+    advised_bytes = (release_file_page_cache(files, lustre_only=True)
+                     if lustre_only else release_file_page_cache(files))
     if advised_bytes == 0:
         return False
     cached_after = page_cache_bytes()
@@ -1220,8 +1219,10 @@ def _drop_page_cache_of_dirs(checkpoint_dirs: list[str],
     shrank = ("by an unknown amount"
               if cached_before is None or cached_after is None else
               f"by {(cached_before - cached_after) / 2**30:.1f} GiB")
+    target_desc = ("Lustre checkpoint files"
+                   if lustre_only else f"{len(files)} checkpoint files")
     logger.info(
-        f"Advised DONTNEED on {len(files)} checkpoint files "
+        f"Advised DONTNEED on {target_desc} "
         f"({advised_bytes / 2**30:.1f} GiB) in {release_seconds:.1f} s; "
         f"the host's page cache shrank {shrank}; {settle}")
     return True

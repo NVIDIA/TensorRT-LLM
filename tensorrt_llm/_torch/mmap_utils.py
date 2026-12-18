@@ -29,7 +29,6 @@ import errno as errno_codes
 import glob
 import mmap
 import os
-import sys
 import time
 from collections.abc import Callable, Iterable
 
@@ -45,8 +44,6 @@ __all__ = [
     "AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS",
     "has_lustre_client",
     "lustre_lock_max_age_ms",
-    "is_lustre_path",
-    "filter_lustre_paths",
 ]
 
 _MADV_DONTNEED = 4
@@ -290,26 +287,73 @@ _VMSTAT_PATH = "/proc/vmstat"
 RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
 # Lustre 2.16+ defaults LDLM lru_max_age to 600 s (600000 ms).
 AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
-_MOUNTS_PATH = "/proc/mounts"
 _LUSTRE_LDLM_NAMESPACES_DIR = "/sys/fs/lustre/ldlm/namespaces"
+# Linux kernel Lustre superblock magic (LL_SUPER_MAGIC).
+_LUSTRE_SUPER_MAGIC = 0x0BD00BD0
 
 
-def release_file_page_cache(paths: Iterable[str]) -> int:
+class _Statfs(ctypes.Structure):
+    """Linux 64-bit ``struct statfs`` layout (``<bits/statfs.h>``)."""
+
+    _fields_ = [
+        ("f_type", ctypes.c_long),
+        ("f_bsize", ctypes.c_long),
+        ("f_blocks", ctypes.c_ulong),
+        ("f_bfree", ctypes.c_ulong),
+        ("f_bavail", ctypes.c_ulong),
+        ("f_files", ctypes.c_ulong),
+        ("f_ffree", ctypes.c_ulong),
+        ("f_fsid", ctypes.c_int * 2),
+        ("f_namelen", ctypes.c_long),
+        ("f_frsize", ctypes.c_long),
+        ("f_flags", ctypes.c_long),
+        ("f_spare", ctypes.c_long * 4),
+    ]
+
+
+def _fd_fs_type(fd: int) -> int | None:
+    """Return the Linux ``statfs.f_type`` filesystem magic of an open fd, or None."""
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fstatfs = libc.fstatfs
+        fstatfs.argtypes = [ctypes.c_int, ctypes.POINTER(_Statfs)]
+        fstatfs.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    buf = _Statfs()
+    if fstatfs(fd, ctypes.byref(buf)) != 0:
+        return None
+    return int(buf.f_type)
+
+
+def release_file_page_cache(paths: Iterable[str], *, lustre_only: bool = False) -> int:
     """Advise the kernel to drop the page cache of ``paths`` (``POSIX_FADV_DONTNEED``).
+
+    When ``lustre_only`` is True, checks each opened file descriptor's actual
+    filesystem via ``fstatfs`` before advising eviction and skips files not
+    backed by Lustre. Duplicate references to the same inode are advised once.
 
     Returns the total size in bytes of the files advised, not the bytes
     dropped: the kernel keeps pages that are dirty or mapped by a process.
     Files that cannot be opened or advised are skipped.
     """
     advised_bytes = 0
+    seen_inodes: set[tuple[int, int]] = set()
     for path in paths:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         except OSError:
             continue
         try:
+            file_stat = os.fstat(fd)
+            inode_key = (file_stat.st_dev, file_stat.st_ino)
+            if inode_key in seen_inodes:
+                continue
+            seen_inodes.add(inode_key)
+            if lustre_only and _fd_fs_type(fd) != _LUSTRE_SUPER_MAGIC:
+                continue
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            advised_bytes += os.fstat(fd).st_size
+            advised_bytes += file_stat.st_size
         except OSError:
             pass
         finally:
@@ -399,83 +443,3 @@ def lustre_lock_max_age_ms() -> int | None:
         except (OSError, ValueError):
             continue
     return min(ages) if ages else None
-
-
-def _unescape_mount_field(field: str) -> str:
-    return (
-        field.replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
-    )
-
-
-def _is_under_mount(path: str, mount_point: str) -> bool:
-    if mount_point == "/":
-        return path.startswith("/")
-    return path == mount_point or path.startswith(mount_point + "/")
-
-
-def _read_mounts() -> list[tuple[str, str]]:
-    """Return ``(mount_point, fstype)`` entries in mount order from ``/proc/mounts``."""
-    try:
-        with open(
-            _MOUNTS_PATH, encoding=sys.getfilesystemencoding(), errors="surrogateescape"
-        ) as mounts_file:
-            mount_lines = mounts_file.readlines()
-    except OSError:
-        return []
-
-    mounts: list[tuple[str, str]] = []
-    for line in mount_lines:
-        parts = line.rstrip("\n").split(" ")
-        if len(parts) < 3:
-            continue
-        mount_point = _unescape_mount_field(parts[1])
-        if mount_point != "/":
-            mount_point = mount_point.rstrip("/")
-        # A later mount on the same path or an ancestor shadows earlier
-        # mounts underneath it in the Linux VFS mount tree.
-        mounts = [entry for entry in mounts if not _is_under_mount(entry[0], mount_point)]
-        mounts.append((mount_point, parts[2]))
-    return mounts
-
-
-def _is_resolved_lustre_path(resolved: str, mounts: list[tuple[str, str]]) -> bool:
-    best_len = -1
-    best_fstype = ""
-    for mount_point, fstype in mounts:
-        if _is_under_mount(resolved, mount_point) and len(mount_point) >= best_len:
-            best_len = len(mount_point)
-            best_fstype = fstype
-    return best_fstype == "lustre"
-
-
-def is_lustre_path(path: str) -> bool:
-    """Return whether ``path`` resolves to a Lustre mount according to ``/proc/mounts``."""
-    try:
-        resolved = os.path.realpath(path)
-    except OSError:
-        return False
-    mounts = _read_mounts()
-    return _is_resolved_lustre_path(resolved, mounts)
-
-
-def filter_lustre_paths(paths: Iterable[str]) -> list[str]:
-    """Return paths whose resolved target lies on a Lustre mount, deduplicated by target."""
-    mounts = _read_mounts()
-    if not mounts:
-        return []
-    matched: list[str] = []
-    seen_targets: set[str] = set()
-    for path in paths:
-        try:
-            resolved = os.path.realpath(path)
-        except OSError:
-            continue
-        if resolved in seen_targets:
-            continue
-        if _is_resolved_lustre_path(resolved, mounts):
-            seen_targets.add(resolved)
-            matched.append(resolved)
-    return matched
