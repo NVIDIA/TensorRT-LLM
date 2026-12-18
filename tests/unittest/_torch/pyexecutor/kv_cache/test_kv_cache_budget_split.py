@@ -1284,22 +1284,25 @@ class TestBuildManagersBudgetGates:
         )
         return c, donor, events
 
-    def test_skipped_donor_keeps_claims_without_charging_peers_twice(
-        self, tmp_path, monkeypatch
+    @pytest.mark.parametrize("claim", [False, True])
+    def test_skipped_donor_keeps_the_remote_init_collective(
+        self, tmp_path, monkeypatch, claim
     ) -> None:
         creator, _, events = self._gen_style_donation(tmp_path, monkeypatch)
         creator._mapping = Mapping(world_size=2, tp_size=2, rank=0, gpus_per_node=2)
-        creator._kv_cache_config.remote_cache_config = RemoteCacheConfig(
-            directory=str(tmp_path), level={"size": GB}, donor={"size": GB, "size_per_rank": {0: 0}}
+        remote = RemoteCacheConfig(
+            directory=str(tmp_path),
+            level={"size": GB} if claim else None,
+            donor={"size_per_rank": {0: 0, 1: GB}},
         )
+        creator._kv_cache_config.remote_cache_config = remote
         creator.build_managers({}, estimating_kv_cache=True)
         creator.build_managers({}, estimating_kv_cache=False)
         assert events == [("target", None), ("target", None)]
+        assert creator._peer_donations_started
         target, draft = self._configs_passed_to_managers(creator)
         for config in (target, draft):
-            assert config.remote_cache_config.level.size == GB
-            assert config.remote_cache_config.donor is None
-        assert creator._kv_cache_config.remote_cache_config.donor is not None
+            assert config.remote_cache_config == remote
 
     def test_donation_starts_before_the_estimation_and_moves_to_the_final_manager(
         self, tmp_path, monkeypatch
@@ -1649,6 +1652,11 @@ class TestRemoteLevelOwnership:
         tiers = []
         manager._add_remote_level(config, tiers)
         return manager, tiers, donor_cls
+
+    def test_legacy_donor_size_accepts_numeric_strings(self, tmp_path) -> None:
+        config = RemoteCacheConfig(directory=str(tmp_path), donor={"size": str(GB)})
+        assert config.donor is not None
+        assert config.donor.size == GB
 
     def test_donor_overrides_and_partial_last_node(self, tmp_path) -> None:
         remote = RemoteCacheConfig(

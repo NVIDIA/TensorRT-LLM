@@ -610,16 +610,21 @@ kv_cache_config:
   cold_prefetch_num_reqs: 2
 ```
 
-Both options default to zero. The overlap scheduler starts the work after it launches a forward pass.
+Both options default to zero. To enable either option, use KV cache manager V2.
+Set `disable_overlap_scheduler: false` and `pipeline_parallel_size: 1` at the top level.
+The overlap scheduler starts the work after it launches a forward pass.
 Use a lower cache tier and the default lossless codec.
 The options skip localized pools, reserved host history, and guaranteed no-eviction scheduling.
+Only ranks that schedule requests independently can run background transfers.
+The executor skips them for context parallelism or tensor parallelism without attention data parallelism.
 For asynchronous transfers, use GPU and host tiers or mapped fabric memory. Synchronous disk or NIXL transfers
 can delay the scheduler while it waits for I/O.
 
 - `proactive_evict_pct` sets the target percentage of free slots in each hot pool, from 0 to 50.
   One pass moves at most 5% of a pool, with a minimum burst limit of one slot.
 - `cold_prefetch_num_reqs` limits the queued context requests to check for prefix reuse on each pass.
-  Enable block reuse. Prefetch moves matched pages to the hot tier and reserves capacity for admission.
+  Enable block reuse. The scheduler checks each queued request once. Prefetch uses only free slots above the larger of 15% and the eviction target.
+  It respects the request's reuse limit and the common prefix for joint draft and target caches.
   This option is independent of `disk_prefetch_num_reqs`, which moves pages to the host tier.
 
 For remote KV storage, configure the transport under `kv_cache_config.remote_cache_config`.

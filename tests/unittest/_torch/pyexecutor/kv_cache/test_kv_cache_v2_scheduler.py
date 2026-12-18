@@ -752,7 +752,7 @@ def test_hot_prefetch_excludes_busy_requests_and_respects_pool_budgets() -> None
     manager.impl.get_life_cycle_pool_group_indices.return_value = [0, 1, 1]
     manager.impl.get_storage_statistics.return_value = [
         SimpleNamespace(total=100, free=65, evictable=0),
-        SimpleNamespace(total=40, free=8, evictable=2),
+        SimpleNamespace(total=40, free=10, evictable=30),
     ]
     # Pool 1 needs two slots per block. After reserving six slots, only two blocks fit.
     manager.impl.probe_reuse.side_effect = [9, 8]
@@ -771,10 +771,11 @@ def test_hot_prefetch_excludes_busy_requests_and_respects_pool_budgets() -> None
     ]
     executor = object.__new__(PyExecutor)
     executor.kv_cache_manager = manager
+    executor.enable_joint_kv_cache_reuse = False
     executor.active_requests = requests
     executor.previous_batch = Mock()
     executor.previous_batch.scheduled_requests.all_requests.return_value = requests[1:2]
-    executor._hot_prefetched_ids = {5}
+    executor._hot_prefetch_checked_ids = {5}
     scheduled = Mock()
     scheduled.all_requests.return_value = requests[:1]
     executor._maintain_kv_hot_tier(scheduled)
@@ -784,10 +785,64 @@ def test_hot_prefetch_excludes_busy_requests_and_respects_pool_budgets() -> None
     manager.cold_prefetch_num_reqs = 2
     with patch.object(manager, "_context_reuse_tokens", return_value=list(range(9))) as tokens:
         executor._maintain_kv_hot_tier(scheduled)
-    assert tokens.call_args_list == [call(requests[6]), call(requests[7])]
+    assert tokens.call_args_list == [
+        call(requests[6], reuse_limit=None),
+        call(requests[7], reuse_limit=None),
+    ]
     manager.impl.proactive_evict.assert_called_once_with(10)
     manager.impl.prefetch_reuse.assert_called_once()
-    assert executor._hot_prefetched_ids == {5, 7}
+    assert executor._hot_prefetch_checked_ids == {5, 6, 7}
+    executor._maintain_kv_hot_tier(scheduled)
+    assert manager.impl.probe_reuse.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "tp, cp, attention_dp, enabled",
+    [(1, 1, False, True), (2, 1, False, False), (2, 1, True, True), (1, 2, True, False)],
+)
+def test_hot_tier_requires_independent_scheduling(tp, cp, attention_dp, enabled):
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = True
+    executor.kv_cache_manager = SimpleNamespace(
+        proactive_evict_pct=10,
+        cold_prefetch_num_reqs=2,
+        mapping=SimpleNamespace(
+            tp_size=tp, cp_size=cp, pp_size=1, enable_attention_dp=attention_dp
+        ),
+    )
+    assert executor._hot_tier_maintenance_enabled() is enabled
+
+
+def test_hot_prefetch_preserves_free_slots_and_caps_joint_reuse() -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager.impl = Mock()
+    manager._can_evict = True
+    manager._only_remote_below_gpu = False
+    manager._host_history_reservations = None
+    manager._cold_page_codec_provider = None
+    manager._guaranteed_no_evict = False
+    manager.enable_block_reuse = True
+    manager.tokens_per_block = 4
+    manager.proactive_evict_pct = 20
+    manager.cold_prefetch_num_reqs = 2
+    manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
+    pool = SimpleNamespace(total=100, free=5, evictable=95)
+    manager.impl.get_storage_statistics.return_value = [pool]
+    manager.impl.probe_reuse.return_value = 8
+    req = SimpleNamespace(py_request_id=7, lora_task_id=None, cache_salt=None)
+    draft = Mock()
+    draft.probe_context_reuse.return_value = 8
+    assert not manager.maintain_hot_tier([req], draft)
+    pool.free = 20
+    assert not manager.maintain_hot_tier([req], draft)
+    draft.probe_context_reuse.assert_not_called()
+    pool.free = 22
+    scoring = SimpleNamespace(py_request_id=6, py_prompt_logprobs=0, is_dummy=False)
+    with patch.object(manager, "_context_reuse_tokens", return_value=list(range(8))) as tokens:
+        assert manager.maintain_hot_tier([scoring, req], draft) == [6, 7]
+    draft.probe_context_reuse.assert_called_once_with(req)
+    tokens.assert_called_once_with(req, reuse_limit=8)
+    manager.impl.prefetch_reuse.assert_called_once()
 
 
 class TestConstruction:

@@ -2044,6 +2044,18 @@ def test_store_host_donor_rules_match_runtime(
     ("config", "valid"),
     [
         ({"kv_cache_config": {"defer_generation_only_release": True}}, True),
+        ({"kv_cache_config": {"proactive_evict_pct": 10}, "pipeline_parallel_size": 2}, False),
+        (
+            {"kv_cache_config": {"cold_prefetch_num_reqs": 2}, "disable_overlap_scheduler": True},
+            False,
+        ),
+        (
+            {
+                "kv_cache_config": {"proactive_evict_pct": 0, "cold_prefetch_num_reqs": 0},
+                "disable_overlap_scheduler": True,
+            },
+            True,
+        ),
         (
             {
                 "kv_cache_config": {"defer_generation_only_release": True},
@@ -2076,10 +2088,10 @@ def test_store_host_donor_rules_match_runtime(
         ({"disable_overlap_scheduler": True, "pipeline_parallel_size": 2}, True),
     ],
 )
-def test_deferred_release_launch_rule_matches_runtime(
+def test_overlap_kv_launch_rule_matches_runtime(
     schemas: dict[str, dict], config: dict, valid: bool
 ) -> None:
-    """Both schemas accept defer_generation_only_release with the overlap loop exactly when TorchLlmArgs does."""
+    """Check that both schemas and the executor require the same scheduler loop."""
     from types import SimpleNamespace
 
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
@@ -2091,10 +2103,10 @@ def test_deferred_release_launch_rule_matches_runtime(
         pipeline_parallel_size=config.get("pipeline_parallel_size", 1),
     )
     if valid:
-        TorchLlmArgs.validate_defer_generation_only_release(args)
+        TorchLlmArgs.validate_overlap_kv_options(args)
     else:
-        with pytest.raises(ValueError, match="defer_generation_only_release"):
-            TorchLlmArgs.validate_defer_generation_only_release(args)
+        with pytest.raises(ValueError, match="overlap scheduler loop"):
+            TorchLlmArgs.validate_overlap_kv_options(args)
 
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         validator = Draft202012Validator(schemas[filename])

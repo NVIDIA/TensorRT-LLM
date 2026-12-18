@@ -2559,13 +2559,37 @@
           "if": {
             "properties": {
               "kv_cache_config": {
-                "properties": {
-                  "defer_generation_only_release": {
-                    "const": true
+                "anyOf": [
+                  {
+                    "properties": {
+                      "defer_generation_only_release": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "defer_generation_only_release"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "proactive_evict_pct": {
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": [
+                      "proactive_evict_pct"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "cold_prefetch_num_reqs": {
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": [
+                      "cold_prefetch_num_reqs"
+                    ]
                   }
-                },
-                "required": [
-                  "defer_generation_only_release"
                 ],
                 "type": "object"
               }
@@ -12259,13 +12283,37 @@
       "if": {
         "properties": {
           "kv_cache_config": {
-            "properties": {
-              "defer_generation_only_release": {
-                "const": true
+            "anyOf": [
+              {
+                "properties": {
+                  "defer_generation_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_generation_only_release"
+                ]
+              },
+              {
+                "properties": {
+                  "proactive_evict_pct": {
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "required": [
+                  "proactive_evict_pct"
+                ]
+              },
+              {
+                "properties": {
+                  "cold_prefetch_num_reqs": {
+                    "exclusiveMinimum": 0
+                  }
+                },
+                "required": [
+                  "cold_prefetch_num_reqs"
+                ]
               }
-            },
-            "required": [
-              "defer_generation_only_release"
             ],
             "type": "object"
           }

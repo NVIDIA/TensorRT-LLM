@@ -1345,7 +1345,8 @@ class KvCacheCreator:
     # estimation so that clients do not wait out the warmup; the final target
     # manager takes it over.
     _remote_donor: Optional["RemoteMemDonor"] = None
-    _skipped_early_donation: bool = False
+    # This includes zero-byte ranks. Keep the common remote config for initialization collectives.
+    _peer_donations_started: bool = False
     # The donation handed to the final target manager (close_remote_donor).
     _handed_remote_donor: Optional["RemoteMemDonor"] = None
 
@@ -1451,26 +1452,19 @@ class KvCacheCreator:
                                       llm_args: TorchLlmArgs) -> None:
         """Raise for KV cache fields the resolved manager or executor loop would ignore."""
         kv_cache_config = self._kv_cache_config
-        used_fields = {
-            "remote_cache_config":
-            kv_cache_config.remote_cache_config is not None,
-            "defer_generation_only_release":
-            kv_cache_config.defer_generation_only_release,
-        }
-        for field, is_set in used_fields.items():
-            if is_set and not self._is_kv_cache_manager_v2:
+        if not self._is_kv_cache_manager_v2:
+            field = ("remote_cache_config"
+                     if kv_cache_config.remote_cache_config is not None else
+                     kv_cache_config.overlap_scheduler_option)
+            if field:
                 raise ValueError(
                     f"kv_cache_config.{field} requires KVCacheManagerV2, but "
                     f"{self._kv_cache_manager_cls.__name__} was selected. Set "
                     "kv_cache_config.use_kv_cache_manager_v2=True and disable "
                     "features that fall back to V1.")
         # TorchLlmArgs rejects the same at parse time; this sees the resolved values.
-        if kv_cache_config.defer_generation_only_release and (
-                llm_args.disable_overlap_scheduler or mapping.pp_size > 1):
-            raise ValueError(
-                "kv_cache_config.defer_generation_only_release is used only "
-                "by the overlap scheduler loop, which needs "
-                "disable_overlap_scheduler=False and pipeline parallel size 1.")
+        kv_cache_config.validate_overlap_scheduler(
+            llm_args.disable_overlap_scheduler, mapping.pp_size)
         if kv_cache_config.defer_generation_only_release and not self._is_disagg:
             logger.warning(
                 "kv_cache_config.defer_generation_only_release has no effect "
@@ -2925,6 +2919,7 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            peer_donations_started=self._peer_donations_started,
             guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
                                             KVCacheManagerV2)
                                  and not estimating_kv_cache
@@ -4924,15 +4919,6 @@ class KvCacheCreator:
             if not self._skip_est:
                 self._start_remote_donation()
 
-        elif self._skipped_early_donation:
-            # Peer donations preceded estimation. Do not subtract them again on a non-donating rank.
-            remote = self_kv_cache_config.remote_cache_config
-            assert remote is not None
-            claim = (remote.model_copy(
-                update={"donor": None}) if remote.level is not None else None)
-            self_kv_cache_config = self_kv_cache_config.model_copy(
-                update={"remote_cache_config": claim})
-
         # Split combined KV cache budgets before creating managers.
         draft_kv_cache_config = None
         if has_separate_one_model_draft:
@@ -5067,8 +5053,8 @@ class KvCacheCreator:
             return
         from .kv_cache.remote_donor import donation_for_rank, start_donation
         donation = donation_for_rank(remote_config, self._mapping)
+        self._peer_donations_started = True
         if donation is None:
-            self._skipped_early_donation = True
             return
         kv_config = self._kv_cache_config
         strict_host_tier = (kv_config.host_cache_bind_to_gpu_numa_node
@@ -5363,6 +5349,7 @@ def _create_kv_cache_manager(
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
+        peer_donations_started: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5541,6 +5528,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "shared_draft_block_width"] = shared_draft_block_width
         manager_extra_kwargs["remote_donor"] = remote_donor
+        manager_extra_kwargs["peer_donations_started"] = peer_donations_started
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
         manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict

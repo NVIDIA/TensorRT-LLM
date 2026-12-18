@@ -240,18 +240,25 @@ def _encoder_parallel_launch_rules() -> list[dict]:
 
 
 def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and KV options for the overlap loop.
 
     ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
-    ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
+    ``TorchLlmArgs.validate_overlap_kv_options()`` (the overlap loop without pipeline
     parallelism). As there, values the YAML does not set are left to runtime validation.
     """
-    defer = {"type": "object", **_is_set_to("defer_generation_only_release", {"const": True})}
+    overlap = {
+        "type": "object",
+        "anyOf": [
+            _is_set_to("defer_generation_only_release", {"const": True}),
+            _is_set_to("proactive_evict_pct", {"exclusiveMinimum": 0}),
+            _is_set_to("cold_prefetch_num_reqs", {"exclusiveMinimum": 0}),
+        ],
+    }
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
         {
-            "if": _is_set_to("kv_cache_config", defer),
+            "if": _is_set_to("kv_cache_config", overlap),
             "then": {
                 "properties": {
                     "disable_overlap_scheduler": {"not": {"const": True}},
@@ -290,7 +297,7 @@ def _cross_field_rules(definitions: dict) -> None:
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},
         {"required": ["level"], "properties": {"level": {"type": "object"}}},
     ]
-    # KvCacheConfig.validate_remote_cache_config() and validate_defer_generation_only_release().
+    # KvCacheConfig.validate_remote_cache_config() and validate_overlap_kv_options().
     kv_v2 = {"properties": {"use_kv_cache_manager_v2": {"not": {"const": False}}}}
     definitions["KvCacheConfig"].setdefault("allOf", []).extend(
         [
