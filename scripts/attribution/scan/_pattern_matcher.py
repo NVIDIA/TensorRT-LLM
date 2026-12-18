@@ -53,6 +53,20 @@ VENDOR_MARKERS = [
 _VENDOR_MARKER_NAMES: frozenset[str] = frozenset(m.rstrip("/") for m in VENDOR_MARKERS)
 _FETCHCONTENT_DEPS_RE = re.compile(r"(?:^|/)_deps/([^/]+)-(src|build)/(.*)$")
 _ARCHIVE_BASENAME_RE = re.compile(r"\.(?:a|so(?:\.\d+)*)$")
+# Known generated non-archive artifacts emitted into _deps/<name>-build/
+# (CMake configure_file headers and protoc outputs). Restricting build-dir
+# exemption to this explicit set prevents unregistered headers from being dropped.
+_KNOWN_GENERATED_BUILD_BASENAMES: frozenset[str] = frozenset(
+    {
+        "ares_build.h",
+        "ares_config.h",
+        "zconf.h",
+    }
+)
+_KNOWN_GENERATED_BUILD_SUFFIXES: tuple[str, ...] = (
+    ".pb.h",
+    ".pb.cc",
+)
 
 
 def parse_fetchcontent_path(path: str) -> tuple[str, str, str, int] | None:
@@ -66,6 +80,14 @@ def parse_fetchcontent_path(path: str) -> tuple[str, str, str, int] | None:
 def _is_archive_path(path: str) -> bool:
     """Return True if *path* is a static or shared library archive."""
     return bool(_ARCHIVE_BASENAME_RE.search(os.path.basename(path)))
+
+
+def _is_known_generated_build_file(path: str) -> bool:
+    """Return True if *path* matches an explicit generated build-artifact name."""
+    basename = os.path.basename(path).lower()
+    return basename in _KNOWN_GENERATED_BUILD_BASENAMES or basename.endswith(
+        _KNOWN_GENERATED_BUILD_SUFFIXES
+    )
 
 
 def _iter_marker_matches(
@@ -239,16 +261,23 @@ class PatternMatcher:
     def match(self, file_path: str) -> Optional[DependencyMapping]:
         """Match file to dependency using patterns, path aliases, or library inference."""
         basename = os.path.basename(file_path)
+        fc_build_dep = self._get_known_fetchcontent_build_dep(file_path)
+        is_archive = _is_archive_path(file_path)
 
         # Exact pattern match
         for key in [basename, file_path]:
             if key in self.patterns:
                 dep = self.patterns[key]
+                strategy = (
+                    "fetchcontent_build_archive"
+                    if fc_build_dep is not None and is_archive
+                    else "pattern_match"
+                )
                 return DependencyMapping(
                     file_path=file_path,
                     dependency=dep,
                     version=self._get_version(dep, file_path),
-                    strategy="pattern_match",
+                    strategy=strategy,
                 )
 
         # Path alias match (rightmost match end wins; break ties by pattern length),
@@ -257,11 +286,14 @@ class PatternMatcher:
         best_match: Optional[DependencyMapping] = None
         best_pos, best_len = -1, 0
 
-        fc_build_dep = self._get_known_fetchcontent_build_dep(file_path)
-        is_archive = _is_archive_path(file_path)
-        if fc_build_dep is not None and not is_archive:
-            # Generated files (such as CMake config headers) under _deps/<name>-build/
-            # are build artifacts, not upstream sources.
+        if (
+            fc_build_dep is not None
+            and not is_archive
+            and not self.has_unknown_vendor(file_path)
+            and _is_known_generated_build_file(file_path)
+        ):
+            # Known generated artifacts (such as CMake config headers or protoc
+            # outputs) under _deps/<name>-build/ are build outputs, not upstream sources.
             return DependencyMapping(
                 file_path=file_path,
                 dependency="tensorrt-llm",
@@ -484,8 +516,6 @@ class PatternMatcher:
     def has_unknown_vendor(self, file_path: str) -> bool:
         """Check if file is in an unknown vendor or FetchContent directory."""
         path_lower = file_path.lower()
-        if not _is_archive_path(path_lower) and self._get_known_fetchcontent_build_dep(path_lower):
-            return False
         for start, _, component in _iter_marker_matches(
             path_lower, (*VENDOR_MARKERS, "_deps/"), require_subdir=True
         ):

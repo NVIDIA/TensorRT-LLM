@@ -63,13 +63,13 @@ def test_parse_fetchcontent_path(path: str, expected: tuple[str, str, str, int] 
         (
             "_deps/grpc-src/src/core/ext/transport/chttp2/transport/frame.h",
             "grpc",
-            "v1.80.0",
+            "v1.84.5",
             "path_alias",
         ),
         (
             "_deps/grpc-src/src/cpp/ext/filters/census/context.h",
             "grpc",
-            "v1.80.0",
+            "v1.84.5",
             "path_alias",
         ),
         ("_deps/c-ares-src/include/ares.h", "c-ares", "v1.34.9", "path_alias"),
@@ -77,11 +77,11 @@ def test_parse_fetchcontent_path(path: str, expected: tuple[str, str, str, int] 
         (
             "_deps/grpc-src/third_party/address_sorting/include/address_sorting/address_sorting.h",
             "address-sorting",
-            "v1.80.0",
+            "v1.84.5",
             "path_alias",
         ),
-        ("_deps/grpc-src/third_party/upb/upb/base/status.h", "upb", "v1.80.0", "path_alias"),
-        ("_deps/grpc-src/third_party/xxhash/xxhash.h", "xxhash", "v1.80.0", "path_alias"),
+        ("_deps/grpc-src/third_party/upb/upb/base/status.h", "upb", "v1.84.5", "path_alias"),
+        ("_deps/grpc-src/third_party/xxhash/xxhash.h", "xxhash", "v1.84.5", "path_alias"),
         ("_deps/protobuf-build/foo.pb.h", "tensorrt-llm", "any", "path_alias"),
         (
             "_deps/grpc-build/third_party/cares/cares/ares_build.h",
@@ -93,7 +93,25 @@ def test_parse_fetchcontent_path(path: str, expected: tuple[str, str, str, int] 
         (
             "_deps/grpc-build/libgrpc++_unsecure.a",
             "grpc",
-            "v1.80.0",
+            "v1.84.5",
+            "fetchcontent_build_archive",
+        ),
+        (
+            "_deps/grpc-build/libaddress_sorting.a",
+            "address-sorting",
+            "v1.84.5",
+            "fetchcontent_build_archive",
+        ),
+        (
+            "_deps/grpc-build/libupb_base_lib.a",
+            "upb",
+            "v1.84.5",
+            "fetchcontent_build_archive",
+        ),
+        (
+            "_deps/grpc-build/libutf8_range_lib.a",
+            "utf8-range",
+            "v1.84.5",
             "fetchcontent_build_archive",
         ),
         (
@@ -145,7 +163,7 @@ def test_per_parent_version_cache_for_shared_vendored_dep() -> None:
 
     first = fresh.match(grpc_utf8)
     second = fresh.match(pb_utf8)
-    assert first is not None and (first.dependency, first.version) == ("utf8-range", "v1.80.0")
+    assert first is not None and (first.dependency, first.version) == ("utf8-range", "v1.84.5")
     assert second is not None and (second.dependency, second.version) == ("utf8-range", "v33.6")
 
     reverse = PatternMatcher(METADATA_DIR)
@@ -157,7 +175,7 @@ def test_per_parent_version_cache_for_shared_vendored_dep() -> None:
     )
     assert rev_second is not None and (rev_second.dependency, rev_second.version) == (
         "utf8-range",
-        "v1.80.0",
+        "v1.84.5",
     )
 
 
@@ -192,6 +210,27 @@ def test_unknown_vendor_archive_under_fetchcontent_build_dir_stays_unmapped(
     assert mapper.map_file(unknown_archive) is None
 
 
+def test_unknown_vendor_header_under_fetchcontent_build_dir_retained(
+    matcher: PatternMatcher,
+) -> None:
+    paths = [
+        f"/work/{REPO_ROOT.name}/cpp/build/_deps/protobuf-build/third_party/mystery/mystery.h",
+        f"/work/{REPO_ROOT.name}/cpp/build/_deps/cutlass-build/third_party/mystery/mystery.h",
+        f"/work/{REPO_ROOT.name}/cpp/build/_deps/grpc-build/third_party/mystery/mystery.h",
+        f"/work/{REPO_ROOT.name}/cpp/build/_deps/protobuf-build/third_party/mystery/zconf.h",
+    ]
+    mapper = DependencyMapper(METADATA_DIR, use_system_resolver=False)
+    for path in paths:
+        assert matcher.has_unknown_vendor(path) is True
+        matched = matcher.match(path)
+        assert matched is None or matched.dependency != "tensorrt-llm"
+        assert mapper.map_file(path) is None
+
+    kept, versions = filter_ignored_deps(paths, METADATA_DIR, use_system_resolver=False)
+    assert kept == paths
+    assert versions == {}
+
+
 def test_filter_ignored_deps_preserves_unevidenced_build_archives() -> None:
     grpc_archive = f"/work/{REPO_ROOT.name}/cpp/build/_deps/grpc-build/libgrpc++_unsecure.a"
     cares_archive = (
@@ -206,7 +245,7 @@ def test_filter_ignored_deps_preserves_unevidenced_build_archives() -> None:
     )
     assert grpc_archive in kept
     assert cares_archive in kept
-    assert versions == {"c-ares": ["v1.34.9"], "grpc": ["v1.80.0"]}
+    assert versions == {"c-ares": ["v1.34.9"], "grpc": ["v1.84.5"]}
 
     # Once source headers establish (dep, version), the compiled archive is skipped.
     kept_with_src, versions_with_src = filter_ignored_deps(
@@ -218,7 +257,57 @@ def test_filter_ignored_deps_preserves_unevidenced_build_archives() -> None:
     assert cares_archive not in kept_with_src
     assert grpc_header in kept_with_src
     assert cares_header in kept_with_src
-    assert versions_with_src == {"c-ares": ["v1.34.9"], "grpc": ["v1.80.0"]}
+    assert versions_with_src == {"c-ares": ["v1.34.9"], "grpc": ["v1.84.5"]}
+
+
+def test_filter_ignored_deps_retains_grpc_bundled_archives_on_partial_inputs() -> None:
+    base = f"/work/{REPO_ROOT.name}/cpp/build/_deps"
+    grpc_header = f"{base}/grpc-src/include/grpcpp/grpcpp.h"
+    addr_archive = f"{base}/grpc-build/libaddress_sorting.a"
+    upb_archive = f"{base}/grpc-build/libupb_base_lib.a"
+    utf8_archive = f"{base}/grpc-build/libutf8_range_lib.a"
+    pb_utf8_header = f"{base}/protobuf-src/third_party/utf8_range/utf8_range.h"
+
+    # A gRPC header alone must not drop bundled archives from distinct components.
+    kept, versions = filter_ignored_deps(
+        [grpc_header, addr_archive, upb_archive, utf8_archive],
+        METADATA_DIR,
+        use_system_resolver=False,
+    )
+    assert grpc_header in kept
+    assert addr_archive in kept
+    assert upb_archive in kept
+    assert utf8_archive in kept
+    assert versions == {
+        "address-sorting": ["v1.84.5"],
+        "grpc": ["v1.84.5"],
+        "upb": ["v1.84.5"],
+        "utf8-range": ["v1.84.5"],
+    }
+
+    # A protobuf utf8-range header (v33.6) must not drop gRPC's utf8-range archive (v1.84.5).
+    kept_pb, _ = filter_ignored_deps(
+        [grpc_header, pb_utf8_header, utf8_archive],
+        METADATA_DIR,
+        use_system_resolver=False,
+    )
+    assert utf8_archive in kept_pb
+
+    # Each bundled archive is dropped only when a non-archive input evidences that exact (dep, ver).
+    addr_hdr = (
+        f"{base}/grpc-src/third_party/address_sorting/include/address_sorting/address_sorting.h"
+    )
+    upb_hdr = f"{base}/grpc-src/third_party/upb/upb/base/status.h"
+    utf8_hdr = f"{base}/grpc-src/third_party/utf8_range/utf8_range.h"
+    kept_full, _ = filter_ignored_deps(
+        [grpc_header, addr_archive, upb_archive, utf8_archive, addr_hdr, upb_hdr, utf8_hdr],
+        METADATA_DIR,
+        use_system_resolver=False,
+    )
+    assert addr_archive not in kept_full
+    assert upb_archive not in kept_full
+    assert utf8_archive not in kept_full
+    assert {grpc_header, addr_hdr, upb_hdr, utf8_hdr}.issubset(kept_full)
 
 
 def test_get_source_root_for_fetchcontent_and_vendored_dirs(

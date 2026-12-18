@@ -2,9 +2,9 @@ abseil-cpp/20250512.1:
   copyright: 2fa8b2cb4b88e8701ca680bbb6032b5f
   license: c1618f402ef38d2a2803014edb0667a5
   source: https://github.com/abseil/abseil-cpp/tree/20250512.1
-address-sorting/v1.80.0:
+address-sorting/v1.84.5:
   license: a8cf95f2e752bd51127345058faa2c55
-  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/address_sorting
+  source: https://github.com/grpc/grpc/tree/v1.84.5/third_party/address_sorting
 c-ares/v1.34.9:
   attribution: 789f6e34dda1b65d9cad7d2afbbd37ba
   license: 5c808fdd59a9bb9d47de779cf72f96c9
@@ -44,10 +44,10 @@ flashmla/15f13e5030374295491c5ce31b02d7e63a7772c6:
   source: https://github.com/deepseek-ai/FlashMLA/tree/15f13e5030374295491c5ce31b02d7e63a7772c6
 fmt/11.2.0-57-g553ec11e:
   license: a0b1787992db284ce6c0cb61aa9e108f
-grpc/v1.80.0:
+grpc/v1.84.5:
   copyright: 336d650cded3b08543c2b2803b99b94b
   license: 50ee921dd804844c560c34b04c305921
-  source: https://github.com/grpc/grpc/tree/v1.80.0
+  source: https://github.com/grpc/grpc/tree/v1.84.5
 hedley/v3.12.0:
   copyright: 94349394ce5f07a6fc28143558983279
   license: e23c9c69cba7543a7479a24dc961a84e
@@ -108,22 +108,22 @@ ucx/1.20:
 ucxx/16eaa57c8d98c8ef54d666a2d2b11e76cfa565f5:
   license: 759cb066f14805ef4068f633d9071e1d
   source: https://github.com/rapidsai/ucxx/tree/16eaa57c8d98c8ef54d666a2d2b11e76cfa565f5
-upb/v1.80.0:
+upb/v1.84.5:
   copyright: 4a7170fc0094cd14acd23e0568ca33f3
   license: 0dde96ac5f3220cf14b97d82b6ca5089
-  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/upb
-utf8-range/v1.80.0:
+  source: https://github.com/grpc/grpc/tree/v1.84.5/third_party/upb
+utf8-range/v1.84.5:
   license: ede0a330a5d972c5e2c59a93d16f738a
-  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/utf8_range
+  source: https://github.com/grpc/grpc/tree/v1.84.5/third_party/utf8_range
 utf8-range/v33.6:
   license: ede0a330a5d972c5e2c59a93d16f738a
   source: https://github.com/protocolbuffers/protobuf/tree/v33.6/third_party/utf8_range
 xgrammar/v0.2.8:
   copyright: 989a9441d689f61fba9f797cc253e51b
   license: 8e1c96809a7467593130ecc62ae12be9
-xxhash/v1.80.0:
+xxhash/v1.84.5:
   license: 446524826032da42d0710d199d1e500f
-  source: https://github.com/grpc/grpc/tree/v1.80.0/third_party/xxhash
+  source: https://github.com/grpc/grpc/tree/v1.84.5/third_party/xxhash
 zeromq/4.3.4-3.el8:
   copyright: d6f49f46e6ba518129cd14268946dfc1
   license: a89669f666e2b445210665d4523c04d6
