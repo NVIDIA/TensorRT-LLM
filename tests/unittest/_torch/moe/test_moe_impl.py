@@ -47,6 +47,7 @@ from _torch.moe.moe_test_utils import (
     iter_base_test_configs,
     mxfp8_fused_fc12_skip_reason,
     replay_tactics_and_check,
+    should_skip_cutedsl,
     should_skip_to_accelerate_ci,
     skip_if_insufficient_gpu_memory,
     supports_autotuner_capture,
@@ -65,6 +66,7 @@ from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
+    Llama4RenormalizeMoeRoutingMethod,
     RenormalizeMoeRoutingMethod,
     RenormalizeNaiveMoeRoutingMethod,
 )
@@ -2340,6 +2342,19 @@ def _ensure_single_proc_dist_for_megamoe(backend_type: MoeTestFamily, rank: int)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("top_k,expected_skip", [(1, False), (2, True)])
+def test_cutedsl_nvfp4_llama4_skip(top_k: int, expected_skip: bool) -> None:
+    model = MoeModelConfig(8, top_k, 512, 512)
+    reason = should_skip_cutedsl(
+        MoeTestFamily.CUTEDSL,
+        QuantAlgo.NVFP4,
+        model,
+        routing_method_cls=Llama4RenormalizeMoeRoutingMethod,
+    )
+    assert (reason is not None) == expected_skip
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides,expected_skip",
     [
@@ -4487,43 +4502,55 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
 
 
+@pytest.mark.cpu_only
 def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatch):
     """A launcher env describing another world must not seed this MPI world.
 
     A disaggregated launcher can export its outer RANK/WORLD_SIZE into each
-    server, whose model runs in its own MPI world. The bootstrap must then
-    rendezvous over MPI and overwrite the stale variables.
+    server, whose model runs in its own split MPI communicator. The bootstrap
+    must rendezvous over that model communicator with a fresh TCPStore without
+    mutating the process environment and bind NCCL to the executor's selected GPU.
     """
+    import tensorrt_llm._utils as utils
+
     mpi_comm = MagicMock()
-    mpi_comm.Get_rank.return_value = 2
+    mpi_comm.Get_rank.return_value = 1
     mpi_comm.Get_size.return_value = 4
-    mpi_comm.bcast.return_value = ("model-host", 29501)
-    local_mpi_comm = MagicMock()
-    local_mpi_comm.Get_rank.return_value = 2
-    mpi_comm.Split_type.return_value = local_mpi_comm
-    mpi = SimpleNamespace(COMM_WORLD=mpi_comm, COMM_TYPE_SHARED=1)
+    mpi_comm.bcast.return_value = ("model-host", 29501, False, None, None)
+    store = MagicMock()
+    tcp_store = MagicMock(return_value=store)
     init_process_group = MagicMock()
 
-    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    monkeypatch.setattr(utils, "mpi_comm", lambda: mpi_comm)
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
-    monkeypatch.setattr(torch.cuda, "is_available", (lambda: False))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 5)
     monkeypatch.setenv("MASTER_ADDR", "outer-host")
     monkeypatch.setenv("MASTER_PORT", "29400")
-    monkeypatch.setenv("RANK", "1")
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "5")
+    monkeypatch.setenv("WORLD_SIZE", "8")
 
     MegaMoEDeepGemm._maybe_init_dist_from_mpi()
 
     mpi_comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "model-host"
-    assert os.environ["MASTER_PORT"] == "29501"
-    assert os.environ["RANK"] == "2"
-    assert os.environ["WORLD_SIZE"] == "4"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("model-host", 29501, 4)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == ANY
+    assert os.environ["MASTER_ADDR"] == "outer-host"
+    assert os.environ["MASTER_PORT"] == "29400"
+    assert os.environ["RANK"] == "5"
+    assert os.environ["WORLD_SIZE"] == "8"
     init_process_group.assert_called_once_with(
         backend="nccl",
-        rank=2,
+        store=store,
+        rank=1,
         world_size=4,
-        device_id=None,
+        device_id=torch.device("cuda", 5),
     )
 
 
@@ -6029,6 +6056,7 @@ def test_megamoe_refused_decode_default_runs_its_phase_interleave_twin(
     warnings.clear()
     properties = megamoe_op.query_megamoe_kernel_properties(**query)
     assert (properties.shared_workspace_bytes, properties.supports_direct_inputs) == (4096, False)
+    assert properties.resolved_tactic == twin
     assert built == [("genphase", tuple(default[3])), ("generic", ("phase_interleave", None))]
     assert len(warnings) == 1 and "cluster refused here" in warnings[0][0]
     # A quantized combine defaults to a grouped tactic, which never tries the decode-only kernel.
@@ -6089,6 +6117,35 @@ def test_megamoe_blackwell_refuses_the_persistent_reduce_with_the_in_kernel_redu
     else:
         megamoe_op.query_megamoe_kernel_properties(**query)
         assert built and all(kernel.topk_reduce_persistent for kernel in built)
+
+
+@pytest.mark.cpu_only
+def test_megamoe_large_prefill_avoids_local_fc2_staging(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(op, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 184 // size)
+    query = dict(
+        world_size=4,
+        num_topk=6,
+        num_experts_per_rank=128,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=16384,
+        gate_up_clamp=10.0,
+    )
+    runner = op.Sm100MegaMoENvfp4Runner(local_rank=0, output_dtype=torch.bfloat16, **query)
+    selected = runner._default_tactic(16384)
+    properties = op.query_megamoe_kernel_properties(**query)
+    assert properties.routes_adaptive and properties.resolved_tactic == selected
+    assert selected in runner.get_valid_tactics([torch.empty(16384, device="meta")], None)
+    kernel = runner._build_kernel_once(selected)
+    grouped = runner._build_kernel_once(op.default_megamoe_tactic(16384))
+    assert kernel.get_tmp_buffer_bytes() < grouped.get_tmp_buffer_bytes()
+    assert properties.shared_workspace_bytes == grouped.get_workspace_sizes()[1]
 
 
 @pytest.mark.gpu
@@ -10240,6 +10297,34 @@ def test_configurable_moe_exposes_the_backend_lora_state():
 
 
 @pytest.mark.cpu_only
+def test_partial_fused_gate_up_preserves_missing_down_bias():
+    module = SimpleNamespace(
+        bias=True, tp_size=1, tp_rank=0, _add_raw_shared_weights_for_unmap=Mock()
+    )
+    weights = {
+        "gate_up_proj": torch.arange(8, dtype=torch.float32).reshape(1, 2, 4),
+        "gate_up_proj.bias": torch.tensor([[1.0, 2.0, 3.0, 4.0]]),
+    }
+    gate_up_bias = torch.zeros(1, 4)
+    down_bias = torch.tensor([[5.0, 6.0]])
+    original_down_bias = down_bias.clone()
+    UnquantizedFusedMoEMethod().load_expert_weights_to_dst(
+        module,
+        weights,
+        MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
+        load_expert_ids=[0],
+        dst_w3_w1_weights_tensor=torch.empty(1, 4, 2),
+        dst_w2_weights_tensor=torch.empty(1, 2, 2),
+        dst_w3_w1_bias_tensor=gate_up_bias,
+        dst_w2_bias_tensor=down_bias,
+        allow_partial_loading=True,
+    )
+    # The destination packs w3 before w1.
+    torch.testing.assert_close(gate_up_bias, torch.tensor([[3.0, 4.0, 1.0, 2.0]]))
+    torch.testing.assert_close(down_bias, original_down_bias)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("meta_init", [False, True])
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("gptoss", [False, True])
@@ -11160,3 +11245,137 @@ def test_megamoe_symm_provider_separates_distinct_expert_counts(monkeypatch) -> 
     assert p_96 is p_96_again
     assert p_96 is not p_97
     assert len(created) == 2
+
+    # Reusing the same group_name with a new ProcessGroup instance must evict and release the
+    # stale provider and prune its fence/captured-pointer entries.
+    released_stale = []
+    stale_sw = torch.empty(16, dtype=torch.uint8)
+    stale_ptr = int(stale_sw.data_ptr())
+    p_96._regions = {True: SimpleNamespace(shared_workspace=stale_sw)}
+    p_96.release = lambda: released_stale.append("p_96") or 0
+    monkeypatch.setattr(
+        megamoe, "_MEGAMOE_FENCED_KEYS", {(1, stale_ptr, 4, "std"), (1, 999, 4, "std")}
+    )
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CAPTURED_SHARED_PTRS", {stale_ptr, 999})
+    pg_new = SimpleNamespace(group_name="ep_test")
+    p_96_rebuilt = megamoe.get_megamoe_symm_provider(
+        **{**base, "process_group": pg_new}, num_experts_per_rank=96
+    )
+    assert released_stale == ["p_96"]
+    assert p_96_rebuilt is not p_96
+    assert len(created) == 3
+    assert megamoe._MEGAMOE_FENCED_KEYS == {(1, 999, 4, "std")}
+    assert megamoe._MEGAMOE_CAPTURED_SHARED_PTRS == {999}
+
+
+@pytest.mark.cpu_only
+def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Executor teardown must release CuteDSL MegaMoE symmetric providers, local workspaces,
+    shared-expert activation buffers, and reset graph-capture / fence state for worker reuse."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import shared_expert
+
+    if not megamoe.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE CuteDSL op unavailable")
+
+    released_calls = []
+
+    class _FakeProvider:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self._buf = torch.empty(16, dtype=torch.uint8)
+
+        def release(self) -> int:
+            released_calls.append(self.tag)
+            nbytes = int(self._buf.nbytes) if self._buf is not None else 0
+            self._buf = None
+            return nbytes
+
+    good_provider = _FakeProvider("good")
+    scratch_provider = _FakeProvider("scratch")
+    runner = SimpleNamespace(
+        _profiling_scratch=object(),
+        _profiling_scratch_factory=object(),
+        _helper_ready_flags=object(),
+        _helper_ready_generation_tensor=object(),
+        _shared_live_row_word=object(),
+        _adaptive_route=object(),
+    )
+
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_PROFILING_SCRATCH", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE", object())
+    monkeypatch.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {"good": good_provider})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {"scratch": scratch_provider})
+    monkeypatch.setattr(
+        megamoe,
+        "_MEGAMOE_LOCAL_WORKSPACE_CACHE",
+        {"ws": torch.empty(32, dtype=torch.uint8)},
+    )
+    monkeypatch.setattr(megamoe, "_MEGAMOE_TUNING_WORKSPACE_KEYS", {"ws"})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CUTE_PTR_CACHE", {"p": object()})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CU_STREAMS", {1: object()})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_RUNNER_CACHE", {"r": runner})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_FENCED_KEYS", {(1, 2, 4, "std")})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_FENCED_KEY_WS_REFS", {(1, 2, 4, "std"): (None, None)})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CAPTURED_SHARED_PTRS", {2})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_LAUNCH_EPOCH", {1: 7})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_GRAPH_CAPTURE_SEEN", True)
+
+    megamoe.release_megamoe_caches()
+    assert megamoe._ACTIVE_MEGAMOE_PROFILING_SCRATCH is None
+    assert megamoe._ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY is None
+    assert megamoe._ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE is None
+    assert megamoe._ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE is None
+    assert megamoe._MEGAMOE_SYMM_PROVIDER_CACHE == {}
+    assert megamoe._MEGAMOE_PROFILING_SCRATCH_CACHE == {}
+    assert megamoe._MEGAMOE_LOCAL_WORKSPACE_CACHE == {}
+    assert megamoe._MEGAMOE_TUNING_WORKSPACE_KEYS == set()
+    assert megamoe._MEGAMOE_CUTE_PTR_CACHE == {}
+    assert megamoe._MEGAMOE_CU_STREAMS == {}
+    assert megamoe._MEGAMOE_FENCED_KEYS == set()
+    assert megamoe._MEGAMOE_FENCED_KEY_WS_REFS == {}
+    assert megamoe._MEGAMOE_CAPTURED_SHARED_PTRS == set()
+    assert megamoe._MEGAMOE_LAUNCH_EPOCH == {}
+    assert megamoe._MEGAMOE_GRAPH_CAPTURE_SEEN is False
+    assert runner._profiling_scratch is None
+    assert runner._profiling_scratch_factory is None
+    assert runner._helper_ready_flags is None
+    assert runner._helper_ready_generation_tensor is None
+    assert runner._shared_live_row_word is None
+    assert runner._adaptive_route is None
+    assert released_calls == ["good", "scratch"]
+
+    # Real MegaMoeSymmMemProvider.release() must drop buffer/handle/views/group and be idempotent.
+    raw_provider = object.__new__(megamoe.MegaMoeSymmMemProvider)
+    raw_provider._buf = torch.empty(24, dtype=torch.uint8)
+    raw_provider._handle = object()
+    raw_provider._regions = {True: SimpleNamespace(shared_workspace=raw_provider._buf)}
+    raw_provider.cute_views = {"k": object()}
+    raw_provider.process_group = SimpleNamespace(group_name="ep")
+    assert raw_provider.release() == 24
+    assert raw_provider._buf is None
+    assert raw_provider._handle is None
+    assert raw_provider._regions == {}
+    assert raw_provider.cute_views == {}
+    assert raw_provider.process_group is None
+    assert raw_provider.release() == 0
+
+    # Shared-expert activation buffers clear cleanly on teardown.
+    monkeypatch.setattr(
+        shared_expert,
+        "_ACTIVATION_BUFFERS",
+        {
+            ("cpu", 8, 64): (
+                torch.empty((8, 64), dtype=torch.uint8),
+                torch.empty(16, dtype=torch.uint8),
+            )
+        },
+    )
+    shared_expert.release_shared_activation_buffers()
+    assert shared_expert._ACTIVATION_BUFFERS == {}

@@ -205,6 +205,7 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     transceiver._dist = engine.dist
     transceiver.kv_transfer_timeout_ms = 1000
     worker = object.__new__(TransferWorker)
+    worker._receiver = Mock(spec=Receiver)
     worker._retirement_watchdog = RetirementWatchdog(Mock(), clock=lambda: 0.0)
     worker._config = SimpleNamespace(rx_timeout_s=1.0)
     transceiver._transfer_worker = worker
@@ -902,6 +903,30 @@ def test_deferred_lora_generation_resumes_from_harvested_host_token(executor: Py
     assert host.lists.position_ids == [8, 9]
     assert host.lists.num_cached_tokens_per_seq == [8, 9]
     assert deferred.py_seq_slot == 1
+
+
+def test_a_request_the_scheduler_rejects_fails_alone_beside_a_healthy_one(
+    executor: PyExecutor,
+) -> None:
+    """A rejected admission is a request error, not a loop failure: the healthy request is still scheduled."""
+    rejected = _request(1)
+    healthy = _request(2)
+    _prepare_generation_harvest(executor, [rejected, healthy])
+    executor.inflight_req_ids = set()
+    executor.enable_batch_waiting = False
+    executor._get_ctx_mla_kv_len_cap = lambda: None
+    executor.scheduler = Mock()
+    executor.scheduler.schedule_request.return_value = SchedulerOutput([], [], [healthy], [], [], 1)
+    message = "Request 1 requires 9 completion blocks, but only 4 fit"
+    executor.scheduler.take_lost_kv_requests.return_value = [(rejected, message)]
+    executor._handle_errors = Mock()
+
+    current_batch, _, _ = executor._schedule()
+
+    assert current_batch.generation_requests == [healthy]
+    executor._handle_errors.assert_called_once_with(
+        message, requests=[rejected], charge_budget=False
+    )
 
 
 @pytest.mark.parametrize("local_batch_ready", [False, True], ids=["empty", "adp-deferred"])

@@ -186,6 +186,20 @@ the first consumer** and can maintain the guarantee for every affected caller.
 For example, the model can opt into a decode optimization at load, but the
 runner cannot check the post-dispatch row count until the step runs.
 
+The built-in [DeepSeek-V4.1](../../models/modeling_deepseekv41.py) model enables
+`sm103_fast_shared_fc1` and `sm103_fast_shared_fc2` through `MoEDecodeOptions`.
+For up to eight rows, [the shared expert](../kernels/blackwell/sm103_shared_expert.py)
+checks the device, tensor layout and shard dimensions.
+On SM103, `SharedFc2FastCtasRunner` tunes the FP8 down projection and the
+FC1 release order. Larger batches stay on CuTe and skip the pair lookup.
+Each eligible rank profiles independently.
+Distributed callers must set `RuntimeHooks.merge_tuned_tactics_across_ranks`
+so the executor merges tactics before graph capture.
+At TP4/EP4 with attention TP, DSpark with five draft tokens and NVFP4 routed
+experts keeps the original FP8 FC2. The GB300 decode graph ran slower with
+pair tuning in this configuration. The separate
+`modeling_v2` targets use their own shared experts.
+
 ### Backend Selection
 
 #### Pin or auto: what a selection promises
@@ -209,6 +223,8 @@ Whether `AUTO` or the user chose the family, V1 tries its members in
 whole registry. `CUTLASS` has no further fallback; `VANILLA` has neither a
 fallback nor a tactic. A substitution logs a warning with the reason in
 `MoEResolutionReport.degraded_from`. `allow_degradation=False` makes it an error.
+
+The V1 MoE group (MoE TP × EP × cluster size) must fit within the model's TP group. The resolver rejects wider groups for every candidate, including fallbacks. Ulysses splits the TP communicators by CP rank, so the communication factory and direct strategy constructors reject Ulysses before allocating workspaces. Helix layers use `Mapping.repurpose_helix_cp_to_tp()` to fold CP into TP before selection.
 
 [`MoESelection`](../../model_config.py) carries one choice. Pass only the
 tactic or the resolved family to [`moe_impl_request`](moe_resolution.py),
@@ -297,9 +313,9 @@ Use `is_valid` to reject inputs that would silently produce wrong results.
   checkpoint `input_scale` of 0.25 gives a quantization multiplier of 4,
   but `fc1_alpha` uses `0.25 * weight_scale_2`.
 
-**Collective workspace.** Allocate symmetric memory in consistent EP order
-during setup, once the device and dimensions are known. The hook depends
-on the backend:
+**Collective workspace.** Allocate the symmetric workspace required for
+inference during setup, once the device and dimensions are known. Use the
+same allocation order on all EP ranks. The hook depends on the backend:
 
 - [MegaMoE CuTeDSL](mega_moe/mega_moe_cute_dsl.py) creates its symmetric memory
   provider in `create_weights()` for multi-rank EP. A single rank needs no rendezvous.
@@ -309,9 +325,16 @@ on the backend:
   Size the buffer by the global slot count, which can exceed the expert
   count under EPLB.
 
-Do not defer a collective allocation to `run_moe`: the first forward may
-skip a layer on some ranks or run under CUDA graph capture. Sharing a
+Do not defer inference workspace allocation to `run_moe`. The first forward
+may skip a layer on some ranks or run under CUDA graph capture. Sharing a
 workspace also requires a compatible group, layout and non-overlapping use.
+
+For multi-rank autotuning, MegaMoE CuTeDSL allocates a separate symmetric
+scratch buffer on demand in the [profiling pre-hook](../custom_ops/cute_dsl_megamoe_custom_op.py).
+With `DistributedTuningStrategy.MERGE`, all EP ranks enter the hook in
+lockstep only when a tuning cache miss requires profiling.
+Decoder warmup profiles MegaMoE eagerly and releases the scratch before
+capturing inference graphs.
 
 ### Forward must preserve row identity and storage lifetime
 
@@ -541,6 +564,31 @@ for configuration.
 | V2 op | [TRTLLM-Gen NVFP4 op](../../modeling_v2/catalog/moe/trtllm_gen_nvfp4_moe.py) and [model caller](../../modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/modeling.py) | Explicit operands, physical validation, independent numerical reference and actual model use |
 | Kernel | [Python kernels](../kernels/), [custom ops](../custom_ops/), [C++ bindings](../../../../cpp/tensorrt_llm/thop/moe/) and [kernels](../../../../cpp/tensorrt_llm/kernels/moe/) | Follow the registration to the launch and the operand reads |
 
+### Native build targets
+
+Backend directories define their CMake targets. Role directories use explicit kernel components.
+`kernels_src` selects their archive members for aggregate consumers.
+`th_common_moe` compiles the Torch registrations; `th_common` contains their object files.
+
+Native source paths in this table are relative to `cpp/tensorrt_llm/`.
+
+| Native source path | Build target |
+|---|---|
+| `kernels/moe/cutlass/` | `moe_gemm_src` and architecture-specific OBJECT libraries |
+| `kernels/moe/trtllmGen/` | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
+| `kernels/moe/cuteDsl/` | `cute_dsl_src` |
+| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; other architectures use placeholders |
+| `kernels/moe/communication/` | `tllm_kernel_moe_prepare`, `tllm_kernel_moe_communication` |
+| `kernels/moe/loadBalance/` | `tllm_kernel_moe_load_balance`, `moe_dynamic_eplb_src` |
+| `kernels/moe/routing/` | `tllm_kernel_moe_custom_routing` |
+| `kernels/moe/utils/` | `tllm_kernel_moe_prepare` |
+| `thop/moe/` | `th_common_moe` |
+| `runtime/moeLoadBalancer/` | `runtime_src` |
+
+`kernels/cutlass_kernels/CMakeLists.txt` defines the CUTLASS MoE targets.
+Shared headers and mixed kernel directories remain outside `moe/` because other components also use them.
+Read the [custom kernel guide](../../../../docs/source/torch/adding_custom_kernels.md#31-kernel-source) and [C++ test README](../../../../cpp/tests/README.md#kernel-components-and-torch-operator-families) for source ownership and archive rules.
+
 ### Identity, inheritance, and naming rules
 
 - One concrete class per `provider.technique.kernel_name.quant` identity.
@@ -564,6 +612,8 @@ live in `mega_moe/` regardless of the language used to write their kernels.
 
 ### Tests
 
+**Test design**
+
 Use the smallest test that observes the behavior. A physical layout check
 can reject non-contiguous storage but cannot prove the bytes are in the
 right order. Use an independent reference and a same-shape negative control,
@@ -572,17 +622,40 @@ not prove the loader passed it the right projections or handled optional
 bias. Test that through the production caller. Check that the intended
 implementation ran, not a fallback.
 
-In [V1 MoE tests](../../../../tests/unittest/_torch/moe/):
+**Test organization**
 
-- Use `test_moe_impl_identity.py` for selection, declarations and rejection,
-  `test_moe_impl.py` for shared loading and execution contracts, `impls/` for
-  one implementation and `test_moe_module.py` for integration. Keep shared
-  matrices and skips aligned with eligibility. Do not extend `test_fused_moe.py`.
-- Put independent feature tests and their helpers in `features/`, including
-  `test_moe_load_balancer.py`, per-layer dynamic EPLB, HALO and warmup placement.
-  Host-copy and refit examples at the MoE test root are
-  `test_bf16_trtllm_gen_eplb_host_copy.py`, `test_mxfp8_moe_partial_refit.py`
-  and `test_trtllm_gen_bf16_moe_inplace_refit.py`.
+For ModelingV2, see [ModelingV2 MoE test rules](#modelingv2-moe-test-rules).
+For [Modeling V1 MoE tests](../../../../tests/unittest/_torch/moe/), identify the
+behavior from the call path and assertions. Use the first option that fits.
+
+1. **Extend an existing test.** If only the inputs differ, add a parameter combination.
+2. **Reuse an existing file.** If the logic or assertions differ, add a test
+   function to the file that covers the same component or feature. Do not
+   extend legacy test files such as `test_fused_moe.py`.
+3. **Create a new file.** Reuse existing test files, including those added
+   in the same PR, whenever possible. Keep related scenarios together.
+   Split files only when they cover distinct responsibilities. Use the table
+   below to choose the path. If no row applies, use the MoE test root.
+   Explain this choice in the PR.
+
+Choose the test directory by the behavior under test, regardless of GPU count.
+
+| Behavior under test | File |
+|---------------------|------|
+| Selection, identity, rejection and leaf declaration tables | `test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
+| Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
+| Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
+| Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
+| `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
+| Communication and routing | `test_moe_comm.py`, `test_moe_routing.py`. Standalone multi-GPU communication tests currently live in `multi_gpu/`. |
+| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Under `impls/<provider>_<technique>_<kernel_name>/`, create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. |
+| Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py`. Use `parallel/` for tests that can safely share GPU resources. Use `serial/` for tests that require lower concurrency. Default to `parallel/` for CPU-only files. |
+| Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>Use `features/test_moe_load_balancer.py` for `MoeLoadBalancer` tests. These cover host expert sharing and weight migration, including W4A16 block scales. |
+| Modeling V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Borrowing a model shape alone does not make a test model-specific. |
+| Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. Share across directories from a common import path. |
+
+**CI test selection**
+
 - Keep single-GPU pre-merge and post-merge filters complementary in the
   [hardware test lists](../../../../tests/integration/test_lists/test-db/).
   Select fast, representative regressions before merge and run broader
@@ -607,6 +680,7 @@ Paths below are relative to `tests/unittest/_torch/modeling_v2/`. Determine owne
 
 Update the affected matrix entries when support changes, including the
 [V2 support matrix](../../modeling_v2/CODE_RULES.md#support-matrix) where applicable.
+Keep shared test matrices and skip conditions aligned with `can_implement()`.
 Run `python3 scripts/generate_moe_impl_catalog.py` for implementation ID or
 `descriptor.doc` changes. Follow [AGENTS.md](../../../../AGENTS.md) for
 `scripts/generate_trtllm_serve_schemas.py` (including new ID tokens) and

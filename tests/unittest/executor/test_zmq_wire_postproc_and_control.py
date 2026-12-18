@@ -183,7 +183,7 @@ def test_control_round_trip(
     assert isinstance(info, control_pb2.GetInfoResponse)
     stats_after = get_global_wire_stats()
     assert stats_after["control_frames_sent"] >= 2 and stats_after["control_frames_recv"] >= 2
-    assert (info.server.version.major, info.server.version.minor) == (1, 2)
+    assert (info.server.version.major, info.server.version.minor) == (1, 3)
     assert info.server.host_build == info.capabilities.model.engine_build
     assert info.server.host_build
     assert info.capabilities.model.vocab_size == 256
@@ -1302,7 +1302,7 @@ def test_proxy_control_and_admin(
     proxy = _proxy("strict", key)
     proxy._connect_control(addr, key)
     try:
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 2
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 3
         assert proxy._engine_max_seq_len == worker.max_seq_len
         assert proxy.get_kv_cache_capacity() == worker.get_kv_cache_capacity()
         load = proxy.get_kv_cache_load()
@@ -2316,7 +2316,7 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
         proxy.shutdown()
 
 
-@pytest.mark.parametrize("peer_minor", [1, 2])
+@pytest.mark.parametrize("peer_minor", [1, 2, 3])
 def test_launcher_uses_frontend_postprocessing_when_strict(
     monkeypatch: pytest.MonkeyPatch,
     peer_minor: int,
@@ -2362,7 +2362,7 @@ def test_launcher_uses_frontend_postprocessing_when_strict(
             legacy.close.assert_called_once()
             return
         proxy = GenerationExecutorProxy({"llm_args": args}, postproc_worker_config=config)
-        assert proxy.peer_protocol_minor == 2
+        assert proxy.peer_protocol_minor == peer_minor
         assert proxy._engine_max_seq_len == 4096
         assert proxy.postproc_config is config and proxy.num_postprocess_workers == 2
         assert proxy._frontend_postproc_pool is not None
@@ -2405,7 +2405,7 @@ def test_attached_frontend_installs_pool_and_control(
     try:
         assert proxy._frontend_postproc_pool is not None
         assert proxy.num_postprocess_workers == 2
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 2
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 3
         with ThreadPoolExecutor(max_workers=2) as calls:
             capacity = calls.submit(proxy.get_kv_cache_capacity)
             state = calls.submit(proxy.get_data_transceiver_state)

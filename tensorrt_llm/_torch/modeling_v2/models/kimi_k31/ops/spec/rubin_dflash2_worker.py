@@ -34,6 +34,7 @@ import torch
 
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, _real_draft_rows
 
 from .draft_context_cache import to_draft_fp8
 
@@ -204,17 +205,19 @@ class RubinDFlash2WorkerMixin:
     def _keep_placeholder_counts(
         self, out: torch.Tensor, natural: Optional[torch.Tensor], num_contexts: int
     ) -> None:
-        """Give the rows that verify placeholder drafts back their own counts (``natural``) after the engine
-        forced every generation row; a static-shape select, so a captured graph replays it."""
+        """Preserve counts for placeholders tracked by the family cache manager."""
         if natural is None:
             return
         gen = out[num_contexts:]
         gen.copy_(torch.where(self._placeholder_rows[: gen.shape[0]], natural, gen))
 
-    def _forced_rows(self, num_gens: int) -> Optional[torch.Tensor]:
-        """Which of the ``num_gens`` generation rows forced acceptance set, or None for all of them."""
+    def _forced_rows(
+        self, num_gens: int, spec_metadata: Optional[SpecMetadata]
+    ) -> Optional[torch.Tensor]:
+        """Count only rows that pass both the engine and cache manager masks."""
         placeholders = getattr(self, "_placeholder_rows", None)
-        return None if placeholders is None else ~placeholders[:num_gens]
+        eligible = None if placeholders is None else ~placeholders[:num_gens]
+        return _real_draft_rows(spec_metadata, num_gens, eligible)
 
     def _draft_reads_target_metadata(self) -> bool:
         """Whether the draft forward reads the target's attention metadata (its device side)."""

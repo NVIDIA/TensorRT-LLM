@@ -26,6 +26,9 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     unpack_rows,
     write_packed_index_rows,
 )
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+    DISABLE_SM103_INDEXER_ENV,
+)
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 from tensorrt_llm._utils import get_sm_version
@@ -2540,6 +2543,8 @@ def test_publish_candidates_sparse_blocks_cuda_matches_torch(block_size, topk_bl
 @pytest.mark.parametrize("topk_blocks", [4, 6])
 @torch.inference_mode()
 def test_sparse_candidate_paged_decode_and_graph(monkeypatch, topk_blocks):
+    from tensorrt_llm import deep_gemm
+
     torch.manual_seed(4312)
     layout = _sparse_candidate_layout(topk_blocks, 8)
     packed_keys = pack_rows(torch.randn(512, 128, device="cuda", dtype=torch.bfloat16), "index")
@@ -2610,6 +2615,25 @@ def test_sparse_candidate_paged_decode_and_graph(monkeypatch, topk_blocks):
     assert schedule is not None and schedule.is_cuda
     # The schedule is shared by every consumer layer of a forward
     assert metadata.prepare_sparse_indexer(1, consumer.sparse_block)[4] is schedule
+    blocks = metadata.csa2_candidate_blocks[0]
+    num_sms = deep_gemm.get_num_sms()
+    cached = metadata.__dict__["_csa2_sparse_schedules"]
+    rebuilt = torch.empty(0, dtype=torch.uint8, device="cuda")
+    # Keep the forward and the other geometry fields fixed for each change.
+    for candidate_blocks, sparse_block, sms in (
+        (torch.cat((blocks, blocks[:, :4]), dim=1), consumer.sparse_block, num_sms),
+        (blocks, 16, num_sms),
+        (blocks, consumer.sparse_block, num_sms - 1),
+    ):
+        with monkeypatch.context() as changed:
+            changed.setattr(metadata, "_csa2_sparse_schedules", cached.copy())
+            changed.setitem(metadata.csa2_candidate_blocks, 0, candidate_blocks)
+            changed.setattr(deep_gemm, "get_num_sms", lambda sms=sms: sms)
+            changed.setattr(
+                deep_gemm, "get_paged_sparse_mqa_logits_metadata", lambda *args: rebuilt
+            )
+            result = metadata.prepare_sparse_indexer(1, sparse_block)
+            assert result is not None and result[4] is rebuilt
     assert pages.shape[1:] == (64, 1, 68)
     assert block_table.shape[0] == 3 and context_lens.shape == (3,)
     assert rows.tolist() == [0, 0, 1]
@@ -2742,6 +2766,165 @@ def test_batched_candidate_prefill_matches_per_request(monkeypatch, random, budg
     assert batched[2] == {"sparse_prefill": 1 if budget is None else 2, "sparse_paged": 1}
     assert per_request[3] == [(137, 169), (67, 211)]
     assert batched[3] == ([(204, 512)] if budget is None else [(137, 256), (67, 256)])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="SM103 block-mapped candidate prefill",
+)
+@torch.inference_mode()
+def test_sm103_candidate_prefill_block_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GVR can pick different columns tied at K. The block mapper must match the exact DSL."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as implementation
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+        sparse_logits_topk_,
+    )
+
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    torch.manual_seed(28)
+    indexer = CSA2Indexer(_sparse_candidate_layout(2048, 8, 512), 1, 32, 128)
+    short = [0, 1, 7, 9, 511, 512]
+    unique = [513, 4095, 4096, 4097, 16383, 16384]
+    tied = [513, 7777, 16384]
+    counts = torch.tensor(short + unique + tied, dtype=torch.int32, device="cuda")
+    rows = counts.numel()
+    blocks = torch.arange(2048, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    positions = torch.arange(16384, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    logits = torch.randint(16, positions.shape, device="cuda").bfloat16()
+    logits[: len(short), ::2] = torch.nan
+    # Shuffle distinct finite BF16 bit patterns. Casting consecutive integers creates ties.
+    values = torch.arange(0x1000, 0x5000, device="cuda", dtype=torch.int16).view(torch.bfloat16)
+    logits[len(short) : -len(tied)] = values[torch.randperm(16384, device="cuda")]
+    out = torch.empty((rows, 512), dtype=torch.int32, device="cuda")
+    reference = sparse_logits_topk_(logits, counts, positions, torch.empty_like(out))
+    baseline = indexer._select_mapped_logits(
+        logits.float(), positions, torch.empty_like(out), counts, True
+    )
+    assert torch.equal(reference[: -len(tied)], baseline[: -len(tied)])
+    assert torch.equal(
+        reference[: len(short)],
+        positions[: len(short), :512].masked_fill(
+            torch.arange(512, device="cuda") >= counts[: len(short), None], -1
+        ),
+    )
+
+    def scores(indices: torch.Tensor) -> torch.Tensor:
+        tail = slice(-len(tied), None)
+        return logits[tail].gather(1, indices[tail].long()).sort(dim=1).values
+
+    assert torch.equal(scores(reference), scores(baseline))
+    native = Mock(wraps=torch.ops.trtllm.csa2_sparse_topk_blocks_sm103)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_topk_blocks_sm103", native)
+    for pdl in (False, True):
+        monkeypatch.setattr(implementation, "get_env_enable_pdl", lambda enabled=pdl: enabled)
+        out.fill_(-2)
+        indexer._select_mapped_logits(logits, positions, out, counts, True, sparse_blocks=blocks)
+        assert torch.equal(out, reference)
+    assert [call.args[-1] for call in native.call_args_list] == [False, True]
+
+    fallback = Mock(wraps=indexer.select_prepared_scores)
+    monkeypatch.setattr(indexer, "select_prepared_scores", fallback)
+    for deterministic in (True, False):
+        with monkeypatch.context() as ctx:
+            if deterministic:
+                ctx.setattr(
+                    indexer,
+                    "top_k",
+                    TopK(
+                        512,
+                        prefill_implementation=TopKImplementation.CUTE_DSL_GVR,
+                        gvr_deterministic=True,
+                    ),
+                )
+            else:
+                ctx.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+            out.fill_(-2)
+            indexer._select_mapped_logits(
+                logits, positions, out, counts, True, sparse_blocks=blocks
+            )
+            assert torch.equal(out[: -len(tied)], baseline[: -len(tied)])
+            assert torch.equal(scores(out), scores(baseline))
+    # A single padded row passes is_contiguous() even when its row stride exceeds its width.
+    row = slice(len(short), len(short) + 1)
+    padded = F.pad(logits[row], (0, 512))[:, :16384]
+    assert padded.stride(0) == 16896
+    monkeypatch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+    out[row].fill_(-2)
+    indexer._select_mapped_logits(
+        padded, positions[row], out[row], counts[row], True, sparse_blocks=blocks[row]
+    )
+    assert fallback.call_args.args[0].stride(0) == 16384
+    assert torch.equal(out[row], baseline[row])
+    assert native.call_count == 2
+    assert fallback.call_count == 3
+    for call in fallback.call_args_list:
+        assert call.args[0].dtype == torch.float32 and call.args[0].is_contiguous()
+
+
+@pytest.mark.skipif(
+    not _sparse_kernels_available() or get_sm_version() != 103,
+    reason="DeepGEMM sparse MQA logits and SM103 block-mapped prefill",
+)
+@pytest.mark.parametrize("requests", [1, 2])
+@torch.inference_mode()
+def test_sm103_candidate_prefill_deepgemm(requests: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch offsets address gathered keys only. Map results with request-local blocks."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
+        pack_index_queries_split,
+    )
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+        sparse_logits_topk_,
+    )
+
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    torch.manual_seed(28)
+    layout = _sparse_candidate_layout(2048, 8, 512)
+    indexer = CSA2Indexer(layout, 1, 32, 128)
+    rows = 4 * requests
+    keys = torch.randn(768 * requests, 128, device="cuda", dtype=torch.bfloat16)
+    metadata = CSA2TrtllmMetadata(max_num_requests=requests, max_num_tokens=rows)
+    metadata.kv_cache_manager = _StridedOwner(layout, pack_rows(keys, "index"))
+    metadata.mapping = Mapping()
+    metadata.is_cuda_graph = False
+    metadata.csa2_num_context_requests = requests
+    metadata.csa2_request_query_ranges = [(i, i + 4) for i in range(0, rows, 4)]
+    metadata.csa2_request_start_positions = [600, 700][:requests]
+    metadata.csa2_global_max_positions = {0: 768}
+    metadata.csa2_global_page_sizes = {0: 128}
+    metadata.csa2_global_page_tables = {
+        0: torch.arange(6 * requests, dtype=torch.int32, device="cuda").view(requests, 6)
+    }
+    metadata.csa2_token_requests = torch.arange(requests, device="cuda").repeat_interleave(4)
+    visible = torch.tensor([601, 602, 603, 604, 701, 702, 703, 704][:rows], device="cuda")
+    metadata.csa2_visible_lengths = {1: visible}
+    metadata.csa2_candidates = {}
+    metadata.csa2_candidate_blocks = {}
+    metadata.csa2_candidate_counts = {}
+    metadata.indexer_max_chunk_size = 16
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    _publish_manual_candidates(metadata, 0, list(range(1, 2049)))
+    positions = metadata.csa2_candidates[0]
+    blocks = metadata.csa2_candidate_blocks[0]
+    counts = metadata.csa2_candidate_counts[0].view(-1)
+    assert (counts > 512).all()
+    query, _, weights = _projected(rows)
+    data, scale = pack_index_queries_split(query)
+    out = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
+    native = Mock(wraps=torch.ops.trtllm.csa2_sparse_topk_blocks_sm103)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_topk_blocks_sm103", native)
+    indexer._run_candidate_prefill(
+        metadata, 0, positions, blocks, counts, data, weights, scale, visible, out
+    )
+    native.assert_called_once()
+    logits, _, mapped_blocks, _, _ = native.call_args.args
+    assert torch.equal(mapped_blocks, blocks)
+    expected = sparse_logits_topk_(logits, counts, positions, torch.empty_like(out))
+    assert torch.equal(out, expected)
 
 
 @skip_pre_blackwell
