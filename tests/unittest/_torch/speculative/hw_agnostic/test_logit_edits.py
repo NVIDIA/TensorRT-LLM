@@ -226,9 +226,13 @@ def test_worker_edits_keep_each_rows_softmax_at_its_temperature(
     monkeypatch.setattr(penalty_ops, "apply_penalties", lambda *args: None)
     state = _state()
     slots = (1, 2, 3)
+    # A sibling in slot 0 bans every token, so its row has no finite maximum to shift by. It
+    # samples below 1, as the forced rows its state must not stop from shifting do.
+    banned = _Request(0, [1], bad_words=[[token] for token in range(VOCAB)], temperature=0.5)
     # The slots' previous occupants sampled on the other side of 1.
     state.observe(
-        [
+        [_Request(0, [1], temperature=2.0)]
+        + [
             _Request(slot, [1], temperature=0.5 if temperature >= 1.0 else 2.0)
             for slot, temperature in zip(slots, temperatures)
         ]
@@ -236,37 +240,42 @@ def test_worker_edits_keep_each_rows_softmax_at_its_temperature(
     # Two requests each with a forced and a banned token, and one with a small bias.
     entries = [{3: _FLOAT32_MAX, 7: -_FLOAT32_MAX}, {4: _FLOAT32_MAX, 8: -_FLOAT32_MAX}, {5: 2.0}]
     state.observe(
-        [
+        [banned]
+        + [
             _Request(slot, [1], bias=_sparse(row), temperature=temperature)
             for slot, row, temperature in zip(slots, entries, temperatures)
         ]
     )
-    counts = torch.tensor(_LAYOUTS[layout])
+    # The banned sibling is a context request, first in the batch.
+    counts = torch.tensor((1, *_LAYOUTS[layout]))
     rows = int(counts.sum())
-    metadata = _spec_metadata(state, list(slots))
+    metadata = _spec_metadata(state, [0, *slots])
     if layout == "context":
-        num_contexts, draft_tokens = 3, torch.empty((0, 2), dtype=torch.int32)
+        num_contexts, draft_tokens = 4, torch.empty((0, 2), dtype=torch.int32)
     else:
-        num_contexts = 1
-        draft_tokens = torch.zeros((2, int(counts[1:].max()) - 1), dtype=torch.int32)
+        num_contexts = 2
+        draft_tokens = torch.zeros((2, int(counts[2:].max()) - 1), dtype=torch.int32)
     if layout == "ragged":
         metadata.is_ragged_verify = True
-        metadata.verify_lens = counts[1:]
-        metadata.qo_indptr = torch.tensor([0, int(counts[1]), int(counts[1:].sum())])
+        metadata.verify_lens = counts[2:]
+        metadata.qo_indptr = torch.tensor([0, int(counts[2]), int(counts[2:].sum())])
     logits = torch.linspace(-1.0, 1.0, rows * VOCAB).reshape(rows, VOCAB)
-    column = torch.tensor(temperatures).repeat_interleave(counts).reshape(-1, 1)
+    column = torch.tensor((0.5, *temperatures)).repeat_interleave(counts).reshape(-1, 1)
 
     edited = _make_worker()._edit_target_logits(
         logits,
         draft_tokens,
         num_contexts=num_contexts,
-        batch_size=3,
+        batch_size=4,
         spec_metadata=metadata,
     )
-    probs = torch.softmax(edited / column, dim=-1)
+    assert torch.isneginf(edited[0]).all()
+    probs = torch.softmax(edited[1:] / column[1:], dim=-1)
 
-    bias = torch.stack([_bias(row).double() for row in entries]).repeat_interleave(counts, dim=0)
-    reference = torch.softmax((logits.double() + bias) / column.double(), dim=-1).float()
+    bias = torch.stack([_bias(row).double() for row in entries]).repeat_interleave(
+        counts[1:], dim=0
+    )
+    reference = torch.softmax((logits[1:].double() + bias) / column[1:].double(), dim=-1).float()
     assert torch.isfinite(probs).all()
     torch.testing.assert_close(probs, reference)
 
