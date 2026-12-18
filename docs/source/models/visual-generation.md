@@ -230,6 +230,9 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 - `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` autotunes the fused `fp8r` GEMMs during warmup and caches the
   tactics in `TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR` (default `~/.cache/tensorrt_llm/flux3_prims_ts`),
   which every rank must be able to read.
+- With CuTe DSL 4.9 and FlashInfer 0.7.3, the fused `fp8r` GEMMs use FlashInfer's static tile
+  scheduler, and `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE` is ignored with a warning: FlashInfer's CLC
+  scheduler needs the exit barrier that FlashInfer 0.7.8 adds.
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
 - For VC-Attention, set `algorithm: vc_attention` with `repair_budget: 0.005` to run faster
