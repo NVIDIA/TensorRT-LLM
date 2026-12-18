@@ -31,6 +31,7 @@ import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
 import pytest
@@ -129,12 +130,17 @@ def test_tokenizer_json_without_a_config_reads_through_mistral_common(
     tokenizer_json_dir, mistral_common_ids
 ):
     """A Mistral-native directory that also ships HF tokenizer files is still native."""
+    from transformers import MistralConfig
+
     (tokenizer_json_dir / "config.json").unlink()
     for tokenizer in (
         load_hf_tokenizer(str(tokenizer_json_dir)),
         tokenizer_factory(str(tokenizer_json_dir)),
     ):
         _assert_reads_like_mistral_common(tokenizer, mistral_common_ids)
+
+    direct = TransformersTokenizer.from_pretrained(str(tokenizer_json_dir), config=MistralConfig())
+    assert direct.encode(PROMPT) == mistral_common_ids
 
 
 def test_transformers_tokenizer_preserves_tekken_only_mistral_bos(
@@ -208,15 +214,32 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
 
     commit_sha = "0123456789abcdef0123456789abcdef01234567"
     repo_id = "org/dual-format-mistral"
+    redirect_repo_id = "org/renamed-mistral"
     files = {
         path.name: path.read_bytes() for path in tokenizer_json_dir.iterdir() if path.is_file()
     }
     requests_log: list[tuple[str, str]] = []
-    server_state = {"gated": False}
+    server_state: dict[str, Any] = {
+        "gated": False,
+        "commit_sha": commit_sha,
+        "files": files,
+        "redirect_repo_id": redirect_repo_id,
+        "fail_once": set(),
+    }
 
     class _HubHandler(BaseHTTPRequestHandler):
         def _serve(self, send_body: bool) -> None:
             requests_log.append((self.command, self.path))
+            redirect_prefix = f"/{redirect_repo_id}/resolve/"
+            if self.path.startswith(redirect_prefix):
+                self.send_response(307)
+                self.send_header(
+                    "Location", f"/{repo_id}/resolve/{self.path[len(redirect_prefix) :]}"
+                )
+                self.end_headers()
+                return
+            active_files = server_state["files"]
+            active_sha = server_state["commit_sha"]
             if self.path.startswith(f"/api/models/{repo_id}/"):
                 entries = (
                     []
@@ -228,7 +251,7 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
                             "size": len(data),
                             "oid": hashlib.sha256(data).hexdigest(),
                         }
-                        for name, data in files.items()
+                        for name, data in active_files.items()
                     ]
                 )
                 body = json.dumps(entries).encode()
@@ -246,17 +269,22 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
                 self.end_headers()
                 return
             filename = unquote(self.path[len(prefix) :]) if self.path.startswith(prefix) else ""
-            payload = files.get(filename)
+            if not send_body and filename in server_state["fail_once"]:
+                server_state["fail_once"].remove(filename)
+                self.send_response(503)
+                self.end_headers()
+                return
+            payload = active_files.get(filename)
             if payload is None:
                 self.send_response(404)
                 if self.path.startswith(prefix):
-                    self.send_header("X-Repo-Commit", commit_sha)
+                    self.send_header("X-Repo-Commit", active_sha)
                     self.send_header("X-Error-Code", "EntryNotFound")
                 self.end_headers()
                 return
             etag = hashlib.sha256(payload).hexdigest()
             self.send_response(200)
-            self.send_header("X-Repo-Commit", commit_sha)
+            self.send_header("X-Repo-Commit", active_sha)
             self.send_header("ETag", f'"{etag}"')
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -308,11 +336,20 @@ def test_transformers_tokenizer_cold_hub_cache_skips_tekken_download(
     tmp_path_factory, local_hub_server
 ) -> None:
     """Cold Hub loads check HF files without downloading tekken.json."""
-    repo_id, requests_log, _ = local_hub_server
+    repo_id, requests_log, server_state = local_hub_server
     cold_cache = tmp_path_factory.mktemp("hf_cold_cache")
     cold_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(cold_cache))
     assert cold_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
     assert not any(method == "GET" and "tekken.json" in path for method, path in requests_log)
+
+    # Transient HTTP 503 on the first HEAD for config.json recovers to HF precedence.
+    retry_cache = tmp_path_factory.mktemp("hf_retry_cache")
+    server_state["fail_once"].add("config.json")
+    try:
+        retry_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(retry_cache))
+        assert retry_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+    finally:
+        server_state["fail_once"].clear()
 
     requests_log.clear()
     forced_tok = TransformersTokenizer.from_pretrained(
@@ -333,14 +370,31 @@ def test_transformers_tokenizer_cold_hub_cache_skips_tekken_download(
     )
     assert not any(method == "GET" and "tekken.json" in path for method, path in requests_log)
 
+    # Warm force_download=True recovers from a single 503 on tokenizer.json.
+    from transformers import MistralConfig
+
+    for extra_kwargs in ({}, {"config": MistralConfig()}):
+        server_state["fail_once"].add("tokenizer.json")
+        try:
+            forced_retry_tok = TransformersTokenizer.from_pretrained(
+                repo_id, cache_dir=str(cold_cache), force_download=True, **extra_kwargs
+            )
+            assert forced_retry_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+        finally:
+            server_state["fail_once"].clear()
+
 
 def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
-    tmp_path_factory, local_hub_server, mistral_common_ids, monkeypatch
+    tmp_path_factory, local_hub_server, tekken_dir, mistral_common_ids, monkeypatch
 ) -> None:
     """Read-only cache write errors propagate instead of falling back to cached tekken.json."""
-    from huggingface_hub import hf_hub_download
+    from contextlib import contextmanager
 
-    repo_id, _, _ = local_hub_server
+    from huggingface_hub import hf_hub_download
+    from transformers import BertConfig, EncoderDecoderConfig, MistralConfig
+
+    repo_id, _, server_state = local_hub_server
+    redirect_repo_id = server_state["redirect_repo_id"]
     ro_cache = tmp_path_factory.mktemp("hf_ro_cache")
     explicit_mistral = TransformersTokenizer.from_pretrained(
         repo_id, cache_dir=str(ro_cache), mistral_format=True
@@ -351,24 +405,137 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
 
     blobs_dir = ro_cache / "models--org--dual-format-mistral" / "blobs"
     assert blobs_dir.is_dir()
-    if os.geteuid() == 0:
-        orig_open = Path.open
 
-        def _deny_blob_write(self, mode="r", *args, **kwargs):
-            if "w" in mode and blobs_dir in self.parents:
-                raise PermissionError(f"Read-only cache blobs dir: {self}")
-            return orig_open(self, mode, *args, **kwargs)
+    @contextmanager
+    def _readonly_blobs(target_blobs: Path):
+        if os.geteuid() == 0:
+            orig_open = Path.open
 
-        monkeypatch.setattr(Path, "open", _deny_blob_write)
+            def _deny_blob_write(self, mode="r", *args, **kwargs):
+                if "w" in mode and target_blobs in self.parents:
+                    raise PermissionError(f"Read-only cache blobs dir: {self}")
+                return orig_open(self, mode, *args, **kwargs)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(Path, "open", _deny_blob_write)
+                yield
+        else:
+            target_blobs.chmod(0o555)
+            try:
+                yield
+            finally:
+                target_blobs.chmod(0o755)
+
+    with _readonly_blobs(blobs_dir):
         with pytest.raises(OSError, match="PermissionError"):
             TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(ro_cache))
-    else:
-        blobs_dir.chmod(0o555)
-        try:
-            with pytest.raises(OSError, match="PermissionError"):
-                TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(ro_cache))
-        finally:
-            blobs_dir.chmod(0o755)
+
+    # Explicit configs must not attempt to write config.json into a read-only cache
+    # that already holds tokenizer.json and tokenizer_config.json.
+    explicit_ro_cache = tmp_path_factory.mktemp("hf_explicit_cfg_ro_cache")
+    for filename in ("tokenizer.json", "tokenizer_config.json"):
+        hf_hub_download(repo_id, filename, cache_dir=str(explicit_ro_cache))
+    explicit_blobs = explicit_ro_cache / "models--org--dual-format-mistral" / "blobs"
+    with _readonly_blobs(explicit_blobs):
+        for extra_kwargs in (
+            {"config": BertConfig()},
+            {"config": MistralConfig()},
+            {"config": MistralConfig(), "fix_mistral_regex": True},
+            {
+                "config": EncoderDecoderConfig.from_encoder_decoder_configs(
+                    MistralConfig(), BertConfig()
+                )
+            },
+        ):
+            tok = TransformersTokenizer.from_pretrained(
+                repo_id, cache_dir=str(explicit_ro_cache), **extra_kwargs
+            )
+            assert tok.encode(HF_TOKENIZER_TEXT, add_special_tokens=False) == HF_TOKENIZER_IDS
+
+    # Controls and gated/offline reload consistency with explicit MistralConfig:
+    mistral_cache = tmp_path_factory.mktemp("hf_mistral_cfg_cache")
+    mistral_tok = TransformersTokenizer.from_pretrained(
+        repo_id, cache_dir=str(mistral_cache), config=MistralConfig()
+    )
+    assert mistral_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
+    tekken_tok = TransformersTokenizer.from_pretrained(str(tekken_dir), config=MistralConfig())
+    assert tekken_tok.encode(PROMPT) == mistral_common_ids
+
+    # Reloading the cache just populated by explicit MistralConfig (without config.json)
+    # must retain HF IDs when gated or offline, both before and after tekken.json is cached.
+    orig_files = dict(server_state["files"])
+    orig_sha = server_state["commit_sha"]
+    try:
+        server_state["gated"] = True
+        gated_hf_only = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), config=MistralConfig()
+        )
+        assert gated_hf_only.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+        server_state["gated"] = False
+
+        dual_cached_mistral = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), mistral_format=True
+        )
+        assert dual_cached_mistral.encode(PROMPT) == mistral_common_ids
+
+        offline_hf = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), config=MistralConfig(), local_files_only=True
+        )
+        assert offline_hf.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
+        server_state["gated"] = True
+        gated_hf_with_tekken = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), config=MistralConfig()
+        )
+        assert gated_hf_with_tekken.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+        server_state["gated"] = False
+
+        # Missing config.json on Hub must record .no_exist so later offline/gated reloads
+        # keep native Tekken IDs even when both tokenizer formats are cached.
+        server_state["files"] = {k: v for k, v in orig_files.items() if k != "config.json"}
+        server_state["commit_sha"] = "1111111111111111111111111111111111111111"
+        no_cfg_cache = tmp_path_factory.mktemp("hf_mistral_no_cfg_cache")
+        for filename in ("tekken.json", "tokenizer.json", "tokenizer_config.json"):
+            hf_hub_download(repo_id, filename, cache_dir=str(no_cfg_cache))
+        no_cfg_tok = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(no_cfg_cache), config=MistralConfig()
+        )
+        assert no_cfg_tok.encode(PROMPT) == mistral_common_ids
+        no_cfg_offline = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(no_cfg_cache), config=MistralConfig(), local_files_only=True
+        )
+        assert no_cfg_offline.encode(PROMPT) == mistral_common_ids
+        server_state["gated"] = True
+        no_cfg_gated = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(no_cfg_cache), config=MistralConfig()
+        )
+        assert no_cfg_gated.encode(PROMPT) == mistral_common_ids
+        server_state["gated"] = False
+
+        # Advancing main to Tekken-only, 307 redirect to Tekken-only, and gated warm Tekken reload.
+        server_state["files"] = {k: v for k, v in orig_files.items() if k != "tokenizer.json"}
+        server_state["commit_sha"] = "2222222222222222222222222222222222222222"
+        advanced_tok = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), config=MistralConfig()
+        )
+        assert advanced_tok.encode(PROMPT) == mistral_common_ids
+
+        redirect_cache = tmp_path_factory.mktemp("hf_mistral_redirect_cache")
+        redirect_tok = TransformersTokenizer.from_pretrained(
+            redirect_repo_id, cache_dir=str(redirect_cache), config=MistralConfig()
+        )
+        assert redirect_tok.encode(PROMPT) == mistral_common_ids
+
+        server_state["gated"] = True
+        gated_warm_tok = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), config=MistralConfig()
+        )
+        assert gated_warm_tok.encode(PROMPT) == mistral_common_ids
+    finally:
+        server_state["gated"] = False
+        server_state["files"] = orig_files
+        server_state["commit_sha"] = orig_sha
 
 
 def test_transformers_tokenizer_gated_hub_repo_uses_warm_cache_and_fails_cold(
