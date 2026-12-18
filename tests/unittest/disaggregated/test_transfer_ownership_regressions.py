@@ -1785,7 +1785,9 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     )
     write_meta = sender._build_kv_write_meta(task, req_info)
     req_info.slice_id = 1
+    req_info.kv_binding_version = 1
     next_meta = sender._build_kv_write_meta(task, req_info)
+    assert (write_meta.kv_binding_version, next_meta.kv_binding_version) == (0, 1)
     measured = perf_enabled or diagnostics_enabled
     assert write_meta.transfer_bytes == (0x180 if measured else None)
     assert next_meta.transfer_bytes == (0x300 if measured else None)
@@ -2111,9 +2113,14 @@ def test_routed_cancel_acknowledges_only_after_local_drain() -> None:
     sender._pending_settlements[0][(task, peer_rank)] = pending
     assert not sender._send_session_quiesced(marker)
     sender._pending_settlements[0].clear()
-    sender._unreleased_statuses = [(Mock(), task, threading.Event())]
+    other = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=rid + 1))
+    sender._unreleased_statuses = [
+        (Mock(), other, peer_rank, threading.Event()),
+        (Mock(), task, peer_rank + 1, threading.Event()),
+        (Mock(), task, peer_rank, threading.Event()),
+    ]
     assert not sender._send_session_quiesced(marker)
-    sender._unreleased_statuses.clear()
+    sender._unreleased_statuses.pop()
 
     dealer.send.assert_not_called()
     assert sender._send_session_quiesced(marker)
@@ -5657,7 +5664,7 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
 
 @pytest.mark.cpu_only
 def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypatch):
-    sender = _make_owned_sender()
+    sender = _make_legacy_sender()
     sender._device_id = 0
     sender._registrar = Mock()
     sender._messenger = Mock()
@@ -5698,8 +5705,13 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
     sender._messenger.send.assert_called_with(
         [b"route-2", transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR]
     )
+    sender._register_peer_rank(b"unsupported", message)
+    sender._messenger.send.assert_called_with(
+        [b"unsupported", transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR]
+    )
     assert sender._registrar.register.call_count == 1
 
+    sender._peer_refresh_enabled = True
     sender._peer_transfer_counts["gen2"] = 1
     sender._register_peer_rank(b"route-3", message)
     sender._messenger.send.assert_called_with(

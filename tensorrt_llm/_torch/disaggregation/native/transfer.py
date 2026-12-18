@@ -27,7 +27,7 @@ import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -89,7 +89,7 @@ from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     validate_context_first_peer,
 )
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
-from tensorrt_llm._torch.disaggregation.native.kv_sleep import SleepWriterTracker
+from tensorrt_llm._torch.disaggregation.native.kv_sleep import SleepWriterTracker, writer_proof
 from tensorrt_llm._torch.disaggregation.native.messenger import (
     ZMQMessenger,
     decode_message,
@@ -306,6 +306,7 @@ class RecvReqInfo:
     # request carries prompt_embeds. The writer fails the transfer unless it
     # equals its own request's digest. Packed only when set.
     prompt_embeds_digest: Optional[bytes] = None
+    kv_binding_version: int = 0
 
     def to_bytes(self) -> bytes:
         return msgpack.packb(
@@ -321,6 +322,11 @@ class RecvReqInfo:
                 "aux_slot": self.aux_slot,
                 "slice_id": self.slice_id,
                 "context_first": self.context_first,
+                **(
+                    {"kv_binding_version": self.kv_binding_version}
+                    if self.kv_binding_version
+                    else {}
+                ),
                 **({"wants_no_submission_result": True} if self.wants_no_submission_result else {}),
                 **(
                     {"prompt_embeds_digest": self.prompt_embeds_digest}
@@ -424,6 +430,7 @@ class WriteMeta:
     requires_destination_drain: bool = False
     # Snapshot for this descriptor; a task's per-peer timer may be reused by a later dispatch.
     transfer_bytes: Optional[int] = None
+    kv_binding_version: int = 0
 
 
 def _capture_transfer_bytes(
@@ -454,6 +461,7 @@ class MessageType:
     AUX_AGENT_RESULT = b"AUX_AGENT_RESULT"
     CANCEL_SESSION = b"CANCEL_SESSION"
     SESSION_QUIESCED = b"SESSION_QUIESCED"
+    KV_WRITER_IDENTITY = b"KV_WRITER_IDENTITY"
 
 
 class PeerIncompatibleError(ValueError):
@@ -797,10 +805,10 @@ def _withdraw_kv_write_locked(session: Optional["TxSession"], task: "SendTaskBas
 
 
 def _retire_unreleased_statuses(
-    statuses: list[tuple[TransferStatus, "SendTaskBase", threading.Event]],
+    statuses: list[tuple[TransferStatus, "SendTaskBase", int, threading.Event]],
 ) -> None:
     """Return the in-flight reservations of handles whose agent was shut down."""
-    for _status, task, retired in statuses:
+    for _status, task, _peer_rank, retired in statuses:
         with task.lock:
             task._native_inflight -= 1
         retired.set()
@@ -1065,7 +1073,9 @@ class Sender(SenderBase):
             and not context_first_ownership
             and getattr(agent, "supports_handle_retirement", False) is True
         )
-        self._unreleased_statuses: list[tuple[TransferStatus, SendTaskBase, threading.Event]] = []
+        self._unreleased_statuses: list[
+            tuple[TransferStatus, SendTaskBase, int, threading.Event]
+        ] = []
         self._ownership_poisoned: Optional[Exception] = None
         self._ownership_poison_lock = (
             threading.Lock() if retirement_watchdog is None else retirement_watchdog.lock
@@ -1747,6 +1757,7 @@ class Sender(SenderBase):
         requests: tuple[TransferRequest, ...],
         *,
         on_release: Optional[Callable[[], None]] = None,
+        kv_binding_version: int = 0,
     ) -> Iterator[frozenset[str]]:
         """Track per-peer active transfers; ``on_release`` runs under ``_loaded_remote_agents_lock``
         after counts and probe leases are released and before drained peers reload."""
@@ -1760,6 +1771,9 @@ class Sender(SenderBase):
             instance_holds = getattr(self, "_instance_probe_hold_until", {})
             now = time.monotonic()
             for name in names:
+                # A queued publication can outlive a refresh. Check again while acquiring the lease.
+                if not self._peer_kv_bindings.matches_publication(name, kv_binding_version):
+                    raise _TransferNotSubmittedError(f"KV binding changed for peer {name}")
                 instance = self._peer_instance_key(name)
                 if name in probing or (
                     disconnect_failures.get(name, 0) > 0 and instance in instance_probing
@@ -1819,6 +1833,7 @@ class Sender(SenderBase):
         requests: tuple[TransferRequest, ...],
         on_submitted: Optional[Callable[[], None]],
         agent_generation: Optional[int],
+        kv_binding_version: int,
         session: Optional["TxSession"] = None,
     ) -> tuple[bool, Optional[str]]:
         recover = self._recover_agent
@@ -1862,7 +1877,9 @@ class Sender(SenderBase):
                     )
 
         with (
-            self._peer_transfers(requests, on_release=finalize_peer_state) as active_probes,
+            self._peer_transfers(
+                requests, on_release=finalize_peer_state, kv_binding_version=kv_binding_version
+            ) as active_probes,
             self._agent_operation_gate.transfer(),
         ):
             probed_peers.update(active_probes)
@@ -1961,7 +1978,9 @@ class Sender(SenderBase):
                                         id(status)
                                     ] = (member.remote_name, fenced_probe_outcome)
                                 retirement_event = threading.Event()
-                                self._unreleased_statuses.append((status, task, retirement_event))
+                                self._unreleased_statuses.append(
+                                    (status, task, peer_rank, retirement_event)
+                                )
                                 with self._admission_lock:
                                     self._agent_failed = True
                                 completed, detail = False, "NIXL request awaits agent teardown"
@@ -2014,6 +2033,7 @@ class Sender(SenderBase):
         on_submitted: Optional[Callable[[], None]] = None,
         *,
         agent_generation: Optional[int] = None,
+        kv_binding_version: int = 0,
         session: Optional["TxSession"] = None,
     ) -> tuple[bool, Optional[str]]:
         if isinstance(request, fabric_writer.FabricJob):
@@ -2025,6 +2045,7 @@ class Sender(SenderBase):
                 peer_rank,
                 fallback,
                 agent_generation=agent_generation,
+                kv_binding_version=kv_binding_version,
                 session=session,
             )
             return self._submit_fabric_job(task, peer_rank, request, on_submitted, session)
@@ -2032,10 +2053,16 @@ class Sender(SenderBase):
         owned = self._owns_task(task)
         if not owned and getattr(self, "_recover_agent", None) is not None:
             return self._submit_direct_transfer(
-                task, peer_rank, requests, on_submitted, agent_generation, session
+                task,
+                peer_rank,
+                requests,
+                on_submitted,
+                agent_generation,
+                kv_binding_version,
+                session,
             )
         peer_lease = (
-            self._peer_transfers(requests)
+            self._peer_transfers(requests, kv_binding_version=kv_binding_version)
             if not owned and getattr(self, "_peer_refresh_enabled", False)
             else nullcontext()
         )
@@ -2588,6 +2615,7 @@ class Sender(SenderBase):
                     request,
                     on_submitted=submission_callback,
                     agent_generation=write_meta.agent_generation,
+                    kv_binding_version=getattr(write_meta, "kv_binding_version", 0),
                     session=session,
                 )
                 if transfer_finished:
@@ -2799,6 +2827,7 @@ class Sender(SenderBase):
                     write_meta.peer_rank,
                     request,
                     agent_generation=write_meta.agent_generation,
+                    kv_binding_version=getattr(write_meta, "kv_binding_version", 0),
                     session=session,
                 )
                 if transfer_finished:
@@ -3133,6 +3162,7 @@ class Sender(SenderBase):
             is_last_slice=task._chunk.is_last,
             transfer_groups=tuple(transfer_groups),
             kv_result_report_token=req_info.kv_result_report_token,
+            kv_binding_version=getattr(req_info, "kv_binding_version", 0),
             requires_destination_drain=req_info.wants_no_submission_result,
             transfer_bytes=transfer_bytes,
         )
@@ -3185,6 +3215,7 @@ class Sender(SenderBase):
             unique_rid=task._unique_rid,
             meta_type=WriteMetaType.AUX,
             kv_result_report_token=req_info.kv_result_report_token,
+            kv_binding_version=getattr(req_info, "kv_binding_version", 0),
         )
 
     def dispatch_task(
@@ -3305,6 +3336,26 @@ class Sender(SenderBase):
                         self._respond_with_kv(send_id, msg)
                     except Exception as e:
                         logger.error(f"Sender: error handling REQUEST_DATA: {e}")
+                case MessageType.KV_WRITER_IDENTITY:
+                    if len(msg) == 3 and len(msg[1]) == 32:
+                        expected = writer_proof(
+                            self._rank_info_auth_key, msg[1], self.endpoint, b"", b""
+                        )
+                        if hmac.compare_digest(msg[2], expected):
+                            info = self._registrar.self_rank_info
+                            name, rank = (
+                                info.instance_name.encode(),
+                                str(info.instance_rank).encode(),
+                            )
+                            proof = writer_proof(
+                                self._rank_info_auth_key, msg[1], self.endpoint, name, rank
+                            )
+                            try:
+                                self._messenger.send([send_id, name, rank, proof])
+                            except zmq.ZMQError as error:
+                                logger.warning(
+                                    f"Failed to answer KV writer identity probe: {error}"
+                                )
                 case MessageType.REGISTER_RANK_INFO:
                     try:
                         self._register_peer_rank(send_id, msg)
@@ -3319,6 +3370,8 @@ class Sender(SenderBase):
                     logger.error(f"Sender received unknown message type: {msg[0]}")
 
         self._messenger.start_listener(handle_message)
+
+    _shared_ucx_progress = False
 
     def _send_register_rank_reply(self, send_id: bytes, reply: bytes) -> None:
         if not send_id:
@@ -3343,12 +3396,25 @@ class Sender(SenderBase):
                 if version is None:
                     reply = MessageType.REGISTER_RANK_INFO_ERROR
                     return
+            refresh_enabled = (
+                getattr(self, "_peer_refresh_enabled", False)
+                or getattr(self, "_recover_agent", None) is not None
+            )
+            if version and not refresh_enabled:
+                reply = MessageType.REGISTER_RANK_INFO_ERROR
+                return
             ack = PeerBindingRefresh.ack(version)
             try:
                 ri: RankInfo = RankInfo.from_bytes(message[1])
             except ValueError:
                 reply = MessageType.REGISTER_RANK_INFO_ERROR
                 raise
+            if (
+                getattr(ri, "shared_ucx_progress", None) is True
+                and self._shared_ucx_progress
+                and refresh_enabled
+            ):
+                ack += PeerBindingRefresh.SHARED_PROGRESS
             agent_name = ri.instance_name + str(ri.instance_rank)
             logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
             # NIXL serializes descriptor load against submit internally. This lock
@@ -3381,10 +3447,6 @@ class Sender(SenderBase):
                 if version:
                     self._peer_kv_bindings.record(agent_name, version, ri.transfer_engine_info)
                 self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
-                refresh_enabled = (
-                    getattr(self, "_peer_refresh_enabled", False)
-                    or getattr(self, "_recover_agent", None) is not None
-                )
                 if self._fabric is not None:
                     # The fabric mapping is independent of the transfer-agent descriptor, which may
                     # load later (deferred refresh) or already be current.
@@ -3566,7 +3628,10 @@ class Sender(SenderBase):
             with session.lock:
                 if not session.has_failed() or not session.resources_drained():
                     return False
-        if getattr(self, "_unreleased_statuses", None):
+        if any(
+            (task._unique_rid, rank) == key
+            for _, task, rank, _ in getattr(self, "_unreleased_statuses", ())
+        ):
             return False
         thread_idx = hash(key) % self._num_threads
         if any(
@@ -3610,7 +3675,16 @@ class Sender(SenderBase):
         if len(message) != 3:
             raise ValueError("REQUEST_DATA must carry a KV result report token")
         info.kv_result_report_token = _check_kv_result_report_token(message[2])
-        self._note_peer_heard(info.instance_name + str(info.instance_rank))
+        agent_name = info.instance_name + str(info.instance_rank)
+        bindings = getattr(self, "_peer_kv_bindings", None)
+        if bindings is not None and not bindings.matches_publication(
+            agent_name, info.kv_binding_version
+        ):
+            self._send_failed_result_to_receiver(
+                info, include_aux=info.aux_slot is not None and info.slice_id == 0
+            )
+            return
+        self._note_peer_heard(agent_name)
         # _sessions_lock prevents a race between session lookup and req_info save.
         # session.lock atomically saves peer info and snapshots tasks against send().
         received_timestamp = None
@@ -5141,6 +5215,9 @@ class Receiver(ReceiverBase):
 
     def setup_session(self, rx_session: RxSessionBase):
         release_admission = None
+        if self._sleep_tracker is not None and self._sleep_tracker.full:
+            self._sleep_tracker.retry(self)
+            raise ReceiveAdmissionFenced("KV writer retirement backlog is full")
         if getattr(rx_session, "_enforce_physical_ownership", False):
             release_admission = self._acquire_ownership_admission()
         pre_cancel = False
@@ -5214,6 +5291,7 @@ class Receiver(ReceiverBase):
             instance_name=self_ri.instance_name,
             instance_rank=self_ri.instance_rank,
             block_ids_per_layer_groups=task._chunk.block_ids_per_layer_groups,
+            kv_binding_version=getattr(self, "_kv_binding_version", 0),
             unique_rid=task._unique_rid,
             dst_start_token=None,
             aux_slot=task._aux_slot,
@@ -5326,6 +5404,13 @@ class Receiver(ReceiverBase):
         }
         if not session._enforce_physical_ownership:
             with session._publication_lock:
+                if self._sleep_tracker is not None:
+                    sender = (peer_infos.instance_name, tuple(peer_infos.sender_endpoints))
+                    if session._sleep_sender_info not in (None, sender):
+                        raise PeerRegistrationError(
+                            "Context instance changed during KV publication"
+                        )
+                    session._sleep_sender_info = sender
                 if not session.mark_transferring(task.slice_id):
                     return
                 # Cache sender endpoints so cancel() can send CANCEL_SESSION to them.
@@ -5525,11 +5610,15 @@ class Receiver(ReceiverBase):
                 generation = self._local_binding()
                 # A missing ACK does not imply that CTX missed the previous descriptor.
                 version = generation[1]
-                registration = self._registrar.self_rank_info.to_bytes()
+                local_info = self._registrar.self_rank_info
+                if self._sleep_tracker is not None:
+                    local_info = replace(local_info, shared_ucx_progress=True)
+                registration = local_info.to_bytes()
             # Other requests may have consumed headroom since sleep was prepared.
             if version and (error := kv_refresh_fd_error(len(sender_info.sender_endpoints))):
                 raise PeerRegistrationError(error)
             expected_ack = PeerBindingRefresh.ack(version)
+            shared_progress = self._sleep_tracker is not None
             pending_dealers: list[ZMQMessenger] = []
             registration_error: str | None = None
 
@@ -5558,9 +5647,17 @@ class Receiver(ReceiverBase):
                         yield (registration_error if self._local_binding() == generation else None)
                         continue
                     endpoint, reply = response
-                    if reply == [expected_ack]:
+                    if self._sleep_tracker is not None and reply == [
+                        expected_ack + PeerBindingRefresh.SHARED_PROGRESS
+                    ]:
                         continue
-                    legacy_ack = version and reply == [MessageType.REGISTER_RANK_INFO_ACK]
+                    if reply == [expected_ack]:
+                        shared_progress = False
+                        continue
+                    legacy_ack = version and reply in (
+                        [MessageType.REGISTER_RANK_INFO_ACK],
+                        [b"REGISTER_RANK_INFO_REFRESH_ACK"],
+                    )
                     if legacy_ack or reply == [MessageType.REGISTER_RANK_INFO_ERROR]:
                         with self._sessions_lock:
                             if self._local_binding() != generation:
@@ -5619,6 +5716,12 @@ class Receiver(ReceiverBase):
                         f"{registration_error} Retry the request and see context worker logs."
                     )
                 self._incompatible_peers.pop(info_endpoint, None)
+                if self._sleep_tracker is not None:
+                    if version and not shared_progress:
+                        raise PeerIncompatibleError(
+                            "KV refresh requires shared UCX progress on all context ranks"
+                        )
+                    sender_info.shared_ucx_progress = shared_progress
                 self._sender_ep_instance_map[info_endpoint] = sender_info
                 if getattr(self, "_refresh_registrations", None):
                     self._refresh_registrations.discard(info_endpoint)
@@ -6088,6 +6191,7 @@ class RxSession(RxSessionBase):
             self._aux_physical_owner = _ReceiveOperationOwner(self._retirement)
             self._aux_physical_owner.begin_publication()
         self._sender_endpoints: set[str] = set()
+        self._sleep_sender_info: tuple[str, tuple[str, ...]] | None = None
         self._cancelled_sender_endpoints: set[str] = set()
         self._cancel_notification_started = False
         # Serialize REQUEST_DATA publication with cancellation notification
@@ -7242,6 +7346,13 @@ def _nixl_num_threads() -> int:
     return int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
 
 
+def validate_kv_sleep_progress() -> None:
+    if not _ucx_peer_refresh_supported() or use_pure_python_transfer_agent():
+        raise ValueError("enable_kv_sleep requires the C++ NIXL agent with UCX")
+    if _nixl_num_threads() != 0:
+        raise ValueError("enable_kv_sleep requires TRTLLM_NIXL_NUM_THREADS=0 on all peers")
+
+
 def _create_nixl_agent(
     name: str,
     rank: int,
@@ -7337,11 +7448,9 @@ class TransferWorkerConfig:
     enable_kv_sleep: bool = False
     agent_num_threads: int = field(default_factory=_nixl_num_threads, init=False)
 
-    @property
-    def kv_sleep_enabled(self) -> bool:
-        # Dedicated UCX workers can retain sockets on each KV remap. SleepConfig
-        # also covers weights, so keep the configured progress mode at startup.
-        return self.enable_kv_sleep and (self.agent_num_threads == 0 or _nixl_backend() != "UCX")
+    def __post_init__(self) -> None:
+        if self.enable_kv_sleep:
+            validate_kv_sleep_progress()
 
 
 class TransferWorker:
@@ -7372,7 +7481,7 @@ class TransferWorker:
             self._aux_buffer.meta if self._aux_buffer is not None else None,
         )
         self._rank_info.context_first_ownership = config.context_first_ownership
-        self.kv_sleep_enabled = config.kv_sleep_enabled
+        self.kv_sleep_enabled = config.enable_kv_sleep
         if self.kv_sleep_enabled:
             fabric_writer.refuse("KV sleep is enabled")
         fabric_writer.note_worker_init()
@@ -7409,20 +7518,18 @@ class TransferWorker:
             or getattr(sender, "_shutdown_requested", False) is True
         )
 
-    def _require_no_fabric_export(self) -> None:
+    def _require_no_fabric_export(self, refusal: type[Exception] = RuntimeError) -> None:
         """Refuse KV sleep if this rank's KV pools were exported for peer fabric imports."""
         receiver = self._receiver
         with receiver._fabric_export_lock:
             if receiver._registrar.self_rank_info.fabric_export:
-                raise RuntimeError(
-                    "KV sleep refused while peers may hold imported KV fabric mappings"
-                )
+                raise refusal("KV sleep refused while peers may hold imported KV fabric mappings")
             receiver._fabric_export_done = True
 
     def has_pending_sleep_work(self) -> bool:
         tracker = self._receiver._sleep_tracker
         if tracker:
-            tracker.retry(self._receiver)
+            tracker.progress_drain(self._receiver)
         return bool(tracker)
 
     def prepare_sleep(self) -> None:
@@ -7483,12 +7590,19 @@ class TransferWorker:
             ):
                 raise RuntimeError("KV transfer worker has unretired transfer handles")
             if tracker:
-                tracker.wait_for_retirement(deadline)
+                tracker.wait_for_retirement(self._receiver, deadline)
             with self._receiver._sessions_lock:
                 if tracker:
                     raise RuntimeError("KV writer retirement unconfirmed during sleep preparation")
                 if getattr(self._receiver, "_registrations", None):
                     raise RuntimeError("KV transfer worker has unretired rank registrations")
+                if any(
+                    not peer.shared_ucx_progress
+                    for peer in self._receiver._sender_ep_instance_map.values()
+                ):
+                    raise RuntimeError(
+                        "KV sleep requires TRTLLM_NIXL_NUM_THREADS=0 on every context peer"
+                    )
                 if self._receiver._sessions or self._receiver._ownership_poisoned is not None:
                     raise RuntimeError("KV transfer worker has unretired receives")
                 self._receiver._sleep_fenced = True
@@ -7507,13 +7621,15 @@ class TransferWorker:
 
     def stop_for_sleep(self) -> None:
         """Keep the control sockets live to reject new work and answer late cancellations."""
-        self._require_no_fabric_export()
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import ResourceBusyError
+
+        self._require_no_fabric_export(ResourceBusyError)
         if not self._sender._sleep_fenced or not self._receiver._sleep_fenced:
             raise RuntimeError("KV sleep requires a prepared transfer worker")
         # Wait out registrations that passed the fence before checking for agent recovery.
         with self._sender._loaded_remote_agents_lock:
             if self._sender._unreleased_statuses or self._sender._agent_failed:
-                raise RuntimeError("KV sleep refused with unreleased transfer handles")
+                raise ResourceBusyError("KV sleep refused with unreleased transfer handles")
 
     def release_after_kv_unmap(self) -> None:
         """Drop only KV registrations. The agent, auxiliary buffers and listeners stay live."""
@@ -7521,6 +7637,8 @@ class TransferWorker:
         with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
             if not sender._sleep_fenced or not self._receiver._sleep_fenced:
                 raise RuntimeError("KV unmap requires a fenced transfer worker")
+            # The hot page table includes sparse DRAM pools remapped with the GPU
+            # tier. The retained cold HOST tier is not in this registration set.
             while self._kv_registrations:
                 desc = self._kv_registrations[-1]
                 self._agent.deregister_memory(desc)
@@ -7542,6 +7660,8 @@ class TransferWorker:
                 receiver._refresh_registrations = set(receiver._sender_ep_instance_map)
 
     def restore_kv_registrations(self, *, deadline: float | None = None) -> None:
+        if deadline is None and self._config.rx_timeout_s is not None:
+            deadline = time.monotonic() + self._config.rx_timeout_s
         register_with_deadline(
             self._restore_kv_registrations, self._config.device_id, deadline=deadline
         )
@@ -7733,6 +7853,7 @@ class TransferWorker:
                 context_first_ownership=self._config.context_first_ownership,
                 rank_info_auth_key=self._rank_info_auth_key,
             )
+            self._sender._shared_ucx_progress = self._config.agent_num_threads == 0
             self._receiver = Receiver(
                 self._peer_registrar,
                 self._agent,
@@ -7889,7 +8010,7 @@ class TransferWorker:
                 return False
             pending = []
             active = False
-            for status, task, retired in sender._unreleased_statuses:
+            for status, task, peer_rank, retired in sender._unreleased_statuses:
                 succeeded = False
                 try:
                     if status.in_progress:
@@ -7911,7 +8032,7 @@ class TransferWorker:
                     retired.set()
                 else:
                     active |= status.in_progress
-                    pending.append((status, task, retired))
+                    pending.append((status, task, peer_rank, retired))
             sender._unreleased_statuses[:] = pending
             if active:
                 return False

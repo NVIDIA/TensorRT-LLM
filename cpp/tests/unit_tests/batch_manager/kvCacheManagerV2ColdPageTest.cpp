@@ -880,6 +880,9 @@ TEST(KvCacheManagerV2ColdPageTest, SleepRecoversAfterEvictionButBeforeUnmapping)
 
     storage.releaseSlot(lifeCycle, kHotLevel, std::move(reserved[lifeCycle].front()));
     reserved[lifeCycle].clear();
+    EXPECT_THROW(manager->releaseGpuMemory(false, [] { throw ResourceBusyError("consumer busy"); }), ResourceBusyError);
+    ASSERT_TRUE(manager->isMemoryReady());
+    ASSERT_TRUE(cache->isActive());
     for (int cycle = 0; cycle != 2; ++cycle)
     {
         manager->releaseGpuMemory(false, beforeUnmap);

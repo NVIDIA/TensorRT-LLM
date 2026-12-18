@@ -6518,14 +6518,13 @@ def create_py_executor_resources(
     # no size exposed to Python; the memory monitor names them by measuring.
     with monitor_startup.region(monitor_names.REGION_KV_TRANSFER_BUFFERS,
                                 per_executor=True):
+        if (cache_transceiver_config is not None
+                and cache_transceiver_config.enable_kv_sleep
+                and llm_args.sleep_config is None):
+            raise ValueError("enable_kv_sleep requires sleep_config")
         kv_cache_transceiver = create_kv_cache_transceiver(
-            mapping,
-            dist,
-            kv_cache_manager,
-            attention_type,
-            cache_transceiver_config,
-            mamba_cache_manager,
-            enable_kv_sleep=llm_args.sleep_config is not None)
+            mapping, dist, kv_cache_manager, attention_type,
+            cache_transceiver_config, mamba_cache_manager)
 
     waiting_queue_policy = (scheduler_config.waiting_queue_policy
                             if scheduler_config is not None else

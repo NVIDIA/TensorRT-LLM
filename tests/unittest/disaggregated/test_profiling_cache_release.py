@@ -17,7 +17,7 @@ from tensorrt_llm._torch.disaggregation.native.kv_sleep import (
 )
 from tensorrt_llm._torch.disaggregation.native.transfer import Sender, TransferWorker
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.region_lifecycle import MemoryRegionLifecycle
+from tensorrt_llm._torch.pyexecutor.kv_cache.memory_lifecycle import MemoryRegionLifecycle
 
 pytestmark = pytest.mark.cpu_only
 
@@ -181,7 +181,7 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
 ) -> None:
     from tensorrt_llm._torch.disaggregation.native import registration
 
-    worker._config = SimpleNamespace(agent_buffer_size_mb=1, device_id=0)
+    worker._config = SimpleNamespace(agent_buffer_size_mb=1, device_id=0, rx_timeout_s=60)
     worker._agent.bounce_enabled = True
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._shutdown_complete = True
@@ -203,11 +203,16 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
     sender._worker_threads = []
     worker._receiver._sessions_lock = threading.Lock()
     worker._receiver._sessions = {1: object()}
-    worker._receiver._sender_ep_instance_map = {"ctx": SimpleNamespace(sender_endpoints=["a", "b"])}
+    peer = SimpleNamespace(sender_endpoints=["a", "b"], shared_ucx_progress=False)
+    worker._receiver._sender_ep_instance_map = {"ctx": peer}
     worker._receiver._sleep_tracker = None
     with pytest.raises(RuntimeError, match="KV sleep was not enabled"):
         worker.prepare_sleep()
     worker._receiver._sleep_tracker = SleepWriterTracker()
+    with pytest.raises(RuntimeError, match="TRTLLM_NIXL_NUM_THREADS=0"):
+        worker.prepare_sleep()
+    peer.shared_ucx_progress = True
+    transceiver.kv_transfer_timeout_ms = 60000
     for attr in (
         "_send_sessions",
         "_recv_sessions",
@@ -245,10 +250,25 @@ def test_sleep_keeps_agent_and_listeners_and_refreshes_only_kv(
         with pytest.raises(RuntimeError, match="no procfs"):
             worker.prepare_sleep()
         assert not sender._sleep_fenced
-    worker.prepare_sleep()
-    assert sender._sleep_fenced
-    worker.resume_transfers()
-    assert not sender._sleep_fenced
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ResourceBusyError
+
+    region = MemoryRegionLifecycle()
+    region.register("transfer", participant)
+    later = Mock()
+    region.register("later", later)
+    for first in (True, False):
+        region.prepare()
+        assert sender._sleep_fenced
+        if first:
+            sender._unreleased_statuses = [object()]
+        else:
+            later.stop_before_kv_unmap.side_effect = ResourceBusyError("busy")
+        with pytest.raises(ResourceBusyError):
+            region.before_unmap()
+        assert not region.unmapping
+        region.abort()
+        assert not sender._sleep_fenced and not worker._receiver._sleep_fenced
+        sender._unreleased_statuses = []
     sender.shutdown.assert_not_called()
     worker.prepare_sleep()
     worker.stop_for_sleep()
@@ -333,11 +353,12 @@ def test_only_result_sends_retry_interruptibly() -> None:
 @pytest.mark.parametrize(
     "backend,threads,sleep,expected_threads,kv_enabled",
     [
-        ("UCX", None, True, 8, False),
+        ("UCX", None, False, 8, False),
         ("UCX", "8", True, 8, False),
         ("UCX", "0", True, 0, True),
         ("UCX", "0", False, 0, False),
-        ("LIBFABRIC", None, True, 8, True),
+        ("LIBFABRIC", None, False, 8, False),
+        ("LIBFABRIC", None, True, 8, False),
     ],
 )
 def test_sleep_preserves_nixl_progress(
@@ -354,9 +375,14 @@ def test_sleep_preserves_nixl_progress(
     else:
         monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", threads)
     manager = SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1))
+    monkeypatch.setattr(transfer, "use_pure_python_transfer_agent", lambda: False)
+    if sleep and not kv_enabled:
+        with pytest.raises(ValueError, match="enable_kv_sleep"):
+            transfer.TransferWorkerConfig(manager, 0, "peer", enable_kv_sleep=True)
+        return
     worker._config = transfer.TransferWorkerConfig(manager, 0, "peer", enable_kv_sleep=sleep)
     worker._rank_info = SimpleNamespace(instance_name="peer", instance_rank=0)
-    assert worker._config.kv_sleep_enabled is kv_enabled
+    assert worker._config.enable_kv_sleep is kv_enabled
     worker._new_agent()
     assert agent.call_args.kwargs["num_threads"] == expected_threads
 
@@ -380,10 +406,9 @@ def test_transport_rebuild_obeys_wake_deadline(
     from tensorrt_llm.executor.base_worker import BaseWorker
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
-    monkeypatch.setattr(registration, "KV_TRANSPORT_REBUILD_TIMEOUT_S", budget)
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     monkeypatch.setattr(transfer.torch.cuda, "set_device", Mock())
-    worker._config = SimpleNamespace(device_id=0)
+    worker._config = SimpleNamespace(device_id=0, rx_timeout_s=60.0)
 
     def register() -> None:
         entered.set()
@@ -412,8 +437,10 @@ def test_transport_rebuild_obeys_wake_deadline(
     fail_stop = Mock()
     monkeypatch.setattr(hang_detector, "propagate_hard_kill", fail_stop)
     endpoints = [(0, "new", "send-0", "ctx"), (1, "new", "send-1", "")]
-    transport = Mock()
+    transport = Mock(rebuild_timeout_s=60.0)
     region = MemoryRegionLifecycle()
+    publish = Mock(wraps=region.publish)
+    monkeypatch.setattr(region, "publish", publish)
     region.register("transfer", transport)
     region.parked = True
     transport.wake_endpoints.return_value = endpoints[int(placement == "follower")]
@@ -456,13 +483,15 @@ def test_transport_rebuild_obeys_wake_deadline(
         peer = {}
 
         def send(message: dict, **_: object) -> None:
+            assert 0 < message["wake_remaining"] <= budget
             peer.update(message)
 
         def recv(**_: object) -> dict:
             return {
                 "status": "ok",
-                "rebuild_transport": True,
-                "transport_endpoint": {"transfer": endpoints[1]},
+                "rebuild_regions": True,
+                "rebuild_timeout_s": 60.0,
+                "region_record": {"transfer": endpoints[1]},
                 "phase": peer["action"],
                 "op_id": peer["op_id"],
             }
@@ -477,7 +506,9 @@ def test_transport_rebuild_obeys_wake_deadline(
         leader._fail_stop_divergent_sleep_wakeup = group_failed
 
         def wake() -> None:
-            leader._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
+            leader._multi_rank_sleep_wakeup(
+                "wakeup", [ExecutorMemoryType.KV_CACHE], deadline=time.monotonic() + budget
+            )
     else:
         follower = object.__new__(protocol.PyExecutor)
         follower.device_id = 0
@@ -492,11 +523,12 @@ def test_transport_rebuild_obeys_wake_deadline(
             "target_action": action.WAKEUP,
             "op_id": "wake",
             "tags": ["kv_cache"],
+            "wake_remaining": budget,
         }
 
         def messages() -> Iterator[dict]:
             yield {**common, "action": action.MATERIALIZE}
-            yield {**common, "action": action.REGISTER_TRANSPORT}
+            yield {**common, "action": action.REBUILD_REGIONS}
             if not expires:
                 yield {
                     **common,
@@ -506,8 +538,8 @@ def test_transport_rebuild_obeys_wake_deadline(
                 }
                 yield {
                     **common,
-                    "action": action.PUBLISH_TRANSPORT,
-                    "transport_endpoints": [{"transfer": item} for item in endpoints],
+                    "action": action.PUBLISH_REGIONS,
+                    "region_records": [{"transfer": item} for item in endpoints],
                 }
             yield {"action": action.SHUTDOWN}
 
@@ -547,6 +579,8 @@ def test_transport_rebuild_obeys_wake_deadline(
                 release.set()
                 future.result(timeout=1)
                 assert registered == [worker._agent]
+                deadline = transport.rebuild_after_kv_map.call_args.kwargs["deadline"]
+                assert publish.call_args.args[1] == deadline
                 transport.publish_wake_endpoints.assert_called_once_with(
                     endpoints[:1] if placement == "single" else endpoints
                 )

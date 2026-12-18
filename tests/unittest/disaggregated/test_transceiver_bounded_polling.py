@@ -941,6 +941,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         nixl_num_workers=None,
         enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
+        enable_kv_sleep=False,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)

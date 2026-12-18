@@ -49,7 +49,7 @@ from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
-from tensorrt_llm._torch.pyexecutor.kv_cache.region_lifecycle import (
+from tensorrt_llm._torch.pyexecutor.kv_cache.memory_lifecycle import (
     MemoryRegionLifecycle,
     MemoryRegionParticipant,
 )

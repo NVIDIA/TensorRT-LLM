@@ -626,7 +626,6 @@ def _create_transceiver_in_thread(
     config,
     results,
     errors,
-    enable_kv_sleep,
 ):
     """Thread target: create one KvCacheTransceiverV2."""
     try:
@@ -635,7 +634,6 @@ def _create_transceiver_in_thread(
             dist=dist_mock,
             kv_cache_manager=cache_manager,
             cache_transceiver_config=config,
-            enable_kv_sleep=enable_kv_sleep,
         )
         results[rank] = tc
     except Exception as e:
@@ -650,8 +648,6 @@ def create_instance_transceivers(
     config: CacheTransceiverConfig,
     is_mla: bool,
     cp_size: int = 1,
-    *,
-    enable_kv_sleep: bool = False,
 ) -> List[KvCacheTransceiverV2]:
     """Create KvCacheTransceiverV2 for all ranks via threaded init.
 
@@ -707,7 +703,6 @@ def create_instance_transceivers(
                 config,
                 results,
                 errors,
-                enable_kv_sleep,
             ),
         )
         threads.append(t)
@@ -2176,7 +2171,12 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
         peers = []
         for manager in managers:
             (peer,) = create_instance_transceivers(
-                1, 1, False, [manager], config, False, enable_kv_sleep=bool(peers)
+                1,
+                1,
+                False,
+                [manager],
+                config.model_copy(update={"enable_kv_sleep": bool(peers)}),
+                False,
             )
             cleanup.callback(peer.shutdown)
             assert "#" not in peer._context_info_endpoint

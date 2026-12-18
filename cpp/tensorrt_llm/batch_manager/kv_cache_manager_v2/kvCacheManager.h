@@ -175,6 +175,7 @@ public:
     //! Discard also releases HOST backing, invalidates reusable blocks, and releases stats-excluded cache pages in
     //! place.
     //! beforeUnmap runs under the manager lock after offload and held-slot checks. It must not reenter the manager.
+    //! Throw ResourceBusyError to refuse unmapping while external registrations are still usable.
     void releaseGpuMemory(bool discard = false, std::function<void()> const& beforeUnmap = {});
 
     //! Check capacity after the specified internal caches retire, without changing cache state.

@@ -1909,6 +1909,8 @@ class KVCacheManager:
                 reusable pages are best effort.
             before_unmap: Stop external consumers after offload and slot checks.
                 Runs under the manager lock and must not call back into the manager.
+                Raise ResourceBusyError to request rollback if all consumers can resume.
+                Other callback exceptions leave the manager failed.
 
         Repeating the same released mode is a no-op. Changing that mode raises
         RuntimeError. Capacity or allocation failure may require recovery; check

@@ -708,6 +708,16 @@
           "description": "The communication backend type to use for the cache transceiver.",
           "title": "Backend"
         },
+        "enable_kv_sleep": {
+          "default": false,
+          "description": "Allow the Python NIXL transceiver to release and restore KV pools. Requires sleep_config and shared UCX progress on both peers. Leave disabled for weights-only sleep. kv_transfer_timeout_ms sets the default registration budget on wake.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Enable Kv Sleep",
+          "type": "boolean"
+        },
         "enable_nixl_numa_affinity": {
           "default": false,
           "description": "Opt-in NUMA pinning for NIXL agent and backend initialization (spawned NIXL progress, listener, and UCX threads) to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Applies to the Python (v2) transceiver with the C++ NIXL bindings agent only when worker-level NUMA affinity is opted out (TLLM_NUMA_AWARE_WORKER_AFFINITY=0); when worker-level affinity is active (unset or 1), the worker policy already governs thread placement and setting this flag to True logs a one-time warning and has no effect.",

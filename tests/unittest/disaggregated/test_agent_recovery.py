@@ -187,7 +187,7 @@ def test_recovery_retains_owners_until_they_are_physically_retired(worker, task,
         worker._receiver._sessions[73] = object()
     else:
         task._native_inflight = 1
-        sender._unreleased_statuses = [(status, task, retired)]
+        sender._unreleased_statuses = [(status, task, 11, retired)]
     assert not worker._recover_transfer_agent(0)
     old.shutdown.assert_not_called()
     transfer._create_nixl_agent.assert_not_called()
@@ -228,7 +228,7 @@ def test_recovery_deadline_preserves_roots_and_keeps_admission_fenced(
         worker._receiver._sessions[73] = object()
     elif stage == "write":
         task._native_inflight = 1
-        sender._unreleased_statuses = [(Mock(in_progress=True), task, retired)]
+        sender._unreleased_statuses = [(Mock(in_progress=True), task, 11, retired)]
     worker._request_agent_recovery(0)
     thread = worker._agent_recovery_thread
     try:
@@ -294,7 +294,8 @@ def test_failed_peer_replay_retries_without_new_registration(worker, task, monke
 def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monkeypatch, late):
     sender = worker._sender
     sender._agent_failed = False
-    sender._recover_agent = None  # Synchronous import, as in the Python agent.
+    sender._recover_agent = None
+    sender._peer_refresh_enabled = True
     sender._messenger = Mock(endpoint="ctx0")
     sender._rank_info_auth_key = b"key"
     sender._loaded_remote_agents.clear()
@@ -308,13 +309,6 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
 
     sender._agent.load_remote_agent.side_effect = load
     sender._agent.invalidate_remote_agent.side_effect = loaded.pop
-    monkeypatch.setattr(
-        transfer.RankInfo,
-        "from_bytes",
-        lambda data: SimpleNamespace(
-            instance_name="decode", instance_rank=11, transfer_engine_info=data
-        ),
-    )
     receiver = object.__new__(transfer.Receiver)
     receiver._shutdown = True
     receiver._sessions_lock = threading.Lock()
@@ -363,7 +357,18 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
 
     monkeypatch.setattr(transfer, "receive_ready_replies", replies)
     params = transfer.DisaggregatedParams(ctx_info_endpoint="ctx-info")
-    receiver._registrar.self_rank_info.to_bytes.return_value = b"initial"
+    receiver._registrar.self_rank_info = transfer.RankInfo(
+        instance_name="decode",
+        instance_rank=11,
+        tp_size=12,
+        tp_rank=11,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint="gen",
+        transfer_engine_info=b"initial",
+    )
     with pytest.raises(transfer.PeerRegistrationError, match="timed out"):
         receiver._get_sender_info(params)
     assert loaded == {"decode11": b"initial"} and not receiver._sender_ep_instance_map
@@ -374,7 +379,7 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     for version, descriptor in enumerate((b"first", b"second"), start=1):
         receiver._kv_binding_version = version
         receiver._refresh_registrations = set(receiver._sender_ep_instance_map)
-        receiver._registrar.self_rank_info.to_bytes.return_value = descriptor
+        receiver._registrar.self_rank_info.transfer_engine_info = descriptor
         if version == 2:
             with monkeypatch.context() as patch:
                 patch.setattr("resource.getrlimit", lambda _: (32, 32))
@@ -394,16 +399,29 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         assert deliver(stale) == [transfer.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
     assert receiver._get_sender_info(params) is info and len(frames) == 3
     assert loaded == {"decode11": b"second"}
-    # A v6 peer can ignore the proof and still acknowledge the original registration.
+    # Neither a plain v6 ACK nor a refresh ACK without publication fencing is sufficient.
     receiver._refresh_registrations = {"ctx-info"}
-    monkeypatch.setattr(
-        transfer,
-        "receive_ready_replies",
-        lambda *a, **kw: iter([("ctx0", [transfer.MessageType.REGISTER_RANK_INFO_ACK])]),
-    )
-    with pytest.raises(transfer.PeerIncompatibleError, match="versioned KV refresh"):
+    for ack in (transfer.MessageType.REGISTER_RANK_INFO_ACK, b"REGISTER_RANK_INFO_REFRESH_ACK"):
+        receiver._incompatible_peers.clear()
+        monkeypatch.setattr(
+            transfer, "receive_ready_replies", Mock(return_value=iter([("ctx0", [ack])]))
+        )
+        with pytest.raises(transfer.PeerIncompatibleError, match="versioned KV refresh"):
+            receiver._get_sender_info(params)
+        assert receiver._refresh_registrations == {"ctx-info"}
+
+    receiver._sleep_tracker = SleepWriterTracker()
+    receiver._incompatible_peers.clear()
+
+    def progress_ack(*args, **kwargs):
+        yield "ctx0", deliver(frames[-1])
+
+    monkeypatch.setattr(transfer, "receive_ready_replies", progress_ack)
+    sender._shared_ucx_progress = False
+    with pytest.raises(transfer.PeerIncompatibleError, match="shared UCX progress"):
         receiver._get_sender_info(params)
-    assert receiver._refresh_registrations == {"ctx-info"}
+    sender._shared_ucx_progress = True
+    assert receiver._get_sender_info(params).shared_ucx_progress
 
     sender._agent_failed = True
     worker._receiver._kv_binding_version = 2
@@ -416,6 +434,54 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     sender._agent.load_remote_agent.assert_called_once_with("decode11", b"second")
     assert deliver(frames[1]) == [transfer.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
     assert sender._remote_agent_descriptors == {"decode11": b"second"}
+
+
+def test_refresh_fences_stale_publications_and_queued_writes(worker, task):
+    sender = worker._sender
+    sender._agent_failed = False
+    sender._sessions_lock = threading.Lock()
+    sender._sessions = {}
+    sender._retired_rids = {}
+    sender._pre_cancelled_rids = {}
+    sender._save_peer_req_info = Mock()
+    sender._send_failed_result_to_receiver = Mock()
+    receiver = object.__new__(transfer.Receiver)
+    receiver._shutdown = True
+    receiver._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="decode", instance_rank=11)
+    )
+    receive = transfer.KVRecvTask(
+        73, SimpleNamespace(block_ids_per_layer_groups=[]), 0, task._params, aux_slot=0
+    )
+    receive._enforce_physical_ownership = False
+    token = b"report-token-123"
+
+    def publish(version):
+        receiver._kv_binding_version = version
+        info = receiver._build_recv_req_info(receive)
+        data = info.to_bytes()
+        if not version:
+            assert "kv_binding_version" not in transfer.msgpack.unpackb(data, raw=False)
+        sender._respond_with_kv(b"route", [transfer.MessageType.REQUEST_DATA, data, token])
+        return info
+
+    sender._peer_kv_bindings.record("decode11", 2, b"new")
+    for version in (0, 1, 3):
+        info = publish(version)
+        sender._save_peer_req_info.assert_not_called()
+        sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=True)
+        rejected = sender._send_failed_result_to_receiver.call_args.args[0]
+        assert rejected.kv_result_report_token == token
+        sender._send_failed_result_to_receiver.reset_mock()
+    info = publish(2)
+    sender._save_peer_req_info.assert_called_once_with(info)
+    sender._send_failed_result_to_receiver.assert_not_called()
+
+    # A write parked before the refresh must also fail at submission.
+    with pytest.raises(transfer._TransferNotSubmittedError, match="KV binding changed"):
+        submit(sender, task, 0)
+    sender._agent.submit_transfer_requests.assert_not_called()
+    assert not sender._peer_transfer_counts
 
 
 def test_reciprocal_peer_refresh_keeps_unrelated_transfers_running(worker, task, monkeypatch):
@@ -525,7 +591,7 @@ def test_recovery_releases_terminal_outbound_handles_before_inbound_drain(worker
 
     status.wait.side_effect = complete
     task._native_inflight = 1
-    sender._unreleased_statuses = [(status, task, outbound_retired)]
+    sender._unreleased_statuses = [(status, task, 11, outbound_retired)]
     worker._receiver._sessions[73] = object()
 
     assert not worker._recover_transfer_agent(0)
@@ -1019,6 +1085,7 @@ def test_disconnect_reload_failures_stay_peer_local_until_peer_is_heard_from(
         unique_rid=99,
         context_first=False,
         wants_no_submission_result=False,
+        kv_binding_version=0,
         slice_id=None,
     )
     monkeypatch.setattr(transfer.RecvReqInfo, "from_bytes", Mock(return_value=req_info))
@@ -1385,6 +1452,7 @@ def test_prepare_sleep_retires_unused_adp_peer_publications_and_sweeps_without_s
 @pytest.mark.parametrize("initial_cancel_queued", [False, True])
 def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     initial_cancel_queued: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import numpy as np
 
@@ -1481,6 +1549,7 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
             kv_cache_size_bytes=0,
             _receiver=receiver,
             _sender_endpoints={"ctx", "ctx-unused"} if silent_candidate else {"ctx"},
+            _sleep_sender_info=None,
             _retirement=None,
             _logical_outcomes=transfer._LogicalOutcomes(),
         )
@@ -1597,17 +1666,24 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
         for endpoint in ("ctx", "ctx-unused")
     }
     sender._sessions.clear()
+    monkeypatch.setattr(transfer, "_SLEEP_DRAIN_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(receiver._sleep_tracker, "_WAIT_SECONDS", 0.01)
     with pytest.raises(RuntimeError, match="retirement unconfirmed"):
         tw.prepare_sleep()
-    assert len(delivered) == 4
     receiver._process_session_quiesced([b"SESSION_QUIESCED", b"0", b"601"])
     with pytest.raises(RuntimeError, match="retirement unconfirmed"):
         tw.prepare_sleep()
-    assert len(delivered) == 6  # The silent, unused ADP candidate still needs proof.
+    # The silent, unused ADP candidate still needs proof.
+    assert set(receiver._sleep_tracker.pending) == {(601, 1)}
+    monkeypatch.setattr(transfer, "_SLEEP_DRAIN_TIMEOUT_S", 2)
     waiting = threading.Event()
     wait = receiver._sleep_tracker._changed.wait
 
+    before_retry = len(delivered)
+
     def wait_for_reply(timeout):
+        if len(delivered) <= before_retry + 2:
+            return wait(timeout)
         waiting.set()
         return wait(timeout)
 
@@ -1621,19 +1697,61 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     tw.prepare_sleep()
     listener.join(timeout=2)
     assert receiver._sleep_fenced and not receiver._sleep_tracker
-    assert len(delivered) == 8
+    assert not receiver._sleep_tracker.full
 
 
-def test_unconfirmed_writer_capacity_requires_restart(monkeypatch):
+def test_unconfirmed_writer_capacity_recovers_after_drain(monkeypatch):
     tracker = SleepWriterTracker()
     monkeypatch.setattr(tracker, "_MAX_WRITERS", 1)
     token = {(transfer.WriteMetaType.AUX, b"token")}
     tracker.track({(1, 0): token, (2, 0): token}, ("gen", 0), {"ctx"})
-    assert len(tracker.pending) == 1
+    assert len(tracker.pending) == 2 and tracker.full
     tracker.quiesced(1, 0)
-    assert tracker
-    with pytest.raises(RuntimeError, match="capacity exceeded"):
-        tracker.wait_for_retirement(0)
+    assert tracker.full
+    tracker.quiesced(2, 0)
+    assert not tracker and not tracker.full
+
+
+def test_only_fresh_replacement_at_original_rank_retires_writer(monkeypatch):
+    from tensorrt_llm._torch.disaggregation.native import kv_sleep, messenger
+
+    tracker = SleepWriterTracker()
+    sender = SimpleNamespace(instance_name="old", sender_endpoints=["ctx0", "ctx1"])
+    receiver = SimpleNamespace(
+        _rank_info_auth_key=b"key",
+        _sessions_lock=threading.Lock(),
+        _sender_ep_instance_map={"bootstrap": sender},
+        send_cancel_to_senders=Mock(),
+    )
+    token = {(transfer.WriteMetaType.KV, b"token")}
+    tracker.track({(3, 0): token, (3, 1): token}, ("gen", 0), set(), ("old", ("ctx0", "ctx1")))
+    dealers = {}
+
+    def connect(mode, endpoint):
+        dealers[endpoint] = Mock()
+        return dealers[endpoint]
+
+    def replies(*args, **kwargs):
+        _, nonce, _ = dealers["ctx0"].try_send.call_args.args[0]
+        for name, rank, challenge in (
+            (b"old", b"0", nonce),
+            (b"new", b"1", nonce),
+            (b"new", b"0", b"stale"),
+            (b"new", b"0", nonce),
+        ):
+            assert len(tracker.pending) == 2
+            proof = kv_sleep.writer_proof(b"key", challenge, "ctx0", name, rank)
+            yield "ctx0", [name, rank, proof]
+        raise TimeoutError("ctx1 unavailable")
+
+    monkeypatch.setattr(messenger, "ZMQMessenger", connect)
+    monkeypatch.setattr(messenger, "receive_ready_replies", replies)
+    tracker.progress_drain(receiver)
+    tracker._probe.join(timeout=2)
+    assert set(tracker.pending) == {(3, 1)}
+    assert not receiver._sender_ep_instance_map
+    for dealer in dealers.values():
+        dealer.stop.assert_called_once()
 
 
 def test_sleep_refuses_exported_kv_fabric(worker, monkeypatch):
@@ -1687,8 +1805,10 @@ def test_sleep_refuses_exported_kv_fabric(worker, monkeypatch):
     assert fabric_writer.refusal_reason() is not None
 
     # stop_for_sleep also refuses before prepare_shutdown / release_after_kv_unmap.
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ResourceBusyError
+
     sender._sleep_fenced = True
-    with pytest.raises(RuntimeError, match="imported KV fabric mappings"):
+    with pytest.raises(ResourceBusyError, match="imported KV fabric mappings"):
         tw.stop_for_sleep()
     worker.prepare_shutdown.assert_not_called()
 

@@ -151,9 +151,7 @@ def create_kv_cache_transceiver(
     kv_cache_manager: KVCacheManager | KVCacheManagerV2,
     attention_type: AttentionTypeCpp,
     cache_transceiver_config: CacheTransceiverConfig,
-    mamba_cache_manager: Optional[BaseMambaCacheManager] = None,
-    *,
-    enable_kv_sleep: bool = False,
+    mamba_cache_manager: Optional[BaseMambaCacheManager] = None
 ) -> Optional["KvCacheTransceiver"]:
     resolve_cache_transceiver_config(cache_transceiver_config)
     lifecycle_policy = getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
@@ -162,6 +160,9 @@ def create_kv_cache_transceiver(
                        cache_transceiver_config.transceiver_runtime != "PYTHON")
     # Python ranks report policy errors through their startup collective.
     if bypasses_python:
+        if (cache_transceiver_config is not None
+                and cache_transceiver_config.enable_kv_sleep):
+            raise ValueError("enable_kv_sleep requires Python NIXL")
         if lifecycle_policy not in (None, "0", "1"):
             raise ValueError(f"{_KV_LIFECYCLE_ENFORCEMENT_ENV} must be 0 or 1")
         if lifecycle_policy == "1":
@@ -255,11 +256,8 @@ def create_kv_cache_transceiver(
             KvCacheTransceiverV2
         logger.info("Using KvCacheTransceiverV2")
         # MambaHybridCacheManagerV2 contains both the KV and Mamba pools.
-        return KvCacheTransceiverV2(mapping,
-                                    dist,
-                                    kv_cache_manager,
-                                    cache_transceiver_config,
-                                    enable_kv_sleep=enable_kv_sleep)
+        return KvCacheTransceiverV2(mapping, dist, kv_cache_manager,
+                                    cache_transceiver_config)
 
     # Explicit legacy runtime: transceiver_runtime is None or "CPP".
     validate_transfer_mapping(mapping)

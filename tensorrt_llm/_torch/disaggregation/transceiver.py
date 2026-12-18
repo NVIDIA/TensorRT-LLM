@@ -68,6 +68,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     _RequestNotSent,
     _validate_rank_info_auth_key,
     agent_recovery_supported,
+    validate_kv_sleep_progress,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellation,
@@ -305,6 +306,8 @@ def _select_lifecycle_ownership(
     communicator = None
     failure = None
     try:
+        if config.enable_kv_sleep:
+            validate_kv_sleep_progress()
         setting = os.getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
         legacy_fp4 = os.getenv(_FP4_MLA_OWNERSHIP_BRIDGE_ENV, "0") == "1"
         if setting not in (None, "0", "1"):
@@ -447,8 +450,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         dist: Distributed,
         kv_cache_manager: KVCacheManagerV2,
         cache_transceiver_config: CacheTransceiverConfig,
-        *,
-        enable_kv_sleep: bool = False,
     ):
         if not isinstance(kv_cache_manager, KVCacheManagerV2):
             raise ValueError(
@@ -563,7 +564,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 kv_cache_manager=kv_cache_manager,
                 device_id=self._device_id,
                 instance_name=self._instance_name,
-                enable_kv_sleep=enable_kv_sleep,
+                enable_kv_sleep=cache_transceiver_config.enable_kv_sleep,
                 # Context-only requests are released after KV transfer completes, so many batches
                 # can be in-flight simultaneously. AuxBuffer holds only small CPU metadata, so a
                 # large multiplier is cheap.

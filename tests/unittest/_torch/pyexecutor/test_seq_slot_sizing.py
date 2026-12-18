@@ -1153,7 +1153,7 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
         dist=SimpleNamespace(),
         resources=resources,
         mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
-        llm_args=SimpleNamespace(extra_resource_managers={}, sleep_config=None),
+        llm_args=SimpleNamespace(extra_resource_managers={}),
         ctx_chunk_config=None,
         model_engine=engine,
         max_batch_size=2,
@@ -1227,7 +1227,6 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
     llm_args = SimpleNamespace(
         extra_resource_managers={},
         env_overrides={"TRTLLM_DISAGG_ROLE": role},
-        sleep_config=None,
         cache_transceiver_config=None,
     )
     util_module.create_py_executor_resources(

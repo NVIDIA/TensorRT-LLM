@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -3762,8 +3763,34 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     });
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
-        .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
-            nb::arg("before_unmap") = nb::none(), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "release_gpu_memory",
+            [](kv::KvCacheManager& self, bool discard, std::function<void()> const& beforeUnmap)
+            {
+                if (!beforeUnmap)
+                {
+                    return self.releaseGpuMemory(discard);
+                }
+                self.releaseGpuMemory(discard,
+                    [&beforeUnmap]
+                    {
+                        nb::gil_scoped_acquire acquire;
+                        try
+                        {
+                            beforeUnmap();
+                        }
+                        catch (nb::python_error const& error)
+                        {
+                            // Only an explicit refusal guarantees that the consumer can resume.
+                            if (!error.matches(sResourceBusyError))
+                            {
+                                throw;
+                            }
+                            throw kv::ResourceBusyError(nb::cast<std::string>(nb::str(error.value())));
+                        }
+                    });
+            },
+            nb::arg("discard") = false, nb::arg("before_unmap") = nb::none(), nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
             nb::arg("retiring") = nb::make_tuple(), nb::call_guard<nb::gil_scoped_release>())
         .def("is_memory_ready", &kv::KvCacheManager::isMemoryReady, nb::call_guard<nb::gil_scoped_release>())

@@ -33,7 +33,7 @@ _FD_RESERVE = 64
 _FDS_PER_PEER_RANK = 16
 
 
-_KV_REFRESH = b"tensorrt_llm.native.refresh_kv.v1"
+_KV_REFRESH = b"tensorrt_llm.native.refresh_kv.v2"
 
 
 class PeerBindingRefresh:
@@ -41,10 +41,12 @@ class PeerBindingRefresh:
 
     The sender holds its descriptor lock across validation, fencing and import.
     The version is a high-water mark, independent of native import success.
+    The v2 proof and ACK require both peers to fence REQUEST_DATA by that version.
     """
 
     ACK = b"REGISTER_RANK_INFO_ACK"
-    REFRESH_ACK = b"REGISTER_RANK_INFO_REFRESH_ACK"
+    SHARED_PROGRESS = b"_SHARED_UCX"
+    REFRESH_ACK = b"REGISTER_RANK_INFO_REFRESH_ACK_V2"
 
     def __init__(self) -> None:
         self._latest: dict[str, tuple[int, bytes]] = {}
@@ -52,6 +54,11 @@ class PeerBindingRefresh:
     def accepts(self, peer: str, version: int, descriptor: bytes) -> bool:
         previous = self._latest.get(peer)
         return previous is None or version > previous[0] or previous == (version, descriptor)
+
+    def matches_publication(self, peer: str, version: int) -> bool:
+        """A destination belongs to the exact binding its receiver published."""
+        previous = self._latest.get(peer)
+        return type(version) is int and version == (previous[0] if previous else 0)
 
     def record(self, peer: str, version: int, descriptor: bytes) -> None:
         # A failed import must still fence stale requests and allow an exact retry.

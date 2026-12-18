@@ -17,11 +17,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 import threading
 import time
 import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
+
+import zmq
 
 if TYPE_CHECKING:
     from ..transceiver import KvCacheTransceiverV2
@@ -37,6 +42,10 @@ class KvTransportSleepAdapter:
         self._transport_state: Literal["ready", "prepared", "stopped", "parked", "registering"] = (
             "ready"
         )
+
+    @property
+    def rebuild_timeout_s(self) -> float:
+        return self._tx.kv_transfer_timeout_ms / 1000.0
 
     def validate_sleep_ownership(self) -> None:
         if getattr(self._tx, "_fp4_mla_bridge_enabled", False) or getattr(
@@ -83,7 +92,7 @@ class KvTransportSleepAdapter:
 
     def abort_sleep(self) -> None:
         with self._tx._get_shutdown_lock():
-            if self._transport_state == "prepared":
+            if self._transport_state in ("prepared", "stopped"):
                 self._tx._transfer_worker.resume_transfers()
                 self._transport_state = "ready"
 
@@ -91,8 +100,8 @@ class KvTransportSleepAdapter:
         with self._tx._get_shutdown_lock():
             if self._transport_state != "prepared":
                 raise RuntimeError("KV transport missing PREPARE before unmap")
-            self._transport_state = "stopped"
             self._tx._transfer_worker.stop_for_sleep()
+            self._transport_state = "stopped"
 
     def finish_kv_unmap(self) -> None:
         with self._tx._get_shutdown_lock():
@@ -136,6 +145,7 @@ class _UnprovenWriter:
     receiver_identity: tuple[str, int]
     tokens: set[tuple[WriteMetaType, bytes]] = field(default_factory=set)
     endpoints: set[str] = field(default_factory=set)
+    sender: tuple[str, str] | None = None  # Instance and endpoint at publication.
 
 
 class SleepWriterTracker:
@@ -147,11 +157,18 @@ class SleepWriterTracker:
     def __init__(self) -> None:
         self.pending: dict[tuple[int, int], _UnprovenWriter] = {}
         self._changed = threading.Condition()
-        self._overflow = False
         self._next_retry = 0.0
+        self._probe: threading.Thread | None = None
+        self._probe_offset = 0
 
     def __bool__(self) -> bool:
-        return bool(self.pending) or self._overflow
+        with self._changed:
+            return bool(self.pending)
+
+    @property
+    def full(self) -> bool:
+        with self._changed:
+            return len(self.pending) >= self._MAX_WRITERS
 
     def track_closed_session(self, session: RxSession) -> bool:
         """Keep unproven publications after logical failure, under the session lock."""
@@ -181,7 +198,12 @@ class SleepWriterTracker:
         if not pending:
             return False
         rank = session._receiver._registrar.self_rank_info
-        self.track(pending, (rank.instance_name, rank.instance_rank), session._sender_endpoints)
+        self.track(
+            pending,
+            (rank.instance_name, rank.instance_rank),
+            session._sender_endpoints,
+            session._sleep_sender_info,
+        )
         return True
 
     def track(
@@ -189,23 +211,20 @@ class SleepWriterTracker:
         writers: dict[tuple[int, int], set[tuple[WriteMetaType, bytes]]],
         identity: tuple[str, int],
         endpoints: set[str],
+        sender: tuple[str, tuple[str, ...]] | None = None,
     ) -> None:
         with self._changed:
+            # Already admitted sessions must retain every token. Apply backpressure
+            # at receive admission instead of discarding the last writer's proof.
             for key, tokens in writers.items():
-                if key not in self.pending and len(self.pending) >= self._MAX_WRITERS:
-                    # Losing even one token makes a future unmap unsafe, including
-                    # after all retained records have settled.
-                    if not self._overflow:
-                        from tensorrt_llm import logger
-
-                        logger.error(
-                            "KV writer tracking capacity exceeded. Restart before KV sleep."
-                        )
-                    self._overflow = True
-                    return
                 record = self.pending.setdefault(key, _UnprovenWriter(identity))
                 record.tokens.update(tokens)
-                record.endpoints.update(endpoints)
+                if sender is None:
+                    record.endpoints.update(endpoints)
+                else:
+                    endpoint = sender[1][key[1]]
+                    record.endpoints.add(endpoint)
+                    record.sender = (sender[0], endpoint)
 
     def quiesced(self, rid: int, rank: int) -> None:
         with self._changed:
@@ -250,15 +269,106 @@ class SleepWriterTracker:
                 rid, endpoints, nonblocking=True, receiver_identity=identity
             )
 
-    def wait_for_retirement(self, deadline: float) -> None:
+    def progress_drain(self, receiver: Receiver) -> None:
+        """Do not block the executor's drain vote on a remote socket."""
+        self.retry(receiver)
         with self._changed:
-            if self._overflow:
-                raise RuntimeError("KV writer tracking capacity exceeded. Restart before KV sleep.")
-            timeout = min(self._WAIT_SECONDS, max(0.0, deadline - time.monotonic()))
-            if not self._changed.wait_for(lambda: not self.pending, timeout):
-                peers = sorted(
-                    {endpoint for record in self.pending.values() for endpoint in record.endpoints}
+            if self._probe is not None and self._probe.is_alive():
+                return
+            if not any(record.sender for record in self.pending.values()):
+                return
+            self._probe = threading.Thread(
+                target=self._check_replacements,
+                args=(receiver, time.monotonic() + self._WAIT_SECONDS),
+                name="kv-writer-retirement",
+                daemon=True,
+            )
+            self._probe.start()
+
+    def _check_replacements(self, receiver: Receiver, deadline: float) -> None:
+        """Only the exact publishing rank at its original endpoint can prove replacement."""
+        from .messenger import ZMQMessenger, receive_ready_replies
+        from .transfer import MessageType
+
+        with self._changed:
+            targets = {}
+            for key, record in self.pending.items():
+                if record.sender:
+                    targets.setdefault(record.sender[1], []).append((key, record))
+            if not targets:
+                return
+            # Rotate a bounded batch of fresh sockets even if earlier peers stay silent.
+            peers = list(targets)
+            start = self._probe_offset % len(peers)
+            peers = (peers[start:] + peers[:start])[:16]
+            self._probe_offset = start + len(peers)
+        nonce = secrets.token_bytes(32)
+        dealers = []
+        try:
+            for endpoint in peers:
+                if time.monotonic() >= deadline:
+                    return
+                dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
+                dealers.append(dealer)
+                challenge = writer_proof(receiver._rank_info_auth_key, nonce, endpoint, b"", b"")
+                dealer.try_send([MessageType.KV_WRITER_IDENTITY, nonce, challenge])
+            for response in receive_ready_replies(dealers, deadline=deadline):
+                if response is None:
+                    continue
+                endpoint, frames = response
+                if len(frames) != 3:
+                    continue
+                name, rank, proof = frames
+                expected = writer_proof(receiver._rank_info_auth_key, nonce, endpoint, name, rank)
+                if not name or not hmac.compare_digest(proof, expected):
+                    continue
+                # Publication and retirement take these locks in the same order.
+                with receiver._sessions_lock, self._changed:
+                    for key, record in targets[endpoint]:
+                        if (
+                            self.pending.get(key) is not record
+                            or not record.sender
+                            or str(key[1]).encode() != rank
+                            or record.sender[0].encode() == name
+                        ):
+                            continue
+                        for bootstrap, peer in list(receiver._sender_ep_instance_map.items()):
+                            if (
+                                peer.instance_name == record.sender[0]
+                                and endpoint in peer.sender_endpoints
+                            ):
+                                del receiver._sender_ep_instance_map[bootstrap]
+                        self.quiesced(*key)
+        except (TimeoutError, zmq.ZMQError):
+            # Silence is not proof of retirement.
+            pass
+        finally:
+            for dealer in dealers:
+                dealer.stop()
+
+    def wait_for_retirement(self, receiver: Receiver, deadline: float) -> None:
+        while True:
+            with self._changed:
+                if not self.pending:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    peers = sorted({ep for rec in self.pending.values() for ep in rec.endpoints})
+                    raise RuntimeError(
+                        f"KV writer retirement unconfirmed for {len(self.pending)} writers, peers={peers[:8]}"
+                    )
+                if self._changed.wait_for(
+                    lambda: not self.pending, min(remaining, self._WAIT_SECONDS)
+                ):
+                    return
+            if time.monotonic() < deadline:
+                self.retry(receiver, force=True)
+                self._check_replacements(
+                    receiver, min(deadline, time.monotonic() + self._WAIT_SECONDS)
                 )
-                raise RuntimeError(
-                    f"KV writer retirement unconfirmed for {len(self.pending)} writers, peers={peers[:8]}"
-                )
+
+
+def writer_proof(key: bytes | None, nonce: bytes, endpoint: str, name: bytes, rank: bytes) -> bytes:
+    """Bind a fresh challenge to the contacted writer, its rank and its instance."""
+    payload = b"kv-writer-v1" + nonce + b"\0".join((endpoint.encode(), name, rank))
+    return hmac.digest(key, payload, "sha256") if key else hashlib.sha256(payload).digest()

@@ -285,30 +285,36 @@ Process restore and transport re-registration are separate capabilities.
 
 ### Disaggregated KV sleep
 
-Drain both sides before calling `release(["kv_cache"])`. The worker fences transfers
-and keeps its agent, auxiliary registrations and listeners resident. On
-`resume()`, each rank registers the restored pools. Ranks verify the same
-instance and registration epoch before reopening transfers. A failure after
-memory mutation keeps admission closed and can terminate the worker group.
+KV sleep is off by default. For a worker that releases KV memory, configure
+`SleepConfig()`, KV cache manager V2 and the Python NIXL transceiver with
+`CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON", enable_kv_sleep=True)`.
+This requires the C++ NIXL agent with UCX. Upgrade context workers first and set
+`TRTLLM_NIXL_NUM_THREADS=0` on **all** communicating workers before startup,
+including resident peers. The sleeping worker checks its own setting at startup
+and each known context rank's progress mode before release. Weights-only sleep
+does not require this opt-in or a change to the default eight UCX threads.
 
-Ordinary registration uses the two-frame v6 handshake. Upgrade context workers
-before enabling KV sleep on decode workers. After a remap, decode sends a
-versioned binding and requires a refresh acknowledgement from each context
-rank before publishing a destination. A legacy acknowledgement fails the request.
+Drain both sides before calling `release(["kv_cache"])`. The worker fences
+transfers and keeps its agent, auxiliary registrations and listeners resident.
+A busy resource can refuse release before unmapping and reopen admission.
+A failure after unmapping begins can terminate the worker group. On `resume()`,
+each rank registers the remapped hot pools, including sparse DRAM pools.
+The preserved cold host tier is outside the transfer page table. The default
+transport rebuild budget is `cache_transceiver_config.kv_transfer_timeout_ms`
+(60,000 ms by default). An explicit wake deadline also bounds publication.
+
+Ordinary registration uses the two-frame v6 handshake. After a remap, decode
+requires a versioned refresh acknowledgement from each context rank. It sends
+the new binding version with each destination. Context rejects stale versions
+before submitting a write.
 
 PACT physical ownership, the FP4 MLA ownership bridge and exported KV fabric
-mappings cannot be parked. A failed receive also blocks release until every
-possible writer returns a matching terminal result or confirms quiescence.
-Preparation retries cancellation and waits up to 250 ms for that evidence.
-A timeout leaves the original pools mapped. The worker tracks at most 4,096
-unconfirmed request and rank pairs. If the limit is exceeded or a dead peer
-cannot confirm retirement, stop the old writers and restart the decode worker.
-
-`SleepConfig` preserves the NIXL UCX thread count (default 8). Weights-only
-sleep with `llm.release(["model"])` needs no change. To release KV memory,
-set `TRTLLM_NIXL_NUM_THREADS=0` before startup on all communicating workers,
-including resident peers. With dedicated UCX threads, a release that includes
-`kv_cache` fails validation before any memory is released.
+mappings cannot be parked. Preparation retries cancellation until the five-second
+drain deadline. A matching terminal result, quiescence acknowledgement or fresh
+reply proving that a different instance now owns the original rank endpoint
+retires a writer. Silence leaves the pools mapped. At 4,096 unresolved request
+and rank pairs, new receives pause until evidence frees capacity. If a writer
+permanently loses its endpoint, stop the old writers before restarting decode.
 
 Shared progress reduces the number of connections
 opened on a descriptor change and can reduce split-transfer throughput.
