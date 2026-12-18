@@ -410,13 +410,47 @@ def _apply_video_metadata(
     return {**merged, **given}
 
 
+def _plan_decoded_frames(
+    video_processor: Any,
+    sampler: Optional[VideoFrameSampler],
+    spec: VideoSamplingSpec,
+    source: Mapping[str, Any],
+    delivered: tuple[int, ...],
+    original_count: Optional[int],
+) -> list[int]:
+    """Select positions in the delivered pixels, keeping the source clock for timestamps."""
+    count = len(delivered)
+    fps = source["fps"]
+    duration = source["duration"]
+    # Legacy sparse arrays without indices have a normalized local frame count.
+    legacy_sparse = original_count is not None and original_count != source["total_num_frames"]
+    if legacy_sparse or tuple(source["frames_indices"]) != delivered:
+        # Sparse frames represent the source duration. Keep them unless a request
+        # sets a target or the clip exceeds the model's frame limit.
+        limit = spec.max_frames or getattr(video_processor, "max_frames", None)
+        if spec.num_frames is None and spec.fps is None and (not limit or count <= limit):
+            return list(delivered)
+        if duration is None and fps:
+            duration = source["total_num_frames"] / fps
+        if duration:
+            fps = count / duration
+    elif source["total_num_frames"] > count:
+        # Consecutive frames starting at zero cover only a prefix of the source.
+        duration = count / fps if fps else None
+    elif duration is None and fps:
+        duration = count / fps
+
+    clip = VideoSource(count, fps, duration, available=delivered)
+    return plan_video_frames(video_processor, sampler, spec, clip, count)
+
+
 def prepare_video_inputs(
     videos: Sequence[VideoData],
     kwargs: Mapping[str, Any],
     video_processor: Any = None,
     sampler: Optional[VideoFrameSampler] = None,
 ) -> tuple[list, dict[str, Any]]:
-    """Plan a complete clip as the loader plans a file, and keep a sparse clip as delivered.
+    """Select decoded frames and map their positions back to the source timeline.
 
     Return the frames and the HF processor kwargs: source records as ``video_metadata`` and
     ``do_sample_frames=False``, so the HF processor does not sample again.
@@ -441,20 +475,15 @@ def prepare_video_inputs(
         count = len(pixels)
         source = _source_metadata(record, count)
         delivered = tuple(range(count))
-        if (
-            record.get("total_num_frames") in (None, count)
-            and tuple(source["frames_indices"]) == delivered
-        ):
-            # A complete clip lasts count / fps, the duration the loader records for a file.
-            duration = source["duration"] or (count / source["fps"] if source["fps"] else None)
-            clip = VideoSource(count, source["fps"], duration, available=delivered)
-            indices = plan_video_frames(video_processor, sampler, spec, clip, count)
-            if indices != source["frames_indices"]:
-                if isinstance(pixels, (np.ndarray, torch.Tensor)):
-                    pixels = pixels[indices]
-                else:
-                    pixels = [pixels[i] for i in indices]
-            source["frames_indices"] = indices
+        positions = _plan_decoded_frames(
+            video_processor, sampler, spec, source, delivered, record.get("total_num_frames")
+        )
+        if tuple(positions) != delivered:
+            if isinstance(pixels, (np.ndarray, torch.Tensor)):
+                pixels = pixels[positions]
+            else:
+                pixels = [pixels[i] for i in positions]
+            source["frames_indices"] = [source["frames_indices"][i] for i in positions]
         frames.append(pixels)
         metadata.append(source)
 
