@@ -5,6 +5,7 @@
 
 import asyncio
 import concurrent.futures
+import contextlib
 import gc
 import threading
 import time
@@ -734,6 +735,61 @@ def test_send_rechecks_deadline_after_serialization_before_zmq_submit(
         allow_prepare_finish.set()
         caller_thread.join(timeout=2)
         monkeypatch.setattr(rpc_client_module, "time", time)
+        rpc_client._loop.set_exception_handler(previous_handler)
+        rpc_client.close()
+
+
+@pytest.mark.asyncio
+async def test_send_rechecks_cancel_event_after_serialization_without_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling remote_async(timeout=None) during serialization prevents ZeroMQ submit."""
+    rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
+    loop_errors: list[dict[str, object]] = []
+    previous_handler = rpc_client._loop.get_exception_handler()
+    rpc_client._loop.set_exception_handler(lambda loop, context: loop_errors.append(context))
+
+    prepare_started, allow_prepare_finish = threading.Event(), threading.Event()
+    send_frames: list[bytes] = []
+    orig_prepare = rpc_client._client_socket._prepare_data
+
+    def slow_prepare(obj: object) -> bytes:
+        prepare_started.set()
+        allow_prepare_finish.wait(timeout=5.0)
+        return orig_prepare(obj)
+
+    async def tracked_send_data_async(data: bytes, routing_id: object = None) -> None:
+        send_frames.append(data)
+
+    monkeypatch.setattr(rpc_client._client_socket, "_prepare_data", slow_prepare)
+    monkeypatch.setattr(rpc_client._client_socket, "_send_data_async", tracked_send_data_async)
+
+    caller_task = asyncio.create_task(rpc_client.method().remote_async(timeout=None))
+    try:
+        assert await asyncio.to_thread(prepare_started.wait, 2.0)
+        assert send_frames == []
+
+        # Cancel the caller with no deadline configured; cancel_event alone must stop send.
+        caller_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller_task
+
+        allow_prepare_finish.set()
+        for _ in range(3):
+            drained = threading.Event()
+            rpc_client._loop.call_soon_threadsafe(drained.set)
+            assert await asyncio.to_thread(drained.wait, 2.0)
+        gc.collect()
+        assert send_frames == []
+        assert not rpc_client._pending_futures
+        assert not rpc_client._sending_tasks
+        assert loop_errors == []
+    finally:
+        allow_prepare_finish.set()
+        if not caller_task.done():
+            caller_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await caller_task
         rpc_client._loop.set_exception_handler(previous_handler)
         rpc_client.close()
 
