@@ -233,6 +233,13 @@ _GEN_B_BALANCER = {
 CASES = [
     # ---- the deployments each target serves --------------------------------------------------------------------
     _case("dep2", "dep2", modes=("unset", "auto", "require")),
+    _case("empty-engram-config", "dep2", args=dict(engram_config={})),
+    _case("engram-fabric-context", "dep2", "engram_config.fabric_sharing",
+          args=dict(engram_config=dict(fabric_sharing=dict(role="ctx_import", directory="/shared/run")))),
+    _case("engram-fabric-generation", "dep8", "engram_config.fabric_sharing",
+          args=dict(engram_config=dict(fabric_sharing=dict(role="gen_export", directory="/shared/run")))),
+    _case("engram-fabric-off", "dep32", modes=("off",),
+          args=dict(engram_config=dict(fabric_sharing=dict(role="gen_export", directory="/shared/run")))),
     _case("cep2", "cep2"),
     _case("tep8-dspark", "tep8", modes=("unset", "auto", "require")),
     _case("tep8", "tep8", spec=None),

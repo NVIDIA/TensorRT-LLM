@@ -460,12 +460,14 @@ The PyTorch DeepSeek-V4.1 model can share host Engram tables across nodes in
 one multi-node NVLink (MNNVL) domain. This feature is off by default.
 Generation workers load the weights and scales into host NUMA memory.
 Context GPUs read those bytes directly through a read-only CUDA mapping.
-Each successful import avoids a local copy and a full checkpoint read for that shard.
+An import avoids a second pinned host table. Context workers still read the checkpoint for verification.
+With sharing enabled, `modeling_v2: auto` selects the built-in DeepSeek-V4.1 model.
+Use `modeling_v2: off` to select it explicitly. The `require` mode rejects sharing before loading weights.
 
 Use identical, immutable checkpoints and the same user ID on both workers.
 Enable host NUMA virtual memory management and grant both workers access to the same IMEX channel.
 Keep node-local table sharing enabled. Use a new private directory on a shared filesystem for each launch.
-Create it with mode `0700` before starting either worker. Do not use symbolic links in its path.
+The filesystem must support directory locks. Create the directory with mode `0700` before starting either worker. Do not use symbolic links in its path.
 Treat handle files as credentials. Restrict directory access to trusted workers.
 
 For generation TP4 and context TP2, add this block to the generation worker's
@@ -501,8 +503,8 @@ engram_config:
 - Generation workers publish mode `0600` files after they fill the table.
   A context worker waits up to `timeout_s` seconds per shard (0 to 3600, default 60).
   Zero checks once. The timeout bounds polling, not filesystem calls, CUDA calls or local loading.
-- The importer checks the shard layout and compares up to 64 evenly spaced rows of both tensors against its checkpoint.
-  This sample cannot detect every checkpoint difference. Never share a directory between model versions.
+- The importer checks the layout and compares every weight and scale byte with its checkpoint in bounded chunks.
+  If a replica fails validation or import, the worker tries the remaining replicas within the same polling deadline.
 - The worker logs a warning and loads locally on timeout, unsafe files, unavailable fabric access or failed verification.
   Reserve enough host memory for this fallback. A failed publication preserves the generation worker's local table.
 

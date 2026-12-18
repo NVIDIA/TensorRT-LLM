@@ -103,11 +103,17 @@ def _set_access(address: int, size: int, device: int, flags) -> tuple:
 
 
 def _release(device: int, address: int, size: int, handle) -> None:
+    # A failed synchronization leaves outstanding GPU accesses possible.
+    # Keep the mapping until process exit in that case.
+    try:
+        torch.cuda.synchronize(device)
+    except RuntimeError as error:
+        logger.warning(f"Engram: retaining CUDA mapping after synchronization failed ({error})")
+        return
     with ExitStack() as cleanup:
         cleanup.callback(lambda: _check(cuda.cuMemAddressFree(address, size), "cuMemAddressFree"))
         cleanup.callback(lambda: _check(cuda.cuMemRelease(handle), "cuMemRelease"))
-        cleanup.callback(lambda: _check(cuda.cuMemUnmap(address, size), "cuMemUnmap"))
-        torch.cuda.synchronize(device)
+        _check(cuda.cuMemUnmap(address, size), "cuMemUnmap")
 
 
 class HostNumaMem:

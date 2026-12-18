@@ -14,6 +14,7 @@
 # limitations under the License.
 """Host Engram handle exchange and read-only GPU mappings."""
 
+import fcntl
 import gc
 import os
 import stat
@@ -39,35 +40,89 @@ def test_handle_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     host = Mock(size=4096, granularity=4096)
     host.export_fabric.return_value = bytes(range(64))
     with pytest.raises(TimeoutError):
-        shard.wait(4095, 1, 0)
-    shard.publish(host, 1)
+        next(shard.candidates(4095, 1, 0))
+    shard.publish(host, 0)
     (path,) = tmp_path.iterdir()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert shard.wait(4095, 2, 0) == (bytes(range(64)), 4096, 4096)
+    assert next(shard.candidates(4095, 1, 0)) == (bytes(range(64)), 4096, 4096)
     with pytest.raises(ValueError):
-        shard.wait(4097, 2, 0)
+        next(shard.candidates(4097, 1, 0))
     original = path.read_bytes()
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", Mock(side_effect=OSError("disk error")))
         with pytest.raises(OSError):
-            shard.publish(host, 1)
+            shard.publish(host, 0)
     assert list(tmp_path.iterdir()) == [path]
     assert path.read_bytes() == original
     path.write_bytes(original[:-1])
     with pytest.raises(ValueError):
-        shard.wait(4095, 2, 0)
+        next(shard.candidates(4095, 1, 0))
     path.write_bytes(bytes(32) + original[32:])
     with pytest.raises(ValueError):
-        shard.wait(4095, 2, 0)
+        next(shard.candidates(4095, 1, 0))
     replacement = Mock(size=4096, granularity=4096)
     replacement.export_fabric.return_value = bytes(64)
-    shard.publish(replacement, 1)
+    shard.publish(replacement, 0)
     del host
     gc.collect()
-    assert shard.wait(4095, 2, 0)[0] == bytes(64)
+    assert next(shard.candidates(4095, 1, 0))[0] == bytes(64)
     del replacement
     gc.collect()
     assert not path.exists()
+
+
+@pytest.mark.cpu_only
+def test_publisher_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A concurrent publisher cannot replace a file between the inode check and unlink."""
+    shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
+    host = Mock(size=4096, granularity=4096)
+    host.export_fabric.return_value = bytes(64)
+    operations = []
+    replace, unlink = os.replace, os.unlink
+
+    def check_lock(operation: str) -> None:
+        with _fabric._open_directory(str(tmp_path)) as other:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        operations.append(operation)
+
+    def publish(*args, **kwargs):
+        check_lock("replace")
+        return replace(*args, **kwargs)
+
+    def remove(name, **kwargs):
+        if name.endswith(".fabric"):
+            check_lock("unlink")
+        return unlink(name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", publish)
+        patch.setattr(os, "unlink", remove)
+        shard.publish(host, 0)
+        del host
+        gc.collect()
+    assert operations == ["replace", "unlink"]
+
+
+@pytest.mark.cpu_only
+def test_damaged_replica(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
+    host = Mock(size=4096, granularity=4096)
+    host.export_fabric.return_value = bytes(64)
+    shard.publish(host, 0)
+    shard.publish(host, 1)
+    read = shard._read
+    attempted = []
+
+    def damaged_first(fd: int, key: bytes, nbytes: int):
+        attempted.append(key)
+        if len(attempted) == 1:
+            raise ValueError("truncated record")
+        return read(fd, key, nbytes)
+
+    monkeypatch.setattr(_fabric.FabricShard, "_read", staticmethod(damaged_first))
+    assert next(shard.candidates(4095, 2, 0)) == (bytes(64), 4096, 4096)
+    assert len(set(attempted)) == 2
 
 
 @pytest.mark.cpu_only
@@ -83,19 +138,19 @@ def test_refuse_unsafe_handles(tmp_path: Path) -> None:
     (path,) = folder.iterdir()
     path.chmod(0o644)
     with pytest.raises(PermissionError):
-        shard.wait(1, 1, 0)
+        next(shard.candidates(1, 1, 0))
     path.unlink()
     path.symlink_to(tmp_path / "outside")
     for target in (shard, _fabric.FabricShard(str(link / "private"), "checkpoint", 0, 0, 100, 1)):
         with pytest.raises(OSError):
             target.publish(host, 0)
         with pytest.raises(OSError):
-            target.wait(1, 1, 0)
+            next(target.candidates(1, 1, 0))
     assert path.is_symlink()
     path.unlink()
     os.mkfifo(path, 0o600)
     with pytest.raises(PermissionError):
-        shard.wait(1, 1, 0)
+        next(shard.candidates(1, 1, 0))
     folder.chmod(0o755)
     with pytest.raises(PermissionError):
         shard.publish(host, 0)
@@ -108,7 +163,7 @@ def test_replica_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     clock.monotonic.side_effect = [0, 0.9, 1.1]
     monkeypatch.setattr(_fabric, "time", clock)
     with pytest.raises(TimeoutError):
-        shard.wait(4096, 2, 1)
+        next(shard.candidates(4096, 2, 1))
     clock.sleep.assert_called_once_with(pytest.approx(0.1))
 
 
@@ -121,7 +176,7 @@ def test_replica_placement(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["import", "map", "access", None])
+@pytest.mark.parametrize("failure", ["import", "map", "access", "sync", "unmap", None])
 def test_fabric_cleanup(monkeypatch: pytest.MonkeyPatch, failure: str | None) -> None:
     events = []
     ok = cuda.CUresult.CUDA_SUCCESS
@@ -130,6 +185,8 @@ def test_fabric_cleanup(monkeypatch: pytest.MonkeyPatch, failure: str | None) ->
     def record(name: str, *result: int) -> Callable[..., tuple]:
         def call(*args: object) -> tuple:
             events.append(name)
+            if name == failure == "sync":
+                raise RuntimeError("outstanding device work")
             return (denied if name == failure else ok, *result)
 
         return call
@@ -142,6 +199,15 @@ def test_fabric_cleanup(monkeypatch: pytest.MonkeyPatch, failure: str | None) ->
     monkeypatch.setattr(cuda, "cuMemRelease", record("release"))
     monkeypatch.setattr(cuda, "cuMemAddressFree", record("free"))
     monkeypatch.setattr(torch.cuda, "synchronize", record("sync"))
+    if failure in ("sync", "unmap"):
+        if failure == "sync":
+            _host_memory._release(0, 4096, 4096, 7)
+            assert events == ["sync"]
+        else:
+            with pytest.raises(RuntimeError, match="cuMemUnmap"):
+                _host_memory._release(0, 4096, 4096, 7)
+            assert events == ["sync", "unmap", "release", "free"]
+        return
     if failure in ("import", "map", "access"):
         with pytest.raises(RuntimeError):
             _host_memory.ImportedFabricMem(bytes(64), 4096, 4096, 0)
@@ -228,7 +294,27 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             )
             assert torch.equal(ctx(ids).view(torch.uint8), local(ids).view(torch.uint8))
             # A second load must drop the old views even when the import now fails.
-            for failure in ("denied", "mismatch", "timeout"):
+            assert ctx._fabric is not None and ctx._fabric_config is not None
+            # The preferred replica can have a valid record but an expired handle.
+            descriptor = next(ctx._fabric.candidates(ctx._table_bytes(), 1, 0))
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    _fabric.FabricShard, "candidates", Mock(return_value=iter([descriptor] * 2))
+                )
+                original = cuda.cuMemImportFromShareableHandle
+                attempts = []
+
+                def deny_first(*args):
+                    attempts.append(1)
+                    if len(attempts) == 1:
+                        return (cuda.CUresult.CUDA_ERROR_NOT_PERMITTED,)
+                    return original(*args)
+
+                patch.setattr(cuda, "cuMemImportFromShareableHandle", deny_first)
+                ctx.load_weights([weights])
+                ctx.post_load_weights()
+                assert len(attempts) == 2 and ctx._fabric_views is not None and ctx.weight.is_meta
+            for failure in ("denied", "weight", "scale", "timeout"):
                 with monkeypatch.context() as patch:
                     if failure == "denied":
                         # Refuse the CUDA import. The fallback must still read the local table.
@@ -237,9 +323,9 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                             "cuMemImportFromShareableHandle",
                             Mock(return_value=(cuda.CUresult.CUDA_ERROR_NOT_PERMITTED,)),
                         )
-                    if failure == "mismatch":
-                        # Corrupt only the exported scale. The local checkpoint still matches the baseline.
-                        owner.scale.view(torch.uint8)[0, 0] ^= 1
+                    if failure in ("weight", "scale"):
+                        # Row 1 is outside the 64 evenly spaced rows in a 268-row shard.
+                        getattr(owner, failure).view(torch.uint8)[1, 0] ^= 1
                     if failure == "timeout":
                         for path in tmp_path.glob("*.fabric"):
                             path.unlink()
@@ -247,3 +333,5 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                     ctx.post_load_weights()
                     assert ctx.weight.is_pinned() and ctx._fabric_views is None
                     assert torch.equal(ctx(ids).view(torch.uint8), local(ids).view(torch.uint8))
+                    if failure in ("weight", "scale"):
+                        getattr(owner, failure).view(torch.uint8)[1, 0] ^= 1

@@ -15,6 +15,7 @@
 """Exchange CUDA fabric handles in a private, per-launch directory."""
 
 import contextlib
+import fcntl
 import hashlib
 import os
 import secrets
@@ -26,6 +27,8 @@ import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+
+from tensorrt_llm.logger import logger
 
 from ._host_memory import HostNumaMem, round_up
 
@@ -62,9 +65,23 @@ def _check_file(info: os.stat_result) -> None:
         raise PermissionError("Unsafe Engram handle file")
 
 
+def _lock_directory(fd: int) -> None:
+    """Serialize replacement and conditional removal until the caller closes fd."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Engram handle directory is busy") from None
+            time.sleep(0.01)
+
+
 def _remove(directory: str, name: str, published: os.stat_result) -> None:
     # A restarted worker can replace the file before this mapping goes away.
     with contextlib.suppress(OSError), _open_directory(directory) as fd:
+        _lock_directory(fd)
         if os.path.samestat(published, os.stat(name, dir_fd=fd, follow_symlinks=False)):
             os.unlink(name, dir_fd=fd)
 
@@ -95,8 +112,6 @@ class FabricShard:
         name = key.hex() + ".fabric"
         record = _RECORD.pack(key, host.size, host.granularity, host.export_fabric())
         with _open_directory(self.directory) as fd:
-            with contextlib.suppress(FileNotFoundError):
-                _check_file(os.stat(name, dir_fd=fd, follow_symlinks=False))
             tmp = f".{name}.{secrets.token_hex(16)}"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             out = os.open(tmp, flags, 0o600, dir_fd=fd)
@@ -109,45 +124,61 @@ class FabricShard:
                     _check_file(info)
                 finally:
                     os.close(out)
+                _lock_directory(fd)
+                with contextlib.suppress(FileNotFoundError):
+                    _check_file(os.stat(name, dir_fd=fd, follow_symlinks=False))
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
             finally:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(tmp, dir_fd=fd)
         weakref.finalize(host, _remove, self.directory, name, info)
 
-    def wait(self, nbytes: int, replicas: int, timeout_s: float) -> tuple[bytes, int, int]:
-        """Spread context nodes across generation replicas and share one deadline."""
+    @staticmethod
+    def _read(fd: int, key: bytes, nbytes: int) -> tuple[bytes, int, int]:
+        source = os.open(
+            key.hex() + ".fabric", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+        )
+        try:
+            _check_file(os.fstat(source))
+            data = os.read(source, _RECORD.size + 1)
+        finally:
+            os.close(source)
+        if len(data) != _RECORD.size:
+            raise ValueError("Invalid Engram handle length")
+        identity, size, alignment, handle = _RECORD.unpack(data)
+        if (
+            identity != key
+            or not 0 < alignment <= 1 << 30
+            or alignment & (alignment - 1)
+            or size != round_up(nbytes, alignment)
+        ):
+            raise ValueError("Invalid Engram shard or allocation geometry")
+        return handle, size, alignment
+
+    def candidates(
+        self, nbytes: int, replicas: int, timeout_s: float
+    ) -> Iterator[tuple[bytes, int, int]]:
+        """Try each published replica once. Only missing replicas need more polling."""
         first = int.from_bytes(hashlib.sha256(socket.gethostname().encode()).digest()[:4], "big")
-        keys = [self._key((first + i) % replicas) for i in range(replicas)]
+        pending = [self._key((first + i) % replicas) for i in range(replicas)]
         deadline = time.monotonic() + timeout_s
         with _open_directory(self.directory) as fd:
-            while True:
-                for key in keys:
+            while pending:
+                missing = []
+                for key in pending:
                     try:
-                        source = os.open(
-                            key.hex() + ".fabric",
-                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                            dir_fd=fd,
-                        )
+                        descriptor = self._read(fd, key, nbytes)
                     except FileNotFoundError:
-                        continue
-                    try:
-                        _check_file(os.fstat(source))
-                        data = os.read(source, _RECORD.size + 1)
-                    finally:
-                        os.close(source)
-                    if len(data) != _RECORD.size:
-                        raise ValueError("Invalid Engram handle length")
-                    identity, size, alignment, handle = _RECORD.unpack(data)
-                    if (
-                        identity != key
-                        or not 0 < alignment <= 1 << 30
-                        or alignment & (alignment - 1)
-                        or size != round_up(nbytes, alignment)
-                    ):
-                        raise ValueError("Invalid Engram shard or allocation geometry")
-                    return handle, size, alignment
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("No Engram fabric handle before the deadline")
-                time.sleep(min(0.25, remaining))
+                        missing.append(key)
+                    except (OSError, ValueError) as error:
+                        if replicas == 1:
+                            raise
+                        logger.warning(f"Engram: skipping invalid fabric replica ({error})")
+                    else:
+                        yield descriptor
+                pending = missing
+                if pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("No usable Engram fabric handle before the deadline")
+                    time.sleep(min(0.25, remaining))

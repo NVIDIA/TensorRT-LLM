@@ -2107,6 +2107,21 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             config.directory, identity, rank, start, end, int(layer.removeprefix("layer"))
         )
 
+    def _map_fabric(
+        self, descriptor: tuple[bytes, int, int], device: int, weights: dict
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mapping = ImportedFabricMem(*descriptor, device)
+        data = torch.as_tensor(
+            _CudaArrayInterfaceView(mapping.address, (self._table_bytes(),), mapping),
+            device=torch.device("cuda", device),
+        )
+        if data.data_ptr() != mapping.address:
+            raise RuntimeError("Engram requires a zero-copy CUDA mapping")
+        views = self._split_table(data, self.part_num_embeddings)
+        if not self._rows_match(views, weights):
+            raise ValueError("checkpoint rows differ")
+        return views
+
     def _import_fabric(self, weights: dict) -> bool:
         config, shard = self._fabric_config, self._fabric
         assert config is not None and shard is not None
@@ -2114,23 +2129,18 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             device = torch.cuda.current_device()
             CUASSERT(cudart.cudaSetDevice(device))
             nbytes = self._table_bytes()
-            descriptor = shard.wait(nbytes, config.replicas, config.timeout_s)
-            mapping = ImportedFabricMem(*descriptor, device)
-            data = torch.as_tensor(
-                _CudaArrayInterfaceView(mapping.address, (nbytes,), mapping),
-                device=torch.device("cuda", device),
-            )
-            if data.data_ptr() != mapping.address:
-                raise RuntimeError("Engram requires a zero-copy CUDA mapping")
-            views = self._split_table(data, self.part_num_embeddings)
-            if not self._rows_match(views, weights):
-                raise ValueError("checkpoint rows differ")
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as error:
-            logger.warning(f"Engram: fabric import failed ({error}), loading locally")
-            return False
-        self._fabric_views = views
-        logger.info(f"Engram: mapped {nbytes} bytes read-only over fabric, checkpoint rows match")
-        return True
+            for descriptor in shard.candidates(nbytes, config.replicas, config.timeout_s):
+                try:
+                    self._fabric_views = self._map_fabric(descriptor, device, weights)
+                except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as error:
+                    logger.warning(f"Engram: skipping unusable fabric replica ({error})")
+                    continue
+                logger.info(f"Engram: verified {nbytes} bytes mapped read-only over fabric")
+                return True
+        except (OSError, ValueError) as error:
+            logger.warning(f"Engram: fabric discovery failed ({error})")
+        logger.warning("Engram: no usable fabric replica, loading locally")
+        return False
 
     def load_weights(self, weights: List[Dict]) -> None:
         """Load this rank's rows from full-height checkpoint weights and scales.
@@ -2328,9 +2338,23 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         )
 
     def _rows_match(self, views: Tuple[torch.Tensor, torch.Tensor], weights: Dict) -> bool:
-        """64 spread rows of this shard, read by the GPU as lookups read them, equal the checkpoint."""
+        """Check every fabric row. Preserve the local-only path's 64-row check."""
         start = self.vocab_start_idx
         count = self.vocab_end_idx - start
+        if self._fabric is not None:
+            # File names and sizes only identify candidates. Bound verification scratch
+            # space even when the checkpoint is a lazy safetensors slice.
+            for name, view in zip(("weight", "scale"), views):
+                device_view = view if view.is_cuda else _uva_device_view(view)
+                rows = max(1, (16 << 20) // view.stride(0))
+                for offset in range(0, count, rows):
+                    end = min(count, offset + rows)
+                    source = weights[name][start + offset : start + end]
+                    expected = torch.as_tensor(source).to(view.dtype).view(torch.uint8)
+                    actual = device_view[offset:end].view(torch.uint8)
+                    if not torch.equal(actual, expected.to(actual.device)):
+                        return False
+            return True
         picks = sorted({i * (count - 1) // 63 for i in range(64)})
         index = torch.tensor(picks, device="cuda")
         for name, view in zip(("weight", "scale"), views):
