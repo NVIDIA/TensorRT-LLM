@@ -348,8 +348,9 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         resource_manager=None,
     ):
         K = spec_metadata.runtime_draft_len
+        sharded_in = logits if isinstance(logits, VocabShardedLogits) else None
         if (
-            isinstance(logits, VocabShardedLogits)
+            sharded_in is not None
             and K > 0
             and not spec_metadata.is_all_greedy_sample
             and (
@@ -360,11 +361,12 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             )
         ):
             logits = logits.gather()
+            sharded_in = None
         self._step_draft_model = draft_model
         self._step_total_target_tokens = input_ids.shape[0]
         self._pending_ctx_projection = None
         try:
-            return super()._forward_impl(
+            outputs = super()._forward_impl(
                 input_ids,
                 position_ids,
                 hidden_states,
@@ -381,6 +383,27 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             vp = self._vocab_parallel
             if vp is not None and isinstance(vp.head, SoftcapVocabParallelHead):
                 vp.head.consume_last_local_hidden()
+        # SpecWorkerBase.forward publishes target logprobs from `logits.local` after
+        # `_forward_impl` returns. When `SoftcapVocabParallelHead` applies soft-capping
+        # inside token selection, replace `.local` (and the returned shard tensor) with a
+        # soft-capped FP32 shard on steps where `publish_target_logprobs` will score it so
+        # emitted-token logprobs match the soft-capped distribution without gathering.
+        if (
+            sharded_in is not None
+            and isinstance(sharded_in.head, SoftcapVocabParallelHead)
+            and sharded_in.head.softcap is not None
+            and isinstance(outputs, dict)
+            and outputs.get("logits_vocab_shard")
+            and spec_metadata is not None
+            and spec_metadata.request_logprob_divisors is not None
+            and spec_metadata.can_hold_logprob_request
+            and (spec_metadata.is_cuda_graph or spec_metadata.has_logprob_request)
+        ):
+            cap = sharded_in.head.softcap
+            capped = torch.tanh(sharded_in.local.float() / cap) * cap
+            sharded_in.local = capped
+            outputs["logits"] = capped
+        return outputs
 
     def sample_and_accept_draft_tokens(self, logits, attn_metadata, spec_metadata):
         num_contexts = attn_metadata.num_contexts

@@ -133,6 +133,7 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
     ):
         assert hooks.kv_cache_manager_cls is MistralLarge4CacheManager
         assert hooks.attention_backend_cls is None
+        assert hooks.executor_thread_pin_cores == 1
         assert hooks.spec_offsets_op is fused_spec_offsets_op
         assert hooks.kv_lens_update_once is True
         assert hooks.loop_on_execution_stream is True
@@ -147,53 +148,29 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.steady_decode_prepare is False
         assert hooks.pack_spec_rng_uploads is False
         assert not hasattr(hooks.executor_events, "disable_gc")
+        assert not hasattr(hooks.executor_events, "pin")
 
 
-def test_runtime_hooks_numa_fallback_helpers(monkeypatch) -> None:
-    """NUMA helper fallbacks and executor thread pinning honor opt-out, core bounds, and restore."""
-    assert rh.gpu_numa_node() is None or isinstance(rh.gpu_numa_node(), int)
-    assert rh.numa_node_cpus(0) is None or isinstance(rh.numa_node_cpus(0), set)
+def test_ml4_executor_events_gil_lifecycle() -> None:
+    """`Ml4ExecutorEvents` sets the GIL switch interval on loop entry and restores it on shutdown
+    without modifying process or thread CPU affinity."""
+    import sys
 
-    monkeypatch.setattr(rh, "smt_siblings", lambda cpu: {cpu})
-    assert rh.pin_executor_cpu({0, 1, 2, 3}, gpu_index=1, numa_cpus=set()) == 2
-    # 4-core mask with CPU 0 skipped leaves 3 cores {1, 16, 17}; gpu_index=3 must not collide.
-    assert rh.pin_executor_cpu({0, 1, 16, 17}, gpu_index=3, numa_cpus=set()) is None
-    # Single non-CPU-0 core leaves no CPU outside its SMT group -> must not pin.
-    assert rh.pin_executor_cpu({5}, gpu_index=0, numa_cpus=set()) is None
-
-    # TLLM_NUMA_AWARE_WORKER_AFFINITY=0 disables ExecutorThreadPin.create completely.
-    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
-    assert rh.ExecutorThreadPin.create(gpu_index=0, available={0, 1, 2, 3}) is None
-
-    # UUID CUDA_VISIBLE_DEVICES falling back to local rank must not pin.
-    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "1")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-uuid-0,GPU-uuid-1")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    assert rh.pin_executor_cpu({0, 1, 2, 3}, fallback_local_rank=0, numa_cpus=set()) is None
-
-    # refresh() moves a thread that inherited the reserved core, and restore() puts masks back.
-    masks: dict[int, set[int]] = {100: {0, 1, 2, 3}, 101: {0, 1, 2, 3}, 102: {1}}
-    monkeypatch.setattr(rh.threading, "get_native_id", lambda: 100)
-    monkeypatch.setattr(rh.os, "listdir", lambda path: [str(t) for t in masks])
-    monkeypatch.setattr(
-        rh.os, "sched_getaffinity", lambda tid: set(masks[100 if tid == 0 else tid])
-    )
-    monkeypatch.setattr(
-        rh.os,
-        "sched_setaffinity",
-        lambda tid, mask: masks.__setitem__(100 if tid == 0 else tid, set(mask)),
-    )
-    monkeypatch.setattr(rh, "_resolve_gpu_numa_cpus", lambda numa_node=None: (None, None))
-    pin = rh.ExecutorThreadPin.create(gpu_index=0, available={0, 1, 2, 3})
-    assert pin is not None and pin.cpu == 1
-    assert masks[100] == {1}
-    assert masks[101] == {0, 2, 3}
-    assert masks[102] == {0, 2, 3}
-    pin.restore()
-    assert masks[100] == {0, 1, 2, 3}
-    assert masks[101] == {0, 1, 2, 3}
-    assert masks[102] == {0, 1, 2, 3}
+    prev = sys.getswitchinterval()
+    events = rh.Ml4ExecutorEvents(gil_switch_us=250.0)
+    try:
+        events.after_warmup()
+        assert sys.getswitchinterval() == prev
+        events.before_overlap_loop()
+        assert sys.getswitchinterval() == pytest.approx(250.0 / 1_000_000)
+        events.on_iteration(512)
+        events.at_shutdown()
+        assert sys.getswitchinterval() == pytest.approx(prev)
+        # Idempotent second shutdown does not alter the interval.
+        events.at_shutdown()
+        assert sys.getswitchinterval() == pytest.approx(prev)
+    finally:
+        sys.setswitchinterval(prev)
 
 
 def test_dspark_worker_keeps_pending_projection_on_embedding_error(monkeypatch) -> None:
@@ -1121,3 +1098,94 @@ def test_op_wrapper_contract_guards_and_signatures(monkeypatch) -> None:
     weight_scale = torch.empty((1,), dtype=torch.uint8)
     with pytest.raises(AssertionError, match="multiple of 128"):
         mla_v_up_fp8_block_scale_linear.is_valid(lat_bad, v_b_t_bad, weight, weight_scale)
+
+
+def test_dspark_worker_caps_sharded_logits_for_target_logprobs(monkeypatch) -> None:
+    """When `SoftcapVocabParallelHead` keeps logits vocabulary-sharded on a logprob-eligible step,
+    `_forward_impl` replaces `sharded.local` and `outputs['logits']` with a soft-capped FP32 copy
+    so `publish_target_logprobs` scores the soft-capped distribution without gathering."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import vp_markov as vpm
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import worker as wmod
+
+    head = object.__new__(vpm.SoftcapVocabParallelHead)
+    head.softcap = 30.0
+    head._last_local_hidden = None
+
+    raw = torch.tensor([[60.0, -60.0, 0.0, 15.0]], dtype=torch.bfloat16)
+    sharded = vpm.VocabShardedLogits(head, raw)
+
+    worker = object.__new__(wmod.MistralLarge4DSparkWorker)
+    worker._vocab_parallel = SimpleNamespace(head=head, samples=True)
+    worker._pending_ctx_projection = None
+
+    seen_during_super: list[torch.Tensor] = []
+
+    def fake_super_forward(
+        self,
+        input_ids,
+        position_ids,
+        hidden_states,
+        logits,
+        attn_metadata,
+        spec_metadata,
+        draft_model,
+        resource_manager=None,
+    ):
+        # Verification / drafting sees the raw shard, unmodified.
+        seen_during_super.append(logits.local)
+        return {"logits": logits.local, "logits_vocab_shard": True}
+
+    monkeypatch.setattr(wmod.DSparkWorker, "_forward_impl", fake_super_forward)
+
+    # 1. Step with a logprob request -> .local and outputs['logits'] become soft-capped FP32.
+    sm_logprob = SimpleNamespace(
+        runtime_draft_len=3,
+        is_all_greedy_sample=True,
+        seeds=None,
+        offsets=None,
+        request_logprob_divisors=torch.ones(1),
+        can_hold_logprob_request=True,
+        is_cuda_graph=False,
+        has_logprob_request=True,
+    )
+    out = worker._forward_impl(
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(1, 4),
+        sharded,
+        SimpleNamespace(num_contexts=0, num_seqs=1),
+        sm_logprob,
+        draft_model=None,
+    )
+    assert seen_during_super == [raw]
+    expected = torch.tanh(raw.float() / 30.0) * 30.0
+    assert out["logits_vocab_shard"] is True
+    assert sharded.local is out["logits"]
+    assert sharded.local.dtype == torch.float32
+    torch.testing.assert_close(sharded.local, expected)
+    # Original raw tensor was not mutated in place.
+    assert float(raw[0, 0]) == 60.0
+
+    # 2. Step without logprobs -> raw shard is untouched (no extra cap work).
+    sharded2 = vpm.VocabShardedLogits(head, raw)
+    sm_no_logprob = SimpleNamespace(
+        runtime_draft_len=3,
+        is_all_greedy_sample=True,
+        seeds=None,
+        offsets=None,
+        request_logprob_divisors=torch.ones(1),
+        can_hold_logprob_request=True,
+        is_cuda_graph=False,
+        has_logprob_request=False,
+    )
+    out2 = worker._forward_impl(
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(1, 4),
+        sharded2,
+        SimpleNamespace(num_contexts=0, num_seqs=1),
+        sm_no_logprob,
+        draft_model=None,
+    )
+    assert sharded2.local is raw
+    assert out2["logits"] is raw

@@ -69,11 +69,13 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
         dsa_indexer_topk_decode as dsa_topk_mod,
     )
 
-    batch, heads, dim, topk = 3, 2, 4, 2
+    batch, heads, dim = 3, 2, 4
     tc = 3 if mixed else 0
     rows = tc + batch * next_n
     table = torch.zeros(16, 4)
     compiled = object() if max_seq_len == 32768 else None
+    uses_radix = next_n == 1 and compiled is not None
+    topk = dsa_topk_mod.TOP_K if uses_radix else 2
     selector = dsa_topk_mod.CompiledDecodeTopkSelector(
         top_k=topk, single_compiled=compiled, verify_compiled=None
     )
@@ -140,7 +142,19 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
             "ml4_ix_q_fused",
             lambda *a, **kw: (fused(*((None,) * 7), a[11], a[12]), True)[1],
         )
-    scorer, generic, radix = Mock(), Mock(), Mock()
+    if uses_radix:
+        # Allocate a 32-byte-aligned FP32 scorer output within _TOPK_DECODE_COLUMNS so
+        # `_uses_single_radix` takes the compiled single-token radix branch.
+        radix_width = 4096
+        buf = torch.zeros(batch * next_n * radix_width + 8, dtype=torch.float32)
+        shift = (-buf.data_ptr() % 32) // 4
+        scorer_out = buf[shift : shift + batch * next_n * radix_width].view(
+            batch * next_n, radix_width
+        )
+        scorer = Mock(return_value=scorer_out)
+    else:
+        scorer = Mock()
+    generic, radix = Mock(), Mock()
     monkeypatch.setattr(modeling, "cute_dsl_fp8_paged_mqa_logits", scorer)
     if hasattr(modeling, "indexer_topk_decode"):
         monkeypatch.setattr(modeling, "indexer_topk_decode", generic)
@@ -171,7 +185,6 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
     torch.testing.assert_close(kv_lens, lengths[int(mixed) :])
     torch.testing.assert_close(page_table, blocks[int(mixed) :])
     assert fused.call_count == 1
-    uses_radix = next_n == 1 and compiled is not None
     if uses_radix:
         radix.assert_called_once()
         generic.assert_not_called()
