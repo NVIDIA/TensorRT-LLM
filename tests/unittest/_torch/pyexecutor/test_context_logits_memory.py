@@ -209,12 +209,22 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
             torch.testing.assert_close(actual[:, 1], expected[:, 1], atol=0, rtol=0)
             col = 2
         if top_k > 0:
+            top_vals = actual[:, col : col + top_k]
+            top_ids = actual[:, col + top_k : col + 2 * top_k].to(torch.int64)
             torch.testing.assert_close(
-                actual[:, col : col + top_k],
+                top_vals,
                 expected[:, col : col + top_k],
                 atol=2e-6,
                 rtol=1e-6,
             )
+            ref_logprobs = src.cpu().to(torch.float32)
+            if not normalized:
+                ref_logprobs = torch.nn.functional.log_softmax(ref_logprobs, dim=-1)
+            assert (top_ids >= 0).all() and (top_ids < src.shape[-1]).all()
+            for row_idx in range(top_ids.shape[0]):
+                assert top_ids[row_idx].unique().numel() == top_k
+            gathered = ref_logprobs.gather(1, top_ids).to(torch.float64)
+            torch.testing.assert_close(top_vals, gathered, atol=2e-6, rtol=1e-6)
 
     # One row beyond the 16 MiB FP32 CPU fallback chunk (17 * 262144 * 4B = 17 MiB).
     logits = torch.randn(17, 262144, device="cuda")
@@ -233,7 +243,17 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cpu_chunked", orig_cpu_fallback)
 
     original = torch.nn.functional.log_softmax
-    expected_oom = original(logits.cpu(), dim=-1)[torch.arange(17), oom_tokens].tolist()
+    cpu_oom_logprobs = original(logits.cpu(), dim=-1)
+    oom_target_idx = torch.tensor(oom_tokens, dtype=torch.int64).unsqueeze(1)
+    expected_oom_vals = cpu_oom_logprobs.gather(1, oom_target_idx).squeeze(1)
+    expected_oom_ranks = (cpu_oom_logprobs > expected_oom_vals.unsqueeze(1)).sum(dim=1) + 1
+    torch.testing.assert_close(
+        streaming_out[:, 0], expected_oom_vals.to(torch.float64), atol=2e-6, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        streaming_out[:, 1], expected_oom_ranks.to(torch.float64), atol=0, rtol=0
+    )
+    expected_oom = expected_oom_vals.tolist()
     cuda_calls = []
     cpu_calls = []
 
