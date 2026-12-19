@@ -356,10 +356,12 @@ def publish_diag_and_sum(st, acc, k_sum, has_rows: cutlass.Constexpr):
 
 
 @cute.jit
-def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
+def smooth_ht512(
+    st, SQ: Int32, SK: Int32, record: Int64, write: Int32, k_center_p: Int64, bh: Int32
+):
     """Compute safe K-centering and token-normalized peak equalization factors over deterministic stratified 512-row
     draws of Q and K, publish (d_q, d_k, m_safe, m_safe * d_k) into FACT_*, and write (d, 1/d) BF16 bits to `record`
-    when `write != 0`. Must be called uniformly by all EIG_THREADS threads."""
+    and `m_safe` to `k_center_p` when `write != 0`. Must be called uniformly by all EIG_THREADS threads."""
     nv_q = SQ
     nv_k = SK
     if cutlass.const_expr(st.lens is not None and st.lens.seq is None):
@@ -471,6 +473,7 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
         if write != 0:
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_D + 2 * st.tid)), d_bits)
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_INV_D + 2 * st.tid)), inv_bits)
+            cute.arch.store(gptr(Float32, k_center_p + Int64(bh * 128 + st.tid) * Int64(4)), m_f)
 
 
 @cute.jit
@@ -1091,8 +1094,9 @@ def _eig(
 
     * SQ, SK: the tokens of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): head h samples head h // head_groups of k.
-    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing. When rank == (0, 0) with
-      smoothing, writes the per-head transform record and skips the eigensolve.
+    * smoothing: None, or (tr_p, k_mean_p, k_center_p) for fused Q/K smoothing: the transform records, the caller's
+      K means for supplied Grams, and the FP32 [B, H, 128] output of the subtracted K centers (m_safe). When
+      rank == (0, 0) with smoothing, writes the per-head transform record and center and skips the eigensolve.
     * lens: None, or the valid lengths (constants.Lens).
     """
     qk_smoothing = smoothing is not None
@@ -1132,7 +1136,7 @@ def _eig(
         else:
             st.nv = valid_len(lens.seq, b, SQ)  # the valid tokens of the batch element
     if cutlass.const_expr(qk_smoothing):
-        tr_p, k_mean_p = smoothing
+        tr_p, k_mean_p, k_center_p = smoothing
         alive = Int32(1)
         if cutlass.const_expr(lens is not None and lens.seq is None):
             alive = Int32(st.nv[0] > 0) & Int32(st.nv[1] > 0)
@@ -1203,7 +1207,7 @@ def _eig(
     if cutlass.const_expr(qk_smoothing):
         cute.arch.sync_threads()  # round buffers are free
         record = tr_p + Int64(bh) * TRANSFORM_BYTES
-        smooth_ht512(st, SQ, SK, record, first_problem)
+        smooth_ht512(st, SQ, SK, record, first_problem, k_center_p, bh)
         cute.arch.sync_threads()
         if first_problem != 0:
             rotated_center(st, had_p, record)

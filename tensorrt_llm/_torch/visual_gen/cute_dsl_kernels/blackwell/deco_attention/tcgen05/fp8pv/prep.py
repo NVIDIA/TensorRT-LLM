@@ -107,6 +107,7 @@ def _launch_chain(
     lens,
     records: Int64,
     k_mean: Int64,
+    k_center: Int64,
     rotation_t: Int64,
     hot: Hot,
     hot_args: tuple,
@@ -173,7 +174,7 @@ def _launch_chain(
         )
         eig_build = (eig_directions(rank), rows_mode, two_row_sets, separate, grams, head_groups)
         if qk_smoothing:
-            eigs = eig_smooth_kernel(*eig_args, records, k_mean, *eig_build)
+            eigs = eig_smooth_kernel(*eig_args, records, k_mean, k_center, *eig_build)
         else:
             eigs = eig_kernel(*eig_args, *eig_build)
         eigs.launch(
@@ -329,6 +330,7 @@ def _make_host(config: tuple) -> Callable:
         lens,
         records: Int64,
         k_mean: Int64,
+        k_center: Int64,
         rotation_t: Int64,
         score_rows: Int64,
         stream: cuda.CUstream,
@@ -343,6 +345,7 @@ def _make_host(config: tuple) -> Callable:
             lens,
             records,
             k_mean,
+            k_center,
             rotation_t,
             Hot(hot_q_sum, hot_score, hot_perm, hot_moved, hot_pairs, hot_npairs, hot_cands, None),
             (score_rows, nscore, score_chunks, spans, span),
@@ -517,7 +520,8 @@ def run(
     )
     lens_addrs = 0 if lens is None else lens.map(torch.Tensor.data_ptr)
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
-    k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
+    k_mean_addr = k_mean.data_ptr() if qk_smoothing and k_mean is not None else 0
+    k_center_addr = buffers["k_mean"].data_ptr() if qk_smoothing else 0
     rot_t_addr = hadamard_t(dev).data_ptr() if qk_smoothing else 0
     pdl = pdl_enabled()
     config = (
@@ -540,6 +544,7 @@ def run(
         lens_addrs,
         records_addr,
         k_mean_addr,
+        k_center_addr,
         rot_t_addr,
     )
     values += (score_rows_addr,)

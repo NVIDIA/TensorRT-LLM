@@ -159,6 +159,12 @@ RESCALE_THRESHOLDS = {
 }
 
 
+# The log2 of the mean bias of the P encoding of the FP8-PV kernels. Their LSE stores subtract it.
+LSE_LANDING_BIAS_LOG2 = -math.log2(2.0 * math.log(2.0) ** 2)
+# The log2 of the mean bias of the P encoding of the NVFP4-PV kernel. Its LSE store subtracts it.
+LSE_LANDING_BIAS_LOG2_NVFP4 = LSE_LANDING_BIAS_LOG2 + 0.5 - math.log2(1.5)
+
+
 def p_prescale_log2(rescale_threshold: float) -> int:
     """Return log2 of the E4M3 P of a score at the anchor of its row, floor(log2(448) - T) at the rescale threshold T:
     the P of a score T binades above the anchor is then within the E4M3 range. ValueError, while a kernel is traced,

@@ -51,6 +51,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
 )
 from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
 
+from ._deco_inner import deco_check
 from ._worker_pool import run_distributed
 
 __extra_import_path__ = [".."]
@@ -444,6 +445,18 @@ def _logic_ring_cudnn_vs_standard(rank, world_size):
         atol=2e-2,
         msg=f"Rank {rank}: Ring cuDNN differs from SDPA reference",
     )
+
+
+def _logic_ring_deco_vs_standard(rank, world_size):
+    ring_pg, _ = _cp_ulysses_mesh_groups(world_size, 1)
+    deco_check(rank, world_size, lambda inner: RingAttention(inner, ring_pg))
+
+
+class TestRingAttentionDeCo:
+    """Ring with the DeCo-Attention inner backend."""
+
+    def test_ring_deco_vs_standard(self):
+        run_test_in_distributed(world_size=2, test_fn=_logic_ring_deco_vs_standard)
 
 
 class TestRingAttentionCuDNN:

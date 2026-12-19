@@ -279,6 +279,7 @@ def basis_kernel(
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
     k_mean_p=None,
+    k_center_p=None,
 ):
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. head_groups: the Q heads
     per head of k and v (chain.make_host). lens: None, or the valid lengths (constants.Lens)."""
@@ -321,7 +322,7 @@ def basis_kernel(
         rank,
         separate,
         head_groups,
-        (tr_p, k_mean_p) if cutlass.const_expr(qk_smoothing) else None,
+        (tr_p, k_mean_p, k_center_p) if cutlass.const_expr(qk_smoothing) else None,
     )
 
 

@@ -52,6 +52,7 @@ from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from ...common.expmath import bf16x2, f2u, subnormal_scale, u2f
 from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
 from ...common.state import State
+from ...constants import E2M1_MAX, E4M3_MAX, LSE_LANDING_BIAS_LOG2_NVFP4
 from ..ptx.nvfp4pv import (
     atom_add_shared_u32_elect,
     barrier_turn,
@@ -412,6 +413,7 @@ def attn_kernel(
     RSPLIT: Int32,
     KMID: Int32,
     lens_ptr,
+    lse_ptr,
     *,
     rescale_threshold: cutlass.Constexpr,
 ):
@@ -419,9 +421,9 @@ def attn_kernel(
     unit's tile, as the warp-level MMAs lay out their fragments. SQ, SK: the sequence lengths of q and of k and v.
     NFULL, RSPLIT, KMID: split_plan of the grid; ws_ptr: the split units' partials and arrival counters. lens_ptr:
     None, or the valid lengths (constants.Lens): the keys of the unit's batch element then end at their length (the
-    tiles after the one that holds it are not run), and the query rows that are not valid are zero in o.
-    rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel is
-    traced otherwise)."""
+    tiles after the one that holds it are not run), and the query rows that are not valid are zero in o. lse_ptr:
+    None, or the FP32 [B, SQ, H] log2 LSE output (store_lse). rescale_threshold: the rescale threshold of the softmax,
+    from 0 to log2(448) (ValueError while the kernel is traced otherwise)."""
     nQ = key_tiles(SQ)
     lens = None if cutlass.const_expr(lens_ptr is None) else lens_ptr.map(lambda p: p.toint())
 
@@ -561,6 +563,7 @@ def attn_kernel(
         row_g8=row_g8,
         vscale=vscale,
         o_base=o_ptr.toint(),
+        lse_base=None if cutlass.const_expr(lse_ptr is None) else lse_ptr.toint(),
         ws=ws_ptr.toint(),
         cnt_g=ws_ptr.toint() + Int64(RSPLIT) * RECORD_BYTES,
         tidx=tidx,
@@ -611,6 +614,8 @@ def attn_kernel(
                 ob = o_ptr.toint() + Int64((bb * SQ + row) * H + hh) * 256 + 4 * t
                 for jc in cutlass.range_constexpr(16):
                     cute.arch.store(gptr(Uint32, ob + 16 * jc), Uint32(0))
+        if cutlass.const_expr(lse_ptr is not None):
+            store_lse(st, [ninf, ninf], [Float32(0.0), Float32(0.0)])
 
 
 # ------------------------------------------------------------------------------------------------ epilogues
@@ -619,6 +624,30 @@ def row_sum(st, rr):
     l = st.lsum[rr]
     l = l + cute.arch.shuffle_sync_bfly(l, offset=1)
     return l + cute.arch.shuffle_sync_bfly(l, offset=2)
+
+
+@cute.jit
+def store_lse(st, anchors, sums):
+    """Store the log2 LSE of the thread's rows g and g + 8 into FP32 [B, SQ, H] at st.lse_base, by lane t = 0.
+
+    * anchors: the anchors of the rows (log2 units); sums: their row sums over the four lanes of the row.
+    * A P element codes 6 * 448 * 2^(c s - anchor - T) (softmax.py), so the log2 LSE is
+      anchor + log2 l + T - log2(6 * 448), less the landing bias (constants.LSE_LANDING_BIAS_LOG2_NVFP4).
+    * A row without weight (l = 0), or from the valid rows on, gets -inf.
+    """
+    if st.t == 0:
+        rows = [st.row_g, st.row_g8]
+        for rr in cutlass.range_constexpr(2):
+            lse = anchors[rr] + cute.math.log2(sums[rr], fastmath=True)
+            lse = lse + Float32(
+                st.rescale_threshold - math.log2(E2M1_MAX * E4M3_MAX) - LSE_LANDING_BIAS_LOG2_NVFP4
+            )
+            empty = (sums[rr] == Float32(0.0)) | (rows[rr] >= st.nq)
+            if rows[rr] < st.SQ:
+                dst = st.lse_base + Int64((st.bb * st.SQ + rows[rr]) * st.H + st.hh) * 4
+                cute.arch.store(
+                    gptr(Float32, dst), Float32(cutlass.select_(empty, -Float32.inf, lse))
+                )
 
 
 @cute.jit
@@ -638,7 +667,10 @@ def store_o(st, word):
 def epilogue_final(st):
     """o = O * v4_scale / l, l the row sum over the four lanes of the row."""
     O = st.O
-    inv = [st.vscale * cute.arch.rcp_approx(row_sum(st, rr)) for rr in range(2)]
+    ls = [row_sum(st, rr) for rr in range(2)]
+    if cutlass.const_expr(st.lse_base is not None):
+        store_lse(st, [st.anchor[0], st.anchor[1]], ls)
+    inv = [st.vscale * cute.arch.rcp_approx(ls[rr]) for rr in range(2)]
     store_o(
         st, lambda rr, jc: bf16x2(O[4 * jc + 2 * rr] * inv[rr], O[4 * jc + 2 * rr + 1] * inv[rr])
     )
@@ -693,6 +725,8 @@ def epilogue_partial(st, slot, part):
         f1 = []
         f2 = []
         inv = []
+        merged_anchor = []
+        merged_sum = []
         for rr in cutlass.range_constexpr(2):
             ao = u2f(w[16][2 + rr])
             lo = u2f(w[16][rr])
@@ -703,13 +737,15 @@ def epilogue_partial(st, slot, part):
             e2 = cute.arch.exp2(a2 - am)
             f1.append(e1)
             f2.append(e2)
-            inv.append(
-                st.vscale
-                * cute.arch.rcp_approx(
-                    Float32(cutlass.select_(is_part1 != 0, ls[rr], lo)) * e1
-                    + Float32(cutlass.select_(is_part1 != 0, lo, ls[rr])) * e2
-                )
+            lm = (
+                Float32(cutlass.select_(is_part1 != 0, ls[rr], lo)) * e1
+                + Float32(cutlass.select_(is_part1 != 0, lo, ls[rr])) * e2
             )
+            merged_anchor.append(am)
+            merged_sum.append(lm)
+            inv.append(st.vscale * cute.arch.rcp_approx(lm))
+        if cutlass.const_expr(st.lse_base is not None):
+            store_lse(st, merged_anchor, merged_sum)
         store_o(st, lambda rr, jc: _merged_word(O, w, is_part1, f1, f2, inv, rr, jc))
         if st.tidx == 0:
             cute.arch.store(gptr(Int32, st.cnt_g + 4 * slot), Int32(0))
