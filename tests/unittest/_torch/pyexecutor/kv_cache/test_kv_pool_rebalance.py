@@ -313,7 +313,7 @@ class TestMaybeRebalanceKvPools:
         exe.kv_cache_manager.suspend_request.assert_not_called()
         exe.kv_cache_manager.resume_request.assert_not_called()
 
-    def test_fires_full_cycle(self, monkeypatch):
+    def test_fires_full_cycle(self, monkeypatch, stream_tail_waits):
         reqs = [_make_request(1), _make_request(2)]
         exe = _make_executor(active_requests=reqs)
         # Stub the consume helper (its own behavior is covered below).
@@ -326,6 +326,8 @@ class TestMaybeRebalanceKvPools:
         exe.kv_cache_manager.impl.adjust.assert_called_once()
         assert exe.kv_cache_manager.suspend_request.call_count == 2
         assert exe.kv_cache_manager.resume_request.call_count == 2
+        # The rebalance waits for the current stream's tail as a result wait.
+        assert stream_tail_waits.call_args_list == [call(torch.cuda.current_stream(), "result")]
 
     def test_skips_already_suspended_requests(self, monkeypatch):
         active = _make_request(1)

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorrt_llm._torch import host_completion
+from tensorrt_llm._torch import host_completion, route_capture
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.host_completion import (
     HOST_COMPLETION_KINDS,
@@ -84,7 +84,7 @@ def test_policy_defaults_to_auto_and_is_read_once(monkeypatch: pytest.MonkeyPatc
 )
 def test_invalid_value_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", value)
-    with pytest.raises(ValueError, match="TLLM_HOST_COMPLETION_EVENTS"):
+    with pytest.raises(ValueError, match="TLLM_HOST_COMPLETION_EVENTS must be one of auto, 0"):
         host_completion_policy()
 
 
@@ -376,6 +376,48 @@ def test_allocation_fence_fallback_waits_through_the_stream_helper(
     manager._stream.synchronize.assert_not_called()
 
 
+def test_a_wait_before_cuda_starts_never_reads_the_debug_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reading the debug mode starts CUDA, and so does setting it. Before CUDA starts, no mode is
+    on, so a blocking wait does not read it. It records and waits on its tail event, and starts
+    nothing. Fail-before: every blocking wait read the mode, and on a host with no GPU it raised."""
+    read_mode = Mock(side_effect=RuntimeError("No CUDA GPUs are available"))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", read_mode)
+    event = Mock()
+    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=event))
+    stream = _stream(7)
+
+    synchronize_stream(stream, "result")
+
+    read_mode.assert_not_called()
+    event.record.assert_called_once_with(stream)
+    event.synchronize.assert_called_once_with()
+    stream.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize("debug_mode", [0, 1, 2], ids=["off", "warn", "error"])
+def test_a_sync_debug_run_sees_every_stream_wait(
+    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], debug_mode: int
+) -> None:
+    """torch.cuda.set_sync_debug_mode checks a stream's synchronize but not an event's, so a
+    stream wait that sleeps on a tail event would escape it. With the mode on, the wait takes the
+    stream's own synchronize, which the mode checks; with it off, the wait sleeps on the tail
+    event. Fail-before: the wait went through the tail event in a sync-debug run too."""
+    # Setting a debug mode starts CUDA, so a sync-debug run has CUDA started.
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: debug_mode)
+    stream = _stream(7)
+    synchronize_stream(stream, "result")
+    if debug_mode:
+        stream.synchronize.assert_called_once_with()
+        assert event_calls == []
+    else:
+        stream.synchronize.assert_not_called()
+        assert event_calls == [{"blocking": True}]
+
+
 def _event_factory(made: list[tuple]) -> Callable[..., Mock]:
     # Stands in for host_completion_event: records each kind and flags with the event it returns.
     def make_event(kind: str, **flags) -> Mock:
@@ -383,6 +425,21 @@ def _event_factory(made: list[tuple]) -> Callable[..., Mock]:
         return made[-1][2]
 
     return make_event
+
+
+def test_route_capture_waits_on_result_events(
+    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict]
+) -> None:
+    """The route copier's host waits for each step's routing copy on its ring's events, which span
+    the step: result waits. Its forward-done events only order the copy stream on the device, so
+    they stay plain events."""
+    made = []
+    monkeypatch.setattr(route_capture, "host_completion_event", _event_factory(made))
+    monkeypatch.setattr(route_capture, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: SimpleNamespace(device=device))
+    route_capture.RouteCopier(torch.device("cpu"), (1, 1, 1), ring=3)
+    assert [(kind, flags) for kind, flags, _ in made] == [("result", {})] * 3
+    assert event_calls == [{}] * 3
 
 
 def test_gpu_timestamp_waits_on_a_fence_event(

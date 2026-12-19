@@ -1464,6 +1464,10 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
             pass
 
     monkeypatch.setattr(worker_module.torch.cuda, "Event", FakeEvent)
+    kinds = []
+    monkeypatch.setattr(
+        worker_module, "host_completion_event", lambda kind: kinds.append(kind) or FakeEvent()
+    )
     with make_worker(fake_store, layout=make_layout()) as worker:
         # Bound but never run: nothing is reported.
         worker.bind_connector_meta(
@@ -1486,6 +1490,8 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
         assert worker.take_submitted_saves() == {7}
         # Cleared on return.
         assert worker.take_submitted_saves() == set()
+    # The save thread, not the executor, waits on the pass's handoff event: a background wait.
+    assert kinds == ["background"]
 
 
 def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store, monkeypatch):

@@ -137,7 +137,9 @@ def synchronize_stream(
     ``stream.synchronize()``. Each thread reuses one event per stream, so no
     event is created per call. If the event cannot be created or recorded,
     the wait calls ``stream.synchronize()`` instead, so it never returns
-    before the stream's work completes.
+    before the stream's work completes. A sync-debug run
+    (``torch.cuda.set_sync_debug_mode``) also calls ``stream.synchronize()``:
+    that mode checks a stream's synchronize, not an event's.
 
     Args:
         stream: The CUDA stream to wait for, or its raw handle.
@@ -146,7 +148,11 @@ def synchronize_stream(
     """
     if isinstance(stream, int):
         stream = torch.cuda.ExternalStream(stream, device=device)
-    if not host_completion_blocking(kind):
+    # Reading the debug mode starts CUDA, and so does setting it. Before CUDA
+    # starts, no mode is on: skip the read, so a wait never starts CUDA.
+    if not host_completion_blocking(kind) or (
+        torch.cuda.is_initialized() and torch.cuda.get_sync_debug_mode()
+    ):
         stream.synchronize()
         return
     events = getattr(_tail_events, "events", None)
