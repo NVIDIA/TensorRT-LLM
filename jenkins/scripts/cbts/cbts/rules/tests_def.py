@@ -762,7 +762,7 @@ class TestsDefRule(Rule):
                     continue
                 # conftest / __init__ / helper / data can carry shared pytest
                 # state. Leave them unclaimed for coverage's AST dependency
-                # checks; shared fixture/hook/state changes still fall back.
+                # checks and package sanity for shared fixtures, hooks and state.
                 out_of_namespace.add(git_path)
                 continue
             handled.add(git_path)

@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Maps residual Python changes to tests using the touch DB. Only files in the collection scope may contribute zero local cases when rows are absent. Coverage keeps package sanity and known hits. Global pytest hook changes require a full run. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -41,11 +41,12 @@ CBTS narrows the command-selected stage set. If it cannot make a selection, CI k
 
 ## Rules
 
-Nine rules, registered in `cbts/command/main.py::RULE_CLASSES`:
+Rules registered in `cbts/command/main.py::RULE_CLASSES`:
 
 | Rule | Scope | Files |
 |---|---|---|
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
+| `VendorRule` | `noop` / `coverage` | Match lock and patch updates to managed sources. Use [whole-tree coverage](cbts/rules/README.md#vendorrule) when source edits alone cannot bound the update. |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `VisualGenRule` | `visualgenonly` | VG source, the exact VG serve schema, and the native build files VG shares with Modeling V2 (`cpp/cmake/modules/modeling_v2.cmake`, `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`); public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |
@@ -75,8 +76,9 @@ See `cbts/rules/README.md` for per-rule logic.
 | `noop` | Rule(s) claimed files without contributing tests. No implicit CPU tests. CBTS infrastructure changes explicitly select CPU scripts tests with `testsonly` scope. |
 | `null` (fallback) | A rule cannot decide, scopes don't combine, or there are unhandled files. Groovy defers to baseline filter chain. |
 
-Actionable rules explicitly select their CPU stages and test entries; the entry
-point does not append a generic CPU suite to their decisions.
+Coverage selection keeps all eligible `l0_cpu` stages with their original splits.
+Tier 1 rules select their own CPU tests. Tier 2 analyzes import effects and runtime changes together.
+An unbounded module or class effect requires the baseline pipeline, even with a separate runtime edit.
 
 `_combine_scopes` (`cbts/command/main.py`): rules with `scope="noop"` give way to any
 actionable rule that also fired. Identical actionable scopes pass through;
@@ -110,6 +112,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │   │   ├── README.md      per-rule logic
 │   │   ├── base.py        Rule ABC + PRInputs + RuleResult
 │   │   ├── _helpers.py    diff iteration + lookup-into-block_filters + stages_by_yaml_stem
+│   │   ├── vendor.py
 │   │   ├── waives.py
 │   │   ├── tests_def.py
 │   │   ├── test_list.py
@@ -397,13 +400,9 @@ CBTS defers to the existing filter chain when:
   but cannot decide; e.g. testdef blast-radius cap, testlist structural
   YAML edit)
 - Combined scope is `None` (incompatible mix)
-- Tier 2 declines: a residual edit reaches shared pytest state, a file is not Python, lacks test-attributed records in the
-  touch DB, has an unbounded import-executed change (class body, signature,
-  decorator, or unsupported module statement), has no usable patch, has
-  unparsable source, or has a closure change with no wider row set. A small AST
-  allowlist maps literal bindings, newly added builtin imports, and plain
-  declarations to consumers/callers after a repository reference check (see
-  `cbts/coverage/selection/SELECTION.md` §3-4).
+- Tier 2 declines unmapped non-Python files and uncovered paths outside collection.
+  Missing patches, invalid Python, and unreadable pytest dependencies can also stop selection.
+  Import effects require a bound or a sanity suite. See [selection gates](cbts/coverage/selection/SELECTION.md#3-the-decline-gates).
 - No touch DB artifact could be resolved — Tier 2 never runs
 - The Tier-2 residual cannot be applied without conflicts to the selected coverage DB (the
   freshest complete build on a PR head's first run, then pinned for that head)

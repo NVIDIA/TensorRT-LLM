@@ -68,6 +68,7 @@ from cbts.rules.python_formatting import PythonFormattingRule, is_formatting_onl
 from cbts.rules.spec_dec import SpecDecRule
 from cbts.rules.test_list import TestListRule
 from cbts.rules.tests_def import TestsDefRule
+from cbts.rules.vendor import VendorRule
 from cbts.rules.visual_gen import VisualGenRule
 from cbts.rules.waives import WaivesRule
 
@@ -79,6 +80,7 @@ COVERAGE_NEEDS_DIFF_FOR: tuple[str, ...] = ("**/*.py",)
 # Classes are used for `--list-needed-diffs` (no need to construct).
 RULE_CLASSES: list[type[Rule]] = [
     PythonFormattingRule,
+    VendorRule,
     WaivesRule,
     TestsDefRule,
     TestListRule,
@@ -99,6 +101,7 @@ def build_rules(
 ) -> list[Rule]:
     return [
         PythonFormattingRule(),
+        VendorRule(repo_root),
         WaivesRule(yaml_index, stages),
         TestsDefRule(yaml_index, stages, repo_root=repo_root),
         TestListRule(yaml_index, stages, repo_root=repo_root),
@@ -131,8 +134,7 @@ class SelectionResult:
     affected_stage_test_counts: dict[str, int] = field(default_factory=dict)
     # Per-stage duration-sized pytest-split count (Groovy cbtsResizeSplits slices to it).
     affected_stage_split_counts: dict[str, int] = field(default_factory=dict)
-    # Aggregated `any(rule.sanity_relevant)` across fired rules. Default
-    # True is safe; Groovy Layer 2 keeps PackageSanityCheck only when True.
+    # Tier 1 combines rule flags. Coverage decisions keep all eligible package sanity jobs.
     sanity_required: bool = True
     # Legacy perf-relevance signal kept in decision JSON for diagnostics.
     perfsanity_required: bool = True
@@ -208,8 +210,11 @@ def _coverage_decline_category(reason: str) -> str:
         ("no residual", "no_residual"),
         ("non-core-Python residual file", "non_core_python"),
         ("non-Python residual file", "non_python"),
+        ("function-local class", "local_class"),
+        ("collection path metadata", "collection_paths"),
+        ("unbounded test reference", "test_reference"),
+        ("outside coverage collection", "outside_collection"),
         ("shared test infrastructure change", "shared_test_infrastructure"),
-        ("zero-touch residual file", "zero_touch"),
         ("no usable diff", "no_usable_diff"),
         ("import-executed change", "import_executed"),
         ("unparsable source", "unparsable_source"),
@@ -228,6 +233,7 @@ def _rule_reason(rule, r) -> dict:
     return {
         "source": rule.name,
         "blocks": len(r.block_filters),
+        **({"reason": r.reason} if r.scope is None else {}),
         "stages": len(r.affected_stages),
     }
 
@@ -285,14 +291,15 @@ class Selector:
             ],
         )
         pairs: list[tuple[Rule, RuleResult]] = []
+        handled: set[str] = set()
         for rule in rules:
             result = rule.apply(pr if rule.handles_docstrings else code_pr)
             if result is not None:
                 pairs.append((rule, result))
-
-        handled: set[str] = set()
+                handled.update(result.handled_files)
+        # Keep vendor metadata in the compatibility check even if another rule claims it.
         for _, r in pairs:
-            handled |= r.handled_files
+            handled.difference_update(r.vendor_metadata)
         # Expose for the coverage tier (Tier 2), which unions over the residual.
         self.pairs = pairs
         self.handled = handled
@@ -327,12 +334,6 @@ class Selector:
         for _, r in pairs:
             affected_stages |= r.affected_stages
 
-        # If rules fired but no stages resolved, return scope=None so
-        # downstream falls back to baseline. Exception: scope="noop" — the
-        # rule explicitly claimed files that need no test stages (e.g. QA
-        # test-list edits the pre-merge pipeline doesn't consume), so the
-        # empty stage set is intentional and gets preserved through to
-        # Groovy Layer 2.
         if not affected_stages and scope != "noop":
             return SelectionResult(
                 scope=None,
@@ -386,7 +387,9 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
             continue
         # Forge APIs repeat a renamed file's patch for its old and new paths.
         # Content equivalence alone cannot prove that such a move has no impact.
-        if raw_diff_counts[raw_diff] == 1 and is_formatting_only_change(source, raw_diff):
+        if raw_diff_counts[raw_diff] != 1:
+            continue
+        if is_formatting_only_change(source, raw_diff):
             formatting_only_files.add(path)
             continue
         executable, changed = split_docstring_diff(source, raw_diff)
@@ -570,11 +573,14 @@ def _run(args: _Args) -> int:
                 repo_root,
                 db,
                 no_data_policy=args.no_data_policy,
+                collection_paths=meta.get("collection_paths"),
+                require_collection_paths=bool(args.coverage_db_meta),
             )
         except Exception as e:  # noqa: BLE001 — CBTS must never break CI
             note = f"coverage tier errored: {e}"
             tier = None
         if tier is not None:
+            result.sanity_required = True
             result.scope = "coverage"
             result.scopes = sorted(
                 {r.scope for _, r in selector.pairs if r.scope and r.scope != "noop"} | {"coverage"}
@@ -622,10 +628,17 @@ def _run(args: _Args) -> int:
             block_filters=result.block_filters,
         )
         result.test_db_dir_override = out_dir_name
+        # Stages without an override use the original test list and split count.
+        filtered_stems = {stem for stem, _ in result.block_filters}
+        filtered_stages = {
+            name
+            for name in result.affected_stages
+            if name in stages and stages[name].yaml_stem in filtered_stems
+        }
         result.affected_stage_test_counts = compute_stage_test_counts(
             yaml_index=yaml_index,
             stages=stages,
-            affected_stages=set(result.affected_stages),
+            affected_stages=filtered_stages,
             block_filters=result.block_filters,
         )
         # Size each narrowed stage's split count to ~2h/shard from .test_durations.
@@ -633,7 +646,7 @@ def _run(args: _Args) -> int:
         result.affected_stage_split_counts = compute_stage_split_counts(
             yaml_index=yaml_index,
             stages=stages,
-            affected_stages=set(result.affected_stages),
+            affected_stages=filtered_stages,
             block_filters=result.block_filters,
             durations=durations,
         )

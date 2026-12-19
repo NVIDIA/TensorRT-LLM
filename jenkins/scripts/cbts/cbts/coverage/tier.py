@@ -19,6 +19,7 @@ import math
 import shutil
 from collections import Counter
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import yaml
@@ -42,6 +43,7 @@ from cbts.coverage.selection.selector import (  # noqa: F401
     CoverageSelector,
 )
 from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
+from cbts.repository_reference import RepositoryReferenceIndex
 from cbts.rules.base import PRInputs, RuleResult
 
 
@@ -133,7 +135,8 @@ def _build_narrowing(
         served_families = sorted({stage_family(name) for name in served})
         # Shared blocks must preserve multi-node cases, even if the DB has rows.
         if (
-            not served
+            block.yaml_stem == "l0_sanity_check"
+            or not served
             or any("_Nodes" in name for name in served)
             or any(f not in instrumented for f in served_families)
         ):
@@ -179,8 +182,9 @@ def coverage_preflight(
         return residual, "coverage tier skipped: a rule forced fallback (scope=null)"
     if not residual:
         return residual, "coverage tier skipped: no residual (all files handled by rules)"
+    metadata = {path for _, rule in pairs for path in rule.vendor_metadata}
     for path in residual:
-        if not path.endswith(".py"):
+        if not path.endswith(".py") and path not in metadata:
             return residual, f"coverage tier declined: non-Python residual file: {path}"
     return residual, ""
 
@@ -194,14 +198,67 @@ def apply_coverage_tier(
     repo_root: Path,
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+    collection_paths: dict | None = None,
+    require_collection_paths: bool = False,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
     residual, note = coverage_preflight(pr, pairs, handled)
     if note:
         return None, note
 
-    selector = CoverageSelector(db, repo_root, no_data_policy=no_data_policy)
-    cov = selector.decide(residual, pr.raw_diffs or pr.diffs, selection_diffs=pr.diffs)
+    selector = CoverageSelector(
+        db,
+        repo_root,
+        no_data_policy=no_data_policy,
+        allow_shared_state_sanity=True,
+        allow_import_sanity=True,
+    )
+    vendors = {pair for _, rule in pairs for pair in rule.vendor_scopes}
+    whole_files: set[str] = set()
+    vendor_tests: set[str] = set()
+    python_files = residual
+    if vendors:
+        recorded = db.file_paths()
+        scopes = {scope for pair in vendors for scope in pair}
+        for old, new in vendors:
+            matches = {p for p in recorded if old.matches(p) or new.matches(p)}
+            if not any(db.file_has_touch_rows(p) for p in matches):
+                return None, f"coverage tier declined: no vendor coverage: {old.destination}"
+            whole_files.update(matches)
+        # A test can import a constant before collection assigns a test context.
+        managed = {
+            p for p in pr.changed_files if p.endswith(".py") and any(s.matches(p) for s in scopes)
+        }
+        missing_managed = sorted(p for p in managed if not (repo_root / p).is_file())
+        if missing_managed:
+            return None, f"coverage tier declined: no usable diff: {missing_managed[0]}"
+        vendor_tests = RepositoryReferenceIndex(repo_root).test_importers(managed)
+        python_files = [p for p in residual if p.endswith(".py") and p not in managed]
+
+    renamed: dict[str, str] = {}
+    missing = {p for p in python_files if not db.file_has_touch_rows(p)}
+    if missing and (require_collection_paths or collection_paths is not None):
+        if not collection_paths or not isinstance(collection_paths.get("renames"), dict):
+            return None, "coverage tier declined: missing collection path metadata"
+        patterns = collection_paths.get("include")
+        if not isinstance(patterns, list) or not patterns:
+            return None, "coverage tier declined: incomplete collection path metadata"
+        for path in sorted(missing):
+            old = collection_paths["renames"].get(path, path)
+            if not any(fnmatchcase(old, pattern) for pattern in patterns):
+                return None, f"coverage tier declined: outside coverage collection: {old}"
+            if old != path:
+                renamed[path] = old
+    moved = set(renamed) | set(renamed.values())
+    # Imports during test collection can precede the first attributed test context.
+    importers = RepositoryReferenceIndex(repo_root).test_importers(missing | moved)
+    cov = selector.decide(
+        python_files,
+        pr.raw_diffs or pr.diffs,
+        selection_diffs=pr.diffs,
+        whole_files=whole_files | moved,
+        test_importers=vendor_tests | importers,
+    )
     if not cov.ok:
         return None, f"coverage tier declined: {cov.reason}"
 
@@ -258,7 +315,22 @@ def apply_coverage_tier(
         must_run_reasons=dict(must_run_reasons),
         detail={
             "source": "coverage",
+            **(
+                {"import_sanity_files": sorted(cov.import_sanity_files)}
+                if cov.import_sanity_files
+                else {}
+            ),
+            **(
+                {"expanded_import_files": cov.expanded_import_files}
+                if cov.expanded_import_files
+                else {}
+            ),
+            **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
+            **({"coverage_previous_paths": renamed} if renamed else {}),
+            **({"module_test_importers": sorted(importers)} if importers else {}),
+            **({"vendor_coverage_files": sorted(whole_files)} if vendors else {}),
+            **({"vendor_test_importers": sorted(vendor_tests)} if vendor_tests else {}),
             "impacted": n_impacted,
             "untrusted": cov.n_untrusted,
             "removed_cases": n_removed,
@@ -266,6 +338,7 @@ def apply_coverage_tier(
             "outcome": "narrowed" if narrowed else "nothing_removable",
             "no_data_policy": no_data_policy,
             "no_diff_files": len(cov.no_diff_files),
+            **({"zero_touch_files": sorted(cov.zero_touch_files)} if cov.zero_touch_files else {}),
             **({"no_data_funcs": list(cov.no_data_funcs)} if cov.no_data_funcs else {}),
             **(
                 {"caller_bounded_funcs": list(cov.caller_bounded_funcs)}

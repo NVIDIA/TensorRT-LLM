@@ -204,10 +204,10 @@ def test_coverage_tier_uses_attributed_python_coverage_in_any_directory(
         "tests/plugins/shared.py",
     ],
 )
-def test_shared_session_fixture_declines_even_with_first_consumer_rows(
+def test_shared_session_fixture_requires_sanity_with_first_consumer_rows(
     tmp_path: Path, path: str
 ) -> None:
-    """The second consumer of a cached session fixture must not be pruned."""
+    """Only the CI tier can schedule sanity for consumers missing from coverage."""
     source = tmp_path / path
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text(
@@ -234,11 +234,15 @@ def test_shared_session_fixture_declines_even_with_first_consumer_rows(
     assert "shared test infrastructure" in result.reason
     assert not result.skippable
     assert _coverage_decline_category(result.reason) == "shared_test_infrastructure"
-    tier, tier_note = apply_coverage_tier(
-        pr, [], set(), {}, YAMLIndex(), tmp_path, SharedFixtureDB()
-    )
-    assert tier is None
-    assert "shared test infrastructure" in tier_note
+    # The fixture ran for test_first. YAML order does not identify that consumer.
+    index = YAMLIndex()
+    index.blocks = [Block("l0_a10", 0, {}, ["test_second", "test_first"])]
+    stages = {"A10-PyTorch-1": Stage("A10-PyTorch-1", "l0_a10", "x86", 1, 1)}
+    tier, tier_note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, SharedFixtureDB())
+    assert tier is not None, tier_note
+    assert tier.detail["shared_state_sanity"] == {path: f"{path}::shared (shared fixture)"}
+    assert tier.detail["impacted"] == 1
+    assert tier.removed == {("l0_a10", 0): {"test_second"}}
 
 
 @pytest.mark.parametrize(
@@ -271,10 +275,44 @@ def test_selector_does_not_borrow_core_coverage_for_nested_package_path(tmp_path
         def file_has_touch_rows(self, file: str) -> bool:
             return file == "tensorrt_llm/helper.py"
 
-    result = CoverageSelector(CoreOnlyDB(), tmp_path).decide([path], {})
+    core = "tensorrt_llm/helper.py"
+    source = "def caller():\n    return 2\n"
+    diff = "@@ -1,2 +1,2 @@\n def caller():\n-    return 1\n+    return 2\n"
+    selector = CoverageSelector(CoreOnlyDB(), tmp_path, read_source=lambda _: source)
+    result = selector.decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert result.zero_touch_files == {path}
+    assert not result.impacted
+    assert not result.no_data_funcs
+    assert result.skippable == CoreOnlyDB().known_by_family()
 
+    mixed = selector.decide([core, path], {core: diff, path: diff})
+    assert mixed.ok, mixed.reason
+    assert mixed.impacted == {"A10-PyTorch": {"test_caller"}}
+    assert mixed.skippable == {"A10-PyTorch": {"test_unrelated"}}
+    assert not selector.decide([core], {core: diff}).zero_touch_files
+
+    missing = selector.decide([path], {})
+    assert not missing.ok
+    assert missing.no_diff_files == [path]
+
+
+def test_zero_touch_outside_collection_declines_even_with_sanity_retry(tmp_path: Path) -> None:
+    path = "tests/integration/defs/common.py"
+    source = "def similarity_score(a, b):\n    return 0\n"
+    diff = "@@ -1,2 +1,2 @@\n def similarity_score(a, b):\n-    return 1\n+    return 0\n"
+
+    class ExcludedDB(_FakeDB):
+        def file_has_touch_rows(self, file: str) -> bool:
+            return False
+
+    selector = CoverageSelector(
+        ExcludedDB(), tmp_path, read_source=lambda _: source, import_sanity_files={path}
+    )
+    result = selector.decide([path], {path: diff})
     assert not result.ok
-    assert result.reason == f"zero-touch residual file (new/uninstrumented): {path}"
+    assert path in result.reason
+    assert _coverage_decline_category(result.reason) == "outside_collection"
     assert not result.skippable
 
 
@@ -420,7 +458,8 @@ def test_coverage_tier_uses_raw_diff_for_comment_only_core_change(tmp_path: Path
     assert result.dropped == {"A10-PyTorch-1"}
 
 
-def test_selector_uses_local_caller_rows_for_no_data_import_consumer() -> None:
+@pytest.mark.parametrize("import_sanity", [False, True])
+def test_selector_uses_local_caller_rows_for_no_data_import_consumer(import_sanity: bool) -> None:
     path = "tensorrt_llm/example.py"
     source = (
         "VALUE = 521\n\ndef helper():\n    return VALUE\n\ndef caller():\n    return helper()\n"
@@ -431,11 +470,13 @@ def test_selector_uses_local_caller_rows_for_no_data_import_consumer() -> None:
         REPO_ROOT,
         read_source=lambda _path: source,
         external_references=lambda _path, _names: set(),
+        import_sanity_files={path} if import_sanity else set(),
     )
 
     result = selector.decide([path], {path: diff})
 
     assert result.ok
+    assert not result.import_sanity_files
     assert result.impacted == {"A10-PyTorch": {"test_caller"}}
     assert result.skippable == {"A10-PyTorch": {"test_unrelated"}}
     assert result.no_data_funcs == ["tensorrt_llm/example.py::helper"]
@@ -836,8 +877,10 @@ def _write_import_replacement_files(
     return path, diff
 
 
+@pytest.mark.parametrize("import_sanity", [False, True])
 def test_selector_ignores_old_binding_rows_and_uses_new_function_and_consumer_rows(
     tmp_path: Path,
+    import_sanity: bool,
 ) -> None:
     path, diff = _write_import_replacement_files(tmp_path)
     checked_bindings: list[set[str]] = []
@@ -850,14 +893,60 @@ def test_selector_ignores_old_binding_rows_and_uses_new_function_and_consumer_ro
         _ImportReplacementDB(),
         tmp_path,
         external_references=external_references,
+        import_sanity_files={path} if import_sanity else set(),
     )
 
     result = selector.decide([path], {path: diff})
 
     assert result.ok
+    assert not result.import_sanity_files
     assert result.impacted == {"A10-PyTorch": {"test_new", "test_consumer"}}
     assert result.skippable == {"A10-PyTorch": {"test_old", "test_unrelated"}}
     assert checked_bindings == [{"old_helper"}]
+
+
+def test_uncovered_consumer_keeps_import_target_coverage(tmp_path: Path) -> None:
+    path, diff = _write_import_replacement_files(tmp_path)
+
+    class TargetOnlyDB(_ImportReplacementDB):
+        def file_has_touch_rows(self, file: str) -> bool:
+            return file != path
+
+    result = CoverageSelector(
+        TargetOnlyDB(),
+        tmp_path,
+        external_references=lambda _path, _names: set(),
+        import_sanity_files={path},
+    ).decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert result.import_sanity_files == {path}
+    assert result.zero_touch_files == {path}
+    assert result.impacted == {"A10-PyTorch": {"test_new"}}
+
+
+@pytest.mark.parametrize("split_import", [False, True])
+def test_unresolved_import_preserves_target_and_runtime_consumer(
+    tmp_path: Path, split_import: bool
+) -> None:
+    path, diff = _write_import_replacement_files(tmp_path)
+    if split_import:
+        before = (
+            "from external import old_helper, stable\n\ndef consumer():\n    return old_helper()\n"
+        )
+        after = "from external import stable\n" + (tmp_path / path).read_text()
+        (tmp_path / path).write_text(after)
+        diff = "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True)))
+    selector = CoverageSelector(
+        _ImportReplacementDB(),
+        tmp_path,
+        external_references=lambda _path, names: names & {"old_helper"},
+        import_sanity_files={path},
+    )
+    result = selector.decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert result.import_sanity_files == {path}
+    assert result.impacted == {"A10-PyTorch": {"test_new", "test_consumer"}}
+    assert result.skippable == {"A10-PyTorch": {"test_old", "test_unrelated"}}
 
 
 def test_selector_keeps_external_check_for_rebound_import_binding(tmp_path: Path) -> None:
@@ -974,7 +1063,8 @@ def test_selector_declines_deleted_literal_with_external_reference() -> None:
     assert "VALUE" in result.reason
 
 
-def test_selector_selects_registered_external_test_reference() -> None:
+@pytest.mark.parametrize("import_sanity", [False, True])
+def test_selector_selects_registered_external_test_reference(import_sanity: bool) -> None:
     path = "tensorrt_llm/example.py"
     source = "VALUE = 522\n"
     diff = "@@ -1 +1 @@\n-VALUE = 521\n+VALUE = 522\n"
@@ -985,6 +1075,7 @@ def test_selector_selects_registered_external_test_reference() -> None:
         external_reference_paths=lambda _path, names: {
             name: {"tests/unittest/pkg/test_consumer.py"} for name in names
         },
+        import_sanity_files={path} if import_sanity else set(),
     )
 
     result = selector.decide([path], {path: diff})
@@ -992,6 +1083,7 @@ def test_selector_selects_registered_external_test_reference() -> None:
     consumer = "test_unittests.py::test_unittests_v2[unittest/pkg]"
     unrelated = "test_unittests.py::test_unittests_v2[unittest/pkg/test_unrelated.py]"
     assert result.ok
+    assert not result.import_sanity_files
     assert result.impacted == {
         "B300-PyTorch": {
             "test_unittests.py::test_unittests_v2[unittest/pkg/test_consumer.py::test_one]",
@@ -1077,7 +1169,7 @@ def test_selector_ignores_external_reference_for_pure_new_function() -> None:
     result = selector.decide([path], {path: diff})
 
     assert result.ok
-    assert checked_bindings == [set()]
+    assert not checked_bindings
 
 
 def test_selector_uses_file_fallback_when_consumer_escapes() -> None:
@@ -1286,7 +1378,7 @@ def test_unrelated_shared_fixture_does_not_block_conftest_helper(tmp_path: Path)
         ("import test_common.helper as helpers", "helpers.caller()"),
     ],
 )
-def test_shared_fixture_imported_helper_change_declines(
+def test_shared_fixture_imported_helper_requires_sanity(
     tmp_path: Path, import_line: str, expression: str
 ) -> None:
     """Shared fixture dependency checks cross the harness's test_common import root."""
@@ -1307,6 +1399,35 @@ def test_shared_fixture_imported_helper_change_declines(
     assert "shared fixture" in result.reason
     assert "tests/conftest.py::shared" in result.reason
     assert not result.skippable
+
+    selector = CoverageSelector(_FakeDB(), tmp_path, allow_shared_state_sanity=True)
+    diff = "@@ -1,2 +1,2 @@\n def caller():\n-    return 1\n+    return 2\n"
+    with_sanity = selector.decide([path], {path: diff})
+    assert with_sanity.ok, with_sanity.reason
+    assert with_sanity.shared_state_sanity == {path: "tests/conftest.py::shared (shared fixture)"}
+    assert with_sanity.impacted == {"A10-PyTorch": {"test_caller"}}
+    assert not selector.decide([], {}).shared_state_sanity
+
+
+def test_unparsable_pytest_dependency_cannot_use_sanity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = "tests/helper.py"
+    (tmp_path / "tests").mkdir()
+    (tmp_path / path).write_text("def caller():\n    return 2\n")
+    (tmp_path / "tests/conftest.py").write_text("def invalid(")
+    selector = CoverageSelector(
+        _FakeDB(), tmp_path, import_sanity_files={path}, allow_shared_state_sanity=True
+    )
+    monkeypatch.setattr(
+        selector._pytest_impact.references,
+        "external_reference_paths",
+        lambda *_: {"caller": {"tests/conftest.py"}},
+    )
+    diff = "@@ -1,2 +1,2 @@\n def caller():\n-    return 1\n+    return 2\n"
+    result = selector.decide([path], {path: diff})
+    assert not result.ok
+    assert "unparsable dependency: tests/conftest.py" in result.reason
 
 
 @pytest.mark.parametrize("decorator", ["cache", "lru_cache(maxsize=1)"])
@@ -1408,7 +1529,7 @@ def test_unresolved_or_aliased_fixture_decorator_declines(tmp_path: Path, declar
         ("alias", "@classmethod\n    "),
     ],
 )
-def test_shared_class_fixture_method_dependency_keeps_both_consumers(
+def test_shared_class_fixture_method_dependency_requires_sanity(
     tmp_path: Path, receiver: str, declaration: str
 ) -> None:
     """A shared fixture's later consumer has no execution row for its method."""
@@ -1421,10 +1542,12 @@ def test_shared_class_fixture_method_dependency_keeps_both_consumers(
         f"    def shared({parameter}):\n        alias = {parameter}\n"
         f"        return {receiver}.build()\n"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "FixtureMixin.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(
+        tmp_path, source, "FixtureMixin.build", "shared fixture"
+    )
 
 
-def _assert_shared_dependency_declines(
+def _assert_shared_dependency_requires_sanity(
     tmp_path: Path, source: str, changed: str, reason: str
 ) -> None:
     path = "tests/test_common/helper.py"
@@ -1452,8 +1575,9 @@ def _assert_shared_dependency_declines(
     assert not result.skippable
     pr = PRInputs(changed_files=[path], diffs={path: diff})
     tier, note = apply_coverage_tier(pr, [], set(), {}, YAMLIndex(), tmp_path, FirstConsumerDB())
-    assert tier is None
-    assert reason in note
+    assert tier is not None, note
+    assert reason in tier.detail["shared_state_sanity"][path]
+    assert tier.detail["impacted"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1469,7 +1593,7 @@ def _assert_shared_dependency_declines(
         "VALUE = caller()\nALIAS = VALUE",
     ],
 )
-def test_initialized_helper_result_keeps_both_consumers(tmp_path: Path, assignment: str) -> None:
+def test_initialized_helper_result_requires_sanity(tmp_path: Path, assignment: str) -> None:
     """Module/class initialization is reused even when imports occur inside tests."""
     source = f"def caller():\n    return 2\n{assignment}\n"
     reason = (
@@ -1477,10 +1601,10 @@ def test_initialized_helper_result_keeps_both_consumers(tmp_path: Path, assignme
         if assignment.startswith("class")
         else "module initialization result"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "caller", reason)
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "caller", reason)
 
 
-def test_imported_helper_initialization_keeps_both_consumers(tmp_path: Path) -> None:
+def test_imported_helper_initialization_requires_sanity(tmp_path: Path) -> None:
     path = "tests/test_common/helper.py"
     helper = tmp_path / path
     helper.parent.mkdir(parents=True)
@@ -1489,7 +1613,9 @@ def test_imported_helper_initialization_keeps_both_consumers(tmp_path: Path) -> 
     consumer.write_text("from test_common.helper import caller as make\nVALUE = make()\n")
     source = helper.read_text()
     # The changed function has rows only for the first test importing values.
-    _assert_shared_dependency_declines(tmp_path, source, "caller", "module initialization result")
+    _assert_shared_dependency_requires_sanity(
+        tmp_path, source, "caller", "module initialization result"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1529,9 +1655,7 @@ def test_unrelated_initialization_and_per_test_method_calls_remain_eligible(
 
 
 @pytest.mark.parametrize("receiver", ["self", "type(self)", "super()"])
-def test_inherited_shared_fixture_method_keeps_both_consumers(
-    tmp_path: Path, receiver: str
-) -> None:
+def test_inherited_shared_fixture_method_requires_sanity(tmp_path: Path, receiver: str) -> None:
     source = (
         "import pytest\nclass Base:\n"
         "    @classmethod\n    def build(cls):\n        return 2\n"
@@ -1539,7 +1663,7 @@ def test_inherited_shared_fixture_method_keeps_both_consumers(
         '    @pytest.fixture(scope="class")\n'
         f"    def shared(self):\n        return {receiver}.build()\n"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "Base.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "Base.build", "shared fixture")
 
 
 def test_shared_base_fixture_dispatches_to_changed_override(tmp_path: Path) -> None:
@@ -1550,10 +1674,10 @@ def test_shared_base_fixture_dispatches_to_changed_override(tmp_path: Path) -> N
         "    def shared(self):\n        return self.build()\n"
         "class Derived(Base):\n    def build(self):\n        return 2\n"
     )
-    _assert_shared_dependency_declines(tmp_path, source, "Derived.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "Derived.build", "shared fixture")
 
 
-def test_shared_fixture_using_imported_base_keeps_both_consumers(tmp_path: Path) -> None:
+def test_shared_fixture_using_imported_base_requires_sanity(tmp_path: Path) -> None:
     consumer = tmp_path / "tests/conftest.py"
     consumer.parent.mkdir(parents=True)
     consumer.write_text(
@@ -1563,4 +1687,38 @@ def test_shared_fixture_using_imported_base_keeps_both_consumers(tmp_path: Path)
         "    def shared(self):\n        return self.build()\n"
     )
     source = "class Base:\n    def build(self):\n        return 2\n"
-    _assert_shared_dependency_declines(tmp_path, source, "Base.build", "shared fixture")
+    _assert_shared_dependency_requires_sanity(tmp_path, source, "Base.build", "shared fixture")
+
+
+def test_unresolved_production_reference_keeps_registered_tests() -> None:
+    path = "tensorrt_llm/example.py"
+    result = CoverageSelector(
+        _ExternalTestReferenceDB(),
+        REPO_ROOT,
+        read_source=lambda _: "VALUE = 2\n",
+        external_reference_paths=lambda _path, names: {
+            name: {"tensorrt_llm/consumer.py", "tests/unittest/pkg/test_consumer.py"}
+            for name in names
+        },
+        import_sanity_files={path},
+    ).decide([path], {path: "@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"})
+    assert result.ok
+    assert result.import_sanity_files == {path}
+    assert len(result.impacted["B300-PyTorch"]) == 2
+    assert result.impacted["CPU-Generic-x86"] == {
+        "test_unittests.py::test_unittests_v2[unittest/pkg]"
+    }
+
+
+@pytest.mark.parametrize("old_present", [False, True])
+def test_missing_import_target_keeps_independent_hits(tmp_path: Path, old_present: bool) -> None:
+    path, diff = _write_import_replacement_files(
+        tmp_path, include_old_binding=old_present, include_new_helper=not old_present
+    )
+    result = CoverageSelector(_ImportReplacementDB(), tmp_path, import_sanity_files={path}).decide(
+        [path], {path: diff}
+    )
+    assert result.ok
+    assert result.import_sanity_files == {path}
+    expected = {"test_consumer"} if old_present else {"test_consumer", "test_new"}
+    assert result.impacted == {"A10-PyTorch": expected}

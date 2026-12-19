@@ -20,8 +20,9 @@ the DB, entered no changed function, and its capture is trusted). The
 justification is the forward touch lookup — the audit view that makes
 `cbts_removed_cases.txt` self-verifying.
 
-Mirrors `CoverageSelector.decide()`'s safety gates: a changed file with no DB
-rows refuses the whole change, and untrusted tests are never removable.
+This command uses the standalone coverage selector. It does not run Tier 1 rules
+or apply Jenkins sanity policies. CI can therefore select a different set of tests.
+Files in collection scope without attributed rows contribute no local runtime cases.
 
 Example::
 
@@ -90,7 +91,7 @@ def _caller_frontier(db: TouchDB, cf: str, qualname: str, callers, visiting=None
 @click.option("--stage", default=None, help="limit to one stage")
 @click.option("--show-kept", is_flag=True, help="also list kept (impacted) cases")
 def main(db, sha, repo_root, stage, show_kept):
-    """Explain a coverage-selection decision for one commit."""
+    """Explain standalone coverage selection without CI rules or sanity policies."""
     args = _Args(db, sha, repo_root, stage, show_kept)
     _run(args)
 
@@ -116,7 +117,7 @@ def _run(args: _Args) -> int:
     python_files = [f for f in files if f.endswith(".py")]
     non_python = [f for f in files if f not in python_files]
 
-    # Delegate the decision itself so the gates cannot drift from the selector.
+    print("Standalone coverage only. CI rules and sanity policies can change this decision.")
     diffs = {
         f: _git(repo, "diff", f"{args.sha}^", args.sha, "--", f, check=False) for f in python_files
     }
@@ -125,7 +126,7 @@ def _run(args: _Args) -> int:
     if not res.ok:
         print(f"commit {args.sha[:12]} — coverage selection REFUSES this change:")
         print(f"  {res.reason}")
-        print("\nNo case is removable; every stage runs in full.")
+        print("\nThe standalone selector cannot narrow this change.")
         return 0
 
     # Forward lookup for the per-case justification the selector does not return.
@@ -136,6 +137,8 @@ def _run(args: _Args) -> int:
     for f in python_files:
         cf = canon(f)
         changed_files.add(cf)
+        if f in res.zero_touch_files:
+            continue
         lines = iter_diff_post_line_numbers(diffs.get(f, ""))
         src = _src_at(repo, args.sha, f)
         qns, ok = qualnames_for_lines(src, lines) if (lines and src) else (set(), False)
@@ -174,6 +177,8 @@ def _run(args: _Args) -> int:
         print(f"  {cf} :: {q}")
     for cf in sorted(impact_files):
         print(f"  {cf} :: <file-level>")
+    for path in sorted(res.zero_touch_files):
+        print(f"  {path} :: no test-attributed rows, no local runtime cases")
     if no_data:
         file_bounded = set(no_data) - caller_bounded
         print(

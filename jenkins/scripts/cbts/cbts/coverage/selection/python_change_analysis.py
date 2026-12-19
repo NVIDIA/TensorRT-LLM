@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 import ast
+import copy
+import difflib
 import sys
 import textwrap
 from dataclasses import dataclass, field
@@ -56,6 +58,678 @@ class PythonChangeFacts:
     new_class_bindings: set[str] = field(default_factory=set)
 
 
+@dataclass
+class PythonExecutionImpact:
+    """Syntax-level attribution of import/definition and runtime edits."""
+
+    import_qualnames: set[str] = field(default_factory=set)
+    runtime_qualnames: set[str] = field(default_factory=set)
+    limitation: str = ""
+    changed_signature: bool = False
+    changed_import_effects: bool = False
+    forwards_cache_methods: bool = False
+    changed_local_classes: set[str] = field(default_factory=set)
+    local_class_loads: dict[str, set[str]] = field(default_factory=dict)
+
+
+def _definitions(
+    tree: ast.Module, scopes: list[_Scope]
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[str]], dict[str, set[str]]]:
+    """Compare each declaration separately, including overloads and property setters."""
+    nodes = {
+        min([node.lineno, *(d.lineno for d in node.decorator_list)]): node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    functions: dict[str, list[tuple[str, str]]] = {}
+    classes: dict[str, list[str]] = {}
+    loads: dict[str, set[str]] = {}
+    # Process children first. An inner function body does not execute in its parent.
+    for scope in reversed(scopes):
+        node = nodes[scope.sig_start]
+        if isinstance(node, ast.ClassDef):
+            if ".<locals>." in scope.qualname:
+                if ast.get_docstring(node, clean=False) is not None:
+                    node.body = node.body[1:]
+                classes.setdefault(scope.qualname, []).append(ast.dump(node))
+                loads.setdefault(scope.qualname, set()).update(
+                    item.id
+                    for item in ast.walk(node)
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load)
+                )
+            continue
+        body = ast.dump(ast.Module(body=node.body, type_ignores=[]))
+        node.body = []
+        functions.setdefault(scope.qualname, []).append((ast.dump(node), body))
+    return functions, classes, loads
+
+
+def _kernel_prefix(node: ast.stmt, tree: ast.Module) -> bool:
+    """Recognize the CuTe profiler naming call on a local kernel method."""
+    if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+        return False
+    call = node.value
+    if not isinstance(call.func, ast.Attribute) or call.func.attr != "set_name_prefix":
+        return False
+    method = call.func.value
+    if not isinstance(method, ast.Attribute) or not isinstance(method.value, ast.Name):
+        return False
+    name = method.value.id
+    if (
+        len(call.args) != 1
+        or not _same_ast(
+            call.args[0], ast.Attribute(value=method.value, attr="__name__", ctx=ast.Load())
+        )
+        or len(call.keywords) != 2
+        or {k.arg for k in call.keywords} != {"remove_cutlass_symbol", "keep_mangled_name"}
+        or any(
+            not isinstance(k.value, ast.Constant)
+            or k.value.value is not (k.arg == "remove_cutlass_symbol")
+            for k in call.keywords
+        )
+    ):
+        return False
+    owners = [n for n in tree.body if name in _direct_scope_bindings([n])]
+    if len(owners) != 1 or not isinstance(owners[0], ast.ClassDef):
+        return False
+    owner = owners[0]
+    methods = [n for n in owner.body if method.attr in _direct_scope_bindings([n])]
+    if (
+        owner.decorator_list
+        or owner.bases
+        or owner.keywords
+        or owner.lineno >= node.lineno
+        or len(methods) != 1
+    ):
+        return False
+    kernel = methods[0]
+    if not isinstance(kernel, ast.FunctionDef) or len(kernel.decorator_list) != 1:
+        return False
+    decorator = kernel.decorator_list[0]
+    if not (
+        isinstance(decorator, ast.Attribute)
+        and decorator.attr == "kernel"
+        and isinstance(decorator.value, ast.Name)
+    ):
+        return False
+    alias = decorator.value.id
+    if alias in _direct_scope_bindings(owner.body):
+        return False
+    bindings = [n for n in tree.body if alias in _direct_scope_bindings([n])]
+    if len(bindings) != 1 or bindings[0].lineno >= owner.lineno:
+        return False
+    binding = bindings[0]
+    if isinstance(binding, ast.Import):
+        return any(a.name == "cutlass.cute" and a.asname == alias for a in binding.names)
+    return (
+        isinstance(binding, ast.ImportFrom)
+        and not binding.level
+        and binding.module == "cutlass"
+        and any(a.name == "cute" and (a.asname or a.name) == alias for a in binding.names)
+    )
+
+
+def _runtime_import_delta(
+    before: ast.Module, after: ast.Module, moved_modules: set[str]
+) -> set[str] | None:
+    """Allow runtime consumers to drop a name or switch to a verified move."""
+
+    def imports(tree: ast.Module) -> dict[str, ImportTarget] | None:
+        named = [n for n in tree.body if not isinstance(n, ast.ImportFrom) or n.module]
+        return _module_import_from_bindings(ast.Module(body=named, type_ignores=[]))
+
+    old, new = imports(before), imports(after)
+    if old is None or new is None:
+        return None
+    added = new.keys() - old.keys()
+    removed = old.keys() - new.keys()
+    if any(new[k].level or new[k].module not in moved_modules for k in added):
+        return None
+    remaining = {(v.level, v.module) for v in new.values()}
+    if not added and any((old[k].level, old[k].module) not in remaining for k in removed):
+        return None
+    for tree, names in ((before, removed), (after, added)):
+        if not names:
+            continue
+        loads = {
+            n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        }
+        if not names <= loads:
+            return None
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module:
+                node.names = [a for a in node.names if (a.asname or a.name) not in names]
+        tree.body = [n for n in tree.body if not isinstance(n, ast.ImportFrom) or n.names]
+    return added | removed
+
+
+def _expanded_definition(
+    before: ast.Module, after: ast.Module, moved_modules: set[str]
+) -> str | None:
+    """Remove only verified additions and compare all other import-time statements."""
+    changed = _runtime_import_delta(before, after, moved_modules)
+    if changed is None:
+        return None
+    classes = _recorded_classes(before)
+    reasons = set()
+    retained = []
+    existing = {ast.dump(node) for node in before.body if _kernel_prefix(node, before)}
+    for node in after.body:
+        if _kernel_prefix(node, after) and ast.dump(node) not in existing:
+            reasons.add("kernel prefix")
+            continue
+        if isinstance(node, ast.ClassDef) and node.name in classes:
+            old = classes[node.name]
+            if len(node.body) > len(old.body) and _standard_dataclass(node, after, before):
+                extra = node.body[len(old.body) :]
+                names = set()
+                for field_node in extra:
+                    if not (
+                        isinstance(field_node, ast.AnnAssign)
+                        and isinstance(field_node.target, ast.Name)
+                        and isinstance(field_node.value, ast.Constant)
+                        and isinstance(field_node.annotation, ast.Name)
+                        and field_node.annotation.id in _SAFE_ANNOTATION_BUILTINS
+                        and field_node.target.id not in names
+                        and _safe_added_class_literal_bindings(
+                            field_node, old, after, future_annotations=False
+                        )
+                    ):
+                        return None
+                    names.add(field_node.target.id)
+                node.body = node.body[: len(old.body)]
+                reasons.add("dataclass fields")
+        retained.append(node)
+    if not reasons:
+        return None
+    after.body = retained
+    # Compare signatures as well as class bodies. Runtime statements have their own rows.
+    old_defs = _recorded_definitions(before)
+    for tree in (after, before):
+        for name, func in _recorded_definitions(tree).items():
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            old_func = old_defs.get(name)
+            if (
+                tree is after
+                and isinstance(old_func, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _safe_signature_addition(
+                    func, old_func, _SAFE_ANNOTATION_BUILTINS, _SAFE_ANNOTATION_BUILTINS, set()
+                )
+            ):
+                func.args = old_func.args
+                func.returns = old_func.returns
+            func.body = []
+    if any(isinstance(n, ast.Name) and n.id in changed for n in ast.walk(after)):
+        return None
+    return ", ".join(sorted(reasons)) if _same_ast(before, after) else None
+
+
+def _moved_declarations(old: ast.Module, shim: ast.Module, target: ast.Module) -> bool:
+    """Verify a forwarding module and an exact move of its classes and constants."""
+    if (
+        len(shim.body) != 2
+        or not isinstance(shim.body[0], ast.ImportFrom)
+        or not isinstance(shim.body[1], ast.Assign)
+    ):
+        return False
+    exports = shim.body[1]
+    if _module_binding_names(exports, False) != {"__all__"} or not isinstance(
+        exports.value, (ast.List, ast.Tuple)
+    ):
+        return False
+    names = {a.name for a in shim.body[0].names if a.asname is None}
+    if (
+        len(names) != len(shim.body[0].names)
+        or not all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in exports.value.elts
+        )
+        or names != {e.value for e in exports.value.elts}
+    ):
+        return False
+    original, relocated = _module_import_from_bindings(old), _module_import_from_bindings(target)
+    if original is None or relocated is None:
+        return False
+    if [ast.dump(n) for n in old.body if isinstance(n, ast.Import)] != [
+        ast.dump(n) for n in target.body if isinstance(n, ast.Import)
+    ]:
+        return False
+    for name, binding in relocated.items():
+        if binding != original.get(name) and (
+            binding.level or binding.module not in {"typing", "os", "collections.abc"}
+        ):
+            return False
+    moved = []
+    for node in old.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            # A removed module logger does not define an exported class or constant.
+            if ast.unparse(node) == "logger = logging.get_logger(__name__)" and original.get(
+                "logging"
+            ) == ImportTarget("transformers.utils", 0, "logging"):
+                continue
+            return False
+        if isinstance(node, ast.Assign):
+            if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                return False
+            if not all(
+                isinstance(n, (ast.Constant, ast.BinOp, ast.operator, ast.UnaryOp, ast.unaryop))
+                for n in ast.walk(node.value)
+            ):
+                return False
+        elif not isinstance(node, ast.ClassDef) or node.decorator_list:
+            return False
+        moved.append(node)
+    if (
+        not any(isinstance(n, ast.ClassDef) for n in moved)
+        or _direct_scope_bindings(moved) != names
+    ):
+        return False
+    loads = {
+        n.id
+        for declaration in moved
+        for n in ast.walk(declaration)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    }
+    if "logger" in loads or any(
+        original.get(name) != relocated.get(name) or original[name].level
+        for name in loads & (original.keys() | relocated.keys())
+    ):
+        return False
+    declarations = []
+    for node in target.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if _direct_scope_bindings([node]) & (names | {"*"}):
+                return False
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotations, generics, modules = _trusted_annotation_bindings(target, node.lineno)
+            # A helper can annotate its return with the moved class.
+            generics.update(names & _recorded_classes(target).keys())
+            generics.update(
+                alias
+                for alias, binding in relocated.items()
+                if binding == ImportTarget("os", 0, "PathLike")
+            )
+            if node.name in names | loads or not _safe_added_function(
+                node,
+                future_annotations=False,
+                annotation_load_names=annotations | generics,
+                annotation_generic_names=generics,
+                annotation_modules=modules,
+                trusted_decorators=set(),
+            ):
+                return False
+            continue
+        declarations.append(node)
+    return [ast.dump(n) for n in moved] == [ast.dump(n) for n in declarations]
+
+
+def expanded_import_files(images: dict[str, tuple[str, str]]) -> dict[str, str]:
+    """Return a reason for each verified file. Unmatched changes still require baseline CI."""
+    trees = {path: (ast.parse(old), ast.parse(new)) for path, (old, new) in images.items()}
+    result = {}
+    moved_modules = set()
+    for path, (before, after) in trees.items():
+        if not before.body or not after.body:
+            continue
+        first = after.body[0]
+        if isinstance(first, ast.ImportFrom) and first.module:
+            parts = path.split("/")
+            if first.level >= len(parts):
+                continue
+            package = parts[: -first.level] if first.level else []
+            module = ".".join([*package, first.module])
+            target = module.replace(".", "/") + ".py"
+            if (
+                target in trees
+                and not trees[target][0].body
+                and _moved_declarations(before, after, trees[target][1])
+            ):
+                result[path] = result[target] = "re-exported declarations"
+                moved_modules.add(module)
+    for path, (before, after) in trees.items():
+        if path in result or not before.body or not after.body:
+            continue
+        reason = _expanded_definition(before, after, moved_modules)
+        if reason:
+            result[path] = reason
+    return result
+
+
+def _new_private_field(node: ast.stmt, old: ast.ClassDef, tree: ast.Module) -> bool:
+    """Check a new private field with a constant default and a simple annotation."""
+    if not (
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id.startswith("_")
+        and not node.target.id.startswith("__")
+        and isinstance(node.value, ast.Constant)
+        and node.target.id not in _direct_scope_bindings(old.body)
+    ):
+        return False
+    loads, generics, modules = _trusted_annotation_bindings(tree, node.lineno)
+    loads.update(
+        n.name for n in tree.body if isinstance(n, ast.ClassDef) and n.end_lineno < node.lineno
+    )
+    return _safe_annotation(node.annotation, loads, generics, modules)
+
+
+def _unique_binding(tree: ast.Module, name: str) -> ast.stmt | None:
+    bindings = [stmt for stmt in tree.body if name in _direct_scope_bindings([stmt])]
+    return bindings[0] if len(bindings) == 1 else None
+
+
+def _stdlib_cache(tree: ast.Module, func: ast.FunctionDef) -> bool:
+    """Verify a single functools cache decorator with literal options."""
+    if len(func.decorator_list) != 1:
+        return False
+    decorator = func.decorator_list[0]
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+        binding = _unique_binding(tree, target.value.id)
+        if not isinstance(binding, ast.Import) or [
+            a.name
+            for a in binding.names
+            if (a.asname or a.name.partition(".")[0]) == target.value.id
+        ] != ["functools"]:
+            return False
+        method = target.attr
+    elif isinstance(target, ast.Name):
+        binding = _unique_binding(tree, target.id)
+        imports = _import_from_bindings(binding) if binding is not None else None
+        if not imports or target.id not in imports:
+            return False
+        source = imports[target.id]
+        if source.module != "functools" or source.level:
+            return False
+        method = source.name
+    else:
+        return False
+    if binding is None or binding.lineno >= decorator.lineno:
+        return False
+    if not isinstance(decorator, ast.Call):
+        return method in {"cache", "lru_cache"}
+    return (
+        method == "lru_cache"
+        and len(decorator.args) <= 2
+        and all(isinstance(arg, ast.Constant) for arg in decorator.args)
+        and all(
+            k.arg in {"maxsize", "typed"} and isinstance(k.value, ast.Constant)
+            for k in decorator.keywords
+        )
+    )
+
+
+def _cache_forwarding(node: ast.stmt, before: ast.Module, after: ast.Module) -> bool:
+    """Check that a wrapper preserves a previously cached function's management method."""
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+        return False
+    left, right = node.targets[0], node.value
+    if not (
+        isinstance(left, ast.Attribute)
+        and isinstance(left.value, ast.Name)
+        and isinstance(right, ast.Attribute)
+        and isinstance(right.value, ast.Name)
+        and left.attr == right.attr
+        and left.attr in {"cache_clear", "cache_info", "cache_parameters"}
+    ):
+        return False
+    name, delegate = left.value.id, right.value.id
+    old = _unique_binding(before, name)
+    wrapper = _unique_binding(after, name)
+    cached = _unique_binding(after, delegate)
+    if not (
+        isinstance(old, ast.FunctionDef)
+        and isinstance(wrapper, ast.FunctionDef)
+        and isinstance(cached, ast.FunctionDef)
+        and max(wrapper.lineno, cached.lineno) < node.lineno
+        and not wrapper.decorator_list
+        and _same_ast(wrapper.args, old.args)
+        and _same_ast(wrapper.returns, old.returns)
+        and _same_ast(cached.returns, old.returns)
+        and not getattr(cached, "type_params", ())
+        and not getattr(wrapper, "type_params", ())
+        and _stdlib_cache(before, old)
+        and _stdlib_cache(after, cached)
+        and _same_ast(old.decorator_list[0], cached.decorator_list[0])
+    ):
+        return False
+    # The decorator is verified separately. Check the new signature for import effects.
+    signature = copy.copy(cached)
+    signature.decorator_list = []
+    loads, generics, modules = _trusted_annotation_bindings(after, cached.lineno)
+    if not _safe_added_function(
+        signature,
+        future_annotations=False,
+        annotation_load_names=loads,
+        annotation_generic_names=generics,
+        annotation_modules=modules,
+        trusted_decorators=set(),
+    ):
+        return False
+    body = wrapper.body[1:] if ast.get_docstring(wrapper) is not None else wrapper.body
+    if not (
+        len(body) == 1
+        and isinstance(body[0], ast.Return)
+        and isinstance(body[0].value, ast.Call)
+        and isinstance(body[0].value.func, ast.Name)
+        and body[0].value.func.id == delegate
+    ):
+        return False
+    if any(
+        (isinstance(n, ast.arg) and n.arg == delegate) or isinstance(n, ast.NamedExpr)
+        for n in ast.walk(wrapper)
+    ):
+        return False
+    decorator = cached.decorator_list[0]
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    for tree in (before, after):
+        changes = _AnnotationScopeChanges()
+        for stmt in tree.body:
+            if stmt is not node:
+                changes.visit(stmt)
+        if "*" in changes.names or changes.attributes & {
+            f"{name}.{left.attr}",
+            f"{delegate}.{left.attr}",
+            ast.unparse(target),
+        }:
+            return False
+    return True
+
+
+def _new_annotation_imports(before: ast.Module, after: ast.Module) -> set[str]:
+    """Find fresh names used only in annotations or trusted type guards."""
+    if not any(isinstance(n, ast.ImportFrom) for n in after.body):
+        return set()
+    imports = _module_import_from_bindings(after)
+    if not imports or "*" in _direct_scope_bindings(before.body):
+        return set()
+    modules = {(n.level, n.module) for n in before.body if isinstance(n, ast.ImportFrom)}
+    candidates = {
+        name
+        for name, target in imports.items()
+        if name == target.name
+        and target.module != "__future__"
+        and (
+            (target.level, target.module) in modules
+            or (not target.level and target.module in {"typing", "collections.abc"})
+        )
+    }
+    candidates -= _direct_scope_bindings(before.body)
+    candidates -= {n.id for n in ast.walk(before) if isinstance(n, ast.Name)}
+    if not candidates:
+        return set()
+    deferred = imports.get("annotations") == ImportTarget("__future__", 0, "annotations")
+    allowed: set[int] = set()
+    for node in after.body:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and imports.get(node.test.id) == ImportTarget("typing", 0, "TYPE_CHECKING")
+            and _trusted_type_checking_guard(node, after.body)
+        ):
+            allowed.add(id(node.test))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            allowed.update(
+                _annotation_name_loads(node, candidates, set(), set(), future_annotations=deferred)
+            )
+    uses = [n for n in ast.walk(after) if isinstance(n, ast.Name) and n.id in candidates]
+    return {n.id for n in uses} - {n.id for n in uses if id(n) not in allowed}
+
+
+def _import_effects(
+    tree: ast.Module,
+    previous: ast.Module | None = None,
+    *,
+    added_exports: bool = False,
+    annotation_imports: set[str] | None = None,
+) -> list[str]:
+    """Compare effects outside functions. Exclude verified additions."""
+    effects = []
+    old_classes = _recorded_classes(previous)
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.If) and _trusted_type_checking_guard(node, tree.body):
+            continue
+        if annotation_imports and isinstance(node, ast.ImportFrom):
+            node = copy.copy(node)
+            node.names = [a for a in node.names if a.name not in annotation_imports or a.asname]
+            if not node.names:
+                continue
+        if (
+            added_exports
+            and isinstance(node, ast.Assign)
+            and _module_binding_names(node, False) == {"__all__"}
+        ):
+            continue
+        if isinstance(node, ast.ClassDef):
+            # Retain the class header and all pre-existing fields for comparison.
+            old = old_classes.get(node.name)
+            fields = []
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if old and not node.decorator_list and _new_private_field(child, old, tree):
+                    continue
+                fields.append(child)
+            node.body = fields
+        effects.append(ast.dump(node))
+    return effects
+
+
+def _added_exports(before: ast.Module, after: ast.Module) -> bool:
+    """Accept only an extension of a literal export list with new function names."""
+
+    def exports(tree: ast.Module) -> ast.List | ast.Tuple | None:
+        candidates = [
+            n.value
+            for n in tree.body
+            if isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name)
+            and n.targets[0].id == "__all__"
+            and isinstance(n.value, (ast.List, ast.Tuple))
+            and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in n.value.elts)
+        ]
+        return candidates[0] if len(candidates) == 1 else None
+
+    old, new = exports(before), exports(after)
+    if old is None or new is None:
+        return False
+    funcs = {
+        node.name
+        for node in after.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    added = funcs - _direct_scope_bindings(before.body)
+    return [item.value for item in new.elts if item.value not in added] == [
+        item.value for item in old.elts
+    ] and len(new.elts) > len(old.elts)
+
+
+def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecutionImpact:
+    """Classify both source images without following binding consumers or callers."""
+    if pre_source is None:
+        return PythonExecutionImpact(limitation="missing pre-image")
+    try:
+        trees = [ast.parse(pre_source), ast.parse(source)]
+    except SyntaxError:
+        return PythonExecutionImpact(limitation="unparsable execution phases")
+    if ast.dump(trees[0]) == ast.dump(trees[1]):
+        return PythonExecutionImpact()
+    images = [pre_source.splitlines(), source.splitlines()]
+    scopes = [_collect_scopes(tree) for tree in trees]
+    imports = [import_executed_qualnames(image) for image in (pre_source, source)]
+    result = PythonExecutionImpact()
+    for tag, old_start, old_end, new_start, new_end in difflib.SequenceMatcher(
+        a=images[0], b=images[1], autojunk=False
+    ).get_opcodes():
+        if tag == "equal":
+            continue
+        for side, start, end in ((0, old_start, old_end), (1, new_start, new_end)):
+            for line in range(start + 1, end + 1):
+                if not images[side][line - 1].strip() or images[side][line - 1].lstrip().startswith(
+                    "#"
+                ):
+                    continue
+                qualname = _attribute(line, scopes[side])
+                target = (
+                    result.import_qualnames
+                    if qualname in imports[side]
+                    else result.runtime_qualnames
+                )
+                target.add(qualname)
+
+    # Inspect the wrapper before the declaration comparison removes function bodies.
+    forwards = [node for node in trees[1].body if _cache_forwarding(node, *trees)]
+
+    # Inspect name loads before the declaration comparison removes function bodies.
+    annotation_imports = _new_annotation_imports(*trees) if result.import_qualnames else set()
+
+    # Diff alignment can match a block that moved between two methods.
+    # Compare bodies independently of headers and line positions.
+    (old, old_classes, old_loads), (new, new_classes, _) = [
+        _definitions(tree, items) for tree, items in zip(trees, scopes)
+    ]
+    for name in old.keys() | new.keys():
+        if old.get(name) == new.get(name):
+            continue
+        result.runtime_qualnames.add(name)
+        if [sig for sig, _ in old.get(name, [])] == [sig for sig, _ in new.get(name, [])]:
+            continue
+        if name in old and name in new:
+            result.changed_signature = True
+        for side, items in enumerate(scopes):
+            for scope in items:
+                if scope.qualname == name:
+                    target = (
+                        result.import_qualnames
+                        if scope.sig_attr in imports[side]
+                        else result.runtime_qualnames
+                    )
+                    target.add(scope.sig_attr)
+    # Compiled classes can serve later tests without executing any recorded Python code.
+    result.changed_local_classes = {
+        name for name, definitions in old_classes.items() if new_classes.get(name) != definitions
+    }
+    result.local_class_loads = old_loads
+    if result.import_qualnames and result.runtime_qualnames:
+        if forwards:
+            trees[1].body = [node for node in trees[1].body if node not in forwards]
+        added_exports = _added_exports(*trees)
+        after = _import_effects(
+            trees[1], trees[0], added_exports=added_exports, annotation_imports=annotation_imports
+        )
+        result.changed_import_effects = after != _import_effects(
+            trees[0], added_exports=added_exports
+        )
+        result.forwards_cache_methods = bool(forwards) and not result.changed_import_effects
+    return result
+
+
 def _substatements(node: ast.stmt):
     """Yield direct sub-statements of a compound statement (no new scope)."""
     for field_name in ("body", "orelse", "finalbody"):
@@ -75,13 +749,18 @@ def _collect_scopes(tree: ast.Module) -> list[_Scope]:
                 qual = prefix + node.name
                 sig_start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
                 body_start = node.body[0].lineno
-                # Every def/class owns its own body, closures included: the collector
-                # records a named closure under its own full qualname.
+                # A local class is built when the enclosing function runs. Keep
+                # that function's callers, but give methods their own qualnames.
+                body_attr = (
+                    enclosing_attr
+                    if isinstance(node, ast.ClassDef) and ".<locals>." in qual
+                    else qual
+                )
                 scopes.append(
-                    _Scope(qual, sig_start, body_start, node.end_lineno, qual, enclosing_attr)
+                    _Scope(qual, sig_start, body_start, node.end_lineno, body_attr, enclosing_attr)
                 )
                 if isinstance(node, ast.ClassDef):
-                    walk(node.body, qual + ".", qual)
+                    walk(node.body, qual + ".", body_attr)
                 else:
                     walk(node.body, qual + ".<locals>.", qual)
             else:
@@ -119,19 +798,16 @@ def qualnames_for_lines(source: str, lines: set[int]) -> tuple[set[str], bool]:
 
 
 def import_executed_qualnames(source: str) -> set[str]:
-    """Qualnames whose code runs once at import: `<module>` and every class body."""
+    """Module and class bodies reachable without entering a function."""
     out = {"<module>"}
 
     def walk(stmts, prefix: str) -> None:
         for node in stmts:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, ast.ClassDef):
                 qual = prefix + node.name
-                if isinstance(node, ast.ClassDef):
-                    out.add(qual)
-                    walk(node.body, qual + ".")
-                else:
-                    walk(node.body, qual + ".<locals>.")
-            else:
+                out.add(qual)
+                walk(node.body, qual + ".")
+            elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 walk(list(_substatements(node)), prefix)
 
     try:
@@ -604,14 +1280,8 @@ def _is_immutable_literal(node: ast.expr) -> bool:
     )
 
 
-def _safe_added_dataclass(
-    node: ast.ClassDef,
-    tree: ast.Module,
-    old_tree: ast.Module,
-    *,
-    future_annotations: bool,
-) -> bool:
-    """Recognize an added data class with no user code executed at declaration."""
+def _standard_dataclass(node: ast.ClassDef, tree: ast.Module, old_tree: ast.Module) -> bool:
+    """Verify the standard decorator and its import in both images."""
     if node.bases or node.keywords or getattr(node, "type_params", ()):
         return False
     if len(node.decorator_list) != 1:
@@ -657,9 +1327,19 @@ def _safe_added_dataclass(
         ):
             return False
         imports.append(statement)
-    if not _same_ast(imports[0], imports[1]):
-        return False
+    return _same_ast(imports[0], imports[1])
 
+
+def _safe_added_dataclass(
+    node: ast.ClassDef,
+    tree: ast.Module,
+    old_tree: ast.Module,
+    *,
+    future_annotations: bool,
+) -> bool:
+    """Recognize an added data class with no user code executed at declaration."""
+    if not _standard_dataclass(node, tree, old_tree):
+        return False
     module_bindings = _direct_scope_bindings(tree.body)
     namespace_functions = {
         "globals",
@@ -1444,9 +2124,12 @@ def analyze_python_changes(
         ):
             continue
         if isinstance(node, ast.ImportFrom) and import_from_delta is not None:
-            current_bindings = _import_from_bindings(node)
             changed_locals, old_targets, new_targets, added_locals = import_from_delta
-            if current_bindings is None or not current_bindings.keys() & changed_locals:
+            # A shortened import can retain only unchanged names. Check both images.
+            if not any(
+                (target.level, target.module) == (node.level, node.module)
+                for target in old_targets | new_targets
+            ):
                 return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
             if not handled_import_from_delta:
                 binding_names.update(changed_locals)

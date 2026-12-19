@@ -13,6 +13,7 @@ for the overall CBTS architecture.
 |---|---|---|---|
 | `python_formatting.py` | `PythonFormattingRule` | `noop` | Python files with verified equivalent complete ASTs and unchanged comments |
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
+| `vendor.py` | `VendorRule` | `noop` / `coverage` | Scoped vendor lock and patch changes |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
@@ -23,6 +24,28 @@ for the overall CBTS architecture.
 | `docs.py` | `DocsRule` | `docsonly` | Outside noop paths: `docs/**` and verified Python docstring edits → `CPU-Build_Docs` plus documentation-related CPU tests; other `**/*.md` / `**/*.rst` → `CPU-Build_Docs` only |
 | `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template, developer-assistant, and agent-skill (`skills/`) folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
 
+## VendorRule
+
+Read `destination`, `include`, and `patch` relative to the scope of each
+`3rdparty/vendor_sources.lock.yaml`. A patch-only change uses the unchanged lock.
+The `**` pattern matches zero or more path components.
+
+When both digests change and all other fields stay fixed, check for the named patch
+and at least one matching source edit. If both are present, claim only the metadata.
+Normal selection handles the source edits. The vendor tool checks content integrity.
+
+For other mapped updates, retain the metadata in the compatibility check and request
+Tier 2 even when no Python file changed. Combine all tests that touched either the
+old or new managed paths with the tests from other rules and Python changes.
+Include module imports and single-node multi-GPU tests. Keep registered tests that
+directly import a changed managed module, even if it has no attributed rows.
+Each vendor needs at least
+one test-attributed row across its two scopes. Unknown patches, missing lock images,
+changes to the vendor key set, and ambiguous mappings leave metadata unclaimed.
+
+A missing changed Python module requires the baseline pipeline, including a missing managed source.
+Tier 2 analyzes residual imports with runtime changes. See the [selection policy](../coverage/selection/SELECTION.md#4-import-and-definition-time-sanity-policy).
+
 ## PythonFormattingRule
 
 Claims Python files only after the raw patch matches the checked-out source
@@ -32,8 +55,7 @@ directives. Missing or mismatched patches, syntax errors, empty pre-images,
 and explicit rename/mode changes retain their normal impact. Repeated patches
 for old/new rename paths are not classified as formatting.
 
-Verified files are excluded from source rules and contribute `scope=noop`;
-the entry point still retains the always-run CPU stages. A mixed PR continues
+Verified files are excluded from source rules and contribute `scope=noop` without adding CPU tests. A mixed PR continues
 through the normal rules for every remaining changed file.
 
 ## DocsRule
@@ -534,9 +556,8 @@ source-plus-test changes combine through the `testsonly` scope family.
 Claims changes outside product-test selection, including reviewed metadata, issue
 templates, developer-assistant configuration, QA/dev lists, timing caches,
 microbenchmarks, and verified static-check-only pyproject edits. These contribute
-`scope=noop` without CPU stages. Every rule owns its test contributions; the
-entry point never appends a generic CPU suite. Coverage Tier 2 retains its
-separate policy of preserving CPU tests; fallback uses the baseline pipeline.
+`scope=noop` without CPU stages. A noop contribution does not change another rule's CPU selection.
+Coverage selection preserves all eligible CPU tests. Fallback uses the baseline pipeline.
 
 CBTS infrastructure changes contribute `scope=testsonly` with the registered
 `unittest/scripts` CPU suite, including CBTS regression tests. Missing CPU scripts

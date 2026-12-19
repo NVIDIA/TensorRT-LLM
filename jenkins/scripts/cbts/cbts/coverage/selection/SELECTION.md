@@ -15,7 +15,7 @@ How the touch DB is turned into a decision about which cases to run. Collection 
 Tier 1  rules      every changed file claimed by a rule → narrow per the rule
    │               some file left unclaimed (residual)
    ▼
-Tier 2  coverage   residual is all Python with test-attributed DB rows → scope=coverage
+Tier 2  coverage   Residual passes analysis and DB compatibility → scope=coverage
    │               any condition unmet → decline
    ▼
         full fallback                                                     scope=null
@@ -35,12 +35,13 @@ Precision comes down to which qualname a changed line lands on. The shared
 | A function or method body | `Class.method` / `func` | precise |
 | A closure body | `outer.<locals>.inner` | also precise: recorded under its own qualname, same as any function |
 | A module-level statement | `<module>` | module body, executed once at import |
-| A class body (class attribute) | `ClassName` | class body, executed once at import |
-| **A signature or decorator line** | **the enclosing scope** | a method's `def` line lands on `ClassName`, not on the method |
+| A class body outside a function | `ClassName` or `Outer.Inner` | runs at import |
+| A class body inside a function | the enclosing function | Changes to existing local class definitions require a full run. |
+| **A signature or decorator line** | **the enclosing scope and the function** | The selector compares each declaration in both images. |
 | A lambda or genexpr body | **the nearest enclosing named def** | `_collect_scopes` only discovers named `def`/`class` statements; changing a lambda in `def outer(): f = lambda: ...` lands on `outer` |
 
-The last two are where both the precision and the correctness problems come from: **the
-attributed qualname's DB rows do not represent the changed code's executions.**
+The DB cannot identify all consumers of a shared object.
+A later test can read a cached attribute without executing the factory or a recorded method.
 
 DB qualnames come from `co_qualname`, so they match what the AST derives (`Class.method`,
 `outer.<locals>.inner`), but collection drops lambda and genexpr frames since selection has no way
@@ -54,24 +55,54 @@ of:
 | Gate | Condition |
 |---|---|
 | Non-Python file | `path` is not a `.py`; the selector requires Python source to map changed lines to qualnames |
-| Shared pytest state | changed symbols reach non-function/unknown-scope fixtures, session/collection hooks, cached helpers, unresolved decorators, or explicit persistent-state mutations; local and imported dependencies are followed |
-| File without attributed coverage | `file_has_touch_rows(cf)` is false — absent, uninstrumented, or recorded only under the empty test context, so "who touches it" is unknown rather than empty |
-| **Unbounded import-executed change** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
+| Outside collection | a residual file has no test-attributed rows and does not match the collector's include patterns |
+| Pytest dependency analysis failed | a dependency could not be read or parsed, or a standalone caller cannot schedule sanity for shared state |
+| **Import-executed change without validated sanity** | a changed line lands on a class body, signature / decorator, or unsupported module statement; the conservative exceptions are below |
 | No usable patch | the forge API omitted the diff (binary / rename / oversized), so the changed scope is unknown |
 | Unparsable source | the AST walk failed, so lines cannot be mapped to qualnames |
 | Closure change with no wider row set | see the next section |
 
+For mapped [vendor updates](../../rules/README.md#vendorrule), Tier 2 checks metadata paths for
+compatibility but does not pass them to Python analysis. It selects whole files from the
+DB across the old and new include sets. A missing changed managed module requires a full run.
+Tier 2 also keeps registered tests that directly import a changed managed module.
+This includes imports before a test context exists. It does not trace arbitrary runtime imports or transitive dependencies.
+Other Python changes still use symbol analysis. A vendor without any test-attributed row
+across both sets causes a full run.
+
 Python paths in `examples/`, `scripts/`, and other repository directories use the same
 coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test helpers.
-AST checks distinguish ordinary helper/function-fixture body edits from changes that reach
-shared fixtures, session/collection hooks, or cached/stateful helpers. Only the latter decline,
-because execution rows omit cached consumers (COLLECTION.md §5.4). Fixture scope is resolved
-from its decorator; nonliteral/unknown scopes and unrecognized decorators decline. Local dependencies,
-fixture parameters, and repository-visible imported helpers propagate this restriction.
+
+A file without attributed rows can contribute zero local runtime cases within the collection scope.
+The selector checks the current [collector configuration](../collection/coveragerc.template).
+In CI, the patch check reads the include patterns at the DB revision.
+It compares the DB and PR trees with `git diff --find-renames -l0` in its temporary repository.
+This disables the candidate limit for inexact rename detection.
+It passes both results through `collection_paths` in `--coverage-db-meta`.
+A missing map, an incomplete configuration, or an excluded historical path prevents selection for files without rows.
+The CI checkout needs no additional history.
+
+The decision records paths without rows in `zero_touch_files` and detected moves in `coverage_previous_paths`.
+The selector retains previous whole-file hits and direct test imports of either path.
+It also keeps direct test imports of files without rows, even without a detected move.
+Low similarity can hide a rename. Dynamic imports and indirect collection dependencies can escape static analysis.
+A function without rows in a partially covered file still uses the configured no-data policy.
+
+A pytest session or collection hook can change the test inventory before a test context exists.
+If an edit reaches a global hook, CBTS declines coverage selection.
+Tier 2 keeps the full package sanity list for changes reaching shared fixtures, cached helpers, or persistent state. Unknown fixture scopes and unresolved
+decorators receive the same treatment. The decision records each affected path and the
+detected dependency in `shared_state_sanity`. Direct coverage and explicit test rules still apply.
+For example, if only the first consumer executed a session fixture, its row keeps that test.
+Reusing the fixture alone does not select later consumers. Each worker or parameter may have
+its own execution, and teardown can have a separate row (COLLECTION.md §5.4). The selector
+keeps all recorded hits regardless of YAML order. Sanity cannot verify every consumer.
+
+The analysis follows local dependencies, fixture parameters and repository-visible imports.
 Class method references include qualified dependencies; aliases, inherited methods, and
 unresolved attribute dispatch conservatively include same-named local methods.
 Module/class initialization assignments are shared bindings: a helper body change reaching
-one declines even if the imports occur inside individual tests. Function-local assignments
+one requests sanity even if the imports occur inside individual tests. Function-local assignments
 remain per-call. Both source images are checked, including removed shared dependencies.
 Unrelated shared fixtures in the same file do not block ordinary helper edits.
 Coverage explicitly requests diffs for all Python files, as DocsRule already does.
@@ -81,128 +112,78 @@ Existing Tier-1 forced fallbacks, missing/tainted test capture, and the residual
 compatibility check still apply. File-level records do not waive the import-time or
 changed-scope checks below.
 
-## 4. Bounding low-risk import-executed changes
+## 4. Import and definition-time sanity policy
 
-Every process, including an `mpi4py.futures` pool worker, records its own import phase (see
-`../collection/COLLECTION.md` §5.2); only the outer pytest's own pre-test import is unattributed,
-since it runs under the empty context and the merge filters that out with `WHERE test != ''`. So a
-`<module>` or `ClassName` row set can still fall short of the full set of tests that import the file:
-a test that imports it and never enters any function in it records nothing there at all. Widening to
-the file's row set recovers those cases but is a **recovery heuristic, not an upper bound** for the
-same reason — a test whose only interaction with the file is the bare import still records nothing,
-so it is absent from the file set too.
+Tier 2 analyzes unclaimed package modules under `tensorrt_llm/`.
+The package sanity policy excludes test support directories, conftest files, and modules that import pytest in either image.
+A missing post-image or an unusable patch requires a full run. This includes deleted modules and missing rename sources.
+An unbounded module statement or class definition requires a full run, even with an independent runtime change.
+This includes an import that changes the module behind an alias when the selector cannot bound its consumers.
+This protects GPU stages that package sanity and CPU tests cannot exercise.
+Mixed edits can add fresh names from an existing import source, `typing`, or `collections.abc`.
+These names must occur only in supported function annotations or trusted `TYPE_CHECKING` guards.
+The previous module must neither bind nor reference these names.
+Mixed edits can add new functions to a literal export list or add private fields with constant defaults and simple annotations.
+They retain runtime hits and package sanity.
 
-Consequently, Tier 2 never uses `<module>` or class-body rows as an impact bound. Most import-executed
-changes still decline. A small AST allowlist can instead translate these low-risk module statements to
-the local functions and methods that consume the changed binding:
+For mixed runtime and definition changes, Tier 2 can also verify these changes across the PR.
 
-- a module binding whose value is a literal container/scalar, including replacement when both
-  the old and new statements are safe assignments to the same names;
-- an annotated literal when `from __future__ import annotations` postpones annotation evaluation;
-- a newly added builtin-module `import` (replacement imports remain unsupported);
-- an unambiguous top-level `from ... import ...` binding delta, computed from the complete pre- and
-  post-image; old targets must resolve to static declarations and new targets to static top-level
-  functions before their target and local-consumer rows are selected;
-- imports added inside an import-only `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` block whose
-  guard comes directly from `typing` and has not been rebound; these are ignored because the block is
-  statically false at runtime;
-- a newly added function or method with only unshadowed builtin `classmethod`, `property`, or
-  `staticmethod` decorators, literal defaults, and annotations validated as safe name loads or
-  supported builtin / `typing` / `collections.abc` forms; plain, unshadowed `torch.Tensor` and
-  `torch.dtype` annotation loads are also supported;
-- a new top-level dataclass using a unique, unchanged `from dataclasses import dataclass`
-  binding (aliases are supported), optionally called with a literal `frozen` boolean. These
-  classes must have no bases, metaclass keywords, type parameters, or executable class-body
-  statements. Fields require unshadowed builtin type annotations and immutable literal defaults
-  in valid order. Methods use the safe declaration checks above with builtin eager annotations;
-  duplicate members, special methods, namespace reflection, and unsupported decorators decline.
-  The class body and its new methods are bounded together by functions consuming the class
-  binding, retaining external reference checks and the normal no-data fallback;
-- added parameters on undecorated functions or methods with safe annotations and literal defaults
-  when provided, preserving the existing parameters' declarations, relative order, and defaults,
-  along with positional-only parameters, variadic parameters, and the type comment;
-- a safe return annotation added to an undecorated function or method, with the same restrictions on
-  any simultaneous parameter additions;
-- a literal module binding deletion, retaining consumers from both the pre- and post-image; unsupported
-  deletions adjacent to a declaration still decline rather than being ignored as signature changes.
+- Move unchanged classes and constants to a new module. The original module must re-export them with a matching literal `__all__`.
+- Append fields with built-in annotations and constant defaults to an existing standard dataclass.
+- Add the standard CuTe `set_name_prefix` call to a local kernel method. The class name and both profiler flags must match.
 
-The AST layer reports bindings, consumers, and direct local caller edges; it does not infer visibility
-from underscores or any other spelling convention. Before using those facts, the selector checks the
-repository import/reference graph. A binding referenced from another file declines, as does an
-externally referenced no-data consumer whose local callers would otherwise be used as its bound.
-Every no-data caller reached during recursion is checked too; an external reference there declines
-the coverage decision instead of treating local callers or file rows as a complete bound.
+The selector records these files and their reasons in `expanded_import_files`.
+It keeps whole-file hits for each source and its direct production importers.
+It keeps tests that import those modules and follows helper imports and literal script names to their tests.
+A script named `test_*.py` or `_test_*.py` can also have a launcher. The selector keeps both when registered.
+It also keeps all CPU tests and package sanity.
+Each source needs coverage from the file or a direct importer. A new module can use its original forwarding module.
+Unknown import effects, global pytest hooks, and test helpers without a selectable test path still require a full run.
 
-The analysis also declines if either image contains an attribute whose name matches a changed module
-binding, because the attribute receiver may alias the module and its consumers are not bounded by
-direct name loads. Signature additions on decorated functions or methods decline even when the
-decorator expression is unchanged: decorators can inspect signatures and register schemas during
-import, with consumers that never execute the Python function.
+A cached function can become a wrapper that forwards cache methods to its local delegate.
+The selector verifies the same standard `functools.cache` or `functools.lru_cache` decorator and a direct return call.
+It accepts only matching `cache_clear`, `cache_info`, and `cache_parameters` assignments.
+It follows helpers that import the wrapper module. For production importers, it keeps whole-file coverage and direct tests.
 
-Validated annotation loads of new class bindings do not count as import-time execution consumers;
-their function declarations already contribute impact. Other import-time uses of the class, such
-as registration calls or module-level construction, still decline. Changes to existing decorated
-method signatures remain unsupported even when safe dataclass additions occur in the same file.
+The selector compares every function declaration in both images, including repeated names.
+Signature, decorator, and body changes retain runtime hits. Moving code between methods keeps tests for both methods.
+For supported bindings, the selector combines import targets, local consumers, and registered unit and integration tests.
+An unresolved production reference can add package sanity without discarding known hits.
+If another production module imports a changed constant, this reference alone selects no GPU tests for the reader.
+Without an independent hit, CBTS can skip every GPU test that exercises the reader.
+Unregistered test references, test helpers, and conftest references to a changed binding require a full run.
 
-The dataclass namespace-discovery check scans the entire post-image, including unchanged functions.
-It rejects `dir`, `__import__`, and `import_module` along with the other namespace APIs, whether
-loaded directly, accessed as attributes, or imported under an alias. Attribute checks match by name
-without resolving the receiver: any `.modules` or `.__dict__` access declines, including an unrelated
-`model.modules()` call. This conservative limit also covers aliases of `sys.modules`.
+For unresolved changes in ordinary `tests/test_common/` helpers, the selector keeps whole-file hits and follows static imports through other helpers.
+It keeps importing tests and declines if an importer defines a global pytest hook.
+This requires both source images and excludes pytest code, conftest files, and package initializers as changed helpers.
 
-New classes without local consumers still go through external-reference checks. Registered external
-unit tests are selected; production-code references, unregistered test references, or references with
-unknown locations decline. A class with neither local consumers nor external references can have no
-impacted tests.
+Changing or removing an existing function-local class definition requires a full run.
+The same applies when the definition reads a changed binding. New local classes and docstring-only changes avoid this restriction.
+Compile-time code outside the class definition, including method bodies, can record only the first compilation.
+A cached factory can also record only the first call to a helper that its class body uses.
+Later tests that reuse the cached class can lack rows for that helper.
 
-The analysis also declines if the binding is consumed by import-executed code. Otherwise its consumers
-are resolved exactly like changed function bodies. If a consumer is new or absent from the DB, Tier 2
-may walk direct, unshadowed local caller edges until every branch reaches a qualname with DB rows. An
-unresolved branch, cycle, or use of the function as a value falls back to the configured no-data policy
-(the whole file by default).
-This is why `_LINUX_EBADHANDLE = 521` can be bounded through `_is_lock_infra_error` and its recorded
-callers without treating all import-time execution as safe or assuming that `_` means private.
-
-### 4.1 Closures
-
-A named closure's body is recorded under its own qualname (`COLLECTION.md` §2.1), so both ways a
-changed line reaches it resolve to the closure itself, not its enclosing def:
-
-- **A direct line change inside the closure** resolves to that qualname through `qualnames_for_lines`
-  and goes through the ordinary `_qualname_impact` path below like any other function:
-  `tests_touching_func(f, q)` if it has rows, a local-caller bound or the configured no-data fallback
-  (file-level by default) if it does not yet.
-- **Binding-consumer resolution** — "does this def use a binding that just changed" — is a separate
-  mechanism, `_FunctionNames` in `python_change_analysis.py`. `_recorded_definition_groups` records a
-  nested def under its own qualname, so it gets its own fact there too; only a nested def's *signature*
-  (decorators, defaults, annotations), which genuinely runs in the outer scope at definition time, rolls
-  up into the outer def's own fact (`_include_signature_loads`) — its body, which only runs when the
-  nested def itself is later called, gets its own independent `_FunctionNames` fact instead, same as
-  any other qualname in `definition_groups`. A closure built by one test and invoked by a different one
-  (a cached decorator, a session-scoped fixture) is why this distinction matters: resolving to the outer
-  def would only find the constructing test, missing the one that actually depends on the binding.
-
-One case remains conservative by construction: **a lambda or genexpr body** attributes to its nearest
-enclosing *named* def, since `_collect_scopes` only discovers named `def`/`class` statements. A lambda or
-genexpr can appear anywhere an expression can, nested inside each other and themselves to arbitrary depth,
-so there is no static-analysis path to resolve a changed line to it directly; collection follows this by
-dropping their frames too (`COLLECTION.md` §5.1). The enclosing def's rows stand in instead, but only
-reflect when the enclosing def *itself* ran, not when the lambda inside it did, so the gap is the same
-shape as the cached-closure case above: a lambda created by one test and invoked by another gives the
-invoking test no rows on the enclosing def, and it can be missed.
+Every coverage decision sets `sanity_required=True`.
+Jenkins keeps all eligible PackageSanityCheck jobs, including jobs outside the static stage map.
+Other rules and coverage cannot narrow their shared `l0_sanity_check.yml` list.
 
 ## 5. Full impact resolution
 
+Standalone coverage callers decline an unresolved import unless they opt in to package sanity.
+The selector retains independent runtime hits in either case where selection succeeds.
+
 ```
 for each residual file:
+  ├ no attributed rows and outside collection → decline
   ├ no usable diff / unparsable → decline
   ├ diff has no lines           → contributes nothing (comment / blank only)
   └ for each changed qualname:
        ├ supported module binding/declaration
-       │    ├ external reference / import-time consumer → decline
+       │    ├ unresolved reference → package sanity if eligible, otherwise decline
        │    └ local consumers → rows / local caller bound / no-data fallback
-       ├ other import-executed change          → decline
-       ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §4.1)
+       ├ unbounded module or class effect → decline
+       ├ no attributed rows in file → no local runtime cases
+       ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §2)
        └ no DB rows      → no_data_policy fallback (file by default)
 ```
 
@@ -216,8 +197,7 @@ same stripping, so this introduces no assumption the pipeline does not already m
 Verified literal docstring edits have a separate `DocsRule` contribution. For a
 mixed file, coverage uses its executable selection diff to compute changed lines
 and deletions, while reconstructing the pre-image from the original patch.
-Docstring edits therefore do not add function, class, or module impact here;
-the remaining code changes retain the same narrowing and decline policies.
+Import phase analysis compares the original source images. A mixed docstring edit can therefore affect phase attribution.
 The resulting stage set unions with every rule contribution, including
 `CPU-Build_Docs`, which is not represented by a test-db block.
 
@@ -249,9 +229,8 @@ are missing. Selection treats them alike: either way the test's row set cannot b
 covers, so it runs. `taint_rows` carries the kind, the reason and the process for anyone reading the
 map by hand.
 
-Plus **CPU stages always run** (`ALWAYS_RUN_STAGE_PREFIX`): `main.py` adds them to
-`affected_stages`, and `coverage_tier` drops their families from `instrumented` so no block they
-serve is ever pruned.
+The coverage tier excludes CPU families (`ALWAYS_RUN_STAGE_PREFIX`) from `instrumented`.
+This preserves all eligible CPU stages, test blocks, and original splits.
 
 ## 7. From test sets to a narrowed test-db
 
