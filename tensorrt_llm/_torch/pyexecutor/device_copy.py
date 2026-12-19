@@ -555,8 +555,12 @@ class _Pack:
                 self._upload_window(self.HEADER_BYTES)
 
     def _fill_graph_window(self) -> bool:
-        """Write the open segment into the pinned window the replay's prologue issues; False when it does not fit or
-        is not order-free (the caller issues it eagerly)."""
+        """Write the open segment into the pinned window that the replay prologue issues.
+
+        Return False when the segment is empty, does not fit, or is not order-free.
+        """
+        if not self.h2d and not self.d2d:
+            return False
         nbytes = self.used - self.seg
         if nbytes > self.GRAPH_WINDOW or not _parallel_ok(self.h2d, self.d2d):
             return False
@@ -745,6 +749,10 @@ class _Pack:
                 self.quiesce_graph_window()
             return
         self.open = False
+        if not self.h2d and not self.d2d:
+            if in_graph:
+                self.quiesce_graph_window()
+            return
         if in_graph and self.in_graph is not None:
             if self.check:
                 self._verify()
