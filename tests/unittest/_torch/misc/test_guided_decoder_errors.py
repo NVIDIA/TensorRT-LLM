@@ -180,6 +180,8 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     executor.waiting_queue = []
     executor.inflight_req_ids = set()
     executor._transfer_held_failures = {}
+    executor._overlap_request_id_holds = {}
+    executor._overlap_deferred_request_id_releases = {}
     executor.is_shutdown = False
     executor._intake_window = threading.Event()
     executor.dist = Mock(tp_size=1, world_size=1)

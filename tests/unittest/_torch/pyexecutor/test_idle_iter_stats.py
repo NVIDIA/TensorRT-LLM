@@ -742,7 +742,7 @@ def _fetch_stub(**overrides):
         _disable_mpi=False,
         _benchmark_sweep=False,
         iter_counter=7,
-        dist=SimpleNamespace(rank=0, pp_size=1),
+        dist=SimpleNamespace(rank=0, pp_size=1, world_size=1),
         disagg=SimpleNamespace(has_retiring_gen_receives=False),
         canceled_req_ids=set(),
         kv_cache_transceiver=None,

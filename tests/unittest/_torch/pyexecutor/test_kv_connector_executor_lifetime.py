@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executor ownership of connector loads through cancellation and completion."""
 
+import datetime
 from contextlib import nullcontext
 from copy import deepcopy
 from types import MethodType, SimpleNamespace
@@ -78,6 +79,7 @@ def _request(request_id: int = 1) -> SimpleNamespace:
     request = SimpleNamespace(
         request_id=request_id,
         py_request_id=request_id,
+        py_request_id_release_notified=False,
         py_request_termination_requested=False,
         py_request_terminated=False,
         py_request_resources_released=False,
@@ -446,7 +448,11 @@ def test_cancellation_in_completion_envelope_is_seen_before_resumption() -> None
     executor._handle_special_queue_items(
         [
             RequestQueueItem(PREFIX_LOAD_COMPLETION_REQUEST_ID, finished_prefix_load_ids=[17]),
-            RequestQueueItem(req.py_request_id, is_canceled_request=True),
+            RequestQueueItem(
+                req.py_request_id,
+                is_canceled_request=True,
+                cancel_admission_id=req.py_request_id,
+            ),
         ]
     )
 
@@ -506,6 +512,16 @@ def test_completion_envelope_reaches_every_rank_without_a_compute_batch() -> Non
         executor._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests=0)
         executor.kv_connector_manager.finish_prefix_loads.assert_called_once_with([17])
         waiting_queue.add_requests.assert_called_once_with([])
+    assert executors[0].executor_request_queue.get_from_request_queue.call_args.args[0] == (
+        datetime.timedelta(0)
+    )
+    assert (
+        executors[0].executor_request_queue.get_from_request_queue.call_args.kwargs[
+            "wait_for_batch"
+        ]
+        is False
+    )
+    executors[0].kv_connector_manager.take_finished_prefix_loads.assert_called_once_with()
     executors[1].kv_connector_manager.take_finished_prefix_loads.assert_not_called()
 
 
