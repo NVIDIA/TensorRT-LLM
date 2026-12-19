@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 from typing import Any, List, Optional
@@ -21,7 +24,7 @@ class RequestRecord(BaseModel):
                        timestamp: int,
                        decoding_iter: int,
                        tokens: List[int],
-                       first_token_timestamp: int = None) -> None:
+                       first_token_timestamp: int | None = None) -> None:
         if is_final:
             self.end_timestamp = timestamp
         elif self.first_token_timestamp == -1:
@@ -62,14 +65,19 @@ class RequestRecord(BaseModel):
         return (self.first_token_timestamp -
                 self.start_timestamp if self.first_token_timestamp > 0 else 0.0)
 
+    @property
+    def _decode_duration_ns(self) -> int | None:
+        if (self.num_generated_tokens <= 0 or self.first_token_timestamp < 0
+                or self.first_token_timestamp < self.start_timestamp
+                or self.first_token_timestamp >= self.end_timestamp):
+            return None
+        return self.end_timestamp - self.first_token_timestamp
+
     @computed_field
-    def intertoken_latency(self) -> float:
-        """
-        Returns the time-per-output-token latency of the request [(OSL - 1) / (E2E Latency - TTFT)].
-        """
-        return ((self.end_timestamp - self.first_token_timestamp) /
-                self.num_generated_tokens
-                if self.num_generated_tokens > 0 else 0.0)
+    def intertoken_latency(self) -> float | None:
+        """Return decode duration per token generated after the first token."""
+        duration = self._decode_duration_ns
+        return duration / self.num_generated_tokens if duration is not None else None
 
     @computed_field
     def end_to_end_latency(self) -> int:
@@ -86,8 +94,10 @@ class RequestRecord(BaseModel):
         return float(self.num_total_output_tokens) / self.end_to_end_latency
 
     @computed_field
-    def generation_token_throughput(self) -> float:
-        return (self.num_generated_tokens / self.generation_time)
+    def generation_token_throughput(self) -> float | None:
+        """Return tokens generated after the first token per nanosecond."""
+        duration = self._decode_duration_ns
+        return self.num_generated_tokens / duration if duration is not None else None
 
 
 class PercentileStats(BaseModel):
@@ -184,16 +194,16 @@ class BenchmarkStatistics(BaseModel):
         return self.generation_latency_percentiles.average * self.num_requests
 
     @computed_field
-    def per_user_time_per_output_token_ns(self) -> float:
-        return self.tpot_percentiles.average
+    def per_user_time_per_output_token_ns(self) -> float | None:
+        return self.tpot_percentiles.average if self.tpot_percentiles is not None else None
 
     @computed_field
     def per_user_time_to_first_token_ns(self) -> float:
         return self.ttft_percentiles.average
 
     @computed_field
-    def per_user_generation_token_throughput_ns(self) -> float:
-        return self.generation_tp_percentiles.average
+    def per_user_generation_token_throughput_ns(self) -> float | None:
+        return self.generation_tp_percentiles.average if self.generation_tp_percentiles is not None else None
 
     @computed_field
     def request_throughput_ns(self) -> float:

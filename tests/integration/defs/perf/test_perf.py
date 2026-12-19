@@ -281,7 +281,10 @@ BENCH_PERF_METRIC_LOG_QUERIES = {
     PerfMetricType.FIRST_TOKEN_TIME:
     re.compile(r"Average time-to-first-token \[TTFT\] \(ms\):\s+([\d\.]+)"),
     PerfMetricType.OUTPUT_TOKEN_TIME:
-    re.compile(r"Average time-per-output-token \[TPOT\] \(ms\):\s+([\d\.]+)"),
+    re.compile(
+        r"Average time-per-output-token \[TPOT\] \(ms\):\s+([\d\.]+|N/A(?=[ \t\r]*$))",
+        re.MULTILINE,
+    ),
     PerfMetricType.KV_CACHE_SIZE:
     KV_CACHE_SIZE_LOG_QUERY,
     PerfMetricType.PER_USER_OUTPUT_THROUGHPUT:
