@@ -650,6 +650,39 @@ def _rank_dspark_on_host_without_overlap(
         spec_config.enable_fused_confidence_scheduler = False
 
 
+_RECURRENT_SNAPSHOT_REASON = "KV cache block reuse of recurrent state"
+
+
+def _force_chunk_ctx_chunk_config(
+        ctx_chunk_config: Optional[tuple], chunk_unit_size: int,
+        configured_policy: Optional[ContextChunkingPolicy], reason: str,
+        setting: str, key: str) -> tuple:
+    """Select FORCE_CHUNK for ``reason``, warning once about what it overrides.
+
+    ``setting`` names what the user disables to keep the configured chunking.
+    A configuration already forced is not reported again.
+    """
+    if (ctx_chunk_config is not None
+            and ctx_chunk_config[0] == ContextChunkingPolicy.FORCE_CHUNK):
+        # Forced already: by the configured policy, or by an earlier override,
+        # which warned then.
+        pass
+    elif ctx_chunk_config is None:
+        logger.warning_once(
+            f"{reason} turns on chunked prefill with the FORCE_CHUNK policy, "
+            f"although enable_chunked_prefill is False. Disable {setting} to "
+            "keep chunked prefill off.",
+            key=f"{key}_enables_chunking")
+    elif (configured_policy is not None
+          and configured_policy != ContextChunkingPolicy.FORCE_CHUNK):
+        logger.warning_once(
+            f"{reason} replaces scheduler_config.context_chunking_policy="
+            f"{configured_policy} with FORCE_CHUNK. Disable {setting} to keep "
+            "the configured policy.",
+            key=f"{key}_replaces_chunking_policy")
+    return (ContextChunkingPolicy.FORCE_CHUNK, chunk_unit_size)
+
+
 def _snapshot_ctx_chunk_config(
     ctx_chunk_config: Optional[tuple],
     kv_cache_manager: Optional[BaseResourceManager],
@@ -671,37 +704,23 @@ def _snapshot_ctx_chunk_config(
     if not isinstance(kv_cache_manager, KVCacheManagerV2):
         return ctx_chunk_config
     if kv_cache_manager.records_branch_snapshots:
-        reason = "block_reuse_config.enable_branch_snapshot"
+        reason = setting = "block_reuse_config.enable_branch_snapshot"
         key = "branch_snapshot"
         # Keep the unit chosen for this model; it only aligns the chunks
         # that the scheduling budget shortens.
         chunk_unit_size = (tokens_per_block
                            if ctx_chunk_config is None else ctx_chunk_config[1])
     elif kv_cache_manager.chunks_at_snapshot_points:
-        reason = "KV cache block reuse of recurrent state"
+        reason, setting = _RECURRENT_SNAPSHOT_REASON, "enable_block_reuse"
         key = "recurrent_snapshot"
         # Shortened chunks end on cache blocks, as for a model whose class
         # declares recurrent state.
         chunk_unit_size = tokens_per_block
     else:
         return ctx_chunk_config
-    if (ctx_chunk_config is not None
-            and ctx_chunk_config[0] == ContextChunkingPolicy.FORCE_CHUNK):
-        # Forced already: by the configured policy, or before the manager
-        # was built.
-        pass
-    elif ctx_chunk_config is None:
-        logger.warning_once(
-            f"{reason} turns on chunked prefill with the FORCE_CHUNK policy, "
-            "although enable_chunked_prefill is False.",
-            key=f"{key}_enables_chunking")
-    elif (configured_policy is not None
-          and configured_policy != ContextChunkingPolicy.FORCE_CHUNK):
-        logger.warning_once(
-            f"{reason} replaces scheduler_config.context_chunking_policy="
-            f"{configured_policy} with FORCE_CHUNK.",
-            key=f"{key}_replaces_chunking_policy")
-    return (ContextChunkingPolicy.FORCE_CHUNK, chunk_unit_size)
+    return _force_chunk_ctx_chunk_config(ctx_chunk_config, chunk_unit_size,
+                                         configured_policy, reason, setting,
+                                         key)
 
 
 def _check_no_kv_execution(llm_args: TorchLlmArgs, mapping: Mapping) -> None:
@@ -1538,7 +1557,11 @@ def _create_py_executor(
             model_engine.model.model_config):
         # Snapshot boundaries come from expect_snapshot_points.  The unit is
         # only used to align chunks shortened by the scheduling budget.
-        ctx_chunk_config = (ContextChunkingPolicy.FORCE_CHUNK, tokens_per_block)
+        ctx_chunk_config = _force_chunk_ctx_chunk_config(
+            ctx_chunk_config, tokens_per_block,
+            scheduler_config.context_chunking_policy,
+            _RECURRENT_SNAPSHOT_REASON, "enable_block_reuse",
+            "recurrent_snapshot")
     if is_mla(config):
         _validate_fp4_mla_chunk_unit(model_engine.model.model_config,
                                      ctx_chunk_config)
