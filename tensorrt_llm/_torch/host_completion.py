@@ -9,7 +9,8 @@ A blocking event (``cudaEventBlockingSync``) puts the thread to sleep in the
 driver until the work completes instead. Only the host wait changes: recording,
 ``query()``, ``Stream.wait_event()`` and timing behave the same.
 
-Each host-waited event is created here with the kind of wait it serves:
+Each host wait that goes through this module names the kind of wait it
+serves:
 
 ``"result"``
     The executor waits for a step's results, such as sampled tokens copied to
