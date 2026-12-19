@@ -32,7 +32,7 @@ from .._env import scoped_env_overrides
 BF16_MEMORY_MIB = archs.MIN_FULL_LAYOUT_GIB * 1024
 # 80-GiB Hopper uses TP8 for quantized checkpoints; >=100 GiB (H200/Blackwell/Rubin) fits TP4.
 HOPPER_TP8_MEMORY_MB = 80_000
-H200_OR_BLACKWELL_MEMORY_MB = 100_000
+H200_OR_BLACKWELL_MEMORY_MB = archs.MIN_SM90_FULL_LAYOUT_GIB * 1024
 
 skip_no_bf16_four_rank = pytest.mark.skipif(
     get_sm_version() not in archs.BF16_FOUR_RANK_SMS,
@@ -60,8 +60,11 @@ def default_parallel_layout(precision: str, tp: int | None = None) -> tuple[int,
     if get_sm_version() == 90:
         if precision == "bf16":
             return 8, 2, 4
-        if torch.cuda.get_device_properties(0).total_memory / (1024**3) < 100:
-            # 80 GiB H100 uses 8 ranks for quantized checkpoints.
+        if (
+            torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            < archs.MIN_SM90_FULL_LAYOUT_GIB
+        ):
+            # SM90 GPUs under 100 GiB use eight ranks for quantized checkpoints.
             return 8, 2, 4
     return 4, 2, 2
 
@@ -149,8 +152,8 @@ def shared_precision_params(
 
 
 def require_four_rank_platform(precision: str) -> None:
-    # Only quantized checkpoints fit on four GB200/H200 GPUs or SM107 parts under 256 GiB;
-    # BF16 requires four SM103/SM107 GPUs (>= 256 GiB) or eight SM90 GPUs.
+    # Quantized checkpoints fit four SM90 (>= 100 GiB) or SM10x GPUs, or eight SM90 (< 100 GiB) GPUs.
+    # BF16 requires four SM103/SM107 GPUs (>= 256 GiB) or eight SM90 GPUs (>= 100 GiB).
     supported_sms = (90, *archs.BF16_FOUR_RANK_SMS) if precision == "bf16" else archs.SERVED_SMS
     sm = get_sm_version()
     if sm not in supported_sms:

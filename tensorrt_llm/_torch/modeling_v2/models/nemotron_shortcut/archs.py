@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
 
 SM_90 = (9, 0)
@@ -28,6 +30,16 @@ BF16_FOUR_RANK_SMS = (103, 107)
 #: Minimum per-GPU memory (GiB) for full SM103 layouts (BF16 on 4 GPUs, MXFP8 on 2+, NVFP4 on 1+).
 #: B200/GB200 and 165 GiB VR200 samples sit below; GB300 and 288 GB VR200 sit above.
 MIN_FULL_LAYOUT_GIB = 256
+#: Minimum per-GPU memory (GiB) for full SM90 layouts (BF16 on 8 GPUs, MXFP8/NVFP4 on 4 GPUs).
+#: H100, H100 NVL, and H20 sit below; H200 sits above.
+MIN_SM90_FULL_LAYOUT_GIB = 100
+
+
+def device_memory_gib() -> float | None:
+    """Return the active CUDA device memory in GiB, or None when CUDA is unavailable."""
+    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:
+        return None
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30
 
 
 def _format_names(capabilities: frozenset[tuple[int, int]]) -> str:

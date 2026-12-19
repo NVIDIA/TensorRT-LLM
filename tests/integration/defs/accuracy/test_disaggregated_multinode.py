@@ -55,7 +55,11 @@ from ..conftest import (
     skip_pre_hopper,
 )
 from .accuracy_core import GSM8K, LlmapiAccuracyTestHarness
-from .modeling_v2.nemotron_shortcut._engine import BF16_MEMORY_MIB, skip_no_bf16_four_rank
+from .modeling_v2.nemotron_shortcut._engine import (
+    BF16_MEMORY_MIB,
+    H200_OR_BLACKWELL_MEMORY_MB,
+    skip_no_bf16_four_rank,
+)
 from .test_disaggregated_serving import DuckLLM, MyThreadPoolExecutor, Result, run_accuracy_test
 
 # The OpenAI server launchers live in the unit-test tree.
@@ -413,7 +417,7 @@ class TestDeepSeekV4ProDSparkMultinode(LlmapiAccuracyTestHarness):
 
 
 _SHORTCUT_HOPPER_TP8_MEMORY_MB = 80_000
-_SHORTCUT_H200_OR_BLACKWELL_MEMORY_MB = 100_000
+_SHORTCUT_H200_OR_BLACKWELL_MEMORY_MB = H200_OR_BLACKWELL_MEMORY_MB
 
 
 @pytest.mark.timeout(5400)

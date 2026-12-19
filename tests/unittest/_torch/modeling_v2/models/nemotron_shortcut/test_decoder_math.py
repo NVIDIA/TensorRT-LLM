@@ -1265,8 +1265,12 @@ def test_sm90_nvfp4_lm_head_hook_routes_through_fp8_projection_sm90(
     obj.lm_head.input_scale = torch.tensor(0.125, dtype=torch.float32)
     obj.lm_head.weight_scale = torch.tensor(0.5, dtype=torch.float32)
     y_full = obj.lm_head.apply_linear(x_full, None)
-    expected_full = _fake_fp8(
-        x_full, obj.lm_head.weight, obj.lm_head.input_scale, obj.lm_head.weight_scale
+    expected_full = dec_mod.ShortcutDecoder._fixed_rows(
+        _fake_fp8,
+        x_full,
+        obj.lm_head.weight,
+        obj.lm_head.input_scale,
+        obj.lm_head.weight_scale,
     )
     torch.testing.assert_close(y_full, expected_full, rtol=0.0, atol=0.0)
     assert not torch.equal(y_before, y_full[:5])

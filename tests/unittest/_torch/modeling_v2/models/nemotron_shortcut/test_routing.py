@@ -11,7 +11,6 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature, MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, _check_encoder_features
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import routing as routing_module
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     WeightLayout,
     build_manifest,
@@ -37,9 +36,12 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 pytestmark = pytest.mark.cpu_only
 
 
+_REAL_DEVICE_MEMORY_GIB = archs.device_memory_gib
+
+
 @pytest.fixture(autouse=True)
 def _full_hbm(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: 279.8)
+    monkeypatch.setattr(archs, "device_memory_gib", lambda: 279.8)
 
 
 @pytest.fixture(autouse=True)
@@ -450,11 +452,64 @@ def test_requires_qualified_gpu():
 
 
 @pytest.mark.parametrize(
-    "quant,world", [(None, 4), (QuantAlgo.MXFP8, 2), (QuantAlgo.MIXED_PRECISION, 2)]
+    "memory_gib,quant,world,attn_dp,expected_dir,match",
+    [
+        (141.0, None, 4, False, None, "checkpoint requires at least eight GPUs"),
+        (141.0, QuantAlgo.MXFP8, 2, False, None, "checkpoint requires at least four GPUs"),
+        (
+            141.0,
+            QuantAlgo.MIXED_PRECISION,
+            2,
+            False,
+            None,
+            "checkpoint requires at least four GPUs",
+        ),
+        (141.0, None, 8, False, "bf16__sm_90__default", None),
+        (141.0, QuantAlgo.MXFP8, 4, False, "mxfp8__sm_90__default", None),
+        (141.0, QuantAlgo.MIXED_PRECISION, 4, False, "nvfp4__sm_90__default", None),
+        (79.6, None, 8, False, None, r"requires 16 GPUs \(PP2 x TP8\).*less than 100 GiB"),
+        (
+            79.6,
+            QuantAlgo.MXFP8,
+            4,
+            False,
+            None,
+            "requires at least eight GPUs.*less than 100 GiB",
+        ),
+        (
+            79.6,
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            False,
+            None,
+            "requires at least eight GPUs.*less than 100 GiB",
+        ),
+        (79.6, QuantAlgo.MXFP8, 8, False, "mxfp8__sm_90__default", None),
+        (79.6, QuantAlgo.MXFP8, 8, True, "mxfp8__sm_90__default", None),
+        (79.6, QuantAlgo.MIXED_PRECISION, 8, False, "nvfp4__sm_90__default", None),
+        (79.6, QuantAlgo.MIXED_PRECISION, 8, True, "nvfp4__sm_90__default", None),
+        (99.9, None, 8, False, None, "less than 100 GiB"),
+        (100.0, None, 8, False, "bf16__sm_90__default", None),
+        (99.9, QuantAlgo.MXFP8, 4, False, None, "less than 100 GiB"),
+        (100.0, QuantAlgo.MXFP8, 4, False, "mxfp8__sm_90__default", None),
+    ],
 )
-def test_sm90_rejects_weights_that_exceed_hbm(quant: QuantAlgo | None, world: int) -> None:
-    with pytest.raises(NoTarget, match="checkpoint requires"):
-        _route(quant, world, 1, capability=(9, 0))
+def test_sm90_rejects_weights_that_exceed_hbm(
+    monkeypatch: pytest.MonkeyPatch,
+    memory_gib: float,
+    quant: QuantAlgo | None,
+    world: int,
+    attn_dp: bool,
+    expected_dir: str | None,
+    match: str | None,
+) -> None:
+    monkeypatch.setattr(archs, "device_memory_gib", lambda: memory_gib)
+    if expected_dir is not None:
+        cls = _route(quant, world, 1, attn_dp=attn_dp, capability=(9, 0))
+        assert cls.__module__.split(".")[-2] == expected_dir
+    else:
+        with pytest.raises(NoTarget, match=match):
+            _route(quant, world, 1, attn_dp=attn_dp, capability=(9, 0))
 
 
 def test_sm90_bf16_rejects_attention_dp8() -> None:
@@ -517,7 +572,8 @@ def test_sm90_nvfp4_rejects_unaligned_fp8_projection() -> None:
         assert weights == {}
 
 
-def test_sm90_bf16_accepts_16gpu_pp2_tp8() -> None:
+def test_sm90_bf16_accepts_16gpu_pp2_tp8(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(archs, "device_memory_gib", lambda: 79.6)
     text = NemotronShortcutTextConfig(
         architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
         dtype=torch.bfloat16,
@@ -632,7 +688,7 @@ def test_sm107_parts_under_256gib_take_gb200_layouts(
     expected_dir: str | None,
     match: str | None,
 ) -> None:
-    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: 165.0)
+    monkeypatch.setattr(archs, "device_memory_gib", lambda: 165.0)
     kv = QuantAlgo.NVFP4 if quant == QuantAlgo.MIXED_PRECISION else None
     options = dict(state="float32" if kv else "auto", kv_cache_quant_algo=kv, capability=(10, 7))
     if expected_dir is not None:
@@ -651,7 +707,7 @@ def test_sm107_parts_under_256gib_take_gb200_layouts(
 def test_sm107_bf16_memory_threshold_boundary(
     monkeypatch: pytest.MonkeyPatch, memory_gib: float, admitted: bool
 ) -> None:
-    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: memory_gib)
+    monkeypatch.setattr(archs, "device_memory_gib", lambda: memory_gib)
     if admitted:
         target = _route(None, 4, 2, capability=(10, 7))
         assert target.__module__.split(".")[-2] == "bf16__sm_10x__default"
@@ -672,7 +728,7 @@ def test_sm107_bf16_memory_threshold_boundary(
 def test_sm107_rejects_8gpu_bf16(
     monkeypatch: pytest.MonkeyPatch, memory_gib: float, gpn: int, match: str
 ) -> None:
-    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: memory_gib)
+    monkeypatch.setattr(archs, "device_memory_gib", lambda: memory_gib)
     with pytest.raises(NoTarget, match=match):
         _route(None, 8, 2, capability=(10, 7), gpus_per_node=gpn)
 
@@ -1131,42 +1187,61 @@ def test_sm90_get_model_defaults_disables_cuda_graphs_for_tight_layouts(
         apply_model_defaults_to_llm_args(args, cls.get_model_defaults(args))
         return args
 
-    # SM90 MXFP8 DP8 disables default CUDA graphs (text & multimodal) but preserves user opt-in.
-    for cls in (ShortcutMxfp8Sm90ForCausalLM, ShortcutMxfp8Sm90ForConditionalGenerationV2):
-        dp8 = apply(cls, enable_attention_dp=True, tensor_parallel_size=8)
-        assert dp8.cuda_graph_config is None
-        assert dp8.kv_cache_config.free_gpu_memory_fraction == 0.6
+    # SM90 MXFP8 DP8 disables default CUDA graphs on <100 GiB GPUs (text & multimodal), preserves
+    # user opt-in, and keeps CUDA graphs enabled on >=100 GiB GPUs (H200).
+    with monkeypatch.context() as mp:
+        mp.setattr(archs, "device_memory_gib", lambda: 79.6)
+        for cls in (ShortcutMxfp8Sm90ForCausalLM, ShortcutMxfp8Sm90ForConditionalGenerationV2):
+            dp8 = apply(cls, enable_attention_dp=True, tensor_parallel_size=8)
+            assert dp8.cuda_graph_config is None
+            assert dp8.kv_cache_config.free_gpu_memory_fraction == 0.6
 
-        for opt_in, want_bs in (
-            (CudaGraphConfig(max_batch_size=8), 8),
-            (CudaGraphConfig(), None),
-            ({}, None),
-        ):
-            explicit = apply(
-                cls,
-                enable_attention_dp=True,
-                tensor_parallel_size=8,
-                cuda_graph_config=opt_in,
-            )
-            assert explicit.cuda_graph_config is not None
-            if want_bs is not None:
-                assert explicit.cuda_graph_config.max_batch_size == want_bs
+            for opt_in, want_bs in (
+                (CudaGraphConfig(max_batch_size=8), 8),
+                (CudaGraphConfig(), None),
+                ({}, None),
+            ):
+                explicit = apply(
+                    cls,
+                    enable_attention_dp=True,
+                    tensor_parallel_size=8,
+                    cuda_graph_config=opt_in,
+                )
+                assert explicit.cuda_graph_config is not None
+                if want_bs is not None:
+                    assert explicit.cuda_graph_config.max_batch_size == want_bs
 
-    # SM90 MXFP8 TP8 and 4-GPU H200 DP4 keep default CUDA graphs enabled and honor explicit None.
-    for kwargs in (
-        {"enable_attention_dp": False, "tensor_parallel_size": 8},
-        {"enable_attention_dp": True, "tensor_parallel_size": 4},
-    ):
-        kept = apply(ShortcutMxfp8Sm90ForCausalLM, **kwargs)
-        assert kept.cuda_graph_config is not None
-        assert kept.kv_cache_config.free_gpu_memory_fraction == 0.6
-    explicit_off = apply(
-        ShortcutMxfp8Sm90ForCausalLM,
-        enable_attention_dp=False,
-        tensor_parallel_size=8,
-        cuda_graph_config=None,
-    )
-    assert explicit_off.cuda_graph_config is None
+    with monkeypatch.context() as mp:
+        mp.setattr(archs, "device_memory_gib", lambda: 141.0)
+        for cls in (ShortcutMxfp8Sm90ForCausalLM, ShortcutMxfp8Sm90ForConditionalGenerationV2):
+            dp8_h200 = apply(cls, enable_attention_dp=True, tensor_parallel_size=8)
+            assert dp8_h200.cuda_graph_config is not None
+            assert dp8_h200.kv_cache_config.free_gpu_memory_fraction == 0.6
+
+    # get_model_defaults(None) and non-DP8 layouts short-circuit before probing CUDA memory.
+    def _fail_device_memory_gib() -> float:
+        raise AssertionError("device_memory_gib must not be called")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(archs, "device_memory_gib", _fail_device_memory_gib)
+        for cls in (ShortcutMxfp8Sm90ForCausalLM, ShortcutMxfp8Sm90ForConditionalGenerationV2):
+            assert cls.get_model_defaults(None) == {
+                "kv_cache_config": {"free_gpu_memory_fraction": 0.6}
+            }
+            for kwargs in (
+                {"enable_attention_dp": False, "tensor_parallel_size": 8},
+                {"enable_attention_dp": True, "tensor_parallel_size": 4},
+            ):
+                kept = apply(cls, **kwargs)
+                assert kept.cuda_graph_config is not None
+                assert kept.kv_cache_config.free_gpu_memory_fraction == 0.6
+        explicit_off = apply(
+            ShortcutMxfp8Sm90ForCausalLM,
+            enable_attention_dp=False,
+            tensor_parallel_size=8,
+            cuda_graph_config=None,
+        )
+        assert explicit_off.cuda_graph_config is None
 
     # SM90 BF16 PP2 x TP8 disables default CUDA graphs (text & multimodal) but preserves opt-in.
     for cls in (ShortcutBf16Sm90ForCausalLM, ShortcutBf16Sm90ForConditionalGenerationV2):
@@ -1455,17 +1530,25 @@ def test_rejects_incompatible_vision_before_encoder_construction():
         _route(None, 4, 2, settings={"media_config": media})
 
 
-def test_served_archs_sets_agree() -> None:
+def test_served_archs_sets_agree(monkeypatch: pytest.MonkeyPatch) -> None:
     assert {f"sm_{a}{b}" for a, b in archs.SERVED} == {arch.value for arch in archs.SERVED_ARCHS}
     assert archs.SERVED_SMS == tuple(a * 10 + b for a, b in sorted(archs.SERVED))
     assert {f"sm_{a}{b}" for a, b in archs.SM10X} == {arch.value for arch in archs.SM10X_ARCHS}
     assert archs.SM10X_SMS == tuple(a * 10 + b for a, b in sorted(archs.SM10X))
     assert set(archs.SM10X_SMS) <= set(archs.SERVED_SMS)
     assert set(archs.BF16_FOUR_RANK_SMS) <= set(archs.SM10X_SMS)
+    assert archs.MIN_SM90_FULL_LAYOUT_GIB == 100
     assert archs.served(archs.SM_90) and archs.served(archs.SM_107) and not archs.served((8, 9))
     assert archs.sm10x_served(archs.SM_107) and not archs.sm10x_served(archs.SM_90)
     assert archs.served_names() == "SM90, SM100, SM103 or SM107"
     assert archs.sm10x_names() == "SM100, SM103 or SM107"
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: False)
+        assert _REAL_DEVICE_MEMORY_GIB() is None
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "device_count", lambda: 0)
+        assert _REAL_DEVICE_MEMORY_GIB() is None
 
 
 def test_shortcut_text_config_defaults_architectures() -> None:
