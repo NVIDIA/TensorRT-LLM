@@ -4087,3 +4087,33 @@ def test_the_planner_gets_every_rank_payload_at_admission():
 
     assert (_ids(chosen), placement) == ([1], {1: 0})
     assert calls["plan"]["rank_payloads"] == [[100, 6], [101, 7]]
+
+
+@pytest.mark.parametrize(
+    "has_cp_helix, has_pp", [(True, False), (False, True)], ids=["helix_cp", "pipeline"]
+)
+def test_a_payload_planner_is_refused_where_the_gather_misses_peers(has_cp_helix, has_pp):
+    dist = _mock_dist(tp_size=2, has_cp_helix=has_cp_helix, has_pp=has_pp)
+
+    with pytest.raises(ValueError, match="rank_payload"):
+        DefaultADPRouter(
+            dist=dist,
+            kv_balanced_admission=True,
+            kv_balanced_admission_planner=_RankPayloadPlanner(0),
+        )
+
+    class PlainPlanner:
+        def window(self, max_new_requests, free_slots):
+            return 0
+
+        def plan(self, *args, **kwargs):
+            return []
+
+    # A planner without per-rank state, and a payload planner with KV-balanced admission off, keep
+    # working there.
+    DefaultADPRouter(
+        dist=dist, kv_balanced_admission=True, kv_balanced_admission_planner=PlainPlanner()
+    )
+    DefaultADPRouter(
+        dist=dist, kv_balanced_admission=False, kv_balanced_admission_planner=_RankPayloadPlanner(0)
+    )
