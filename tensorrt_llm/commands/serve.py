@@ -43,7 +43,6 @@ from torch.cuda import device_count
 
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
-from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._torch.mmap_utils import \
     RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
@@ -87,7 +86,6 @@ from tensorrt_llm.llmapi.reasoning.registry import REASONING_PARSERS
 from tensorrt_llm.llmapi.reasoning.resolvers import DEEPSEEK_R1_ONLY_MODEL_TYPES
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
-from tensorrt_llm.media.encoding import _x264_preset
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
@@ -100,7 +98,6 @@ from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
                                                MultiFrontendServing)
 from tensorrt_llm.serve.parsers.tool.registry import (TOOL_PARSERS,
                                                       resolve_auto_tool_parser)
-from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
 from tensorrt_llm.usage import config as _telemetry_config
@@ -1282,6 +1279,11 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
+    from tensorrt_llm import _visual_gen_work_log as work_log
+    from tensorrt_llm.media.encoding import _x264_preset
+    from tensorrt_llm.serve.api.visual_gen.utils import \
+        check_path_response_policy
+
     # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
     _x264_preset()
