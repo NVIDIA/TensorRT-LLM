@@ -1347,6 +1347,8 @@ def test_local_launch_passes_worker_env_overrides_to_spawner(
 
 def test_external_launch_does_not_set_worker_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    # Pin the video pipe mode so the client's setdefault leaves the environment unchanged.
+    monkeypatch.setenv("TRTLLM_VIDEO_ENCODING_PIPE", "serial")
     environ_before = dict(os.environ)
     args = MagicMock()
     args.parallel_config.n_workers = 4
