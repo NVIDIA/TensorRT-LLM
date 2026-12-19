@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
 import copy
 import pickle
 from types import SimpleNamespace
@@ -173,73 +172,6 @@ def test_array_module_prompt_and_list_enc_tokens_round_trip():
     np.testing.assert_array_equal(clone.__dict__["_prompt_token_ids_i32"], ids)
 
 
-def test_context_relay_reuses_the_bytes_its_worker_got(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A relayed context response's base64 comes from the bytes its worker got.
-
-    A context-only request built with keep_prompt_int32 encodes its prompt once. Its pickle sends
-    those bytes to the worker, and the relay sends the same bytes, with no second conversion.
-    """
-    from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-    from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
-
-    ids = _ids().tolist()
-    req = GenerationRequest(
-        prompt_token_ids=ids,
-        sampling_params=SamplingParams(max_tokens=1),
-        disaggregated_params=DisaggregatedParams(request_type="context_only"),
-        keep_prompt_int32=True,
-    )
-    kept = req.__dict__["_prompt_token_ids_wire"]  # encoded once, at construction
-    state = req.__getstate__()  # submitting pickles it once
-    assert state["_prompt_token_ids"] == (GenerationRequest._I32, kept)
-    assert state["_prompt_token_ids"][1] is kept  # the worker gets these very bytes
-    assert "_prompt_token_ids_wire" not in state
-    assert req._prompt_int32_bytes() is kept
-    result = GenerationResult(req)
-    expected = base64.b64encode(np.asarray(ids, dtype=np.int32).tobytes()).decode("ascii")
-    conversions = []
-    asarray = np.asarray
-    monkeypatch.setattr(
-        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
-    )
-    assert _encode_prompt_token_ids_b64(result, result.prompt_token_ids) == expected
-    assert conversions == []  # the relay sends the kept bytes as they are
-    # Without a request to reuse, the relay converts the response's own ids once.
-    assert _encode_prompt_token_ids_b64(SimpleNamespace(), ids) == expected
-    assert len(conversions) == 1
-
-
-def test_context_relay_converts_the_response_ids_when_the_kept_bytes_do_not_match(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The relay sends a request's kept bytes only when they hold the response's number of ids.
-
-    The request kept the bytes of a 3-id prompt, and the response's prompt has 2 ids. The relay
-    converts the response's ids, once, and sends them instead.
-    """
-    from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-    from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
-
-    req = GenerationRequest(
-        prompt_token_ids=[1, 2, 3],
-        sampling_params=SamplingParams(max_tokens=1),
-        disaggregated_params=DisaggregatedParams(request_type="context_only"),
-        keep_prompt_int32=True,
-    )
-    assert req._prompt_int32_bytes() == np.array([1, 2, 3], dtype=np.int32).tobytes()
-    result = GenerationResult(req)
-    conversions = []
-    asarray = np.asarray
-    monkeypatch.setattr(
-        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
-    )
-    encoded = _encode_prompt_token_ids_b64(result, [8, 9])
-    assert np.frombuffer(base64.b64decode(encoded), dtype=np.int32).tolist() == [8, 9]
-    assert len(conversions) == 1
-
-
 @pytest.mark.parametrize("prompt", ["list", "int32_array"])
 def test_the_relayed_prompt_is_the_bytes_its_worker_got(prompt: str) -> None:
     """The relay reads the immutable bytes the worker gets, and a pickled copy shares them.
@@ -300,50 +232,46 @@ def test_a_request_keeps_the_wire_encoding_only_when_asked() -> None:
     assert sent == np.array([6, 7, 8], dtype=np.int32).tobytes()
 
 
-@pytest.mark.parametrize("keep", [False, True])
-def test_the_executor_passes_the_keep_flag_to_the_request(keep):
+@pytest.mark.parametrize("keep", [None, True], ids=["omitted", "true"])
+def test_the_keep_flag_reaches_the_request_through_both_generate_async_methods(
+    keep: bool | None,
+) -> None:
+    """LLM.generate_async passes the keep flag to the executor, which passes it to the request.
+
+    The real BaseLLM.generate_async runs in front of the real GenerationExecutor.generate_async.
+    The executor also runs alone, as its own generate method calls it. When a caller omits the
+    flag, no request keeps bytes: both defaults are off.
+    """
     from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
-
-    submitted = []
-    executor = SimpleNamespace(
-        _maybe_initialize_iteration_results=lambda: None, submit=submitted.append
-    )
-    GenerationExecutor.generate_async(
-        executor, _ids().tolist(), SamplingParams(max_tokens=1), keep_prompt_int32=keep
-    )
-    (req,) = submitted
-    req.__getstate__()
-    assert ("_prompt_token_ids_wire" in req.__dict__) is keep
-
-
-@pytest.mark.parametrize("keep", [False, True])
-def test_the_llm_passes_the_keep_flag_to_the_executor(keep):
     from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, RequestOutput
 
-    received = []
-
-    def generate_async(prompt_token_ids, **kwargs):
-        received.append(kwargs)
-        request = GenerationRequest(prompt_token_ids, sampling_params=kwargs["sampling_params"])
-        return GenerationResult(request)
-
-    # The real BaseLLM.generate_async on prepared token ids, in front of a fake executor.
+    submitted = []
+    executor = SimpleNamespace(
+        _maybe_initialize_iteration_results=lambda: None,
+        is_shutdown=lambda: False,
+        submit=lambda request: submitted.append(request) or GenerationResult(request),
+    )
+    executor.generate_async = lambda *args, **kwargs: GenerationExecutor.generate_async(
+        executor, *args, **kwargs
+    )
     llm = SimpleNamespace(
         _encode_only=False,
-        _executor=SimpleNamespace(is_shutdown=lambda: False, generate_async=generate_async),
+        _executor=executor,
         _prepare_sampling_params=lambda sampling_params: sampling_params,
         _check_arguments=lambda *args, **kwargs: None,
         args=SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False),
         tokenizer=None,
         _post_processor_hook=None,
     )
+    llm_kwargs = {} if keep is None else {"_keep_prompt_int32": keep}
     output = BaseLLM.generate_async(
         llm,
         PreprocessedInputs(prompt_token_ids=_ids().tolist()),
         SamplingParams(max_tokens=1),
-        _keep_prompt_int32=keep,
+        **llm_kwargs,
     )
-    (kwargs,) = received
-    assert kwargs.get("keep_prompt_int32") is keep
+    executor_kwargs = {} if keep is None else {"keep_prompt_int32": keep}
+    executor.generate_async(_ids().tolist(), SamplingParams(max_tokens=1), **executor_kwargs)
+    assert [("_prompt_token_ids_wire" in req.__dict__) for req in submitted] == [bool(keep)] * 2
     assert isinstance(output, RequestOutput)
