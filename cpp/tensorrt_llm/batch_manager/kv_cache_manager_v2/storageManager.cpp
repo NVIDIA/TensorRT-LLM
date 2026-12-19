@@ -25,6 +25,7 @@
 #include "kv_cache_manager_v2/page.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/remoteMem.h"
+#include "kv_cache_manager_v2/storage/remoteTransferFabric.h"
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
@@ -302,6 +303,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
     : mEnableStats(enableStats)
+    , mUsesDefaultConcatCodec(coldPageCodec == nullptr)
     , mLifeCycles(lifeCycles)
     , mEventSink(std::move(eventSink))
     , mColdTierOffloadMinPriority(coldTierOffloadMinPriority)
@@ -356,7 +358,16 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     TLLM_CHECK_DEBUG(!config.cacheTiers.empty());
     bool const needsPageStaging = config.cacheTiers.size() > CacheLevel{1}
         && std::any_of(config.cacheTiers.begin() + 1, config.cacheTiers.end(),
-            [](CacheTierConfig const& tierConfig) { return !isGpuAccessibleMemory(cacheTierOf(tierConfig)); });
+            [this](CacheTierConfig const& tierConfig)
+            {
+                auto const* remote = std::get_if<RemoteCacheTierConfig>(&tierConfig);
+                if (mUsesDefaultConcatCodec && remote != nullptr
+                    && remote->transfer.transport == RemoteTransport::kFabric)
+                {
+                    return false;
+                }
+                return !isGpuAccessibleMemory(cacheTierOf(tierConfig));
+            });
     TLLM_CHECK_DEBUG_WITH_INFO(
         std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]), "First cache tier must be GPU");
 
@@ -684,12 +695,12 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     mCopyEngine = std::make_unique<CopyEngine>(mPageStagingManager.get());
 
-    // A remote level moves its pages between the page staging buffer and remote memory, so the staging buffer is
-    // registered with each client once, for the life of this manager.
-    for (auto const& client : mRemoteClients)
+    if (mPageStagingManager)
     {
-        TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
-        client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        for (auto const& client : mRemoteClients)
+        {
+            client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        }
     }
     mLastLiveLevel = numCacheLevels() - 1;
 
@@ -895,7 +906,10 @@ void StorageManager::destroy()
     for (auto const& client : mRemoteClients)
     {
         client->drain();
-        client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        if (mPageStagingManager)
+        {
+            client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        }
     }
     mRemoteClients.clear();
     releaseAllRetainedCopies(/*level=*/std::nullopt);
@@ -1846,7 +1860,6 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
 void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel srcLevel,
     LayerGroupId batchingLayerGroupId, PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
 {
-    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     bool const srcIsHot = srcLevel == kHotLevel;
     CacheLevel const coldLevel = srcIsHot ? dstLevel : srcLevel;
     PoolGroupIndex const coldPgIdx = getPoolGroupIndex(coldLevel, batchingLayerGroupId);
@@ -1862,14 +1875,36 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
     thread_local std::vector<PageIndexPair> stagingPageIndices;
     size_t remaining = numPages;
     size_t offset = 0;
-    // Remote level: the codec runs against the page staging buffer, and the client moves the bytes between
-    // staging and the remote slots, on the stream or on the host (a failure then throws before _batchedMigrate
-    // points any page at its new slot).
     RemoteRange& range = remoteLevel(coldLevel)->remoteRange(coldPgIdx, PoolIndex{0});
     RemoteMemClient& client = range.client();
     // Before any staging lease: a failed level's unquiesced transfer may hold all of it, and the lease would then fail
     // with a plain exception instead of the RemoteMemError that costs only this request.
     client.checkUsable();
+    if (mUsesDefaultConcatCodec && client.transferConfig().transport == RemoteTransport::kFabric)
+    {
+        // Mirror the default codec's concatenation order. A custom codec can change bytes even at equal sizes.
+        auto const hotGroup = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
+        auto const& sizes = slotSize(kHotLevel, hotGroup);
+        TLLM_CHECK(std::accumulate(sizes.begin(), sizes.end(), size_t{0}) == coldPageBytes);
+        auto const hotBases = poolGroup(kHotLevel, hotGroup).slotAddress(SlotId{0});
+        FabricCopyBatch batch(client, stream);
+        for (size_t i = 0; i < numPages; ++i)
+        {
+            auto const& pair = pageIndices[i];
+            auto cold = range.locate(toSlotId(srcIsHot ? pair.dst : pair.src)).second;
+            auto const hotSlot = static_cast<size_t>(srcIsHot ? pair.src : pair.dst);
+            for (PoolIndex pool{0}; pool < sizes.size(); ++pool)
+            {
+                size_t const bytes = sizes.at(pool);
+                auto const hot = std::get<MemAddress>(hotBases.at(pool)) + hotSlot * bytes;
+                batch.add(srcIsHot ? cold : hot, srcIsHot ? hot : cold, bytes);
+                cold += bytes;
+            }
+        }
+        batch.flush();
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "The remote codec path needs page staging");
     bool const streamOrdered = client.streamOrdered();
     std::vector<RemoteIo> ios;
     while (remaining > 0)
@@ -1945,7 +1980,6 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
 void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
     PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
 {
-    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     auto* const srcRemote = remoteLevel(srcLevel);
     auto* const dstRemote = remoteLevel(dstLevel);
     auto const sizes = slotSize(srcLevel, srcPgIdx);
@@ -1976,6 +2010,23 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 remoteRange->client().checkUsable();
             }
         }
+        auto const mapped = [](RemoteRange const* range)
+        { return range == nullptr || range->client().transferConfig().transport == RemoteTransport::kFabric; };
+        if (mapped(srcRange) && mapped(dstRange))
+        {
+            // Cold pages are already encoded. Copy the complete representation between mapped slots.
+            auto const address = [poolIdx](RemoteRange const* range, auto& group, SlotId slot) -> CUdeviceptr
+            { return range ? range->locate(slot).second : std::get<MemAddress>(group.slotAddress(slot).at(poolIdx)); };
+            FabricCopyBatch batch((dstRange ? dstRange : srcRange)->client(), stream);
+            for (size_t i = 0; i < numPages; ++i)
+            {
+                batch.add(address(dstRange, dstGroup, toSlotId(pageIndices[i].dst)),
+                    address(srcRange, srcGroup, toSlotId(pageIndices[i].src)), pageBytes);
+            }
+            batch.flush();
+            continue;
+        }
+        TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A host-concluded transfer needs page staging");
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;
         size_t remaining = numPages;

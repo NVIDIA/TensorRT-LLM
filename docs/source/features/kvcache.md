@@ -601,11 +601,17 @@ free on each node, and is published short when it does not fit; with
 `compact_host_memory: true` a node that refuses a chunk first gets
 reclaim-and-compact passes (one donor per node at a time), otherwise that is left
 to the job prolog. Every rank that shares a directory must use the same
-transport. Both move pages through a pinned host staging ring. A NIXL batch is
-waited for on the scheduling thread (up to `transfer_timeout_s`), so offloading
-to a NIXL level under host-memory pressure adds that wait to the step that
-evicts; fabric copies are queued on the caller's stream. The cost of the NIXL wait
-on decode step time has not been measured.
+transport.
+
+With the default lossless codec, fabric transfers copy KV pages directly between
+GPU pools and mapped donor memory. The driver batches independent copies when
+supported. Otherwise it submits individual copies on the same stream. Custom
+codecs still use a pinned host staging ring to encode and decode remote pages.
+
+NIXL transfers use the staging ring. The scheduling thread waits for each NIXL
+batch (up to `transfer_timeout_s`), so offloading to a NIXL level under
+host-memory pressure adds that wait to the eviction step. The cost of the NIXL
+wait on decode step time has not been measured.
 
 **Sizing.** The donors' published memory must cover the claims. A claimant splits
 `level.size` across layer groups (by the hot tier's split, or `level.pool_ratio`)
