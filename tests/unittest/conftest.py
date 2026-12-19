@@ -474,6 +474,25 @@ def mpi_pool_size(request, mpi_pool_executor) -> int:
     return request.node.callspec.params["mpi_pool_executor"]
 
 
+def _mpi_pool_flashinfer_python_args() -> list[str] | None:
+    """Return worker bootstrap args to isolate FlashInfer workspaces per rank."""
+    from tensorrt_llm.executor import mpi_session
+
+    workspace_managed = (os.environ.get(
+        mpi_session._FLASHINFER_WORKSPACE_MANAGED_ENV) == "1")
+    workspace_root = mpi_session._resolve_flashinfer_workspace_isolation(
+        os.environ,
+        workspace_managed=workspace_managed,
+    )
+    if workspace_root is None:
+        return None
+    return [
+        "-c",
+        mpi_session._FLASHINFER_WORKER_BOOTSTRAP,
+        workspace_root,
+    ]
+
+
 @pytest.fixture(scope="module")
 def mpi_pool_executor(request):
     """
@@ -483,7 +502,11 @@ def mpi_pool_executor(request):
     ``@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)``.
     """
     num_workers = request.param
-    with MPIPoolExecutor(num_workers) as executor:
+    python_args = _mpi_pool_flashinfer_python_args()
+    executor_kwargs = ({
+        "python_args": python_args
+    } if python_args is not None else {})
+    with MPIPoolExecutor(num_workers, **executor_kwargs) as executor:
         # mpi4py exposes this as a read-only property in current releases.
         # Fall back to the requested value for older releases, but reject a
         # not-yet-populated or mismatched property before a test can submit

@@ -17,6 +17,7 @@ import fcntl
 import os
 import sys
 import tempfile
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -303,6 +304,39 @@ def test_mpi_pool_distinguishes_managed_and_explicit_workspaces(
     assert env.get(_FLASHINFER_MANAGED_ENV) == expected_marker
 
 
+@pytest.mark.parametrize("managed_marker", [False, True])
+def test_mpi_pool_explicit_override_takes_precedence_over_unified_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, managed_marker: bool
+) -> None:
+    cache_root = tmp_path / "unified"
+    unified_flashinfer = str(cache_root / "flashinfer")
+    monkeypatch.setenv("TRTLLM_CACHE_DIR", str(cache_root))
+    monkeypatch.setenv(_FLASHINFER_WORKSPACE_ENV, unified_flashinfer)
+    if managed_marker:
+        monkeypatch.setenv(_FLASHINFER_MANAGED_ENV, "1")
+    captured: dict[str, object] = {}
+
+    class FakeMpiPoolExecutor:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakeMpiPoolExecutor)
+    session = SimpleNamespace(
+        n_workers=2,
+        _env_overrides={_FLASHINFER_WORKSPACE_ENV: unified_flashinfer},
+        _mpi_info=None,
+        mpi_pool=None,
+    )
+
+    mpi_session.MpiPoolSession._start_mpi_pool(session)
+
+    assert captured["python_args"] == _PLAIN_WORKER_ARGS
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env.get(_FLASHINFER_WORKSPACE_ENV) == unified_flashinfer
+    assert _FLASHINFER_MANAGED_ENV not in env
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("explicit_cubin_dir", [False, True])
 def test_mpi_pool_isolates_workspaces_and_keeps_explicit_cubin_dir(
@@ -349,3 +383,102 @@ def test_mpi_pool_propagates_explicit_workspace(
         session.shutdown()
 
     assert all(workspace == explicit for workspace, _ in worker_envs)
+
+
+def _unittest_conftest(request: pytest.FixtureRequest):
+    conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
+    for plugin in request.config.pluginmanager.get_plugins():
+        plugin_file = getattr(plugin, "__file__", None)
+        if plugin_file is not None and Path(plugin_file).resolve() == conftest_path:
+            return plugin
+    raise AssertionError(f"Expected {conftest_path} to be loaded by pytest")
+
+
+@pytest.mark.parametrize(
+    "env_updates, expected_root_kind",
+    [
+        ({}, "default"),
+        (
+            {
+                _FLASHINFER_WORKSPACE_ENV: "/trtllm-managed",
+                _FLASHINFER_MANAGED_ENV: "1",
+            },
+            "default",
+        ),
+        ({"TRTLLM_CACHE_DIR": "{cache}", _FLASHINFER_WORKSPACE_ENV: "{cache}/flashinfer"}, "cache"),
+        ({_FLASHINFER_ISOLATION_ENV: "0"}, None),
+        ({_FLASHINFER_WORKSPACE_ENV: "/explicit"}, None),
+        ({"TRTLLM_CACHE_DIR": "{cache}", _FLASHINFER_WORKSPACE_ENV: "/explicit"}, None),
+    ],
+    ids=[
+        "default",
+        "managed-parent",
+        "unified-cache",
+        "per-process-disabled",
+        "explicit-workspace",
+        "unified-cache-with-explicit-workspace",
+    ],
+)
+def test_mpi_pool_flashinfer_python_args(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env_updates: dict[str, str],
+    expected_root_kind: str | None,
+) -> None:
+    cache_root = tmp_path / "unified"
+    for key, value in env_updates.items():
+        monkeypatch.setenv(key, value.format(cache=cache_root))
+
+    conftest = _unittest_conftest(request)
+    python_args = conftest._mpi_pool_flashinfer_python_args()
+
+    if expected_root_kind is None:
+        assert python_args is None
+    else:
+        expected_root = (
+            str(cache_root / "flashinfer")
+            if expected_root_kind == "cache"
+            else mpi_session._FLASHINFER_WORKSPACE_ROOT
+        )
+        assert python_args == [
+            "-c",
+            mpi_session._FLASHINFER_WORKER_BOOTSTRAP,
+            expected_root,
+        ]
+
+
+def _probe_each_worker(executor, num_workers: int, func, *args) -> list[object]:
+    futures = [
+        executor.submit(mpi_session._run_on_each_worker, func, *args) for _ in range(num_workers)
+    ]
+    done, not_done = futures_wait(futures, timeout=mpi_session._identity_barrier_timeout())
+    assert not not_done, "timed out waiting for mpi_pool_executor workers"
+    return [future.result() for future in done]
+
+
+_OUTER_ISOLATION_ENABLED = (
+    mpi_session._resolve_flashinfer_workspace_isolation(
+        os.environ,
+        workspace_managed=os.environ.get(_FLASHINFER_MANAGED_ENV) == "1",
+    )
+    is not None
+)
+
+
+@pytest.mark.skipif(
+    not _OUTER_ISOLATION_ENABLED,
+    reason="FlashInfer per-process workspace isolation disabled in outer environment",
+)
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_mpi_pool_executor_fixture_isolates_flashinfer_workspaces(
+    mpi_pool_executor,
+) -> None:
+    ranks = _probe_each_worker(mpi_pool_executor, 2, mpi_session.global_mpi_rank)
+    workspaces = _probe_each_worker(mpi_pool_executor, 2, os.getenv, _FLASHINFER_WORKSPACE_ENV)
+    managed = _probe_each_worker(mpi_pool_executor, 2, os.getenv, _FLASHINFER_MANAGED_ENV)
+
+    assert set(ranks) == {0, 1}
+    assert managed == ["1", "1"]
+    assert all(isinstance(workspace, str) and Path(workspace).is_dir() for workspace in workspaces)
+    assert len(set(workspaces)) == 2
