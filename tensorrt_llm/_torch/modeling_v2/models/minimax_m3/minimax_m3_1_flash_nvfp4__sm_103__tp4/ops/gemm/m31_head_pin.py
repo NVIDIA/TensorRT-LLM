@@ -22,6 +22,7 @@ from typing import Dict, Optional
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm.logger import logger
 
 from .m31_fc_shard import fc_shard_op
@@ -50,10 +51,11 @@ class HeadPin:
 
     @classmethod
     def build(cls, lm_head, rank) -> Optional["HeadPin"]:
-        """This rank's pin on every `CFGS` row count, or None (the stock head) when the family op is not built or
-        the head is not the configs' shard.
+        """This rank's pin on every `CFGS` row count whose config cuBLASLt accepts for the head
+        (`minimax_m31_fc_cfg_check`), or None (the stock head) when the family op is not built, the head is not the
+        configs' shard or no config is accepted.
 
-        Decided by the build and the head's shape alone, so the same on every rank.
+        Decided by the build, cuBLASLt and the head's shape alone, so the same on every rank.
         """
         op = fc_shard_op()
         w = getattr(lm_head, "weight", None)
@@ -75,7 +77,18 @@ class HeadPin:
                 f"[M3 prebuild] pinned LM head configs declined on rank {rank} ({why}); the stock heads run"
             )
             return None
-        return cls(w, CFGS, op)
+        # A config cuBLASLt rejects for this head makes the op raise; such a row count keeps the stock head.
+        check = getattr(family_ops(), "minimax_m31_fc_cfg_check", None)
+        cfgs = {r: c for r, c in CFGS.items() if check is not None and check(w, r, list(c))}
+        declined = sorted(set(CFGS) - set(cfgs))
+        if declined:
+            logger.info(
+                f"[M3 prebuild] pinned LM head configs declined on rank {rank} at rows {declined} (cuBLASLt rejects "
+                "them for this head); the stock heads run there"
+            )
+        if not cfgs:
+            return None
+        return cls(w, cfgs, op)
 
     @property
     def weight(self) -> Optional[torch.Tensor]:

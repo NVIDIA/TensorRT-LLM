@@ -22,9 +22,11 @@ fails the build instead of running the unedited kernel.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import os
+import tempfile
 from pathlib import Path
 
 import torch
@@ -254,9 +256,16 @@ def _write_if_changed(path: Path, content: str) -> None:
     if path.is_file() and path.read_text(encoding="utf-8") == content:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    # A temporary file of its own per writer (threads or ranks sharing the cache), published by an atomic rename.
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+            tmp.write(content)
+        os.replace(tmp_name, path)
+    finally:
+        # Gone after a successful rename; removed here when the write or the rename failed.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)
 
 
 @functools.lru_cache(maxsize=1)
