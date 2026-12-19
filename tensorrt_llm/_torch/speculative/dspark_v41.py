@@ -61,6 +61,25 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._draft_updates_device = None
         self._draft_indices_device = None
 
+    def prepare_vocab_sharded_sampling(self, lm_head: torch.nn.Module) -> None:
+        """Prepare native greedy keys for a replicated or group-sharded V4.1 target head.
+
+        Args:
+            lm_head: Loaded target projection with a BF16 [vocab, hidden] weight.
+        """
+        from ..modules.bf16_argmax_head import prepare_bf16_head
+
+        super().prepare_vocab_sharded_sampling(lm_head)
+        if not self._supports_replicated_bf16_head(lm_head):
+            return
+        group = self.group_verify
+        if group is not None:
+            group.sm103_argmax_rows = prepare_bf16_head(
+                group.weight, group.local_vocab, group.vocab_offset, group_size=group.group_size
+            )
+        else:
+            self._sm103_argmax_rows = prepare_bf16_head(lm_head.weight, lm_head.num_embeddings)
+
     def _allocate_context_storage(self, rows: int, stages: int, window: int, head_dim: int) -> None:
         return None
 

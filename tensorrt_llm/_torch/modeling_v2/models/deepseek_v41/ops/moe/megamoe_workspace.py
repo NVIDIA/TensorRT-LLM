@@ -54,7 +54,7 @@ class MegaMoeTokenBuckets(OpWrapper):
             spec=dict(max_num_tokens=0, expected=(256, 1024, 4096)),
         ),
     )
-    note = "The engine's own `MegaMoECuteDsl._resolve_maxt_buckets` is the same ladder; the test compares them."
+    note = "V2 keeps the coarse engine ladder. The finer SM103 Flash ladder requires V1 provider sizing."
 
     def __call__(self, max_num_tokens: int, sm_version: int = 103) -> List[int]:
         full = int(max_num_tokens) if int(max_num_tokens) > 0 else 4096

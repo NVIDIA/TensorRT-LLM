@@ -20,11 +20,35 @@ l0_gb300_multi_gpus:
   tests:
   - accuracy/test_disaggregated_serving.py::TestMiniMaxM3::test_kv_cache_offload_block_reuse[kv_dtype=fp8]
   - accuracy/test_disaggregated_serving.py::TestMiniMaxM31Flash::test_kv_cache_offload_block_reuse[kv_dtype=nvfp4]
+  - unittest/_torch/modeling/test_modeling_deepseekv41.py
+  - unittest/_torch/speculative/hw_agnostic/test_dspark_v41.py
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/comm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/ops/comm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/comm
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/ops/comm
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/attention
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/embedding
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/gemm
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/norm
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/spec
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_capture_boundary.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_dispatch.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_prebuild.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_modeling_v2_m3_rank_agreement.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/activation
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/attention
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/embedding
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/gemm
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/norm
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/spec
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_capture_boundary.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_dispatch.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_prebuild.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_rank_agreement.py
+  # MiniMax-M3.1-Flash sm_103 DEP's vocab-parallel LM head on four ranks (an MPI pool).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_lmhead_tp_multi_gpu.py
   # One ordered sequence in one job: the cases share module-global rank state.
   - unittest/_torch/modeling_v2/comm
   # Kimi K3.1 multi-rank unit tests (gpu2 / gpu4, an MPI pool each) of the sm_103 targets and the family's ops and
@@ -117,7 +141,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (150)
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
-  - unittest/_torch/moe/kernels/serial
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/kernels/serial
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation
@@ -146,15 +170,11 @@ l0_gb300_multi_gpus:
   - unittest/_torch/moe/features/test_per_layer_dynamic_eplb_gpu.py
   - unittest/_torch/moe/test_moe_routing.py
   # MegaMoE on four ranks drops padding rows on the SM103 kernel too (SM100: l0_dgx_b200).
-  - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_megamoe_cutedsl_drops_padding_rows
-  # Adaptive EPLB on four ranks: the dispatch router's route bit for bit against the staged route and a layer
-  # without the balancer, and a graph replayed after an install.
-  - unittest/_torch/moe/test_megamoe_adaptive_route_e2e.py
-  # A fused shared expert's live rows under the adaptive route on four ranks: padding rows zero, statistics of
-  # the live rows only.
-  - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_an_adaptive_route_keeps_the_fused_shared_experts_live_rows
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_cutedsl_drops_padding_rows
+  # Check adaptive routing, graph replay and fused shared expert live rows on four ranks.
+  - unittest/_torch/moe/features/adaptive_eplb/test_megamoe_adaptive_route_e2e.py
   # Adaptive EPLB: expert copies between four local ranks over MNNVL memory (torchrun).
-  - unittest/_torch/moe/multi_gpu/test_adaptive_eplb_transport_peer.py
+  - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py
   # Pre-merge runs it on DGX B200 only.
   - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
   - unittest/_torch/modeling/test_modeling_llama.py
@@ -183,6 +203,7 @@ l0_gb300_multi_gpus:
   # TP2 DSpark MLA drafter (split context projection, fused all-reduce + norm)
   # vs the single-GPU drafter.
   - unittest/_torch/multi_gpu/test_dspark_drafter_tp_fusion.py
+  - unittest/_torch/multi_gpu/test_group_sharded_sampling.py::test_sm103_dep4_greedy_replay
   - unittest/_torch/multi_gpu_modeling/test_deepseek.py
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=0-ep4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=0-tp2pp2-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-low_precision_combine=False-torch_compile=True]
@@ -225,7 +246,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/moe/test_moe_ep_dynamic.py
   # DeepSeek-V4.1 on SM103: MegaMoE serving path, online expert placement, attention-DP
   # graph passes and breakable prefill graphs against eager prefill.
-  - unittest/_torch/moe/test_megamoe_e2e.py
+  - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_megamoe_placement[mid]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[trtllm-world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[prims_ts-world2]

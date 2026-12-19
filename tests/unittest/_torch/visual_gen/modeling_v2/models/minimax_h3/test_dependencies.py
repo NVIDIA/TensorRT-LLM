@@ -17,9 +17,11 @@ _V2 = f"{_VG}.modeling_v2"
 _H3 = f"{_V2}.models.minimax_h3"
 _CATALOGS = (f"{_TORCH}.modeling_v2.catalog", f"{_V2}.catalog")
 _VISUAL_GEN_SERVICES = {
+    "cache.seacache.SeaCacheController",
     "checkpoints.WeightLoader",
     "config.DiffusionModelConfig",
     "config.DiffusionPipelineConfig",
+    "cuda_graph_runner.in_cuda_graph_runner_scope",
     "cuda_graph_runner.resolved_extra_key",
     "mapping.VisualGenMapping",
     "models.modeling.BaseDiffusionModel",
@@ -27,13 +29,20 @@ _VISUAL_GEN_SERVICES = {
     "output.PipelineOutput",
     "parallel.ulysses_peer_write.UlyssesPeerWrite",
     "pipeline.BasePipeline",
+    "pipeline._PipelineUlyssesCEContext",
     "pipeline.ExtraParamSchema",
     "pipeline.RefSlotSpec",
     "pipeline.RoleSpec",
     "pipeline_registry.PipelineComponent",
     "pipeline_registry.register_pipeline",
+    "parallel.ce_transport.CeTransport",
+    "parallel.ulysses_ce_exchange.ulysses_ce_exchange",
+    "parallel.ulysses_head_plan.plan_head_groups",
+    "parallel.ulysses_head_plan.resolve_ulysses_head_plan",
     "sleep.PipelineSleepManager",
     "sleep.SleepRestoreMode",
+    "ulysses_ce_context.HeadChunkedUlysses",
+    "ulysses_ce_context.log_ulysses_ce_fallback",
 }
 _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.AutoTuner",
@@ -63,6 +72,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.QuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.SageQuantAttentionConfig",
+    "tensorrt_llm.visual_gen.args.SeaCacheConfig",
     "tensorrt_llm.visual_gen.args.VCQuantAttentionConfig",
     "tensorrt_llm.visual_gen.params.VisualGenParams",
     "tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig",
