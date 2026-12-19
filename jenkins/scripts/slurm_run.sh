@@ -42,7 +42,7 @@ cd $resourcePathNode
 llmSrcNode=$resourcePathNode/TensorRT-LLM/src
 
 # Only the first process will set the git config
-if [ $SLURM_PROCID -eq 0 ]; then
+if [ $SLURM_PROCID -eq 0 ] && command -v git >/dev/null 2>&1; then
     # Update HOME/.gitconfig
     if ! git config --global --get-all safe.directory | grep -Fxq "*"; then
         git config --global --add safe.directory "*"
@@ -128,6 +128,14 @@ if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
             unset "$v"
         fi
     done
+fi
+
+if [[ "${SANITY_MODE:-}" == "package" ]]; then
+    export OMPI_ALLOW_RUN_AS_ROOT=1
+    export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PRTE_ALLOW_RUN_AS_ROOT=1
+    export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PMIX_HOSTNAME=mpi-node0
 fi
 
 # The install lock in slurm_install.sh lives under $resourcePathNode (/tmp), so it

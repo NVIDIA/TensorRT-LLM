@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import json
 import os
 import re
@@ -796,7 +797,9 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     openers = _enclosing_blocks(body_lines, netrc_writes[0])
     assert 'stage("Initialize Test") {' in openers
     within_stage = openers[: openers.index('stage("Initialize Test") {')]
-    assert [opener for opener in within_stage if opener.startswith("if")] == []
+    assert [opener for opener in within_stage if opener.startswith("if")] == [
+        "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+    ]
     assert (
         'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
         in body
@@ -907,7 +910,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert not [line for line in stage_lines[uploads[1] :] if "jobFiles +=" in line]
     assert _enclosing_blocks(stage_lines, uploads[0])[:2] == [
         "try {",
-        "if (cluster.fatBuilderArgs != null) {",
+        "if (useFatBuilder) {",
     ]
 
     entries = _upload_entries(stage)
@@ -978,7 +981,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         'if (!(fatEarlySubmit.result in ["submitted", "own"])) {'
     )
     assert _enclosing_blocks(stage_lines, fat_netrc_writes[1])[0] == (
-        'if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {'
+        'if (useFatBuilder && fatEarlySubmit.result in ["waiting", "failed"]) {'
     )
 
     # The local copies exist only for the upload.
@@ -1845,3 +1848,547 @@ def test_slurm_env_setup_overrides_single_node_ib_ucx(
         assert vals["UCX_TLS"] == "all"
         assert vals["UCX_NET_DEVICES"] == net_devices
         assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"
+
+
+def _run_slurm_sanity_install(
+    tmp_path: Path,
+    *,
+    sanity_mode: str,
+    is_dlfw: bool = False,
+    extra_torch: bool = False,
+    hide_curl: bool = False,
+) -> dict[str, object]:
+    """Run slurm_install.sh in sanity mode with stubbed system commands."""
+    workspace = tmp_path / "job-workspace"
+    workspace.mkdir()
+    install = workspace / f"{JOB_PREFIX}slurm_install.sh"
+    shutil.copy(SLURM_INSTALL, install)
+    shutil.copy(BASH_UTILS, workspace / f"{JOB_PREFIX}bash_utils.sh")
+    stub_script = tmp_path / "fetch_stub.py"
+    stub_script.write_text(_FETCH_STUB, encoding="utf-8")
+    curl_guard = (
+        'command -v curl >/dev/null 2>&1 || { echo "curl missing" >&2; exit 1; }\n'
+        if hide_curl
+        else ""
+    )
+    _write_executable(
+        workspace / f"{JOB_PREFIX}fetch_build_artifact.sh",
+        f'#!/bin/bash\n{curl_guard}printf "fetch %s\\n" "$1" >> "$TEST_CMD_LOG"\n'
+        f'exec {shlex.quote(sys.executable)} -I -S {shlex.quote(str(stub_script))} "$@"\n',
+    )
+
+    bin_dir = tmp_path / "stub_bin"
+    bin_dir.mkdir()
+    cmd_log = tmp_path / "cmds.log"
+    check_pip_log = tmp_path / "check_pip.json"
+    site_packages = tmp_path / "site-packages"
+    site_packages.mkdir()
+    (site_packages / "nvidia_cutlass_dsl").mkdir()
+    resource_dir = tmp_path / "resource"
+    resource_dir.mkdir()
+    etc_dir = tmp_path / "etc"
+    (etc_dir / "apt" / "sources.list.d").mkdir(parents=True)
+    (etc_dir / "pip").mkdir(parents=True)
+    pip_constraint = etc_dir / "pip" / "constraint.txt"
+    pip_constraint.write_text("torch==0.0.0\n", encoding="utf-8")
+    os_release = etc_dir / "os-release"
+    os_release.write_text("ID=ubuntu\nVERSION_CODENAME=noble\n", encoding="utf-8")
+    ca_certs = etc_dir / "ca-certificates.crt"
+    ca_certs.write_text("dummy\n", encoding="utf-8")
+    sources_list = etc_dir / "apt" / "sources.list"
+
+    netrc = _write_netrc(workspace / "artifactory-netrc")
+    _write_executable(
+        bin_dir / "tar",
+        "#!/bin/bash\n"
+        'if [ -e "$TEST_NETRC" ]; then touch "$TEST_NETRC_SEEN"; fi\n'
+        'printf "tar %s\\n" "$*" >> "$TEST_CMD_LOG"\n'
+        'mkdir -p "$TEST_RESOURCE_DIR/TensorRT-LLM/src/tests/unittest"\n',
+    )
+    for tool in ("apt-get", "pip3", "wget", "dpkg", "git", "rsync"):
+        check_netrc = (
+            ""
+            if (hide_curl and tool == "apt-get")
+            else 'if [ -e "$TEST_NETRC" ]; then touch "$TEST_NETRC_SEEN"; fi\n'
+        )
+        bootstrap_curl = (
+            'if [[ "$*" == *"install"* && "$*" == *"curl"* ]]; then '
+            f'printf "#!/bin/bash\\nexit 0\\n" > {shlex.quote(str(bin_dir / "curl"))} && '
+            f"chmod +x {shlex.quote(str(bin_dir / 'curl'))}; fi\n"
+            if (hide_curl and tool == "apt-get")
+            else ""
+        )
+        _write_executable(
+            bin_dir / tool,
+            f'#!/bin/bash\n{check_netrc}{bootstrap_curl}printf "{tool} %s\\n" "$*" >> "$TEST_CMD_LOG"\n',
+        )
+    if hide_curl:
+        for cmd in (
+            "awk",
+            "basename",
+            "bash",
+            "cat",
+            "chmod",
+            "cut",
+            "date",
+            "dirname",
+            "grep",
+            "hostname",
+            "mkdir",
+            "mv",
+            "rm",
+            "sed",
+            "touch",
+            "tr",
+            "uname",
+        ):
+            src = shutil.which(cmd)
+            if src and not (bin_dir / cmd).exists():
+                (bin_dir / cmd).symlink_to(src)
+    _write_executable(
+        bin_dir / "nvidia-smi", '#!/bin/bash\nprintf "nvidia-smi %s\\n" "$*" >> "$TEST_CMD_LOG"\n'
+    )
+    _write_executable(bin_dir / "sleep", "#!/bin/bash\nexit 0\n")
+    _write_executable(bin_dir / "timeout", '#!/bin/bash\nshift\nexec "$@"\n')
+    _write_executable(
+        bin_dir / "python3",
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'if len(sys.argv) >= 3 and sys.argv[1] == "-c" and "getsitepackages" in sys.argv[2]:\n'
+        '    print(os.environ["TEST_SITE_PACKAGES"])\n'
+        "    sys.exit(0)\n"
+        'if len(sys.argv) >= 2 and sys.argv[1] == "check_pip_install.py":\n'
+        '    with open(os.environ["TEST_CHECK_PIP_LOG"], "w", encoding="utf-8") as fp:\n'
+        "        json.dump({\n"
+        '            "argv": sys.argv[1:],\n'
+        '            "cwd": os.getcwd(),\n'
+        '            "netrc_present": os.path.exists(os.environ["TEST_NETRC"]),\n'
+        '            "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),\n'
+        '            "OMPI_ALLOW_RUN_AS_ROOT": os.environ.get("OMPI_ALLOW_RUN_AS_ROOT"),\n'
+        '            "PRTE_ALLOW_RUN_AS_ROOT": os.environ.get("PRTE_ALLOW_RUN_AS_ROOT"),\n'
+        '            "PMIX_HOSTNAME": os.environ.get("PMIX_HOSTNAME"),\n'
+        '            "LLM_MODELS_ROOT": os.environ.get("LLM_MODELS_ROOT"),\n'
+        '            "SLURM_JOB_ID": os.environ.get("SLURM_JOB_ID"),\n'
+        '            "PMIX_RANK": os.environ.get("PMIX_RANK"),\n'
+        '            "UCX_TLS": os.environ.get("UCX_TLS"),\n'
+        "        }, fp)\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n",
+    )
+
+    wheel_artifact = (
+        "sw-tensorrt-generic/llm-artifacts/LLM/main/L0_MergeRequest_PR/1234/"
+        "tensorrt_llm-1.0.0-cp312-cp312-manylinux_2_39_aarch64.whl"
+    )
+    fetch_log = tmp_path / "fetch_calls.jsonl"
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name
+        not in (
+            *HELPER_ENVIRONMENT,
+            "llmTarfile",
+            "GITHUB_CLONE_TOKEN",
+            "BASH_ENV",
+            "CUDA_VISIBLE_DEVICES",
+        )
+        and not name.startswith("SLURM_")
+    }
+    env.update(
+        {
+            "PATH": str(bin_dir)
+            if hide_curl
+            else os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "HOME": str(tmp_path),
+            "tarName": "TensorRT-LLM-GH200.tar.gz",
+            "llmTarArtifactPath": ARTIFACT_PATH,
+            "resourcePathNode": str(resource_dir),
+            "stageName": "GB200-PackageSanityCheck-PY312-UB2404",
+            "pytestCommand": "pytest",
+            "SANITY_MODE": sanity_mode,
+            "SANITY_WHEEL_ARTIFACT_PATH": wheel_artifact if sanity_mode == "package" else "",
+            "SANITY_IS_DLFW": "true" if is_dlfw else "false",
+            "SANITY_CUDA_REPO": "" if is_dlfw else "ubuntu2404",
+            "SANITY_CUDA_PLATFORM": "sbsa",
+            "SANITY_CUDA_TOOLKIT_PKG": "cuda-toolkit-13-5",
+            "SANITY_EXTRA_TORCH_ARGS": "torch==2.15.0+cu132 torchvision==0.29.2+cu132"
+            if extra_torch
+            else "",
+            "SANITY_OS_RELEASE_PATH": str(os_release),
+            "SANITY_CA_CERTS_PATH": str(ca_certs),
+            "SANITY_APT_SOURCES_LIST": str(sources_list),
+            "SANITY_APT_SOURCES_D": str(etc_dir / "apt" / "sources.list.d"),
+            "SANITY_PIP_CONSTRAINT_PATH": str(pip_constraint),
+            "TEST_RESOURCE_DIR": str(resource_dir),
+            "TEST_CMD_LOG": str(cmd_log),
+            "TEST_CHECK_PIP_LOG": str(check_pip_log),
+            "TEST_SITE_PACKAGES": str(site_packages),
+            "TEST_NETRC": str(netrc),
+            "TEST_NETRC_SEEN": str(tmp_path / "netrc_seen"),
+            "SLURM_LOCALID": "0",
+            "SLURM_JOB_ID": "5432",
+            "SLURM_STEP_ID": "0",
+            "SLURM_STEP_NUM_NODES": "1",
+            "SLURM_NODEID": "0",
+            "PMIX_RANK": "0",
+            "UCX_TLS": "tcp",
+            "ARTIFACTORY_NETRC": str(netrc),
+            "ARTIFACTORY_CREDENTIAL_ID": CREDENTIAL_ID,
+            "FETCH_STUB_LOG": str(fetch_log),
+            "FETCH_STUB_ENV": json.dumps(HELPER_ENVIRONMENT),
+            "FETCH_STUB_STATUSES": json.dumps([0]),
+            "FETCH_STUB_PAYLOAD": PAYLOAD,
+        }
+    )
+    proc = subprocess.run(
+        ["bash", str(install)], env=env, capture_output=True, text=True, timeout=60
+    )
+    output = proc.stdout + proc.stderr
+    assert any(line.startswith("+") for line in proc.stderr.splitlines())
+    assert NETRC_PASSWORD not in output
+    assert list(resource_dir.rglob("*.tmp.*")) == []
+    return {
+        "returncode": proc.returncode,
+        "output": output,
+        "fetch_calls": [json.loads(line) for line in fetch_log.read_text().splitlines()]
+        if fetch_log.exists()
+        else [],
+        "cmds": cmd_log.read_text().splitlines() if cmd_log.exists() else [],
+        "check_pip": json.loads(check_pip_log.read_text()) if check_pip_log.exists() else None,
+        "netrc_exists": netrc.exists(),
+        "netrc_seen_after_download": (tmp_path / "netrc_seen").exists(),
+        "sources_list": sources_list.read_text() if sources_list.exists() else "",
+        "pip_constraint": pip_constraint.read_text() if pip_constraint.exists() else "",
+        "cutlass_dir_exists": (site_packages / "nvidia_cutlass_dsl").exists(),
+        "wheel_artifact": wheel_artifact,
+        "expected_wheel_path": str(resource_dir / "sanity-wheel" / Path(wheel_artifact).name),
+    }
+
+
+@pytest.mark.parametrize(
+    ("is_dlfw", "extra_torch"),
+    ((False, True), (True, False)),
+    ids=("ub2404", "dlfw"),
+)
+def test_slurm_install_sanity_package_mode(
+    tmp_path: Path, is_dlfw: bool, extra_torch: bool
+) -> None:
+    res = _run_slurm_sanity_install(
+        tmp_path,
+        sanity_mode="package",
+        is_dlfw=is_dlfw,
+        extra_torch=extra_torch,
+    )
+    assert res["returncode"] == 0, res["output"]
+    assert [call["args"][0] for call in res["fetch_calls"]] == [
+        ARTIFACT_PATH,
+        res["wheel_artifact"],
+    ]
+    assert [call["netrc_present"] for call in res["fetch_calls"]] == [True, True]
+    assert not res["netrc_exists"]
+    assert not res["netrc_seen_after_download"]
+    assert "artifactory.nvidia.com/artifactory/ubuntu" in res["sources_list"]
+    cmds = "\n".join(res["cmds"])
+    assert "apt-get install -y python3-pip python3-dev git rsync curl wget" in cmds
+    assert "pip3 install --retries 10 -r requirements-dev.txt" in cmds
+    assert "pip3 install --retries 10 -r requirements-grpc-smg.txt" in cmds
+    assert "TensorRT-LLM/tensorrt_llm-*.whl" not in cmds
+    if is_dlfw:
+        assert "apt-get remove -y python3-pygments" in cmds
+        assert res["pip_constraint"] == ""
+        assert not res["cutlass_dir_exists"]
+        assert "cuda-toolkit-13-5" not in cmds
+    else:
+        assert res["pip_constraint"] == "torch==0.0.0\n"
+        assert "apt-get install -y cuda-toolkit-13-5" in cmds
+        assert "pip3 install --retries 10 torch==2.15.0+cu132" in cmds
+    check_pip = res["check_pip"]
+    assert check_pip is not None
+    assert not check_pip["netrc_present"]
+    assert check_pip["CUDA_VISIBLE_DEVICES"] is None
+    assert check_pip["OMPI_ALLOW_RUN_AS_ROOT"] == "1"
+    assert check_pip["PRTE_ALLOW_RUN_AS_ROOT"] == "1"
+    assert check_pip["PMIX_HOSTNAME"] == "mpi-node0"
+    assert check_pip["LLM_MODELS_ROOT"] == "/scratch.trt_llm_data/llm-models"
+    assert check_pip["SLURM_JOB_ID"] is None
+    assert check_pip["PMIX_RANK"] is None
+    assert check_pip["UCX_TLS"] is None
+    assert check_pip["argv"] == [
+        "check_pip_install.py",
+        "--wheel_path",
+        res["expected_wheel_path"],
+    ]
+
+
+def test_slurm_install_sanity_image_mode_skips_wheel_install(tmp_path: Path) -> None:
+    res = _run_slurm_sanity_install(tmp_path, sanity_mode="image")
+    assert res["returncode"] == 0, res["output"]
+    assert len(res["fetch_calls"]) == 1
+    assert [call["netrc_present"] for call in res["fetch_calls"]] == [True]
+    assert not res["netrc_exists"]
+    assert not res["netrc_seen_after_download"]
+    assert res["check_pip"] is None
+    cmds = "\n".join(res["cmds"])
+    assert "apt-get install -y git rsync curl" in cmds
+    assert "pip3 install --retries 10 -r requirements-dev.txt" in cmds
+    assert "pip3 install --retries 10 -r requirements-grpc-smg.txt" in cmds
+    assert "TensorRT-LLM/tensorrt_llm-*.whl" not in cmds
+
+
+def test_slurm_install_sanity_bootstraps_curl_when_missing(tmp_path: Path) -> None:
+    """Minimal base images (e.g. stock ubuntu:24.04) omit curl; install it before fetching."""
+    res = _run_slurm_sanity_install(tmp_path, sanity_mode="image", hide_curl=True)
+    assert res["returncode"] == 0, res["output"]
+    assert len(res["fetch_calls"]) == 1
+    assert not res["netrc_exists"]
+    curl_idx = res["cmds"].index("apt-get install -y curl ca-certificates")
+    fetch_idx = next(i for i, cmd in enumerate(res["cmds"]) if cmd.startswith("fetch "))
+    assert curl_idx < fetch_idx
+    assert res["cmds"].count("apt-get update") == 1
+
+
+def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(tmp_path: Path) -> None:
+    site_dir = tmp_path / "site"
+    ucx_dir = site_dir / "tensorrt_llm" / "libs" / "ucx"
+    ucx_dir.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    env["PATH"] = os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath)))
+    env["UCX_TLS"] = "tcp"
+    env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            "&& slurm_setup_runtime_env >/dev/null "
+            '&& printf "LD_LIBRARY_PATH=%s\\nUCX_TLS=%s\\n" "$LD_LIBRARY_PATH" "${UCX_TLS:-}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    values = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+    parts = values["LD_LIBRARY_PATH"].split(":")
+    assert parts.count(str(ucx_dir)) == 1
+    assert parts.count(str(site_dir / "tensorrt_llm" / "libs")) == 1
+    assert values["UCX_TLS"] == ""
+
+
+def test_l0_gh200_stages_migrated_to_aihub_gb200() -> None:
+    lines = _l0_test_code_lines()
+    code = "\n".join(lines)
+    assert '"GH200-PyTorch-Post-Merge-1"' not in code
+    assert '"NGC-Release-Image-arm64-Sanity-Test-GH200"' not in code
+    assert '"GB200-4_GPUs"' in code
+    assert '"NGC-Release-Image-arm64-Sanity-Test-GB200-4_GPUs"' in code
+    sbatch_body = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
+    assert "toEnrootImageUri(targetDockerImage)" in sbatch_body
+    assert "'PIP_INDEX_URL'" in sbatch_body
+    assert "def extraExportMap = sbatchOverrides?.extraEnv ?: [:]" in sbatch_body
+    assert (
+        "boolean allowFatSqsh = (sbatchOverrides?.useFatSqsh != false) && !useCustomImage"
+        in sbatch_body
+    )
+    assert (
+        "boolean withholdNetrcOnFailover = (sbatchOverrides?.withholdNetrcOnFailover == true)"
+        in sbatch_body
+    )
+    assert "sbatchOverrides?.enrootExtraMounts" in sbatch_body
+    assert (
+        "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+        in sbatch_body
+    )
+    assert (
+        "STOPPED|COMPLETED|FAILED|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE"
+        in sbatch_body
+    )
+    assert "unknownStateGuard" in sbatch_body
+    assert "missingNetrcGuard" in sbatch_body
+    netrc_helper = _groovy_function_body(lines, "shouldCopySanityNetrc")
+    assert "Utils.bashWrappedRemoteCmd(netrcCheckCommand)" in netrc_helper
+    sanity_helper = _groovy_function_body(lines, "runSanityTestOnSlurm")
+    assert '"system_gpu_count=${slurmGpuCount}"' in sanity_helper
+    assert (
+        "runKubernetesPodWithInfraRetry([singleAttempt: true, slurmDispatcher: true]"
+        in sanity_helper
+    )
+    assert "useFatSqsh: false," in sanity_helper
+    assert "withholdNetrcOnFailover: true," in sanity_helper
+    assert "publishedWheelName(" in sanity_helper
+    assert "checkPublishedWheelBolt(" in sanity_helper
+    pkg_sanity_body = _groovy_function_body(lines, "runPackageSanityTest")
+    assert 'enrootExtraMounts: isDlfwImage ? [] : ["umount:/etc/localtime"]' in pkg_sanity_body
+    assert "wheelSpec:" in pkg_sanity_body
+    launch_body = _groovy_function_body(lines, "launchTestJobs")
+    block = re.search(r"aarch64SanityCheckConfigs = \[(.*?)\n    \]", launch_body, re.S)
+    assert block
+    entries = re.findall(r'"(PY312-[^"]+)": \[(.*?)\n        \]', block[1], re.S)
+    assert {name for name, _ in entries} == {"PY312-UB2404", "PY312-DLFW"}
+    for _, entry in entries:
+        assert re.search(r'"auto:gb200-x4",\s*$', entry)
+    assert launch_body.index("parallelJobs += sanityCheckJobs") < launch_body.index(
+        "multiGpuJobs = parallelJobs.findAll"
+    )
+    assert (
+        "stageInfraScope[key] = (stageOpts.slurmDispatcher || key in slurmSanityStages)"
+        " ? InfraFailure.SLURM : InfraFailure.K8S" in launch_body
+    )
+    assert re.search(
+        r"def slurmSanityStages = sanityCheckConfigs\.findAll \{ _, values ->\s*"
+        r"values\.size\(\) > 6 && values\[6\]\s*"
+        r"\}\.collectEntries \{ key, values -> \[toStageName\(values\[0\], key\), null\] \}\.keySet\(\)",
+        launch_body,
+    )
+    image_sanity_body = _groovy_function_body(lines, "launchTestJobsForImagesSanityCheck")
+    assert 'slurmPlatform: "auto:gb200-x4"' in image_sanity_body
+    assert re.search(
+        r"stageInfraScope = testConfigs\.collectEntries \{ _, values ->\s*"
+        r"\[values\.name, \(values\.wheelInstalled && values\.slurmPlatform\) \? "
+        r"InfraFailure\.SLURM : InfraFailure\.K8S\]\s*"
+        r"\}",
+        image_sanity_body,
+    )
+
+
+@pytest.mark.parametrize(
+    ("sacct_state", "scontrol_state", "expected"),
+    [
+        (None, None, "copy"),
+        ("CANCELLED by 123", "", "copy"),
+        ("RUNNING", "", "skip"),
+        ("COMPLETED", "", "skip"),
+        ("FAILED", "", "skip"),
+        ("TIMEOUT", "", "skip"),
+        ("OUT_OF_MEMORY", "", "skip"),
+        ("NODE_FAIL", "", "skip"),
+        ("PREEMPTED", "", "skip"),
+        ("BOOT_FAIL", "", "skip"),
+        ("DEADLINE", "", "skip"),
+        ("", "", "skip"),
+        ("", "CANCELLED", "copy"),
+        ("", "FAILED", "skip"),
+    ],
+)
+def test_sanity_netrc_check(
+    tmp_path: Path, sacct_state: str | None, scontrol_state: str | None, expected: str
+) -> None:
+    helper = _groovy_function_body(_l0_test_code_lines(), "shouldCopySanityNetrc")
+    script_match = re.search(r'netrcCheckScript = """(.*?)"""\.stripIndent\(\)', helper, re.S)
+    assert script_match
+    script = script_match[1].replace("${jobWorkspace}", str(tmp_path)).replace("\\$", "$")
+    script = script.replace("\\\\n", "\\n")
+    encoded = base64.b64encode(script.encode()).decode()
+    command_match = re.search(r'def netrcCheckCommand = "(.*?)"', helper)
+    assert command_match
+    command = command_match[1].replace(
+        "${netrcCheckScript.bytes.encodeBase64().toString()}", encoded
+    )
+    # tcsh rejects literal newlines and history-expansion bangs in single-quoted remote commands.
+    assert not (set("\n\r!") & set(command))
+    if sacct_state is not None:
+        (tmp_path / "slurm_job_id.txt").write_text("123\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "sacct", f"#!/bin/bash\nprintf '%s\\n' '{sacct_state or ''}'\n")
+    scontrol_out = f"JobId=123 JobState={scontrol_state}" if scontrol_state else ""
+    _write_executable(bin_dir / "scontrol", f"#!/bin/bash\nprintf '%s\\n' '{scontrol_out}'\n")
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}")
+    proc = subprocess.run(
+        ["bash", "-c", command],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == expected
+
+
+@pytest.mark.parametrize(
+    ("state", "has_netrc", "expected_rc", "expected_action"),
+    [
+        ("RUNNING", False, 0, "reuse"),
+        ("COMPLETED", False, 0, "reuse"),
+        ("FAILED", False, 0, "reuse"),
+        ("TIMEOUT", False, 0, "reuse"),
+        ("OUT_OF_MEMORY", False, 0, "reuse"),
+        ("CANCELLED by 123", True, 0, "resubmit"),
+        ("CANCELLED", False, 1, "refuse_netrc"),
+        ("", False, 1, "refuse_unknown"),
+    ],
+)
+def test_sanity_submit_previous_job_routing(
+    tmp_path: Path, state: str, has_netrc: bool, expected_rc: int, expected_action: str
+) -> None:
+    sbatch_body = _groovy_function_body(_l0_test_code_lines(), "runLLMTestlistWithSbatch")
+    reuse_match = re.search(
+        r'def reusePreviousStates = withholdNetrcOnFailover\s*\?\s*"([^"]+)"', sbatch_body
+    )
+    unknown_match = re.search(
+        r'def unknownStateGuard = withholdNetrcOnFailover \? """(.*?)""" : ""', sbatch_body, re.S
+    )
+    missing_match = re.search(
+        r'def missingNetrcGuard = withholdNetrcOnFailover \? """(.*?)""" : ""', sbatch_body, re.S
+    )
+    block_match = re.search(
+        r'if \[ -f "\$\{jobWorkspace\}/slurm_job_id\.txt" \]; then(.*?esac\n\s*fi)',
+        sbatch_body,
+        re.S,
+    )
+    assert reuse_match and unknown_match and missing_match and block_match
+    netrc = tmp_path / "artifactory-netrc"
+    if has_netrc:
+        netrc.write_text("dummy\n")
+    (tmp_path / "slurm_job_id.txt").write_text("456\n")
+    snippet = (
+        f'if [ -f "{tmp_path}/slurm_job_id.txt" ]; then'
+        + block_match[1]
+        .replace("${jobWorkspace}", str(tmp_path))
+        .replace("${reusePreviousStates}", reuse_match[1])
+        .replace("${unknownStateGuard}", unknown_match[1])
+        .replace("${missingNetrcGuard}", missing_match[1])
+        .replace("${artifactoryNetrcPathNode}", str(netrc))
+        .replace("\\$", "$")
+        .replace("\\\\n", "\\n")
+        + "\necho PROCEED_RESUBMIT\n"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    scancel_log = tmp_path / "scancel.log"
+    _write_executable(bin_dir / "sacct", f"#!/bin/bash\nprintf '%s\\n' '{state}'\n")
+    _write_executable(bin_dir / "scontrol", "#!/bin/bash\nexit 0\n")
+    _write_executable(bin_dir / "scancel", f'#!/bin/bash\necho "$*" >> "{scancel_log}"\n')
+    _write_executable(bin_dir / "sleep", "#!/bin/bash\nexit 0\n")
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}")
+    env.pop("BASH_ENV", None)
+    proc = subprocess.run(
+        ["bash", "--norc", "-euo", "pipefail", "-c", snippet],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == expected_rc, output
+    if expected_action == "reuse":
+        assert "Reusing Slurm job 456" in output
+        assert "PROCEED_RESUBMIT" not in output
+        assert not scancel_log.exists()
+    elif expected_action == "resubmit":
+        assert "PROCEED_RESUBMIT" in output
+        assert scancel_log.read_text().strip() == "456"
+    elif expected_action == "refuse_netrc":
+        assert "Refusing to resubmit sanity Slurm job 456" in output
+        assert "PROCEED_RESUBMIT" not in output
+        assert not scancel_log.exists()
+    else:
+        assert "Unable to determine state of previous sanity Slurm job 456" in output
+        assert "PROCEED_RESUBMIT" not in output
+        assert not scancel_log.exists()

@@ -1423,11 +1423,12 @@ EXIT_CODE_READERS = [
             for function in ("list_results", "read_archive", "read_finals", "read_checkpoints")
         ),
     ),
-    # The Slurm job's download of the packaged build.
+    # The Slurm job's archive and wheel downloads, excluding dependency setup.
     ExitCodeReader(
         "jenkins/scripts/slurm_install.sh",
         _SHELL_DEFINITION,
-        lambda text: _between(text, "if ! retry_command", "tar -zxf"),
+        lambda text: _braced_block(text, "download_cpp_tests() {")
+        + _braced_block(text, "_download_artifact_atomic() {"),
     ),
     # The fat-image builder's download of the packaged build.
     ExitCodeReader(
