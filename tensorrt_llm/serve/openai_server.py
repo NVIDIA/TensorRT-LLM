@@ -234,17 +234,19 @@ def _prompt_token_count(promise: Any) -> int:
     return len(promise.prompt_token_ids)
 
 
-def _relays_prompt_token_ids_b64(request: Any) -> bool:
-    """Whether this response returns its prompt as base64 int32 bytes.
+def _relays_prompt_token_ids_b64(
+        request: ChatCompletionRequest | ResponsesRequest) -> bool:
+    """Whether this request's response returns its prompt as base64 int32 bytes.
 
     The disaggregated orchestrator asks a context server for that encoding
     (``return_prompt_token_ids_b64``). Only a context-only response carries the
-    prompt, and a streamed response never does, so a request keeps its int32
-    bytes only when the relay will send them.
+    prompt, and only a non-streamed one carries it as base64. Each route decides
+    this once, for the request's keep flag and for the relay.
     """
     params = request.disaggregated_params
-    return bool(params is not None and params.request_type == "context_only"
-                and params.return_prompt_token_ids_b64 and not request.stream)
+    return bool(
+        is_context_only_disagg_params(params)
+        and params.return_prompt_token_ids_b64 and not request.stream)
 
 
 def _encode_prompt_token_ids_b64(promise: RequestOutput,
@@ -3243,6 +3245,7 @@ class OpenAIServer:
                         or get_request_conversation_id(request), preprocess)
                 generate_inputs = await self._run_input_processor(preprocess)
 
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=generate_inputs,
                 sampling_params=sampling_params,
@@ -3257,7 +3260,7 @@ class OpenAIServer:
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
-                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3288,9 +3291,7 @@ class OpenAIServer:
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
                 # runs here on the context worker (1-of-N), not the orchestrator.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
+                if relays_b64 and response.prompt_token_ids is not None:
                     response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
                         promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
@@ -4498,6 +4499,7 @@ class OpenAIServer:
                 request.disaggregated_params)
             conversation_params = to_llm_conversation_params(
                 request.conversation_params)
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=input_tokens,
                 sampling_params=sampling_params,
@@ -4507,7 +4509,7 @@ class OpenAIServer:
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
-                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4536,9 +4538,7 @@ class OpenAIServer:
                 response = await create_response(promise, postproc_params)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
+                if relays_b64 and response.prompt_token_ids is not None:
                     response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
                         promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
