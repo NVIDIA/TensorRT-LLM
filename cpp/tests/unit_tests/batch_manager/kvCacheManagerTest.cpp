@@ -4201,7 +4201,7 @@ TEST_F(KVCacheManagerTest, KVCacheManagerMaxAttentionWindowWithReuseTest)
 
     ///////////////////////////////////////////////////////////////////////////
     // add a medium request and then remove it
-    // reuse first 3 blocks {0, 1, 2(p)} in first request, copying block 2 to block 16
+    // reuse first 3 blocks {0, 1, 2(p)} in first request, copying block 2 to recycled block 6
     requestId = 2;
     inputLength = 10;
     inputTokens->resize(inputLength);
@@ -4210,7 +4210,7 @@ TEST_F(KVCacheManagerTest, KVCacheManagerMaxAttentionWindowWithReuseTest)
     kvCacheManager.addSequenceBatch({{{requestId, inputLength, beamWidth}}}, {std::ref(*llmRequest)});
     GenerationRequest const& seq2 = kvCacheManager.getSequence(requestId);
     EXPECT_EQ(llmRequest->getContextCurrentPosition(), 9);
-    EXPECT_THAT(seq2.getCacheBlockIds(onlyWindowSize).at(beamIdx), ::testing::ElementsAreArray({0, 1, 16}));
+    EXPECT_THAT(seq2.getCacheBlockIds(onlyWindowSize).at(beamIdx), ::testing::ElementsAreArray({0, 1, 6}));
     tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest);
     EXPECT_NO_THROW(static_cast<void>(kvCacheManager.removeSequence(requestId, llmRequest)));
 
@@ -11096,4 +11096,295 @@ TEST_F(KVCacheManagerTest, VswaDisaggDtypeMismatchTriggersGuard)
     // The guard in CacheTransBufferManager's constructor must reject this.
     EXPECT_THROW({ CacheTransBufferManager const ctbm(kvCacheManager.get(), /*maxNumTokens=*/std::nullopt); },
         tensorrt_llm::common::TllmException);
+}
+
+namespace
+{
+std::unique_ptr<KVCacheManager> makeDetachedOffloadTestManager(SizeType32 blocksInPrimaryPool,
+    SizeType32 blocksInSecondaryPool, SizeType32 maxAttentionWindow, bool enableBlockReuse,
+    std::shared_ptr<tr::CudaStream> const& stream)
+{
+    auto constexpr kNumLayers = 2;
+    auto constexpr kNumHeads = 2;
+    auto constexpr kSizePerHead = 16;
+    auto constexpr kTokensPerBlock = 4;
+    auto constexpr kMaxNumSequences = 8;
+    auto constexpr kBeamWidth = 1;
+    auto const blocksPerWindow = BlocksPerWindow{{maxAttentionWindow, {blocksInPrimaryPool, blocksInSecondaryPool}}};
+    auto mgr = std::make_unique<KVCacheManager>(kNumLayers, kNumHeads, kSizePerHead, kTokensPerBlock, blocksPerWindow,
+        kMaxNumSequences, kBeamWidth, std::vector<BlockManager::SizeType32>{maxAttentionWindow},
+        tensorrt_llm::DataType::kHALF, /*sinkTokenLength=*/0, stream, maxAttentionWindow, maxAttentionWindow,
+        enableBlockReuse);
+    mgr->allocatePools(/*useUvm=*/false);
+    return mgr;
+}
+
+std::shared_ptr<LlmRequest> makeDetachedOffloadTestRequest(LlmRequest::RequestIdType requestId, VecTokens const& tokens)
+{
+    SizeType32 constexpr kMaxNewTokens = 0;
+    auto constexpr kBeamWidth = 1;
+    tle::SamplingConfig const samplingConfig{kBeamWidth};
+    bool constexpr kIsStreaming = false;
+    return std::make_shared<LlmRequest>(
+        requestId, kMaxNewTokens, std::make_shared<VecTokens>(tokens), samplingConfig, kIsStreaming);
+}
+
+void addSingleSeq(KVCacheManager& kvCacheManager, std::shared_ptr<LlmRequest> const& llmRequest)
+{
+    auto constexpr kBeamWidth = 1;
+    kvCacheManager.addSequenceBatch(
+        {{{llmRequest->mRequestId, llmRequest->mPromptLen, kBeamWidth}}}, {std::ref(*llmRequest)});
+}
+} // namespace
+
+TEST_F(KVCacheManagerTest, DetachedBlocksNotOffloadedOnEviction)
+{
+    auto constexpr kBlocksInPrimaryPool = 4;
+    auto constexpr kBlocksInSecondaryPool = 2;
+    auto constexpr kMaxAttentionWindow = 16;
+    auto const stream = std::make_shared<tr::CudaStream>();
+    auto const kvCacheManager = makeDetachedOffloadTestManager(
+        kBlocksInPrimaryPool, kBlocksInSecondaryPool, kMaxAttentionWindow, /*enableBlockReuse=*/true, stream);
+    auto const& blockManager = kvCacheManager->getBlockManager();
+
+    // Phase 1: Reclaim detached blocks that still carry non-empty uniqueTokens.
+    auto const llmRequest0 = makeDetachedOffloadTestRequest(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+    addSingleSeq(*kvCacheManager, llmRequest0);
+    auto const req0BlockIds = kvCacheManager->getSequence(0).getCacheBlockIds(kMaxAttentionWindow).at(0);
+    ASSERT_EQ(req0BlockIds.size(), 4U);
+    (void) kvCacheManager->removeSequence(0, std::nullopt);
+    for (auto const blockId : req0BlockIds)
+    {
+        auto const block = blockManager.getBlockById(blockId, kMaxAttentionWindow);
+        EXPECT_TRUE(block->isDetached());
+        EXPECT_FALSE(block->getUniqueTokens().empty());
+    }
+
+    (void) kvCacheManager->getIterationStats();
+    auto const llmRequest1 = makeDetachedOffloadTestRequest(
+        1, {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115});
+    addSingleSeq(*kvCacheManager, llmRequest1);
+
+    auto const reclaimStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(reclaimStats.iterOffloadBlocks, 0);
+    EXPECT_EQ(reclaimStats.iterOffloadBytes, 0U);
+    for (auto const blockId : req0BlockIds)
+    {
+        EXPECT_TRUE(blockManager.getBlockById(blockId, kMaxAttentionWindow)->isPrimary());
+    }
+    for (SizeType32 secId = kBlocksInPrimaryPool; secId < kBlocksInPrimaryPool + kBlocksInSecondaryPool; ++secId)
+    {
+        EXPECT_FALSE(blockManager.getBlockById(secId, kMaxAttentionWindow)->isPrimary());
+    }
+    (void) kvCacheManager->removeSequence(1, std::nullopt);
+
+    // Phase 2: Reclaiming detached dummy blocks must not displace live cached blocks in secondary memory.
+    VecTokens const cachedTokens{200, 201, 202, 203, 204, 205, 206, 207};
+    auto const llmRequest2 = makeDetachedOffloadTestRequest(2, cachedTokens);
+    addSingleSeq(*kvCacheManager, llmRequest2);
+    auto const cachedBlockIds = kvCacheManager->getSequence(2).getCacheBlockIds(kMaxAttentionWindow).at(0);
+    ASSERT_EQ(cachedBlockIds.size(), 2U);
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest2);
+    (void) kvCacheManager->removeSequence(2, llmRequest2);
+
+    (void) kvCacheManager->getIterationStats();
+    auto const llmRequest3 = makeDetachedOffloadTestRequest(
+        3, {300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315});
+    llmRequest3->setIsDummyRequest(true);
+    addSingleSeq(*kvCacheManager, llmRequest3);
+    auto const cachedOffloadStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(cachedOffloadStats.iterOffloadBlocks, 2);
+    EXPECT_GT(cachedOffloadStats.iterOffloadBytes, 0U);
+    for (auto const blockId : cachedBlockIds)
+    {
+        auto const block = blockManager.getBlockById(blockId, kMaxAttentionWindow);
+        EXPECT_FALSE(block->isPrimary());
+        EXPECT_FALSE(block->isDetached());
+    }
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest3);
+    kvCacheManager->storeContextBlocks(*llmRequest3);
+    (void) kvCacheManager->removeSequence(3, llmRequest3);
+
+    auto const llmRequest4 = makeDetachedOffloadTestRequest(
+        4, {400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415});
+    addSingleSeq(*kvCacheManager, llmRequest4);
+    auto const noDisplaceStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(noDisplaceStats.iterOffloadBlocks, 0);
+    EXPECT_EQ(noDisplaceStats.iterOffloadBytes, 0U);
+    for (auto const blockId : cachedBlockIds)
+    {
+        auto const block = blockManager.getBlockById(blockId, kMaxAttentionWindow);
+        EXPECT_FALSE(block->isPrimary());
+        EXPECT_FALSE(block->isDetached());
+    }
+    (void) kvCacheManager->removeSequence(4, std::nullopt);
+
+    auto const llmRequest5 = makeDetachedOffloadTestRequest(5, cachedTokens);
+    addSingleSeq(*kvCacheManager, llmRequest5);
+    auto const onboardStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(llmRequest5->getContextCurrentPosition(), 7);
+    EXPECT_EQ(onboardStats.iterOnboardBlocks, 2);
+    EXPECT_EQ(onboardStats.iterOffloadBlocks, 0);
+    (void) kvCacheManager->removeSequence(5, std::nullopt);
+    EXPECT_TRUE(blockManager.verifyQueueIntegrity(kMaxAttentionWindow));
+}
+
+TEST_F(KVCacheManagerTest, DetachedBlocksNotOffloadedWhenReuseDisabled)
+{
+    auto constexpr kBlocksInPrimaryPool = 4;
+    auto constexpr kBlocksInSecondaryPool = 4;
+    auto constexpr kMaxAttentionWindow = 16;
+    auto const stream = std::make_shared<tr::CudaStream>();
+    auto const kvCacheManager = makeDetachedOffloadTestManager(
+        kBlocksInPrimaryPool, kBlocksInSecondaryPool, kMaxAttentionWindow, /*enableBlockReuse=*/false, stream);
+    auto const& blockManager = kvCacheManager->getBlockManager();
+
+    auto const llmRequest0 = makeDetachedOffloadTestRequest(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+    addSingleSeq(*kvCacheManager, llmRequest0);
+    auto const req0BlockIds = kvCacheManager->getSequence(0).getCacheBlockIds(kMaxAttentionWindow).at(0);
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest0);
+    (void) kvCacheManager->removeSequence(0, llmRequest0);
+
+    for (auto const blockId : req0BlockIds)
+    {
+        auto const block = blockManager.getBlockById(blockId, kMaxAttentionWindow);
+        EXPECT_TRUE(block->isDetached());
+        EXPECT_FALSE(block->getUniqueTokens().empty());
+    }
+
+    (void) kvCacheManager->getIterationStats();
+    auto const llmRequest1 = makeDetachedOffloadTestRequest(
+        1, {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115});
+    addSingleSeq(*kvCacheManager, llmRequest1);
+
+    auto const stats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(stats.iterOffloadBlocks, 0);
+    EXPECT_EQ(stats.iterOffloadBytes, 0U);
+    for (auto const blockId : req0BlockIds)
+    {
+        EXPECT_TRUE(blockManager.getBlockById(blockId, kMaxAttentionWindow)->isPrimary());
+    }
+    (void) kvCacheManager->removeSequence(1, llmRequest1);
+    EXPECT_TRUE(blockManager.verifyQueueIntegrity(kMaxAttentionWindow));
+}
+
+TEST_F(KVCacheManagerTest, CachedBlocksStillOffloadedAndOnboarded)
+{
+    auto constexpr kBlocksInPrimaryPool = 4;
+    auto constexpr kBlocksInSecondaryPool = 4;
+    auto constexpr kMaxAttentionWindow = 16;
+    auto const stream = std::make_shared<tr::CudaStream>();
+    auto const kvCacheManager = makeDetachedOffloadTestManager(
+        kBlocksInPrimaryPool, kBlocksInSecondaryPool, kMaxAttentionWindow, /*enableBlockReuse=*/true, stream);
+    auto const& blockManager = kvCacheManager->getBlockManager();
+
+    VecTokens const cachedTokens{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    auto const llmRequest0 = makeDetachedOffloadTestRequest(0, cachedTokens);
+    addSingleSeq(*kvCacheManager, llmRequest0);
+    auto const cachedBlockIds = kvCacheManager->getSequence(0).getCacheBlockIds(kMaxAttentionWindow).at(0);
+    ASSERT_EQ(cachedBlockIds.size(), 4U);
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest0);
+    (void) kvCacheManager->removeSequence(0, llmRequest0);
+
+    (void) kvCacheManager->getIterationStats();
+    auto const llmRequest1 = makeDetachedOffloadTestRequest(
+        1, {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115});
+    addSingleSeq(*kvCacheManager, llmRequest1);
+
+    auto const offloadStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(offloadStats.iterOffloadBlocks, 4);
+    EXPECT_GT(offloadStats.iterOffloadBytes, 0U);
+    for (auto const blockId : cachedBlockIds)
+    {
+        auto const block = blockManager.getBlockById(blockId, kMaxAttentionWindow);
+        EXPECT_FALSE(block->isPrimary());
+        EXPECT_FALSE(block->isDetached());
+    }
+    (void) kvCacheManager->removeSequence(1, std::nullopt);
+
+    auto const llmRequest2 = makeDetachedOffloadTestRequest(2, cachedTokens);
+    addSingleSeq(*kvCacheManager, llmRequest2);
+
+    auto const onboardStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(llmRequest2->getContextCurrentPosition(), 15);
+    EXPECT_EQ(onboardStats.iterOnboardBlocks, 4);
+    EXPECT_GT(onboardStats.iterOnboardBytes, 0U);
+    EXPECT_EQ(onboardStats.iterOffloadBlocks, 0);
+    for (auto const blockId : cachedBlockIds)
+    {
+        EXPECT_TRUE(blockManager.getBlockById(blockId, kMaxAttentionWindow)->isPrimary());
+    }
+    (void) kvCacheManager->removeSequence(2, std::nullopt);
+    EXPECT_TRUE(blockManager.verifyQueueIntegrity(kMaxAttentionWindow));
+}
+
+TEST_F(KVCacheManagerTest, CachedDescendantOfEvictedAncestorStillOffloaded)
+{
+    auto constexpr kBlocksInPrimaryPool = 2;
+    auto constexpr kBlocksInSecondaryPool = 1;
+    auto constexpr kMaxAttentionWindow = 16;
+    auto const stream = std::make_shared<tr::CudaStream>();
+    auto const kvCacheManager = makeDetachedOffloadTestManager(
+        kBlocksInPrimaryPool, kBlocksInSecondaryPool, kMaxAttentionWindow, /*enableBlockReuse=*/true, stream);
+    auto const& blockManager = kvCacheManager->getBlockManager();
+
+    // Store a 2-block chain: parent at MIN priority (not offloadable) and child at HIGH priority (offloadable).
+    VecTokens const chainTokens{0, 1, 2, 3, 4, 5, 6, 7};
+    auto const llmRequest0 = makeDetachedOffloadTestRequest(0, chainTokens);
+    llmRequest0->setKvCacheRetentionConfig(KvCacheRetentionConfig(
+        {KvCacheRetentionConfig::TokenRangeRetentionConfig(0, 4, KvCacheRetentionConfig::kMinRetentionPriority),
+            KvCacheRetentionConfig::TokenRangeRetentionConfig(4, 8, 90)},
+        KvCacheRetentionConfig::kDefaultRetentionPriority));
+    addSingleSeq(*kvCacheManager, llmRequest0);
+    auto const seq0Ids = kvCacheManager->getSequence(0).getCacheBlockIds(kMaxAttentionWindow).at(0);
+    ASSERT_EQ(seq0Ids.size(), 2U);
+    auto const parentBlock = blockManager.getBlockById(seq0Ids[0], kMaxAttentionWindow);
+    auto const childBlock = blockManager.getBlockById(seq0Ids[1], kMaxAttentionWindow);
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest0);
+    (void) kvCacheManager->removeSequence(0, llmRequest0);
+
+    ASSERT_FALSE(parentBlock->isDetached());
+    ASSERT_FALSE(childBlock->isDetached());
+    ASSERT_EQ(childBlock->getPrevBlock(), parentBlock);
+
+    // Evict parent without offloading (priority < secondaryOffloadMinPriority).
+    (void) kvCacheManager->getIterationStats();
+    auto const llmRequest1 = makeDetachedOffloadTestRequest(1, {100, 101, 102, 103});
+    addSingleSeq(*kvCacheManager, llmRequest1);
+    auto const parentEvictStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(parentEvictStats.iterOffloadBlocks, 0);
+    EXPECT_EQ(childBlock->getPrevBlock(), nullptr);
+    EXPECT_FALSE(childBlock->isDetached());
+    EXPECT_TRUE(childBlock->isPrimary());
+
+    // Evict child: still attached in the lookup tree despite getPrevBlock() == nullptr, so it must offload.
+    auto const llmRequest2 = makeDetachedOffloadTestRequest(2, {200, 201, 202, 203});
+    addSingleSeq(*kvCacheManager, llmRequest2);
+    auto const childOffloadStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(childOffloadStats.iterOffloadBlocks, 1);
+    EXPECT_GT(childOffloadStats.iterOffloadBytes, 0U);
+    EXPECT_FALSE(childBlock->isPrimary());
+    EXPECT_FALSE(childBlock->isDetached());
+
+    (void) kvCacheManager->removeSequence(1, std::nullopt);
+    (void) kvCacheManager->removeSequence(2, std::nullopt);
+
+    // Repopulate the parent slot and verify the offloaded descendant is onboarded and reused.
+    auto const llmRequest3 = makeDetachedOffloadTestRequest(3, {0, 1, 2, 3, 99});
+    addSingleSeq(*kvCacheManager, llmRequest3);
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest3);
+    kvCacheManager->storeContextBlocks(*llmRequest3);
+    (void) kvCacheManager->removeSequence(3, llmRequest3);
+
+    (void) kvCacheManager->getIterationStats();
+    auto const llmRequest4 = makeDetachedOffloadTestRequest(4, chainTokens);
+    addSingleSeq(*kvCacheManager, llmRequest4);
+    auto const onboardStats = kvCacheManager->getIterationStats().at(kMaxAttentionWindow);
+    EXPECT_EQ(llmRequest4->getContextCurrentPosition(), 7);
+    EXPECT_EQ(onboardStats.iterOnboardBlocks, 1);
+    EXPECT_EQ(onboardStats.iterOffloadBlocks, 0);
+    EXPECT_TRUE(childBlock->isPrimary());
+
+    (void) kvCacheManager->removeSequence(4, std::nullopt);
+    EXPECT_TRUE(blockManager.verifyQueueIntegrity(kMaxAttentionWindow));
 }
