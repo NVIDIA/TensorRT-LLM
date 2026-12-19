@@ -194,6 +194,7 @@ def test_moe_with_routing_tables_is_bitwise_to_its_own_routing(num_tokens, do_fi
         return runner.run_moe_routing_tables(*args, routing_tables, list(ROUTING_TABLE_TILES))
 
     tactics = runner.get_valid_configs(TOP_K, HIDDEN, inter, NUM_EXPERTS, num_tokens)
+    assert any(tactic[0] in ROUTING_TABLE_TILES for tactic in tactics)
     for tile in sorted({tactic[0] for tactic in tactics}):
         tactic = next(t for t in tactics if t[0] == tile)
         expected, got = run(tactic, None), run(tactic, tables)

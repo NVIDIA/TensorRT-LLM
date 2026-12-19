@@ -11,18 +11,20 @@ from contextlib import ExitStack
 import cloudpickle
 import pytest
 import torch
-from _torch.moe import test_deepseek_v41_parallel_moe as parallel_moe
-from _torch.moe.quantize_utils import NVFP4QuantizeUtil
-from _torch.moe.test_deepseek_v41_parallel_moe import (
+from _torch.moe.models.deepseek_v41.test_deepseek_v41_moe_reference import (
     _CLAMP,
     _HIDDEN_SIZE,
     _INTERMEDIATE_SIZE,
     _NUM_EXPERTS,
     _ROUTED_SCALE,
     _TOP_K,
-    _local_mpi_topology,
+    _nvfp4_input,
 )
-from _torch.moe.test_deepseek_v41_shared_moe import _nvfp4_input
+from _torch.moe.models.deepseek_v41.test_mpi_fixtures import _local_mpi_topology
+from _torch.moe.models.deepseek_v41.test_mpi_fixtures import (
+    parallel_moe_executor as _parallel_moe_executor,
+)
+from _torch.moe.quantize_utils import NVFP4QuantizeUtil
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig
@@ -40,8 +42,7 @@ from tensorrt_llm._utils import is_blackwell_datacenter, mpi_rank, mpi_world_siz
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
-# Workers unpickle this module's functions by value: they must not reference the parallel_moe module.
-parallel_moe_executor = parallel_moe.parallel_moe_executor
+parallel_moe_executor = _parallel_moe_executor
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 

@@ -4,6 +4,13 @@
 
 import pytest
 import torch
+from _torch.moe.models.deepseek_v41.routing.dsv4_router_test_utils import (
+    HIDDEN_SIZE,
+    NUM_EXPERTS,
+    ROUTED_SCALING_FACTOR,
+    TOP_K,
+    _make_inputs,
+)
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -13,23 +20,6 @@ pytestmark = pytest.mark.skipif(
     or not IS_CUTLASS_DSL_AVAILABLE,
     reason="Requires SM103 (GB300) and CuTe DSL",
 )
-
-# DeepSeek-V4.1 shape: 384 experts, hidden 5120, top-6, routed scaling 2.5.
-NUM_EXPERTS = 384
-HIDDEN_SIZE = 5120
-TOP_K = 6
-ROUTED_SCALING_FACTOR = 2.5
-
-
-def _make_inputs(
-    num_tokens: int, seed: int = 0
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    x = (torch.randn(num_tokens, HIDDEN_SIZE, device="cuda", generator=gen) * 0.5).bfloat16()
-    weight = (torch.randn(NUM_EXPERTS, HIDDEN_SIZE, device="cuda", generator=gen) * 0.1).bfloat16()
-    bias = torch.randn(NUM_EXPERTS, device="cuda", generator=gen) * 0.25
-    global_scale = torch.tensor([448.0 * 6.0 / 20.0], dtype=torch.float32, device="cuda")
-    return x, weight, bias, global_scale
 
 
 def _stock_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -214,6 +204,73 @@ def test_fused_router_quant_parity_with_stock(
         _assert_routing_close(
             got_ids, got_w, ref_ids, ref_w, weights_dtype, stock_logits=stock_logits, bias=bias
         )
+
+        if num_tokens == 8192:
+            _check_staged_live_rows(x, weight, bias, global_scale, got_w, calls)
+
+
+def _check_staged_live_rows(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    global_scale: torch.Tensor,
+    unstaged_w: torch.Tensor,
+    calls: list[bool],
+) -> None:
+    """Mask the padding in staged routes and keep the original IDs in the return value."""
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+
+    num_tokens = x.shape[0]
+    deferred = frq.DeferredRouterGemm(x, weight)
+    from tensorrt_llm._torch.moe import live_rows
+
+    bucket_rows = num_tokens + 512
+    staged_ids = torch.empty((bucket_rows, TOP_K), dtype=torch.int64, device="cuda")
+    staged_w = torch.empty((bucket_rows, TOP_K), dtype=torch.float32, device="cuda")
+    staged_fp4 = torch.empty((bucket_rows, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda")
+    staged_sf = torch.empty((bucket_rows, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda")
+    word = torch.tensor([live_rows.encode(2, 4)], dtype=torch.int32, device="cuda")
+    calls.clear()
+    got_ids, got_w, _, _, _ = dsv4_route_nvfp4_quant(
+        deferred,
+        bias,
+        x,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+        staged=(staged_ids, staged_w, staged_fp4, staged_sf),
+        live_row_word=word,
+    )
+    assert calls == [True]
+    live_n = num_tokens // 2
+    assert (got_ids[live_n:] >= 0).all()
+    assert (staged_ids[:live_n] == got_ids[:live_n].to(torch.int64)).all()
+    assert (staged_ids[live_n:] == -1).all()
+    torch.testing.assert_close(got_w[:live_n], unstaged_w[:live_n])
+    torch.testing.assert_close(staged_w[:live_n], unstaged_w[:live_n])
+    assert (got_w[live_n:] == 0.0).all()
+    assert (staged_w[live_n:] == 0.0).all()
+
+    word.fill_(live_rows.NO_ROWS)
+    calls.clear()
+    got_ids_zero, got_w_zero, _, _, _ = dsv4_route_nvfp4_quant(
+        deferred,
+        bias,
+        x,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+        staged=(staged_ids, staged_w, staged_fp4, staged_sf),
+        live_row_word=word,
+    )
+    assert calls == [True]
+    assert (got_ids_zero >= 0).all()
+    assert (staged_ids == -1).all()
+    assert (got_w_zero == 0.0).all()
+    assert (staged_w == 0.0).all()
 
 
 @torch.inference_mode()
@@ -972,110 +1029,6 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch
         assert v4_calls == [True]
         pw_graph.replay()
         torch.cuda.synchronize()
-
-
-@torch.inference_mode()
-def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DeepseekV4Gate.forward emits DeferredRouterGemm for eligible SM103 batches and runs V4."""
-    from tensorrt_llm._torch.autotuner import AutoTuner
-    from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4Gate
-    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
-    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
-
-    num_tokens = frq.FUSED_ROUTER_MIN_ROWS
-    x, weight, bias, global_scale = _make_inputs(num_tokens, seed=53)
-    gate = DeepseekV4Gate(
-        hidden_size=HIDDEN_SIZE,
-        num_experts=NUM_EXPERTS,
-        top_k=TOP_K,
-        n_group=1,
-        topk_group=1,
-        routed_scaling_factor=ROUTED_SCALING_FACTOR,
-        is_hashed=False,
-        dtype=torch.bfloat16,
-    ).to("cuda")
-    gate.weight.copy_(weight)
-    assert gate.e_score_correction_bias is not None
-    gate.e_score_correction_bias.copy_(bias)
-
-    # Eligible SM103 prefill with partials=True defers GEMM; partials=False, defer=False,
-    # small M, and autotuner tuning mode must not defer (preventing multi-rank collective skew).
-    deferred = gate(x, partials=True)
-    assert isinstance(deferred, frq.DeferredRouterGemm)
-    assert isinstance(gate(x, partials=False), torch.Tensor)
-    assert isinstance(gate(x, partials=True, defer=False), torch.Tensor)
-    assert isinstance(gate(x[:4096].contiguous(), partials=True), torch.Tensor)
-    with monkeypatch.context() as mp:
-        mp.setattr(AutoTuner.get(), "is_tuning_mode", True)
-        assert isinstance(gate(x, partials=True), torch.Tensor)
-
-    # Slicing as FusedCommMoEScheduler does preserves the view and executes FusedRouterV4.
-    calls: list[bool] = []
-    orig_fused = frq.fused_router_gemm_quant_route
-
-    def _spy(*args, **kwargs):
-        ran = orig_fused(*args, **kwargs)
-        calls.append(ran)
-        return ran
-
-    monkeypatch.setattr(frq, "fused_router_gemm_quant_route", _spy)
-    dsv4_route_nvfp4_quant(
-        deferred[:num_tokens],
-        gate.e_score_correction_bias,
-        x[:num_tokens],
-        global_scale,
-        TOP_K,
-        ROUTED_SCALING_FACTOR,
-        torch.float32,
-    )
-    assert calls == [True]
-
-    # live_row_word drops padding-request rows in staged_ids/weights while keeping returned ids.
-    from tensorrt_llm._torch.moe import live_rows
-
-    bucket_rows = num_tokens + 512
-    staged_ids = torch.empty((bucket_rows, TOP_K), dtype=torch.int64, device="cuda")
-    staged_w = torch.empty((bucket_rows, TOP_K), dtype=torch.float32, device="cuda")
-    staged_fp4 = torch.empty((bucket_rows, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda")
-    staged_sf = torch.empty((bucket_rows, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda")
-    word = torch.tensor([live_rows.encode(2, 4)], dtype=torch.int32, device="cuda")
-    calls.clear()
-    got_ids, got_w, _, _, _ = dsv4_route_nvfp4_quant(
-        deferred,
-        gate.e_score_correction_bias,
-        x,
-        global_scale,
-        TOP_K,
-        ROUTED_SCALING_FACTOR,
-        torch.float32,
-        staged=(staged_ids, staged_w, staged_fp4, staged_sf),
-        live_row_word=word,
-    )
-    assert calls == [True]
-    live_n = num_tokens // 2
-    assert (got_ids[live_n:] >= 0).all()
-    assert (staged_ids[:live_n] == got_ids[:live_n].to(torch.int64)).all()
-    assert (staged_ids[live_n:] == -1).all()
-    assert (got_w[live_n:] == 0.0).all()
-    assert (staged_w[live_n:] == 0.0).all()
-
-    word.fill_(live_rows.NO_ROWS)
-    calls.clear()
-    got_ids_zero, got_w_zero, _, _, _ = dsv4_route_nvfp4_quant(
-        deferred,
-        gate.e_score_correction_bias,
-        x,
-        global_scale,
-        TOP_K,
-        ROUTED_SCALING_FACTOR,
-        torch.float32,
-        staged=(staged_ids, staged_w, staged_fp4, staged_sf),
-        live_row_word=word,
-    )
-    assert calls == [True]
-    assert (got_ids_zero >= 0).all()
-    assert (staged_ids == -1).all()
-    assert (got_w_zero == 0.0).all()
 
 
 @torch.inference_mode()

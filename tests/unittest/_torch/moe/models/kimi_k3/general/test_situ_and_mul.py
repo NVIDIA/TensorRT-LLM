@@ -17,7 +17,6 @@ Checks the fused SiTU activation op against the eager fp32
 import pytest
 import torch
 import triton
-from _torch.moe.kimi_k3_ref_moe.kimi_k3_mlp_test_utils import KimiK3MLP
 
 from tensorrt_llm._torch.modules.situ import SituAndMul, situ_and_mul_kernel
 
@@ -74,16 +73,6 @@ def test_situ_and_mul_rejects_strided_columns():
 
     with pytest.raises(ValueError, match="contiguous last dimension"):
         torch.ops.trtllm.situ_and_mul(x, 4.0, 25.0)
-
-
-def test_kimi_k3_mlp_rejects_fused_flag_with_custom_activation():
-    with pytest.raises(ValueError, match="use_fused_activation"):
-        KimiK3MLP(
-            hidden_size=64,
-            intermediate_size=32,
-            activation=torch.nn.Identity(),
-            use_fused_activation=True,
-        )
 
 
 def test_situ_and_mul_fake_registration():

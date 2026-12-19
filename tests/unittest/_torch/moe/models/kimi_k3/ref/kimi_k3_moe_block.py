@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """KimiK3SparseMoeBlock — test-only Kimi K3 sparse MoE reference.
 
-Used by ``test_kimi_k3_situ_moe.py`` as the HF-parity reference for the
-native SiTU kernel path; the serving runtime (``KimiK3MoERuntime`` in
-``modeling_kimi_linear.py``) does not use it. Structural mirror of HF
-``KimiSparseMoeBlock`` at ``modeling_kimi.py:806-918`` end to end:
+``test_kimi_k3_situ_moe.py`` uses this reference to check the native SiTU kernel.
+The serving runtime ``KimiK3MoERuntime`` does not use it.
+The reference mirrors these components of the Hugging Face
+``KimiSparseMoeBlock`` in ``modeling_kimi.py:806-918``.
 
 * :class:`KimiK3ReferenceMoEGate` for eager reference routing.
 * :class:`KimiK3RoutedExpertBank` — per-expert MXFP4-packed
@@ -48,18 +48,18 @@ from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
 
 import torch
-from _torch.moe.kimi_k3_ref_moe._moe_kernels import (
+from _torch.moe.models.kimi_k3.ref._moe_kernels import (
     assert_native_situ_supported,
     invoke_native_situ_moe,
     make_situ_alpha_beta,
     pack_routed_expert_weights,
 )
-from _torch.moe.kimi_k3_ref_moe._mxfp4 import (
+from _torch.moe.models.kimi_k3.ref._mxfp4 import (
     DEFAULT_GROUP_SIZE,
     dequantize_last_dim_mxfp4,
     quantize_last_dim_mxfp4,
 )
-from _torch.moe.kimi_k3_ref_moe.kimi_k3_mlp_test_utils import KimiK3MLP, NonSituActivation
+from _torch.moe.models.kimi_k3.ref.kimi_k3_mlp_test_utils import KimiK3MLP, NonSituActivation
 from torch import nn
 
 from tensorrt_llm._torch.models.modeling_kimi_linear import KimiK3MoEGate, KimiK3RMSNorm
@@ -399,8 +399,6 @@ class KimiK3SparseMoeBlock(nn.Module):
             self.shared_experts = KimiK3MLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=(config.moe_intermediate_size * self.num_shared_experts),
-                situ_beta=situ_beta,
-                situ_linear_beta=situ_linear_beta,
                 activation=shared_activation,
                 dtype=dtype,
                 device=device,

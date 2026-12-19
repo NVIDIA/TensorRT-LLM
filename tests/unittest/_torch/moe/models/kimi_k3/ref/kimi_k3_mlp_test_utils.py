@@ -5,8 +5,6 @@
 import torch
 from torch import nn
 
-from tensorrt_llm._torch.modules.situ import SituAndMul
-
 
 class NonSituActivation(nn.Module):
     """SiLU/SwiGLU activation used as a non-SiTU mutation control."""
@@ -26,22 +24,13 @@ class KimiK3MLP(nn.Module):
         *,
         hidden_size: int,
         intermediate_size: int,
-        situ_beta: float = 4.0,
-        situ_linear_beta: float | None = 25.0,
-        activation: nn.Module | None = None,
-        use_fused_activation: bool = False,
+        activation: nn.Module,
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
     ) -> None:
         super().__init__()
-        if use_fused_activation and activation is not None:
-            raise ValueError(
-                "use_fused_activation only fuses the default SiTU activation; "
-                "drop the custom activation module or the flag"
-            )
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
-        self.use_fused_activation = use_fused_activation
 
         self.gate_up_proj = nn.Linear(
             hidden_size,
@@ -57,15 +46,7 @@ class KimiK3MLP(nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.activation = (
-            activation
-            if activation is not None
-            else SituAndMul(
-                beta=situ_beta,
-                linear_beta=situ_linear_beta,
-                use_fused_activation=use_fused_activation,
-            )
-        )
+        self.activation = activation
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.activation(self.gate_up_proj(x)))
