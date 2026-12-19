@@ -319,10 +319,9 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         (torch.float8_e4m3fn, DataType.FP8, torch.bfloat16),
         (torch.bfloat16, DataType.FP8, torch.bfloat16),
         (torch.float16, DataType.FP8, torch.float16),
-        # e4m3:nvfp4:*
+        # FlashInfer ships NVFP4 decode kernels with FP8 output only.
+        # The native TRTLLM-Gen backend handles BF16 output.
         (torch.float8_e4m3fn, DataType.NVFP4, torch.float8_e4m3fn),
-        (torch.float8_e4m3fn, DataType.NVFP4, torch.float16),
-        (torch.float8_e4m3fn, DataType.NVFP4, torch.bfloat16),
     }
 
     # 96 is excluded because trtllm-gen does not ship context kernels for it.
@@ -516,12 +515,15 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
 
         return kv_scale_orig_quant, kv_scale_quant_orig
 
-    @staticmethod
-    def _get_kv_cache_dtype(
-        meta: "TrtllmAttentionMetadata",
-    ) -> Optional[DataType]:
+    def _get_kv_cache_dtype(self, meta: "TrtllmAttentionMetadata") -> Optional[DataType]:
         kv_cache_manager = meta.kv_cache_manager
         if kv_cache_manager is not None:
+            if (
+                not meta.is_cross
+                and getattr(kv_cache_manager, "has_per_layer_kv_dtype", False) is True
+                and hasattr(kv_cache_manager, "get_layer_dtype")
+            ):
+                return kv_cache_manager.get_layer_dtype(self.attn.layer_idx)
             return kv_cache_manager.dtype
         return None
 

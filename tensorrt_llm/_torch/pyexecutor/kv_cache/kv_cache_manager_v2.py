@@ -7274,6 +7274,11 @@ class KVCacheManagerV2(BaseResourceManager):
             raise KeyError(f"global layer {global_layer_id} is not local to this rank")
         return KVCacheLayerOwner.TARGET
 
+    @property
+    def has_per_layer_kv_dtype(self) -> bool:
+        """Whether the manager supplies explicit storage formats for any layer."""
+        return bool(self.layer_specs or self._appended_draft_layer_specs)
+
     def get_layer_dtype(self, global_layer_id: int) -> DataType:
         if self.layer_specs is None:
             local_layer_id = self.layer_offsets.get(global_layer_id)

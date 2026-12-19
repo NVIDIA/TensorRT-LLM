@@ -27,7 +27,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
 from ...logger import logger
-from ...models.modeling_utils import QuantConfig
+from ...models.modeling_utils import QuantAlgo, QuantConfig
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..distributed.communicator import pp_recv_tensors, pp_send_tensors
@@ -535,6 +535,35 @@ def apply_layerwise_quant_config(
                         break
 
 
+def apply_layerwise_kv_cache_quant_config(
+        recipe: dict[str, str],
+        named_modules: Iterator[tuple[str, nn.Module]]) -> None:
+    """Bind storage quantization to both the attention op and its scale loader."""
+    unresolved = set(recipe)
+    for name, module in named_modules:
+        if not isinstance(module, Attention):
+            continue
+        aliases = [key for key in (name, f"{name}.attn") if key in recipe]
+        if not aliases:
+            continue
+        if len({recipe[key] for key in aliases}) != 1:
+            raise ValueError(f"Conflicting KV-cache formats for {name!r}.")
+        if not hasattr(getattr(module, "qkv_proj", None), "quant_config"):
+            raise ValueError(
+                f"Layer {name!r} needs a QKV projection with a quantization config."
+            )
+        unresolved.difference_update(aliases)
+        for component in (module, module.qkv_proj):
+            quant_config = component.quant_config or QuantConfig()
+            config = quant_config._copy_for_kv_cache()
+            config.kv_cache_quant_algo = QuantAlgo(recipe[aliases[0]])
+            component.quant_config = config
+    if unresolved:
+        raise ValueError(
+            f"ModelOpt KV-cache recipe names unknown attention layers: {sorted(unresolved)}"
+        )
+
+
 def apply_quant_config_exclude_modules(
         model_config: ModelConfig,
         named_modules: Iterator[tuple[str, nn.Module]]) -> None:
@@ -895,6 +924,11 @@ class DecoderModelForCausalLM(nn.Module,
     def __post_init__(self):
         self.apply_layerwise_quant_config()
         self.apply_quant_config_exclude_modules()
+
+        if self.model_config.layerwise_kv_cache_quant_algos:
+            apply_layerwise_kv_cache_quant_config(
+                self.model_config.layerwise_kv_cache_quant_algos,
+                self._quantization_named_modules())
 
         for _, module in self.named_modules():
             if callable(getattr(module, "create_weights", None)):

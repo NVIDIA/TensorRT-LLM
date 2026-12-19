@@ -1336,6 +1336,7 @@ class KvCacheCreator:
     # Paired-reuse protocol flag. ``build_managers`` resolves it once and hands
     # it to both constructors; the managers must not re-derive it.
     _joint_kv_cache_reuse = False
+    _layerwise_kv_specs: Optional[tuple[KVCacheLayerSpec, ...]] = None
     _gen_preemption_headroom: int = 0
     _encoder_profile_output: Optional[torch.Tensor] = None
     _encoder_transient_bytes: int = 0
@@ -1407,6 +1408,7 @@ class KvCacheCreator:
         self._cache_transceiver_config = llm_args.cache_transceiver_config
         self._execution_stream = execution_stream
         self._kv_cache_manager_cls = self._get_model_kv_cache_manager_cls()
+        self._layerwise_kv_specs = self._build_layerwise_kv_cache_specs()
         self._is_kv_cache_manager_v2 = issubclass(self._kv_cache_manager_cls,
                                                   KVCacheManagerV2)
         if self._is_agg_helix:
@@ -1609,6 +1611,81 @@ class KvCacheCreator:
         return (self._llm_args.enable_iter_perf_stats
                 or getattr(self._llm_args, "return_perf_metrics", False))
 
+    def _build_layerwise_kv_cache_specs(
+            self) -> Optional[tuple[KVCacheLayerSpec, ...]]:
+        model_config = self._model_engine.model.model_config
+        recipe = getattr(model_config, "layerwise_kv_cache_quant_algos", None)
+        if not isinstance(recipe, dict) or not recipe:
+            return None
+        if self._kv_cache_manager_cls is not KVCacheManagerV2:
+            raise ValueError(
+                "Layer-wise KV cache cannot fall back from KVCacheManagerV2.")
+
+        if any(spec.attention_window is not None
+               for spec in _get_kv_cache_layer_specs(model_config) or ()):
+            raise ValueError(
+                "Layer-wise KV cache requires full-context attention.")
+
+        from ..attention.backends.fmha import TrtllmGenFmha
+
+        specs = {}
+        for layer_ref in model_config.extra_attrs.get("attn_layers",
+                                                      {}).values():
+            layer = layer_ref()
+            if layer is None or layer.layer_idx in specs:
+                raise ValueError(
+                    "Could not uniquely identify all layer-wise KV-cache layers."
+                )
+            # Attention resolves the head dimension and partitions heads across TP ranks.
+            if (layer.head_dim != 128 or layer.num_heads <= 0
+                    or layer.num_key_value_heads <= 0
+                    or layer.num_heads % layer.num_key_value_heads
+                    or layer.attention_chunk_size is not None):
+                raise ValueError(
+                    f"Layer {layer.layer_idx} requires full-context attention with "
+                    "head dimension 128 and evenly grouped query heads per KV head."
+                )
+            quant_mode = layer.attn.quant_mode
+            if quant_mode.has_fp4_kv_cache():
+                if (getattr(layer.qkv_proj, "kv_scales", None) is None or
+                        getattr(layer.qkv_proj, "inv_kv_scales", None) is None):
+                    raise ValueError(
+                        f"Layer {layer.layer_idx} has no NVFP4 KV scales. "
+                        "Use a QKV projection that supports NVFP4 KV cache.")
+                if not layer._use_quantize_output():
+                    if (model_config.torch_dtype != torch.bfloat16
+                            or self._tokens_per_block != 32):
+                        raise ValueError(
+                            f"Layer {layer.layer_idx} needs BF16 output and 32 tokens "
+                            "per block for NVFP4 KV decode without output quantization."
+                        )
+                    if not layer.attn._has_fmha_lib(TrtllmGenFmha):
+                        raise ValueError(
+                            f"Layer {layer.layer_idx} needs trtllm_gen for NVFP4 "
+                            "KV decode with BF16 output. Check TLLM_FMHA_LIBS.")
+                dtype = tensorrt_llm.bindings.DataType.NVFP4
+            elif quant_mode.has_fp8_kv_cache():
+                dtype = tensorrt_llm.bindings.DataType.FP8
+            else:
+                dtype = str_dtype_to_binding(
+                    torch_dtype_to_str(model_config.torch_dtype))
+            specs[layer.layer_idx] = KVCacheLayerSpec(
+                global_layer_id=layer.layer_idx,
+                owner=KVCacheLayerOwner.TARGET,
+                dtype=dtype,
+                num_kv_heads=layer.num_key_value_heads,
+                head_dim=layer.head_dim,
+                buffer_roles=self._layer_spec_roles(dtype, k_only=False),
+            )
+        expected = list(range(model_config.pretrained_config.num_hidden_layers))
+        if sorted(specs) != expected:
+            raise ValueError(
+                "Layer-wise KV cache requires one attention spec per decoder layer."
+            )
+        logger.info("Layer-wise KV cache: %s",
+                    ", ".join(f"{i}={specs[i].dtype.name}" for i in expected))
+        return tuple(specs[i] for i in expected)
+
     def _per_manager_cache_cost(self,
                                 manager_cls,
                                 model_config,
@@ -1629,7 +1706,9 @@ class KvCacheCreator:
                                                   extra_kwargs)
         if not is_draft:
             draft_specs = self._get_embedded_draft_layer_specs()
-            if draft_specs:
+            if self._layerwise_kv_specs:
+                extra_kwargs["layer_specs"] = self._layerwise_kv_specs
+            elif draft_specs:
                 extra_kwargs["layer_specs"] = draft_specs
             else:
                 placement = self._standalone_draft_placement()
@@ -2923,7 +3002,8 @@ class KvCacheCreator:
             self._llm_args.kv_cache_config.kv_events_config,
             cold_page_codec_provider=cold_page_codec_provider,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
-            layer_specs=draft_specs or unified_layer_specs,
+            layer_specs=self._layerwise_kv_specs or draft_specs
+            or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
             guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
