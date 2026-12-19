@@ -214,6 +214,36 @@ def test_context_relay_reuses_the_bytes_its_worker_got(monkeypatch):
     assert "_prompt_token_ids_wire" not in req.__getstate__()
 
 
+def test_context_relay_converts_the_response_ids_when_the_kept_bytes_do_not_match(monkeypatch):
+    """The relay sends a request's kept bytes only when they describe the response's prompt.
+
+    A request that kept the bytes of one prompt, and a response whose prompt has another length: the
+    relay converts the response's ids, once, and sends them instead of the kept bytes.
+    """
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
+
+    req = GenerationRequest(
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        keep_prompt_int32=True,
+    )
+    state = req.__getstate__()  # submitting pickles it once
+    _, raw = state["_prompt_token_ids"]
+    assert req.__dict__["_prompt_token_ids_wire"] is raw  # the request kept the bytes
+    result = GenerationResult(req)
+    conversions = []
+    asarray = np.asarray
+    monkeypatch.setattr(
+        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
+    )
+    encoded = _encode_prompt_token_ids_b64(result, [8, 9])
+    assert np.frombuffer(base64.b64decode(encoded), dtype=np.int32).tolist() == [8, 9]
+    assert len(conversions) == 1
+
+
 @pytest.mark.parametrize("prompt", ["list", "int32_array", "int64_tensor"])
 @pytest.mark.parametrize("read", ["after_the_pickle", "before_the_pickle"])
 def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read, prompt):
