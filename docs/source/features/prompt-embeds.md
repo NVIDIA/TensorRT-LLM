@@ -65,7 +65,7 @@ The rows must come from the vision encoder of the same checkpoint; only the shap
 
 ## Supported models
 
-A model accepts prompt embeddings when its class sets `supports_prompt_embeds = True`; the request is rejected on any other model, and the error names the reason. Opted-in models include the Llama, Mistral and Mixtral, Qwen2 to Qwen3.5 (dense, MoE and VL), Gemma3 and Gemma4 families. They also include the DeepSeek-V3, DeepSeek-V4 (without Engram), Qwen4-Exp, GLM, GPT-OSS, Nemotron and Phi-3 families. `modeling_v2` implementations do not accept them yet. When the default `modeling_v2="auto"` routes a deployment to one, for example Qwen4-Exp on B300 or gpt-oss-120b on B200, set `modeling_v2="off"`. This works only for an architecture that also has a built-in implementation. Models that run only through `modeling_v2`, such as Nemotron Shortcut, do not accept prompt embeddings.
+A model accepts prompt embeddings when its class sets `supports_prompt_embeds = True`; the request is rejected on any other model, and the error names the reason. Opted-in models include the Llama, Mistral and Mixtral, Qwen2 to Qwen3.5 (dense, MoE and VL), Gemma3 and Gemma4 families. They also include the DeepSeek-V3, DeepSeek-V4 (without Engram), Qwen4-Exp, GLM, GPT-OSS, Nemotron and Phi-3 families. DeepSeek-V4.1 does not accept prompt embeddings in any deployment. `modeling_v2` implementations do not accept them yet. When the default `modeling_v2="auto"` routes a deployment to one, for example Qwen4-Exp on B300 or gpt-oss-120b on B200, set `modeling_v2="off"`. This works only for an architecture that also has a built-in implementation. Models that run only through `modeling_v2`, such as Nemotron Shortcut, do not accept prompt embeddings.
 
 ## Behaviour
 
