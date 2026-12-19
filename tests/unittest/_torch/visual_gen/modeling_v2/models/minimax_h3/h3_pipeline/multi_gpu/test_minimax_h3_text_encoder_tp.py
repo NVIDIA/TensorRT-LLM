@@ -15,7 +15,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.linear import (
     TensorParallelSubgroup,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.text_encoder_tp import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.text_encoder_tp import (
     MiniMaxH3TensorParallelTextEncoder,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (

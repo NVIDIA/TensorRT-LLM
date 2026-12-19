@@ -1,0 +1,17 @@
+{
+  "image": "minimax_h3_image_lpips_golden.png",
+  "model": "MiniMaxAI/MiniMax-H3-Image",
+  "checkpoint_revision": "8ced60068623def5b74b4d10558117cb61d6482d",
+  "reference_framework": "diffusers",
+  "reference_revision": "ed32672706fec20ddac3a090c5a8290b3fd313cb",
+  "prompt": "An overhead photograph of a rustic farm-to-table spread on a weathered wooden table: a round loaf of sourdough on burlap, wedges of cheese on a dark board, a copper bowl of vegetables, vine tomatoes, olives and walnuts.",
+  "height": 2048,
+  "width": 2048,
+  "num_inference_steps": 6,
+  "guidance_scale": 1.0,
+  "seed": 42,
+  "generator_device": "cpu",
+  "lpips_threshold": 0.2,
+  "metric": "AlexNet LPIPS",
+  "scope": "BF16 reference-quality regression; quantized quality acceptance is separate."
+}

@@ -1,17 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
+from pathlib import Path
 
 from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
 from tensorrt_llm.logger import logger
 
 from .checkpoint import load_fasth3_manifest
 from .fasth3.pipeline import FastH3Pipeline, configure_checkpoint
+from .h3_image.pipeline import MiniMaxH3ImagePipeline
 from .h3_pipeline.pipeline import MiniMaxH3Pipeline
 
 
 def route(config, checkpoint_dir):
+    if checkpoint_dir:
+        for filename in ("model_index.json", "modular_model_index.json"):
+            index = Path(checkpoint_dir) / filename
+            if index.is_file():
+                with index.open() as stream:
+                    family = json.load(stream).get("_class_name")
+                if family in ("MiniMaxH3ImagePipeline", "MiniMaxH3ImageModularPipeline"):
+                    return MiniMaxH3ImagePipeline
     if os.environ.get("TLLM_VISUALGEN_MODELING2_H3") is not None:
         logger.warning_once(
             "TLLM_VISUALGEN_MODELING2_H3 has been removed and has no effect; "
@@ -61,3 +72,22 @@ register_pipeline(
     ),
     router=route,
 )(MiniMaxH3Pipeline)
+
+register_pipeline("MiniMaxH3ImageModularPipeline", router=route)(MiniMaxH3ImagePipeline)
+register_pipeline(
+    "MiniMaxH3ImagePipeline",
+    hf_ids=["MiniMaxAI/MiniMax-H3-Image"],
+    download_patterns=[
+        "model_index.json",
+        "modular_model_index.json",
+        "transformer/config.json",
+        "transformer_diffusers/*",
+        "vae_diffusers/*",
+        "text_encoder/*",
+        "tokenizer/*",
+        "scheduler/scheduler_config.json",
+        "LICENSE",
+    ],
+    doc="MiniMax-H3-Image text-to-image generation with six distilled PDD steps.",
+    router=route,
+)(MiniMaxH3ImagePipeline)

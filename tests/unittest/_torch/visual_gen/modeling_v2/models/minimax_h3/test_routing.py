@@ -72,6 +72,18 @@ def test_h3_pipeline_config_rejects_a_non_boolean_ulysses_peer_write(tmp_path: P
         PipelineLoader(args, device="cpu")._resolve_pipeline_config(str(tmp_path))
 
 
+@pytest.mark.parametrize("family", ["MiniMaxH3ImagePipeline", "MiniMaxH3ImageModularPipeline"])
+def test_router_selects_image_checkpoint(tmp_path: Path, family: str) -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image.pipeline import (
+        MiniMaxH3ImagePipeline,
+    )
+
+    _checkpoint(tmp_path, family=family)
+    config = DiffusionPipelineConfig.from_pretrained(str(tmp_path))
+    assert PIPELINE_REGISTRY[family].router is route
+    assert AutoPipeline.resolve_class(config, str(tmp_path)) is MiniMaxH3ImagePipeline
+
+
 def test_router_warns_when_removed_v1_env_var_is_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
