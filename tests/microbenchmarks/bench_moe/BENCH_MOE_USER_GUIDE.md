@@ -568,7 +568,7 @@ not run."
 | `rankings` | Best candidates grouped by `(num_tokens, parallel_mode)`. |
 | `workload` | Token settings, per-rank token list, and routing-control request. |
 | `requested_config` | User-requested or search-expanded candidate configuration. |
-| `actual_config` | Backend, communication method, scheduler, EP/TP layout, chunk count, and `epilogue_activation` (`swiglu`, `swiglu_bias`, `situ`, or `relu2`) that actually ran. |
+| `actual_config` | Backend, communication method, scheduler, EP/TP layout, chunk count, and `epilogue_activation` (`swiglu`, `swiglu_bias`, `situ`, `relu2`, or `relu2_tanh`) that actually ran. |
 | `status` / `skip_reason` | Candidate outcome and the reason for pruning, skipping, timeout, or failure. |
 | `latency_ms.score` | Ranking score based on slowest-rank latency with robust outlier handling. |
 | `latency_ms.raw_score` | Unfiltered slowest-rank mean. |
@@ -674,6 +674,7 @@ includes full requested and observed dispatch/expert matrices.
 | `glm_5_3` | 256 | 8 | 6144 | 2048 | pass `--quant` | `DEEPSEEK_V3` |
 | `muse_spark_open` | 256 | 8 | 4096 † | 4096 | pass `--quant` | `MUSE_SPARK_OPEN` |
 | `mistral_large_4` | 128 | 4 | 6144 | 6144 | pass `--quant` | `RENORMALIZE` |
+| `mistral_5_flash` | 512 | 10 | 1536 | 7168 | `NVFP4` | `MISTRAL_5_FLASH` |
 | `reflection_beam` | 256 | 8 | 5120 | 2560 | pass `--quant` | `DEEPSEEK_V3` |
 | `glm_5` | 256 | 8 | 6144 | 2048 | pass `--quant` | `DEEPSEEK_V3` |
 | `deepseek_v4_pro` | 384 | 6 | 7168 | 3072 | pass `--quant` | `RENORMALIZE` |
@@ -749,6 +750,15 @@ The router normalizes the top-8 sigmoid weights and scales them by `sqrt(8)`.
 The experts use ReLU². Before the weighted sum, each expert output is RMS-normalized
 and multiplied by a synthetic per-channel gain. The shared expert and router
 projection are outside the measurement.
+
+`mistral_5_flash` benchmarks the [Mistral 5 Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/main/params.json)
+routed experts at the 1536-wide latent input. The shared expert, latent projections
+and latent normalization are outside the measurement. The FP32 router selects
+the top 10 logits with a synthetic zero bias and normalizes the unbiased sigmoid
+weights to sum to 3.16. FC1 applies `relu(16 * tanh(x / 16)) ** 2` before FP4
+quantization. Only `CUTEDSL` grouped GEMM with synthetic `NVFP4` weights is enabled.
+The checkpoint uses MXFP4. Other backends and precisions are skipped, as is
+`DEEPEPLOWLATENCY` at this hidden size.
 
 `mistral_large_4` uses FP32 softmax routing, normalized top-4 weights and
 plain SwiGLU. Its routed intermediate size is 6144; the dense MLP width
