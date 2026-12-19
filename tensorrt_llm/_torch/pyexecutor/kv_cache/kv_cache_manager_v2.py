@@ -8394,9 +8394,7 @@ class KVCacheManagerV2(BaseResourceManager):
         limit = end // self.tokens_per_block * self.tokens_per_block
         return None if limit == kv_cache.num_committed_tokens else limit
 
-    def _context_reuse_limit(
-        self, req: LlmRequest, reuse_limit: int | None = None
-    ) -> int | None:
+    def _context_reuse_limit(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         """Effective reuse depth cap for ``req``, narrowed by layout or lifecycle constraints."""
         return reuse_limit
 

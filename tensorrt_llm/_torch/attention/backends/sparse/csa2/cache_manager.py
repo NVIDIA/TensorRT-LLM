@@ -551,9 +551,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             cache_salt = "deepseek-v41-csa2-encoder:approximate:" + repr(cache_salt)
         return super()._derive_reuse_salt(cache_salt)
 
-    def _context_reuse_limit(
-        self, req: LlmRequest, reuse_limit: int | None = None
-    ) -> int | None:
+    def _context_reuse_limit(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         from .....pyexecutor.ced_replay import requires_full_decoder_prefill
 
         remote_tail_start = getattr(req, "py_csa2_remote_tail_start", None)

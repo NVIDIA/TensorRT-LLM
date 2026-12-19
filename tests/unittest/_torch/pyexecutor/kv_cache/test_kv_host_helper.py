@@ -492,9 +492,7 @@ def test_prefetch_charges_partial_pages_after_connector_alignment(partial_reuse)
 
 
 def test_prefetch_plan_respects_fp4_mla_whole_block_reuse_limit() -> None:
-    from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import (
-        Fp4MlaKVCacheManagerV2,
-    )
+    from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import Fp4MlaKVCacheManagerV2
 
     manager, helper = _prefetch_manager(limit=1, cls=Fp4MlaKVCacheManagerV2)
     del manager._context_reuse_tokens
