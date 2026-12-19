@@ -563,7 +563,18 @@ class Adapter:
         broker_op = self.broker_record(intent, helper)
         if mutating:
             _save(self.broker_pending, broker_op, deadline=self.deadline)
-        self.save("helper-" + token, {"helper": helper})
+        gate = broker_op["start_gate"]
+        gate_record = {"helper": helper}
+        try:
+            self.save(gate, gate_record)
+        except FileExistsError:
+            raise
+        except OSError:
+            # The link can survive a failed directory sync. Only this caller knows that
+            # Docker start was not sent; a later discard cannot infer that from the gate.
+            if _entry_exists(self.journal / gate, regular=True) and self.read(gate) == gate_record:
+                self.retire_helper(helper, intent, never_started=True)
+            raise
         confirmed_exit = None
         start_unsent = False
         try:
@@ -579,9 +590,7 @@ class Adapter:
                 "timeout_seconds": math.ceil(remaining) if mutating else int(remaining),
                 "deadline_monotonic": self.deadline - margin,
             }
-            raw = self.dispatch_docker(
-                "helper-start-unsent-" + token,
-                broker_op,
+            raw = self.docker(
                 "start",
                 "--attach",
                 "--interactive",
@@ -621,12 +630,20 @@ class Adapter:
                 confirmed_exit = 1
             raise
         finally:
-            if confirmed_exit is not None:
-                # This record can authorize cleanup, never publication or a later deadline.
-                _save(
-                    self.journal / ("helper-exit-" + token),
-                    {**broker_op, "exit_code": confirmed_exit},
-                )
+            # These receipts help a later discard. The live caller already has the evidence
+            # for verified cleanup, even if the recovery write fails.
+            try:
+                if start_unsent:
+                    _save(self.journal / ("helper-start-unsent-" + token), broker_op)
+                elif confirmed_exit is not None:
+                    _save(
+                        self.journal / ("helper-exit-" + token),
+                        {**broker_op, "exit_code": confirmed_exit},
+                    )
+            except FileExistsError:
+                raise  # A conflicting record is not a storage failure.
+            except OSError:
+                pass
             # A timeout is not an exit. Never remove a running helper or claim containment.
             _remaining(self.deadline)
             state = self.retire_helper(
