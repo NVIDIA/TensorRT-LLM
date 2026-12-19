@@ -53,6 +53,7 @@ from ...constants import (
 )
 from ..ptx.shared import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 from ..valid_len import valid_len
+from .kv import tok_addr
 
 EIG_THREADS = 512
 NIT_INV = 2
@@ -1333,18 +1334,6 @@ def tile_live(tl, SK, H, T, lens_p):
     return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, SK)
 
 
-def tok_addr(p, bb, row, hh, S, pitch):
-    """Global address of the row of token `row` of (batch bb, head hh) of a raw [B, S, heads, 128] BF16 tensor at p
-    whose tokens are `pitch` bytes apart (256 heads for a contiguous tensor, the row of the fused projection for a
-    view)."""
-    return p + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch) + Int64(hh) * 256
-
-
-def row_addr(p, bb, row, hh, S, H, pitch):
-    """Global address of row `row` of (batch bb, head hh) of a [B, S, H] tensor of `pitch` bytes per row at p."""
-    return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
-
-
 class VTile(NamedTuple):
     """A key tile of V: batch element bb, K/V head hv, the address of its first perm entry, whether it has moved
     keys (nonzero) and its last key below SK."""
@@ -1415,16 +1404,22 @@ def bf16_f32(w, j):
     return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
 
 
-def group16(base, rstride, cnt, addr=None):
+def group16(base, rstride, cnt, addr=None, *, base8=None, page_valid=None):
     """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
-    apart from base, or at addr(kk))."""
+    apart from base, or at addr(kk)). For paged V, each half has its own address and validity flag."""
     sums = [Float32(0.0)] * 8
     vmx = [Float32(-3.0e38)] * 8
     vmn = [Float32(3.0e38)] * 8
     for kk in range(16):
         ok = Int32(kk < cnt)
-        a = base + rstride * kk if addr is None else addr(kk)
-        w = ld_global_nc_b32_hint_pred(a, ok, "evict_last", 4)
+        if addr is not None:
+            a = addr(kk)
+        elif kk >= 8 and base8 is not None:
+            a = base8 + rstride * (kk - 8)
+        else:
+            a = base + rstride * kk
+        pred = ok if page_valid is None else ok & page_valid[kk // 8]
+        w = ld_global_nc_b32_hint_pred(a, pred, "evict_last", 4)
         for e in range(4):
             lo_ = bf16_f32(w[e], 0)
             hi_ = bf16_f32(w[e], 1)

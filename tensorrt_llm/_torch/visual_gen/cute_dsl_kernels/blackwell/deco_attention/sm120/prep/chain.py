@@ -15,7 +15,7 @@
 """Host side that the preparation chains of the sm_120 kernels share: compile, launch sizes, scratch and the call.
 
 The chain of a kernel package is its host function (<kernel package>/prep.py): hot tile, basis launch, Q'/K' pass,
-V pass, encode, K swap.
+V pass, encode, K swap. Paged calls without Grams run the V pass before the Q'/K' pass.
 """
 
 import inspect
@@ -89,6 +89,8 @@ def _compile(
     qk_smoothing: bool,
     head_groups: int,
     hot: bool,
+    grouped: bool,
+    page_size: int,
 ) -> Callable:
     """Return the host function of a chain compiled for one key, kept in the cache of its kernel package.
 
@@ -105,6 +107,8 @@ def _compile(
         qk_smoothing,
         head_groups,
         hot,
+        grouped,
+        page_size,
     )
 
     def make() -> tuple:
@@ -113,7 +117,17 @@ def _compile(
             for p in inspect.signature(host).parameters.values()
             if p.annotation in (Int64, Int32, Float32)
         ]
-        switches = (fused, rank, separate, with_grams, qk_smoothing, head_groups, hot)
+        switches = (
+            fused,
+            rank,
+            separate,
+            with_grams,
+            qk_smoothing,
+            head_groups,
+            hot,
+            grouped,
+            page_size,
+        )
         return host, *args, lens, cute.runtime.make_fake_stream(), *switches
 
     return compiled(cache, key, make)
@@ -164,6 +178,9 @@ def make_host(
         k_mean_p: Int64,
         hot_p: Int64,
         score_rows_p: Int64,
+        table_p: Int64,
+        page_stride: Int64,
+        num_pages: Int32,
         B: Int32,
         SQ: Int32,
         SK: Int32,
@@ -199,11 +216,14 @@ def make_host(
         QK_SMOOTHING: cutlass.Constexpr,
         HEAD_GROUPS: cutlass.Constexpr,
         HOT: cutlass.Constexpr,
+        GROUPED: cutlass.Constexpr,
+        PAGE_SIZE: cutlass.Constexpr,
     ):
         # lens: the kernels read the lengths in place and take the rows mode; otherwise both are None
         rows_mode = rows_mode if cutlass.const_expr(lens is not None) else None
         lens = lens.map(lambda p: p.toint()) if cutlass.const_expr(lens is not None) else None
         BH = B * H
+        pages = (table_p, page_stride, num_pages) if cutlass.const_expr(PAGE_SIZE) else None
         grams = None
         if cutlass.const_expr(WITH_GRAMS):
             # Contiguous FP32 [2, B, H, 128, 128], Q then K.
@@ -261,9 +281,12 @@ def make_host(
             tr_p=tr_p,
             k_mean_p=k_mean_p,
             head_groups=HEAD_GROUPS,
+            grouped=GROUPED,
+            pages=pages,
+            page_size=PAGE_SIZE,
             **({"vtiles": hot.vtiles} if cutlass.const_expr(late) else v_hot),
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
-        qk_kernel(
+        qk = qk_kernel(
             q_p,
             k_p,
             had_p,
@@ -291,7 +314,14 @@ def make_host(
             tr_p=tr_p,
             head_groups=HEAD_GROUPS,
             hot_score=(hot.q_sum, hot.score) if cutlass.const_expr(late) else None,
-        ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
+            grouped=GROUPED,
+            pages=pages,
+            page_size=PAGE_SIZE,
+        )
+        # Keep the V scan and pack adjacent when no basis is computed for a paged call.
+        v_first = GROUPED and not WITH_GRAMS
+        if cutlass.const_expr(not v_first):
+            qk.launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(late):
             launch_select(tensors, shape, spans, span, stream)
             v_fix_kernel(
@@ -311,8 +341,13 @@ def make_host(
                 nv_cta,
                 lens.keys if cutlass.const_expr(lens is not None) else None,
                 head_groups=HEAD_GROUPS,
+                grouped=GROUPED,
+                pages=pages,
+                page_size=PAGE_SIZE,
                 **v_hot,
             ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
+        if cutlass.const_expr(v_first):
+            qk.launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
         encode_kernel(
             prov_p,
             gmax_p,
@@ -326,8 +361,10 @@ def make_host(
             nqk_cta,
             msl,
             nenc_cta,
+            k_lens=lens.keys if cutlass.const_expr(PAGE_SIZE) else None,
             tile_pitch=k_pitch,
             rank=RANK,
+            grouped=GROUPED,
         ).launch(grid=(nenc_cta, 1, 1), block=(ENCODE_THREADS, 1, 1), stream=stream)
         if cutlass.const_expr(HOT):
             k4, k_sf = _tensor(k4_p), _tensor(ksf_p)
@@ -358,11 +395,36 @@ def _grids(
     rank: tuple[int, int],
     separate: bool,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> Grids:
     """Return the form and the launch sizes of a chain at a shape on a device of nsm SMs."""
     BH = B * H
     T, TK = key_tiles(SQ), key_tiles(SK)
     neig = basis_plan(rank, separate, qk_smoothing)[0] * BH
+    if grouped:
+        # Each (batch, head) gets a contiguous set of CTAs for each reduction.
+        # The fused V pass uses one tensor-wide atomic maximum, so use the separate pass.
+        budget = (nsm + BH - 1) // BH
+        scan = min((TK + 3) // 4, budget)
+        # Heads of one sample have equal lengths. Fit them in one wave if a row
+        # has room for Q and more than one K CTA. Keep the full budget for ragged batches.
+        slots = nsm // BH
+        if B == 1 and slots > 2:
+            qk = min(T + TK, slots)
+        else:
+            qk = min(T, budget) + min(TK, budget)
+        enc = min(((T + TK) * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 8 * budget)
+        return Grids(
+            neig,
+            False,
+            BH * scan,
+            BH * (T + TK),
+            BH * qk,
+            BH * TK,
+            BH * min(TK, 2 * budget),
+            BH * enc,
+        )
     fused = 4 * neig <= nsm and nsm - neig >= 16
     nspare = nsm - neig if fused else max(nsm - min(neig, BH), 16)
     nqk_items = BH * (T + TK)
@@ -384,10 +446,12 @@ def scratch(
     rank: tuple[int, int],
     bases: str,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> Layout:
     """Return the scratch of a chain at this shape on a device of nsm SMs, name -> (dtype, shape)."""
     separate = bases == "separate"
-    grids = _grids(B, SQ, SK, H, nsm, rank, separate, qk_smoothing)
+    grids = _grids(B, SQ, SK, H, nsm, rank, separate, qk_smoothing, grouped=grouped)
     out: Layout = {
         **{
             name: (torch.float32, (B, H, rows, HEAD_DIM))
@@ -414,19 +478,30 @@ def run(
     buffers: dict[str, torch.Tensor],
     lens: Lens | None,
     comp: Compensation,
+    *,
+    page_table: torch.Tensor | None = None,
 ) -> None:
     """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v [B, SK, Hkv, 128] into
-    the call's buffers. H is a multiple of Hkv: the chain compiles for H / Hkv Q heads per K/V head."""
+    the call's buffers. H is a multiple of Hkv: the chain compiles for H / Hkv Q heads per K/V head.
+    With page_table the caller has folded Q to Hkv heads and K/V use the HND layout of the pool.
+    """
     B, SQ, H, _ = q.shape
-    SK = k.shape[1]
+    grouped = buffers["score_scale"].ndim == 2
+    page_size = 0 if page_table is None else k.shape[2]
+    SK = k.shape[1] if page_table is None else page_table.shape[1] * page_size
+    pitches = token_pitches(q, k, v)
+    if page_table is not None:
+        # Paged K/V are HND views of the pool. Keep the actual distance between pages
+        # to allow interleaved K and V planes, with 128 contiguous BF16 values per row.
+        pitches = pitches[0], HEAD_DIM * 2, HEAD_DIM * 2
     dev = q.device
     nsm = num_sms(dev)
     separate = comp.bases == "separate"
     qk_smoothing = comp.qk_smoothing
-    grids = _grids(B, SQ, SK, H, nsm, comp.rank, separate, qk_smoothing)
+    grids = _grids(B, SQ, SK, H, nsm, comp.rank, separate, qk_smoothing, grouped=grouped)
     with_grams = comp.grams is not None
     # only the layout of a kernel package with a hot tile holds its buffer
-    hot = "hot" in buffers and hot_call(lens, B, H, k.shape[2], SK)
+    hot = not grouped and "hot" in buffers and hot_call(lens, B, H, k.shape[2], SK)
     nscore, score_rows_addr, score_chunks, spans, span = 0, 0, 1, 1, 0
     if hot:
         score_rows = sample_rows(SQ, dev, comp.rank)
@@ -443,8 +518,10 @@ def run(
         separate,
         with_grams,
         qk_smoothing,
-        H // k.shape[2],
+        H // k.shape[2] if page_table is None else 1,
         hot,
+        grouped,
+        page_size,
     )
     neig, rows, ut = grids.neig, (comp.rows_q, comp.rows_k), basis(buffers, comp.bases)
     if comp.basis is not None:
@@ -466,11 +543,14 @@ def run(
         km_addr,
         buffers["hot"].data_ptr() if hot else 0,
         score_rows_addr,
+        page_table.data_ptr() if page_table is not None else 0,
+        k.stride(0) * k.element_size() if page_table is not None else 0,
+        k.shape[0] if page_table is not None else 0,
         B,
         SQ,
         SK,
         H,
-        *token_pitches(q, k, v),
+        *pitches,
         *(r.shape[-1] if r is not None else 0 for r in rows),
         key_tiles(SQ),
         key_tiles(SK),

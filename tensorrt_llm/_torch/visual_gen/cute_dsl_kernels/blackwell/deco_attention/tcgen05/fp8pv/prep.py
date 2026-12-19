@@ -85,7 +85,7 @@ from ..prep.basis import (
     eig_smooth_kernel,
 )
 from ..prep.encode import encode_kernel, encode_threads, mxfp8_finalize_kernel
-from ..prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel, qk_smooth_kernel
+from ..prep.qk_pass import QK_THREADS, X_STAGES, paged_k_layout, qk_kernel, qk_smooth_kernel
 from .softmax import MIN_SCORE_LOG2
 from .v_pass import V_BLOCK, V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
 
@@ -110,6 +110,7 @@ def _launch_chain(
     rotation_t: Int64,
     hot: Hot,
     hot_args: tuple,
+    page_table: Int64,
     stream: cuda.CUstream,
     config: tuple,
 ) -> None:
@@ -133,10 +134,12 @@ def _launch_chain(
         qk_smoothing,
         head_groups,
         with_hot,
+        grouped,
+        page_size,
     ) = config
     # the shape of the call, and the sizes of its launches that follow from it
     B, SQ, H = (Int32(n) for n in q.shape[:3])
-    SK = Int32(k.shape[1])
+    SK = Int32(k4.shape[1]) if page_size else Int32(k.shape[1])
     BH = B * H
     NB = (SQ + (KEY_TILE - 1)) // KEY_TILE
     NBK = (SK + (KEY_TILE - 1)) // KEY_TILE
@@ -151,7 +154,8 @@ def _launch_chain(
         launch_q_mean(hot, shape, q, SQ, QP, score_rows, nscore, stream)
         launch_score(hot, shape, k, KP, score_chunks, stream)
         launch_select(hot, shape, spans, span, stream)
-    clear_kernel(gmax).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+    groups = BH if grouped else 1
+    clear_kernel(gmax).launch(grid=(groups, 1, 1), block=(32, 1, 1), stream=stream)
     if eig:
         NQ = Int32(rows_q.shape[-1])
         eig_args = (
@@ -198,6 +202,8 @@ def _launch_chain(
         with_lens,
         with_hot,
         head_groups,
+        page_table,
+        page_size,
     )
     ve = v_encode_kernel(
         v,
@@ -215,16 +221,21 @@ def _launch_chain(
         with_lens,
         with_hot,
         head_groups,
+        page_table,
+        page_size,
+        bool(page_size and qk_dtype == "nvfp4"),
     )
+    # Paged V needs more registers for row addresses and unrolled loads.
+    v_residency = 2 if page_size else V_CTAS_PER_SM
     vs.launch(
         grid=(v_grid, 1, 1),
         block=(V_THREADS, 1, 1),
-        min_blocks_per_mp=V_CTAS_PER_SM,
+        min_blocks_per_mp=v_residency,
         use_pdl=pdl and eig,
         stream=stream,
     )
     ve.launch(
-        grid=(v_grid, 1, 1), block=(V_THREADS, 1, 1), min_blocks_per_mp=V_CTAS_PER_SM, stream=stream
+        grid=(v_grid, 1, 1), block=(V_THREADS, 1, 1), min_blocks_per_mp=v_residency, stream=stream
     )
     tiled_mma = sm100_utils.make_trivial_tiled_mma(
         BFloat16,
@@ -241,13 +252,22 @@ def _launch_chain(
     tma_q = cute.nvgpu.make_tiled_tma_atom_A(
         op, _gemm_view(q), a_layout, (128, 128, 128), tiled_mma
     )
-    tma_k = cute.nvgpu.make_tiled_tma_atom_A(
-        op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
-    )
+    if page_size:
+        # [physical pages, Hkv, page size, D] is a strided plane of the combined K/V pool.
+        k_pages = cute.make_tensor(
+            k.iterator, cute.group_modes(cute.select(k.layout, mode=[2, 3, 1, 0]), 2, 4)
+        )
+        tma_k = cpasync.make_tiled_tma_atom(
+            op, k_pages, paged_k_layout(a_layout, page_size)[0], (page_size, HEAD_DIM)
+        )
+    else:
+        tma_k = cute.nvgpu.make_tiled_tma_atom_A(
+            op, _gemm_view(k), a_layout, (128, 128, 128), tiled_mma
+        )
     sf_dst_q = q_sf if qk_dtype == "mxfp8" else q_sfv
     sf_dst_k = k_sf if qk_dtype == "mxfp8" else k_sfv
     qk_args = (tiled_mma, tma_q, tma_k, hadamard, ut_q, ut_k, q4, k4, sf_dst_q, sf_dst_k, gmax)
-    shape_args = (SQ, SK, H, NB, NBK, ntiles, lens)
+    shape_args = (SQ, SK, H, NB, NBK, ntiles, lens, page_table, page_size)
     if qk_smoothing:
         qkp = qk_smooth_kernel(
             *qk_args,
@@ -262,15 +282,29 @@ def _launch_chain(
         )
     else:
         qkp = qk_kernel(*qk_args, *shape_args, rank, with_lens, separate, head_groups, qk_dtype)
-    qkp.launch(grid=(qgrid, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
+    qkp.launch(grid=(qgrid, groups, 1), block=(QK_THREADS, 1, 1), stream=stream)
     if qk_dtype == "mxfp8":
         mxfp8_finalize_kernel(gmax, score_scale, v8_scale).launch(
-            grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            grid=(1, groups, 1), block=(32, 1, 1), stream=stream
         )
     else:
+        heads = 1 if grouped else BH
         encode_kernel(
-            q_sfv, k_sfv, q_sf, k_sf, gmax, score_scale, BH * NB, BH * NBK, v8_scale, min_prod, rank
-        ).launch(grid=(egrid, 1, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream)
+            q_sfv,
+            k_sfv,
+            q_sf,
+            k_sf,
+            gmax,
+            score_scale,
+            heads * NB,
+            heads * NBK,
+            v8_scale,
+            min_prod,
+            rank,
+            lens.kv if page_size else None,
+        ).launch(
+            grid=(egrid, groups, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream
+        )
     if with_hot:
         channels = qk_channels(rank, qk_dtype, mxfp8_k=target.mxfp8_mma_k())
         row_bytes, atoms = qk_row_bytes(channels, qk_dtype), qk_scale_atoms(channels, qk_dtype)
@@ -280,7 +314,10 @@ def _launch_chain(
 def _make_host(config: tuple) -> Callable:
     """Return the host function that launches the chain of a configuration on its `stream` argument.
 
-    config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype, qk_smoothing, head_groups, hot).
+    config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype, qk_smoothing, head_groups,
+    hot, grouped, page_size). Grouped Q already folds each KV head's query heads into its token dimension. Its
+    Q/K and V reductions keep independent maxima for each (batch, KV head). Nonzero page_size selects HND
+    planes and physical page lookup in the K TMA and V passes.
     head_groups: the Q heads per K/V head; k and v hold H / head_groups heads, and the eigensolver, the V scan and
     encode and the Q/K pass read their head h // head_groups for head h of q. Every operand keeps H heads.
     """
@@ -331,6 +368,7 @@ def _make_host(config: tuple) -> Callable:
         k_mean: Int64,
         rotation_t: Int64,
         score_rows: Int64,
+        page_table: Int64,
         stream: cuda.CUstream,
     ):
         _launch_chain(
@@ -346,6 +384,7 @@ def _make_host(config: tuple) -> Callable:
             rotation_t,
             Hot(hot_q_sum, hot_score, hot_perm, hot_moved, hot_pairs, hot_npairs, hot_cands, None),
             (score_rows, nscore, score_chunks, spans, span),
+            page_table,
             stream,
             config,
         )
@@ -380,6 +419,8 @@ def scratch(
     bases: str,
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> Layout:
     """Return the scratch of the chain at this shape (SQ query and SK key tokens), rank, bases, QK format and
     qk_smoothing, name -> (dtype, shape)."""
@@ -387,7 +428,7 @@ def scratch(
     atoms = qk_scale_atoms(qk_channels(rank, qk), qk)
     directions = eig_directions(rank)
     out: Layout = {
-        "gmax": (torch.float32, (GMAX_WORDS,)),
+        "gmax": (torch.float32, (B * H, GMAX_WORDS) if grouped else (GMAX_WORDS,)),
         **(
             {
                 "uT": (
@@ -404,7 +445,7 @@ def scratch(
         out["k_sfv"] = (torch.bfloat16, (B, H, NBK, atoms, 512))
     if qk_smoothing:
         out["transform"] = (torch.uint8, (B, H, TRANSFORM_BYTES))
-    if hot_tile(SK):
+    if not grouped and hot_tile(SK):
         out.update(hot_buffers(B, H, SK))
     return out
 
@@ -424,6 +465,8 @@ def run(
     lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
+    *,
+    page_table: torch.Tensor | None = None,
 ) -> None:
     """Fill the operands of a call (buffers: the buffers of the call, the layout of this package) from raw BF16 q, k, v.
 
@@ -436,7 +479,9 @@ def run(
     * With a hot tile (hot_call) the key scores take the default draw of sample_rows over SQ.
     """
     B, SQ, H, _ = q.shape
-    SK = k.shape[1]
+    page_size = 0 if page_table is None else k.shape[2]
+    grouped = buffers["score_scale"].dim() == 2
+    SK = buffers["k4"].shape[1]
     NB, NBK = key_tiles(SQ), key_tiles(SK)
     dev = q.device
     nsm = num_sms(dev)
@@ -474,9 +519,9 @@ def run(
     )
     nk, rows_k_addr = (rows_k.shape[-1], rows_k.data_ptr()) if two_row_sets else (0, 0)
     rows_mode = None if lens is None else (eig and rows_q.dim() == 2, eig and map_rows)
-    # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
-    # free SM is launched on the SMs that the eigensolver launch leaves free (at least V_SMALL_PASS_MIN_SMS, at most
-    # the device's); a larger one on every SM.
+    # V_CTAS_PER_SM caps both V grids even when paged launches request two resident CTAs per SM.
+    # The scan can overlap the eigensolver. For at most V_SMALL_PASS_BYTES per free SM, size the grid
+    # for the free SMs (clamped between V_SMALL_PASS_MIN_SMS and nsm). Larger passes use all SMs.
     eig_ctas = BH * (2 if separate else 1) if eig else 0
     free = min(nsm, max(nsm - eig_ctas, V_SMALL_PASS_MIN_SMS))
     v_sms = free if eig_ctas < nsm and B * SK * H * 16 * 40 <= V_SMALL_PASS_BYTES * free else nsm
@@ -485,11 +530,16 @@ def run(
     v_counted = int(eig_ctas > 0 and v_sms + min(eig_ctas, nsm) > nsm)
     qgrid = min(nsm, BH * (NB + NBK))
     egrid = min(ENCODE_CTAS_PER_SM * nsm, BH * max(NB, NBK))
+    if grouped:
+        # Aim for one Q/K wave, but keep at least two CTAs per (batch, KV head) row when
+        # there are fewer rows than SMs. A long prefix cannot borrow idle CTAs from shorter rows.
+        qgrid = max(2, qgrid // BH) if BH < nsm else 1
+        egrid = (egrid + BH - 1) // BH
     q_sfv = buffers["q_sfv"] if qk == "nvfp4" else gmax
     k_sfv = buffers["k_sfv"] if qk == "nvfp4" else gmax
     tensors = (q, k, v, rows_q, hadamard(dev), *(buffers[n] for n in _HOST_OPERANDS))
     tensors += (gmax, ut_q, q_sfv, k_sfv)
-    hot = hot_call(lens, B, H, k.shape[2], SK)
+    hot = not grouped and hot_call(lens, B, H, k.shape[2], SK)
     nscore, score_rows_addr, score_chunks, spans, span = 0, 0, 1, 1, 0
     if hot:
         tensors += hot_views(buffers["hot"], B, H, SK)[:7]
@@ -525,8 +575,10 @@ def run(
         grams is not None,
         qk,
         qk_smoothing,
-        H // k.shape[2],
+        1 if page_size else H // k.shape[2],
         hot,
+        grouped,
+        page_size,
     )
     values = (
         gram_weight,
@@ -536,8 +588,9 @@ def run(
         records_addr,
         k_mean_addr,
         rot_t_addr,
+        score_rows_addr,
+        0 if page_table is None else page_table.data_ptr(),
     )
-    values += (score_rows_addr,)
 
     # the chain compiles per device and configuration (_make_host)
     def make():

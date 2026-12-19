@@ -171,6 +171,8 @@ def merge_partial_kernel(
     split: Int32,
     unit0: Int32,
     lens_ptr,
+    *,
+    grouped: cutlass.Constexpr,
 ):
     """Merge the split key-range pieces of unit unit0 + CTA index, in the thread mapping of the attention.
 
@@ -186,6 +188,8 @@ def merge_partial_kernel(
     qt = unit % nQ
     hh = (unit // nQ) % H
     bb = unit // (nQ * H)
+    if cutlass.const_expr(grouped):
+        vs_ptr = vs_ptr + unit // nQ
     warp = tidx >> 5
     lane = tidx & 31
     g = lane >> 2

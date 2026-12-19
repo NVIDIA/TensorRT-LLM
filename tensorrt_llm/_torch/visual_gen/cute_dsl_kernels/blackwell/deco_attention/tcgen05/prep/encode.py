@@ -33,7 +33,8 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f
 from ...common.mem import gptr, load_invariant, sptr, store_vector
 from ...constants import E4M3_MAX, HEAD_DIM, QK_BLOCK, qk_channels, qk_scale_atoms
-from .basis import GMAX_Q, GMAX_V
+from ..valid_len import valid_len
+from .basis import GMAX_Q, GMAX_V, gmax_addr
 
 ENC_G = 4  # Q/K scale tiles per staging round
 
@@ -46,6 +47,13 @@ def encode_pad128(byte_offset):
 def _gmax(gb, word):
     """Return float word `word` of gmax (at address gb): written by the earlier launches and only read by this one."""
     return load_invariant(Float32, gb + Int64(4 * word))
+
+
+def _scale_addr(scale, bh):
+    base = Int64(scale.iterator.toint())
+    if len(scale.shape) == 2:
+        return base + Int64(bh) * Int64(4)
+    return base
 
 
 def sfv_tile_bytes(channels):
@@ -82,6 +90,7 @@ def encode_kernel(
     v8_scale: cute.Tensor,
     MIN_PROD: cutlass.Constexpr,
     RANK: cutlass.Constexpr,
+    k_lens,
 ):
     """Encode the scales of the ntile_q tiles of Q' and the ntile_k tiles of K' of RANK = (r_q, r_k) on the
     encode_threads threads of a CTA of its QK build, ENC_G tiles of each per round.
@@ -92,7 +101,7 @@ def encode_kernel(
       so the Q and the K UE4M3 scales each shrink by about its square root and neither side underflows.
     """
     et, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
+    bidx, bh, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     smem = utils.SmemAllocator()
     r_q, r_k = RANK
@@ -108,7 +117,7 @@ def encode_kernel(
         1 if c * QK_BLOCK < r_q else 2 if c * QK_BLOCK < r_q + r_k else 0
         for c in range((channels - HEAD_DIM) // QK_BLOCK)
     ]
-    gb = Int64(gmax.iterator.toint())
+    gb = gmax_addr(gmax, bh)
     gq0, gq1, gq2, gk0, gk1, gk2 = (
         pow2_ceil_448(_gmax(gb, word)) for word in range(GMAX_Q, GMAX_V)
     )
@@ -128,6 +137,20 @@ def encode_kernel(
     ksb = Int64(k_sfv.iterator.toint())
     qfb = Int64(q_sf.iterator.toint())
     kfb = Int64(k_sf.iterator.toint())
+    if cutlass.const_expr(len(gmax.shape) == 2):
+        # Each grid row encodes the tiles of its (batch, head) with that group's maxima.
+        q_off = Int64(bh) * Int64(ntile_q)
+        k_off = Int64(bh) * Int64(ntile_k)
+        qsb = qsb + q_off * Int64(sfv_bytes)
+        ksb = ksb + k_off * Int64(sfv_bytes)
+        qfb = qfb + q_off * Int64(512 * atoms)
+        kfb = kfb + k_off * Int64(512 * atoms)
+    if cutlass.const_expr(k_lens is not None):
+        # Preserve full-capacity strides above. Only encode tiles the attention will read.
+        b = bh // Int32(k_sfv.shape[1])
+        ntile_k = (valid_len(k_lens, b, ntile_k * 128) + 127) >> 7
+        # The paired loader needs a safe dummy source for a zero-length prefix.
+        ksb = Int64(cutlass.select_(ntile_k > 0, ksb, qsb))
     lim = Float32(E4M3_MAX)
     for tb0 in cutlass.range(bidx * ENC_G, cutlass.max(ntile_q, ntile_k), gdim * ENC_G):
         wq = []
@@ -135,6 +158,8 @@ def encode_kernel(
         for g in cutlass.range_constexpr(ENC_G):
             tq = cutlass.min(tb0 + g, ntile_q - 1)
             tk = cutlass.min(tb0 + g, ntile_k - 1)
+            if cutlass.const_expr(k_lens is not None):
+                tk = cutlass.max(tk, Int32(0))
             wq.append(
                 load_invariant(Uint32, qsb + Int64(tq) * Int64(sfv_bytes) + Int64(et * 16), 4)
             )
@@ -230,11 +255,9 @@ def encode_kernel(
                         )
         cute.arch.sync_threads()
     if bidx == 0 and et == 0:
+        cute.arch.store(gptr(Uint32, _scale_addr(score_scale, bh)), f2u(prod / Float32(128.0)))
         cute.arch.store(
-            gptr(Uint32, Int64(score_scale.iterator.toint())), f2u(prod / Float32(128.0))
-        )
-        cute.arch.store(
-            gptr(Uint32, Int64(v8_scale.iterator.toint())), f2u(pow2_ceil_448(_gmax(gb, GMAX_V)))
+            gptr(Uint32, _scale_addr(v8_scale, bh)), f2u(pow2_ceil_448(_gmax(gb, GMAX_V)))
         )
 
 
@@ -249,10 +272,11 @@ def mxfp8_finalize_kernel(
     v8_scale = pow2_ceil_448(gmax[GMAX_V])."""
     tidx, _, _ = cute.arch.thread_idx()
     if tidx == 0:
-        gb = Int64(gmax.iterator.toint())
+        _, bh, _ = cute.arch.block_idx()
+        gb = gmax_addr(gmax, bh)
         cute.arch.store(
-            gptr(Uint32, Int64(score_scale.iterator.toint())), f2u(Float32(1.0 / float(HEAD_DIM)))
+            gptr(Uint32, _scale_addr(score_scale, bh)), f2u(Float32(1.0 / float(HEAD_DIM)))
         )
         cute.arch.store(
-            gptr(Uint32, Int64(v8_scale.iterator.toint())), f2u(pow2_ceil_448(_gmax(gb, GMAX_V)))
+            gptr(Uint32, _scale_addr(v8_scale, bh)), f2u(pow2_ceil_448(_gmax(gb, GMAX_V)))
         )

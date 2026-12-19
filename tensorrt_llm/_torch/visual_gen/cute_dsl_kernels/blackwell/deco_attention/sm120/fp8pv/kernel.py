@@ -578,7 +578,19 @@ def run_unit(
 
 @cute.jit
 def unit_body(
-    ops, lens_ptr, vs_ptr, o_ptr, part_ptr, SQ, SK, H, split, n_full, bid, rescale_threshold
+    ops,
+    lens_ptr,
+    vs_ptr,
+    o_ptr,
+    part_ptr,
+    SQ,
+    SK,
+    H,
+    split,
+    n_full,
+    bid,
+    rescale_threshold,
+    grouped: cutlass.Constexpr,
 ):
     """Run the CTA body: a whole unit (bid < n_full) or a key-range piece of a unit of the split tail.
 
@@ -597,6 +609,12 @@ def unit_body(
     whole = bid < n_full
     unit = Int32(cutlass.select_(whole, bid, n_full + (bid - n_full) // split))
     st = cta_state(tidx, unit % nQ, (unit // nQ) % H, unit // (nQ * H), DIST, rescale_threshold)
+    if cutlass.const_expr(grouped):
+        # Both pointers address FP32 elements. Split pieces of a unit use the same head.
+        bh = unit // nQ
+        q_ptr, qsf_ptr, ss_ptr, flags_ptr, tiles = ops
+        ops = (q_ptr, qsf_ptr, ss_ptr + bh, flags_ptr, tiles)
+        vs_ptr = vs_ptr + bh
     # a whole unit counts as the only piece of one
     piece = Int32(cutlass.select_(whole, Int32(0), (bid - n_full) % split))
     parts = Int32(cutlass.select_(whole, Int32(1), split))
@@ -660,6 +678,7 @@ def attn_kernel(
     lens_ptr,
     *,
     rescale_threshold: cutlass.Constexpr,
+    grouped: cutlass.Constexpr,
 ):
     """Run the attention: CTAs 0 .. n_full - 1 take whole query tiles, the others key-range pieces of the split tail.
 
@@ -688,4 +707,5 @@ def attn_kernel(
         n_full,
         Int32(bid_),
         rescale_threshold,
+        grouped,
     )

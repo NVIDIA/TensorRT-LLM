@@ -42,11 +42,11 @@ from ..prep.basis import (
     scan_max,
     scan_max_word,
     store_slot,
-    tok_addr,
     v_rows,
     vpass_tiles,
     vscan_tiles,
 )
+from ..prep.kv import kv_rows, v_partition, v_scan_coords, v_scan_partition
 from ..ptx.nvfp4pv import e4m3_to_f32
 from ..ptx.shared import ld_global_nc_b32_hint_pred
 from ..valid_len import valid_len
@@ -157,30 +157,33 @@ def _vscan_gs(
     tid: Int32,
     sb: Int32,
     lens_p,
+    grouped: cutlass.Constexpr,
+    pages,
+    page_size: cutlass.Constexpr,
 ):
     """max|v - vbar| over all of V, grid-stride: item = (batch, 16-key group, head, 8-channel chunk). Writes slot
     cta. lens_p: as in _vscan. head_groups: as in stage_rows."""
     NG = (SK + 15) >> 4
-    nitems = B * NG * H * 16
+    slot = cta
+    cta, ncta, tiles, group = v_scan_partition(cta, ncta, B, H, NG, grouped)
+    nitems = tiles * 16
     mx = Float32(0.0)
     for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
         cc = it & 15
-        rest = it >> 4
-        hh = rest % H
-        rest = rest // H
-        gg = rest % NG
-        bb = rest // NG
+        bb, hh, gg = v_scan_coords(it >> 4, NG, H, group)
         k0 = gg * 16
         nk = valid_len(lens_p, bb, SK)
         cnt = cutlass.min(nk - k0, 16)
         hv = hh // head_groups
-        base = tok_addr(v_p, bb, k0, hv, SK, VP) + Int64(cc * 16)
+        base, base8, valid, valid8 = kv_rows(
+            v_p, bb, k0, hv, SK, VP, Int64(cc * 16), pages, page_size
+        )
         # with lengths: a 16-key group without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or k0 < nk
         if live:
-            sums, vmx, vmn = group16(base, Int64(VP), cnt)
+            sums, vmx, vmn = group16(base, Int64(VP), cnt, base8=base8, page_valid=(valid, valid8))
             mx = _fold(sums, vmx, vmn, Float32(cnt), None, mx)
-    store_slot(mx, tid, sb, vmax_p, cta)
+    store_slot(mx, tid, sb, vmax_p, slot)
 
 
 @cute.jit
@@ -279,6 +282,9 @@ def basis_kernel(
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
     k_mean_p=None,
+    grouped: cutlass.Constexpr = False,
+    pages=None,
+    page_size: cutlass.Constexpr = 0,
 ):
     """The basis launch of the NVFP4-PV kernel: basis_cta with the scan and the pass of V'. head_groups: the Q heads
     per head of k and v (chain.make_host). lens: None, or the valid lengths (constants.Lens)."""
@@ -301,7 +307,21 @@ def basis_kernel(
         grams,
         FUSED,
         lambda cta, tid, sb: _vscan_gs(
-            v_p, vmax_p, B, SK, H, VP, head_groups, cta, nspare, tid, sb, lens_p
+            v_p,
+            vmax_p,
+            B,
+            SK,
+            H,
+            VP,
+            head_groups,
+            cta,
+            nspare,
+            tid,
+            sb,
+            lens_p,
+            grouped,
+            pages,
+            page_size,
         ),
         # thread = (16-key group, 8-channel chunk); the mean of a lane's group is over its own keys
         lambda ntiles, tid, sb: vscan_tiles(
@@ -341,12 +361,18 @@ def v_kernel(
     lens_p,
     *,
     head_groups: cutlass.Constexpr,
+    grouped: cutlass.Constexpr = False,
+    pages=None,
+    page_size: cutlass.Constexpr = 0,
 ):
     """One 128-key tile of one (batch, head) per iteration: thread (group of 16 keys, 8-channel chunk) loads
     16 x 16 bytes; V' codes and scales are transposed through smem ([e][chunk][64 B] / [channel][8 B]). lens_p: as in
     _vpass. head_groups: as in stage_rows."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
+    cta, nspare, vmax_p, v4s_p, item_lo, item_hi = v_partition(
+        cta, ncta, nitems, TK, nspare, vmax_p, v4s_p, grouped, lens_p, H
+    )
     smem = SmemAllocator()
     buf = smem.allocate_array(Uint32, (64 + 2048 + 256), byte_alignment=128)
     red = Int32(buf.toint())
@@ -361,8 +387,6 @@ def v_kernel(
     grp = lane & 7
     cc = (lane >> 3) + 4 * warp
     rstride = Int64(VP)
-    item_lo = (cta * nitems) // ncta
-    item_hi = ((cta + 1) * nitems) // ncta
     for item in cutlass.range(item_lo, item_hi, unroll=1):
         bh = item // TK
         tile = item - bh * TK
@@ -372,7 +396,9 @@ def v_kernel(
         nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk)
         hv = hh // head_groups
-        base = tok_addr(v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP) + Int64(cc * 16)
+        base, base8, valid, valid8 = kv_rows(
+            v_p, bb, cutlass.min(k0, SK - 1), hv, SK, VP, Int64(cc * 16), pages, page_size
+        )
         img = img_p + Int64(item) * STAGE
         live = cutlass.const_expr(lens_p is None) or tile * 128 < nk
         if live:
@@ -380,7 +406,10 @@ def v_kernel(
             sums = [Float32(0.0)] * 8
             for kk in cutlass.range_constexpr(16):
                 w = ld_global_nc_b32_hint_pred(
-                    base + rstride * kk, Int32(kk < cnt), "evict_first", 4
+                    (base8 if kk >= 8 else base) + rstride * (kk % 8),
+                    Int32(kk < cnt) & (valid8 if kk >= 8 else valid),
+                    "evict_first",
+                    4,
                 )
                 for e in cutlass.range_constexpr(4):
                     wv[kk * 4 + e] = w[e]

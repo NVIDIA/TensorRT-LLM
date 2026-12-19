@@ -27,6 +27,7 @@ from .api import (
     token_rows,
     workspace_size,
 )
+from .constants import PAGE_SIZES
 from .inputs import (
     basis_inputs,
     capture_graph,
@@ -38,9 +39,11 @@ from .inputs import (
     sample_rows,
     smoothing_basis_inputs,
 )
+from .paged import paged_workspace_size, prepare_paged
 from .target import default_rank
 
 __all__ = [
+    "PAGE_SIZES",
     "TENSOR_ALIGNMENT",
     "attention",
     "basis_inputs",
@@ -51,7 +54,9 @@ __all__ = [
     "modality_grams",
     "modality_grams_and_k_mean",
     "modality_k_mean",
+    "paged_workspace_size",
     "prepare",
+    "prepare_paged",
     "pv_formats",
     "qk_formats",
     "rank_pair",
