@@ -1971,10 +1971,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             if self._ctx_prompt_records is not None:
                 self._ctx_prompt_records.prune_proofs(live_ids)
 
+        fresh_handoff_attempt = False
         if self._gen_handoff_seat:
-            if made_progress or stalled_gen_id is None:
+            if made_progress:
                 self._handoff_last_attempt.clear()
-            else:
+            elif stalled_gen_id is not None:
+                # Count stalls only after a full rotation tries each blocked request once.
+                # Otherwise _detect_deadlock can fail a holder before a runnable decode.
+                fresh_handoff_attempt = stalled_gen_id not in self._handoff_last_attempt
                 # Track the request that actually failed, never its untried victims.
                 self._handoff_last_attempt[stalled_gen_id] = self._sched_iter
                 if len(self._handoff_last_attempt) > len(requests_list):
@@ -1989,7 +1993,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             inflight_request_ids,
             pending_ctx + starved_ctx,
             preempted_ids,
-            made_progress=made_progress,
+            made_progress=made_progress or fresh_handoff_attempt,
         )
         if disagg_gate is not None and disagg_gate.num_skipped:
             logger.debug(
@@ -2141,7 +2145,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         waste prefetch budget on demoted long prefills."""
         self._prefetch_hold_seen: set[int] = set()
         self._prefetch_hold_now: frozenset[int] = frozenset()
-        self._prefetch_finish_only: set[int] = set()
         self._prefetch_hold_iter = -1
         self._prefetch_hold_armed = False
         self._prefetch_hold_counters: Counter = Counter()
@@ -2201,15 +2204,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted pass: from the next pass that request takes every budget until its prefill ends,
         and a held request would wait for all of it."""
         manager = self.kv_cache_manager
-        if self._prefetch_finish_only:
-            # A yielded request may start another partial prefill once the
-            # competing prefill no longer pins pages.
-            if any(not req.is_first_context_chunk for req in pending_ctx):
-                self._prefetch_finish_only.intersection_update(
-                    req.py_request_id for req in pending_ctx if req.is_first_context_chunk
-                )
-            else:
-                self._prefetch_finish_only.clear()
         if not manager.context_prefetch_block_limit:
             self._prefetch_hold_armed = False
             self._prefetch_hold_now = frozenset()
@@ -2289,7 +2283,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             return pending_ctx
         self._prefetch_hold_now = frozenset(req.py_request_id for req in hold)
-        self._prefetch_finish_only.update(self._prefetch_hold_now)
         counters["held"] += len(hold)
         return pending_ctx[:fit_start] + pending_ctx[end:] + hold
 
@@ -3465,13 +3458,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # as on an exhausted budget.
                 return ScheduleAction.SKIP, 0, False
         if (
-            self._prefetch_finish_only
+            self._prefetch_hold_now
             and chunk_size < context_remaining
-            and req.py_request_id in self._prefetch_finish_only
+            and req.py_request_id in self._prefetch_hold_now
         ):
-            # Reuse may have fallen or another request consumed part of this
-            # pass. Release the first-chunk claim rather than pinning a second
-            # incomplete prefill. A full chunk still has to pass KV allocation.
+            # Another request consumed part of this pass, or reuse fell below
+            # the estimate. Release the first-chunk claim rather than pinning a
+            # partial prefill in the pass it yielded. A full chunk still has to
+            # pass KV allocation.
             return ScheduleAction.SKIP, 0, False
         budget_chunk_size = chunk_size
         # Decoder queries are a subset of these physical Encoder rows, including

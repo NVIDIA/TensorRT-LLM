@@ -8394,6 +8394,12 @@ class KVCacheManagerV2(BaseResourceManager):
         limit = end // self.tokens_per_block * self.tokens_per_block
         return None if limit == kv_cache.num_committed_tokens else limit
 
+    def _context_reuse_limit(
+        self, req: LlmRequest, reuse_limit: int | None = None
+    ) -> int | None:
+        """Effective reuse depth cap for ``req``, narrowed by layout or lifecycle constraints."""
+        return reuse_limit
+
     def _context_reuse_tokens(
         self, req: LlmRequest, reuse_limit: int | None = None
     ) -> Sequence[TokenIdExt]:
@@ -8401,7 +8407,8 @@ class KVCacheManagerV2(BaseResourceManager):
         stay comparable with KV cache events, the cache-aware router and disagg peers.
         """
         all_tokens = self._reuse_token_source(req)
-        reuse_end = self._context_reuse_end(len(all_tokens), reuse_limit)
+        effective_limit = self._context_reuse_limit(req, reuse_limit)
+        reuse_end = self._context_reuse_end(len(all_tokens), effective_limit)
         return self._augment_tokens_for_block_reuse(all_tokens, req, end=reuse_end)
 
     def _context_reuse_end(self, length: int, reuse_limit: int | None) -> int:
@@ -12505,10 +12512,13 @@ class KVCacheManagerV2(BaseResourceManager):
         claim_limit = self.context_reuse_claim_limit(req)
         if claim_limit == 0:
             return None, 0, None
-        evidence = self._context_reuse_end(len(self._reuse_token_source(req)), claim_limit)
+        effective_limit = self._context_reuse_limit(req, claim_limit)
+        if effective_limit is not None and effective_limit <= 0:
+            return None, 0, None
+        evidence = self._context_reuse_end(len(self._reuse_token_source(req)), effective_limit)
         claimable = max(evidence - self.reuse_match_backoff, 0)
-        if claim_limit is not None:
-            claimable = min(claimable, claim_limit)
+        if effective_limit is not None:
+            claimable = min(claimable, effective_limit)
         alignment = self._connector_reuse_match_alignment()
         if alignment > 1:
             claimable = claimable // alignment * alignment

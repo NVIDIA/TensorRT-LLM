@@ -199,23 +199,40 @@ def test_release_exits_a_bound_dwdp_manager_after_the_caches(
     manager.__exit__.assert_called_once_with(None, None, None)
 
 
-def test_release_stops_leftover_helper_before_preserving_kv_cache(executor):
+@pytest.mark.parametrize("stop_raises", [False, True])
+def test_release_stops_leftover_helper_before_preserving_kv_cache(
+    executor, stop_raises, monkeypatch
+) -> None:
     ex, events = executor
     ex._is_kv_manager_v2 = True
     ex._defer_generation_only_release = True
     ex._kv_host_helper = object()
     cache = ex.resource_manager.resource_managers[ResourceManagerType.KV_CACHE_MANAGER]
     ex.kv_cache_manager = cache
-    cache.stop_host_helper = lambda: events.append("stop_helper")
+
+    def stop_host_helper():
+        events.append("stop_helper")
+        if stop_raises:
+            raise RuntimeError("deferred close failed")
+
+    cache.stop_host_helper = stop_host_helper
     cache.enable_deferred_close = lambda enabled: events.append(("defer", enabled))
     ex.kv_connector_manager = Mock()
     ex.kv_connector_manager.shutdown.side_effect = lambda: events.append("connector")
+    log_error = Mock()
+    monkeypatch.setattr(executor_module.logger, "error", log_error)
 
     ex.release_resources(preserve_kv_cache_managers=True)
 
     assert ex._kv_host_helper is None
     assert events[:5] == ["stop", "join", "stop_helper", ("defer", False), "connector"]
     assert "cache" not in events
+    if stop_raises:
+        log_error.assert_called_once()
+        msg = log_error.call_args.args[0]
+        assert "deferred close failed" in msg and "Traceback" in msg
+    else:
+        log_error.assert_not_called()
 
 
 def test_release_before_worker_start_does_not_wait_for_shutdown(executor):

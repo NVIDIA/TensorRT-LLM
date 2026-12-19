@@ -3984,11 +3984,20 @@ class PyExecutor:
                 return False
             if self.worker_started:
                 self.worker_thread.join()
-            # Drain any remaining KV work before tearing down its resources,
-            # even when profiling keeps the manager for in-place expansion.
+            # Drain remaining KV work before tearing down its resources, even
+            # when profiling keeps the manager for in-place expansion. This
+            # also stops the helper when the overlap loop exits on a raise.
+            # Log errors so KV connector shutdown still runs. A failed deferred
+            # close stays in _failed_deferred_closes for _shutdown_caches to
+            # retry and raise.
             if getattr(self, "_is_kv_manager_v2",
                        False) and self.kv_cache_manager is not None:
-                self._stop_kv_host_helper()
+                try:
+                    self._stop_kv_host_helper()
+                except Exception as e:
+                    logger.error(
+                        f"Error stopping KV host helper during teardown: "
+                        f"{e}\n{traceback.format_exc()}")
             # Stop the executor-thread pinning's remask thread, which restores
             # the masks it changed.
             pin_stop = getattr(self, "_pin_remask_stop", None)
@@ -14870,19 +14879,23 @@ class PyExecutor:
 
     @contextmanager
     def _kv_host_helper_scope(self):
-        """Keep deferred closes and background KV work inside the overlap loop."""
-        try:
-            if self._defer_generation_only_release:
-                config = getattr(self, "_execution_config", None)
-                self.kv_cache_manager.enable_deferred_close(
-                    True,
-                    context_only=(config.defer_context_only_release
-                                  if config is not None else False),
-                    generation_only=(config.defer_generation_only_release
-                                     if config is not None else True))
-            yield self._start_kv_host_helper()
-        finally:
-            self._stop_kv_host_helper()
+        """Keep deferred closes and background KV work inside the overlap loop.
+
+        Stops the helper here only on a normal exit. On an exception,
+        ``_release_execution_resources`` stops the helper so
+        ``_event_loop_wrapper`` arms the crash-kill watchdog first and keeps
+        the loop error.
+        """
+        if self._defer_generation_only_release:
+            config = getattr(self, "_execution_config", None)
+            self.kv_cache_manager.enable_deferred_close(
+                True,
+                context_only=(config.defer_context_only_release
+                              if config is not None else False),
+                generation_only=(config.defer_generation_only_release
+                                 if config is not None else True))
+        yield self._start_kv_host_helper()
+        self._stop_kv_host_helper()
 
     def _stop_kv_host_helper(self) -> None:
         try:

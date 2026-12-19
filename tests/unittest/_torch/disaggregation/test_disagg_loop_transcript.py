@@ -337,7 +337,7 @@ def test_executor_loop_overlap_flushes_deferred_closes(monkeypatch) -> None:
     )
 
 
-def test_overlap_failure_stops_the_helper_before_disabling_deferred_close(monkeypatch) -> None:
+def test_overlap_failure_leaves_helper_stop_to_teardown(monkeypatch) -> None:
     calls = []
     executor = _deferred_close_executor(monkeypatch, calls)
     executor._is_kv_manager_v2 = True
@@ -346,7 +346,12 @@ def test_overlap_failure_stops_the_helper_before_disabling_deferred_close(monkey
     executor.dist.mapping.has_tp.return_value = False
     manager = executor.kv_cache_manager
     manager.enable_host_helper = Mock()
-    manager.stop_host_helper = lambda: calls.append(("stop_host_helper",))
+
+    def stop_host_helper():
+        calls.append(("stop_host_helper",))
+        raise RuntimeError("helper stop failed")
+
+    manager.stop_host_helper = stop_host_helper
 
     def fail_iteration():
         assert executor._kv_host_helper is manager.enable_host_helper.return_value
@@ -356,12 +361,8 @@ def test_overlap_failure_stops_the_helper_before_disabling_deferred_close(monkey
     with pytest.raises(RuntimeError, match="iteration failed"):
         executor._executor_loop_overlap()
 
-    assert executor._kv_host_helper is None
-    assert calls == [
-        ("enable_deferred_close", True),
-        ("stop_host_helper",),
-        ("enable_deferred_close", False),
-    ]
+    assert executor._kv_host_helper is manager.enable_host_helper.return_value
+    assert calls == [("enable_deferred_close", True)]
 
 
 def test_executor_loop_overlap_flushes_deferred_closes_on_a_retried_iteration(monkeypatch) -> None:

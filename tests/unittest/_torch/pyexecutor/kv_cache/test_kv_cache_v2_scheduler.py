@@ -3759,7 +3759,8 @@ class TestDeadlockDetection:
         )
         sched._DEADLOCK_STALL_ITERS = 2
         reqs = [make_gen_request(11), make_gen_request(22)]
-        assert not sched.schedule_request(reqs, set()).failed_requests
+        for _ in range(len(reqs) + sched._DEADLOCK_STALL_ITERS - 1):
+            assert not sched.schedule_request(reqs, set()).failed_requests
         out = sched.schedule_request(reqs, set())
         assert mgr.try_allocate_generation.call_args.args[0] is reqs[1]
         assert ids(out.failed_requests) == [22]
@@ -4928,6 +4929,7 @@ class TestGenHandoffSeat:
         sched = make_scheduler(
             mgr, max_batch_size=len(requests), gen_handoff_seat=True, enable_recompute_pause=False
         )
+        sched._DEADLOCK_STALL_ITERS = 1
         lengths = {req.py_request_id: 128 for req in requests}
         lengths[33] = 80
 
@@ -4939,18 +4941,76 @@ class TestGenHandoffSeat:
             return lengths[rid] % 64 != 0
 
         mgr.try_allocate_generation.side_effect = allocate
-        for stalled in range(1, len(requests)):
+        for _ in range(len(requests) - 1):
             out = sched.schedule_request(requests, set())
             assert not out.generation_requests and out.paused_requests
-            assert sched._stalled_schedules == stalled
+            assert not out.failed_requests
+            assert sched._stalled_schedules == 0
         out = sched.schedule_request(requests, set())
         assert ids(out.generation_requests) == [33]
+        assert not out.failed_requests
         assert sched._stalled_schedules == 0
 
         # Progress restores decode-first ordering even when the receiver arrived first.
         mgr.try_allocate_generation.side_effect = lambda req: True
         out = sched.schedule_request(list(reversed(requests)) if received else requests, set())
         assert 11 in ids(out.generation_requests)
+
+    @pytest.mark.parametrize("received", [True, False])
+    def test_handoff_rotation_fails_newest_holder_when_no_decode_can_run(self, received):
+        mgr = make_kv_cache_manager(can_evict=True)
+        requests = [make_gen_request(11)]
+        if received:
+            requests.extend([self._received(22), self._received(33)])
+        else:
+            requests.append(make_gen_request(33))
+        sched = make_scheduler(
+            mgr, max_batch_size=len(requests), gen_handoff_seat=True, enable_recompute_pause=False
+        )
+        sched._DEADLOCK_STALL_ITERS = 2
+
+        def allocate(req):
+            # Both tiers are full: every request resumes on GPU, fails to grow,
+            # and self-evicts without reclaiming any page.
+            mgr.kv_cache_map[req.py_request_id].is_active = True
+            return False
+
+        mgr.try_allocate_generation.side_effect = allocate
+        for _ in range(len(requests)):
+            out = sched.schedule_request(requests, set())
+            assert not out.generation_requests and out.paused_requests
+            assert not out.failed_requests
+            assert sched._stalled_schedules == 0
+        for stalled in range(1, sched._DEADLOCK_STALL_ITERS):
+            out = sched.schedule_request(requests, set())
+            assert not out.generation_requests and out.paused_requests
+            assert not out.failed_requests
+            assert sched._stalled_schedules == stalled
+        out = sched.schedule_request(requests, set())
+        assert not out.generation_requests and out.paused_requests
+        assert ids(out.failed_requests) == [33]
+        assert sched._stalled_schedules == 0
+
+    def test_non_stop_empty_pass_does_not_reset_handoff_rotation(self):
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
+        sched = make_scheduler(
+            mgr,
+            max_batch_size=3,
+            max_num_tokens=1,
+            gen_handoff_seat=True,
+            enable_recompute_pause=False,
+        )
+        sched._DEADLOCK_STALL_ITERS = 2
+        reqs = [make_gen_request(11, beam_width=1), make_gen_request(22, beam_width=2)]
+        assert not sched.schedule_request(reqs, set()).failed_requests
+        assert sched._stalled_schedules == 0
+        # Request 22 hits INSUFFICIENT_TOKENS (stalled_gen_id is None). Keeping
+        # _handoff_last_attempt prevents req 11 from repeating fresh passes.
+        assert not sched.schedule_request(reqs, set()).failed_requests
+        assert sched._stalled_schedules == 1
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.failed_requests) == [22]
+        assert sched._stalled_schedules == 0
 
     @pytest.mark.parametrize("other_task", [10, 20, None])
     def test_blocked_decode_keeps_its_resident_adapter_charge(self, other_task):
@@ -8415,15 +8475,14 @@ class TestContextPrefetchHold:
         assert ids(out.context_requests) == [1, 0]
         assert sched._prefetch_hold_counters["held"] == 1
 
-    @pytest.mark.parametrize("estimated_reuse", [256, 320])
-    def test_hold_does_not_strand_two_prefills_in_eight_pages(self, estimated_reuse):
-        # The second request needs 192 tokens after reuse. Its probe may have
-        # seen one more block, making it appear to fit a fresh 128-token pass.
+    def test_hold_does_not_strand_two_prefills_in_eight_pages(self):
+        # The second request needs 192 tokens after reuse (> 128-token pass budget).
+        # The hold must not put the unstarted 448-token prefill ahead of it.
         sched, mgr = self._make(
             max_num_tokens=128, context_demote_uncached_tokens=192, enable_recompute_pause=False
         )
         self._arm(sched, self._req(9, 64))
-        active = [self._req(0, 448), self._req(1, 448, estimate=448 - estimated_reuse)]
+        active = [self._req(0, 448), self._req(1, 448, estimate=192)]
         for req in active:
             req.is_last_context_chunk = False
         held = {}
@@ -8467,6 +8526,64 @@ class TestContextPrefetchHold:
             if not active:
                 break
         assert not active
+
+    def test_held_request_with_longer_prepared_remainder_is_not_starved(self):
+        sched, mgr = self._make(max_num_tokens=128, context_demote_uncached_tokens=192)
+        long_req = self._req(0, 512)
+        self._arm(sched, long_req)
+        # Advance long_req mid-prefill with 384 tokens left (> 128 + 192) so the hold applies.
+        long_req.context_current_position = 128
+        long_req.context_remaining_length = 384
+        long_req.is_first_context_chunk = False
+        long_req.is_last_context_chunk = False
+
+        # The 128-token estimate fits one pass, but 256 reused tokens leave 192 (two chunks).
+        held = self._req(1, 448, estimate=128)
+        held.is_last_context_chunk = False
+
+        def prepare(req, reuse_limit=None):
+            if req.py_request_id == 1 and req.py_request_id not in mgr.kv_cache_map:
+                mgr.kv_cache_map[1] = Mock(is_active=True)
+                req.context_current_position = req.prepopulated_prompt_len = 256
+                req.context_remaining_length = req.prompt_len - 256
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
+
+        # Pass 1 (hold pass): held yields once to the started demoted prefill.
+        out = sched.schedule_request([long_req, held], set())
+        assert ids(out.context_requests) == [0]
+        assert sched._prefetch_hold_counters["held"] == 1
+        long_req.context_current_position += long_req.context_chunk_size
+        long_req.context_remaining_length -= long_req.context_chunk_size
+
+        # Pass 2: long_req stays mid-prefill (256 tokens left), and the scheduler
+        # admits held in arrival order despite needing multiple chunks.
+        assert long_req.context_remaining_length == 256
+        out = sched.schedule_request([long_req, held], set())
+        assert ids(out.context_requests) == [1]
+        assert held.context_chunk_size == 128
+
+    def test_held_request_skips_partial_leftover_in_hold_pass(self):
+        sched, mgr = self._make(context_demote_uncached_tokens=512)
+        # long_req (896 > 512, <= 1024) leaves 128 tokens (< 200) in the hold pass.
+        long_req, new = self._req(0, 896), self._req(1, 200)
+        self._arm(sched, long_req)
+
+        def prepare(req, reuse_limit=None):
+            mgr.kv_cache_map[req.py_request_id] = Mock(is_active=True)
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
+
+        out = sched.schedule_request([long_req, new], set())
+        assert ids(out.context_requests) == [0]
+        assert 1 not in mgr.kv_cache_map
+        assert ids(sched.context_prefetch_candidates) == [1]
+        out = sched.schedule_request([new], set())
+        assert ids(out.context_requests) == [1]
 
     def test_no_hold_when_a_prefill_will_regain_arrival_order(self):
         sched, _ = self._make()

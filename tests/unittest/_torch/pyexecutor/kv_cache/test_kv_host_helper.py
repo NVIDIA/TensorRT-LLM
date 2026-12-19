@@ -459,8 +459,8 @@ def test_committed_prompt_depth() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _prefetch_manager(limit):
-    manager, _ = _manager()
+def _prefetch_manager(limit, cls=KVCacheManagerV2):
+    manager, _ = _manager(cls=cls)
     # req.tokens represents the evidence after excluding the final prompt token.
     manager._reuse_token_source = lambda req: range(len(req.tokens) + 1)
     manager._context_reuse_tokens = lambda req, reuse_limit=None: req.tokens
@@ -489,6 +489,73 @@ def test_prefetch_charges_partial_pages_after_connector_alignment(partial_reuse)
     assert manager.context_prefetch_blocks_for(req) == 1
     manager.context_reuse_claim_limit = lambda req: 0
     assert manager.context_prefetch_blocks_for(req) == 0
+
+
+def test_prefetch_plan_respects_fp4_mla_whole_block_reuse_limit() -> None:
+    from tensorrt_llm._torch.attention.backends.fp4_mla.cache_manager import (
+        Fp4MlaKVCacheManagerV2,
+    )
+
+    manager, helper = _prefetch_manager(limit=1, cls=Fp4MlaKVCacheManagerV2)
+    del manager._context_reuse_tokens
+    manager._augment_tokens_for_block_reuse = lambda tokens, req, end=None: list(tokens[:end])
+    manager.tokens_per_block = manager._ledger_tokens_per_block = 64
+    manager.kv_cache_manager_py_config = SimpleNamespace(
+        enable_partial_reuse=True, enable_partial_commit=False
+    )
+    # 66-token prompt (len(_reuse_token_source(req)) == 66) with partial reuse on:
+    # base KVCacheManagerV2 charges 2 blocks, FP4 MLA narrows to 64 tokens -> 1 block.
+    req = _context_request(5, num_tokens=65)
+    assert manager.context_prefetch_blocks_for(req) == 1
+    assert manager.offer_context_prefetch([req]) == 1
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one() is True
+    (_, tokens, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
+    assert len(tokens) == 64
+
+
+def test_prefetch_plan_respects_csa2_decoder_replay_reuse_limit() -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+
+    manager, helper = _prefetch_manager(limit=4, cls=CSA2CacheManager)
+    del manager._context_reuse_tokens
+    manager._augment_tokens_for_block_reuse = lambda tokens, req, end=None: list(tokens[:end])
+    manager.tokens_per_block = manager._ledger_tokens_per_block = 64
+    manager._decoder_replay_window = 128
+    manager._encoder_replay_enabled = False
+    req = SimpleNamespace(
+        py_request_id=5,
+        is_first_context_chunk=True,
+        is_dummy=False,
+        is_disagg_generation_init_state=False,
+        lora_task_id=None,
+        cache_salt=None,
+        prompt_len=256,
+        tokens=list(range(255)),
+        py_return_context_logits=False,
+    )
+    assert manager.context_prefetch_blocks_for(req) == 2
+    assert manager.offer_context_prefetch([req]) == 1
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one() is True
+    (_, tokens, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
+    assert len(tokens) == 128
+
+    full_decoder_req = SimpleNamespace(
+        **{**req.__dict__, "py_request_id": 6, "py_return_context_logits": True}
+    )
+    assert manager.context_prefetch_blocks_for(full_decoder_req) == 0
+    assert manager.offer_context_prefetch([full_decoder_req]) == 0
+
+    remote_tail_req = SimpleNamespace(
+        **{
+            **req.__dict__,
+            "py_request_id": 7,
+            "py_csa2_remote_tail_start": 64,
+            "py_csa2_remote_tail_mode": "source",
+        }
+    )
+    assert manager.context_prefetch_blocks_for(remote_tail_req) == 0
 
 
 def test_a_prefetch_brings_the_prefix_to_the_gpu_tier_in_a_forward() -> None:
