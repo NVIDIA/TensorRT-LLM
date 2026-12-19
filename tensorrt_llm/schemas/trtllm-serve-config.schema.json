@@ -11588,6 +11588,13 @@
       "title": "Tensor Parallel Size",
       "type": "integer"
     },
+    "tokenization_cache_split_encode": {
+      "default": false,
+      "description": "With enable_tokenization_cache, the text the cache tokenizes is cut before occurrences of the tokenizer's BOS token into at most 8 pieces of similar length, which the fast tokenizer encodes in parallel in one call that releases the GIL. Used only when the tokenizer encodes the pieces to the same ids as the whole text: a probe string is checked at startup and the first prompt against the tokenizer's own call, and the cache tokenizes whole texts otherwise.",
+      "status": "prototype",
+      "title": "Tokenization Cache Split Encode",
+      "type": "boolean"
+    },
     "tokenizer": {
       "anyOf": [
         {

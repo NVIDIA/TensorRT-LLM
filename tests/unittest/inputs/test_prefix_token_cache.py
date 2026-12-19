@@ -16,14 +16,14 @@ from unittest.mock import patch
 
 import pytest
 
-from tensorrt_llm.inputs import prefix_token_cache
+from tensorrt_llm.inputs import prefix_token_cache, registry
 from tensorrt_llm.inputs.prefix_token_cache import (
     PrefixTokenCache,
     PrefixTokenCacheConfig,
     _common_prefix_len,
     create_prefix_token_cache,
 )
-from tensorrt_llm.inputs.registry import DefaultInputProcessor
+from tensorrt_llm.inputs.registry import DefaultInputProcessor, enable_cache_split_encode
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -585,3 +585,168 @@ def test_qwen2vl_processor_skips_the_cache_for_special_token_tokenizers(
 ) -> None:
     processor = _qwen2vl_processor(monkeypatch, _NoSpecialTokensMergeTokenizer(num_special=1))
     assert processor._prefix_token_cache is None
+
+
+def _fast_tokenizer(bos_token: str | None = "<s>"):
+    """A small byte-level BPE fast tokenizer, trained in process, with bos_token added."""
+    tokenizers = pytest.importorskip("tokenizers")
+    from transformers import PreTrainedTokenizerFast
+
+    backend = tokenizers.Tokenizer(tokenizers.models.BPE(unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+    trainer = tokenizers.trainers.BpeTrainer(
+        vocab_size=300,
+        special_tokens=["[UNK]"],
+        initial_alphabet=tokenizers.pre_tokenizers.ByteLevel.alphabet(),
+    )
+    backend.train_from_iterator(
+        ["the cat sat on the mat", "user assistant tool result"] * 20, trainer
+    )
+    return PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos_token)
+
+
+def _chat_turns(n: int = 10) -> list[str]:
+    """Growing chat prompts whose messages start with the BOS token."""
+    text, out = "<s>system\nthe cat sat on the mat. " * 3, []
+    for i in range(n):
+        text += f"<s>user\nthé cat {i} sat on the mat  \n<s>assistant\ntool result {i}. "
+        out.append(text)
+    return out
+
+
+def test_split_encode_is_identical_to_full_tokenization() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    for prompt in _chat_turns():
+        full = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        assert cache.encode(tokenizer, prompt) == full
+    assert cache._split is not None and cache._split_verified
+    assert cache.split_encodes > 0 and cache.hits > 0
+    _assert_checkpoints_are_valid(
+        cache, lambda text: tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    )
+
+
+def test_split_encode_cuts_into_at_most_max_pieces() -> None:
+    cache = _cache(min_chars=64)
+    assert cache.enable_split_encode(_fast_tokenizer())
+    text = _chat_turns(40)[-1]
+    cuts = cache._split.cuts(text)
+    assert cuts[0] == 0 and 1 < len(cuts) <= prefix_token_cache.SPLIT_ENCODE_MAX_PIECES
+    assert all(text.startswith("<s>", cut) for cut in cuts[1:])
+
+
+def test_split_encode_needs_a_bos_added_token() -> None:
+    assert not _cache().enable_split_encode(_fast_tokenizer(bos_token=None))
+    assert not _cache().enable_split_encode(_MergeTokenizer())
+
+
+@pytest.mark.parametrize(
+    "added, flags",
+    [
+        ("x<s>y", {}),
+        ("ab<", {}),
+        ("<s>foo", {"lstrip": True}),
+        ("<s>foo", {"single_word": True}),
+    ],
+    ids=["contains_bos", "ends_with_bos_start", "bos_prefix_lstrip", "bos_prefix_single_word"],
+)
+def test_split_encode_refuses_an_added_token_that_spans_a_cut(
+    added: str, flags: dict[str, bool]
+) -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    tokenizer.add_tokens([tokenizers.AddedToken(added, **flags)])
+    assert not cache.enable_split_encode(tokenizer)
+    for prompt in _chat_turns(4):
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache.hits > 0 and cache.split_encodes == 0
+
+
+@pytest.mark.parametrize(
+    "set_state",
+    [
+        lambda backend: backend.enable_truncation(max_length=100000),
+        lambda backend: backend.enable_padding(length=4096),
+        lambda backend: setattr(backend, "encode_special_tokens", True),
+    ],
+    ids=["truncation", "padding", "encode_special_tokens"],
+)
+def test_split_encode_uses_the_tokenizer_while_the_backend_has_state(set_state) -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    turns = _chat_turns(4)
+    cache.encode(tokenizer, turns[0])  # Verifies the split encoder.
+    for prompt in turns[1:]:
+        # Another caller left the state set; the tokenizer's own call resets it.
+        set_state(tokenizer.backend_tokenizer)
+        ids = cache.encode(tokenizer, prompt)
+        assert ids == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    assert cache.split_fallbacks == len(turns) - 1 and cache.split_encodes == 0
+
+
+def test_split_encode_is_off_when_the_startup_probe_mismatches() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    with patch.object(prefix_token_cache._SplitEncoder, "matches", return_value=False):
+        assert not cache.enable_split_encode(tokenizer)
+    assert cache._split is None
+    for prompt in _chat_turns(4):
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache.hits > 0 and cache.split_encodes == 0
+
+
+def test_split_encode_is_off_when_the_first_prompt_mismatches() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    with patch.object(prefix_token_cache._SplitEncoder, "matches", return_value=False):
+        turns = _chat_turns(4)
+        for prompt in turns:
+            ids = cache.encode(tokenizer, prompt)
+            assert ids == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    assert cache._split is None and not cache._split_verified
+    assert cache.hits > 0 and cache.split_encodes == 0
+
+
+def test_split_encode_is_verified_after_a_prompt_the_tokenizer_rejects() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    turns = _chat_turns(3)
+    with patch.object(PrefixTokenCache, "_tokenize", side_effect=TypeError("rejected")):
+        with pytest.raises(TypeError):
+            cache.encode(tokenizer, turns[0])
+    assert not cache.disabled and not cache._split_verified
+    for prompt in turns[1:]:
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache._split_verified and cache.split_encodes > 0
+
+
+@pytest.mark.parametrize("split_encode", [True, False])
+def test_processor_split_encode_option(monkeypatch: pytest.MonkeyPatch, split_encode: bool) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "64")
+    processor = DefaultInputProcessor(None, None, _fast_tokenizer(), enable_tokenization_cache=True)
+    if split_encode:
+        assert enable_cache_split_encode(processor)
+    cache = processor._prefix_token_cache
+    params = SamplingParams(add_special_tokens=False)
+    for prompt in _chat_turns(4):
+        processor({"prompt": prompt}, params)
+    assert (cache._split is not None) == split_encode
+    assert (cache.split_encodes > 0) == split_encode
+
+
+def test_processor_split_encode_option_without_a_cache_warns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    processor = _processor(monkeypatch, enabled=False)
+    with patch.object(registry.logger, "warning") as warning:
+        assert not enable_cache_split_encode(processor)
+    assert "tokenization_cache_split_encode is ignored" in warning.call_args.args[0]
