@@ -80,3 +80,21 @@ def test_other_generation_prompts_are_unchanged(
 
     assert rendered.endswith(generation_prompt)
     assert "<|channel|>" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("prediction", "reference", "schema", "expected"),
+    [
+        ("true", "1", '{"type": ["boolean", "number"]}', 0.0),
+        ('{"items": [0]}', '{"items": [false]}', '{"type": "object"}', 0.0),
+        ('{"b": [1.0], "a": true}', '{"a": true, "b": [1]}', '{"type": "object"}', 100.0),
+        ("true", "1", '{"type": "integer"}', 0.0),
+    ],
+    ids=["scalar-type", "nested-type", "same-json-value", "schema-invalid"],
+)
+def test_exact_match_uses_json_value_equality(
+    evaluator: JsonModeEval, prediction: str, reference: str, schema: str, expected: float
+) -> None:
+    output = SimpleNamespace(outputs=[SimpleNamespace(text=prediction)])
+
+    assert evaluator.compute_score([output], [reference], [schema]) == expected
