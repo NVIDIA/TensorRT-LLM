@@ -2894,6 +2894,7 @@ class KvCacheCreator:
                     f"{os.environ['TRTLLM_DISAGG_SHARED_DRAFT_KV']} resolved to a "
                     f"separate draft KV cache, because {self._dflash_unify_blocker()}."
                 )
+        hooks = runtime_hooks_of(self._model_engine.model)
         kv_cache_manager = _create_kv_cache_manager(
             model_engine=self._model_engine,
             kv_cache_manager_cls=kv_cache_manager_cls,
@@ -2903,8 +2904,8 @@ class KvCacheCreator:
             max_seq_len=self._max_seq_len,
             max_batch_size=self._max_batch_size,
             gen_preemption_headroom=self._gen_preemption_headroom,
-            gen_completion_reservation=runtime_hooks_of(
-                self._model_engine.model).disagg_gen_completion_reservation,
+            gen_completion_reservation=hooks.disagg_gen_completion_reservation,
+            numa_local_pinned_buffers=hooks.numa_local_pinned_buffers,
             spec_config=self._speculative_config,
             sparse_attention_config=self._sparse_attention_config,
             max_num_tokens=self._max_num_tokens,
@@ -4128,6 +4129,8 @@ class KvCacheCreator:
                 f"(target pool uses {self._tokens_per_block}).")
         draft_kv_cache_manager = _create_kv_cache_manager(
             model_engine=None,
+            numa_local_pinned_buffers=runtime_hooks_of(
+                self._model_engine.model).numa_local_pinned_buffers,
             max_cuda_graph_batch_size=self._model_engine.
             max_cuda_graph_batch_size,
             kv_cache_manager_cls=draft_kv_cache_manager_cls,
@@ -5363,6 +5366,7 @@ def _create_kv_cache_manager(
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
+        numa_local_pinned_buffers: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5544,6 +5548,8 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
         manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict
+        if numa_local_pinned_buffers:
+            manager_extra_kwargs["numa_local_pinned_buffers"] = True
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine

@@ -2610,6 +2610,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # Empty when ``layer_specs`` describes every layer.
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
 
+    _numa_local_pinned_buffers: bool = False
+
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
     _draft_pool_fixes: bool = False
@@ -2849,8 +2851,16 @@ class KVCacheManagerV2(BaseResourceManager):
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
         enable_dkv: bool = False,
+        numa_local_pinned_buffers: bool = False,
         **kwargs,
     ) -> None:
+        """Initialize the V2 KV cache manager.
+
+        Args:
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the standard
+                pinned host block table. Custom layouts control their own allocation.
+                Defaults to False.
+        """
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
         # shutdown(). A draft manager gets the target's donation only to wait for it before measuring host memory.
         remote_config = kv_cache_config.remote_cache_config
@@ -2873,6 +2883,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Standalone-drafter opt-ins of this manager (see DRAFT_KV_OPT_IN_KWARGS).
         self._draft_kv_reserve_guard = draft_kv_reserve_guard
         self._draft_pool_fixes = draft_pool_fixes
+        self._numa_local_pinned_buffers = numa_local_pinned_buffers
         self.gen_completion_reservation = gen_completion_reservation
         self.gen_preemption_headroom = gen_preemption_headroom
         self.dtype = dtype
@@ -4882,14 +4893,19 @@ class KVCacheManagerV2(BaseResourceManager):
         self._index_scale_ints: List[int] = self.index_scales.tolist()
 
         # Keep unused block offsets as safe block index 0.
-        self.host_kv_cache_block_offsets = torch.zeros(
+        if self._numa_local_pinned_buffers:
+            from ..numa_pinned import numa_pinned_zeros
+
+            host_zeros = functools.partial(numa_pinned_zeros, enabled=True)
+        else:
+            host_zeros = functools.partial(torch.zeros, device="cpu")
+        self.host_kv_cache_block_offsets = host_zeros(
             self.num_pools,
             index_mapper_capacity * self.max_beam_width,
             2,  # key and value
             self.max_blocks_per_seq,
             dtype=torch.int32,
             pin_memory=prefer_pinned(),
-            device="cpu",
         )
         self._prepare_page_table_materializer(index_mapper_capacity)
         if self._use_per_layer_page_tables:
