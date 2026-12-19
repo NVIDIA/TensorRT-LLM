@@ -76,6 +76,7 @@ import tensorrt_llm.bindings.internal.runtime as _tbr
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.core import deepgemm_fp8_block_scales
 from tensorrt_llm._torch.moe.fused_moe import (
     DEFAULT_MOE_ACTIVATION,
     DeepSeekV3MoeRoutingMethod,
@@ -296,7 +297,7 @@ def _create_model_config(
     num_slots=-1,
     layer_updates_per_iter=-1,
     max_num_tokens=None,
-    moe_max_num_tokens=None,
+    moe_max_num_tokens: int | None = None,
 ):
     """Create PretrainedConfig and ModelConfig for MoE testing."""
     pretrained_config = PretrainedConfig()
@@ -886,10 +887,24 @@ def _test_moe_worker_impl(
                 )
             else:
                 if check_bounded_nccl_ep:
+                    original_set_strides = deepgemm_fp8_block_scales.set_strides
+
+                    def assert_bounded_view(
+                        workspace: torch.Tensor, g: int, m: int, k: int
+                    ) -> torch.Tensor:
+                        assert g * m * k <= workspace.numel()
+                        return original_set_strides(workspace, g, m, k)
+
                     with patch.object(
-                        fused_moe.backend, "run_moe", wraps=fused_moe.backend.run_moe
-                    ) as run_moe:
-                        output = run_forward()
+                        deepgemm_fp8_block_scales,
+                        "set_strides",
+                        side_effect=assert_bounded_view,
+                    ) as checked_strides:
+                        with patch.object(
+                            fused_moe.backend, "run_moe", wraps=fused_moe.backend.run_moe
+                        ) as run_moe:
+                            output = run_forward()
+                    assert checked_strides.called
                     run_moe.assert_called_once()
                     workspace = run_moe.call_args.kwargs["workspace"]
                     workspace_rows = workspace["workspace_0"].numel() // (
@@ -1379,7 +1394,7 @@ def generate_multi_gpu_test_params(
     test_families,
     quant_algos,
     routing_methods,
-    include_skipped=False,
+    include_skipped: bool = False,
 ) -> List:
     """
     Generate test parameter combinations for multi-GPU tests.
@@ -2275,8 +2290,8 @@ def test_dspark_draft_fused_route_quant_matches_separate_launches(seq_len, monke
 # MoE Multi-GPU Tests
 # ============================================================================
 # Pre-generate multi-GPU test parameters at module load time
-# Run this short-input case first so a larger pooled workspace cannot mask an
-# allocation based on live rows rather than NCCL EP's configured receive capacity.
+# Run this short-input case first to exercise a fresh allocation. The view-bound
+# assertion also catches an oversized view after a larger buffer enters the pool.
 MULTI_GPU_TEST_PARAMS = generate_multi_gpu_test_params(
     parallel_modes=["DEP"],
     comm_methods=["NCCL_EP"],

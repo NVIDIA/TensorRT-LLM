@@ -654,9 +654,9 @@ class ExternalCommMoEScheduler(MoEScheduler):
         # Mirror ``_prepare_workspace_deepgemm``: DeepEPLowLatency dispatches
         # expert-major outputs sized ``num_slots * max_tokens_per_rank`` per
         # rank (one shard per slot), while other comms produce
-        # ``num_dp_ranks * max_tokens_per_rank``. Using the wrong formula
-        # under-allocates the workspace for DeepEPLowLatency multi-chunk
-        # runs and is caught by ``DeepGemmFusedMoE.run_moe``.
+        # ``num_dp_ranks * max_tokens_per_rank``. The workspace must cover
+        # every valid row for each local expert; the FP8 block-scale core
+        # bounds its views by the workspace size.
         if moe.use_dp and all_rank_num_tokens_list[0] is not None:
             max_tokens = max(all_rank_num_tokens_list[0])
             if isinstance(moe.comm, DeepEPLowLatency):
