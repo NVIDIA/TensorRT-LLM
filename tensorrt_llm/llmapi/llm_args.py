@@ -9403,6 +9403,47 @@ _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
 _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
+class EngramFabricConfig(StrictBaseModel):
+    """Share DeepSeek-V4.1 host Engram tables across one NVLink domain."""
+
+    role: Literal["gen_export", "ctx_import"] = Field(
+        description="Publish generation tables or import them for context.")
+    directory: str = Field(
+        pattern=r"^/[^\x00]+$",
+        description=
+        "Absolute path to a private shared directory for this launch.")
+    export_tp: int = Field(
+        default=2,
+        strict=True,
+        ge=1,
+        description=
+        "Number of table shards per generation replica. Match the context table parallelism."
+    )
+    replicas: int = Field(
+        default=1,
+        strict=True,
+        ge=1,
+        le=64,
+        description=
+        "Number of generation replicas that context workers can read.")
+    timeout_s: float = Field(
+        default=60.0,
+        strict=True,
+        ge=0,
+        le=3600,
+        allow_inf_nan=False,
+        description=
+        "Maximum wait in seconds per context table. Zero checks once.")
+
+
+class EngramRuntimeConfig(StrictBaseModel):
+    """Runtime settings for the Engram module."""
+
+    fabric_sharing: Optional[EngramFabricConfig] = Field(
+        default=None,
+        description="Share host Engram tables over MNNVL. Disabled by default.")
+
+
 class TorchCompileConfig(StrictBaseModel):
     """Configuration for torch.compile."""
     enable_fullgraph: bool = Field(
@@ -9894,6 +9935,11 @@ class TorchLlmArgs(BaseLlmArgs):
         "executor's own host work. Responses reach clients up to one "
         "iteration later, and a new request is scheduled up to one iteration "
         "later.",
+        status="prototype")
+
+    engram_config: Optional[EngramRuntimeConfig] = Field(
+        default=None,
+        description="Runtime settings for DeepSeek-V4.1 Engram tables.",
         status="prototype")
 
     gen_prompt_tail_tokens: Optional[int] = Field(

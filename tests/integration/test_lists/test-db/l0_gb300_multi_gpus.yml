@@ -61,6 +61,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
   # DeepSeek-V4.1-Flash's engine collectives (ops/comm: 4 ranks, skipped below 4 GPUs).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)
+  - unittest/_torch/modules/test_engram_fabric.py::test_engram_fabric
   # Its four-rank Engram exchange (l0_b300's single-GPU ops/engram entry ignores it).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_adp_exchange.py TIMEOUT (30)
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k_identity_vs_mtp3[dep4]

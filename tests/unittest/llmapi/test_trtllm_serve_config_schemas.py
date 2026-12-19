@@ -3550,3 +3550,45 @@ def test_dwdp_launch_rules_leave_unset_fields_to_runtime(
         TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         assert Draft202012Validator(schemas[filename]).is_valid(launch), filename
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import EngramRuntimeConfig, TorchLlmArgs
+
+    assert TorchLlmArgs.model_fields["engram_config"].default is None
+    assert EngramRuntimeConfig().fabric_sharing is None
+    validator = Draft202012Validator(schemas[filename])
+    base = {"directory": "/shared/run", "role": "ctx_import"}
+    assert not validator.is_valid({"engram_fabric_config": base})
+    assert not validator.is_valid({"engram_config": base})
+    with pytest.raises(ValidationError):
+        EngramRuntimeConfig.model_validate(base)
+    for overrides, valid in [
+        ({"role": "gen_export"}, True),
+        ({"timeout_s": 0, "replicas": 2}, True),
+        ({"role": "both"}, False),
+        ({"directory": "relative"}, False),
+        ({"timeout_s": -1}, False),
+        ({"timeout_s": float("inf")}, False),
+        ({"replicas": 0}, False),
+        ({"export_tp": False}, False),
+        ({"export_tp": 0}, False),
+        ({"typo": True}, False),
+    ]:
+        value = {**base, **overrides}
+        settings = {"fabric_sharing": value}
+        config = {"engram_config": settings}
+        if filename == generator.DISAGG_SCHEMA:
+            section = "generation_servers" if value["role"] == "gen_export" else "context_servers"
+            config = {section: config}
+        assert validator.is_valid(config) == valid, value
+        if valid:
+            runtime = EngramRuntimeConfig.model_validate(settings)
+            assert runtime.fabric_sharing is not None
+            assert runtime.fabric_sharing.role == value["role"]
+        else:
+            with pytest.raises(ValidationError):
+                EngramRuntimeConfig.model_validate(settings)

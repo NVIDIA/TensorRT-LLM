@@ -111,7 +111,7 @@ from .modeling_deepseekv4 import (
 from .modeling_utils import register_auto_model
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import EngramFabricConfig, TorchLlmArgs
 
     from ..distributed.ep2_ctx_p2p import Ep2EngramDirectHandle
     from ..distributed.ll_allgather import LowLatencyAllGather
@@ -687,6 +687,7 @@ class DeepseekV41Engram(Engram):
         allreduce_strategy: AllReduceStrategy = AllReduceStrategy.AUTO,
         table_share_key: Optional[str] = None,
         table_mxfp4: bool = False,
+        fabric_config: Optional["EngramFabricConfig"] = None,
     ):
         # The base constructor calls _make_multi_head_embedding with these fields.
         self.mapping = mapping
@@ -700,6 +701,7 @@ class DeepseekV41Engram(Engram):
         self.exchange_start, self.exchange_size = 0, self.tp_size
         self.table_share_key = table_share_key
         self.table_mxfp4 = table_mxfp4
+        self.fabric_config = fabric_config
 
         super().__init__(
             layer_id=layer_id,
@@ -805,6 +807,8 @@ class DeepseekV41Engram(Engram):
             tp_rank=self.tp_rank - self.exchange_start,
             share_key=self.table_share_key,
             mxfp4=self.table_mxfp4,
+            fabric_config=self.fabric_config,
+            replica=self.exchange_start // self.exchange_size,
         )
 
     def _exchange_ranks(self) -> list[int]:
@@ -1328,6 +1332,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # The checkpoint loader reads the same quantization_config to check the table's layout.
         text = getattr(pretrained, "text_config", pretrained)
         quantization_config = getattr(text, "quantization_config", None)
+        runtime = self.model_config.extra_attrs.get("engram_config")
         return DeepseekV41Engram(
             layer_id=layer_idx,
             config=engram_config,
@@ -1336,6 +1341,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             mapping=self.mapping,
             allreduce_strategy=self.model_config.allreduce_strategy,
             table_share_key=share_key,
+            fabric_config=runtime.fabric_sharing if runtime is not None else None,
             table_mxfp4=engram_table_is_mxfp4(quantization_config, layer_idx),
         )
 
