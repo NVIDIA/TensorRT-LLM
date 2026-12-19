@@ -3,7 +3,7 @@
 """Where a KimiK31ForConditionalGeneration config lands. Read this file and you know.
 
 Kimi K3.1 Pro (Moonshot's MXFP4 checkpoint: routed experts MXFP4, attention, shared expert and
-vision BF16; a DSA indexer on every MLA layer) has a general target and two SM 10.3 perf targets.
+vision BF16; a DSA indexer on every MLA layer) has a general target and three SM 10.3 perf targets.
 
 ``kimi_k31_pro_mxfp4__sm_10x__default`` is the general functional target on sm_103 (GB300, B300)
 and sm_107 (Rubin). It derives its layout from the engine's ``Mapping`` and serves attention TP
@@ -28,12 +28,20 @@ else raises ``NoTarget`` with the reason, below in the order checked.
 On sm_103 with an FP8 latent KV cache the perf targets take the layouts they are written for, under the general
 target's rules.
 The suffix names the parallelism: ``tep`` is attention TP with MoE EP >= 1 (optionally x MoE TP), ``dep``
-is attention DP with MoE EP. ``kimi_k31_pro_mxfp4__sm_103__tep`` takes the attention TP layouts in
+is attention DP with MoE EP, ``helix8`` is Helix context parallelism over 8 ranks.
+``kimi_k31_pro_mxfp4__sm_103__tep`` takes the attention TP layouts in
 ``_SM103_TEP_LAYOUTS`` (TEP8 with EP1/EP8/MoE TP2 x EP4/MoE TP4 x EP2, TEP16 with EP1/TP8 x EP2/TP4 x EP4,
 TEP32 with TP4 x EP8) and ``kimi_k31_pro_mxfp4__sm_103__dep`` the attention DP layouts in
 ``_SM103_DEP_LAYOUTS`` (DEP16, DEP20, DEP24, DEP28, DEP32; DEP20/24/28 require W4A8 MegaMoE), where
 it also admits online EPLB or static expert placement from ``moe_config.load_balancer``. Both support
-DFlash2 and standalone GQA DSpark speculative decoding. Every other admitted MXFP4 deployment, every sm_107
+DFlash2 and standalone GQA DSpark speculative decoding. ``kimi_k31_pro_mxfp4__sm_103__helix8`` takes Helix
+context parallelism over CP 8 (TP 1, no attention DP) with the MoE splits in ``_SM103_HELIX8_LAYOUTS`` (MoE
+TP8 x EP1, TP4 x EP2, TP2 x EP4), DFlash2 and FP8 index keys, on a disaggregated generation server (a cache
+transceiver, no block reuse) whose GPUs have MNNVL multicast memory (the MoE front and tail allocate multicast
+workspaces at load): the ``tep`` target's layers on the repurposed TP x CP group with the general target's Helix MLA
+attention and drafter. Every other admitted MXFP4 deployment (Helix with the EP-only MoE split, without DFlash2 or
+with FP4 index keys, an aggregated Helix server, or one on GPUs without multicast memory included; Helix with
+block reuse has no target at all, the general one refuses it too), every sm_107
 MXFP4 one and every one with BF16 latents runs the general target (which also supports DSpark via
 ``K31DSparkDraftModel``).
 
@@ -143,6 +151,15 @@ _SM103_TEP_LAYOUTS = frozenset(
         (False, 16, 16, 1),  # TEP16, MoE TP16 x EP1 (zero expert-load skew, inter=192->256)
         (False, 32, 4, 8),  # TEP32, MoE TP4 x EP8
         (False, 32, 8, 4),  # TEP32, MoE TP8 x EP4 (inter=384)
+    }
+)
+# The Helix layouts, as (cp_size, moe_tp, moe_ep) over TP 1 without attention DP, the Helix perf target takes:
+# the TEP8 MoE splits with MoE TP > 1 (the EP-only split, also the default, stays on the general target).
+_SM103_HELIX8_LAYOUTS = frozenset(
+    {
+        (8, 8, 1),  # Helix CP 8, MoE TP8 x EP1
+        (8, 4, 2),  # Helix CP 8, MoE TP4 x EP2
+        (8, 2, 4),  # Helix CP 8, MoE TP2 x EP4
     }
 )
 _SM103_MEGAMOE_DEP_LAYOUTS = frozenset((True, ep, 1, ep) for ep in (20, 24, 28))
@@ -1369,6 +1386,23 @@ def _specialized_engine_mismatch(
     )
 
 
+def _mnnvl_missing() -> bool:
+    """Whether routing keeps the general target for want of MNNVL (NVLink fabric) multicast memory, which the Helix
+    perf target's MoE front and tail allocate at model load. False only where no CUDA device is visible (the CPU
+    hosts that inspect routing cannot tell). With a GPU visible, a probe that raises counts as "cannot confirm
+    multicast": the general target loads on any host, the perf target fails at model load without multicast."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+        return not MnnvlMemory.supports_mnnvl()
+    except Exception:
+        return True
+
+
 def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
     """Why a helix8 generation server's settings rule it out, or None."""
     transceiver = llm_args.cache_transceiver_config
@@ -2007,6 +2041,19 @@ def route(
         and (mismatch := _dep_perf_mismatch(llm_args, text, model_config.mapping)) is not None
     ):
         raise NoTarget(mismatch)
+    # The Helix perf target: Helix CP 8 (over TP 1 without attention DP: _mapping_mismatch admits no other Helix
+    # shape) with a MoE TP split, DFlash2 and FP8 index keys, as a disaggregated generation server without block
+    # reuse (the deployment its accuracy waiver names: the NVFP4 helix8 target's rule) on GPUs with multicast
+    # memory. Any other Helix deployment keeps the general target.
+    helix8_perf = (
+        model_config.mapping.has_cp_helix()
+        and (model_config.mapping.cp_size, *layout[2:]) in _SM103_HELIX8_LAYOUTS
+        and spec_config is not None
+        and spec_config.spec_dec_mode.is_dflash()
+        and index_k == "fp8"
+        and _helix8_mismatch(llm_args) is None
+        and not _mnnvl_missing()
+    )
     # One line per import on purpose: the claims suite reads the routed targets off
     # `from .<target>.modeling import <Class>` lines.
     # fmt: off
@@ -2030,6 +2077,9 @@ def route(
         if dep_perf_layout:
             from .kimi_k31_pro_mxfp4__sm_103__dep.modeling import ModelingV2KimiK31ProMxfp4Sm103Dep
             return ModelingV2KimiK31ProMxfp4Sm103Dep
+        if helix8_perf:
+            from .kimi_k31_pro_mxfp4__sm_103__helix8.modeling import ModelingV2KimiK31ProMxfp4Sm103Helix8
+            return ModelingV2KimiK31ProMxfp4Sm103Helix8
     from .kimi_k31_pro_mxfp4__sm_10x__default.modeling import ModelingV2KimiK31ProMxfp4Sm10xDefault
     # isort: on
     # fmt: on
