@@ -20,6 +20,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2._native import NoTarget
 
 try:
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.dsa import (  # noqa: E501
+        _fp8_paged_mqa_logits as kernel_runtime,
+    )
     from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.dsa.fp8_paged_mqa_logits import (  # noqa: E501
         fp8_paged_mqa_logits as op,
     )
@@ -148,6 +151,25 @@ def test_early_kv_kernel_equals_the_default_kernel_bitwise():
     torch.cuda.synchronize()
     n = spec["context_lens"][0]
     assert torch.equal(early[:, :n], default[:, :n])
+
+
+def test_cold_compile_default_kernel_matches_the_exact_reference():
+    """A cache miss compiles and launches the default kernel, including zero-work CTAs."""
+    spec = dict(op.CELLS[2].spec, early_kv=False)
+    args = _build(spec, seed=58)
+    ref = op.reference(**args)
+    saved_kernels = dict(kernel_runtime._KERNELS)
+    kernel_runtime._KERNELS.clear()
+    try:
+        out = op(**args)
+        torch.cuda.synchronize()
+        assert len(kernel_runtime._KERNELS) == 1
+        (compiled_key,) = kernel_runtime._KERNELS
+        assert compiled_key[-1] is False
+        _compare(out, ref, spec["context_lens"], spec["next_n"], exact=True)
+    finally:
+        kernel_runtime._KERNELS.clear()
+        kernel_runtime._KERNELS.update(saved_kernels)
 
 
 def test_cuda_graph_replay_reads_new_queries_and_keys():
