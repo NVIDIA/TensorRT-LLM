@@ -1,16 +1,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton kernels for NVFP4 paged index-key quantization store and fallback scoring."""
+"""Triton kernel for NVFP4 paged index-key quantization and storage."""
 
 from __future__ import annotations
 
 import triton
 import triton.language as tl
 
-from ...ops.attention.qsa_paged_kv_store_nvfp4 import _e2m1x2, _rcp_approx
-from ...ops.attention.qsa_paged_sparse_gqa_nvfp4 import _nvfp4_halves
-
 _E4M3_MAX = tl.constexpr(448.0)
+
+
+@triton.jit
+def _rcp_approx(x):
+    """Compute approximate float32 reciprocal with flush-to-zero."""
+    return tl.inline_asm_elementwise(
+        "rcp.approx.ftz.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def _e2m1x2(lo, hi):
+    """Pack two float32 values into one E2M1x2 byte with ``lo`` in the low nibble."""
+    return tl.inline_asm_elementwise(
+        "{ .reg .b8 t; .reg .b16 s; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; "
+        "mov.b16 s, {t, t}; cvt.u32.u16 $0, s; }",
+        "=r,f,f",
+        [lo, hi],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
 
 
 @triton.jit(do_not_specialize=["keys_stride", "cache_slot_stride", "offsets_stride", "slot_scale"])
@@ -52,81 +71,3 @@ def _index_key_store_nvfp4_kernel(
     page_base = cache + slot * cache_slot_stride
     tl.store(page_base + tok * HALF + pairs, packed)
     tl.store(page_base + TPB * HALF + tok * GROUPS + tl.arange(0, GROUPS), sf_u8)
-
-
-@triton.jit(
-    do_not_specialize=[
-        "q_stride",
-        "cache_slot_stride",
-        "offsets_stride",
-        "logits_stride",
-        "slot_scale",
-        "num_splits",
-    ]
-)
-def _index_scores_nvfp4_kernel(
-    q,
-    q_stride,
-    cache,
-    cache_slot_stride,
-    offsets,
-    offsets_stride,
-    row_req,
-    row_len,
-    tile_row0,
-    tile_rows,
-    logits,
-    logits_stride,
-    slot_scale,
-    num_splits,
-    TPB: tl.constexpr,
-    BN: tl.constexpr,
-    BM: tl.constexpr,
-    D: tl.constexpr,
-):
-    HALF: tl.constexpr = D // 2
-    GROUPS: tl.constexpr = D // 16
-    t = tl.program_id(0)
-    split = tl.program_id(1)
-    row0 = tl.load(tile_row0 + t)
-    nrows = tl.load(tile_rows + t)
-    rows = row0 + tl.arange(0, BM)
-    row_ok = tl.arange(0, BM) < nrows
-    b = tl.load(row_req + row0).to(tl.int64)
-    lens = tl.load(row_len + rows, mask=row_ok, other=0)
-    extent = tl.load(row_len + row0 + nrows - 1)
-    half_d = tl.arange(0, HALF)
-    grp = tl.arange(0, GROUPS)
-    q_base = q + rows[:, None].to(tl.int64) * q_stride
-    q_even = tl.load(q_base + (2 * half_d)[None, :], mask=row_ok[:, None], other=0.0).to(tl.float16)
-    q_odd = tl.load(q_base + (2 * half_d + 1)[None, :], mask=row_ok[:, None], other=0.0).to(
-        tl.float16
-    )
-    n_local = tl.arange(0, BN)
-    for kt in tl.range(split, tl.cdiv(extent, BN), num_splits, num_stages=3):
-        n0 = kt * BN
-        page_off = tl.load(offsets + b * offsets_stride + n0 // TPB)
-        slot = (page_off // slot_scale).to(tl.int64)
-        page_base = cache + slot * cache_slot_stride
-        within = (n0 % TPB) + n_local
-        pos = n0 + n_local
-        valid = pos < extent
-        packed = tl.load(
-            page_base + within[:, None] * HALF + half_d[None, :],
-            mask=valid[:, None],
-            other=0,
-        )
-        sf_raw = tl.load(
-            page_base + TPB * HALF + within[:, None] * GROUPS + grp[None, :],
-            mask=valid[:, None],
-            other=0,
-        )
-        sf = tl.reshape(tl.broadcast_to(sf_raw[:, :, None], [BN, GROUPS, 8]), [BN, HALF])
-        k_even, k_odd = _nvfp4_halves(packed, sf)
-        s = tl.dot(q_even, tl.trans(k_even))
-        s = tl.dot(q_odd, tl.trans(k_odd), acc=s)
-        tl.store(
-            logits + rows[:, None].to(tl.int64) * logits_stride + pos[None, :],
-            s,
-            mask=row_ok[:, None] & (pos[None, :] < lens[:, None]),
-        )

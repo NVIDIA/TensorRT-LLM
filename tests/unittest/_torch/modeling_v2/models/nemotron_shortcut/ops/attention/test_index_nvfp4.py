@@ -4,10 +4,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_nvfp4 import (
+    _quantize_nvfp4_rows_ref,
+    compute_effective_splits,
+    compute_target_ctas,
     index_key_store_nvfp4,
     index_scores_nvfp4,
 )
@@ -21,7 +27,23 @@ _NEEDS_BLACKWELL = pytest.mark.skipif(
 )
 
 
-def _build_layout(tpb, d, rows_per_req, past, slot_scale, dev, seed):
+def _build_layout(
+    tpb: int,
+    d: int,
+    rows_per_req: Sequence[int],
+    past: Sequence[int],
+    slot_scale: int,
+    dev: torch.device,
+    seed: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Generator,
+]:
     gen = torch.Generator(device=dev).manual_seed(seed)
     bpt = d // 2 + d // 16
     totals = [p + r for p, r in zip(past, rows_per_req)]
@@ -55,14 +77,19 @@ def _build_layout(tpb, d, rows_per_req, past, slot_scale, dev, seed):
 
 
 @pytest.mark.cpu_only
-def test_index_nvfp4_cpu_contracts():
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_nvfp4 import (
-        compute_target_ctas,
-    )
-
+def test_index_nvfp4_cpu_contracts() -> None:
     assert compute_target_ctas(128, tile_n=16, num_tiles=32, is_decode=True) == 512
     assert compute_target_ctas(128, tile_n=16, num_tiles=32, is_decode=False) == 3840
     assert compute_target_ctas(256, tile_n=16, num_tiles=32, is_decode=True) == 444
+    # Floor division keeps num_tiles * eff_splits strictly within the CTA cap.
+    assert compute_effective_splits(128, tile_n=16, num_tiles=300, splits=4, is_decode=True) == 1
+    assert compute_effective_splits(128, tile_n=16, num_tiles=96, splits=8, is_decode=True) == 5
+    assert compute_effective_splits(128, tile_n=16, num_tiles=64, splits=8, is_decode=True) == 8
+
+    # Negative zero preserves its sign bit in reference NVFP4 quantization.
+    neg_zero = torch.full((1, 16), -0.0, dtype=torch.float32)
+    packed_nz, _ = _quantize_nvfp4_rows_ref(neg_zero)
+    assert bool((packed_nz == 0x88).all())
 
     # Validate baseline inputs for both ops before checking contract rejections.
     q = torch.zeros((4, 128), dtype=torch.bfloat16)
@@ -79,11 +106,30 @@ def test_index_nvfp4_cpu_contracts():
         q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
     )
 
-    # Reject BF16 logits and out-of-range tile row counts.
+    # Reject non-BF16 queries, misaligned q strides/pointers, BF16 logits, and bad block_m.
+    q_fp16 = torch.zeros((4, 128), dtype=torch.float16)
+    with pytest.raises(AssertionError, match="bfloat16"):
+        index_scores_nvfp4.is_valid(
+            q_fp16, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+        )
+    q_bad_stride = torch.zeros((4, 132), dtype=torch.bfloat16)[:, :128]
+    with pytest.raises(AssertionError, match="16-byte aligned"):
+        index_scores_nvfp4.is_valid(
+            q_bad_stride, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+        )
+    q_bad_ptr = torch.zeros((4, 136), dtype=torch.bfloat16)[:, 1:129]
+    with pytest.raises(AssertionError, match="16-byte aligned"):
+        index_scores_nvfp4.is_valid(
+            q_bad_ptr, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+        )
     bad_logits = torch.zeros((4, 32), dtype=torch.bfloat16)
     with pytest.raises(AssertionError, match="float16/float32"):
         index_scores_nvfp4.is_valid(
             q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, bad_logits
+        )
+    with pytest.raises(AssertionError, match="block_m"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits, block_m=65
         )
     with pytest.raises(AssertionError, match="exceeds block_m"):
         index_scores_nvfp4.is_valid(
@@ -111,7 +157,14 @@ def test_index_nvfp4_cpu_contracts():
             ok_logits,
         )
 
-    # Reject non-power-of-two head dimensions and D=16 on scoring.
+    # Reject logits narrower than max(row_len).
+    narrow_logits = torch.zeros((4, 8), dtype=torch.float16)
+    with pytest.raises(AssertionError, match="exceeds logits width"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, narrow_logits
+        )
+
+    # Reject unsupported head dimensions.
     q96 = torch.zeros((4, 96), dtype=torch.bfloat16)
     cache96 = torch.zeros((2, 32, 1, 54), dtype=torch.uint8)
     with pytest.raises(AssertionError, match="head dimension"):
@@ -120,19 +173,20 @@ def test_index_nvfp4_cpu_contracts():
         index_scores_nvfp4.is_valid(
             q96, cache96, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
         )
-    q16 = torch.zeros((4, 16), dtype=torch.bfloat16)
-    cache16 = torch.zeros((2, 32, 1, 9), dtype=torch.uint8)
-    index_key_store_nvfp4.is_valid(q16, cache16, offsets, 1, row_req, row_pos)
-    with pytest.raises(AssertionError, match="head dimension"):
-        index_scores_nvfp4.is_valid(
-            q16, cache16, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
-        )
+    for bad_d in (16, 32, 512):
+        q_bad = torch.zeros((4, bad_d), dtype=torch.bfloat16)
+        c_bad = torch.zeros((2, 32, 1, bad_d // 2 + bad_d // 16), dtype=torch.uint8)
+        with pytest.raises(AssertionError, match="head dimension"):
+            index_scores_nvfp4.is_valid(
+                q_bad, c_bad, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+            )
 
-    # Reject non-power-of-two or too-narrow page widths (tpb).
-    for bad_tpb in (8, 48, 96):
+    # Reject unsupported page widths (tpb).
+    for bad_tpb in (8, 16, 48, 96, 256):
         bad_cache = torch.zeros((2, bad_tpb, 1, 72), dtype=torch.uint8)
-        with pytest.raises(AssertionError, match="page width"):
-            index_key_store_nvfp4.is_valid(q, bad_cache, offsets, 1, row_req, row_pos)
+        if bad_tpb in (8, 48, 96):
+            with pytest.raises(AssertionError, match="page width"):
+                index_key_store_nvfp4.is_valid(q, bad_cache, offsets, 1, row_req, row_pos)
         with pytest.raises(AssertionError, match="page width"):
             index_scores_nvfp4.is_valid(
                 q, bad_cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
@@ -217,7 +271,7 @@ def test_index_nvfp4_cpu_contracts():
 
 @_NEEDS_BLACKWELL
 @pytest.mark.parametrize("cell", index_key_store_nvfp4.CELLS, ids=lambda c: c.why)
-def test_index_key_store_nvfp4_certified_cells(cell, certifying):  # noqa: F811
+def test_index_key_store_nvfp4_certified_cells(cell: Cell, certifying: Callable) -> None:  # noqa: F811
     certifying(index_key_store_nvfp4)
     spec = cell.spec
     dev = torch.device("cuda")
@@ -237,7 +291,7 @@ def test_index_key_store_nvfp4_certified_cells(cell, certifying):  # noqa: F811
 
 @_NEEDS_BLACKWELL
 @pytest.mark.parametrize("cell", index_scores_nvfp4.CELLS, ids=lambda c: c.why)
-def test_index_scores_nvfp4_certified_cells(cell, certifying):  # noqa: F811
+def test_index_scores_nvfp4_certified_cells(cell: Cell, certifying: Callable) -> None:  # noqa: F811
     certifying(index_scores_nvfp4)
     spec = cell.spec
     dev = torch.device("cuda")
@@ -299,7 +353,6 @@ def test_index_scores_nvfp4_certified_cells(cell, certifying):  # noqa: F811
         t_row0,
         t_rows,
         torch.full_like(logits, sentinel_val),
-        quantize_q=True,
     )
     for r, n in enumerate(row_len.tolist()):
         assert bool((logits[r, n:] == logits.new_tensor(sentinel_val)).all()), (
@@ -310,28 +363,92 @@ def test_index_scores_nvfp4_certified_cells(cell, certifying):  # noqa: F811
 
 
 @_NEEDS_BLACKWELL
-@pytest.mark.parametrize("block_m", [8, 24])
-def test_index_scores_nvfp4_triton_fallback_handles_small_and_non_pow2_block_m(block_m: int):
+def test_index_scores_nvfp4_strided_q_slice() -> None:
+    """Verify non-contiguous 16-byte aligned query slices match the reference."""
     dev = torch.device("cuda")
-    tpb, d = 32, 128
+    tpb, d, rows = 32, 128, 12
     cache, offsets, _, row_req, _, row_len, gen = _build_layout(
-        tpb, d, (block_m,), (64,), 1, dev, seed=77 + block_m
+        tpb, d, (rows,), (192,), 1, dev, seed=88
     )
-    all_pos = torch.arange(64 + block_m, dtype=torch.int32, device=dev)
+    all_pos = torch.arange(192 + rows, dtype=torch.int32, device=dev)
     all_req = torch.zeros_like(all_pos)
     keys = torch.randn((all_pos.numel(), d), dtype=torch.bfloat16, device=dev, generator=gen)
     index_key_store_nvfp4(keys, cache, offsets, 1, all_req, all_pos)
-    q = torch.randn((block_m, d), dtype=torch.float16, device=dev, generator=gen)
+    # Emulate fused Q/K projection slice: stride(0) = d + 32 (16-byte aligned, non-contiguous).
+    q_full = torch.randn((rows, d + 32), dtype=torch.bfloat16, device=dev, generator=gen)
+    q = q_full[:, :d]
     t_row0 = torch.tensor([0], dtype=torch.int32, device=dev)
-    t_rows = torch.tensor([block_m], dtype=torch.int32, device=dev)
-    logits = torch.full((block_m, 128), -1.0, dtype=torch.float32, device=dev)
+    t_rows = torch.tensor([rows], dtype=torch.int32, device=dev)
+    logits = torch.full((rows, 256), -1.0, dtype=torch.float16, device=dev)
 
     index_scores_nvfp4(
-        q, cache, offsets, 1, row_req, row_len, t_row0, t_rows, logits, splits=2, block_m=block_m
+        q, cache, offsets, 1, row_req, row_len, t_row0, t_rows, logits, splits=2, block_m=16
     )
     ref = index_scores_nvfp4.reference(
         q, cache, offsets, 1, row_req, row_len, t_row0, t_rows, torch.full_like(logits, -1.0)
     )
     for r, n in enumerate(row_len.tolist()):
         assert bool((logits[r, n:] == -1.0).all()), "positions past row_len must remain untouched"
-        assert torch.allclose(logits[r, :n], ref[r, :n], atol=3e-2, rtol=1e-2)
+        assert torch.allclose(logits[r, :n].float(), ref[r, :n].float(), atol=5e-2, rtol=1e-2)
+
+
+@_NEEDS_BLACKWELL
+def test_index_scores_nvfp4_cuda_graph_capture_and_replay() -> None:
+    """Verify IndexScoresNvfp4 captures cleanly and replays with mutated device inputs."""
+    dev = torch.device("cuda")
+    tpb, d = 32, 128
+    cache, offsets, _, row_req, _, row_len, gen = _build_layout(
+        tpb, d, (4,), (160,), 1, dev, seed=123
+    )
+    all_pos = torch.arange(164, dtype=torch.int32, device=dev)
+    all_req = torch.zeros_like(all_pos)
+    keys1 = torch.randn((164, d), dtype=torch.bfloat16, device=dev, generator=gen)
+    index_key_store_nvfp4(keys1, cache, offsets, 1, all_req, all_pos)
+    q = torch.randn((4, d), dtype=torch.bfloat16, device=dev, generator=gen)
+    t_row0 = torch.tensor([0], dtype=torch.int32, device=dev)
+    t_rows = torch.tensor([4], dtype=torch.int32, device=dev)
+    logits = torch.full((4, 192), -1.0, dtype=torch.float16, device=dev)
+
+    # Warm up compilation before graph capture.
+    index_scores_nvfp4(
+        q, cache, offsets, 1, row_req, row_len, t_row0, t_rows, logits, splits=2, block_m=16
+    )
+    torch.cuda.synchronize(dev)
+
+    stream = torch.cuda.Stream(device=dev)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            index_scores_nvfp4(
+                q,
+                cache,
+                offsets,
+                1,
+                row_req,
+                row_len,
+                t_row0,
+                t_rows,
+                logits,
+                splits=2,
+                block_m=16,
+                is_decode=True,
+            )
+    stream.synchronize()
+
+    # Mutate q, cached keys, and row_len in place, then replay without recapturing.
+    q.copy_(torch.randn((4, d), dtype=torch.bfloat16, device=dev, generator=gen))
+    keys2 = torch.randn((164, d), dtype=torch.bfloat16, device=dev, generator=gen)
+    index_key_store_nvfp4(keys2, cache, offsets, 1, all_req, all_pos)
+    row_len.copy_(torch.tensor([96, 112, 128, 144], dtype=torch.int32, device=dev))
+    logits.fill_(-1.0)
+    torch.cuda.synchronize(dev)
+
+    graph.replay()
+    torch.cuda.synchronize(dev)
+
+    ref = index_scores_nvfp4.reference(
+        q, cache, offsets, 1, row_req, row_len, t_row0, t_rows, torch.full_like(logits, -1.0)
+    )
+    for r, n in enumerate(row_len.tolist()):
+        assert bool((logits[r, n:] == -1.0).all())
+        assert torch.allclose(logits[r, :n].float(), ref[r, :n].float(), atol=5e-2, rtol=1e-2)

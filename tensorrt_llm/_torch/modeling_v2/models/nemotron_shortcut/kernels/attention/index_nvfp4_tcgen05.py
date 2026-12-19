@@ -28,7 +28,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import s2t_copy
+from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import _bar_sync, _rcp, s2t_copy
 
 
 @dsl_user_op
@@ -107,12 +107,6 @@ def _quantize_block(
     return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(3))
 
 
-def _rcp_approx_ftz(a):
-    return cute.arch.inline_ptx(
-        "rcp.approx.ftz.f32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[a]
-    )
-
-
 def _st_shared_v2(addr, a, b):
     cute.arch.inline_ptx(
         "st.shared.v2.b32 [{$r0}], {{$r1}, {$r2}};",
@@ -138,30 +132,17 @@ def _fence_proxy_async_smem():
     cute.arch.inline_ptx("fence.proxy.async.shared::cta;")
 
 
-def _bar_sync(bar_id, n):
-    """Named barrier ``bar_id`` over ``n`` threads (a compile-time count)."""
-    cute.arch.inline_ptx(f"bar.sync {{$r0}}, {n};", read_only_args=[Int32(bar_id)])
-
-
 TILE_M = 128
 TILE_K = 256
 SF_VEC = 16
-BLOCKS_STAGE = TILE_K // SF_VEC
 ROW_BYTES = TILE_K // 2
-A_STAGE_BYTES = TILE_M * ROW_BYTES
 SFB_ROWS = 128
-SF_STAGE_BYTES = SFB_ROWS * BLOCKS_STAGE
 STAGES = 3
 LOADER_THREADS = 128
 EPI_WARP0 = 4
-MMA_WARP = 8
 EPI_THREADS = 128
-THREADS = 288
-TMEM_COLS = 64
-ACC0_COL = 0
-ACC1_COL = 16
-SFA_COL = 32
-SFB_COL = 48
+MMA_WARP = EPI_WARP0 + EPI_THREADS // 32
+THREADS = LOADER_THREADS + EPI_THREADS + 32
 
 
 @dsl_user_op
@@ -278,16 +259,6 @@ class Nvfp4IndexTcgen05Kernel:
             self.cta_group,
             (TILE_M, self.tile_n),
         )
-        self.tiled_mma_epi = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.ab_dtype,
-            self.ab_dtype,
-            self.major,
-            self.major,
-            self.sf_dtype,
-            SF_VEC,
-            self.cta_group,
-            (TILE_M, self.tile_n),
-        )
         self.tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.ab_dtype,
             self.ab_dtype,
@@ -333,7 +304,6 @@ class Nvfp4IndexTcgen05Kernel:
         self._setup()
         self.kernel(
             self.tiled_mma,
-            self.tiled_mma_epi,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
             self.sfa_smem_layout_staged,
@@ -361,7 +331,6 @@ class Nvfp4IndexTcgen05Kernel:
     def kernel(
         self,
         tiled_mma: cute.TiledMma,
-        tiled_mma_epi: cute.TiledMma,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
         sfa_smem_layout_staged: cute.Layout,
@@ -485,7 +454,7 @@ class Nvfp4IndexTcgen05Kernel:
                     acc_empty,
                     tmem_bar,
                     tmem_base_smem_ptr,
-                    tiled_mma_epi,
+                    tiled_mma,
                 )
             else:
                 self._mma(
@@ -540,9 +509,9 @@ class Nvfp4IndexTcgen05Kernel:
             _st_shared_v4_zero(sb_base + off)
         for off in cutlass.range(lt * 16, self.sf_stage_bytes, LOADER_THREADS * 16, unroll=1):
             _st_shared_v4_zero(sfb_base + off)
-        _bar_sync(1, LOADER_THREADS)
+        _bar_sync(Int32(1), LOADER_THREADS)
 
-        rcp_six = _rcp_approx_ftz(Float32(6.0))
+        rcp_six = _rcp(Float32(6.0))
         one_f32 = Float32(1.0)
         eff_rows = cutlass.select_(nrows < self.tile_n, nrows, Int32(self.tile_n))
         total_qb = eff_rows * self.blocks_d
@@ -915,28 +884,14 @@ def index_scores_nvfp4_tcgen05(
     logits: torch.Tensor,
     splits: int = 1,
     tile_n: int = 16,
-    is_decode: bool | None = None,
 ) -> torch.Tensor:
-    if logits.dtype not in (torch.float16, torch.float32) or logits.stride(1) != 1:
-        raise ValueError(
-            "index_scores_nvfp4_tcgen05 requires contiguous-last-dim float16 or float32 logits, "
-            f"got {logits.dtype} with stride {logits.stride()}"
-        )
-    if q.dtype != torch.bfloat16 or q.stride(1) != 1 or q.stride(0) % 8 != 0:
-        raise ValueError(
-            "index_scores_nvfp4_tcgen05 requires BF16 queries with unit last-dim stride and "
-            "16-byte aligned row stride"
-        )
+    """Launch the compiled SM100/SM103 tcgen05 NVFP4 index-scoring kernel."""
     num_tiles = tile_row0.numel()
     if num_tiles == 0:
         return logits
     d = q.shape[1]
     tpb = cache.shape[1]
-    from ...ops.attention.index_nvfp4 import compute_target_ctas
-
-    target_ctas = compute_target_ctas(d, tile_n, num_tiles, is_decode=is_decode)
-    max_splits = max(1, (target_ctas + num_tiles - 1) // num_tiles)
-    eff_splits = max(1, min(int(splits), max_splits))
+    eff_splits = max(1, int(splits))
     out_fp16 = logits.dtype == torch.float16
     fn = _compile_tcgen05(d, tpb, tile_n, out_fp16=out_fp16)
     fn(
