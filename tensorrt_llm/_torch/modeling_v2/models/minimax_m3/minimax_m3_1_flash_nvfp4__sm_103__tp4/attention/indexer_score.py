@@ -32,7 +32,7 @@ from pathlib import Path
 import torch
 
 _NAMESPACE_OLD = "minimax::msa_v1::indexer::decode::q8kv4"
-_NAMESPACE_NEW = "mv2_m31_dep_indexer_score::q8kv4"
+_NAMESPACE_NEW = "mv2_m31_tp4_indexer_score::q8kv4"
 
 # (file under csrc/, exact anchor, replacement).
 _EDITS = (
@@ -274,7 +274,7 @@ def _sources() -> Path:
     jit = _jit()
     root = (
         jit._cache_root().parent.parent
-        / "mv2_m31_dep_indexer_score"
+        / "mv2_m31_tp4_indexer_score"
         / f"{jit._source_digest()}_{_edits_digest()}"
     )
     texts = {
@@ -308,7 +308,7 @@ def _extension(arch: str, num_index_heads: int, columns: int):
     csrc = _sources()
     mode = jit._dequant_mode(arch)
     uri = (
-        f"mv2_m31_dep_indexer_score_{mode}_{arch}_h{num_index_heads}_n{columns}_{csrc.parent.name}"
+        f"mv2_m31_tp4_indexer_score_{mode}_{arch}_h{num_index_heads}_n{columns}_{csrc.parent.name}"
     )
     cache_dir = csrc.parent / uri
     cache_dir.mkdir(parents=True, exist_ok=True)

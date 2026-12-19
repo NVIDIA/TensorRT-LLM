@@ -37,7 +37,7 @@ from . import cost_plan as _cost_plan
 from . import indexer_score as _indexer_score
 from . import select as _select
 
-PLAN_CACHE_KEY = "minimax_m31_dep_q8kv4_indexer"
+PLAN_CACHE_KEY = "minimax_m31_tp4_q8kv4_indexer"
 
 PAGE = 128
 HEAD_DIM = 128
