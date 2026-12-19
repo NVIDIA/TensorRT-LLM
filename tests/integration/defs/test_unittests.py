@@ -22,6 +22,8 @@ from subprocess import CalledProcessError
 from typing import NoReturn, Optional
 
 from defs.conftest import tests_path
+from defs.unittest_workers import (CSV_FILE_NAME, config_key, find_row,
+                                   is_single_gpu_stage, read_rows)
 
 _MAX_CULPRITS = 20
 
@@ -224,17 +226,6 @@ def _fail_unittests(reason: str,
     raise AssertionError(reason)
 
 
-def _parallel_config_key(case: str) -> str:
-    """The agg_unit_mem_df.csv lookup key for a unittest case.
-
-    ``--ignore=<path>`` arguments only drop tests from a case, so they do not
-    change its parallel factor. Stripping them keeps a CSV row matching when a
-    test list adds or removes ignored paths. Other arguments, such as quoted
-    ``-k`` expressions, are kept as they are.
-    """
-    return re.sub(r'\s+--ignore=\S+', '', case).strip()
-
-
 _CPU_THREAD_BUDGET_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
 
 
@@ -281,7 +272,6 @@ def _read_no_xdist_tests(path: str) -> Optional[list[str]]:
 
 
 def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
-    import pandas as pd
     import pynvml
     try:
         pynvml.nvmlInit()
@@ -305,33 +295,32 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     num_workers = 1
 
-    # This dataframe is not manually edited. Infra team will regularly generate this dataframe based on test execution results.
-    # If you need to override this policy, please use postprocess code as below.
-    agg_unit_mem_path = f'{test_root}/integration/defs/agg_unit_mem_df.csv'
-    print(f'Loading unittest parallel config from: {agg_unit_mem_path}')
-    agg_unit_mem_df = pd.read_csv(agg_unit_mem_path)
+    # Each row of agg_unit_mem_df.csv gives the xdist workers of an entry or of a
+    # directory tree on one GPU. unittest_workers.py describes the rules.
+    worker_file = os.path.join(test_root, "integration", "defs", CSV_FILE_NAME)
+    print(f'Loading unittest parallel config from: {worker_file}')
+    try:
+        worker_rows = read_rows(worker_file)
+    except (OSError, ValueError) as e:
+        # scripts/check_test_list.py rejects an invalid file. A run that does not
+        # go through that check, or cannot read the file, runs without workers.
+        warnings.warn(
+            f'Cannot read {CSV_FILE_NAME}: {e}. Fallback to serial test.')
+        worker_rows = []
     if isinstance(gpu_name, bytes):
         gpu_name = gpu_name.decode()
     print(f'GPU name from NVML (index 0): {gpu_name!r}')
     print(f'GPU names available in parallel config: '
-          f'{sorted(agg_unit_mem_df["gpu"].dropna().unique().tolist())}')
-    agg_unit_mem_df = agg_unit_mem_df[agg_unit_mem_df['gpu'] == gpu_name]
+          f'{sorted({row.gpu for row in worker_rows})}')
     print(f'Matched parallel config rows for GPU {gpu_name!r}: '
-          f'{len(agg_unit_mem_df)}')
-    print(agg_unit_mem_df)
-
-    parallel_dict = {}
-    for _, row in agg_unit_mem_df.iterrows():
-        key = (row['gpu'], _parallel_config_key(row['unittest_case_name']))
-        parallel_dict[key] = row['parallel_factor']
-
-    print(parallel_dict)
-
-    cur_key = (gpu_name, _parallel_config_key(case))
-    print(f'Parallel config lookup key: {cur_key!r}')
-    if cur_key in parallel_dict:
-        num_workers = parallel_dict[cur_key]
-        num_workers = min(num_workers, 8)
+          f'{sum(row.gpu == gpu_name for row in worker_rows)}')
+    print(f'Parallel config lookup key: {(gpu_name, config_key(case))!r}')
+    worker_row = find_row(worker_rows, gpu_name, case,
+                          is_single_gpu_stage(my_test_prefix))
+    if worker_row is not None:
+        print(f'Parallel config row {CSV_FILE_NAME}:{worker_row.line}: '
+              f'{worker_row.case!r}, {worker_row.workers} workers')
+        num_workers = min(worker_row.workers, 8)
     else:
         warnings.warn(
             f'Cannot find parallel config entry for unittest {case} on "{gpu_name}". Fallback to serial test. Please add config entry to agg_unit_mem_df.csv.'
