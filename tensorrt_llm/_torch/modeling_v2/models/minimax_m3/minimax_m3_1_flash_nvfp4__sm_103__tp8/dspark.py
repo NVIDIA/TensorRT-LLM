@@ -64,6 +64,10 @@ _WORKER_HOOKS = (
     "enable_fused_ar_norm_op",
     "enable_draft_logits_gather_op",
     "enable_fused_kv_rewind",
+    # Armed by `DrafterPrep.install`.
+    "enable_fused_drafter_inputs",
+    "enable_fused_forward_indices",
+    "enable_int32_accept_counts",
 )
 
 _CAPTURE_COPY_LOGGED = [False]
