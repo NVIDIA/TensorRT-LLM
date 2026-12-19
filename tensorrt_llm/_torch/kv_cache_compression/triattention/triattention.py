@@ -24,6 +24,7 @@ official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
 from collections.abc import Iterator, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -37,8 +38,8 @@ from tensorrt_llm.logger import logger
 from ...distributed import allgather
 from ...modules.top_k import TopK, TopKImplementation
 from ..buffers import batch_buffer, reserve_rows
-from ..token_eviction.compaction import TokenCompaction, build_kv_layout, compact
-from ..token_eviction.manager import EvictionRequest, TokenEvictionManager
+from ..token_eviction.compaction import KVLayout, TokenCompaction, build_kv_layout
+from ..token_eviction.manager import EvictionRequest, SelectionBatch, TokenEvictionManager
 from ..token_eviction.selection import fold_union_ranks, settle_ties
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import compute_mean_phase, reduce_per_head_scores
@@ -296,17 +297,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         return True
 
-    def _batches(
-        self, requests: list[EvictionRequest]
-    ) -> Iterator[tuple[list[EvictionRequest], torch.Tensor | None]]:
-        """Only use a larger score buffer when the entire batch can run together."""
+    def _batches(self, requests: list[EvictionRequest]) -> Iterator[SelectionBatch]:
+        """Bind extra scores only for a local batch. TP peers must issue identical collectives."""
         count = len(requests)
         if count > self._request_capacity:
             raise ValueError("TriAttention request count exceeds batch capacity")
         if count == 1:
-            yield requests, None
+            yield requests, self.select_tokens
             return
-        # TP peers must issue the same collectives even if their free memory differs.
         if self._shared_score_mapping is None:
             scores = self._single_request_scores
             try:
@@ -318,15 +316,17 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                     key="triattention_batch_scores_oom",
                 )
             else:
-                yield requests, buffer
+                yield requests, partial(self.select_tokens, score_buffer=buffer)
                 return
         for request in requests:
-            yield [request], None
+            yield [request], self.select_tokens
 
-    def select_tokens(self, batch: Sequence[EvictionRequest], buffer: torch.Tensor | None) -> None:
+    def select_tokens(
+        self, batch: Sequence[EvictionRequest], *, score_buffer: torch.Tensor | None = None
+    ) -> None:
         """Score locally, combine shared scores and select the retained positions."""
         request_count = len(batch)
-        self._score_tokens(request_count, buffer)
+        self._score_tokens(request_count, score_buffer)
         if self._shared_score_mapping is not None:
             scores = self._selection_scores_rows
             gathered = allgather(scores[:request_count], self._shared_score_mapping, dim=0)
@@ -401,7 +401,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         if self.kv_cache_manager.kv_factor != 2:
             raise ValueError("TriAttention scoring requires paired K/V heads")
         layout = build_kv_layout(self.kv_cache_manager, *self._resolve_attention_layers())
-        anchor_pool = layout["layer_pools"][layout["dense_layers"][0]]
+        anchor_pool = layout.layer_pools[layout.dense_layers[0]]
         self._device = device = anchor_pool.device
         _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
         global_layers = self.kv_cache_manager.pp_layers
@@ -438,7 +438,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._score_mlr_coef = mlr_coef
 
         self._phase_omega = self._omega.to(device=device, dtype=torch.float32).contiguous()
-        self._num_layers = len(layout["dense_layers"])
+        self._num_layers = len(layout.dense_layers)
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
         self._allocate_score_buffers(tp_size=tp_size, num_freqs=num_freqs)
@@ -466,7 +466,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._selection_scores_rows.zero_()
         self._selection_row_lengths.fill_(self._selection_width_capacity)
         self._select_topk_tokens(1)
-        compact(self.compaction.params, 1)
+        self.compaction.compact(1)
         torch.cuda.current_stream(self._single_request_scores.device).synchronize()
 
     def _allocate_score_buffers(self, *, tp_size: int, num_freqs: int) -> None:
@@ -502,7 +502,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def _build_score_runtime(
         self,
-        layout,
+        layout: KVLayout,
         *,
         score_token_capacity: int,
         resident_requests: int = 1,

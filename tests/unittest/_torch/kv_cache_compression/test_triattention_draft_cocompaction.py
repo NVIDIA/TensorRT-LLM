@@ -302,9 +302,14 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         ) as allocate,
         mock.patch.object(logger, "warning_once") as warning,
     ):
-        assert list(manager._batches([1, 2])) == [([1, 2], score_buffer)]
-        assert list(manager._batches([1, 2])) == [([1, 2], score_buffer)]
-        assert list(manager._batches([1, 2])) == [([1], None), ([2], None)]
+        with mock.patch.object(manager, "select_tokens") as select_tokens:
+            for _ in range(2):
+                for batch, select in manager._batches([1, 2]):
+                    select(batch)
+            assert (
+                select_tokens.call_args_list == [mock.call([1, 2], score_buffer=score_buffer)] * 2
+            )
+            assert [batch for batch, _ in manager._batches([1, 2])] == [[1], [2]]
         assert allocate.call_count == 3
         allocate.assert_called_with(
             [32], torch.float32, buffer_name="kvcc_batch_scores_42", reserve_buffer=False

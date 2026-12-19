@@ -353,9 +353,9 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         del optional
 
     with mock.patch.object(torch.cuda, "mem_get_info") as query:
-        assert list(tri._batches([1])) == [([1], None)]
+        assert [batch for batch, _ in tri._batches([1])] == [[1]]
         with mock.patch.object(tri, "_shared_score_mapping", object()):
-            assert list(tri._batches([1, 2])) == [([1], None), ([2], None)]
+            assert [batch for batch, _ in tri._batches([1, 2])] == [[1], [2]]
         with pytest.raises(ValueError, match="batch capacity"):
             list(tri._batches([1] * (tri._request_capacity + 1)))
         query.assert_not_called()
@@ -367,7 +367,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     from .conftest import make_request
 
     layout = build_kv_layout(tri.kv_cache_manager)
-    original_pools = [pool.clone() for pool in layout["layer_pools"]]
+    original_pools = [pool.clone() for pool in layout.layer_pools]
     original_offsets = tri.compaction.block_offsets.clone()
     requests = [make_request(i, py_prompt_len=int(prompts[i])) for i in range(2)]
     batch = SimpleNamespace(generation_requests=requests)
@@ -392,7 +392,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri.eviction_mode = mode
             tri.budget = 32
             tri._selection_width_capacity = 256
-            for pool, original in zip(layout["layer_pools"], original_pools):
+            for pool, original in zip(layout.layer_pools, original_pools):
                 pool.copy_(original)
             with mock.patch.object(
                 tri, "_resolve_attention_layers", return_value=([0, 1], [], None)
@@ -400,7 +400,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 tri._initialize_triattention()
             # Initialization launches the fallback kernels with no KV reads or
             # moves: the entire nonzero pool must remain unchanged.
-            for pool, original in zip(layout["layer_pools"], original_pools):
+            for pool, original in zip(layout.layer_pools, original_pools):
                 torch.testing.assert_close(pool, original, rtol=0, atol=0)
             tri.kv_cache_manager.kv_cache_map = {
                 i: SimpleNamespace(
@@ -444,12 +444,12 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 tri.kv_cache_manager.kv_cache_map[i].resize.assert_called_once_with(
                     int(prompts[i]) + tri.budget, None
                 )
-            fallback_pools = [pool.clone() for pool in layout["layer_pools"]]
+            fallback_pools = [pool.clone() for pool in layout.layer_pools]
 
             # Compare serial recovery with the pooled batch path.
             for request in requests:
                 request.py_num_compressed_tokens = 0
-            for pool, original in zip(layout["layer_pools"], original_pools):
+            for pool, original in zip(layout.layer_pools, original_pools):
                 pool.copy_(original)
             with mock.patch.object(
                 tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
@@ -457,7 +457,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 tri.on_generation_step_end(batch)
             stage_batch.assert_called_once()
             assert len(stage_batch.call_args.args[0]) == 2
-            for pool, expected in zip(layout["layer_pools"], fallback_pools):
+            for pool, expected in zip(layout.layer_pools, fallback_pools):
                 torch.testing.assert_close(pool, expected, rtol=0, atol=0)
 
     assert tri._single_request_scores.numel() == 8 * 2 * (tri._selection_width_capacity + 128)

@@ -31,8 +31,7 @@ from .conftest import (
 class _FixedPositions(TokenEvictionManager):
     positions: torch.Tensor
 
-    def select_tokens(self, batch, buffer):
-        assert buffer is None
+    def select_tokens(self, batch):
         self.compaction.kept_positions[: len(batch)].copy_(self.positions)
 
     def on_request_init(self, request, **kwargs):

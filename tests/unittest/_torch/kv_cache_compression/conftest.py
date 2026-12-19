@@ -107,13 +107,10 @@ def make_ramp_pools(
 
 
 def build_compaction(**overrides):
-    """``build_compaction_params`` with the suite's 2-layer defaults:
-    allocates the caller-owned move-offset rows (capacity cumsum) and SWA
-    destination bases, and hands the test's pre-settled
-    ``kept_token_ordinals`` in as the decision rows. Returns the opaque
-    ``params`` plus a test-side mirror of the caller-owned inputs."""
+    """Bind real movers to the caller's test pools, lengths and position rows."""
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-        build_compaction_params,
+        KVLayout,
+        build_compactor,
     )
 
     args = dict(
@@ -149,17 +146,18 @@ def build_compaction(**overrides):
     args.setdefault("swa_move_offsets", capacity_offsets(swa_window + tail) if has_swa else None)
     if has_draft:
         args.setdefault("draft_move_offsets", capacity_offsets(keep_count + draft_tail))
-    params_list = [
-        build_compaction_params(
-            dict(
-                layer_pools=args["layer_pools"],
-                dense_layers=args["dense_layers"],
-                swa_layers=args["swa_layers"],
+    positions = kept.reshape(-1, keep_count)
+    movers = [
+        build_compactor(
+            KVLayout(
+                layer_pools=tuple(args["layer_pools"]),
+                dense_layers=tuple(args["dense_layers"]),
+                swa_layers=tuple(args["swa_layers"]),
                 swa_window=args["swa_window"],
-                layer_pool_ids=args["layer_pool_ids"],
+                layer_pool_ids=tuple(args["layer_pool_ids"]),
             ),
             block_offsets=args["kv_block_offsets"],
-            kept_ordinals=kept.reshape(-1, keep_count),
+            kept_positions=positions,
             source_lengths=args["valid_sequence_lengths"],
             dense_destination_bases=args["prompt_offsets"],
             dense_move_offsets=args["dense_move_offsets"],
@@ -169,28 +167,24 @@ def build_compaction(**overrides):
         )
     ]
     if has_draft:
-        params_list.append(
-            build_compaction_params(
-                dict(
-                    layer_pools=args["draft_layer_pools"],
-                    dense_layers=args["draft_layers"],
-                    swa_layers=[],
-                    layer_pool_ids=args["draft_layer_pool_ids"],
+        movers.append(
+            build_compactor(
+                KVLayout(
+                    layer_pools=tuple(args["draft_layer_pools"]),
+                    dense_layers=tuple(args["draft_layers"]),
+                    layer_pool_ids=tuple(args["draft_layer_pool_ids"]),
                 ),
                 block_offsets=args["draft_kv_block_offsets"],
-                kept_ordinals=kept.reshape(-1, keep_count),
+                kept_positions=positions,
                 source_lengths=args["valid_sequence_lengths"],
                 dense_destination_bases=args["prompt_offsets"],
                 dense_move_offsets=args["draft_move_offsets"],
                 protected_tail_capacity=draft_tail,
             )
         )
-    params = tuple(params_list)
-    # Opaque plans plus a test-side mirror of the caller-owned construction
-    # inputs (production binds the same values as manager attributes); the
-    # standalone helpers here need the move-offset rows and SWA staging back.
     return dict(
-        params=params,
+        movers=movers,
+        positions=positions,
         prompt_offsets=args["prompt_offsets"],
         request_count=request_count,
         decode_keep_count=keep_count,
@@ -207,18 +201,15 @@ def build_compaction(**overrides):
 
 
 def run_compaction(compaction):
-    """Replica of the round's move stage in production order: SWA
-    destination rebase, then ``compact`` loops the opaque params (each packs
-    its decision rows into move sources and fires its native moves)."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import compact
-
+    """Supply sliding-window destinations, then apply each bound mover."""
     if compaction["swa_destination_bases"] is not None:
         torch.add(
             compaction["prompt_offsets"],
             compaction["swa_rebase_delta"],
             out=compaction["swa_destination_bases"],
         )
-    compact(compaction["params"], compaction["request_count"])
+    for move in compaction["movers"]:
+        move(compaction["positions"], compaction["request_count"])
 
 
 def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
@@ -361,7 +352,7 @@ def mocked_eviction_gpu(manager):
         keep_count=manager.budget,
         last_use=None,
         draft_tail=1,
-        params=(),
+        compact=mock.Mock(),
         prepare_inputs=mock.Mock(),
     )
     with (
