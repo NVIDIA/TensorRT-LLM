@@ -573,6 +573,11 @@ class ClientCompletionOutput:
     def logprobs_diff(self) -> list[object]:
         return self.logprobs[self._last_logprobs_len :]
 
+    @property
+    def postprocess_result(self) -> object:
+        """The post-processor's return value stored by a postproc worker."""
+        return self._postprocess_result
+
 
 _LOGPROB_CLS: type | None = None
 _COMPLETION_OUTPUT_CLS: type | None = None

@@ -47,6 +47,8 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_dispatch.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_prebuild.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_rank_agreement.py
+  # MiniMax-M3.1-Flash sm_103 DEP's vocab-parallel LM head on four ranks (an MPI pool).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_lmhead_tp_multi_gpu.py
   # One ordered sequence in one job: the cases share module-global rank state.
   - unittest/_torch/modeling_v2/comm
   # Kimi K3.1 multi-rank unit tests (gpu2 / gpu4, an MPI pool each) of the sm_103 targets and the family's ops and

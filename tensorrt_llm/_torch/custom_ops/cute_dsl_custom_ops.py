@@ -10100,6 +10100,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from ..attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
         is_uneven_split, legal_atoms, validate_atom_split)
 
+    @functools.lru_cache(maxsize=128, typed=True)
+    def _validated_atom_split(next_n: int, num_heads: int,
+                              num_next_n_atoms: int, atom: Optional[int],
+                              max_n_tile: int) -> Tuple[int, bool]:
+        resolved_atom = validate_atom_split(
+            next_n, num_heads, num_next_n_atoms, atom,
+            legal_atoms(num_heads, max_n_tile, 8))
+        return resolved_atom, is_uneven_split(next_n, num_next_n_atoms,
+                                              resolved_atom)
+
     class CuteDSLPagedMQALogitsRunner:
         """Runner for CuTe DSL FP8 Paged MQA Logits kernel (SM100 family).
 
@@ -10262,9 +10272,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 logits: [B*next_n, max_context_len] output_dtype
             """
             B, next_n, H, D = q.shape
-            atom = validate_atom_split(next_n, H, num_next_n_atoms, atom,
-                                       legal_atoms(H, 256, 8))
-            uneven = is_uneven_split(next_n, num_next_n_atoms, atom)
+            atom, uneven = _validated_atom_split(next_n, H, num_next_n_atoms,
+                                                 atom, 256)
             exp_B = B * num_next_n_atoms
             N = atom * H
             phys_block_kv = kv_fused.shape[1]
@@ -10320,7 +10329,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      context_lens, schedule_meta, num_phys_blocks, exp_B)
             return logits
 
-    @fast_custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits", mutates_args=())
+    # Guard the one-time debug log below.
+    _logged_fp8_paged_mqa_logits_inputs = False
+
+    @fast_custom_op(
+        "trtllm::cute_dsl_fp8_paged_mqa_logits",
+        mutates_args=(),
+        direct_eager=True,
+    )
     def cute_dsl_fp8_paged_mqa_logits(
         q: torch.Tensor,
         kv_fused: torch.Tensor,
@@ -10336,25 +10352,49 @@ if IS_CUTLASS_DSL_AVAILABLE:
         num_next_n_atoms: int = 1,
         atom: Optional[int] = None,
     ) -> torch.Tensor:
+        """Run the SM100-family CuTe DSL FP8 paged MQA logits kernel.
+
+        Args:
+            q: Query tensor ``[B, next_n, H, D]`` in FP8 (``float8_e4m3fn``).
+            kv_fused: Paged FP8 KV cache ``[num_blocks, phys_block_kv, 1, D + 4]`` ``uint8``.
+            weights: Per-head weights ``[B * next_n, H]`` ``float32``.
+            context_lens: Per-sequence context lengths ``[B]`` ``int32``.
+            block_table: Paged KV block table ``[B, max_blocks]`` ``int32``.
+            schedule_meta: Persistent-scheduler metadata ``[num_sms + 1, 2]`` ``int32``.
+            max_context_len: Maximum context length in tokens.
+            num_epi_subtiles: Epilogue sub-tile count (1, 2, or 4).
+            epi_dtype: Epilogue compute dtype.
+            acc_dtype: MMA accumulator dtype.
+            output_dtype: Output logits dtype.
+            num_next_n_atoms: Number of in-kernel ``next_n`` split atoms.
+            atom: Fixed tile width, required when ``num_next_n_atoms`` does not divide ``next_n``.
+
+        Returns:
+            Logits view ``[B * next_n, max_context_len]`` of ``output_dtype`` backed by the
+            shared ``cute_dsl_mqa_logits`` arena buffer (overwritten by the next call).
+        """
+        global _logged_fp8_paged_mqa_logits_inputs
         if not is_sm_100f():
             raise ValueError(
                 f"CuteDSL: SM version {get_sm_version()} is not supported. "
                 f"CuteDSL FP8 Paged MQA Logits only supports SM 100 family.")
-        # Caller (dsa.py) prepares all tensors with metadata-guaranteed
-        # dtype/shape; skip per-call validation to keep decode-hot-path
-        # latency low. Log inputs once for debugging.
-        logger.info_once(
-            f"cute_dsl_fp8_paged_mqa_logits inputs: "
-            f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
-            f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
-            f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
-            f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
-            f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
-            f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
-            f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
-            f"epi_dtype={epi_dtype} acc_dtype={acc_dtype} output_dtype={output_dtype}",
-            key="cute_dsl_fp8_paged_mqa_logits_inputs",
-        )
+        # Caller (sparse/dsa/indexer.py) prepares all tensors
+        # with metadata-guaranteed dtype/shape; skip per-call validation to keep
+        # decode-hot-path latency low.
+        # Manually log once so the heavy f-string expression is not evaluated every time.
+        if not _logged_fp8_paged_mqa_logits_inputs:
+            _logged_fp8_paged_mqa_logits_inputs = True
+            logger.info(
+                f"cute_dsl_fp8_paged_mqa_logits inputs: "
+                f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
+                f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
+                f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
+                f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
+                f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
+                f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
+                f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
+                f"epi_dtype={epi_dtype} acc_dtype={acc_dtype} output_dtype={output_dtype}",
+            )
         return CuteDSLPagedMQALogitsRunner.forward(
             q,
             kv_fused,
@@ -13863,9 +13903,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         "one atom and no GVR emission")
             split_rows = H // row_heads if row_heads else 1
             # num_next_n_atoms / atom: in-kernel split, as in the FP8 runner.
-            atom = validate_atom_split(next_n, H, num_next_n_atoms, atom,
-                                       legal_atoms(H, _fp4_max_n_tile(), 8))
-            uneven = is_uneven_split(next_n, num_next_n_atoms, atom)
+            atom, uneven = _validated_atom_split(next_n, H, num_next_n_atoms,
+                                                 atom, _fp4_max_n_tile())
             exp_B = B * num_next_n_atoms
             N = atom * H
             D = half_D * 2
@@ -14137,11 +14176,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      block_max32_out, row_visible)
             return logits
 
+    # Guard the one-time debug log below.
+    _logged_fp4_paged_mqa_logits_inputs = False
+
     # NOTE: the optional emission tensors ARE written by the kernel but must
     # stay out of mutates_args (torch.library IndexErrors on None defaults).
-    @torch.library.custom_op("trtllm::cute_dsl_fp4_paged_mqa_logits",
-                             mutates_args=(),
-                             device_types="cuda")
+    @fast_custom_op(
+        "trtllm::cute_dsl_fp4_paged_mqa_logits",
+        mutates_args=(),
+        direct_eager=True,
+    )
     def cute_dsl_fp4_paged_mqa_logits(
         q: torch.Tensor,
         sf_q: torch.Tensor,
@@ -14168,26 +14212,81 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """Run the SM100-family CuTe DSL FP4 paged MQA logits kernel.
+
+        Note:
+            Optional emission buffers (``block_max_out``, ``seed_thr``, ``cand_out``,
+            ``cand_idx_out``, ``cand_ctl_out``, ``cand_cur_out``, ``block_max32_out``)
+            are written in place outside ``mutates_args`` and must be omitted in
+            compiled calls (rejected during compilation/fake tracing).
+
+        Args:
+            q: Packed FP4 query tensor ``[B, next_n, H, D // 2]`` ``uint8``.
+            sf_q: Query scale factors ``[B, next_n, H]`` ``int32`` (4 UE8M0 packed per token).
+            kv_fused: Paged FP4 KV cache ``[num_blocks, phys_block_kv, 1, D // 2 + 4]`` ``uint8``.
+            weights: Per-head weights ``[B * next_n, H]`` ``float32``.
+            context_lens: Per-sequence context lengths ``[B]`` ``int32``.
+            block_table: Paged KV block table ``[B, max_blocks]`` ``int32``.
+            schedule_meta: Persistent-scheduler metadata ``[num_sms + 1, 2]`` ``int32``.
+            max_context_len: Maximum context length in tokens.
+            num_epi_subtiles: Epilogue sub-tile count (1, 2, or 4).
+            epi_dtype: Epilogue compute dtype.
+            output_dtype: Output logits dtype.
+            remove_online_sf_transpose: Whether scale factors are pre-transposed.
+            block_max_out: Optional caller-owned contiguous ``[B * next_n, nb_pad * 4]`` ``float32``
+                block-max output (mutually exclusive with ``block_max32_out``).
+            seed_thr: Optional contiguous ``[B * next_n, 8]`` ``float32`` packed seed buffer
+                (thresholds at cols ``0..2``, counts accumulated in place as ``float32`` at cols
+                ``3..5``; caller zeroes cols ``3..7`` each step). Requires ``block_max_out``.
+            cand_out: Optional caller-owned contiguous ``[B * next_n, W]`` ``float32`` bucketed
+                SoA candidate values buffer with ``W > 2 * accept_cap`` (``2 * segA + capC``).
+                Requires ``seed_thr``.
+            cand_idx_out: Optional caller-owned contiguous ``int32`` bucketed SoA candidate
+                positions buffer with the same shape as ``cand_out`` (required when ``cand_out``
+                is provided).
+            cand_ctl_out: Optional caller-owned caller-zeroed contiguous ``[B * next_n, 4]``
+                ``int32`` bucketed candidate control buffer ``{n0, void, n1, n2}`` (required when
+                ``cand_out`` is provided).
+            cand_cur_out: Optional caller-owned caller-zeroed contiguous ``[B * next_n, 4]``
+                ``int32`` bucketed candidate cursor buffer (required when ``cand_out`` is
+                provided).
+            accept_cap: Per-segment bucketed candidate acceptance capacity (``segA``).
+            num_next_n_atoms: Number of in-kernel ``next_n`` split atoms.
+            atom: Fixed tile width, required when ``num_next_n_atoms`` does not divide ``next_n``.
+            row_heads: Split-head row width (0 for unsplit).
+            block_max32_out: Optional caller-owned ``[B * next_n * split_rows, >= aligned_ctx // 32]``
+                ``float32`` buffer with unit last-dim stride (mutually exclusive with
+                ``block_max_out``; requires ``row_visible``).
+            row_visible: Optional contiguous ``[B * next_n * split_rows]`` ``int32`` per-row
+                visible lengths (provided together with ``block_max32_out``).
+
+        Returns:
+            Logits view ``[B * next_n * (H // row_heads if row_heads else 1), max_context_len]``
+            of ``output_dtype`` backed by the shared ``cute_dsl_mqa_logits`` arena buffer
+            (overwritten by the next call).
+        """
+        global _logged_fp4_paged_mqa_logits_inputs
         if num_epi_subtiles not in (1, 2, 4):
             raise ValueError(
                 f"num_epi_subtiles must be one of (1, 2, 4), got {num_epi_subtiles}"
             )
-        # Caller (dsa.py) prepares all tensors with metadata-guaranteed
-        # dtype/shape; skip per-call validation to keep decode-hot-path
-        # latency low. Log inputs once for debugging.
-        logger.info_once(
-            f"cute_dsl_fp4_paged_mqa_logits inputs: "
-            f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
-            f"sf_q dtype={sf_q.dtype} shape={tuple(sf_q.shape)} stride={sf_q.stride()}; "
-            f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
-            f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
-            f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
-            f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
-            f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
-            f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
-            f"epi_dtype={epi_dtype} output_dtype={output_dtype}",
-            key="cute_dsl_fp4_paged_mqa_logits_inputs",
-        )
+        # Callers (sparse/dsa/indexer.py, sparse/csa2/indexer.py) prepare all tensors
+        # with metadata-guaranteed dtype/shape; skip per-call validation to keep
+        # decode-hot-path latency low.
+        # Manually log once so the heavy f-string expression is not evaluated every time.
+        if not _logged_fp4_paged_mqa_logits_inputs:
+            _logged_fp4_paged_mqa_logits_inputs = True
+            logger.info(
+                f"cute_dsl_fp4_paged_mqa_logits inputs: "
+                f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
+                f"sf_q dtype={sf_q.dtype} shape={tuple(sf_q.shape)} stride={sf_q.stride()}; "
+                f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
+                f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
+                f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
+                f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
+                f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
+                f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
+                f"epi_dtype={epi_dtype} output_dtype={output_dtype}", )
         with torch.cuda.device(q.device):
             ret = CuteDSLFP4PagedMQALogitsRunner.forward(
                 q,
@@ -14249,6 +14348,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if any(buf is not None
+               for buf in (block_max_out, seed_thr, cand_out, cand_idx_out,
+                           cand_ctl_out, cand_cur_out, block_max32_out)):
+            raise RuntimeError(
+                "trtllm::cute_dsl_fp4_paged_mqa_logits does not support optional "
+                "emission buffers during compilation or fake/meta tracing because "
+                "they are written in place outside mutates_args.")
         B = q.shape[0]
         next_n = q.shape[1]
         rows = B * next_n * (q.shape[2] // row_heads if row_heads else 1)

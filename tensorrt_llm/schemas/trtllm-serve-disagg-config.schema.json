@@ -876,7 +876,8 @@
       "enum": [
         "auto",
         "native",
-        "rank_striped_read_ahead"
+        "rank_striped_read_ahead",
+        "model_streamer"
       ],
       "title": "CheckpointIOPolicy",
       "type": "string"
@@ -2765,7 +2766,7 @@
         "checkpoint_io_policy": {
           "$ref": "#/$defs/CheckpointIOPolicy",
           "default": "auto",
-          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation.",
+          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
           "status": "prototype"
         },
         "checkpoint_loader": {
@@ -3969,7 +3970,22 @@
               "gemma4",
               "kimi_k2",
               "kimi_k25",
-              "k-exaone"
+              "k-exaone",
+              "beam_harmony_text",
+              "deepseek_v4",
+              "deepseek_v41",
+              "glm",
+              "glm45",
+              "glm47",
+              "glm_moe_dsa",
+              "inkling",
+              "kimi_k3",
+              "kimi_k31",
+              "minimax_m3",
+              "mistral_large_4",
+              "musespark",
+              "nemotron-v3",
+              "qwen4"
             ]
           },
           "title": "Reasoning Parser"
@@ -12359,7 +12375,7 @@
     "checkpoint_io_policy": {
       "$ref": "#/$defs/CheckpointIOPolicy",
       "default": "auto",
-      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation.",
+      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
       "status": "prototype"
     },
     "checkpoint_loader": {
@@ -13703,7 +13719,22 @@
           "gemma4",
           "kimi_k2",
           "kimi_k25",
-          "k-exaone"
+          "k-exaone",
+          "beam_harmony_text",
+          "deepseek_v4",
+          "deepseek_v41",
+          "glm",
+          "glm45",
+          "glm47",
+          "glm_moe_dsa",
+          "inkling",
+          "kimi_k3",
+          "kimi_k31",
+          "minimax_m3",
+          "mistral_large_4",
+          "musespark",
+          "nemotron-v3",
+          "qwen4"
         ]
       },
       "title": "Reasoning Parser"

@@ -254,6 +254,7 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"checkpoint_loader": {}}, False),
         (generator.SERVE_SCHEMA, {"tokenizer": 42}, False),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "rank_striped_read_ahead"}, True),
+        (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "model_streamer"}, True),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "unknown"}, False),
         (
             generator.SERVE_SCHEMA,
@@ -431,6 +432,11 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.DISAGG_SCHEMA, {"schedule_style": "invalid"}, False),
         (generator.DISAGG_SCHEMA, {"num_workers": 2, "server_keep_alive_timeout": 20}, True),
         (generator.DISAGG_SCHEMA, {"checkpoint_io_policy": "native"}, True),
+        (
+            generator.DISAGG_SCHEMA,
+            {"context_servers": {"checkpoint_io_policy": "model_streamer"}},
+            True,
+        ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"checkpoint_io_policy": "unknown"}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 2**64 - 1}}, True),
         (
@@ -451,6 +457,26 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 1, "algorithm": "synthid"}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": 7}}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": -1}}}, False),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "1, rest"}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "rest"}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "0, rest"}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "rest,rest"}},
+            False,
+        ),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"cfg_size": 1}}, True),
         (
             generator.VISUAL_GEN_SCHEMA,
@@ -828,6 +854,32 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("parallel_config", "valid"),
+    [
+        ({}, True),
+        ({"ulysses_head_plan": "auto"}, False),
+        ({"ulysses_size": 2, "ulysses_head_plan": "auto"}, True),
+        ({"ulysses_size": 2, "async_ulysses": True}, True),
+        ({"async_ulysses": True}, False),
+        ({"ulysses_size": 2, "async_ulysses": True, "ulysses_head_plan": "whole"}, False),
+        ({"ulysses_size": 2, "async_ulysses": True, "ring_size": 2}, False),
+    ],
+)
+def test_visual_gen_ulysses_mode_schema_matches_runtime(
+    schemas: dict[str, dict], parallel_config: dict, valid: bool
+) -> None:
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {"parallel_config": parallel_config}
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
+    if valid:
+        VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValueError):
+            VisualGenArgs.model_validate(config)
 
 
 _DECO_FIELD_CASES = [

@@ -103,7 +103,8 @@ class TokensPrompt(TypedDict):
 
     Prototype: the prompt_embeds inputs may change. This is the prompt_embeds contract. Rows (float16, bfloat16 or float32)
     replace the input embedding module's output at their positions, so they must
-    include any scaling that module applies; ``generate`` snapshots them at submission. The ids at those
+    include any scaling that module applies. ``generate`` snapshots them at submission. It rejects
+    a view larger than its backing storage, such as an ``expand`` result. The ids at those
     positions are placeholders that still feed repetition penalties and prompt
     logprobs; on the V2 KV cache manager, KV cache events report each embedding
     position as a row key rather than its id. KV blocks are reused only across
@@ -113,14 +114,21 @@ class TokensPrompt(TypedDict):
     per-layer embeddings use the pad id instead), so their output can depend
     on the placeholder choice.
     Requires the PyTorch backend and a model class that opts in
-    (``supports_prompt_embeds``); speculative
-    decoding, attention data parallelism and context parallelism are rejected.
+    (``supports_prompt_embeds``); attention data parallelism and context
+    parallelism are rejected. Of the speculative decoding modes, only one-model
+    MTP-Eagle takes prompt_embeds, and only when its MTP layer reads the rows
+    (Qwen3-Next, Qwen3.5). It refuses them with a dynamic tree, the suffix
+    automaton, relaxed acceptance or pipeline parallelism. It also refuses them
+    when drafting over the target KV cache. It refuses them when the target KV
+    cache manager keys blocks by rows but the draft one keys them by token ids.
     Disaggregated serving needs the V2 manager; the generation-only request
     takes the identity from the context result's ``disaggregated_params`` and
     needs no rows (any it passes must match). With ``generation_first``
     scheduling no context result exists yet, so the generation-only request
     and the context request must carry the same prompt_embeds, or neither
-    carries any; the context worker fails both otherwise. CSA2 remote-tail replay
+    carries any; the context worker fails both otherwise. Such a
+    ``generation_first`` request with one-model MTP-Eagle cannot ask for
+    logprobs. CSA2 remote-tail replay
     (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
     """
 
