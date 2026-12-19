@@ -113,6 +113,7 @@ pytestmark = pytest.mark.cpu_only
 TOKENS_PER_BLOCK = 4
 # Mooncake `ErrorCode` values a per-key get result can carry.
 OBJECT_NOT_FOUND = -704
+LEASE_EXPIRED = -707
 TRANSFER_FAIL = -800
 
 
@@ -1140,6 +1141,72 @@ def test_worker_load_fails_on_a_transfer_failure_where_a_miss_restarts(store_con
         assert not fake_store.closed
         assert worker._store is fake_store
         assert fake_store.unregistered == []
+
+
+def test_worker_load_restarts_a_request_whose_read_lease_expired(
+    store_config, fake_store, monkeypatch
+):
+    """LEASE_EXPIRED leaves no write in flight, so the request restarts as on a miss.
+
+    Mooncake returns it before submitting a transfer or once the transfer has
+    completed past the read lease, when the landed bytes may be stale.
+    """
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        assert worker._recover_failed_loads
+        block_hash = b"\x0f" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        monkeypatch.setattr(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            lambda keys, _addresses, _sizes: [LEASE_EXPIRED] * len(keys),
+        )
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.bind_connector_meta(
+            SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
+        )
+        worker.start_load_kv(None)
+        assert worker.take_failed_load_requests() == {7}
+        assert not worker._unsettled_write
+
+
+@pytest.mark.parametrize(
+    "world_size, attention_dp, restarts",
+    [(2, False, False), (2, True, True), (1, False, True)],
+    ids=["tensor_parallel", "attention_dp", "single_rank"],
+)
+def test_worker_async_load_whose_read_lease_expired_is_a_lost_page(
+    store_config, fake_store, monkeypatch, world_size, attention_dp, restarts
+):
+    """On a load thread too, LEASE_EXPIRED is a lost page, not a background load error.
+
+    The request restarts where a rank holds whole pages. A tensor-parallel rank
+    cannot restart it alone, so the poll fails it as it fails a miss, where
+    `KvCacheConnectorManager.get_finished` shares every rank's status; batch
+    start does not raise. No write is left in flight either way.
+    """
+    enable_async_load(store_config)
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: world_size)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: world_size - 1)
+    with make_worker(fake_store, layout=make_layout(), enable_attention_dp=attention_dp) as worker:
+        assert worker._recover_failed_loads is restarts
+        block_hash = b"\x11" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        monkeypatch.setattr(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            lambda keys, _addresses, _sizes: [LEASE_EXPIRED] * len(keys),
+        )
+        queue_async(worker, RequestTransfers(4, [PageTransfer(block_hash, 0, 1)]))
+        wait_async_idle(worker)
+        worker.start_load_kv(None)
+        if restarts:
+            assert worker.get_finished([], [4]) == ([], [4])
+            assert worker.take_failed_async_load_requests() == {4}
+        else:
+            with pytest.raises(RuntimeError, match="cannot restart the request alone"):
+                worker.get_finished([], [4])
+        assert worker._load_error is None
+        assert not worker._unsettled_write
 
 
 @pytest.mark.parametrize(

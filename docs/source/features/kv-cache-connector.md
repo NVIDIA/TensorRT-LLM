@@ -1118,10 +1118,13 @@ an attention-DP owner only the affected request restarts, without the offered pr
 of its batch runs. Under tensor parallelism every rank holds a shard of the same page and cannot
 restart the request alone, so a missing page fails the executor there.
 
-Only a miss Mooncake reports before it submits a transfer (`OBJECT_NOT_FOUND` or
-`INVALID_REPLICA`) restarts a request. Any other failed read, or an answer that does not cover
-every page, fails the executor in every layout: Mooncake can report such a failure before the
-transfer stops writing, and a restart would recompute into pages that write may still reach.
+Only a failed read after which nothing can still write the page restarts a request: a miss
+Mooncake reports before it submits a transfer (`OBJECT_NOT_FOUND` or `INVALID_REPLICA`), and an
+expired read lease (`LEASE_EXPIRED`), which Mooncake reports before it submits a transfer or once
+the transfer has completed after the lease (`--default_kv_lease_ttl`) ran out, when the bytes it
+landed may be stale. Any other failed read, or an answer that does not cover every page, fails the
+executor in every layout: Mooncake can report such a failure before the transfer stops writing,
+and a restart would recompute into pages that write may still reach.
 
 Aggregated serving under attention data parallelism rejects saving roles (`producer`, `both`)
 at startup. When the attention-DP gate skips a forward pass after the batch was prepared, the

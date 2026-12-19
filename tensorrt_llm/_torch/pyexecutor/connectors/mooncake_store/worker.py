@@ -152,14 +152,18 @@ _LOCAL_WORKER_READY = threading.Event()
 #: once every thread has stopped.
 SAVE_DRAIN_TIMEOUT = 30.0
 
-# Per-key `batch_get_into_multi_buffers` results Mooncake returns before it
-# submits a transfer for the key, so nothing can still be writing into its
-# destination: OBJECT_NOT_FOUND from the batch query, and INVALID_REPLICA when
-# no replica can be read. Any other failure may come from a transfer that has
-# not drained, so its destination must not be handed back for recompute.
-_OBJECT_NOT_FOUND = -704
+# Per-key `batch_get_into_multi_buffers` results after which nothing can still
+# be writing into the key's destination: OBJECT_NOT_FOUND from the batch query
+# and INVALID_REPLICA when no replica can be read, both returned before a
+# transfer is submitted, and LEASE_EXPIRED, returned either before a transfer
+# is submitted or once it has completed after the read lease
+# (`--default_kv_lease_ttl`) ran out, when the bytes it landed may be stale.
+# Any other failure may come from a transfer that has not drained, so its
+# destination must not be handed back for recompute.
 _INVALID_REPLICA = -702
-_QUIESCENT_GET_FAILURES = frozenset({_OBJECT_NOT_FOUND, _INVALID_REPLICA})
+_OBJECT_NOT_FOUND = -704
+_LEASE_EXPIRED = -707
+_QUIESCENT_GET_FAILURES = frozenset({_OBJECT_NOT_FOUND, _INVALID_REPLICA, _LEASE_EXPIRED})
 
 #: One parked request's load, as the load threads take it off their queue: the
 #: request id, its page transfers, when it was queued, and the allocation fence
