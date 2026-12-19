@@ -10656,3 +10656,93 @@ def test_minimax_streaming_reports_each_call_of_a_reply_in_one_increment(
 
     assert len(streamed) == (1 if calls == "one_call" else 2)
     assert streamed == _whole_calls(parser_cls(), text, sample_tools)
+
+
+def test_minimax_m3_tool_argument_uses_its_own_schema_root():
+    """Resolve the same reference against each tool's parameters."""
+
+    def schema(definition):
+        return {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "$ref": "#/$defs/Code"
+                }
+            },
+            "$defs": {
+                "Code": definition
+            },
+        }
+
+    tools = _make_tools(("count", schema({"type": "integer"})),
+                        ("lookup", schema({"enum": ["1", "2"]})))
+    parser_cls, opener, closer, invoke = _MINIMAX_FORMATS["m3"]
+    text = opener + invoke("lookup", "code", "1") + closer
+    expected = [("lookup", {"code": "1"})]
+    assert _whole_calls(parser_cls(), text, tools) == expected
+    assert _streamed_calls(parser_cls(), list(text), tools) == expected
+
+
+@pytest.mark.parametrize(
+    "definition, raw, expected_value",
+    [
+        ({
+            "enum": [None, "next"]
+        }, "null", None),
+        ({
+            "enum": [None, "null"]
+        }, "null", "null"),
+        ({
+            "type": "number"
+        }, "+1e400", "+1e400"),
+        ({
+            "type": "number"
+        }, "1e400", "1e400"),
+        ({
+            "type": "number"
+        }, "+1e2", 100.0),
+        ({
+            "type": "object"
+        }, '{"n":1}', {
+            "n": 1
+        }),
+    ],
+)
+def test_minimax_m3_referenced_values(definition: dict, raw: str,
+                                      expected_value: object) -> None:
+    parameters = {
+        "type": "object",
+        "properties": {
+            "item": {
+                "$ref": "#/$defs/Item"
+            }
+        },
+        "$defs": {
+            "Item": definition
+        },
+    }
+    tools = _make_tools(("lookup", parameters))
+    parser_cls, opener, closer, invoke = _MINIMAX_FORMATS["m3"]
+    text = opener + invoke("lookup", "item", raw) + closer
+    expected = [("lookup", {"item": expected_value})]
+    assert _whole_calls(parser_cls(), text, tools) == expected
+    assert _streamed_calls(parser_cls(), list(text), tools) == expected
+
+
+def test_minimax_m3_out_of_range_reference_keeps_json_fallback() -> None:
+    """An array index can exceed Python's decimal conversion limit."""
+    parameters = {
+        "type": "object",
+        "properties": {
+            "count": {
+                "$ref": "#/allOf/" + "1" * 5000
+            }
+        },
+        "allOf": [{}],
+    }
+    tools = _make_tools(("lookup", parameters))
+    parser_cls, opener, closer, invoke = _MINIMAX_FORMATS["m3"]
+    text = opener + invoke("lookup", "count", "1") + closer
+    expected = [("lookup", {"count": 1})]
+    assert _whole_calls(parser_cls(), text, tools) == expected
+    assert _streamed_calls(parser_cls(), list(text), tools) == expected

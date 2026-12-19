@@ -24,6 +24,7 @@ from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
 from tensorrt_llm.serve.parsers.tool.core_types import StreamingParseResult
 from tensorrt_llm.serve.parsers.tool.musespark_parser import MuseSparkToolParser
+from tensorrt_llm.serve.parsers.tool.utils import _MAX_REFS_FOLLOWED, _MAX_SCHEMA_DEPTH
 
 pytestmark = pytest.mark.cpu_only
 
@@ -197,6 +198,152 @@ def test_musespark_nullable_string_reads_bare_null_as_none(cursor_schema):
             MuseSparkToolParser(), tools, text, [5] * (len(text) // 5)
         )
         assert [(i, n, json.loads(a)) for i, n, a in streamed] == [(0, "page", arguments)]
+
+
+@pytest.mark.parametrize(
+    ("cursor_schema", "expected_cursor"),
+    [
+        ({"allOf": [{"$ref": "#/$defs/MaybeLabel"}]}, None),
+        ({"allOf": [{"type": ["string", "null"]}, {}]}, None),
+        ({"allOf": [{"type": ["string", "null"]}, {"type": "string"}]}, "null"),
+        ({"enum": ["null"], "anyOf": [{"type": "string"}, {"type": "null"}]}, "null"),
+        ({"oneOf": [{"type": ["string", "null"]}, {"type": "null"}]}, "null"),
+        ({"allOf": [{"type": ["string", "null"]}], "not": {"type": "null"}}, "null"),
+        ({"allOf": [{"type": ["string", "null"]}], "not": {"type": "integer"}}, None),
+        (
+            {
+                "allOf": [
+                    {"type": ["string", "null"]},
+                    {"if": {"type": "null"}, "then": {"type": "string"}},
+                ]
+            },
+            "null",
+        ),
+        (
+            {"type": ["string", "null"], "if": {"type": "integer"}, "else": {"type": "string"}},
+            "null",
+        ),
+        ({"type": ["string", "null"], "if": {"type": "null"}, "else": {"type": "string"}}, None),
+    ],
+    ids=[
+        "nested_ref",
+        "unconstrained",
+        "string_only",
+        "enum_excludes_null",
+        "overlapping_one_of",
+        "not_null",
+        "not_integer",
+        "then_excludes_null",
+        "else_excludes_null",
+        "inactive_else",
+    ],
+)
+def test_musespark_referenced_strings_keep_text_and_nullable_values(
+    cursor_schema: dict, expected_cursor: str | None
+) -> None:
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="page",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "cursor": {"$ref": "#/$defs/Cursor"},
+                        "label": {"$ref": "#/$defs/Label"},
+                    },
+                    "$defs": {
+                        "Cursor": cursor_schema,
+                        "MaybeLabel": {"anyOf": [{"$ref": "#/$defs/Label"}, {"type": "null"}]},
+                        "Label": {"type": "string"},
+                    },
+                },
+            )
+        )
+    ]
+    text = musespark_block(musespark_invoke("page", cursor="null", label="true"))
+    expected = [(0, "page", {"cursor": expected_cursor, "label": "true"})]
+    whole = MuseSparkToolParser().detect_and_parse(text, tools)
+    assert musespark_calls_as_dicts(whole.calls) == expected
+    _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))
+    assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
+
+
+@pytest.mark.parametrize("alias", ["null", "123", "true"])
+def test_musespark_preserves_inline_strings_before_later_arguments(alias: str) -> None:
+    nullable = {"type": ["string", "null"]}
+    parameters = {
+        "type": "object",
+        "$defs": {"Hint": {"properties": {"key": {}}}},
+        "properties": {
+            "cursor": {"allOf": [nullable]},
+            "alias": {
+                "allOf": [
+                    nullable,
+                    {"if": {"type": "null"}, "then": {"type": "string"}},
+                    {"$ref": "#/$defs/Hint"},
+                ]
+            },
+            "optional": nullable,
+            "mode": {"type": "string"},
+        },
+        "if": {"properties": {"mode": {"const": "strict"}}, "required": ["mode"]},
+        "then": {"properties": {"cursor": {"type": "string"}}},
+    }
+    tools = [
+        ChatCompletionToolsParam(function=FunctionDefinition(name="page", parameters=parameters))
+    ]
+    values = {"cursor": "null", "alias": alias, "optional": "null", "mode": "strict"}
+    text = musespark_block(musespark_invoke("page", **values))
+    expected = [(0, "page", {**values, "optional": None})]
+    whole = MuseSparkToolParser().detect_and_parse(text, tools)
+    assert musespark_calls_as_dicts(whole.calls) == expected
+    _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))
+    assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
+
+
+def test_musespark_unknown_reference_does_not_prove_nullability() -> None:
+    nullable = {"type": ["string", "null"]}
+    deep = {"$ref": "#/$defs/N0"}
+    definitions = {f"N{i}": {"$ref": f"#/$defs/N{i + 1}"} for i in range(_MAX_REFS_FOLLOWED)}
+    definitions[f"N{_MAX_REFS_FOLLOWED}"] = {"type": "null"}
+    definitions["Short"] = nullable
+    nested: dict = {"type": "string"}
+    for _ in range(_MAX_SCHEMA_DEPTH):
+        nested = {"anyOf": [nested]}
+    definitions["Nested"] = nested
+    parameters = {
+        "type": "object",
+        "$defs": definitions,
+        "properties": {
+            "negated": {"allOf": [nullable], "not": deep},
+            "explicit": {**nullable, "not": deep},
+            "exclusive": {"oneOf": [nullable, deep]},
+            "conditional": {"type": ["string", "null"], "if": deep, "then": False},
+            "nested": {"$ref": "#/$defs/Nested"},
+            "nested_not": {**nullable, "not": {"$ref": "#/$defs/Nested"}},
+            "short": {"$ref": "#/$defs/Short"},
+            "decided": {
+                "type": ["string", "null"],
+                "allOf": [
+                    {"not": {"allOf": [False, deep]}},
+                    {"not": {"oneOf": [True, True, deep]}},
+                ],
+                "anyOf": [{"type": "null"}, deep],
+                "oneOf": [{"$ref": "#/$defs/Short"}, {"type": "number"}],
+            },
+        },
+    }
+    tools = [
+        ChatCompletionToolsParam(function=FunctionDefinition(name="page", parameters=parameters))
+    ]
+    values = dict.fromkeys(parameters["properties"], "null")
+    values["nested"] = "1"
+    text = musespark_block(musespark_invoke("page", **values))
+    expected = [(0, "page", {**values, "short": None, "decided": None, "nested": 1})]
+    whole = MuseSparkToolParser().detect_and_parse(text, tools)
+    assert musespark_calls_as_dicts(whole.calls) == expected
+    _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))
+    assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
 
 
 def test_musespark_parameter_value_not_trimmed(musespark_parser):

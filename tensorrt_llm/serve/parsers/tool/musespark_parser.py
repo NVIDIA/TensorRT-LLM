@@ -9,9 +9,10 @@ deliberate deviation from it has a case in
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -22,15 +23,22 @@ from tensorrt_llm.serve.parsers.tool.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from tensorrt_llm.serve.parsers.tool.utils import infer_type_from_json_schema
+from tensorrt_llm.serve.parsers.tool.utils import (
+    _MAX_REFS_FOLLOWED,
+    _MAX_SCHEMA_DEPTH,
+    _resolve_local_ref,
+    infer_type_from_json_schema,
+)
 
 from .registry import register_tool_parser
 
 _NAME = r"[A-Za-z0-9_.\-]+"
 
 
-def _declared_schema(param_name: str, func_name: str, tools: List[Tool]) -> Optional[dict]:
-    """JSON schema declared for `param_name` of `func_name`, if any."""
+def _declared_schema(
+    param_name: str, func_name: str, tools: List[Tool]
+) -> Tuple[Optional[dict], Optional[dict]]:
+    """Return the property schema and the enclosing parameters schema for local references."""
     for tool in tools or ():
         if tool.function.name != func_name:
             continue
@@ -40,18 +48,13 @@ def _declared_schema(param_name: str, func_name: str, tools: List[Tool]) -> Opti
         properties = parameters.get("properties")
         if isinstance(properties, dict) and param_name in properties:
             schema = properties[param_name]
-            return schema if isinstance(schema, dict) else None
-    return None
+            return (schema if isinstance(schema, dict) else None), parameters
+    return None, None
 
 
-def _admits_null(schema: Any) -> bool:
-    """Whether a JSON schema accepts `null`: `Optional[str]` and its kin.
-
-    Covers a `null` type or type-list member, an `anyOf`/`oneOf` branch that
-    admits it (pydantic writes `Optional[str]` as `anyOf[string, null]`), and
-    a `null` enum value.
-    """
-    if not isinstance(schema, dict):
+def _declares_null(schema: Any, depth: int = 0) -> bool:
+    """Check for an explicit null alternative in an inline string declaration."""
+    if depth >= _MAX_SCHEMA_DEPTH or not isinstance(schema, dict):
         return False
     declared = schema.get("type")
     if declared == "null" or (isinstance(declared, list) and "null" in declared):
@@ -60,14 +63,91 @@ def _admits_null(schema: Any) -> bool:
     if isinstance(enum, list) and None in enum:
         return True
     return any(
-        _admits_null(branch)
+        _declares_null(branch, depth + 1)
         for key in ("anyOf", "oneOf")
         if isinstance(schema.get(key), list)
         for branch in schema[key]
     )
 
 
-def _parse_param_value(raw: str, schema: Optional[dict]) -> Any:
+def _combine_nullability(keyword: str, matches: Iterator[bool | None]) -> bool | None:
+    """Stop when the result is certain so later constraints can still follow references."""
+    saw_unknown = False
+    count = 0
+    for match in matches:
+        if match is None:
+            saw_unknown = True
+        elif keyword == "allOf" and not match:
+            return False
+        elif keyword == "anyOf" and match:
+            return True
+        elif keyword == "oneOf" and match:
+            count += 1
+            if count > 1:
+                return False
+    if saw_unknown:
+        return None
+    return keyword == "allOf" or count == 1
+
+
+def _admits_null(
+    schema: Any, root: Optional[dict], refs_followed: Iterator[int], depth: int = 0
+) -> bool | None:
+    """Return whether the schema accepts `null`, or None for an unresolved reference.
+
+    A schema without constraints accepts `null`. Check each restriction,
+    including local references, with the same reference limit as type inference.
+    """
+    if depth >= _MAX_SCHEMA_DEPTH:
+        return None
+    if not isinstance(schema, dict):
+        return schema is True
+    declared = schema.get("type")
+    if isinstance(declared, str) and declared != "null":
+        return False
+    if isinstance(declared, list) and "null" not in declared:
+        return False
+    enum = schema.get("enum")
+    if isinstance(enum, list) and None not in enum:
+        return False
+    if schema.get("const") is not None:
+        return False
+
+    def admits_null(branch: Any) -> bool | None:
+        return _admits_null(branch, root, refs_followed, depth + 1)
+
+    if "$ref" in schema:
+        if next(refs_followed) >= _MAX_REFS_FOLLOWED:
+            return None
+        target = _resolve_local_ref(schema["$ref"], root)
+        if target is None:
+            return None
+        result = admits_null(target)
+        if result is not True:
+            return result
+    if "not" in schema:
+        excluded = admits_null(schema["not"])
+        if excluded is None:
+            return None
+        if excluded:
+            return False
+    if "if" in schema and ("then" in schema or "else" in schema):
+        condition = admits_null(schema["if"])
+        if condition is None:
+            return None
+        result = admits_null(schema.get("then" if condition else "else", True))
+        if result is not True:
+            return result
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            result = _combine_nullability(keyword, map(admits_null, branches))
+            if result is not True:
+                return result
+    return True
+
+
+def _parse_param_value(raw: str, schema: Optional[dict], root: Optional[dict]) -> Any:
     """Type a parameter value the way the reference does.
 
     `json.loads` on the raw text, else keep the raw string (no trimming).
@@ -78,14 +158,20 @@ def _parse_param_value(raw: str, schema: Optional[dict]) -> Any:
     `NaN`, `Infinity` or an overflowing number such as `1e999` stays text,
     because the arguments must be valid JSON and those are not.
 
-    A string parameter whose schema also admits `null` reads a bare `null`
-    as `None`: the chat template writes a `None` argument that way, so it is
-    how the model says "no value".
+    The template writes `None` as a bare `null`. For inline strings, only
+    an explicit null alternative selects that interpretation.
     """
-    if schema is not None and infer_type_from_json_schema(schema) == "string":
-        if raw.strip() == "null" and _admits_null(schema):
-            return None
-        return raw
+    if schema is not None:
+        bare_null = raw.strip() == "null"
+        # Resolving a reference must not turn an inline string into JSON null.
+        # A later argument may restrict the string, and a stream cannot retract a value.
+        inline_string = bare_null and infer_type_from_json_schema(schema) == "string"
+        if inline_string and not _declares_null(schema):
+            return raw
+        if inline_string or infer_type_from_json_schema(schema, root=root) == "string":
+            if bare_null and _admits_null(schema, root, itertools.count()) is True:
+                return None
+            return raw
     try:
         value = json.loads(raw)
         json.dumps(value, allow_nan=False)
@@ -226,7 +312,8 @@ class MuseSparkToolParser(BaseToolParser):
                 # The first value wins: streamed arguments only ever extend, so a
                 # repeated name cannot replace a value a client already has.
                 continue
-            params[name] = _parse_param_value(m.group(4), _declared_schema(name, func_name, tools))
+            schema, root = _declared_schema(name, func_name, tools)
+            params[name] = _parse_param_value(m.group(4), schema, root)
         return params
 
     def _parse_invoke_content(
