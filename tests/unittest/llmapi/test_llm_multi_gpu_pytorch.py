@@ -4,7 +4,8 @@
 
 Tests that can run on one LLM share it through a class-scoped ``llm``
 fixture: each class builds its LLM once and shuts it down before the next
-test outside the class runs, so at most one LLM is alive at a time.
+test outside the class runs. The standby test runs a context engine and a
+generation engine together to exercise the KV transfer.
 
 The tests are ordered so that consecutive LLMs of the same size reuse the
 MPI pool that the session-reuse plugin caches
@@ -14,6 +15,7 @@ MPI pool that the session-reuse plugin caches
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -325,3 +327,119 @@ class TestLlmRpcTp2:
         # The tokens arrive over several responses, ending with all ten.
         assert len(counts) > 1, counts
         assert counts == sorted(counts) and counts[-1] == 10, counts
+
+
+@pytest.mark.gpu2
+@pytest.mark.parametrize(("bounce_mb", "preserve"), [(0, False), (32, False),
+                                                     (0, True)])
+@skip_ray
+def test_tp2_nixl_kv_sleep(monkeypatch: pytest.MonkeyPatch, bounce_mb: int,
+                           preserve: bool) -> None:
+    """Refresh both ranks' NIXL registrations with a stable bootstrap endpoint."""
+    from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
+                                                   DisaggScheduleStyle)
+    from tensorrt_llm.llmapi import (CacheTransceiverConfig, KvCacheConfig,
+                                     SleepConfig)
+
+    monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
+    monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "0")
+
+    max_tokens = 4096
+    # Qwen3-0.6B has 28 layers and four 128-wide KV heads per TP rank in BF16.
+    pool_bytes = max_tokens * 28 * 4 * 128 * 2 * 2
+
+    def engine(*, enable_sleep: bool) -> LLM:
+        sleep = SleepConfig(
+            restore_modes={"kv_cache": "CPU"}) if preserve else SleepConfig()
+        return LLM(
+            model=get_model_path("Qwen3/Qwen3-0.6B"),
+            tensor_parallel_size=2,
+            load_format="dummy",
+            max_batch_size=1,
+            max_num_tokens=32,
+            dtype="bfloat16",
+            max_seq_len=max_tokens,
+            kv_cache_config=KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                enable_block_reuse=False,
+                host_cache_size=2 *
+                pool_bytes if preserve and enable_sleep else None,
+                max_tokens=max_tokens),
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL",
+                transceiver_runtime="PYTHON",
+                kv_cache_bounce_size_mb=bounce_mb,
+                enable_kv_sleep=enable_sleep),
+            sleep_config=sleep if enable_sleep else None,
+        )
+
+    with engine(enable_sleep=False) as ctx, engine(enable_sleep=True) as llm:
+        endpoint = ctx._executor.get_disaggregated_params(
+        )["ctx_info_endpoint"][0]
+
+        def handoff(rid: int) -> list[int]:
+            style = DisaggScheduleStyle.GENERATION_FIRST
+            generation = llm.generate_async(
+                [1, 2, 3],
+                SamplingParams(max_tokens=2, temperature=0.0, ignore_eos=True),
+                disaggregated_params=DisaggregatedParams(
+                    request_type="generation_only",
+                    ctx_request_id=rid,
+                    disagg_request_id=rid,
+                    schedule_style=style,
+                    ctx_info_endpoint=endpoint))
+            context = ctx.generate_async(
+                [1, 2, 3],
+                SamplingParams(max_tokens=1, temperature=0.0),
+                disaggregated_params=DisaggregatedParams(
+                    request_type="context_only",
+                    disagg_request_id=rid,
+                    schedule_style=style))
+            assert context.result(timeout=30).finished
+            tokens = generation.result(timeout=30).outputs[0].token_ids
+            assert len(tokens) == 2
+            return list(tokens)
+
+        expected = handoff(1 << 40)
+        old_endpoint = llm._executor.get_disaggregated_params(
+        )["ctx_info_endpoint"]
+        assert old_endpoint
+
+        def worker_fds() -> dict[int, int]:
+            counts = {}
+            for engine in (ctx, llm):
+                monitor = engine._executor._worker_process_monitor
+                for worker in (*monitor._pidfd_to_identity.values(),
+                               *monitor._procfs_identities):
+                    counts[worker.pid] = len(
+                        os.listdir(f"/proc/{worker.pid}/fd"))
+            assert len(counts) == 4
+            return counts
+
+        baseline: dict[int, int] = {}
+        for cycle in range(4 if preserve else 1):
+            before = [torch.cuda.mem_get_info(device)[0] for device in range(2)]
+            llm.release(["kv_cache"])
+            assert llm.get_memory_status().state == "parked"
+            for device, free in enumerate(before):
+                released = torch.cuda.mem_get_info(device)[0] - free
+                assert released >= 0.8 * pool_bytes, (device, released,
+                                                      pool_bytes)
+            if cycle == 0:
+                with pytest.raises(ValueError,
+                                   match="Invalid runtime memory tag"):
+                    llm.resume(["invalid"])
+                assert llm.get_memory_status().state == "parked"
+            llm.resume()
+            assert llm.get_memory_status().state == "running"
+            assert llm._executor.get_disaggregated_params(
+            )["ctx_info_endpoint"] == old_endpoint
+            assert handoff((1 << 40) + 1 + cycle) == expected
+            if preserve:
+                if cycle == 0:
+                    baseline = worker_fds()
+                else:
+                    # Allow one registration's headroom (16 descriptors per peer rank).
+                    for pid, count in worker_fds().items():
+                        assert count <= baseline[pid] + 32, (pid, baseline[pid],
+                                                             count)

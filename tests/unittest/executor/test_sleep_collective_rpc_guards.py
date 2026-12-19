@@ -342,6 +342,7 @@ class TestBaseWorkerRetrySemantics:
 
     def test_resuming_mixed_parked_and_active_tags_restores_only_parked(self):
         import threading
+        import time
         from contextlib import contextmanager
         from unittest.mock import patch
 
@@ -367,11 +368,12 @@ class TestBaseWorkerRetrySemantics:
             patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag") as materialize,
             patch("torch.cuda.synchronize"),
         ):
-            w.wakeup(["model", "kv_cache"])
+            deadline = time.monotonic() + 120.0
+            w.wakeup(["model", "kv_cache"], deadline=deadline)
 
         expected = [ExecutorMemoryType.MODEL_ENGINE_MAIN]
         w.engine.begin_wakeup_transition.assert_called_once_with(expected)
-        materialize.assert_called_once_with(*expected, resource=w.engine)
+        materialize.assert_called_once_with(*expected, resource=w.engine, deadline=deadline)
         w.engine.complete_wakeup_transition.assert_called_once_with()
 
     def test_transitional_state_rejects_operations(self):
@@ -636,6 +638,54 @@ class TestMultiRankAckErrorPropagation:
     Covers both single-peer and multi-peer error aggregation.
     """
 
+    @pytest.mark.parametrize("failure", ["register", "publish", None])
+    def test_kv_wake_requires_all_ranks_before_publication(self, failure):
+        from tensorrt_llm._torch.pyexecutor.kv_cache.memory_lifecycle import MemoryRegionLifecycle
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        ok = {"status": "ok"}
+        error = {"status": "error", "error": "peer failed"}
+        local, remote = (0, "ctx", 1), (1, "ctx", 1)
+        worker, _ = _make_proto_worker(
+            [
+                {
+                    **ok,
+                    "rebuilding_v2_kv": True,
+                    "rebuild_regions": True,
+                    "rebuild_timeout_s": 90.0,
+                },
+                ok.copy(),
+                error if failure == "register" else {**ok, "region_record": {"transfer": remote}},
+                ok.copy(),
+                error if failure == "publish" else ok.copy(),
+            ],
+            world_size=2,
+        )
+        engine = worker.engine
+        engine.needs_region_resume = lambda tags: True
+        engine.kv_region = MemoryRegionLifecycle()
+        transport = Mock(rebuild_timeout_s=60.0)
+        transport.wake_endpoints.return_value = local
+        engine.kv_region.register("transfer", transport)
+        worker._fail_stop_divergent_sleep_wakeup = Mock()
+        with (
+            patch("torch.cuda.synchronize"),
+            patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag"),
+        ):
+            if failure:
+                with pytest.raises(RuntimeError, match="peer failed"):
+                    worker._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
+                worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
+            else:
+                worker._multi_rank_sleep_wakeup("wakeup", [ExecutorMemoryType.KV_CACHE])
+                worker._fail_stop_divergent_sleep_wakeup.assert_not_called()
+        transport.rebuild_after_kv_map.assert_called_once()
+        assert transport.rebuild_after_kv_map.call_args.kwargs["deadline"] is not None
+        if failure == "register":
+            transport.publish_wake_endpoints.assert_not_called()
+        else:
+            transport.publish_wake_endpoints.assert_called_once_with([local, remote])
+
     @pytest.mark.parametrize("peer_ready", [True, False])
     def test_mnnvl_waits_for_materialization(self, monkeypatch, peer_ready):
         from tensorrt_llm._torch.pyexecutor import py_executor
@@ -687,7 +737,7 @@ class TestMultiRankAckErrorPropagation:
                 assert phases == [action.PREPARE, action.MATERIALIZE]
                 worker.engine._run_mnnvl_checkpoint_resources.assert_not_called()
                 worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
-            materialize.assert_called_once_with(*tags, resource=worker.engine)
+            materialize.assert_called_once_with(*tags, resource=worker.engine, deadline=None)
 
     def test_wakeup_commit_waits_without_fixed_deadline(
         self, monkeypatch: pytest.MonkeyPatch

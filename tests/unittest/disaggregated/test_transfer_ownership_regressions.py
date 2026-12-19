@@ -32,6 +32,7 @@ from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
+from tensorrt_llm._torch.disaggregation.native.kv_sleep import SleepWriterTracker
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
@@ -1665,11 +1666,14 @@ def _make_owned_sender() -> transfer_mod.Sender:
     sender._ownership_poisoned, sender._ownership_poison_lock = None, threading.Lock()
     sender._loaded_remote_agents_lock, sender._loaded_remote_agents = threading.Lock(), set()
     sender._deferred_remote_agents = {}
+    sender._peer_kv_bindings = transfer_mod.PeerBindingRefresh()
     sender._instance_rank = 0
     sender._num_threads = 1
     sender._pending_settlements = [{}]
     sender._pending_session_quiescence = {}
     sender._routed_cancels = {}
+    sender._expired_publication_fences = {}
+    sender._expired_bounce_requests = {}
     sender._send_task_queues = [queue.Queue()]
     return sender
 
@@ -1781,7 +1785,9 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     )
     write_meta = sender._build_kv_write_meta(task, req_info)
     req_info.slice_id = 1
+    req_info.kv_binding_version = 1
     next_meta = sender._build_kv_write_meta(task, req_info)
+    assert (write_meta.kv_binding_version, next_meta.kv_binding_version) == (0, 1)
     measured = perf_enabled or diagnostics_enabled
     assert write_meta.transfer_bytes == (0x180 if measured else None)
     assert next_meta.transfer_bytes == (0x300 if measured else None)
@@ -1889,6 +1895,7 @@ def test_writer_result_correlation_uses_session_provenance_not_wire_id(
                     disagg_request_id=rid if request_id_scope == "run" else None
                 )
             ),
+            _closed=False,
             process_kv_agent_result=Mock(),
         )
     )
@@ -2078,6 +2085,51 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
     sender.sweep_stale_req_infos()
     assert rid not in sender._routed_cancels
     assert rid not in sender._pre_cancelled_rids
+
+
+@pytest.mark.cpu_only
+def test_routed_cancel_acknowledges_only_after_local_drain() -> None:
+    rid, peer_rank = 109, 1
+    sender = _make_legacy_sender()
+    endpoint = "tcp://127.0.0.1:1234"
+    dealer = Mock()
+    sender._thread_local = threading.local()
+    sender._thread_local.dealers = {endpoint: dealer}
+    sender._registrar = SimpleNamespace(
+        get_peer_rank_info=lambda _name, _rank: SimpleNamespace(self_endpoint=endpoint)
+    )
+    params = DisaggregatedParams(disagg_request_id=rid)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
+    task = transfer_mod.SendTaskBase(params)
+    task._native_inflight = 1
+    session.kv_tasks.append(task)
+    sender._handle_cancel_session([MessageType.CANCEL_SESSION, b"109", b"gen", b"1"])
+    marker = sender._send_task_queues[0].get_nowait()
+    assert not sender._send_session_quiesced(marker)
+    assert sender._pending_session_quiescence == {(rid, peer_rank): marker}
+
+    task._native_inflight = 0
+    pending = Mock(write_meta=Mock(unique_rid=rid, peer_rank=peer_rank))
+    sender._pending_settlements[0][(task, peer_rank)] = pending
+    assert not sender._send_session_quiesced(marker)
+    sender._pending_settlements[0].clear()
+    other = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=rid + 1))
+    sender._unreleased_statuses = [
+        (Mock(), other, peer_rank, threading.Event()),
+        (Mock(), task, peer_rank + 1, threading.Event()),
+        (Mock(), task, peer_rank, threading.Event()),
+    ]
+    assert not sender._send_session_quiesced(marker)
+    sender._unreleased_statuses.pop()
+
+    dealer.send.assert_not_called()
+    assert sender._send_session_quiesced(marker)
+    assert not sender._pending_session_quiescence
+    assert rid in sender._pre_cancelled_rids
+    dealer.send.assert_called_once_with(
+        [MessageType.SESSION_QUIESCED, str(sender._instance_rank).encode("ascii"), b"109"]
+    )
+    dealer.stop.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -3149,6 +3201,10 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
     receiver._sessions = {}
     receiver._pre_cancelled_rids = {}
     receiver._shutdown = False
+    receiver._sleep_tracker = SleepWriterTracker()
+    receiver._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
+    )
     aux = None
     if generation_first:
         aux = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
@@ -3215,6 +3271,7 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
     )
     replies = [call.args[0] for call in dealer.send.call_args_list]
     assert len(replies) == (2 if generation_first else 1)
+    assert _kv_result_code(replies[0]) is AgentResult.FAILED
     if generation_first:
         receiver._handle_cancel_session(
             [MessageType.CANCEL_SESSION, str(gen_rid).encode("ascii"), b"FAILED"]
@@ -3241,6 +3298,11 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
     assert transceiver.check_gen_transfer_status(None) == ([], [gen_rid], [])
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert gen_rid not in receiver._sessions
+    assert receiver._sleep_tracker.pending[(gen_rid, 3)].tokens == {
+        (transfer_mod.WriteMetaType.KV, _KV_RESULT_REPORT_TOKEN)
+    }
+    receiver._process_session_quiesced([MessageType.SESSION_QUIESCED, b"3", str(gen_rid).encode()])
+    assert not receiver._sleep_tracker
     assert transceiver.check_gen_transfer_status(None) == ([], [], [])
     if aux is not None:
         assert aux.alloc_slot().id == 0
@@ -4253,9 +4315,10 @@ def test_kv_build_failure_reports_safe_pre_submission_failure(monkeypatch) -> No
     assert task.resources_drained
     assert task.status == transfer_mod.TaskStatus.ERROR
     sender._get_result_dealer.assert_called_once_with("receiver", legacy_shared=True, owned=True)
-    dealer.send.assert_called_once()
+    dealer.send_interruptible.assert_called_once()
+    assert dealer.send_interruptible.call_args.kwargs["should_retry"] == sender._can_retry_result
     instance_rank, result_rid, result_slice, is_last, status_code, _ = (
-        transfer_mod._KV_RESULT_FRAME.unpack(dealer.send.call_args.args[0][1])
+        transfer_mod._KV_RESULT_FRAME.unpack(dealer.send_interruptible.call_args.args[0][1])
     )
     assert (instance_rank, result_rid, result_slice, is_last) == (
         sender._instance_rank,
@@ -5468,6 +5531,14 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
     assert not sender._agent_failed
 
     receiver._sessions.clear()
+    sender._sleep_fenced = True
+    sender._agent.load_remote_agent.reset_mock()
+    with sender._loaded_remote_agents_lock:
+        sender._load_deferred_peer_locked("a0")
+    sender._agent.load_remote_agent.assert_not_called()
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    sender._sleep_fenced = False
     with sender._loaded_remote_agents_lock:
         sender._load_deferred_peer_locked("a0")
     sender._recover_agent.assert_called_once_with(0)
@@ -5593,7 +5664,7 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
 
 @pytest.mark.cpu_only
 def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypatch):
-    sender = _make_owned_sender()
+    sender = _make_legacy_sender()
     sender._device_id = 0
     sender._registrar = Mock()
     sender._messenger = Mock()
@@ -5602,6 +5673,10 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
     sender._agent.peer_supports_bounce.return_value = True
     sender._loaded_remote_agents.add("gen2")
     sender._remote_agent_descriptors = {"gen2": b"descriptor"}
+    sender._peer_transfer_counts = {}
+    sender._agent_failed = False
+    sender._rank_info_auth_key = b"test-key"
+    sender._messenger.endpoint = "tcp://127.0.0.1:5555"
     peer = SimpleNamespace(
         instance_name="gen",
         instance_rank=2,
@@ -5620,6 +5695,55 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
     sender._messenger.send.assert_called_once_with(
         [b"route-1", transfer_mod.MessageType.REGISTER_RANK_INFO_ACK]
     )
+
+    peer.transfer_engine_info = b"remapped"
+    proof = transfer_mod.PeerBindingRefresh.proof(
+        sender._rank_info_auth_key, sender.endpoint, b"updated", 1
+    )
+    message = [transfer_mod.MessageType.REGISTER_RANK_INFO, b"updated", proof]
+    sender._register_peer_rank(b"route-2", [message[0], b"tampered", proof])
+    sender._messenger.send.assert_called_with(
+        [b"route-2", transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR]
+    )
+    sender._register_peer_rank(b"unsupported", message)
+    sender._messenger.send.assert_called_with(
+        [b"unsupported", transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR]
+    )
+    assert sender._registrar.register.call_count == 1
+
+    sender._peer_refresh_enabled = True
+    sender._peer_transfer_counts["gen2"] = 1
+    sender._register_peer_rank(b"route-3", message)
+    sender._messenger.send.assert_called_with(
+        [b"route-3", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+    )
+    sender._agent.invalidate_remote_agent.assert_not_called()
+    sender._agent.load_remote_agent.assert_not_called()
+
+    sender._peer_transfer_counts.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr("resource.getrlimit", lambda _: (32, 32))
+        sender._register_peer_rank(b"pressure", message)
+        sender._messenger.send.assert_called_with(
+            [b"pressure", transfer_mod.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+        )
+        sender._agent.invalidate_remote_agent.assert_not_called()
+        assert sender._peer_kv_bindings.accepts("gen2", 0, b"descriptor")
+        assert sender._registrar.register.call_count == 1
+    sender._deferred_remote_agents["gen2"] = (b"descriptor", 0.0)
+    sender._register_peer_rank(b"route-4", message)
+    sender._messenger.send.assert_called_with(
+        [b"route-4", transfer_mod.MessageType.REGISTER_RANK_INFO_REFRESH_ACK]
+    )
+    # Replaying a lost ACK needs no new connection, even under FD pressure.
+    monkeypatch.setattr("resource.getrlimit", lambda _: (32, 32))
+    sender._register_peer_rank(b"route-5", message)
+    sender._messenger.send.assert_called_with(
+        [b"route-5", transfer_mod.MessageType.REGISTER_RANK_INFO_REFRESH_ACK]
+    )
+    sender._agent.invalidate_remote_agent.assert_called_once_with("gen2")
+    sender._agent.load_remote_agent.assert_called_once_with("gen2", b"remapped")
+    assert not sender._deferred_remote_agents
 
 
 @pytest.mark.cpu_only
@@ -5692,12 +5816,13 @@ def test_bounce_writer_settles_a_transfer_whose_creation_failed_before_posting(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["send", "connect"])
-def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(failure):
+@pytest.mark.parametrize("failure", ["send", "connect", "full_first", "full_second"])
+def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure):
     rid = 152
     receiver = _make_owned_receiver()
     receiver._enforce_physical_ownership = False
-    receiver._agent = SimpleNamespace(bounce_enabled=True)
+    backpressure = failure.startswith("full")
+    receiver._agent = SimpleNamespace(bounce_enabled=not backpressure)
     receiver._build_recv_req_info = Mock(
         return_value=SimpleNamespace(unique_rid=rid, slice_id=0, to_bytes=Mock(return_value=b""))
     )
@@ -5717,28 +5842,48 @@ def test_interrupted_bounce_request_fan_out_stops_awaiting_only_unasked_writers(
                 raise transfer_mod._RequestNotSent("REQUEST_DATA send interrupted")
             raise RuntimeError("REQUEST_DATA send interrupted")
 
-    receiver._request_sender_data = request_sender_data
+    if backpressure:
+
+        def dealer(endpoint):
+            asked.append(endpoint)
+            messenger = Mock()
+            if endpoint == ("ctx0" if failure == "full_first" else "ctx1"):
+                messenger.send.side_effect = transfer_mod.zmq.Again()
+            return messenger
+
+        receiver._get_or_connect_dealer = dealer
+    else:
+        receiver._request_sender_data = request_sender_data
     session = RxSession(
         request_id=rid,
         params=DisaggregatedParams(disagg_request_id=rid, ctx_dp_rank=0),
         receiver=receiver,
         prompt_embeds_digest=None,
     )
-    with pytest.raises(RuntimeError, match="send interrupted") as raised:
+    with pytest.raises(
+        RuntimeError, match="queue full" if backpressure else "send interrupted"
+    ) as raised:
         session.receive(_sole_piece())
     session.fail_admission(raised.value)
+    if backpressure:
+        session.cancel_local()
+        assert session.resources_drained() == (failure == "full_first")
+        assert session.failed_receive_awaits_writers() == (failure == "full_second")
 
-    assert asked == ["ctx0", "ctx1"]
+    assert asked == (["ctx0"] if failure == "full_first" else ["ctx0", "ctx1"])
     tokens = session._kv_tasks[0]._kv_result_report_tokens
     # Rank 1's request may have been queued before its send raised; a failed
     # connection proves it was never asked.
-    awaited = (0, 1) if failure == "send" else (0,)
+    awaited = {"send": (0, 1), "full_first": ()}.get(failure, (0,))
     assert set(tokens) == set(awaited)
     slot = _OneSlotAllocator(rid)
     for rank in awaited:
         slot.apply_reuse_decision(session.close())
         assert not slot.is_reusable
         session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, tokens[rank])
+    if backpressure:
+        assert session.resources_drained()
+        assert not session.failed_receive_awaits_writers()
     slot.apply_reuse_decision(session.close())
     assert slot.is_reusable
 

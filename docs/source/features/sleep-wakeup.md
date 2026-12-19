@@ -93,8 +93,7 @@ The MPI executor still supports blocking, all-rank
 These calls reach the same worker drain and memory-transition protocol as
 `LLM.release()` and `LLM.resume()`. Existing MPI callers need not migrate for this
 change. New integrations should use the public release/resume APIs to work with
-both MPI and Ray. This API compatibility does not enable V2 sleep with a KV
-transceiver or other unsupported external owner.
+both MPI and Ray. Multi-rank KV sleep with a transceiver requires MPI to coordinate registration and publication across ranks.
 
 Ray wakeup also requires whole-group completion. Use `LLM.resume(tags)` or
 `await AsyncLLM.resume(tags)`. A blocking, all-worker `collective_rpc("wakeup")`
@@ -196,8 +195,8 @@ V1. Unsupported V2 KV sleep configurations fail explicitly instead. This changes
 behavior for configurations that previously used the automatic V1 fallback.
 There is no new automatic fallback for sleep.
 
-Cache transceivers, KV-moving connectors, and attached KV lenders prevent V2 KV
-release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
+The Python V2 transceiver supports KV sleep with NIXL. Other transceivers,
+KV-moving connectors and attached KV lenders prevent V2 KV release. MiniMax-M3 also rejects KV release when sparse KV offload is enabled or
 when it has optional index-V buffers. Kimi K3 and GLM5-Next reject KV release
 when their manager selects fused KDA MTP replay, not ordinary KDA replay.
 These checks apply to all restore modes. Exclude `KV_CACHE` when releasing
@@ -304,6 +303,62 @@ wake, first-request latency and host residency across repeated cycles when
 varying `host_cache_size`. Large-tier refill and GPU zeroing costs remain
 performance-validation work; no latency target has been established here.
 Process restore and transport re-registration are separate capabilities.
+
+### Disaggregated KV sleep
+
+KV sleep is off by default. For a worker that releases KV memory, configure
+`SleepConfig()`, KV cache manager V2 and the Python NIXL transceiver with
+`CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON", enable_kv_sleep=True)`.
+This requires the C++ NIXL agent with UCX. Upgrade context workers first and set
+`TRTLLM_NIXL_NUM_THREADS=0` on **all** communicating workers before startup,
+including resident peers. The sleeping worker checks its own setting at startup
+and each known context rank's progress mode before release. Weights-only sleep
+does not require this opt-in or a change to the default eight UCX threads.
+
+Drain both sides before calling `release(["kv_cache"])`. The worker fences
+transfers and keeps its agent, auxiliary registrations and listeners resident.
+A busy resource can refuse release before unmapping and reopen admission.
+A failure after unmapping begins can terminate the worker group. On `resume()`,
+each rank registers the remapped hot pools, including sparse DRAM pools.
+The preserved cold host tier is outside the transfer page table. The default
+transport rebuild budget is `cache_transceiver_config.kv_transfer_timeout_ms`
+(60,000 ms by default). An explicit wake deadline also bounds publication.
+
+Ordinary registration uses the two-frame v6 handshake. After a remap, decode
+requires a versioned refresh acknowledgement from each context rank. It sends
+the new binding version with each destination. Context rejects stale versions
+before submitting a write.
+
+PACT physical ownership, the FP4 MLA ownership bridge and exported KV fabric
+mappings cannot be parked. Preparation retries cancellation until the five-second
+drain deadline. A matching terminal result, quiescence acknowledgement or fresh
+reply proving that a different instance now owns the original rank endpoint
+retires a writer. Silence leaves the pools mapped. At 4,096 unresolved request
+and rank pairs, new receives pause until evidence frees capacity. If a writer
+permanently loses its endpoint, stop the old writers before restarting decode.
+
+Shared progress can reduce split-transfer throughput. On a worker with
+`enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect
+to worker 0 and outgoing writes use worker 1, even when more workers are
+configured. This keeps reverse writes off connections a peer closed when it
+refreshed the remapped pools' access keys.
+With UCX over TCP, connections can stay open until the agent exits. Monitor
+open file descriptors on both context and decode workers. Before releasing
+KV memory, each rank checks `/proc/self/fd` against its soft `RLIMIT_NOFILE`.
+It requires 64 free descriptors for control and cleanup plus 16 per rank
+in the largest known context group for registration. A failed check stops
+sleep before unmapping. Decode checks again before opening registration
+connections, and a resident context worker can reject a refresh with a
+retryable error before replacing the peer's keys.
+
+This check does not reserve descriptors or bound socket growth. If a worker
+runs low, drain and restart it to reclaim the sockets. Raising the soft
+limit provides temporary headroom.
+
+Rebuilding only the sleeping agent cannot guarantee that a resident peer
+closes its UCX endpoints. Agent recovery is restricted to compatible direct
+transfers and would invalidate the auxiliary and bounce registrations that
+remain live during a KV-only release.
 
 ## Restore modes
 

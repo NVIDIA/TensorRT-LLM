@@ -153,6 +153,8 @@ from .iteration_stats import IterationStatsRecord
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
+from .kv_cache.memory_lifecycle import (MemoryRegionLifecycle,
+                                        MemoryRegionParticipant)
 from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
                              append_kv_cache_iteration_stats)
@@ -553,6 +555,8 @@ class _SleepWakeupAction(StrEnum):
     WAKEUP = "wakeup"
     PREPARE = "prepare"
     MATERIALIZE = "materialize"
+    REBUILD_REGIONS = "rebuild_regions"
+    PUBLISH_REGIONS = "publish_regions"
     COMMIT = "commit"
     ABORT = "abort"
     SHUTDOWN = "shutdown"
@@ -625,14 +629,22 @@ def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
     return accept
 
 
-def _wait_for_wakeup_commits(comm, ranks, op_id, phase, deadline: float,
-                             rebuilding_peers: set[int]):
-    """Poll every peer for failure; only native V2 KV reconstruction has no deadline."""
+def _wait_for_wakeup_commits(
+    comm,
+    ranks,
+    op_id,
+    phase,
+    deadline: float,
+    rebuilding_peers: set[int],
+    *,
+    strict_deadline: bool = False,
+):
+    """Collect replies in rank order, allowing unbounded reconstruction on legacy wakes."""
     pending = {
         rank: _sleep_wakeup_ack_filter(rank, op_id, phase)
         for rank in ranks
     }
-    replies = []
+    replies = {}
     while pending:
         for rank, accept in tuple(pending.items()):
             ready, ack = try_recv(comm, rank, _SleepWakeupTag.ACK, accept)
@@ -641,7 +653,10 @@ def _wait_for_wakeup_commits(comm, ranks, op_id, phase, deadline: float,
             if ack.get("status") != "ok":
                 raise RuntimeError(
                     ack.get("error") or f"rank {rank} failed wake {phase}")
-            replies.append(ack)
+            if strict_deadline and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for wake {phase} ACK from rank {rank}")
+            replies[rank] = ack
             del pending[rank]
         if pending:
             timed_peers = pending.keys() - rebuilding_peers
@@ -650,7 +665,7 @@ def _wait_for_wakeup_commits(comm, ranks, op_id, phase, deadline: float,
                     f"Timed out waiting for wake {phase} ACK from ranks {sorted(timed_peers)}"
                 )
             time.sleep(_SLEEP_WAKEUP_ACK_POLL_INTERVAL_S)
-    return replies
+    return [replies[rank] for rank in ranks]
 
 
 def _recv_sleep_wakeup_ack_until(comm,
@@ -1050,6 +1065,7 @@ _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
 
 
 class PyExecutor:
+    kv_region: MemoryRegionLifecycle | None = None
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
     # True while the overlap loop runs with the execution stream current
@@ -1623,6 +1639,13 @@ class PyExecutor:
         for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
             if isinstance(manager, KVCacheManagerV2):
                 manager.set_first_token_close_out(first_token_close_out)
+        if isinstance(self.kv_cache_manager, KVCacheManagerV2):
+            participant = getattr(kv_cache_transceiver, "sleep_participant",
+                                  None)
+            if isinstance(participant, MemoryRegionParticipant):
+                self.kv_cache_manager.register_memory_consumer(
+                    "transfer", participant)
+            self.kv_region = self.kv_cache_manager.memory_lifecycle
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
@@ -3759,6 +3782,7 @@ class PyExecutor:
         self.kv_cache_manager = None
         self.draft_kv_cache_manager = None
         self.kv_cache_transceiver = None
+        self.kv_region = None
         self.kv_connector_manager = None
         self.async_transfer_manager = None
         self.adp_router = None
@@ -4087,6 +4111,13 @@ class PyExecutor:
         if self.kv_cache_transceiver is not None:
             # Backends that defer deregistration release it after the pools.
             self.kv_cache_transceiver.shutdown()
+            if self.kv_region is not None and self.kv_region.owns(
+                    getattr(self.kv_cache_transceiver, "sleep_participant",
+                            None)):
+                self.kv_region.unregister("transfer")
+                if not self.kv_region:
+                    self.kv_cache_manager.memory_lifecycle = None
+                self.kv_region = None
         # Retry a later failure without repeating request publication, graph
         # release, or resource-manager shutdown.
         self._kv_cache_managers_preserved = bool(
@@ -4256,6 +4287,10 @@ class PyExecutor:
         self.executor_request_queue.begin_sleep_transition(tag.value
                                                            for tag in tags)
 
+    def needs_region_resume(self, tags: list[ExecutorMemoryType]) -> bool:
+        return (self.kv_region is not None and self.kv_region.parked
+                and not self._sleeping_memory_tags.difference(tags))
+
     def validate_sleep_tags(self, tags: list[ExecutorMemoryType]) -> None:
         """Reject KV sleep while external consumers can access native V2 pools.
 
@@ -4273,11 +4308,24 @@ class PyExecutor:
                 "KV_CACHE sleep with mixed V1/V2 managers is not supported. "
                 "Exclude KV_CACHE or select a uniform supported manager configuration."
             )
-        if self.kv_cache_transceiver is not None:
+        region = self.kv_region
+        if self.kv_cache_transceiver is not None and (
+                region is None or not region.owns(
+                    getattr(self.kv_cache_transceiver, "sleep_participant",
+                            None))):
             raise NotImplementedError(
                 "Sleep of registered V2 KV cache requires remote "
-                "memory re-registration, which is not supported. "
-                "Exclude KV_CACHE when using a cache transceiver.")
+                "memory re-registration. For Python NIXL UCX, set "
+                "cache_transceiver_config.enable_kv_sleep=True and "
+                "TRTLLM_NIXL_NUM_THREADS=0 on all peers before startup. "
+                "Otherwise exclude KV_CACHE from release.")
+        if region is not None:
+            region.validate()
+        if (region is not None and self.dist.world_size > 1
+                and self._sleep_wakeup_comm is None):
+            raise NotImplementedError(
+                "Distributed KV transfer rebuild requires MPI sleep/wakeup coordination."
+            )
         if self._kv_connector_moves_kv:
             raise NotImplementedError(
                 "V2 KV cache sleep with a KV-moving connector requires "
@@ -4361,6 +4409,11 @@ class PyExecutor:
                     runner.retiring_padding_ids(self.resource_manager, manager))
             manager.validate_memory_release(mode, retiring_padding_ids=retiring)
 
+    def prepare_memory_release(self, tags: list[ExecutorMemoryType]) -> None:
+        """Fence external accesses after the drained, non-mutating preflight."""
+        if ExecutorMemoryType.KV_CACHE in tags and self.kv_region is not None:
+            self.kv_region.prepare()
+
     def _sleep_graph_runners(self) -> list[CUDAGraphRunner]:
         runners = []
         for engine in (getattr(self, "model_engine",
@@ -4437,7 +4490,12 @@ class PyExecutor:
             route_capture = getattr(getattr(self, "model_engine", None),
                                     "route_capture", None)
             try:
-                for manager in self._kv_memory_resources():
+                # Release consumer-owned pools last so earlier failures remain reversible.
+                managers = self._kv_memory_resources()
+                if self.kv_region is not None:
+                    managers.sort(
+                        key=lambda item: item is self.kv_cache_manager)
+                for manager in managers:
                     if route_capture is not None and manager is self.kv_cache_manager:
                         manager.release_memory(
                             mode, on_cleared=route_capture.clear_shared)
@@ -4468,7 +4526,10 @@ class PyExecutor:
             if cgr is not None and hasattr(cgr, "on_engine_memory_change"):
                 cgr.on_engine_memory_change()
 
-    def materialize_memory(self, tags: tuple[str, ...]) -> None:
+    def materialize_memory(self,
+                           tags: tuple[str, ...],
+                           *,
+                           deadline: float | None = None) -> None:
         """Restore native KV pools after tagged auxiliary buffers are available.
 
         Use the same exclusive control-thread handoff as release_memory().
@@ -4476,6 +4537,7 @@ class PyExecutor:
 
         Args:
             tags: Normalized runtime tag values selected for restoration.
+            deadline: Optional monotonic deadline for the entire wake operation.
 
         Raises:
             Exception: Backing or binding restoration failed. Keep admission closed.
@@ -4492,12 +4554,19 @@ class PyExecutor:
         if not remaining_tags and (self._sleep_guard_managers
                                    or self._sleep_padding_dummies):
             self._restore_sleep_internal_caches()
+        if (not remaining_tags and self.kv_region is not None
+                and self.kv_region.parked and self.dist.world_size == 1):
+            if deadline is None:
+                deadline = time.monotonic() + self.kv_region.rebuild_timeout_s
+            self.kv_region.publish([self.kv_region.rebuild(deadline)], deadline)
         self._sleeping_memory_tags.difference_update(tags)
 
     def complete_sleep_transition(self) -> None:
         self.executor_request_queue.complete_sleep_transition()
 
     def abort_sleep_transition(self) -> None:
+        if self.kv_region is not None:
+            self.kv_region.abort()
         self.executor_request_queue.abort_sleep_transition()
 
     def begin_wakeup_transition(self, tags: list[ExecutorMemoryType]) -> None:
@@ -6407,9 +6476,9 @@ class PyExecutor:
         Runs in a dedicated daemon thread on every non-rank-0 rank.  Blocks on
         ``_sleep_wakeup_comm.recv`` waiting for a control message from rank-0.
         ``PREPARE`` quiesces the rank and ACKs without changing VMM state;
-        ``COMMIT`` executes the requested VMM operation
-        (``release_with_tag`` or ``materialize_with_tag``), releases the local
-        control barrier, and ACKs.  ``ABORT`` either releases the matching
+        ``MATERIALIZE`` and ``REBUILD_REGIONS`` can stage a wake before
+        ``COMMIT``. Peers awaiting ``PUBLISH_REGIONS`` remain parked until
+        publication succeeds. ``ABORT`` either releases the matching
         active control barrier or records the ``op_id`` so the executor loop can
         skip that control request when it arrives later.  ``SHUTDOWN`` ACKs
         rank-0 and breaks the loop cleanly.
@@ -6426,8 +6495,8 @@ class PyExecutor:
                drained all in-flight work (mirroring rank-0's ``control_action()``
                barrier handshake).
             2. ACK ``PREPARE`` while keeping the executor loop parked.
-            3. On ``COMMIT``, perform the VMM operation with
-               ``torch.cuda.synchronize()`` guards.
+            3. Run the requested memory phases with CUDA synchronization
+               and keep the barrier set until the final phase succeeds.
             4. Clear ``control_request_barrier`` (reset for the next cycle) then set
                ``control_action_done`` to unblock the executor loop.
             5. Send the final ACK to rank-0 only *after* step 4, so rank-0 cannot exit
@@ -6447,6 +6516,9 @@ class PyExecutor:
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         set_thread_local_mpi_comm(self._sleep_wakeup_comm)
         materialized_op_id = None
+        pending_publication = None
+        wake_deadline = None
+        wake_deadline_op_id = None
         try:
             while True:
                 msg = self._sleep_wakeup_comm.recv(source=0,
@@ -6474,6 +6546,9 @@ class PyExecutor:
                 release_control_request = True
                 has_mnnvl_resources = False
                 rebuilding_v2_kv = False
+                region_record = None
+                rebuild_regions = False
+                rebuild_timeout_s = 0.0
                 try:
                     # Decode tags inside the try so KeyError / ValueError from
                     # a malformed message still results in an error ACK being
@@ -6487,6 +6562,14 @@ class PyExecutor:
                     # in-flight CUDA kernels from the executor are still running
                     # on this rank when the VMM mapping is changed below.
                     if action == _SleepWakeupAction.ABORT:
+                        release_control_request = False
+                        if pending_publication is not None and op_id == pending_publication:
+                            raise RuntimeError(
+                                "Cannot abort committed region publication")
+                        if op_id is not None and op_id == getattr(
+                                self, "_active_control_id", None):
+                            if self.kv_region is not None:
+                                self.kv_region.abort()
                         # ABORT is sent after rank-0 fails to broadcast an
                         # ACTION to every peer.  If the matching control
                         # request is already parked, release it below.  If the
@@ -6506,10 +6589,31 @@ class PyExecutor:
                         logger.warning(f"Sleep/wakeup listener: {error_msg}")
                     elif action in (_SleepWakeupAction.PREPARE,
                                     _SleepWakeupAction.MATERIALIZE,
+                                    _SleepWakeupAction.REBUILD_REGIONS,
+                                    _SleepWakeupAction.PUBLISH_REGIONS,
                                     _SleepWakeupAction.COMMIT,
                                     _SleepWakeupAction.SLEEP,
                                     _SleepWakeupAction.WAKEUP):
-                        self.control_request_barrier.wait()
+                        phase_deadline = wake_deadline if op_id == wake_deadline_op_id else None
+                        remaining = msg.get("wake_remaining")
+                        if remaining is not None:
+                            # Project onto this host's monotonic clock without
+                            # extending the budget when a later message arrives.
+                            projected = time.monotonic() + remaining
+                            phase_deadline = (projected if phase_deadline
+                                              is None else min(
+                                                  phase_deadline, projected))
+                        if (phase_deadline is not None
+                                and action == _SleepWakeupAction.PREPARE):
+                            release_control_request = False
+                            if not self.control_request_barrier.wait(
+                                    timeout=max(
+                                        0.0, phase_deadline -
+                                        time.monotonic())):
+                                raise TimeoutError(
+                                    "Follower scheduler drain timed out")
+                        else:
+                            self.control_request_barrier.wait()
                         active_control_id = getattr(self, "_active_control_id",
                                                     None)
                         if op_id is not None and active_control_id != op_id:
@@ -6520,6 +6624,12 @@ class PyExecutor:
                             logger.warning(
                                 f"Sleep/wakeup listener: {error_msg}")
                         else:
+                            wake_deadline, wake_deadline_op_id = phase_deadline, op_id
+                            if action in (_SleepWakeupAction.MATERIALIZE,
+                                          _SleepWakeupAction.REBUILD_REGIONS,
+                                          _SleepWakeupAction.PUBLISH_REGIONS
+                                          ) or msg.get("await_publication"):
+                                release_control_request = False
                             if action == _SleepWakeupAction.PREPARE:
                                 # Even failed synchronization leaves PREPARE
                                 # parked until rank 0 sends the matching ABORT.
@@ -6530,16 +6640,55 @@ class PyExecutor:
                                     self.validate_sleep_tags(tags)
                                     self.validate_sleep_config(tags)
                                     self.validate_memory_release(tags)
+                                    self.prepare_memory_release(tags)
                                 # Prepared means this rank is quiesced and
                                 # ready to commit, but VMM state is unchanged.
                                 has_mnnvl_resources = (
                                     self._has_mnnvl_checkpoint_resources(tags))
+                                needs_resume = getattr(self,
+                                                       "needs_region_resume",
+                                                       None)
+                                rebuild_regions = (
+                                    target_action == _SleepWakeupAction.WAKEUP
+                                    and needs_resume is not None
+                                    and needs_resume(tags) is True)
+                                if rebuild_regions:
+                                    rebuild_timeout_s = self.kv_region.rebuild_timeout_s
                                 rebuilding_v2_kv = (
                                     target_action == _SleepWakeupAction.WAKEUP
                                     and ExecutorMemoryType.KV_CACHE in tags
                                     and bool(
                                         getattr(self, "_kv_memory_resources",
                                                 lambda: ())()))
+                            elif action == _SleepWakeupAction.REBUILD_REGIONS:
+                                release_control_request = False
+                                if op_id is None or op_id != materialized_op_id:
+                                    raise RuntimeError(
+                                        "Region rebuild requires completed materialization"
+                                    )
+                                if self.kv_region is None:
+                                    raise RuntimeError(
+                                        "Missing KV memory region")
+                                region_record = self.kv_region.rebuild(
+                                    wake_deadline if wake_deadline is not None
+                                    else time.monotonic() +
+                                    self.kv_region.rebuild_timeout_s)
+                            elif action == _SleepWakeupAction.PUBLISH_REGIONS:
+                                release_control_request = False
+                                if op_id is None or op_id != pending_publication:
+                                    raise RuntimeError(
+                                        "Region publication requires a committed wake"
+                                    )
+                                if self.kv_region is None:
+                                    raise RuntimeError(
+                                        "Missing KV memory region")
+                                self.kv_region.publish(
+                                    msg["region_records"],
+                                    wake_deadline if wake_deadline is not None
+                                    else time.monotonic() +
+                                    _SLEEP_WAKEUP_ACK_TIMEOUT_S)
+                                pending_publication = None
+                                release_control_request = True
                             elif target_action == _SleepWakeupAction.SLEEP:
                                 self._run_mnnvl_checkpoint_resources(
                                     target_action, tags)
@@ -6557,7 +6706,9 @@ class PyExecutor:
                                             "MNNVL wake lacks local materialization"
                                         )
                                 else:
-                                    materialize_with_tag(*tags, resource=self)
+                                    materialize_with_tag(*tags,
+                                                         resource=self,
+                                                         deadline=wake_deadline)
                                     torch.cuda.synchronize()
                                 if action == _SleepWakeupAction.MATERIALIZE:
                                     materialized_op_id = op_id
@@ -6565,6 +6716,8 @@ class PyExecutor:
                                     materialized_op_id = None
                                     self._run_mnnvl_checkpoint_resources(
                                         target_action, tags)
+                                    if msg.get("await_publication"):
+                                        pending_publication = op_id
                             else:
                                 error_msg = (
                                     f"unknown target action '{target_action}'")
@@ -6618,6 +6771,11 @@ class PyExecutor:
                     }
                     if abort_acknowledged:
                         ack["reason"] = error_msg
+                    if rebuild_regions:
+                        ack["rebuild_regions"] = True
+                        ack["rebuild_timeout_s"] = rebuild_timeout_s
+                    if region_record is not None:
+                        ack["region_record"] = region_record
                     if rebuilding_v2_kv:
                         ack["rebuilding_v2_kv"] = True
                     self._sleep_wakeup_comm.send(
@@ -6639,31 +6797,16 @@ class PyExecutor:
         tags: list[ExecutorMemoryType],
     ) -> list["CheckpointableCommunication"]:
         """Return unique native MNNVL MoE resources selected by engine tags."""
-        from tensorrt_llm._torch.moe.fused_moe.communication.base import \
-            CheckpointableCommunication
-
-        selected_engines = []
-        if ExecutorMemoryType.MODEL_ENGINE_MAIN in tags:
-            selected_engines.append(self.model_engine)
-        if ExecutorMemoryType.MODEL_ENGINE_DRAFT in tags and self.draft_model_engine is not None:
-            selected_engines.append(self.draft_model_engine)
-
-        resources: list[CheckpointableCommunication] = []
-        seen = set()
-        for engine in selected_engines:
-            model = getattr(engine, "model", None)
-            if model is None:
-                continue
-            for module in model.modules():
-                resource = getattr(module, "comm", None)
-                if not isinstance(resource, CheckpointableCommunication):
-                    continue
-                key = resource.checkpoint_resource_key()
-                if key in seen:
-                    continue
-                seen.add(key)
-                resources.append(resource)
-        return resources
+        registry = MemoryRegionLifecycle()
+        for tag, name in (
+            (ExecutorMemoryType.MODEL_ENGINE_MAIN, "model_engine"),
+            (ExecutorMemoryType.MODEL_ENGINE_DRAFT, "draft_model_engine"),
+        ):
+            if tag in tags:
+                model = getattr(getattr(self, name, None), "model", None)
+                if model is not None:
+                    registry.register_model(tag, model, managed=False)
+        return [entry.owner for entry in registry.select("collective", tags)]
 
     def _has_mnnvl_checkpoint_resources(
         self,
@@ -15629,9 +15772,14 @@ class PyExecutor:
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
-        # Finished requests can remain in the last batch. Generation no longer
-        # needs the retained MRoPE delta, including its CUDA IPC storage.
         if request.is_finished:
+            # Cancellation can end prefill before a send starts. Keep the peer
+            # metadata through nonterminal allocation release for recompute.
+            if (getattr(self, "kv_cache_transceiver", None) is not None
+                    and getattr(request, "is_context_only_request", False)):
+                self.kv_cache_transceiver.forget_context_prefill(request)
+            # Finished requests can remain in the last batch. Generation no longer
+            # needs the retained MRoPE delta, including its CUDA IPC storage.
             if getattr(request, "py_mrope_position_delta", None) is not None:
                 request.py_mrope_position_delta = None
             mm_data = getattr(request, "py_multimodal_data", None)

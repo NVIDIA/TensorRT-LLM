@@ -1112,11 +1112,16 @@ class BaseWorker(GenerationExecutor):
         validator = getattr(self.engine, "validate_memory_release", None)
         if validator is not None:
             validator(tags)
+        prepare = getattr(self.engine, "prepare_memory_release", None)
+        if prepare is not None:
+            prepare(tags)
 
     def _multi_rank_sleep_wakeup(
         self,
         action: Literal["sleep", "wakeup"],
         tags: list[ExecutorMemoryType],
+        *,
+        deadline: float | None = None,
     ) -> None:
         """Coordinate a sleep or wakeup operation across all MPI ranks.
 
@@ -1129,11 +1134,11 @@ class BaseWorker(GenerationExecutor):
         2. Send PREPARE to every non-rank-0 rank via the dedicated
            ``_sleep_wakeup_comm`` communicator.  Peers quiesce and ACK without
            changing VMM state.
-        3. When native MNNVL MoE resources are selected, send COMMIT to every
-           prepared peer before rank-0 enters the subgroup checkpoint
-           collectives. Otherwise execute the local VMM operation first.
-        4. Execute the selected VMM and MNNVL operations and collect COMMIT ACKs.
-           Native V2 KV reconstruction has no fixed deadline. If PREPARE or the initial
+        3. For MNNVL or resumed regions, MATERIALIZE on every rank before
+           entering collectives. REBUILD_REGIONS collects each rank's records.
+        4. Send COMMIT before entering MNNVL collectives. PUBLISH_REGIONS
+           follows successful COMMIT ACKs from every rank. Native V2 KV
+           reconstruction has no default deadline. If PREPARE or the initial
            rank-0 synchronization fails, send ABORT before any rank changes VMM
            state. Once COMMIT or local
            mutation starts, any error fail-stops the distributed worker because
@@ -1146,6 +1151,7 @@ class BaseWorker(GenerationExecutor):
             action: ``"sleep"`` or ``"wakeup"``.
             tags: Parsed :class:`~tensorrt_llm.llmapi.llm_args.ExecutorMemoryType`
                 values; forwarded verbatim to each rank's VMM call.
+            deadline: Optional local monotonic deadline shared by all wake phases.
         """
         from tensorrt_llm._torch.pyexecutor.py_executor import (
             _SLEEP_WAKEUP_ACK_TIMEOUT_S, _recv_sleep_wakeup_ack_until,
@@ -1174,6 +1180,10 @@ class BaseWorker(GenerationExecutor):
         has_mnnvl_resources = getattr(self.engine,
                                       "_has_mnnvl_checkpoint_resources",
                                       lambda _tags: False)(tags)
+        needs_resume = getattr(self.engine, "needs_region_resume", None)
+        rebuild_regions = (target_action == _SleepWakeupAction.WAKEUP
+                           and needs_resume is not None
+                           and needs_resume(tags) is True)
         rebuilding_peers: set[int] = set()
         prepare_msg = {
             "action": _SleepWakeupAction.PREPARE,
@@ -1201,7 +1211,20 @@ class BaseWorker(GenerationExecutor):
             commit_sent_early = False
             local_commit_started = False
             materialize_started = False
+            region_records = []
+            rebuild_timeout_s = 0.0
             abort_incomplete = False
+
+            def send_action(message: dict, dest: int) -> None:
+                if deadline is not None:
+                    # Monotonic clocks can have different origins across nodes.
+                    message = {
+                        **message, "wake_remaining":
+                        max(0.0, deadline - time.monotonic())
+                    }
+                sleep_wakeup_comm.send(message,
+                                       dest=dest,
+                                       tag=_SleepWakeupTag.ACTION)
 
             def send_abort(reason: str,
                            ranks: Optional[list[int]] = None) -> list[int]:
@@ -1240,21 +1263,33 @@ class BaseWorker(GenerationExecutor):
                 received_acks = []
                 if target_action == _SleepWakeupAction.WAKEUP and phase in (
                         _SleepWakeupAction.COMMIT,
+                        _SleepWakeupAction.REBUILD_REGIONS,
+                        _SleepWakeupAction.PUBLISH_REGIONS,
                         _SleepWakeupAction.MATERIALIZE):
                     if not errors:
                         try:
-                            already_materialized = (
+                            timeout = _SLEEP_WAKEUP_ACK_TIMEOUT_S
+                            if phase == _SleepWakeupAction.REBUILD_REGIONS:
+                                timeout += rebuild_timeout_s
+                            reconstructing = phase == _SleepWakeupAction.MATERIALIZE or (
                                 phase == _SleepWakeupAction.COMMIT
-                                and commit_msg.get("materialized", False))
+                                and not commit_msg.get("materialized"))
                             return _wait_for_wakeup_commits(
-                                sleep_wakeup_comm, ranks, op_id, phase,
-                                time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S,
-                                set()
-                                if already_materialized else rebuilding_peers)
+                                sleep_wakeup_comm,
+                                ranks,
+                                op_id,
+                                phase,
+                                deadline if deadline is not None else
+                                time.monotonic() + timeout,
+                                rebuilding_peers if reconstructing
+                                and deadline is None else set(),
+                                strict_deadline=deadline is not None)
                         except Exception as exc:
                             errors.append(f"wake {phase.name} failed: {exc}")
                     return received_acks
-                ack_deadline = time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S
+                ack_deadline = (deadline if deadline is not None
+                                and phase != _SleepWakeupAction.ABORT else
+                                time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S)
                 for src in ranks:
                     try:
                         ack = _recv_sleep_wakeup_ack_until(sleep_wakeup_comm,
@@ -1287,11 +1322,7 @@ class BaseWorker(GenerationExecutor):
                 failed_ranks = []
                 for dest in prepared_ranks:
                     try:
-                        sleep_wakeup_comm.send(
-                            commit_msg,
-                            dest=dest,
-                            tag=_SleepWakeupTag.ACTION,
-                        )
+                        send_action(commit_msg, dest)
                         sent_ranks.append(dest)
                     except Exception as exc:
                         commit_error = (
@@ -1315,9 +1346,7 @@ class BaseWorker(GenerationExecutor):
                 # a subset of ranks slept/woken while rank 0 did not commit.
                 for dest in range(1, world_size):
                     try:
-                        sleep_wakeup_comm.send(prepare_msg,
-                                               dest=dest,
-                                               tag=_SleepWakeupTag.ACTION)
+                        send_action(prepare_msg, dest)
                         prepared_ranks.append(dest)
                     except Exception as exc:
                         send_error = (
@@ -1342,6 +1371,17 @@ class BaseWorker(GenerationExecutor):
                                 prepared_ranks, prepare_acks, strict=True)
                             if ack.get("rebuilding_v2_kv", False)
                         }
+                    if not errors and any(
+                            bool(ack.get("rebuild_regions")) != rebuild_regions
+                            for ack in prepare_acks):
+                        errors.append("Ranks disagree on memory region resume")
+                    if not errors and rebuild_regions:
+                        rebuild_timeout_s = max(
+                            self.engine.kv_region.rebuild_timeout_s,
+                            *(ack["rebuild_timeout_s"] for ack in prepare_acks))
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Wake deadline expired during PREPARE")
                     has_mnnvl_resources = has_mnnvl_resources or any(
                         ack.get("has_mnnvl_resources", False)
                         for ack in prepare_acks)
@@ -1350,22 +1390,42 @@ class BaseWorker(GenerationExecutor):
                     self._validate_sleep_config(tags)
                     self._validate_memory_release(tags)
 
-                if not errors and has_mnnvl_resources and action == _SleepWakeupAction.WAKEUP:
+                if not errors and (has_mnnvl_resources or rebuild_regions
+                                   ) and action == _SleepWakeupAction.WAKEUP:
                     # Slow host/KV reconstruction must not consume a faster
                     # peer's bounded MNNVL handle-exchange budget.
                     materialize_msg = {
                         **commit_msg, "action": _SleepWakeupAction.MATERIALIZE
                     }
                     torch.cuda.synchronize()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Wake deadline expired before materialization")
                     materialize_started = True
                     local_commit_started = True
                     for dest in prepared_ranks:
-                        sleep_wakeup_comm.send(materialize_msg,
-                                               dest=dest,
-                                               tag=_SleepWakeupTag.ACTION)
-                    materialize_with_tag(*tags, resource=self.engine)
+                        send_action(materialize_msg, dest)
+                    materialize_with_tag(*tags,
+                                         resource=self.engine,
+                                         deadline=deadline)
                     torch.cuda.synchronize()
                     drain_acks(prepared_ranks, _SleepWakeupAction.MATERIALIZE)
+                    if rebuild_regions and not errors:
+                        rebuild = _SleepWakeupAction.REBUILD_REGIONS
+                        rebuild_msg = {**commit_msg, "action": rebuild}
+                        for dest in prepared_ranks:
+                            send_action(rebuild_msg, dest)
+                        region = self.engine.kv_region
+                        local_record = region.rebuild(
+                            deadline if deadline is not None else
+                            time.monotonic() + region.rebuild_timeout_s)
+                        region_acks = drain_acks(prepared_ranks, rebuild)
+                        if not errors:
+                            commit_msg["await_publication"] = True
+                            region_records = [
+                                local_record,
+                                *(ack["region_record"] for ack in region_acks),
+                            ]
                     commit_msg["materialized"] = True
 
                 if not errors:
@@ -1379,6 +1439,11 @@ class BaseWorker(GenerationExecutor):
 
                 if not errors or commit_sent_early:
                     torch.cuda.synchronize()
+                    # Never skip a collective after dispatching it to peers.
+                    if (not commit_sent_early and deadline is not None
+                            and time.monotonic() >= deadline):
+                        raise TimeoutError(
+                            "Wake deadline expired before COMMIT")
                     local_commit_started = True
                     if action == _SleepWakeupAction.SLEEP:
                         run_mnnvl = (getattr(
@@ -1393,7 +1458,9 @@ class BaseWorker(GenerationExecutor):
                         torch.cuda.empty_cache()
                     else:
                         if not commit_msg.get("materialized", False):
-                            materialize_with_tag(*tags, resource=self.engine)
+                            materialize_with_tag(*tags,
+                                                 resource=self.engine,
+                                                 deadline=deadline)
                             torch.cuda.synchronize()
                         run_mnnvl = (getattr(
                             self.engine, "_run_mnnvl_checkpoint_resources",
@@ -1422,6 +1489,24 @@ class BaseWorker(GenerationExecutor):
                 elif not errors and not commit_sent_early:
                     commit_ranks = send_commits()
                     drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
+
+                if rebuild_regions and not errors:
+                    publish = _SleepWakeupAction.PUBLISH_REGIONS
+                    try:
+                        # Only publish once every rank has committed its restored bindings.
+                        self.engine.kv_region.publish(
+                            region_records, deadline if deadline is not None
+                            else time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S)
+                        for dest in prepared_ranks:
+                            message = {
+                                **commit_msg, "action": publish,
+                                "region_records": region_records
+                            }
+                            send_action(message, dest)
+                        drain_acks(prepared_ranks, publish)
+                    except Exception as exc:
+                        errors.append(
+                            f"Could not publish restored memory regions: {exc}")
 
                 if errors:
                     operation_error = RuntimeError(
@@ -1621,7 +1706,10 @@ class BaseWorker(GenerationExecutor):
             self.engine.fail_sleep_wakeup_transition()
             raise
 
-    def wakeup(self, wakeup_tags: list[str]) -> None:
+    def wakeup(self,
+               wakeup_tags: list[str],
+               *,
+               deadline: float | None = None) -> None:
         """Materialize GPU memory for the specified memory type tags.
 
         Supports both single-rank (``world_size == 1``) and multi-rank
@@ -1633,6 +1721,7 @@ class BaseWorker(GenerationExecutor):
             wakeup_tags: List of
                 :class:`~tensorrt_llm.llmapi.llm_args.ExecutorMemoryType`
                 value strings (e.g. ``["kv_cache"]``).
+            deadline: Optional local monotonic deadline for this wake.
 
         Returns:
             None. The call is synchronous; when it returns all requested
@@ -1657,14 +1746,22 @@ class BaseWorker(GenerationExecutor):
         local_mutation_started = False
         try:
             if self.llm_args.parallel_config.world_size > 1:
-                self._multi_rank_sleep_wakeup("wakeup", tags)
+                self._multi_rank_sleep_wakeup("wakeup", tags, deadline=deadline)
             else:
                 with self.engine._sleep_wakeup_lock, self.engine.control_action(
                 ):
                     torch.cuda.synchronize()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Wake deadline expired before materialization")
                     local_mutation_started = True
-                    materialize_with_tag(*tags, resource=self.engine)
+                    materialize_with_tag(*tags,
+                                         resource=self.engine,
+                                         deadline=deadline)
                     torch.cuda.synchronize()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Wake deadline expired during materialization")
         except Exception:
             if local_mutation_started:
                 self.engine.fail_sleep_wakeup_transition()

@@ -602,6 +602,7 @@ def test_deepseek_v4_native_sparse_host_transfer(dtype: DataType, tokens_per_blo
             worker._rank_info.device_id = device_id
             worker._agent = agent
             worker._registered_mem = []
+            worker._kv_registrations = []
             TransferWorker._register_kv_cache(worker)
             workers.append(worker)
         src, dst = managers

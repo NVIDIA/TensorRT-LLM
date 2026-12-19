@@ -130,6 +130,23 @@ class ZMQMessenger(MessengerInterface):
         else:
             self._socket.send_multipart(messages)
 
+    def send_interruptible(
+        self, messages: list[bytes], *, should_retry: Callable[[], bool]
+    ) -> None:
+        """Retry a worker result without holding the socket lock across backpressure."""
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise zmq.ZMQError(zmq.ENOTSOCK)
+                try:
+                    self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+                except zmq.Again:
+                    if not should_retry():
+                        raise
+                else:
+                    return
+            self._stop_event.wait(0.001)
+
     def try_send(self, messages: list[bytes]) -> bool:
         """Queue one DEALER message without waiting for transport capacity.
 
@@ -144,11 +161,16 @@ class ZMQMessenger(MessengerInterface):
         """
         if self._mode != "DEALER":
             raise ValueError("try_send requires a DEALER socket")
-        try:
-            self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
-        except zmq.Again:
+        if not self._lock.acquire(blocking=False):
             return False
-        return True
+        try:
+            try:
+                self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
+            except zmq.Again:
+                return False
+            return True
+        finally:
+            self._lock.release()
 
     def receive(self, timeout_ms: Optional[int] = None) -> list[bytes]:
         if timeout_ms is not None and not self._socket.poll(timeout_ms, zmq.POLLIN):

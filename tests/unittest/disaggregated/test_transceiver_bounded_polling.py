@@ -474,43 +474,21 @@ def test_context_transfer_status_retires_quiesced_cancelled_session() -> None:
     assert 18 not in transceiver._send_reqs
 
 
-def test_context_transfer_status_skips_consensus_when_never_sent() -> None:
-    # A worker that never sends skips the ctx consensus even when TP sync would need it, but still
-    # sweeps so nothing leaks.
+@pytest.mark.parametrize("tp_sync", [True, False])
+def test_context_transfer_status_skips_consensus_when_never_sent(tp_sync: bool) -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._ever_had_send_session = False
-    transceiver._ctx_need_tp_sync = True
+    transceiver._mapping = SimpleNamespace(pp_size=1)
+    transceiver._ctx_need_tp_sync = tp_sync
     transceiver._ctx_need_pp_sync = False
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
-    transceiver._transfer_worker = _FakeTransferWorker()
-    transceiver._ctx_consensus = Mock(side_effect=AssertionError("consensus must be skipped"))
-
-    completed, failed = transceiver.check_context_transfer_status(at_least_request_num=0)
-
-    assert completed == []
-    assert failed == []
-    transceiver._ctx_consensus.assert_not_called()
-    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
-    assert transceiver._transfer_worker.sweep_count == 1
-
-
-def test_context_transfer_status_never_sent_no_sync_is_a_noop() -> None:
-    # With no tp/pp sync (e.g. attention_dp), a never-sent worker skips the consensus and the sweep,
-    # unchanged from before -- a true no-op, so the fix can't slow attention_dp workers.
-    transceiver = object.__new__(KvCacheTransceiverV2)
-    transceiver._ever_had_send_session = False
-    transceiver._ctx_need_tp_sync = False
-    transceiver._ctx_need_pp_sync = False
-    transceiver._send_sessions = {}
-    transceiver._send_reqs = {}
-    transceiver._transfer_worker = _FakeTransferWorker()
+    transceiver._transfer_worker = Mock(spec=TransferWorker)
     transceiver._ctx_consensus = Mock(side_effect=AssertionError("consensus must be skipped"))
 
     assert transceiver.check_context_transfer_status(at_least_request_num=0) == ([], [])
     transceiver._ctx_consensus.assert_not_called()
-    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
-    assert transceiver._transfer_worker.sweep_count == 0  # matches the original early-out exactly
+    transceiver._transfer_worker.sweep_stale_req_infos.assert_called_once_with()
 
 
 def test_gen_transfer_status_enters_consensus_when_sync_required() -> None:
@@ -963,6 +941,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         nixl_num_workers=None,
         enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
+        enable_kv_sleep=False,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -977,7 +956,7 @@ def _construct_worker_config(
     """
     monkeypatch.delenv("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", raising=False)
     monkeypatch.delenv("TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE", raising=False)
-    worker = SimpleNamespace(page_table=None)
+    worker = SimpleNamespace(page_table=None, kv_sleep_enabled=False)
     worker_constructor = Mock(return_value=worker)
     monkeypatch.setattr(
         "tensorrt_llm._torch.disaggregation.transceiver.TransferWorker",

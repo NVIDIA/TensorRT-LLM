@@ -19,6 +19,7 @@ import traceback
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import cached_property
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, cast
 
@@ -50,6 +51,7 @@ from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
 )
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.fetch import PeerFetch
+from tensorrt_llm._torch.disaggregation.native.kv_sleep import KvTransportSleepAdapter
 from tensorrt_llm._torch.disaggregation.native.perf_logger import perf_log_manager
 from tensorrt_llm._torch.disaggregation.native.publish import PeerPublish
 from tensorrt_llm._torch.disaggregation.native.retirement import (
@@ -63,8 +65,10 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorker,
     TransferWorkerConfig,
     TxSession,
+    _RequestNotSent,
     _validate_rank_info_auth_key,
     agent_recovery_supported,
+    validate_kv_sleep_progress,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellation,
@@ -302,6 +306,8 @@ def _select_lifecycle_ownership(
     communicator = None
     failure = None
     try:
+        if config.enable_kv_sleep:
+            validate_kv_sleep_progress()
         setting = os.getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
         legacy_fp4 = os.getenv(_FP4_MLA_OWNERSHIP_BRIDGE_ENV, "0") == "1"
         if setting not in (None, "0", "1"):
@@ -558,6 +564,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 kv_cache_manager=kv_cache_manager,
                 device_id=self._device_id,
                 instance_name=self._instance_name,
+                enable_kv_sleep=cache_transceiver_config.enable_kv_sleep,
                 # Context-only requests are released after KV transfer completes, so many batches
                 # can be in-flight simultaneously. AuxBuffer holds only small CPU metadata, so a
                 # large multiplier is cheap.
@@ -585,6 +592,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ),
             )
         )
+        self.sleep_participant = (
+            KvTransportSleepAdapter(self) if self._transfer_worker.kv_sleep_enabled else None
+        )
+        self._transfer_worker.prefilling_rids = self._prefilling_rids
         if enforce_physical_ownership:
             logger.info(
                 "FP4 MLA KV ownership bridge ENABLED: "
@@ -892,7 +903,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._close_sessions_for_shutdown()
             self._transfer_worker.prepare_shutdown()
 
-    def set_execution_stream(self, stream) -> bool:
+    def set_execution_stream(self, stream: Optional[torch.cuda.Stream]) -> bool:
         """Order the C++ transfer-agent bounce receive scatters on the forward stream ``stream``.
 
         Call after warmup / CUDA graph capture: from then on each received chunk is copied into the
@@ -901,7 +912,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """
         if stream is None:
             return False
-        return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
+        with self._get_shutdown_lock():
+            return self._transfer_worker.set_scatter_order_stream(int(stream.cuda_stream))
 
     def shutdown(self) -> None:
         with self._get_shutdown_lock():
@@ -1772,6 +1784,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             req.context_phase_params.first_gen_tokens = first_gen_tokens
             req.context_phase_params.draft_tokens = draft_tokens
 
+    @cached_property
+    def _prefilling_rids(self) -> set[int]:
+        """Selected destinations that do not yet have a send session."""
+        return set()
+
     def _get_or_create_send_session(self, req: LlmRequest) -> Optional[TxSessionBase]:
         self._ever_had_send_session = True
         rid = get_unique_rid(req)
@@ -1785,6 +1802,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 req.state = LlmRequestState.DISAGG_TRANS_ERROR
                 return None
             self._send_sessions[rid] = self._transfer_worker.create_tx_session(req)
+            self._prefilling_rids.discard(rid)
         return self._send_sessions[rid]
 
     def _finalize_send(self, req: LlmRequest, session: TxSessionBase):
@@ -2047,7 +2065,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     session.cancel()
                 req.state = LlmRequestState.DISAGG_TRANS_ERROR
                 settlement_outcome = "failed"
-        except ReceiveAdmissionFenced as error:
+        except (ReceiveAdmissionFenced, _RequestNotSent) as error:
             logger.warning(f"Synchronous receive {rid} could not start: {error}")
             req.state = LlmRequestState.DISAGG_TRANS_ERROR
         except Exception:
@@ -2169,7 +2187,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             return
         try:
             self._start_async_receive(req)
-        except ReceiveAdmissionFenced as error:
+        except (ReceiveAdmissionFenced, _RequestNotSent) as error:
             logger.warning(f"Asynchronous receive {rid} could not start: {error}")
             self._remember_receive_start_failure(rid, req)
 
@@ -2339,9 +2357,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # A worker that never sends KV has nothing to reconcile here, so skip the consensus. Safe
         # because the flag flips together on every rank and never resets, so they all skip in step;
         # gating on the live session dict instead would not be, since a cancel clears it per-rank.
-        # Keep the original sweep (only when tp/pp sync is on) so nothing is leaked.
+        # Unselected ADP ranks can still receive publications. The sweep skips empty tables.
         if not self._ever_had_send_session:
-            if self._ctx_need_tp_sync or self._ctx_need_pp_sync:
+            # PP wrappers that take over consensus also own the never-sent sweep.
+            if self._ctx_need_pp_sync or self._ctx_need_tp_sync or self._mapping.pp_size == 1:
                 self._transfer_worker.sweep_stale_req_infos()
             return CtxTransferStatus([], [])
         block_all = at_least_request_num is None
@@ -3151,7 +3170,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         rid = get_unique_rid(req)
         session = self._send_sessions.get(rid)
         if session is None:
-            # No publication exists, or the previous session already retired.
+            self._prefilling_rids.discard(rid)
+            # No send session exists, or the previous session already retired.
             # Do not let a later executor pass create another send for this ID.
             req.py_kv_send_session_retired = True
             return True
@@ -3215,6 +3235,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
         # Not yet started (generation-first wait queue).
         self._wait_reqs.pop(rid, None)
+        self._prefilling_rids.discard(rid)
 
         # An unpublished start failure still owes the receive group a retirement vote.
         has_transferring = rid in (self._rank_info_start_failures or ())
@@ -3339,6 +3360,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             else None,
         }
 
+    def forget_context_prefill(self, req: LlmRequest) -> None:
+        """Let the sender sweep peer metadata if prefill ended before a send."""
+        if self._prefilling_rids:
+            self._prefilling_rids.discard(get_unique_rid(req))
+
     def prepare_context_requests(self, requests: List[LlmRequest]) -> None:
         # Place new generation-first context requests into wait state, then
         # use allgather consensus to promote ready requests to CONTEXT_INIT.
@@ -3375,8 +3401,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             )
         ]
         for rid in self._ctx_consensus(local_ready):
-            self._wait_reqs[rid].state = LlmRequestState.CONTEXT_INIT
-            del self._wait_reqs[rid]
+            req = self._wait_reqs.pop(rid)
+            if req.py_disaggregated_params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST:
+                self._prefilling_rids.add(rid)
+            req.state = LlmRequestState.CONTEXT_INIT
 
     def _check_compatible(self):
         m = self._mapping

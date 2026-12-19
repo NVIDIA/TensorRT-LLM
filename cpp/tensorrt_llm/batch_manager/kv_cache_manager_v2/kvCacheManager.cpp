@@ -645,7 +645,7 @@ void KvCacheManager::_validateMemoryRelease(bool discard, std::set<KvCache const
     }
 }
 
-void KvCacheManager::releaseGpuMemory(bool discard)
+void KvCacheManager::releaseGpuMemory(bool discard, std::function<void()> const& beforeUnmap)
 {
     auto const apiLock = lockExclusive();
     KVCM2_API_GUARD();
@@ -722,7 +722,7 @@ void KvCacheManager::releaseGpuMemory(bool discard)
             // not identical prefix contents on every rank; conservatively invalidate its epoch.
             ++mReuseStateVersion;
         }
-        mStorage->releaseMemory(discard);
+        mStorage->releaseMemory(discard, beforeUnmap);
         for (auto* batch : mLivingBatches)
         {
             batch->_releaseMemory(discard);

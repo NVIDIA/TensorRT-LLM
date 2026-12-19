@@ -347,6 +347,7 @@ _COLD_PAGE_FORMAT_CASES = [
                 "cache_transceiver_config": {
                     "nixl_progress_thread_delay_us": 0,
                     "nixl_num_workers": 2,
+                    "enable_kv_sleep": True,
                     "enable_nixl_numa_affinity": False,
                 }
             },
@@ -365,6 +366,11 @@ _COLD_PAGE_FORMAT_CASES = [
         (
             generator.SERVE_SCHEMA,
             {"cache_transceiver_config": {"nixl_num_workers": 0}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"enable_kv_sleep": "invalid"}},
             False,
         ),
         (

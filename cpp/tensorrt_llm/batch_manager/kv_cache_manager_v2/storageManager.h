@@ -489,7 +489,8 @@ public:
     std::vector<HalfOpenRange<SlotCount>> slotRanges(PoolGroupIndex pgIdx, CacheLevel level = kHotLevel) const;
 
     //! Release GPU backing, or empty GPU and HOST pools when discarding. Retain GPU virtual addresses.
-    void releaseMemory(bool discard);
+    //! beforeUnmap runs under the manager lock after offload and held-slot checks. It must not reenter the manager.
+    void releaseMemory(bool discard, std::function<void()> const& beforeUnmap = {});
 
     //! Check that the configured cold pools can accept required GPU pages without dropping held pages.
     void validateReleaseMemory(

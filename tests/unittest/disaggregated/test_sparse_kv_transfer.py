@@ -200,14 +200,49 @@ def test_v2_extracts_host_data_and_scales_beside_device_indexer() -> None:
 
 def test_registration_separates_memory_types_and_device_ids() -> None:
     table = build_page_table_from_manager(_manager(True))
-    worker = SimpleNamespace(_rank_info=_rank_info("gen", table), _agent=Mock(), _registered_mem=[])
-    transfer_mod.TransferWorker._register_kv_cache(worker)
+    worker = object.__new__(transfer_mod.TransferWorker)
+    worker._shutdown_prepared = True
+    worker._rank_info = _rank_info("gen", table)
+    worker._agent = Mock()
+    worker._registered_mem = []
+    worker._kv_registrations = []
+    worker._register_kv_cache()
+    assert worker._kv_registrations == worker._registered_mem
     assert [d.type for d in worker._registered_mem] == ["VRAM", "DRAM"]
     for desc in worker._registered_mem:
         assert desc.descs == get_unique_pool_memory_descs(table, 3, desc.type)
         assert {entry[2] for entry in desc.descs} == ({0} if desc.type == "DRAM" else {3})
     assert sum(len(d.descs) for d in worker._registered_mem) == 3
     assert worker._agent.register_memory.call_count == 2
+
+    # Sparse host pools are remapped with the GPU tier. Auxiliary DRAM stays live.
+    worker._aux_buffer = SimpleNamespace(
+        meta=SimpleNamespace(ptrs=np.array([0x9000]), size=np.array([64]))
+    )
+    worker._register_aux_buffer()
+    auxiliary = worker._registered_mem[-1]
+    worker._agent.register_memory.reset_mock()
+    worker._sender = SimpleNamespace(
+        _loaded_remote_agents_lock=threading.Lock(),
+        _agent_operation_gate=transfer_mod._AgentOperationGate(),
+        _sleep_fenced=True,
+    )
+    worker._receiver = SimpleNamespace(
+        _sessions_lock=threading.Lock(),
+        _sleep_fenced=True,
+        _kv_binding_version=0,
+        _sender_ep_instance_map={},
+    )
+    worker._agent.get_local_agent_desc.return_value = b"after-wake"
+    kv = worker._kv_registrations.copy()
+    worker.release_after_kv_unmap()
+    assert worker._registered_mem == [auxiliary]
+    dropped = [c.args[0] for c in worker._agent.deregister_memory.call_args_list]
+    assert len(dropped) == len(kv) and all(desc in dropped for desc in kv)
+    worker._restore_kv_registrations()
+    assert worker._registered_mem == [auxiliary, *kv]
+    assert [c.args[0] for c in worker._agent.register_memory.call_args_list] == kv
+    worker.shutdown()
 
 
 @pytest.mark.parametrize(

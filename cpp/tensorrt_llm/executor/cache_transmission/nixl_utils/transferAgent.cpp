@@ -1189,9 +1189,9 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     TLLM_CHECK_WITH_INFO(mProgressThreadDelayUs <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
         "NIXL progressThreadDelayUs must be <= %d, got %llu", std::numeric_limits<int>::max(),
         static_cast<unsigned long long>(mProgressThreadDelayUs));
-    uint32_t const requestedNumWorkers = resolveNumWorkers(config);
+    uint32_t const requestedNumWorkers = std::max(resolveNumWorkers(config), config.enableKvSleep ? 2U : 1U);
     bool const numWorkersRequested
-        = (config.numWorkers > 0 || config.backendParams.find("num_workers") != config.backendParams.end());
+        = config.enableKvSleep || config.numWorkers > 0 || config.backendParams.contains("num_workers");
     bool const mpiEnabled = !common::getBoolEnv("TLLM_DISABLE_MPI");
     TLLM_CHECK_WITH_INFO(config.rank.has_value() == config.worldSize.has_value(),
         "NIXL agent config fields 'rank' and 'worldSize' must be specified together");
@@ -1312,6 +1312,15 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
                     "num_workers=%u",
                     nixlBackend.c_str(), requestedNumWorkers);
             }
+        }
+
+        if (config.enableKvSleep)
+        {
+            TLLM_CHECK_WITH_INFO(nixlBackend == "UCX" && mNumWorkers >= 2,
+                "KV sleep requires separate UCX workers for incoming connections and outgoing writes");
+            // NIXL advertises worker 0. After a peer replaces its remote keys and force-closes
+            // the old endpoint, UCX can match a reverse write on worker 0 to that stale endpoint.
+            mExtraParams.customParam = "worker_id=1";
         }
 
         // Preserve "using NIXL backend: <backend>" verbatim (asserted by EFA validation tests).

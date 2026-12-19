@@ -8262,6 +8262,16 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "Bounded wait interval in milliseconds for polling KV transfer "
         "progress when active transfers block disaggregated admission.")
 
+    enable_kv_sleep: bool = Field(
+        default=False,
+        status="prototype",
+        telemetry=False,
+        description=
+        "Allow the Python NIXL transceiver to release and restore KV pools. "
+        "Requires sleep_config and shared UCX progress on both peers. "
+        "Leave disabled for weights-only sleep. kv_transfer_timeout_ms sets "
+        "the default registration budget on wake.")
+
     kv_cache_bounce_size_mb: int = Field(
         default=0,
         ge=0,
