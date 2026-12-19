@@ -8,7 +8,9 @@ import os
 import shlex
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -95,7 +97,9 @@ def test_a_boot_image_outside_the_checkout_is_a_check_input(tmp_path, task_file)
     assert inputs() != before
 
 
-def test_same_stat_overwrite_still_updates_external_check_input(tmp_path, task_file, monkeypatch):
+def test_same_stat_overwrite_still_updates_external_check_input(
+    tmp_path: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     task = native_accept.load_run_task(task_file, tmp_path / "evidence")
     image = tmp_path / "images" / "probe.png"
     image.parent.mkdir()
@@ -105,14 +109,14 @@ def test_same_stat_overwrite_still_updates_external_check_input(tmp_path, task_f
     frozen_stat = resolved.stat()
     real_stat = Path.stat
 
-    def same_tick_stat(self, *args, **kwargs):
+    def same_tick_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
         if self == image or self == resolved:
             return frozen_stat
         return real_stat(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", same_tick_stat)
 
-    def inputs():
+    def inputs() -> list[str]:
         return [c.inputs for c in contract.compile_contract(task, 1).required()]
 
     [test] = contract.run_tests(task, 1)
@@ -126,8 +130,8 @@ def test_same_stat_overwrite_still_updates_external_check_input(tmp_path, task_f
 
 
 def test_mid_compile_external_input_replacement_updates_later_member(
-    tmp_path, task_file, monkeypatch
-):
+    tmp_path: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     task = native_accept.load_run_task(task_file, tmp_path / "evidence")
     task["parallel"] = "unified"
     task["members"] = ["tep4", "dep4"]
@@ -157,7 +161,7 @@ def test_mid_compile_external_input_replacement_updates_later_member(
     reads = 0
 
     @contextlib.contextmanager
-    def replace_after_first_read(self, *args, **kwargs):
+    def replace_after_first_read(self: Path, *args: Any, **kwargs: Any) -> Iterator[Any]:
         nonlocal reads
         with real_open(self, *args, **kwargs) as handle:
             yield handle
