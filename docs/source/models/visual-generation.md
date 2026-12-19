@@ -133,6 +133,8 @@ Cosmos3-Nano-Transfer-Auto takes its cameras in `extra_params.multiview`: `model
 }
 ```
 
+Cosmos3-Nano-Transfer-Auto also generates a LiDAR range view jointly with the cameras: a request with `extra_params.lidar` (`control`: the bytes of a LiDAR control range-map tar archive or safetensors file, `Path(p).read_bytes()`; optional `condition` bytes and `num_conditional_sweeps`; file paths are not accepted) and `extra_params.wsm = {}` returns the camera videos in `video` and the range view in the `lidar` output field, a dict of `range_m` (float32), `intensity` (float16) and `frame_ids` (int64) tensors with a leading batch axis. Save such an output with a tensor format (`safetensors` or `pt`), which stores them as `lidar.range_m`, `lidar.intensity` and `lidar.frame_ids`; video and image formats raise `NotImplementedError`. Over `trtllm-serve`, `lidar.control` and `lidar.condition` are sent as single-line base64 strings, and such a request returns a `safetensors` payload for `format: auto` and is rejected with 400 for an encoder format. See the [Cosmos3 example](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/models/cosmos3) for a request.
+
 SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` and `CUTEDSL` backends (bfloat16 self-attention with `head_dim=128` on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 
 ## Quick Start

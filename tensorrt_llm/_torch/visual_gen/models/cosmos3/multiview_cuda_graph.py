@@ -31,12 +31,12 @@ from .transformer_cosmos3 import Cosmos3VFMTransformer, TransformerOutput
 
 
 def _output_fields(fn: Callable[..., TransformerOutput]) -> Callable[..., Tuple[Any, ...]]:
-    """``fn`` returning its ``TransformerOutput`` as a ``(video, image, audio, action)`` tuple."""
+    """``fn`` returning its ``TransformerOutput`` as a tuple of its fields."""
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Tuple[Any, ...]:
         output = fn(*args, **kwargs)
-        return (output.video, output.image, output.audio, output.action)
+        return (output.video, output.image, output.audio, output.action, output.lidar)
 
     return wrapper
 
@@ -52,14 +52,15 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
     * Multiview graphs are keyed by the tensor shapes (camera count, resolution, frame
       count), the camera ids, each camera's caption length, the conditioning frames (set by
       the mode), whether a control is given and whether it shares the target's temporal
-      positions, the fps, the checkpoint's multiview attention policy and, when configured,
-      the step precision, attention quantization and sparse-attention phase. Each new key
-      costs two eager forwards plus a capture on its first step, and a replay saves about
-      0.3-1.2% of a step, so graphs pay off only for workloads that repeat the same key. At
-      most ``MAX_GRAPHS`` graphs are kept: a successful capture of another evicts the least
-      recently used one; a failed capture evicts none. The transformer's CUDA-graph
-      constants (rotary tables, attention plans) are released with the last graph that reads
-      them, and all of them by ``clear()``, which also resets the transformer text cache.
+      positions, the fps, the checkpoint's multiview attention policy, with LiDAR the clean
+      sweeps of the LiDAR target and, when configured, the step precision, attention
+      quantization and sparse-attention phase. Each new key costs two eager forwards plus a
+      capture on its first step, and a replay saves about 0.3-1.2% of a step, so graphs pay
+      off only for workloads that repeat the same key. At most ``MAX_GRAPHS`` graphs are
+      kept: a successful capture of another evicts the least recently used one; a failed
+      capture evicts none. The transformer's CUDA-graph constants (rotary tables, attention
+      plans) are released with the last graph that reads them, and all of them by
+      ``clear()``, which also resets the transformer text cache.
 
     As with the base runner, a returned output is valid until the next call of the runner:
     a replay overwrites it, and a capture may evict its graph.
@@ -129,8 +130,8 @@ class Cosmos3MultiviewCUDAGraphRunner(CUDAGraphRunner):
 
     def replay(self, key: KeyType, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
         self._recent_keys.move_to_end(key)
-        video, image, audio, action = super().replay(key, args, kwargs)
-        return TransformerOutput(video=video, image=image, audio=audio, action=action)
+        video, image, audio, action, lidar = super().replay(key, args, kwargs)
+        return TransformerOutput(video=video, image=image, audio=audio, action=action, lidar=lidar)
 
     def clear(self) -> None:
         super().clear()

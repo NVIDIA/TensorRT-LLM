@@ -33,13 +33,19 @@ def _producer(q, device):
     try:
         video = torch.arange(2 * 3 * 4 * 5 * 3, dtype=torch.uint8).reshape(2, 3, 4, 5, 3).to(device)
         audio = torch.randn(2, 2, 100).to(device)
-        output = PipelineOutput(video=video, audio=audio, frame_rate=24.0)
+        # A dict-of-tensors field (the Cosmos3 LiDAR range view) crosses tensor by tensor.
+        lidar = {
+            "range_m": torch.rand(2, 3, 4, 5).to(device),
+            "frame_ids": torch.arange(6, dtype=torch.int64).view(2, 3).to(device),
+        }
+        output = PipelineOutput(video=video, audio=audio, lidar=lidar, frame_rate=24.0)
         output.to_handle()
-        q.put(("ok", output, video.cpu(), audio.cpu()))
+        refs = (video.cpu(), audio.cpu(), {name: t.cpu() for name, t in lidar.items()})
+        q.put(("ok", output, refs))
         # Stay alive until the consumer has rebuilt the views (IPC refcount).
         q.get()
     except Exception as e:  # noqa: BLE001 - surface producer errors to the test
-        q.put(("error", repr(e), None, None))
+        q.put(("error", repr(e), None))
 
 
 class TestExecutorSharedTensorIPC(unittest.TestCase):
@@ -49,12 +55,16 @@ class TestExecutorSharedTensorIPC(unittest.TestCase):
         try:
             producer = mp.Process(target=_producer, args=(q, device))
             producer.start()
-            status, output, ref_video, ref_audio = q.get(timeout=120)
+            status, output, refs = q.get(timeout=120)
             self.assertEqual(status, "ok", msg=str(output))
+            ref_video, ref_audio, ref_lidar = refs
             # Media fields cross the IPC as handle dicts, not tensors.
             self.assertIsInstance(output.video, dict)
             self.assertIn("method_key", output.video)
             self.assertIsInstance(output.audio, dict)
+            self.assertEqual(list(output.lidar), list(ref_lidar))
+            for handle in output.lidar.values():
+                self.assertIn("method_key", handle)
 
             resp = DiffusionResponse(request_id=0, output=output)
             resp.output.to_tensor()
@@ -62,6 +72,10 @@ class TestExecutorSharedTensorIPC(unittest.TestCase):
 
             self.assertTrue(torch.equal(resp.output.video.cpu(), ref_video))
             self.assertTrue(torch.equal(resp.output.audio.cpu(), ref_audio))
+            for name, tensor in ref_lidar.items():
+                got = resp.output.lidar[name].cpu()
+                self.assertEqual(got.dtype, tensor.dtype)
+                self.assertTrue(torch.equal(got, tensor), msg=name)
             self.assertEqual(resp.output.frame_rate, 24.0)
             producer.join()
         finally:

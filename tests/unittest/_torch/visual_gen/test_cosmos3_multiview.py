@@ -1389,14 +1389,7 @@ class TestStrictWeightLoading:
 
     @pytest.mark.cpu_only
     def test_allow_list_is_exactly_the_documented_set(self):
-        assert set(COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS) == {
-            "lm_head.weight",
-            "norm.weight",
-            "lidar_proj_in.weight",
-            "lidar_proj_in.bias",
-            "lidar_proj_out.weight",
-            "lidar_proj_out.bias",
-        }
+        assert set(COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS) == {"lm_head.weight", "norm.weight"}
 
     @pytest.mark.parametrize(
         "extra_key,match",
@@ -1856,7 +1849,7 @@ class TestCudaGraphKey:
                 per_key[key] = key
 
         monkeypatch.setattr(CUDAGraphRunner, "capture", fake_capture)
-        monkeypatch.setattr(CUDAGraphRunner, "replay", lambda self, key, args, kwargs: (None,) * 4)
+        monkeypatch.setattr(CUDAGraphRunner, "replay", lambda self, key, args, kwargs: (None,) * 5)
         monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
         runner.capture("a", lambda: None, (), {})
         runner.capture("b", lambda: None, (), {})

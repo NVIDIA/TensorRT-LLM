@@ -11,7 +11,7 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union, get_args
+from typing import Dict, List, Optional, Union, get_args
 
 import torch
 
@@ -98,9 +98,15 @@ class VisualGenOutput:
     """Public per-request output from VisualGen.
 
     Successful outputs populate the media tensor for their modality
-    (``image``/``video``/``audio``), the corresponding rate fields, and a
-    :class:`VisualGenMetrics` instance. Error outputs leave all media tensors
-    and ``metrics`` as ``None`` and set ``error`` to the failure message.
+    (``image``/``video``/``audio``/``action``/``lidar``), the corresponding rate
+    fields, and a :class:`VisualGenMetrics` instance. Error outputs leave all media
+    tensors and ``metrics`` as ``None`` and set ``error`` to the failure message.
+
+    ``lidar`` is a generated LiDAR range view (Cosmos3 joint camera + LiDAR
+    transfer), a dict of tensors: ``range_m`` float32 ``(T, H, W)`` metric range,
+    0 on dropped rays; ``intensity`` float16 ``(T, H, W)`` unit intensity;
+    ``frame_ids`` int64 ``(T,)`` source camera-frame ID of each sweep. Each
+    tensor carries a leading batch axis when the output does.
 
     Use :meth:`save` to persist the output to disk. Pass a single path for
     the ``n == 1`` case (returns :class:`pathlib.Path`) or a list of paths
@@ -113,6 +119,7 @@ class VisualGenOutput:
     video: Optional[torch.Tensor] = None
     audio: Optional[torch.Tensor] = None
     action: Optional[torch.Tensor] = None
+    lidar: Optional[Dict[str, torch.Tensor]] = None
     frame_rate: Optional[float] = None
     audio_sample_rate: Optional[int] = None
     error: Optional[str] = None
@@ -140,8 +147,9 @@ class VisualGenOutput:
             format: Explicit format. Image encoders: ``"png"``, ``"jpg"``,
                 ``"webp"``. Video encoders: ``"mp4"``, ``"avi"``. Tensor
                 payloads: ``"safetensors"``, ``"pt"`` — these carry every
-                populated modality (image/video/audio/action) plus scalar
-                metadata in one file.
+                populated modality (image/video/audio/action/lidar; the
+                ``lidar`` tensors as ``lidar.<name>``) plus scalar metadata
+                in one file.
             frame_rate: Override the frame rate for video output. Defaults to
                 ``self.frame_rate`` when not provided.
             audio_sample_rate: Override the audio sample rate. Defaults to
@@ -166,7 +174,7 @@ class VisualGenOutput:
                 Also raised if a call sets ``format="mp4"`` and an x264 option
                 with a destination that would not produce an MP4.
             NotImplementedError: When the output is audio-only or contains
-                action data and a non-tensor format is requested.
+                action or LiDAR data and a non-tensor format is requested.
         """
         from tensorrt_llm.media.encoding import save_image, save_images, save_video, save_videos
         from tensorrt_llm.media.tensor_payload import is_tensor_format
@@ -179,7 +187,7 @@ class VisualGenOutput:
         is_batch = isinstance(path, list)
 
         # Tensor formats carry every populated modality in one payload,
-        # so the dispatch table for image/video/audio/action below does not
+        # so the dispatch table for image/video/audio/action/lidar below does not
         # apply. When ``format`` is omitted, infer it from the path
         # suffix so callers using the documented extension convention
         # (``out.safetensors``/``out.pt``) reach the tensor path.
@@ -198,6 +206,13 @@ class VisualGenOutput:
                 "Saving action outputs requires a tensor payload format "
                 "('safetensors' or 'pt'); no video or image container can carry "
                 "an action trajectory."
+            )
+
+        if self.lidar is not None:
+            raise NotImplementedError(
+                "Saving LiDAR outputs requires a tensor payload format "
+                "('safetensors' or 'pt'); no video or image container can carry "
+                "a LiDAR range view."
             )
 
         if self.image is not None:
@@ -280,7 +295,7 @@ class VisualGenOutput:
 
         raise ValueError(
             f"Cannot save output: request {self.request_id} carries no media "
-            "(image/video/audio/action are all None)."
+            "(image/video/audio/action/lidar are all None)."
         )
 
     def _save_tensor_payload(

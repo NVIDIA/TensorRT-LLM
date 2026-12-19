@@ -39,6 +39,27 @@ Generation, per request:
   combines ``u + g * (c - u)``; conditioned frames get zero velocity;
 * per-camera VAE decode; the output video is every camera's frames concatenated along time
   in request order, ``[1, V * T, H, W, 3]`` uint8.
+
+A joint camera + LiDAR request (``extra_params["lidar"]`` with ``"wsm"`` and ``"multiview"``,
+see ``lidar_inputs``) returns the camera videos and the LiDAR range view (``lidar`` output
+field). :meth:`Cosmos3MultiviewPipeline.forward_joint` takes the resolved request and generates
+the camera videos and a LiDAR range clip together, with or without CUDA graphs, on one GPU or
+with the CFG and Ulysses parallelism of a camera-only request:
+
+* the joint captions (``lidar_joint.build_joint_lidar_prompts``);
+* the camera items as above (with controls), then two LiDAR items: the HD-map control and the
+  target, a zero range clip with the measured prefix (if any) in its first sweeps, each encoded
+  by the LiDAR VAE; one host NumPy noise draw per LiDAR item seeded per item;
+* one flow UniPC sampler on the flat state ``[camera control | camera target | LiDAR control |
+  LiDAR target]``; one transformer call per caption branch predicts both streams, and the
+  guidance ``u + g * (c - u)`` runs over the whole vector; the LiDAR control and the clean
+  prefix sweeps get zero velocity;
+* camera decode as above, LiDAR VAE decode of the target, both on the decoding ranks only; the
+  guardrails screen the captions and the camera videos as for a camera-only request.
+
+The LiDAR inputs are bytes (the file contents, identified by their format, never a path); the
+control must record (range-map tar archive) or imply (safetensors) a source frame ID per sweep.
+The ``lidar`` output holds the range view of the decoded clip (``lidar_output``).
 """
 
 import dataclasses
@@ -78,9 +99,27 @@ from .guardrails import (
     is_text_blocked,
     load_safety_checker,
 )
+from .lidar_inputs import (
+    LIDAR_EXTRA_PARAM,
+    WSM_EXTRA_PARAM,
+    Cosmos3JointRequest,
+    Cosmos3LidarInputs,
+    Cosmos3LidarRequest,
+    LidarRangeProjection,
+    load_joint_lidar_inputs,
+    require_joint_camera_request,
+    require_joint_control_frame_ids,
+    resolve_joint_lidar_request,
+    validate_lidar_extra_param,
+    validate_wsm_extra_param,
+)
+from .lidar_joint import build_joint_lidar_prompts, lidar_condition_mask, lidar_initial_state
+from .lidar_output import lidar_range_view_tensors
+from .lidar_vae import Cosmos3LidarVAE
 from .multiview import Cosmos3MultiviewAttentionPolicy, load_multiview_attention_policy
 from .multiview_cuda_graph import Cosmos3MultiviewCUDAGraphRunner
 from .multiview_inputs import (
+    SYSTEM_PROMPT_AV_JOINT_CAMERA_LIDAR_TRANSFER,
     Cosmos3MultiviewPrompts,
     MultiviewHostInputs,
     build_per_view_prompts,
@@ -136,6 +175,68 @@ class MultiviewTextInputs(NamedTuple):
 
     caption_lens: Tuple[int, ...]
     """The real tokens of each row, on the host."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Cosmos3LidarDenoiseLayout:
+    """The LiDAR items of a joint sampler state, which follow the camera items."""
+
+    # [1, C, S, h, w] latent shape of every LiDAR item.
+    item_shape: Tuple[int, ...]
+    # Controls, then the target.
+    num_items: int
+    # Clean leading sweeps of the target.
+    num_condition_sweeps: int
+    # [1, 1, S, 1, 1] 0/1 in the transformer dtype: 1 on the target sweeps being denoised.
+    noisy_sweeps: torch.Tensor
+
+    @property
+    def item_numel(self) -> int:
+        return math.prod(self.item_shape)
+
+
+@dataclasses.dataclass(frozen=True)
+class Cosmos3JointOutput:
+    """Result of a joint camera + LiDAR generation.
+
+    The LiDAR fields are ``None`` when the guardrails blocked the request (``output`` is then
+    empty or carries no video) and on a rank that does not decode (``output`` carries no video).
+    """
+
+    # Camera videos, as for a camera-only request.
+    output: PipelineOutput
+    # float32 [1, 3, S, H, W] LiDAR VAE decode of the target: range in metres, unit intensity,
+    # validity {0, 1}.
+    lidar: Optional[torch.Tensor]
+    # int64 [S] source camera-frame IDs of the sweeps: recorded by a .tar control, synthesized
+    # for a .safetensors control.
+    lidar_frame_ids: Optional[torch.Tensor]
+    # Range-view canvas, metric span and validity cut of the checkpoint's LiDAR VAE.
+    lidar_range_projection: LidarRangeProjection
+
+    def _require_lidar(self) -> torch.Tensor:
+        if self.lidar is None:
+            raise RuntimeError(
+                "Cosmos3 joint output carries no LiDAR clip: the request was blocked, or this "
+                "rank does not decode."
+            )
+        return self.lidar
+
+    def lidar_range_view(self) -> Dict[str, torch.Tensor]:
+        """The saved range view of :attr:`lidar` (see ``lidar_output``), as CPU tensors."""
+        # Post-processed on the host, where the reference saves the decoded clip from.
+        return lidar_range_view_tensors(
+            self._require_lidar().cpu(), self.lidar_range_projection, self.lidar_frame_ids
+        )
+
+    def pipeline_output(self) -> PipelineOutput:
+        """:attr:`output` with its ``lidar`` field: the :meth:`lidar_range_view` tensors, each
+        with a leading batch axis of 1 (like the video). ``lidar`` stays ``None`` when this
+        output carries no LiDAR clip."""
+        if self.lidar is None:
+            return self.output
+        lidar = {name: tensor.unsqueeze(0) for name, tensor in self.lidar_range_view().items()}
+        return dataclasses.replace(self.output, lidar=lidar)
 
 
 USE_GUARDRAILS_EXTRA_PARAM = "use_guardrails"
@@ -249,6 +350,11 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         # Read from the checkpoint's root config.json by load_multiview_attention, which
         # must run before any weights are loaded.
         self.multiview_attention: Optional[Cosmos3MultiviewAttentionPolicy] = None
+        # Set by load_standard_components; the LiDAR VAE and its range projection only for a
+        # checkpoint whose transformer declares the LiDAR stream.
+        self.checkpoint_dir: Optional[str] = None
+        self.lidar_vae: Optional[Cosmos3LidarVAE] = None
+        self._lidar_range_projection: Optional[LidarRangeProjection] = None
         super().__init__(pipeline_config)
         # Set by load_standard_components: the environment opt-out read at load time, and
         # the safety checker (rank 0 only, None when the guardrails are disabled).
@@ -386,6 +492,7 @@ class Cosmos3MultiviewPipeline(BasePipeline):
     ) -> None:
         self._require_multiview_attention("load its components")
         skip_components = skip_components or []
+        self.checkpoint_dir = checkpoint_dir
         self.num_train_timesteps, self.config_flow_shift = _root_inference_schedule(checkpoint_dir)
         self.vlm_use_system_prompt = _root_vlm_use_system_prompt(checkpoint_dir)
         if PipelineComponent.TOKENIZER not in skip_components:
@@ -416,15 +523,30 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                     "Cosmos3 multiview needs the transformer's temporal_compression_factor "
                     f"({transformer_t}) to equal the VAE's temporal compression ({scale_t})."
                 )
+            if getattr(self.transformer, "lidar_proj_in", None) is not None:
+                # Loaded with the other components, so a joint request does not load it after
+                # the ranks agreed on its inputs. Placed and offloaded with the camera VAE.
+                logger.info("Loading LiDAR VAE...")
+                self.lidar_vae = Cosmos3LidarVAE.from_pretrained(checkpoint_dir, device=vae_device)
+                # Read once here, so a joint request reads no checkpoint file on any rank.
+                self._lidar_range_projection = LidarRangeProjection.from_pretrained(checkpoint_dir)
         self.guardrails_disabled = agree_guardrails_disabled(guardrails_disabled())
         if not self.guardrails_disabled:
             # Raises on every rank if cosmos_guardrail is missing; loads on rank 0 only.
             self.safety_checker = load_safety_checker(self.rank, device)
 
     def offload_pipeline_components(self) -> Dict[str, nn.Module]:
-        """The base pipeline's offload components plus the guardrails (rank 0 only)."""
+        """The base pipeline's offload components plus the guardrails (rank 0 only).
+
+        A loaded LiDAR VAE joins the ``vae`` component, so a stage naming ``vae`` holds and
+        brings onto the GPU the camera and the LiDAR VAE together.
+        """
         components = super().offload_pipeline_components()
         components.update(guardrail_offload_components(getattr(self, "safety_checker", None)))
+        lidar_vae = getattr(self, "lidar_vae", None)
+        vae = components.get(PipelineComponent.VAE.value)
+        if lidar_vae is not None and vae is not None:
+            components[PipelineComponent.VAE.value] = nn.ModuleList([vae, lidar_vae])
         return components
 
     def extra_offload_component_names(self) -> Set[str]:
@@ -450,11 +572,15 @@ class Cosmos3MultiviewPipeline(BasePipeline):
 
     @property
     def extra_param_specs(self) -> Dict[str, ExtraParamSchema]:
+        """The multiview request keys; ``lidar`` and ``wsm`` are declared only when the
+        transformer has the LiDAR stream (``transformer.lidar_proj_in``), so a checkpoint
+        without it rejects them before a request is queued.
+        """
         # The validator travels to the coordinator in the READY message, so it is a partial of
         # a module-level function with tuple, str, int and bool arguments (picklable). Before
         # load_standard_components (or with the tokenizer skipped) it counts no caption tokens.
         rig_cameras = tuple(self.transformer.multiview_rig.camera_ids)
-        return {
+        specs = {
             MULTIVIEW_EXTRA_PARAM: ExtraParamSchema(
                 # "dict_with_bytes" makes trtllm-serve decode base64 strings under the views'
                 # control/vision keys to bytes (``_decode_inline_media``) before the pipeline
@@ -491,6 +617,36 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             ),
             USE_GUARDRAILS_EXTRA_PARAM: COSMOS3_EXTRA_SPECS[USE_GUARDRAILS_EXTRA_PARAM],
         }
+        if getattr(self.transformer, "lidar_proj_in", None) is None:
+            return specs
+        specs[LIDAR_EXTRA_PARAM] = ExtraParamSchema(
+            # "bytes" in the type makes trtllm-serve decode base64 strings under the
+            # control/condition keys to bytes before the pipeline sees them.
+            type="dict_with_bytes",
+            default=None,
+            description=(
+                "Joint camera+LiDAR request (with 'wsm' and 'multiview'): control (bytes of "
+                "an HD-map range-map tar archive or a safetensors 'frames' file), optional "
+                "condition (bytes of a measured range-map tar archive or a torch.save tensor "
+                "clip) and num_conditional_sweeps (default 1). File paths are not accepted; "
+                "over trtllm-serve (JSON) send control and condition as plain single-line "
+                "(unwrapped) base64 strings (no data: URI prefix). The generated LiDAR range "
+                "view is returned in the 'lidar' output field, so the request is served as a "
+                "tensor payload."
+            ),
+            validator=validate_lidar_extra_param,
+            requires_tensor_output=True,
+        )
+        specs[WSM_EXTRA_PARAM] = ExtraParamSchema(
+            type="dict",
+            default=None,
+            description=(
+                "WSM control hint of a joint camera+LiDAR request: {} (the camera controls "
+                "are the views' controls; weight 1.0 only)."
+            ),
+            validator=validate_wsm_extra_param,
+        )
+        return specs
 
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         """Cosmos3 multiview rejects unusable request content with ``ValueError`` and
@@ -499,11 +655,61 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         return classify_worker_error(exc)
 
     def infer(self, req) -> PipelineOutput:
+        """Generate a camera-only or a joint camera + LiDAR multiview request.
+
+        A joint request (``extra_params["lidar"]``) returns the camera videos and, in the
+        ``lidar`` field, the range view of the generated LiDAR clip.
+
+        Raises:
+            ValueError: on an invalid request, including an invalid joint camera + LiDAR
+                request, a joint request to a checkpoint without the LiDAR stream, a
+                request naming a camera outside the checkpoint rig, or a caption or
+                ``per_view_negative_prompt`` over ``MAX_CAPTION_TOKENS`` tokens with the
+                system prompt it is tokenized after.
+        """
         self._require_multiview_attention("generate")
+        extra_params = getattr(req.params, "extra_params", None) or {}
+        # A missing key and an explicit None both mean the spec default.
+        use_guardrails = extra_params.get(USE_GUARDRAILS_EXTRA_PARAM)
+        if use_guardrails is None:
+            use_guardrails = COSMOS3_EXTRA_SPECS[USE_GUARDRAILS_EXTRA_PARAM].default
+        use_guardrails = bool(use_guardrails)
+        max_views = len(self.transformer.multiview_rig.camera_ids)
+        if extra_params.get(LIDAR_EXTRA_PARAM) is not None:
+            joint = resolve_joint_lidar_request(
+                req.prompt,
+                req.params,
+                max_views=max_views,
+                lidar_fps=self.transformer.require_lidar_stream().fps,
+                known_cameras=self.transformer.multiview_rig.camera_ids,
+            )
+            # Counted after the joint system prompt the captions are tokenized with
+            # (build_joint_lidar_prompts); the spec validator counts them after the multiview
+            # transfer prompt.
+            try:
+                check_caption_tokens(
+                    ((view.camera_key, view.caption) for view in joint.camera.views),
+                    self.tokenizer,
+                    SYSTEM_PROMPT_AV_JOINT_CAMERA_LIDAR_TRANSFER,
+                    MAX_CAPTION_TOKENS,
+                    negative_prompt=joint.camera.per_view_negative_prompt,
+                    token_bytes=self.tokenizer_max_token_bytes,
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Cosmos3 joint camera+LiDAR extra_params['multiview']: {exc}"
+                ) from exc
+            return self.forward_joint(joint, use_guardrails=use_guardrails).pipeline_output()
+        if extra_params.get(WSM_EXTRA_PARAM) is not None:
+            raise ValueError(
+                "Cosmos3 multiview: extra_params['wsm'] is read only by joint camera+LiDAR "
+                "requests (with extra_params['lidar']); a camera-only request takes its WSM "
+                "controls from the views."
+            )
         request = resolve_multiview_request(
             req.prompt,
             req.params,
-            max_views=len(self.transformer.multiview_rig.camera_ids),
+            max_views=max_views,
             known_cameras=self.transformer.multiview_rig.camera_ids,
         )
         self._require_vlm_use_system_prompt(request)
@@ -520,12 +726,7 @@ class Cosmos3MultiviewPipeline(BasePipeline):
             )
         except ValueError as exc:
             raise ValueError(f"Cosmos3 multiview extra_params['multiview']: {exc}") from exc
-        extra_params = getattr(req.params, "extra_params", None) or {}
-        # A missing key and an explicit None both mean the spec default.
-        use_guardrails = extra_params.get(USE_GUARDRAILS_EXTRA_PARAM)
-        if use_guardrails is None:
-            use_guardrails = COSMOS3_EXTRA_SPECS[USE_GUARDRAILS_EXTRA_PARAM].default
-        return self.forward(request, use_guardrails=bool(use_guardrails))
+        return self.forward(request, use_guardrails=use_guardrails)
 
     def validate_resolution(self, height: int, width: int, num_frames: int) -> None:
         """The base checks, and ``height`` x ``width`` must be a multiview resolution bucket.
@@ -762,6 +963,312 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                 video = check_multiview_video_safety(video, num_views, self.safety_checker)
         timer.mark_end()
         return timer.fill(PipelineOutput(video=video, frame_rate=request.fps))
+
+    @torch.no_grad()
+    def forward_joint(
+        self,
+        joint: Cosmos3JointRequest,
+        *,
+        use_guardrails: bool = COSMOS3_EXTRA_SPECS[USE_GUARDRAILS_EXTRA_PARAM].default,
+    ) -> Cosmos3JointOutput:
+        """Generate the camera videos and the LiDAR clip of a joint camera + LiDAR request.
+
+        The guardrails screen the request as in :meth:`forward`; a blocked caption returns an
+        empty output and a rejected camera video no video. Either way no LiDAR clip is
+        returned.
+        """
+        if not isinstance(joint, Cosmos3JointRequest):
+            raise TypeError("Cosmos3MultiviewPipeline.forward_joint takes a Cosmos3JointRequest.")
+        request, lidar_request = joint.camera, joint.lidar
+        require_joint_control_frame_ids(lidar_request.control)
+        require_joint_camera_request(request)
+        lidar_fps = self.transformer.require_lidar_stream().fps
+        if lidar_request.lidar_fps != lidar_fps:
+            # infer resolves the request at the checkpoint's rate: a mismatch is internal.
+            raise RuntimeError(
+                f"Cosmos3 joint camera+LiDAR request was resolved for {lidar_request.lidar_fps} "
+                f"LiDAR sweeps per second, but the checkpoint's LiDAR stream runs at {lidar_fps}."
+            )
+        projection = self.lidar_range_projection()
+        use_guardrails = use_guardrails and not self.guardrails_disabled
+        if use_guardrails and self._is_text_blocked(request):
+            return Cosmos3JointOutput(
+                output=PipelineOutput(),
+                lidar=None,
+                lidar_frame_ids=None,
+                lidar_range_projection=projection,
+            )
+        timer = CudaPhaseTimer()
+        timer.mark_pre_start()
+        rig_ids = rig_view_ids(
+            request.camera_keys,
+            self.transformer.multiview_rig.camera_ids,
+            self.transformer.multiview_rig.num_embeddings,
+        )
+        host_view_ids = tuple(rig_ids.tolist())
+        latent_shape = multiview_latent_shape(
+            len(request.views), request.num_frames, request.height, request.width
+        )
+
+        def encode_and_text_inputs(control_levels, target_levels, lidar_inputs):
+            control_x0 = self.encode_views(control_levels)
+            target_x0 = self.encode_views(target_levels)
+            if lidar_inputs.frame_ids is None:
+                raise RuntimeError(
+                    "Cosmos3 joint camera+LiDAR control yielded no source frame IDs."
+                )
+            lidar_x0 = self.encode_lidar_items(lidar_inputs)
+            num_sweeps = lidar_x0[-1].shape[2]
+            if num_sweeps != lidar_request.num_lidar_sweeps:
+                raise RuntimeError(
+                    f"Cosmos3 LiDAR VAE encoded {num_sweeps} latent sweeps, expected "
+                    f"{lidar_request.num_lidar_sweeps}."
+                )
+            branches = [("cond", self._text_inputs(cond_ids))]
+            if request.guidance_scale != 1.0:
+                branches.append(("uncond", self._text_inputs(uncond_ids)))
+            return control_x0, target_x0, lidar_x0, branches
+
+        def denoise_inputs(control_x0, target_x0, lidar_x0, num_condition_sweeps):
+            num_sweeps = lidar_x0[-1].shape[2]
+            num_latent_frames = latent_shape[1]
+            target_condition_frames = camera_major_frames(
+                list(request.condition_latent_frames), len(request.views), num_latent_frames
+            )
+            state = self.initial_joint_state(
+                request.seed,
+                [control_x0, target_x0],
+                [None, target_condition_frames],
+                lidar_x0,
+                num_condition_sweeps,
+            )
+            sigmas, timesteps = flow_unipc_schedule(
+                request.num_inference_steps,
+                request.flow_shift,
+                num_train_timesteps=self.num_train_timesteps,
+                config_shift=self.config_flow_shift,
+            )
+            timesteps = timesteps.to(self.device)
+            noisy_frame_mask = torch.ones(
+                1, 1, num_latent_frames, 1, 1, device=self.device, dtype=self.dtype
+            )
+            noisy_frame_mask[:, :, target_condition_frames] = 0
+            host_noisy_frames = tuple(
+                frame not in target_condition_frames for frame in range(num_latent_frames)
+            )
+            target_mask = lidar_condition_mask(num_sweeps, num_condition_sweeps, is_control=False)
+            lidar = Cosmos3LidarDenoiseLayout(
+                item_shape=tuple(lidar_x0[-1].shape),
+                num_items=len(lidar_x0),
+                num_condition_sweeps=num_condition_sweeps,
+                noisy_sweeps=(1.0 - target_mask)
+                .view(1, 1, num_sweeps, 1, 1)
+                .to(device=self.device, dtype=self.dtype),
+            )
+            return state, sigmas, timesteps, noisy_frame_mask, host_noisy_frames, lidar
+
+        # Every rank tokenizes the captions, reads the camera media and the LiDAR control,
+        # VAE-encodes both (this pipeline has no parallel VAE), builds the caption inputs, the
+        # initial joint state, schedule, masks and LiDAR layout and copies the rig view ids to
+        # the device on its own; all ranks agree on the outcome before the transformer
+        # collectives, so a failure on one rank raises on every rank.
+        prepare_error = None
+        model_inputs = None
+        try:
+            _, cond_ids, uncond_ids = self.build_joint_prompts(request)
+            control_levels, target_levels = self.prepare_view_media(request)
+            lidar_inputs = self.load_lidar_inputs(lidar_request)
+            view_ids = rig_ids.to(self.device)
+            control_x0, target_x0, lidar_x0, branches = encode_and_text_inputs(
+                control_levels, target_levels, lidar_inputs
+            )
+            # Release the per-camera uint8 pixels and the LiDAR range clips (host memory)
+            # before denoising; only the source frame IDs are returned with the sample.
+            del control_levels, target_levels
+            lidar_frame_ids = lidar_inputs.frame_ids
+            num_condition_sweeps = Cosmos3LidarVAE.get_latent_num_frames(
+                lidar_inputs.num_condition_sweeps
+            )
+            del lidar_inputs
+            model_inputs = (
+                control_x0,
+                target_x0,
+                branches,
+                *denoise_inputs(control_x0, target_x0, lidar_x0, num_condition_sweeps),
+                view_ids,
+                lidar_frame_ids,
+            )
+            # The joint state holds the LiDAR latents' values and the layout their shape.
+            del lidar_x0
+        except Exception as exc:
+            prepare_error = exc
+        # Dropping the local reference on exit, raised or not, keeps the error's traceback (and
+        # the tensors its frames hold) out of a reference cycle with this frame.
+        try:
+            synchronize_media_prepare_status(prepare_error)
+        finally:
+            prepare_error = None
+        (
+            control_x0,
+            target_x0,
+            branches,
+            state,
+            sigmas,
+            timesteps,
+            noisy_frame_mask,
+            host_noisy_frames,
+            lidar,
+            view_ids,
+            lidar_frame_ids,
+        ) = model_inputs
+        del model_inputs
+
+        timer.mark_denoise_start()
+        sampler = FlowUniPCMultistepSampler(sigmas, timesteps)
+        item_shape = tuple(target_x0.shape)
+        try:
+            for step_index, timestep in self._profile_denoise_steps(timesteps):
+                velocity = self.guided_velocity(
+                    state,
+                    timestep.reshape(1, 1),
+                    branches,
+                    guidance=request.guidance_scale,
+                    item_shape=item_shape,
+                    has_control=True,
+                    noisy_frame_mask=noisy_frame_mask,
+                    view_ids=view_ids,
+                    fps=request.fps,
+                    step_index=step_index,
+                    host_view_ids=host_view_ids,
+                    host_noisy_frames=host_noisy_frames,
+                    lidar=lidar,
+                )
+                state = sampler.step(velocity, state.unsqueeze(0)).squeeze(0)
+        finally:
+            # Also on failure, so a failed request's caption cache is not kept alive; every
+            # transformer instance, including the BF16 one of quant_config.ignore_steps.
+            for _, model in self.transformer_quant_models("transformer"):
+                model.reset_cache()
+
+        timer.mark_post_start()
+        num_camera_item = control_x0.numel()
+        final_target = state[num_camera_item : 2 * num_camera_item].view(item_shape)
+        lidar_start = 2 * num_camera_item + (lidar.num_items - 1) * lidar.item_numel
+        final_lidar = state[lidar_start:].view(lidar.item_shape)
+        num_views = len(request.views)
+        # Only rank 0 decodes (this pipeline has no parallel VAE); the others get None.
+        video, lidar_metric = self.decode_latents(
+            final_target,
+            lambda latent: self.decode_views(latent, num_views, request.num_frames),
+            extra_latents={"lidar": (final_lidar, self.decode_lidar)},
+        )
+        if use_guardrails and self.rank == 0 and self.safety_checker is not None:
+            with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
+                video = check_multiview_video_safety(video, num_views, self.safety_checker)
+        timer.mark_end()
+        output = timer.fill(PipelineOutput(video=video, frame_rate=request.fps))
+        if video is None:
+            # A rank that does not decode returns no sample; a rejected camera video withholds
+            # the whole sample.
+            lidar_metric = None
+        return Cosmos3JointOutput(
+            output=output,
+            lidar=lidar_metric,
+            lidar_frame_ids=None if video is None else lidar_frame_ids,
+            lidar_range_projection=projection,
+        )
+
+    def build_joint_prompts(
+        self, request: Cosmos3MultiviewRequest
+    ) -> Tuple[Cosmos3MultiviewPrompts, List[List[int]], List[List[int]]]:
+        """Joint camera + LiDAR per-camera captions and their chat-template ids."""
+        prompts = build_joint_lidar_prompts(
+            [view.caption.strip() for view in request.views],
+            request.camera_keys,
+            negative_prompt=request.per_view_negative_prompt,
+            fps=int(request.fps),
+            num_frames=request.num_frames,
+            height=request.height,
+            width=request.width,
+            aspect_ratio=request.aspect_ratio,
+        )
+        cond_ids, uncond_ids = tokenize_per_view_prompts(prompts, self.tokenizer)
+        return prompts, cond_ids, uncond_ids
+
+    def _require_lidar_vae(self) -> Cosmos3LidarVAE:
+        if self.lidar_vae is None:
+            raise RuntimeError(
+                "Cosmos3 joint camera+LiDAR needs the LiDAR VAE, which load_standard_components "
+                "loads with the VAE for a checkpoint whose transformer declares the LiDAR stream."
+            )
+        return self.lidar_vae
+
+    def lidar_range_projection(self) -> LidarRangeProjection:
+        """The checkpoint's ``lidar_vae/config.json`` ``range_projection``.
+
+        The one load_standard_components read with the LiDAR VAE; never read during a request.
+
+        Raises:
+            RuntimeError: if no range projection was cached at load, as for a LiDAR
+                checkpoint loaded with the VAE skipped.
+        """
+        projection = getattr(self, "_lidar_range_projection", None)
+        if projection is None:
+            raise RuntimeError(
+                "Cosmos3 joint camera+LiDAR needs the LiDAR range projection, which "
+                "load_standard_components reads with the LiDAR VAE for a checkpoint whose "
+                "transformer declares the LiDAR stream."
+            )
+        return projection
+
+    def load_lidar_inputs(self, request: Cosmos3LidarRequest) -> Cosmos3LidarInputs:
+        """The LiDAR control (and measured prefix) of a joint request, on the CPU.
+
+        Raises:
+            ValueError: on unusable LiDAR inputs, including bytes that are not a valid
+                archive (see :func:`lidar_inputs.load_joint_lidar_inputs`).
+            RuntimeError: from :meth:`lidar_range_projection` if no range projection was
+                cached at load, as for a LiDAR checkpoint loaded with the VAE skipped.
+        """
+        return load_joint_lidar_inputs(request, self.lidar_range_projection())
+
+    def encode_lidar_items(self, lidar_inputs: Cosmos3LidarInputs) -> List[torch.Tensor]:
+        """float32 ``[1, C, S, h, w]`` LiDAR VAE latents of the control, then the target.
+
+        The target is a zero range clip carrying the measured prefix, if any, in its first
+        sweeps. Each item is encoded on its own.
+        """
+        vae = self._require_lidar_vae()
+        control = lidar_inputs.control
+        target = torch.zeros_like(control)
+        if lidar_inputs.condition is not None:
+            target[:, : lidar_inputs.condition.shape[1]] = lidar_inputs.condition.to(target)
+        # The LiDAR VAE is part of the ``vae`` offload component.
+        with self.offloader.context_if_requested(PipelineComponent.VAE.value):
+            return [
+                vae.encode(item.unsqueeze(0).to(self.device)).float() for item in (control, target)
+            ]
+
+    def initial_joint_state(
+        self,
+        seed: int,
+        camera_items_x0: Sequence[torch.Tensor],
+        camera_condition_frames: Sequence[Optional[Sequence[int]]],
+        lidar_items_x0: Sequence[torch.Tensor],
+        num_condition_sweeps: int,
+    ) -> torch.Tensor:
+        """Flat float32 joint state ``[camera items | LiDAR items]``: the camera state of
+        :meth:`initial_state`, then :func:`lidar_joint.lidar_initial_state`."""
+        camera_state = self.initial_state(seed, camera_items_x0, camera_condition_frames)
+        lidar_state = lidar_initial_state(seed, lidar_items_x0, num_condition_sweeps)
+        return torch.cat([camera_state, lidar_state])
+
+    def decode_lidar(self, latent: torch.Tensor) -> torch.Tensor:
+        """LiDAR VAE decode of the target latent: float32 metric ``[1, 3, S, H, W]``."""
+        vae = self._require_lidar_vae()
+        # The LiDAR VAE is part of the ``vae`` offload component.
+        with self.offloader.context_if_requested(PipelineComponent.VAE.value):
+            return vae.decode(latent)
 
     def build_prompts(
         self, request: Cosmos3MultiviewRequest
@@ -1073,17 +1580,41 @@ class Cosmos3MultiviewPipeline(BasePipeline):
         step_index: int,
         host_view_ids: Tuple[int, ...],
         host_noisy_frames: Tuple[bool, ...],
+        lidar: Optional[Cosmos3LidarDenoiseLayout] = None,
     ) -> torch.Tensor:
         """Masked network velocity of one caption branch, flat ``[control | target]``, or flat
         ``[target]`` without ``has_control``.
 
         ``host_view_ids`` and ``host_noisy_frames`` are the values of ``view_ids`` and of
         ``noisy_frame_mask`` on the host.
+
+        With ``lidar`` the state continues with the LiDAR items, which one transformer call
+        predicts together with the cameras: flat ``[control | target | LiDAR items]``. LiDAR
+        controls get zero velocity, the LiDAR target its prediction on the noisy sweeps only.
         """
         del branch, step_index  # Identify the call for callers that wrap this method.
         num_control = int(torch.Size(item_shape).numel()) if has_control else 0
+        num_target = int(torch.Size(item_shape).numel())
+        if lidar is None and state.numel() != num_control + num_target:
+            raise RuntimeError(
+                f"Cosmos3 multiview state holds {state.numel()} values, expected "
+                f"{num_control + num_target} ({'control and ' if has_control else ''}target "
+                f"items of {list(item_shape)})."
+            )
         control = state[:num_control].view(item_shape).to(self.dtype) if has_control else None
-        target = state[num_control:].view(item_shape).to(self.dtype)
+        target = state[num_control : num_control + num_target].view(item_shape).to(self.dtype)
+        lidar_kwargs = {}
+        if lidar is not None:
+            lidar_state = state[num_control + num_target :]
+            if lidar_state.numel() != lidar.num_items * lidar.item_numel:
+                raise RuntimeError(
+                    f"Cosmos3 joint state holds {lidar_state.numel()} LiDAR values, expected "
+                    f"{lidar.num_items} items of {list(lidar.item_shape)}."
+                )
+            lidar_kwargs = dict(
+                lidar_latents=lidar_state.view(lidar.num_items, *lidar.item_shape).to(self.dtype),
+                lidar_num_condition_sweeps=lidar.num_condition_sweeps,
+            )
         text_ids, text_mask, caption_lens = text
         raw_timestep = timestep.reshape(-1)
         # The text tower runs again for every call: each branch reads its own caption.
@@ -1106,13 +1637,20 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                 caption_lens=caption_lens,
                 noisy_frames=host_noisy_frames,
             ),
+            **lidar_kwargs,
         )
         target_velocity = result.video * noisy_frame_mask.to(result.video.dtype)
-        if not has_control:
+        if not has_control and lidar is None:
             return target_velocity.reshape(-1)
         # Controls are clean context: zero velocity.
-        control_velocity = torch.zeros_like(target_velocity)
-        return torch.cat([control_velocity.reshape(-1), target_velocity.reshape(-1)])
+        parts = [target_velocity.reshape(-1)]
+        if has_control:
+            parts.insert(0, torch.zeros_like(target_velocity).reshape(-1))
+        if lidar is not None:
+            lidar_velocity = result.lidar * lidar.noisy_sweeps.to(result.lidar.dtype)
+            parts += [torch.zeros_like(lidar_velocity).reshape(-1)] * (lidar.num_items - 1)
+            parts.append(lidar_velocity.reshape(-1))
+        return torch.cat(parts)
 
     def guided_velocity(
         self,

@@ -161,6 +161,85 @@ class TestActionRoundTrip:
         assert set(loaded) == {"action"}
 
 
+def _make_lidar_output(batch: int = 1, t: int = 3, h: int = 2, w: int = 5) -> VisualGenOutput:
+    """A joint camera + LiDAR output: video plus the LiDAR range view, each with a batch axis."""
+    range_m = torch.arange(batch * t * h * w, dtype=torch.float32).reshape(batch, t, h, w)
+    lidar = {
+        "range_m": range_m,
+        "intensity": (range_m / 1000.0).half(),
+        "frame_ids": (torch.arange(batch * t, dtype=torch.int64) * 3).reshape(batch, t),
+    }
+    video = torch.arange(batch * 2 * 4 * 4 * 3, dtype=torch.uint8).reshape(batch, 2, 4, 4, 3)
+    return VisualGenOutput(request_id=4, video=video, lidar=lidar, frame_rate=30.0)
+
+
+@pytest.mark.parametrize("fmt", ["safetensors", "pt"])
+class TestLidarRoundTrip:
+    """Each LiDAR range-view tensor is written as ``lidar.<name>`` next to the other media, with
+    its own dtype and its own batch rank."""
+
+    def _load(self, data: bytes, fmt: str) -> dict:
+        return _safetensors_load(data) if fmt == "safetensors" else _pt_load(data)
+
+    def test_lidar_serialized_full(self, fmt):
+        output = _make_lidar_output(batch=2)
+        loaded = self._load(serialize_visual_gen_output(output, fmt), fmt)
+        assert {"video", "lidar.range_m", "lidar.intensity", "lidar.frame_ids"} <= set(loaded)
+        for name, tensor in output.lidar.items():
+            got = loaded[f"lidar.{name}"]
+            assert got.dtype == tensor.dtype and torch.equal(got, tensor), name
+
+    def test_lidar_sliced_drops_batch_axis(self, fmt):
+        output = _make_lidar_output(batch=3)
+        loaded = self._load(serialize_visual_gen_output(output, fmt, batch_index=1), fmt)
+        assert loaded["lidar.range_m"].shape == (3, 2, 5)
+        assert loaded["lidar.frame_ids"].shape == (3,)
+        for name, tensor in output.lidar.items():
+            assert torch.equal(loaded[f"lidar.{name}"], tensor[1]), name
+        assert torch.equal(loaded["video"], output.video[1])
+
+    def test_unbatched_lidar_passthrough(self, fmt):
+        batched = _make_lidar_output(batch=1)
+        output = VisualGenOutput(
+            request_id=1, lidar={name: tensor[0] for name, tensor in batched.lidar.items()}
+        )
+        loaded = self._load(serialize_visual_gen_output(output, fmt, batch_index=0), fmt)
+        for name, tensor in output.lidar.items():
+            assert torch.equal(loaded[f"lidar.{name}"], tensor), name
+
+    def test_list_save_fans_out_the_lidar_tensors(self, fmt, tmp_path):
+        output = _make_lidar_output(batch=2)
+        paths = output.save([tmp_path / f"a.{fmt}", tmp_path / f"b.{fmt}"], format=fmt)
+        for i, path in enumerate(paths):
+            loaded = self._load(path.read_bytes(), fmt)
+            for name, tensor in output.lidar.items():
+                assert torch.equal(loaded[f"lidar.{name}"], tensor[i]), (i, name)
+
+
+class TestLidarBatchSize:
+    def test_lidar_counts_as_media(self):
+        output = _make_lidar_output(batch=2)
+        assert infer_batch_size(VisualGenOutput(request_id=1, lidar=output.lidar)) == 2
+        assert infer_batch_size(output) == 2
+
+    def test_unbatched_lidar_is_batch_one(self):
+        lidar = {name: tensor[0] for name, tensor in _make_lidar_output().lidar.items()}
+        assert infer_batch_size(VisualGenOutput(request_id=1, lidar=lidar)) == 1
+
+    def test_lidar_batch_disagreeing_with_video_raises(self):
+        output = _make_lidar_output(batch=2)
+        output.video = output.video[:1]
+        with pytest.raises(ValueError, match="Inconsistent batch sizes"):
+            infer_batch_size(output)
+
+    def test_unknown_lidar_tensor_raises(self):
+        output = VisualGenOutput(request_id=1, lidar={"points": torch.zeros(1, 4, 3)})
+        with pytest.raises(ValueError, match="Unknown LiDAR output tensor 'points'"):
+            infer_batch_size(output)
+        with pytest.raises(ValueError, match="Unknown LiDAR output tensor 'points'"):
+            serialize_visual_gen_output(output, "safetensors")
+
+
 @pytest.mark.parametrize("fmt", ["safetensors", "pt"])
 class TestSingleSavePath:
     """A single path writes one logical output. Unbatched tensors and

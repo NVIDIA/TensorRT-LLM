@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import threading
@@ -36,6 +37,7 @@ from collections.abc import Callable, Generator
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Optional
 from unittest.mock import MagicMock, create_autospec, patch
 
@@ -255,6 +257,7 @@ class MockVisualGen:
         video_output: Optional[torch.Tensor] = None,
         audio_output: Optional[torch.Tensor] = None,
         action_output: Optional[torch.Tensor] = None,
+        lidar_output: Optional[dict] = None,
         should_fail: bool = False,
         batch_aware: bool = True,
         validation_error: Optional[ValueError] = None,
@@ -272,6 +275,8 @@ class MockVisualGen:
         self._video = video_output
         self._audio = audio_output
         self._action = action_output
+        # Unbatched like the other stored outputs; not expanded per num_images_per_prompt.
+        self._lidar = lidar_output
         self._should_fail = should_fail
         self._batch_aware = batch_aware
         self._validation_error = validation_error
@@ -375,6 +380,7 @@ class MockVisualGen:
             video=self._maybe_batch(self._video, n),
             audio=self._audio,
             action=self._maybe_batch(self._action, n),
+            lidar=self._lidar,
             should_fail=self._should_fail,
             generate_error=self._generate_error,
         )
@@ -435,6 +441,7 @@ class MockVisualGenResult:
         video: Optional[torch.Tensor] = None,
         audio: Optional[torch.Tensor] = None,
         action: Optional[torch.Tensor] = None,
+        lidar: Optional[dict] = None,
         should_fail: bool = False,
         generate_error: Optional[BaseException] = None,
     ):
@@ -443,6 +450,7 @@ class MockVisualGenResult:
         self._video = video
         self._audio = audio
         self._action = action
+        self._lidar = lidar
         self._should_fail = should_fail
         # Engine-side failure surfaced through the result (capacity/client),
         # distinct from a coordinator preflight rejection.
@@ -459,6 +467,7 @@ class MockVisualGenResult:
             video=self._video,
             audio=self._audio,
             action=self._action,
+            lidar=self._lidar,
             metrics=_make_dummy_metrics(),
         )
 
@@ -617,6 +626,71 @@ def action_video_client(tmp_path):
         "action_mode": ExtraParamSchema(type="str", default=None, requires_tensor_output=True),
     }
     gen = MockVisualGen(video_output=_make_dummy_video_tensor(), extra_param_specs=specs)
+    os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
+    client = _create_server(gen)
+    yield client
+    os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+
+
+def _make_dummy_lidar_range_view(num_sweeps: int = 3, rows: int = 2, cols: int = 5) -> dict:
+    """An unbatched LiDAR range view with the dtypes of a Cosmos3 joint output."""
+    range_m = torch.arange(num_sweeps * rows * cols, dtype=torch.float32).reshape(
+        num_sweeps, rows, cols
+    )
+    return {
+        "range_m": range_m,
+        "intensity": (range_m / 100.0).half(),
+        "frame_ids": torch.arange(num_sweeps, dtype=torch.int64) * 3,
+    }
+
+
+def _tar_bytes(members: dict) -> bytes:
+    buffer = BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        for name, payload in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            tar.addfile(info, BytesIO(payload))
+    return buffer.getvalue()
+
+
+def _torch_bytes(tensor: torch.Tensor) -> bytes:
+    buffer = BytesIO()
+    torch.save(tensor, buffer)
+    return buffer.getvalue()
+
+
+def _b64(payload: bytes) -> str:
+    return base64.b64encode(payload).decode()
+
+
+# LiDAR inputs as a client sends them: only their format (from the leading bytes) is checked
+# before the mock generator runs.
+_LIDAR_TAR = _tar_bytes({"clip.000000.lidar_range.npz": b"range"})
+_LIDAR_CONDITION_TAR = _tar_bytes({"clip.000000.lidar_intensity.npz": b"intensity"})
+_LIDAR_TENSOR = _torch_bytes(torch.zeros(3, 1, 2, 2))
+
+
+@pytest.fixture()
+def lidar_video_client(tmp_path):
+    """Video client declaring the Cosmos3 multiview pipeline's real ``lidar`` extra param."""
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.lidar_inputs import LIDAR_EXTRA_PARAM
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
+        Cosmos3MultiviewPipeline,
+    )
+
+    pipeline = object.__new__(Cosmos3MultiviewPipeline)
+    # The 'lidar' key is declared only by a transformer with the LiDAR stream; the property
+    # also reads the rig's camera keys for the 'multiview' validator.
+    pipeline.transformer = SimpleNamespace(
+        multiview_rig=SimpleNamespace(camera_ids={}), lidar_proj_in=torch.nn.Linear(2, 2)
+    )
+    specs = {LIDAR_EXTRA_PARAM: pipeline.extra_param_specs[LIDAR_EXTRA_PARAM]}
+    gen = MockVisualGen(
+        video_output=_make_dummy_video_tensor(),
+        lidar_output=_make_dummy_lidar_range_view(),
+        extra_param_specs=specs,
+    )
     os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
     client = _create_server(gen)
     yield client
@@ -5438,6 +5512,105 @@ class TestTensorOnlyFormatResolution:
         resp = self._post(action_video_client)
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("video/")
+
+    _LIDAR = {"lidar": {"control": _b64(_LIDAR_TAR)}}
+
+    def test_joint_lidar_request_auto_returns_video_and_lidar_tensors(self, lidar_video_client):
+        resp = self._post(lidar_video_client, extra_params=self._LIDAR)
+        assert resp.status_code == 200
+        assert resp.headers["content-disposition"].endswith('.safetensors"')
+        from safetensors.torch import load as load_safetensors
+
+        tensors = load_safetensors(resp.content)
+        expected = _make_dummy_lidar_range_view()
+        assert tensors["video"].shape == (4, 64, 64, 3)
+        assert {k for k in tensors if k.startswith("lidar.")} == {f"lidar.{k}" for k in expected}
+        for name, tensor in expected.items():
+            got = tensors[f"lidar.{name}"]
+            assert got.dtype == tensor.dtype and torch.equal(got, tensor), name
+
+    @pytest.mark.parametrize("fmt", ["mp4", "avi"])
+    def test_joint_lidar_request_with_encoder_format_is_rejected(self, lidar_video_client, fmt):
+        resp = self._post(lidar_video_client, format=fmt, extra_params=self._LIDAR)
+        assert resp.status_code == 400
+        body = resp.json()
+        _assert_llm_envelope(body, code=400, message_contains="lidar")
+        assert "safetensors" in body["message"]
+        assert lidar_video_client.mock_gen.last_params is None  # rejected before generation
+
+    def test_joint_lidar_inputs_reach_the_pipeline_as_bytes(self, lidar_video_client):
+        # JSON carries the LiDAR files as base64; serve decodes control and condition.
+        lidar = {
+            "control": _b64(_LIDAR_TAR),
+            "condition": _b64(_LIDAR_CONDITION_TAR),
+            "num_conditional_sweeps": 1,
+        }
+        resp = self._post(lidar_video_client, extra_params={"lidar": lidar})
+        assert resp.status_code == 200
+        got = lidar_video_client.mock_gen.last_params.extra_params["lidar"]
+        assert got == {
+            "control": _LIDAR_TAR,
+            "condition": _LIDAR_CONDITION_TAR,
+            "num_conditional_sweeps": 1,
+        }
+
+    @pytest.mark.parametrize("key", ["control", "condition"])
+    def test_joint_lidar_input_with_invalid_base64_is_rejected(self, lidar_video_client, key):
+        lidar = {"control": _b64(_LIDAR_TAR), key: "not!base64!"}
+        resp = self._post(lidar_video_client, extra_params={"lidar": lidar})
+        assert resp.status_code == 400
+        _assert_llm_envelope(
+            resp.json(), code=400, message_contains=f"extra_params['lidar'].{key} must be base64"
+        )
+        assert lidar_video_client.mock_gen.last_params is None
+
+    @pytest.mark.parametrize(
+        "lidar, message",
+        [
+            ({"control_path": "/data/control.tar"}, "no longer accepts 'control_path'"),
+            (
+                {"control": _b64(_LIDAR_TAR), "condition_path": "/data/target.tar"},
+                "no longer accepts 'condition_path'",
+            ),
+            ({"control": _b64(_LIDAR_TENSOR)}, "records no source frame IDs"),
+            ({"control": _b64(b"frames")}, "Unsupported joint camera+LiDAR control"),
+            ({"control": _b64(_LIDAR_TAR), "weight": 0.3}, "lidar.weight must be 1.0"),
+            (
+                {"control": _b64(_LIDAR_TAR), "num_conditional_sweeps": 2},
+                "set lidar.condition or omit it",
+            ),
+        ],
+    )
+    def test_joint_lidar_request_with_invalid_lidar_block_is_rejected(
+        self, lidar_video_client, lidar, message
+    ):
+        resp = self._post(lidar_video_client, extra_params={"lidar": lidar})
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains=message)
+        # The sync route hands the request to the engine, whose parameter validation rejects
+        # it before any generation: no references were resolved and no result was made.
+        assert lidar_video_client.mock_gen.last_ref_bytes == {}
+
+    def test_async_joint_lidar_request_with_a_lidar_weight_is_rejected_before_queueing(
+        self, lidar_video_client
+    ):
+        # The header-only LiDAR checks run before a job exists: a synchronous 400, no job.
+        lidar = {"control": _b64(_LIDAR_TAR), "weight": 0.3}
+        resp = lidar_video_client.post(
+            "/v1/videos",
+            json={
+                "prompt": "a road",
+                "size": "64x64",
+                "seconds": 1.0,
+                "fps": 8,
+                "extra_params": {"lidar": lidar},
+            },
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="lidar.weight must be 1.0")
+        assert lidar_video_client.mock_gen.last_params is None
+        assert VIDEO_STORE._items == {}
 
     def test_checkpoint_policy_default_uses_tensor_request_contract(
         self, checkpoint_policy_video_client

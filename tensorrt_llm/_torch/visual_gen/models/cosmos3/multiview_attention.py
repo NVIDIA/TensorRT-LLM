@@ -37,6 +37,14 @@ log-sum-exp, which equals attention over their union:
   batch axis and split into calls of bounded size.
 
 No ``[N, N]`` mask is built and no key is gathered more than once per query.
+
+A joint camera + LiDAR sample appends ``[LiDAR control | LiDAR target]`` (sweep-major, then
+the latent rows and columns of a sweep) after the camera items. The range clip is one more
+view slot, past every camera, on its own clock (:class:`Cosmos3LidarAttentionSlot`):
+
+* **same view**: LiDAR control and target are one group, which reads every camera's caption;
+* **cross view**: LiDAR target sweeps and camera target frames key each other under the same
+  window, compared on the float32 capture times of the two streams. Controls stay out.
 """
 
 from dataclasses import dataclass
@@ -69,6 +77,31 @@ class Cosmos3MultiviewAttentionGroup:
 
 
 @dataclass(frozen=True)
+class Cosmos3LidarAttentionSlot:
+    """The LiDAR view slot of a joint camera + LiDAR sample.
+
+    Its items follow the camera items in the generation stream: ``num_control_items`` controls,
+    then the target, each ``frames * tokens_per_frame`` tokens.
+    """
+
+    frames: int
+    tokens_per_frame: int
+    # Capture time between two latent sweeps (LiDAR VAE temporal compression / sweep rate).
+    seconds_per_frame: float
+    num_control_items: int = 1
+    # Whether LiDAR tokens read the captions of every camera (else none).
+    attends_captions: bool = True
+
+    @property
+    def num_items(self) -> int:
+        return self.num_control_items + 1
+
+    @property
+    def item_len(self) -> int:
+        return self.frames * self.tokens_per_frame
+
+
+@dataclass(frozen=True)
 class Cosmos3MultiviewAttentionPlan:
     """Which keys every generation query reads, as gathers for the two attention passes."""
 
@@ -81,17 +114,24 @@ class Cosmos3MultiviewAttentionPlan:
     caption_lens: Tuple[int, ...]
     # Every generation query is in exactly one same-view block.
     same_view_groups: Tuple[Cosmos3MultiviewAttentionGroup, ...]
-    # Every target query of a frame with other-camera keys in its window is in exactly one
+    # Every target query of a frame with other-view keys in its window is in exactly one
     # cross-view block; control queries are in none.
     cross_view_groups: Tuple[Cosmos3MultiviewAttentionGroup, ...]
+    # LiDAR slot of a joint camera + LiDAR sample; None for a camera-only sample.
+    lidar: Optional[Cosmos3LidarAttentionSlot] = None
 
     @property
     def num_caption_tokens(self) -> int:
         return sum(self.caption_lens)
 
     @property
-    def num_gen_tokens(self) -> int:
+    def num_camera_tokens(self) -> int:
         return self.num_items * self.num_views * self.frames_per_view * self.tokens_per_frame
+
+    @property
+    def num_gen_tokens(self) -> int:
+        lidar_tokens = 0 if self.lidar is None else self.lidar.num_items * self.lidar.item_len
+        return self.num_camera_tokens + lidar_tokens
 
     @property
     def groups(self) -> Tuple[Cosmos3MultiviewAttentionGroup, ...]:
@@ -113,22 +153,59 @@ def cross_view_frame_window(
     lower bound and ``end`` the keys at or below the upper bound. An empty window has
     ``first == end``. Storage is linear in the frame count.
     """
-    if frames_per_view < 1:
-        raise ValueError(f"Cosmos3 multiview: frames_per_view must be >= 1, got {frames_per_view}.")
+    return cross_stream_frame_window(
+        frames_per_view,
+        seconds_per_frame,
+        frames_per_view,
+        seconds_per_frame,
+        bounds,
+        stream_names=("frames_per_view", "frames_per_view"),
+    )
+
+
+def _capture_times(frames: int, seconds_per_frame: float, name: str) -> torch.Tensor:
+    """float32 ``[F]`` capture times ``f * seconds_per_frame`` of a stream's latent frames.
+
+    ``name`` is the frame count's name in the error messages.
+    """
+    if frames < 1:
+        raise ValueError(f"Cosmos3 multiview: {name} must be >= 1, got {frames}.")
     if not seconds_per_frame > 0:
         raise ValueError(
             f"Cosmos3 multiview: seconds_per_frame must be positive, got {seconds_per_frame}."
         )
+    return torch.arange(frames, dtype=torch.float32) * seconds_per_frame
+
+
+def cross_stream_frame_window(
+    query_frames: int,
+    query_seconds_per_frame: float,
+    key_frames: int,
+    key_seconds_per_frame: float,
+    bounds: Tuple[float, float],
+    *,
+    stream_names: Tuple[str, str] = ("query_frames", "key_frames"),
+) -> List[Tuple[int, int]]:
+    """:func:`cross_view_frame_window` between two streams with their own clocks.
+
+    Per query frame, the half-open range ``[first, end)`` of key frames whose float32 offset
+    ``t_key - t_query`` satisfies ``start - eps <= offset <= end + eps`` (bounds rounded to
+    float32). Both streams' capture times are non-decreasing in the frame index, so the
+    in-window key frames are contiguous. ``stream_names`` name the query and the key frame
+    counts in the error messages.
+    """
+    query_name, key_name = stream_names
+    query_times = _capture_times(query_frames, query_seconds_per_frame, query_name)  # [F_query]
+    key_times = _capture_times(key_frames, key_seconds_per_frame, key_name)  # [F_key]
     start, end = bounds
     if start > end:
         raise ValueError(f"Cosmos3 multiview: cross-view window needs start <= end, got {bounds}.")
-    times = torch.arange(frames_per_view, dtype=torch.float32) * seconds_per_frame  # [F]
     lower, upper = torch.tensor(
         (start - CROSS_VIEW_WINDOW_EPS, end + CROSS_VIEW_WINDOW_EPS), dtype=torch.float32
     ).unbind()
     ranges = []
-    for query_time in times:
-        offsets = times - query_time  # [F_key], key time minus query time
+    for query_time in query_times:
+        offsets = key_times - query_time  # [F_key], key time minus query time
         ranges.append((int((offsets < lower).sum()), int((offsets <= upper).sum())))
     return ranges
 
@@ -145,6 +222,7 @@ def build_multiview_attention_plan(
     control_attends_sensor: bool,
     device: torch.device,
     max_keys_per_call: Optional[int] = None,
+    lidar: Optional[Cosmos3LidarAttentionSlot] = None,
 ) -> Cosmos3MultiviewAttentionPlan:
     """Build the same-view and cross-view gathers of one multiview sample.
 
@@ -154,6 +232,8 @@ def build_multiview_attention_plan(
     Args:
         max_keys_per_call: cap on the key rows one stacked cross-view call gathers (a single
             block is never split). ``None``: the number of generation tokens.
+        lidar: the LiDAR slot of a joint camera + LiDAR sample, whose items follow the camera
+            items; ``None`` for a camera-only sample.
 
     Raises:
         ValueError: on an empty or inconsistent layout, or a camera without a caption.
@@ -178,15 +258,24 @@ def build_multiview_attention_plan(
             f"Cosmos3 multiview: every camera must read a non-empty caption, got lengths "
             f"{list(caption_lens)}."
         )
+    if lidar is not None and (
+        lidar.frames < 1 or lidar.tokens_per_frame < 1 or lidar.num_control_items < 0
+    ):
+        raise ValueError(
+            "Cosmos3 multiview: the LiDAR slot needs positive sweeps and tokens per sweep and "
+            f"a non-negative control count, got {lidar}."
+        )
 
     views, frames, patches = num_views, frames_per_view, tokens_per_frame
     num_items = num_control_items + 1
     target = num_control_items
     item_len = views * frames * patches
-    num_gen = num_items * item_len
+    num_camera = num_items * item_len
+    num_gen = num_camera + (0 if lidar is None else lidar.num_items * lidar.item_len)
     num_captions = sum(caption_lens)
     caption_starts = [sum(caption_lens[:view]) for view in range(views)]
-    window = cross_view_frame_window(frames, seconds_per_frame, cross_view_window_bounds)
+    bounds = cross_view_window_bounds
+    window = cross_view_frame_window(frames, seconds_per_frame, bounds)
     if max_keys_per_call is None:
         max_keys_per_call = num_gen
     if max_keys_per_call < 1:
@@ -197,6 +286,11 @@ def build_multiview_attention_plan(
     def span(item: int, view: int, first: int = 0, last: int = frames) -> torch.Tensor:
         start = item * item_len + (view * frames + first) * patches
         return torch.arange(start, start + (last - first) * patches, dtype=torch.long)
+
+    def lidar_span(item: int, first: int = 0, last: Optional[int] = None) -> torch.Tensor:
+        last = lidar.frames if last is None else last
+        start = num_camera + item * lidar.item_len + first * lidar.tokens_per_frame
+        return torch.arange(start, start + (last - first) * lidar.tokens_per_frame)
 
     # The (query, key) gathers are built and checked on the host, then copied to ``device``.
     def upload(
@@ -209,27 +303,66 @@ def build_multiview_attention_plan(
             for queries, keys in groups
         )
 
-    # Same view: caption + own control (if any) and target tokens, one block per camera (two
-    # with control items and control_attends_sensor off: target queries, then control queries).
+    def add_same_view(
+        captions: torch.Tensor, items: List[torch.Tensor], controls: List[torch.Tensor]
+    ) -> None:
+        # One block over the slot's caption keys and all its items, or with control items and
+        # control_attends_sensor off: target queries over everything, then control queries
+        # over the captions and the controls alone.
+        own_view = torch.cat(items)
+        own_keys = torch.cat([captions, own_view + num_captions])
+        if control_attends_sensor or not controls:
+            same_view.append((own_view[None], own_keys[None]))
+            return
+        own_controls = torch.cat(controls)
+        same_view.append((items[-1][None], own_keys[None]))
+        same_view.append(
+            (own_controls[None], torch.cat([captions, own_controls + num_captions])[None])
+        )
+
+    # Same view: one slot per camera (its own caption) and the LiDAR slot (every caption).
     same_view: List[Tuple[torch.Tensor, torch.Tensor]] = []
     for view in range(views):
         caption = torch.arange(
             caption_starts[view], caption_starts[view] + caption_lens[view], dtype=torch.long
         )
-        own_view = torch.cat([span(item, view) for item in range(num_items)])
-        own_keys = torch.cat([caption, own_view + num_captions])
-        if control_attends_sensor or num_control_items == 0:
-            same_view.append((own_view[None], own_keys[None]))
-            continue
-        own_controls = torch.cat([span(item, view) for item in range(num_control_items)])
-        same_view.append((span(target, view)[None], own_keys[None]))
-        same_view.append(
-            (own_controls[None], torch.cat([caption, own_controls + num_captions])[None])
-        )
+        items = [span(item, view) for item in range(num_items)]
+        add_same_view(caption, items, items[:target])
+    if lidar is not None:
+        captions = torch.arange(num_captions if lidar.attends_captions else 0)
+        items = [lidar_span(item) for item in range(lidar.num_items)]
+        add_same_view(captions, items, items[: lidar.num_control_items])
 
-    # Cross view: a target frame's queries against the other cameras' target frames in its
-    # window. Own-camera keys never enter, so no key meets a query in both passes.
-    blocks: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+    # Cross view: a target frame's queries against the other slots' target frames in its
+    # window. Own-slot keys never enter, so no key meets a query in both passes.
+    if lidar is not None:
+        lidar_target = lidar.num_control_items
+        camera_to_lidar = cross_stream_frame_window(
+            frames,
+            seconds_per_frame,
+            lidar.frames,
+            lidar.seconds_per_frame,
+            bounds,
+            stream_names=("frames_per_view", "LiDAR sweeps"),
+        )
+        lidar_to_camera = cross_stream_frame_window(
+            lidar.frames,
+            lidar.seconds_per_frame,
+            frames,
+            seconds_per_frame,
+            bounds,
+            stream_names=("LiDAR sweeps", "frames_per_view"),
+        )
+    blocks: Dict[Tuple[int, int], Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+
+    def add_cross_view(queries: torch.Tensor, spans: List[torch.Tensor]) -> None:
+        if not spans:
+            return
+        keys = torch.cat(spans) + num_captions
+        query_list, key_list = blocks.setdefault((queries.numel(), keys.numel()), ([], []))
+        query_list.append(queries)
+        key_list.append(keys)
+
     for view in range(views):
         for frame in range(frames):
             first_key, end_key = window[frame]
@@ -239,14 +372,23 @@ def build_multiview_attention_plan(
                 if other != view
                 for key_frame in range(first_key, end_key)
             ]
-            if not spans:
-                continue
-            keys = torch.cat(spans) + num_captions
-            query_list, key_list = blocks.setdefault(keys.numel(), ([], []))
-            query_list.append(span(target, view, frame, frame + 1))
-            key_list.append(keys)
+            if lidar is not None:
+                spans += [
+                    lidar_span(lidar_target, sweep, sweep + 1)
+                    for sweep in range(*camera_to_lidar[frame])
+                ]
+            add_cross_view(span(target, view, frame, frame + 1), spans)
+    if lidar is not None:
+        for sweep in range(lidar.frames):
+            first_key, end_key = lidar_to_camera[sweep]
+            spans = [
+                span(target, other, key_frame, key_frame + 1)
+                for other in range(views)
+                for key_frame in range(first_key, end_key)
+            ]
+            add_cross_view(lidar_span(lidar_target, sweep, sweep + 1), spans)
     cross_view: List[Tuple[torch.Tensor, torch.Tensor]] = []
-    for num_keys, (query_list, key_list) in blocks.items():
+    for (_, num_keys), (query_list, key_list) in blocks.items():
         per_call = max(1, max_keys_per_call // num_keys)
         for first in range(0, len(query_list), per_call):
             cross_view.append(
@@ -262,9 +404,13 @@ def build_multiview_attention_plan(
     if not torch.equal(same_queries, torch.arange(num_gen, dtype=torch.long)):
         raise RuntimeError("Cosmos3 multiview same-view pass does not cover every query once.")
     if cross_view:
+        is_target = torch.zeros(num_gen, dtype=torch.bool)
+        is_target[target * item_len : num_camera] = True
+        if lidar is not None:
+            is_target[num_camera + lidar.num_control_items * lidar.item_len :] = True
         cross_queries = torch.cat([queries.flatten() for queries, _ in cross_view])
-        if cross_queries.unique().numel() != cross_queries.numel() or bool(
-            (cross_queries < target * item_len).any()
+        if cross_queries.unique().numel() != cross_queries.numel() or not bool(
+            is_target[cross_queries].all()
         ):
             raise RuntimeError("Cosmos3 multiview cross-view pass reads a query twice.")
 
@@ -276,6 +422,7 @@ def build_multiview_attention_plan(
         caption_lens=caption_lens,
         same_view_groups=upload(same_view),
         cross_view_groups=upload(cross_view),
+        lidar=lidar,
     )
 
 

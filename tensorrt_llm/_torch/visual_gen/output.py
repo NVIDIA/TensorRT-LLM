@@ -21,7 +21,7 @@ occurs when the response is consumed.
 """
 
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import torch
 
@@ -61,6 +61,11 @@ class PipelineOutput:
             ``inverse_dynamics``), already sliced to the embodiment's real
             degrees of freedom, so ``D_raw`` states them; no VAE decode.
             ``None`` when action generation was not requested.
+        lidar: Generated LiDAR range view as a dict of tensors, each with the leading batch
+            dim: ``range_m`` ``(B, T, H, W)`` float32 metric range (0 on dropped rays),
+            ``intensity`` ``(B, T, H, W)`` float16 unit intensity and ``frame_ids``
+            ``(B, T)`` int64 source camera-frame ID of each sweep. Populated by Cosmos3 joint
+            camera + LiDAR transfer; ``None`` otherwise.
         frame_rate: Video frame rate in fps. Populated by video pipelines
             (Wan T2V/I2V emit ``16.0``; LTX-2 emits ``params.frame_rate``).
             ``None`` for image-only pipelines.
@@ -83,6 +88,7 @@ class PipelineOutput:
     video: Optional[torch.Tensor] = None
     audio: Optional[torch.Tensor] = None
     action: Optional[torch.Tensor] = None
+    lidar: Optional[Dict[str, torch.Tensor]] = None
     frame_rate: Optional[float] = None
     audio_sample_rate: Optional[int] = None
     pre_denoise: float = 0.0
@@ -92,14 +98,19 @@ class PipelineOutput:
     def to_handle(self, local: bool = False) -> None:
         """Replace media tensors with handle dicts in place (avoids pickling the full blob over IPC).
 
+        A dict of tensors (``lidar``) has each tensor replaced.
         ``local=True`` (producer and consumer share a process, e.g. external launch)
         keeps the tensor in-process instead of using cross-process CUDA IPC."""
+
+        def handle(tensor: torch.Tensor) -> dict:
+            return SharedTensorContainer.from_tensor(tensor, local=local).dump_to_dict()
+
         for f in fields(self):
             t = getattr(self, f.name)
             if isinstance(t, torch.Tensor):
-                setattr(
-                    self, f.name, SharedTensorContainer.from_tensor(t, local=local).dump_to_dict()
-                )
+                setattr(self, f.name, handle(t))
+            elif isinstance(t, dict):
+                setattr(self, f.name, {name: handle(tensor) for name, tensor in t.items()})
 
     def release_handles(self) -> None:
         """Consume media handles that will not be delivered to the client."""
@@ -113,10 +124,18 @@ class PipelineOutput:
         """Rebuild media tensors from handle dicts, in place. ``clone()`` so the client
         owns the data and the producer's shared block releases via the refcount.
         """
+
+        def rebuild(handle: dict) -> torch.Tensor:
+            return SharedTensorContainer.from_dict(handle).get_local_view().clone()
+
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, dict) and "method_key" in v:
-                setattr(self, f.name, SharedTensorContainer.from_dict(v).get_local_view().clone())
+            if not isinstance(v, dict):
+                continue
+            if "method_key" in v:
+                setattr(self, f.name, rebuild(v))
+            else:
+                setattr(self, f.name, {name: rebuild(handle) for name, handle in v.items()})
 
 
 class CudaPhaseTimer:
@@ -196,7 +215,7 @@ class CudaPhaseTimer:
 def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
     """Convert an internal :class:`DiffusionResponse` into a public :class:`VisualGenOutput`.
 
-    On error, ``image``/``video``/``audio``/``metrics`` are left at their
+    On error, the media fields and ``metrics`` are left at their
     defaults and ``error`` carries ``resp.error_msg``. On success, all media
     and rate fields are taken from ``resp.output`` (a :class:`PipelineOutput`)
     and ``metrics`` carries the four timings.
@@ -221,6 +240,7 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
         video=out.video,
         audio=out.audio,
         action=out.action,
+        lidar=out.lidar,
         frame_rate=out.frame_rate,
         audio_sample_rate=out.audio_sample_rate,
         metrics=metrics,
@@ -269,6 +289,10 @@ def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List[
         assert out.action.shape[0] == batch_size, (
             f"action leading dim {out.action.shape[0]} != batch_size {batch_size}"
         )
+    for name, tensor in (out.lidar or {}).items():
+        assert tensor.shape[0] == batch_size, (
+            f"lidar[{name!r}] leading dim {tensor.shape[0]} != batch_size {batch_size}"
+        )
     metrics = VisualGenMetrics(
         generation=resp.generation,
         pre_denoise=out.pre_denoise,
@@ -284,6 +308,11 @@ def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List[
                 video=out.video[i] if out.video is not None else None,
                 audio=out.audio[i] if out.audio is not None else None,
                 action=out.action[i] if out.action is not None else None,
+                lidar=(
+                    {name: tensor[i] for name, tensor in out.lidar.items()}
+                    if out.lidar is not None
+                    else None
+                ),
                 frame_rate=out.frame_rate,
                 audio_sample_rate=out.audio_sample_rate,
                 metrics=metrics,

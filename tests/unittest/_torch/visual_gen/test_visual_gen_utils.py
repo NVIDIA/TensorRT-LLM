@@ -899,7 +899,8 @@ class TestInlineNestedMedia:
     @staticmethod
     def _cosmos3_multiview_specs(*cameras: str) -> dict[str, Any]:
         """The Cosmos3 multiview pipeline's specs for a rig of ``cameras``, without loading a
-        checkpoint: the property reads only the transformer's rig camera keys."""
+        checkpoint. The property reads the transformer's rig camera keys and ``lidar_proj_in``;
+        this stub has no ``lidar_proj_in``, so the specs are the camera-only ones."""
         from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
             Cosmos3MultiviewPipeline,
         )
@@ -1064,6 +1065,54 @@ class TestInlineNestedMedia:
         assert params.extra_params["multiview"]["views"][0]["control"] == payload
         plain = params.model_copy(update={"extra_params": None})
         assert visual_gen_utils.params_for_log(plain) is plain
+
+    def test_lidar_control_and_condition_are_decoded_next_to_the_camera_views(self):
+        from tensorrt_llm.visual_gen import ExtraParamSchema
+
+        specs = {
+            "multiview": ExtraParamSchema(type="dict_with_bytes"),
+            "lidar": ExtraParamSchema(type="dict_with_bytes"),
+        }
+        view = {"camera_key": "a", "control": self._encode(b"c"), "vision": self._encode(b"v")}
+        lidar = {
+            "control": self._encode(b"tar"),
+            "condition": self._encode(b"target"),
+            "num_conditional_sweeps": 2,
+        }
+        extras = {"multiview": self._multiview(view), "lidar": lidar}
+        visual_gen_utils._decode_inline_media(extras, specs)
+        assert extras["lidar"] == {
+            "control": b"tar",
+            "condition": b"target",
+            "num_conditional_sweeps": 2,
+        }
+        assert extras["multiview"]["views"] == [
+            {"camera_key": "a", "control": b"c", "vision": b"v"}
+        ]
+        # A param whose spec type takes no bytes is left alone, condition included.
+        other = {"condition": self._encode(b"target")}
+        extras = {"other": other}
+        visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        assert extras["other"] is other
+
+    def test_malformed_lidar_condition_is_a_client_error(self):
+        from tensorrt_llm.visual_gen import ExtraParamSchema
+
+        extras = {"lidar": {"control": self._encode(b"tar"), "condition": "not!b64!"}}
+        with pytest.raises(ValueError) as excinfo:
+            visual_gen_utils._decode_inline_media(
+                extras, {"lidar": ExtraParamSchema(type="dict_with_bytes")}
+            )
+        assert str(excinfo.value) == (
+            "extra_params['lidar'].condition must be base64-encoded media bytes as plain "
+            "base64 text, without a data: URI prefix; it is not valid base64 data."
+        )
+
+    def test_nothing_to_decode_keeps_the_same_object(self):
+        multiview = self._multiview({"camera_key": "a", "control": b"raw"})
+        extras = {"multiview": multiview}
+        visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        assert extras["multiview"] is multiview
 
     def test_malformed_base64_names_the_full_path(self):
         views = [

@@ -42,6 +42,7 @@ def test_visual_gen_output_is_dataclass():
         "video",
         "audio",
         "action",
+        "lidar",
         "frame_rate",
         "audio_sample_rate",
         "error",
@@ -71,6 +72,7 @@ def test_minimal_construction_defaults():
     assert out.video is None
     assert out.audio is None
     assert out.action is None
+    assert out.lidar is None
     assert out.frame_rate is None
     assert out.audio_sample_rate is None
     assert out.error is None
@@ -209,6 +211,58 @@ def test_from_response_success_video_with_rates():
     assert out.video is video
     assert out.audio is audio
     assert out.metrics.generation == 20.0
+
+
+def _lidar_range_view(batch=1, sweeps=2, rows=3, cols=4, offset=0.0):
+    """A LiDAR range view with the dtypes and the leading batch axis of a PipelineOutput."""
+    range_m = torch.arange(batch * sweeps * rows * cols, dtype=torch.float32) + offset
+    return {
+        "range_m": range_m.view(batch, sweeps, rows, cols),
+        "intensity": (range_m / range_m.numel()).half().view(batch, sweeps, rows, cols),
+        "frame_ids": (torch.arange(batch * sweeps, dtype=torch.int64) * 3).view(batch, sweeps),
+    }
+
+
+def test_from_response_success_carries_the_lidar_range_view():
+    """A joint camera + LiDAR output surfaces its range view in ``lidar`` next to the video."""
+    lidar = _lidar_range_view()
+    video = torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8)
+    pipeline_out = PipelineOutput(video=video, lidar=lidar, frame_rate=30.0)
+    out = to_visual_gen_output(DiffusionResponse(request_id=4, output=pipeline_out))
+    assert out.video is video
+    assert out.lidar is lidar
+    assert out.frame_rate == 30.0
+
+
+def test_batch_split_slices_every_lidar_tensor():
+    lidar = _lidar_range_view(batch=2)
+    pipeline_out = PipelineOutput(video=torch.zeros(2, 4, 8, 8, 3, dtype=torch.uint8), lidar=lidar)
+    items = split_visual_gen_output(DiffusionResponse(request_id=8, output=pipeline_out), 2)
+    for i, item in enumerate(items):
+        assert list(item.lidar) == ["range_m", "intensity", "frame_ids"]
+        for name, tensor in lidar.items():
+            assert torch.equal(item.lidar[name], tensor[i]), (i, name)
+    # The leading dim of every LiDAR tensor is checked like the media tensors': here only the
+    # last LiDAR tensor disagrees with the batch size, which the video matches.
+    mismatched = {**_lidar_range_view(batch=3), "frame_ids": lidar["frame_ids"]}
+    pipeline_out = PipelineOutput(
+        video=torch.zeros(3, 4, 8, 8, 3, dtype=torch.uint8), lidar=mismatched
+    )
+    with pytest.raises(AssertionError, match=r"lidar\['frame_ids'\] leading dim 2 != batch_size 3"):
+        split_visual_gen_output(DiffusionResponse(request_id=8, output=pipeline_out), 3)
+
+
+def test_pipeline_output_handoff_round_trips_the_lidar_dict():
+    """to_handle / to_tensor carry each LiDAR tensor through the IPC handoff bit for bit."""
+    lidar = _lidar_range_view()
+    out = PipelineOutput(video=torch.ones(1, 2, 4, 4, 3, dtype=torch.uint8), lidar=lidar)
+    out.to_handle(local=True)
+    assert all(isinstance(handle, dict) for handle in out.lidar.values())
+    out.to_tensor()
+    assert list(out.lidar) == list(lidar)
+    for name, tensor in lidar.items():
+        assert out.lidar[name].dtype == tensor.dtype and torch.equal(out.lidar[name], tensor), name
+    assert torch.equal(out.video, torch.ones(1, 2, 4, 4, 3, dtype=torch.uint8))
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +573,41 @@ def test_save_action_with_non_tensor_format_raises(tmp_path):
     )
     with pytest.raises(NotImplementedError, match="tensor payload"):
         out.save(tmp_path / "x.mp4")
+
+
+def test_save_lidar_with_non_tensor_format_raises(tmp_path):
+    """LiDAR-bearing outputs require safetensors/pt: no media container holds a range view."""
+    out = VisualGenOutput(
+        request_id=6,
+        video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8),
+        lidar=_lidar_range_view(),
+        frame_rate=30.0,
+    )
+    for path, fmt in ((tmp_path / "x.mp4", None), (tmp_path / "x.bin", "mp4")):
+        with pytest.raises(NotImplementedError, match="LiDAR range view"):
+            out.save(path, format=fmt)
+    assert not (tmp_path / "x.mp4").exists()
+
+
+@pytest.mark.parametrize("fmt", ["safetensors", "pt"])
+def test_save_lidar_tensor_payload_round_trip(tmp_path, fmt):
+    """A joint output saves the video and every LiDAR tensor (``lidar.<name>``) in one payload."""
+    lidar = _lidar_range_view()
+    video = torch.full((1, 4, 8, 8, 3), 7, dtype=torch.uint8)
+    out = VisualGenOutput(request_id=6, video=video, lidar=lidar, frame_rate=30.0)
+    path = out.save(tmp_path / f"joint.{fmt}")
+    if fmt == "safetensors":
+        from safetensors.torch import load_file
+
+        payload = load_file(str(path))
+    else:
+        payload = torch.load(path, weights_only=True)
+    assert torch.equal(payload["video"], video[0])
+    for name, tensor in lidar.items():
+        got = payload[f"lidar.{name}"]
+        assert got.dtype == tensor.dtype and torch.equal(got, tensor[0]), name
+    assert float(payload["frame_rate"]) == 30.0
+    assert not any(key == "lidar" for key in payload)
 
 
 # ---------------------------------------------------------------------------
@@ -951,14 +1040,15 @@ def test_encoding_not_top_level_reexport():
 # ---------------------------------------------------------------------------
 
 
-def test_pipeline_output_has_nine_fields():
-    """PipelineOutput has the nine expected fields."""
+def test_pipeline_output_has_ten_fields():
+    """PipelineOutput has the ten expected fields."""
     field_names = {f.name for f in fields(PipelineOutput)}
     assert field_names == {
         "image",
         "video",
         "audio",
         "action",
+        "lidar",
         "frame_rate",
         "audio_sample_rate",
         "pre_denoise",
@@ -973,6 +1063,7 @@ def test_pipeline_output_default_construction():
     assert p.image is None
     assert p.video is None
     assert p.audio is None
+    assert p.lidar is None
     assert p.frame_rate is None
     assert p.audio_sample_rate is None
     assert p.pre_denoise == 0.0
