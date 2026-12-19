@@ -8,9 +8,9 @@ sm_103 GPU:
   `minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert` with NVFP4 index-K pages (every output and cache byte);
 * `minimax_m31_tp4_sparse_decode_lc` against the shared `trtllm::minimax_m3_sparse_decode_lc` (rows and the MXFP8
   hand-off), with and without the block-table staging;
-* `minimax_m31_tp4_select_token_major` (with and without the dependents release) against a reference of MSA's
-  forced-tail selection written here: quantized-score ties, the forced last block, short-row padding and the
-  token-major output;
+* `minimax_m31_tp4_select_token_major` (with and without the dependents release) against the CPU reference of MSA's
+  forced-tail selection in `_m3_test_inputs`: quantized-score ties, a wide score range on which the 16-bit key
+  decides, the forced last block, short-row padding and the token-major output;
 * `minimax_m31_tp4_draft_ar_norm` with the other three ranks' pushes written into its workspace, against the one-shot
   Lamport sum (FP32 in rank order, a 0x80000000 word sent as 0, bf16 once) followed by flashinfer's fused add +
   RMSNorm.
@@ -21,6 +21,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+__extra_import_path__ = [".."]
+from _m3_test_inputs import select_token_major_case, select_token_major_ref  # noqa: E402
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.minimax_m3"
 
@@ -214,57 +217,14 @@ def test_sparse_decode_lc_matches_the_shared_kernel(ops, linear_softmax, btsmem)
         assert _same(a, b)
 
 
-def _f32(x: float) -> float:
-    return torch.tensor(x, dtype=torch.float32).item()
-
-
-def _select_ref(
-    scores: torch.Tensor, row_n: torch.Tensor, rows_per_head: int, heads: int
-) -> torch.Tensor:
-    """MSA's forced-tail top-16 block select, token-major [rows_per_head, heads, 16]. Row r is (head r // R, row
-    r % R). A row of n <= 16 columns selects 0..n-1 and pads with -1. A longer row always selects column n - 1 and
-    ranks the other n - 1: each score is quantized to 16 bits over the row's [min, max], and a quantized tie goes to
-    the lower column. The 16 ids are written ascending."""
-    out = torch.full((rows_per_head, heads, 16), -1, dtype=torch.int32)
-    scores = scores.cpu()
-    for r, n in enumerate(row_n.tolist()):
-        dst = out[r % rows_per_head, r // rows_per_head]
-        if n <= 16:
-            dst[:n] = torch.arange(n, dtype=torch.int32)
-            continue
-        nvm = n - 1
-        v = scores[r, :nvm]
-        lo, hi = v.min().item(), v.max().item()
-        scale = _f32(65534.0 / _f32(hi - lo)) if hi > lo else 0.0
-        bias = _f32(-lo * scale + 1.5)
-        q = (v.double() * scale + bias).float().clamp(max=65535.0).to(torch.int64)
-        ids = torch.arange(nvm, dtype=torch.int64)
-        keys = q * 65536 + (65535 - ids)
-        picked = 65535 - (torch.topk(keys, 15).values & 0xFFFF)
-        dst[:] = torch.sort(torch.cat([picked, torch.tensor([nvm])])).values.to(torch.int32)
-    return out
-
-
 @pytest.mark.parametrize("cols", [257, 2000])
+@pytest.mark.parametrize("outlier", ["none", "ranked", "last"])
 @pytest.mark.parametrize("release", [False, True])
-def test_select_token_major_matches_the_reference(ops, cols, release):
-    rows_per_head, heads = 4, 4
-    rows = rows_per_head * heads
-    g = torch.Generator(device="cuda").manual_seed(cols)
-    scores = torch.randn(rows, cols, generator=g, device="cuda")
-    # Exact ties, and scores a fraction of one quantization step apart, which tie once quantized.
-    scores[:, ::7] = scores[:, :1]
-    scores[:, 3::11] = scores[:, 1:2] + 1e-7
-    scores[:, 5::11] = scores[:, 1:2]
-    row_n = torch.randint(17, cols + 1, (rows,), generator=g, device="cuda", dtype=torch.int32)
-    # Short rows (padded with -1) and a full-width row.
-    row_n[0], row_n[5], row_n[10], row_n[15] = 5, 16, 1, cols
-    # The forced last column has the row's lowest score; it is selected anyway.
-    for r, n in enumerate(row_n.tolist()):
-        scores[r, n - 1] = -1e4
-    got = torch.full((rows, 1, 16), -1, dtype=torch.int32, device="cuda")
+def test_select_token_major_matches_the_reference(ops, cols, outlier, release):
+    scores, row_n, rows_per_head, heads = select_token_major_case(cols, outlier)
+    got = torch.full((rows_per_head * heads, 1, 16), -1, dtype=torch.int32, device="cuda")
     ops.select(scores, row_n, got, rows_per_head, heads, release)
-    want = _select_ref(scores, row_n, rows_per_head, heads)
+    want = select_token_major_ref(scores, row_n, rows_per_head, heads)
     assert torch.equal(got.view(rows_per_head, heads, 16).cpu(), want)
 
 
