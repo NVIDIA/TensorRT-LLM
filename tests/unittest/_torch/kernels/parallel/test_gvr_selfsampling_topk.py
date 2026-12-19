@@ -5457,3 +5457,270 @@ def test_selfsampling_long_isl_clus_push_fused_exactness_and_graph(
     graph.replay()
     torch.cuda.synchronize()
     _verify(indices, fin_graph)
+
+
+_ADVERSARIAL_PATTERNS = [
+    "attention_sink",
+    "prefix_sink_512",
+    "neg_outlier",
+    "dual_extreme",
+    "relu_sparse_995",
+    "tie_30pct",
+    "odd_period_127",
+    "gvr_guard_plateau",
+    "heavy_tail_pareto",
+    "local_burst_25k",
+]
+
+
+def _fill_adversarial_logits(
+    rows: int,
+    n_valid: int,
+    npad: int,
+    dtype: torch.dtype,
+    pattern: str,
+    seed: int,
+    row_lens: list[int] | None = None,
+) -> torch.Tensor:
+    gen = torch.Generator(device=_DEV).manual_seed(seed)
+    big = 1e4 if dtype is torch.float16 else 1e6
+    poison = 6e4 if dtype is torch.float16 else 3e38
+    x = torch.rand((rows, n_valid), generator=gen, dtype=torch.float32, device=_DEV) * 0.5
+    if pattern == "attention_sink":
+        x[:, :32] = 500.0 + torch.rand((rows, 32), generator=gen, device=_DEV) * 10.0
+    elif pattern == "prefix_sink_512":
+        x[:, :512] = 500.0 + torch.rand((rows, 512), generator=gen, device=_DEV) * 10.0
+    elif pattern == "neg_outlier":
+        x[:, ::16] = -big
+    elif pattern == "dual_extreme":
+        x[:, :32] = big
+        x[:, 32::16] = -big
+    elif pattern == "relu_sparse_995":
+        x.zero_()
+        pos_cnt = max(1, n_valid // 200)
+        idx = torch.randperm(n_valid, generator=gen, device=_DEV)[:pos_cnt]
+        x[:, idx] = 0.5 + torch.rand((rows, pos_cnt), generator=gen, device=_DEV) * 2.0
+    elif pattern == "tie_30pct":
+        tie_cnt = (n_valid * 3) // 10
+        x = -1.0 - torch.rand((rows, n_valid), generator=gen, device=_DEV)
+        x[:, :tie_cnt] = 0.0
+        above = min(512, max(1, n_valid // 256))
+        x[:, tie_cnt : tie_cnt + above] = 1.0 + torch.rand(
+            (rows, above), generator=gen, device=_DEV
+        )
+    elif pattern == "odd_period_127":
+        x.zero_()
+        x[:, ::8] = 1.0
+        x[:, ::127] = 3.0
+    elif pattern == "gvr_guard_plateau":
+        x.zero_()
+        x[:, ::8] = 1.0
+        x[:, ::128] = 3.0
+    elif pattern == "heavy_tail_pareto":
+        u = torch.rand((rows, n_valid), generator=gen, device=_DEV).clamp(min=1e-4)
+        x = u.pow(-0.6).clamp(max=big)
+    elif pattern == "local_burst_25k":
+        burst = min(25000, n_valid // 3)
+        start = n_valid // 2
+        x[:, start : start + burst] = 20.0 + torch.rand((rows, burst), generator=gen, device=_DEV)
+    elif pattern == "all_equal":
+        x.fill_(1.25)
+    else:
+        raise ValueError(f"unknown adversarial pattern: {pattern}")
+
+    out = torch.full((rows, npad), poison, dtype=dtype, device=_DEV)
+    out[:, :n_valid] = x.to(dtype)
+    if row_lens is not None:
+        for r, nr in enumerate(row_lens):
+            if nr < npad:
+                out[r, nr:] = poison
+    return out
+
+
+def _check_adversarial_exact(
+    logits: torch.Tensor,
+    indices: torch.Tensor,
+    row_lens: list[int],
+    deterministic: bool,
+) -> None:
+    rows, top_k = indices.shape
+    for r in range(rows):
+        n = row_lens[r]
+        idx = indices[r].to(torch.int64)
+        assert int(idx.min()) >= 0 and int(idx.max()) < n, f"row {r}: index outside [0, {n})"
+        assert int(torch.unique(idx).numel()) == top_k, f"row {r}: duplicate indices"
+        row_f32 = logits[r, :n].float()
+        if deterministic:
+            ref = torch.sort(-_order_keys(row_f32), stable=True).indices[:top_k]
+            assert torch.equal(torch.sort(idx).values, torch.sort(ref).values), (
+                f"row {r}: deterministic tie-break mismatch"
+            )
+        else:
+            ref_vals = torch.topk(row_f32, top_k, largest=True).values
+            got_vals = torch.sort(row_f32[idx] + 0.0, descending=True).values
+            want_vals = torch.sort(ref_vals + 0.0, descending=True).values
+            assert torch.equal(got_vals, want_vals), f"row {r}: value multiset mismatch"
+
+
+@pytest.mark.parametrize("pattern", _ADVERSARIAL_PATTERNS)
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k,dtype,deterministic",
+    [
+        pytest.param(8, 180231, 2048, torch.float32, True, id="main_split_f32_det"),
+        pytest.param(8, 180231, 2048, torch.bfloat16, False, id="main_split_bf16"),
+        pytest.param(8, 180231, 2048, torch.float16, False, id="main_split_fp16"),
+        pytest.param(64, 180231, 2048, torch.float32, True, id="main_unsplit_f32_det"),
+        pytest.param(16, 131079, 1024, torch.float32, True, id="clus_f32_det"),
+        pytest.param(16, 131079, 1024, torch.bfloat16, False, id="clus_bf16"),
+        pytest.param(16, 131079, 1024, torch.float16, False, id="clus_fp16"),
+        pytest.param(400, 40003, 2048, torch.float32, False, id="tall_ws_f32"),
+        pytest.param(400, 40003, 2048, torch.bfloat16, False, id="tall_ws_bf16"),
+    ],
+)
+def test_selfsampling_topk_varlen_adversarial_distributions(
+    rows: int,
+    n_valid: int,
+    top_k: int,
+    dtype: torch.dtype,
+    deterministic: bool,
+    pattern: str,
+) -> None:
+    """Adaptive key-space sample refinement, stratified jitter sampling, and capacity-driven
+    tie handling must keep every streaming/clustered/tall-WS family bit-exact across extreme
+    outliers, periodic aliasing, medium/heavy tie plateaus, and local high-score bursts."""
+    npad = (n_valid + 63) // 64 * 64
+    row_lens = [n_valid - (r % 8) for r in range(rows)]
+    logits = _fill_adversarial_logits(
+        rows,
+        n_valid,
+        npad,
+        dtype,
+        pattern,
+        seed=rows * 17 + top_k + len(pattern),
+        row_lens=row_lens,
+    )
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2 if deterministic else 1):
+        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+        launches.append(out)
+    torch.cuda.synchronize()
+    if deterministic:
+        assert torch.equal(launches[0], launches[1]), "deterministic replay mismatch"
+    check_rows = list(range(rows)) if rows <= 32 else [0, 1, 7, rows // 2, rows - 2, rows - 1]
+    _check_adversarial_exact(
+        logits[check_rows],
+        launches[0][check_rows],
+        [row_lens[r] for r in check_rows],
+        deterministic,
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "attention_sink",
+        "prefix_sink_512",
+        "dual_extreme",
+        "tie_30pct",
+        "odd_period_127",
+        "gvr_guard_plateau",
+        "local_burst_25k",
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype,deterministic",
+    [
+        pytest.param(torch.float32, True, id="f32_det"),
+        pytest.param(torch.bfloat16, False, id="bf16"),
+        pytest.param(torch.float16, False, id="fp16"),
+    ],
+)
+def test_selfsampling_topk_prefill_adversarial_distributions(
+    dtype: torch.dtype, deterministic: bool, pattern: str
+) -> None:
+    """Prefill streaming windows remain exact under adversarial outliers, ties, and periodic patterns."""
+    rows, n_cols, top_k = 16, 65536, 1024
+    logits = _fill_adversarial_logits(
+        rows, n_cols, n_cols, dtype, pattern, seed=4099 + len(pattern)
+    )
+    ks = torch.tensor([(r * 137) % 4096 for r in range(rows)], dtype=torch.int32, device=_DEV)
+    ke = torch.tensor(
+        [n_cols - ((r * 73) % 1024) for r in range(rows)], dtype=torch.int32, device=_DEV
+    )
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_prefill(logits, ks, ke, out, deterministic=deterministic)
+    torch.cuda.synchronize()
+    if deterministic:
+        out2 = torch.full((rows, top_k), -9, dtype=torch.int32, device=_DEV)
+        ss_host.run_prefill(logits, ks, ke, out2, deterministic=True)
+        torch.cuda.synchronize()
+        assert torch.equal(out, out2), "prefill deterministic replay mismatch"
+    for r in (0, 3, rows - 1):
+        s, e = int(ks[r]), int(ke[r])
+        win = logits[r, s:e].float()
+        idx = out[r].to(torch.int64)
+        assert int(idx.min()) >= 0 and int(idx.max()) < (e - s)
+        assert int(torch.unique(idx).numel()) == top_k
+        if deterministic:
+            ref = torch.sort(-_order_keys(win), stable=True).indices[:top_k]
+            assert torch.equal(torch.sort(idx).values, torch.sort(ref).values)
+        else:
+            ref_vals = torch.topk(win, top_k, largest=True).values
+            got_vals = torch.sort(win[idx] + 0.0, descending=True).values
+            assert torch.equal(got_vals, torch.sort(ref_vals + 0.0, descending=True).values)
+
+
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k,dtype,deterministic",
+    [
+        pytest.param(8, 180224, 2048, torch.float32, True, id="main_split_f32_det"),
+        pytest.param(8, 180224, 2048, torch.bfloat16, False, id="main_split_bf16"),
+        pytest.param(16, 131072, 1024, torch.float32, True, id="clus_f32_det"),
+    ],
+)
+def test_selfsampling_topk_adversarial_cuda_graph_replay(
+    rows: int, n_valid: int, top_k: int, dtype: torch.dtype, deterministic: bool
+) -> None:
+    """A single captured CUDA graph must remain exact and deadlock-free across in-place input
+    mutations spanning fast-path, refined-outlier, parallel-tie, and full-fallback regimes."""
+    npad = (n_valid + 63) // 64 * 64
+    row_lens = [n_valid - (r % 4) for r in range(rows)]
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    logits = _fill_adversarial_logits(
+        rows, n_valid, npad, dtype, "attention_sink", seed=77, row_lens=row_lens
+    )
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    # Warmup before capture
+    ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+
+    for step, pat in enumerate(
+        [
+            "attention_sink",
+            "prefix_sink_512",
+            "tie_30pct",
+            "relu_sparse_995",
+            "local_burst_25k",
+            "all_equal",
+        ]
+    ):
+        fresh = _fill_adversarial_logits(
+            rows, n_valid, npad, dtype, pat, seed=900 + step, row_lens=row_lens
+        )
+        logits.copy_(fresh)
+        out.fill_(-9)
+        graph.replay()
+        torch.cuda.synchronize()
+        _check_adversarial_exact(logits, out, row_lens, deterministic)
+        if deterministic:
+            first = out.clone()
+            out.fill_(-11)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, first), f"CUDA graph deterministic replay mismatch on {pat}"
