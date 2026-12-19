@@ -133,8 +133,11 @@ polling; a send queue at its posting limit still polls before its post, as `niql
 
 `niql_remote_topology` reads every GPU and RDMA port from sysfs and procfs, without root, and
 ranks the ports for a caller (a GPU and a NUMA node). A port is a fabric card on positive evidence: InfiniBand, a RoCE
-network device in a VRF, a port the job lists (`NCCL_IB_HCA`, else `UCX_NET_DEVICES` when it names RDMA devices), or the
-GPU's nearest port behind a shared PCIe switch. A port is never used when one of its network devices carries a default
+network device in a VRF, a port the job lists (`NCCL_IB_HCA` where NCCL reads it: the environment, else
+`$NCCL_CONF_FILE` or `~/.nccl.conf`, then `/etc/nccl.conf`; else `UCX_NET_DEVICES`, then `NIXL_UCX_NET_DEVICES`, when
+it names RDMA devices), or the GPU's nearest port behind a shared PCIe switch. An inclusion list that names no RDMA
+device on the host (an image carrying another site's names) is ignored, with a warning, as if none (rc8.34.5; NCCL
+itself would stay on sockets with it). A port is never used when one of its network devices carries a default
 route, reaches the server of a mounted network file system, or is LNet's. Every next hop of a multipath route counts:
 NIQL reads the kernel's route dump, since `/proc/net/route` names a route's first next hop only, and where that dump
 cannot be read whole, a network device the rules did not mark is unchecked. A job's list only narrows the choice; a
@@ -150,9 +153,17 @@ an endpoint's description, a card its affinity tie-break could have taken, or a 
 is a pairing such a card would take. Other callers keep their cards; under the storage rule, such a card, or a readable
 one whose network devices could not all be listed, where storage use may be its, leaves the storage check incomplete,
 and every card it didn't mark unchecked. On a fleet whose RoCE ports show none of this evidence (no VRF, no job list,
-no switch-paired GPU), the line reads "chose none (not-fabric: no fabric evidence found)" and wakes go over TCP. To use
-those ports, list them in `NCCL_IB_HCA` or `UCX_NET_DEVICES`, which NCCL and UCX jobs usually set already; the never
-rules still apply to them.
+no switch-paired GPU), rc8.34.5's tier 3 takes them by elimination, where the host was read whole (every list the
+rules read, every card with its netdevs, every GPU and PCI function; no card past the cut): each ACTIVE RoCE v2 port
+whose GID is an IPv4 address its netdev holds in the caller's network namespace (a pod that sees a host's ports holds
+none of their addresses), with no never rule and no storage use (the storage rule's checks, below), qualifies when every
+such port has the same link rate, MTU and prefix length (rails are built alike; a port that differs, or whose facts
+cannot be read, may be a stray network's, and then none qualifies). The caller's choice is a qualifying port on its
+NUMA node, "tier 3 (by elimination ...)" in the line; a refusal reads "chose none (not-fabric: no fabric evidence
+found; by elimination: refused, ...)". A card by elimination is a team's alone (`niql_remote_team`), which proves each
+peer's route; a pair's descriptor and `NIQL_REMOTE_F_FABRIC` take none. The residual risk is a storage network NIQL
+sees no use of whose peers are routed alike; to choose the ports yourself, list them in `NCCL_IB_HCA` or
+`UCX_NET_DEVICES`, which NCCL and UCX jobs usually set already; the never rules still apply to them.
 `niql_remote_topology_describe` prints a caller's line with each card's evidence and exclusions. A receiving domain
 opened with `NIQL_REMOTE_F_FABRIC` and `gpu_pci`, and no device, takes this choice and reports its tier in
 `niql_remote_info`. Without the flag the pick is unchanged.
@@ -160,7 +171,8 @@ opened with `NIQL_REMOTE_F_FABRIC` and `gpu_pci`, and no device, takes this choi
 `niql_remote_path_rules` and `niql_remote_egress_addr` apply the same never rules to a caller's
 own sockets, such as a TCP fallback or a control channel. `niql_remote_path_rules` names the network device an IPv4
 address's path takes (the device that holds it, else the main routing table's longest match, a multipath route's first
-next hop) and the rules it meets.
+next hop) and the rules it meets. An address held in two VRFs (rc8.34.5), or in one beside a holder whose VRF cannot be
+read, has its path unchecked, as the TCP bind refuses it: NIQL can't tell which holder's path a socket takes.
 That branch reads the main table only, so a caller judges a connection by the source address the kernel picks for it:
 `niql_remote_egress_addr` (a connected UDP socket's local address, which follows policy routing), or the address it
 binds inside a VRF. For a TCP connection, `niql_remote_egress_tcp` asks the kernel for the route with the protocol,
@@ -263,6 +275,11 @@ contract.
   affinity and pins the waiting thread there only while it sleeps. A thread whose mask no longer holds that CPU
   (narrowed after the domain opened) sleeps in place instead, and the interrupt wakes it by IPI (`parks_skipped`).
 - Fallbacks are reported by reason (`niql_remote_reason_name`), and a dead peer returns `-ECONNRESET`.
+- Traffic class (rc8.34.5): a queue pair's RoCE traffic class is `NCCL_IB_TC` (the environment, else NCCL's
+  configuration files), else the port's configured default (the RDMA CM's `default_roce_tos`, else the device's `tc`
+  setting; both read without privilege), else 0, so NIQL's RDMA lands in the class NCCL's does (Spectrum-X production
+  sets a lossless, congestion-controlled one). Its service level is `NCCL_IB_SL` (0 to 15), else 0. The domain logs both
+  and where the class came from.
 - `niql_remote` moves bytes; it does not authenticate messages. Callers keep their own message MAC.
 - One thread owns a domain and its endpoints at a time.
 
@@ -344,8 +361,10 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
   (`ip_nonlocal_bind=1` lets that succeed), and a failed VRF bind fails the socket rather than leaving it on the main
   table. A VRF is a network device whose `IFLA_INFO_KIND` is `vrf` (a bond, bridge, team or Open vSwitch master is
   none): a port is in one when its master is one, and the VRF device itself, holding the address, is its own VRF. A
-  labelled address (`eth0:1`) is its device's (`eth0`). With holders in two VRFs, the first holder by name gives the
-  VRF. Where a holder's VRF cannot be read (its master link or sysfs directory, the kernel's answer for a kind, or the
+  labelled address (`eth0:1`) is its device's (`eth0`). A domain that names its card (`device` and `port`: the card
+  its caller screened) binds in the VRF where that card holds the address. Without such a card, holders in two VRFs
+  fail the bind (`-ENOTUNIQ`, with a warning) rather than take either; rc8.34 to rc8.34.4 took the first holder by
+  name's. Where a holder's VRF cannot be read (its master link or sysfs directory, the kernel's answer for a kind, or the
   address list), the socket binds plainly only where `ip_nonlocal_bind` reads 0 and that bind succeeds, and inside
   the first holder's VRF or master NIQL could read where it fails with `EADDRNOTAVAIL`; otherwise it fails closed,
   with a warning. So with `ip_nonlocal_bind` 1 or unreadable, a holder lookup that fails fails every bind of the

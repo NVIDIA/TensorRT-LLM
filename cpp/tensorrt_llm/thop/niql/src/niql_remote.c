@@ -586,11 +586,16 @@ topo_describe(const niql_remote_topo *t, char *buf, size_t cap) {
                  c->port,
                  c->tier,
                  c->tier == 1 ? (c->flags & NIQL_REMOTE_CF_LISTED ? "listed" : "its GPU's card") :
-                                "a fabric card on its node",
+                     c->tier == 3 ? "by elimination" : /* rc8.34.5 (fabric ports, piece 3) */
+                                    "a fabric card on its node",
                  niql_remote_dist_name(c->dist),
                  a);
     } else if (t->why == NIQL_REMOTE_X_NOT_FABRIC) { /* In an operator's words */
-        TOPO_OUT("chose none (%s: no fabric evidence found)", niql_remote_why_name(t->why));
+        /* rc8.34.5 (fabric ports, piece 3): and why tier 3 took no port, when it refused */
+        TOPO_OUT("chose none (%s: no fabric evidence found%s%s)",
+                 niql_remote_why_name(t->why),
+                 t->why_text[0] ? "; " : "",
+                 t->why_text);
     } else if ((srule || t->why == NIQL_REMOTE_X_SCAN) && t->why_text[0]) {
         TOPO_OUT("chose none (%s)", t->why_text);
     } else {
@@ -600,21 +605,20 @@ topo_describe(const niql_remote_topo *t, char *buf, size_t cap) {
         /* The storage rule, and what it could read. */
         TOPO_OUT("; rule storage, rdma res %s", t->res > 0 ? "read" : niqlr_errno_name(t->res));
         if (t->rdma_fs) {
-            char fs[64] = "";
-            size_t f = 0;
+            /* rc8.34.5 (CodeRabbit 6405530601 O5): each name through TOPO_OUT, F5's helper; the
+             * buffer of 64 rc8.34.4 built them in held two names with their labels, and a later
+             * name formed a pointer past it (written to with size 0: the text stopped) */
             static const char *const names[] = {"gpfs", "beegfs", "wekafs", "daos", "ceph"};
-            for (int k = 0; k < 5; ++k) {
+            TOPO_OUT("; rdma-capable fs mounted:");
+            for (int k = 0, first = 1; k < 5; ++k) {
                 if (t->rdma_fs & (1u << k)) {
-                    int w = snprintf(fs + f,
-                                     f < sizeof fs ? sizeof fs - f : 0,
-                                     "%s%s%s",
-                                     f ? ", " : "",
-                                     names[k],
-                                     t->unattributed & (1u << k) ? " (client unattributed)" : "");
-                    f += w > 0 ? (size_t)w : 0;
+                    TOPO_OUT("%s %s%s",
+                             first ? "" : ",",
+                             names[k],
+                             t->unattributed & (1u << k) ? " (client unattributed)" : "");
+                    first = 0;
                 }
             }
-            TOPO_OUT("; rdma-capable fs mounted: %s", fs);
         }
         if (t->inconclusive[0]) {
             TOPO_OUT("; every card unchecked: %s", t->inconclusive);
@@ -1589,6 +1593,10 @@ tcp_bind_once(int fd, const struct sockaddr *sa, socklen_t sl, int attempt) {
  * VRF), it binds inside the first holder's VRF or master that NIQL read, as rc8.33 entered a
  * holder's master, and fails closed when there is none or that bind fails too (rc8.34's re-review,
  * entry 48: before, a master whose kind the kernel could not give failed the socket closed there).
+ * rc8.34.5 (CodeRabbit 6405530601 O6): a domain that names its card (device and
+ * port) binds in the VRF where that card holds the address (niqlr_sys_card_vrf), as the pair's
+ * screen read the card, whatever another holder's VRF; holders in two VRFs with no card to say
+ * which refuse (-ENOTUNIQ, with a warning), where rc8.34 took the first holder by name's.
  * With pin (the TCP pin's netdev), the socket is bound to that
  * netdev first, then to the address; a refusal is returned as is, for the caller's fallback (a
  * pinned card has no VRF). *bound gets the device the socket ended up bound to: the pin, the VRF,
@@ -1619,11 +1627,45 @@ tcp_bind_local(const niql_remote_domain *d,
 #if defined(__linux__) && defined(SO_BINDTODEVICE)
     char ifname[IFNAMSIZ] = "", vrf[IFNAMSIZ] = "";
     const char *root = d->o.sys_root;
-    int m = niqlr_sys_addr_master(root, family, addr, ifname, sizeof ifname, vrf, sizeof vrf);
+    const char *ip = d->o.local_ip ? d->o.local_ip : "?";
+    /* rc8.34.5 (CodeRabbit 6405530601 O6): a domain that names its card (device
+     * and port, the card its caller screened) binds in that card's VRF, where the card holds the
+     * address, as the pair's screen read the card. Where it holds no such address, or the domain
+     * names none, the holders decide as before, but holders in two VRFs refuse (-ENOTUNIQ), never
+     * the first by name's. */
+    const int card = family == 4 && d->o.device && d->o.device[0] ?
+        niqlr_sys_card_vrf(
+            root, d->o.device, d->o.port, addr, ifname, sizeof ifname, vrf, sizeof vrf) :
+        -ENOENT;
+    if (card == 0) {
+        return tcp_bind_once(fd, sa, sl, 0); /* the card's holder is in no VRF: the main table */
+    }
+    if (card == -ENOTUNIQ) {
+        niql__log(NIQL_LOG_WARN,
+                  "niql_remote: tcp: %s: card %s port %d holds it in two VRFs, or in one and the "
+                  "main table; the socket is not bound",
+                  ip,
+                  d->o.device,
+                  d->o.port);
+        return card;
+    }
+    int m = 0;
+    if (card != 1) {
+        ifname[0] = vrf[0] = 0;
+        m = niqlr_sys_addr_master(root, family, addr, ifname, sizeof ifname, vrf, sizeof vrf);
+    }
     if (m == -ENOENT) {
         return tcp_bind_once(fd, sa, sl, 0);
     }
-    const char *ip = d->o.local_ip ? d->o.local_ip : "?";
+    if (m == -ENOTUNIQ) {
+        niql__log(NIQL_LOG_WARN,
+                  "niql_remote: tcp: %s is held in two VRFs, and %s; the socket is not bound",
+                  ip,
+                  d->o.device && d->o.device[0] ?
+                      "the domain's card (device and port) does not hold it" :
+                      "the domain names no card (device and port) to say which");
+        return m;
+    }
     if (m < 0) {
         /* rc8.34.3 (main's check of rc8.34.2): a cut holder list (E2BIG) was read, but only in
          * part; any other cause could not be read at all */

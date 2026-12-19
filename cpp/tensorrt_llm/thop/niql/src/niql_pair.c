@@ -413,9 +413,11 @@ describe_cpus(const char *root, niql_endpoint_desc *d) {
 
 /* The CPUs every completion vector of dev interrupts, into bm. The number of vectors read, or
  * -errno (-ENOSPC: a vector's affinity list fills the read, so it may be cut; bm is then partial
- * and the caller ignores it). */
+ * and the caller ignores it). rc8.34.5 (CodeRabbit 6405530601 I2): *partial is set when a vector
+ * was skipped (no IRQ found for it, no affinity file read, or a list that did not parse): bm then
+ * misses its CPUs, so a hit still proves affinity but no hit proves nothing. */
 static int
-card_vectors(const char *root, const char *dev, uint64_t *bm) {
+card_vectors(const char *root, const char *dev, uint64_t *bm, int *partial) {
     int *irq = niql__calloc(NIQLR_MAX_VECTORS, sizeof *irq),
         *cpu = niql__calloc(NIQLR_MAX_VECTORS, sizeof *cpu);
     if (!irq || !cpu) {
@@ -424,8 +426,10 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
         return -ENOMEM;
     }
     int n = niqlr_sys_vectors(root, dev, irq, cpu, NIQLR_MAX_VECTORS), found = 0;
+    *partial = 0;
     for (int k = 0; k < n; ++k) {
         if (irq[k] < 0) {
+            *partial = 1;
             continue;
         }
         char path[96], aff[1024];
@@ -435,6 +439,7 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
             snprintf(path, sizeof path, "/proc/irq/%d/smp_affinity_list", irq[k]);
             got = niqlr_sys_read(root, path, aff, sizeof aff);
             if (got <= 0) {
+                *partial = 1;
                 continue;
             }
         }
@@ -448,6 +453,8 @@ card_vectors(const char *root, const char *dev, uint64_t *bm) {
         }
         if (cpulist_parse(aff, bm) >= 0) {
             ++found;
+        } else {
+            *partial = 1;
         }
     }
     free(irq);
@@ -601,13 +608,17 @@ screen(const char *root, uint32_t rule, const char *ipv4) {
     return screen_at(root, rule, ipv4, NULL, 0);
 }
 
-/* d's card (card_address's *addr_err and *unsure too; NULL: not asked). */
+/* d's card (card_address's *addr_err and *unsure too; NULL: not asked). elim (rc8.34.5, fabric
+ * ports, piece 3): a card the topology took by elimination (tier 3) is taken, for a team, which
+ * proves each peer's route (niql_team); else it is no card (not-fabric), as before tier 3: a
+ * pair's descriptor carries no such proof. */
 static void
 describe_card(const niql_remote_topo_opts *opts,
               const char *root,
               niql_endpoint_desc *d,
               int *addr_err,
-              int *unsure) {
+              int *unsure,
+              int elim) {
     niql_pair_card *card = &d->card;
     card->nvectors = -ENOENT;
     card->affine = -1;
@@ -649,6 +660,11 @@ describe_card(const niql_remote_topo_opts *opts,
         free(t);
         return;
     }
+    if (t->cards[t->choice].tier == 3 && !elim) {
+        card->why = NIQL_REMOTE_X_NOT_FABRIC;
+        free(t);
+        return;
+    }
     /* The tie-break: keep the topology's choice when its completion vectors reach the allowed CPUs
      * (or nobody knows); else the first card of its tier, in the topology's order, whose vectors
      * do. An operator's list (opts.devices) keeps its own order. rc8.34's re-review (entry 59): a
@@ -660,21 +676,30 @@ describe_card(const niql_remote_topo_opts *opts,
      * take, when its vectors reach them. */
     int pick = t->choice, tier = t->cards[t->choice].tier;
     uint64_t vec[NIQL_PAIR_CPU_WORDS] = {0};
-    int nvec = card_vectors(root, t->cards[t->choice].device, vec);
+    int part = 0;
+    int nvec = card_vectors(root, t->cards[t->choice].device, vec, &part);
     if (nvec == -ENOMEM) { /* rc8.34's re-review (entry 70): resources, as everywhere in describe */
         card->why = NIQL_REMOTE_X_RESOURCES;
         free(t);
         return;
     }
     int known = bm_any(d->allowed_cpus);
-    int affine = nvec > 0 && known ? bm_first_and(vec, d->allowed_cpus) >= 0 : -1;
+    /* rc8.34.5 (CodeRabbit 6405530601 I2): a hit proves affinity; with a vector skipped, no hit
+     * proves nothing (unknown, -1), so the tie-break below, which needs a card known to miss
+     * them, does not run */
+    int affine = nvec > 0 && known ? (bm_first_and(vec, d->allowed_cpus) >= 0 ? 1 :
+                                          part                                ? -1 :
+                                                                                0) :
+                                     -1;
     if (affine == 0 && !(opts && opts->devices && *opts->devices)) {
         for (int k = 0; k < t->ncards; ++k) {
             const niql_remote_card *c = &t->cards[k];
             if (k != t->choice && c->why == NIQL_REMOTE_X_SCAN && st[k] == tier) {
                 uint64_t v[NIQL_PAIR_CPU_WORDS] = {0};
-                const int n = card_vectors(root, c->device, v);
-                if (n <= 0 || bm_first_and(v, d->allowed_cpus) >= 0) {
+                int vp = 0;
+                const int n = card_vectors(root, c->device, v, &vp);
+                /* rc8.34.5 (I2's mechanism): a vector skipped is vectors that cannot be read */
+                if (n <= 0 || vp || bm_first_and(v, d->allowed_cpus) >= 0) {
                     /* rc8.34's re-review (entry 69): out of memory is resources, as at the picks */
                     card->why = n == -ENOMEM ? NIQL_REMOTE_X_RESOURCES : NIQL_REMOTE_X_SCAN;
                     free(t);
@@ -686,7 +711,9 @@ describe_card(const niql_remote_topo_opts *opts,
                 continue;
             }
             uint64_t v[NIQL_PAIR_CPU_WORDS] = {0};
-            int n = card_vectors(root, c->device, v);
+            int vp =
+                0; /* a hit proves affinity, partial or not; no hit, as unreadable: not taken */
+            int n = card_vectors(root, c->device, v, &vp);
             if (n == -ENOMEM) { /* rc8.34's re-review (entry 70) */
                 card->why = NIQL_REMOTE_X_RESOURCES;
                 free(t);
@@ -861,7 +888,7 @@ niql_endpoint_describe(const niql_remote_topo_opts *opts,
         memcpy(out->rack_id, rack_id, sizeof out->rack_id);
     }
     int unsure = 0;
-    describe_card(opts, root, out, NULL, &unsure);
+    describe_card(opts, root, out, NULL, &unsure, 0);
     describe_pin(opts, root, out, unsure);
     niql__copy_out(out_, out, sizeof *out);
     free(out);
@@ -894,7 +921,7 @@ niqlr_pair_card(const char *sys_root, int32_t cpu, niql_pair_card *out, int *add
         }
     }
     niql_remote_topo_opts o = {.size = sizeof o, .cpu = -1, .numa = -1, .sys_root = sys_root};
-    describe_card(&o, root, d, addr_err, NULL);
+    describe_card(&o, root, d, addr_err, NULL, 1);
     *out = d->card;
     free(d);
     return 0;

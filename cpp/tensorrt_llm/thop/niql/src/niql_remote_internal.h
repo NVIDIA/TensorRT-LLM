@@ -251,9 +251,11 @@ niqlr_sys_park_pick(const char *root,
 NIQL_HIDDEN int
 niqlr_sys_pinned_cpu(void);
 /* The VRF (on hosts that keep a rail's address in a per-plane VRF) of the netdevs that hold addr
- * (family 4 or 6), when every one of them is in a VRF: 0 with the first holder by name and its VRF
- * (two holders in different VRFs: the first by name's); -ENOENT when none holds addr, or one in no
- * VRF does (the main local table has the address); else -errno, unknown: the holders could not be
+ * (family 4 or 6), when every one of them is in a VRF: 0 with the first holder by name and its VRF;
+ * -ENOTUNIQ (rc8.34.5, CodeRabbit 6405530601 O6) when two of them are in different VRFs, each read:
+ * which one a caller screened is not the address's to say (rc8.34 took the first by name's), both
+ * names ""; -ENOENT when none holds addr, or one in no VRF does (the main local table has the
+ * address); else -errno, unknown: the holders could not be
  * listed (getifaddrs), a holder's VRF could not be read (its master link, its sysfs directory,
  * or the kernel's answer for a kind), or -E2BIG when more than 64 netdevs hold addr and every one
  * kept is in a VRF (rc8.34.2: one past them may be in none); -ENOTSUP off Linux. The holders are
@@ -275,6 +277,20 @@ niqlr_sys_addr_master(const char *root,
                       size_t ifcap,
                       char *master,
                       size_t mcap);
+/* rc8.34.5 (CodeRabbit 6405530601 O6): the VRF where RDMA device dev's port (1 or more) holds IPv4
+ * addr, read from that card as the pair's card address reads it (its function's netdevs of that
+ * port, or the bond one is in): 1 with the holder in ifname and its VRF in master; 0 the holder is
+ * in no VRF; -ENOENT the card holds no such address (or port < 1); -ENOTUNIQ the card's holders
+ * are in two VRFs (or one in none); else -errno unknown (both names ""); -ENOTSUP off Linux. */
+NIQL_HIDDEN int
+niqlr_sys_card_vrf(const char *root,
+                   const char *dev,
+                   int port,
+                   const uint8_t addr[16],
+                   char *ifname,
+                   size_t ifcap,
+                   char *master,
+                   size_t mcap);
 /* net.ipv{4,6}.ip_nonlocal_bind under root (family 4 or 6): 0 off, 1 on, -1 unknown. Off, a plain
  * bind that succeeds proves its address is in the main local table (NIQL sets no IP_FREEBIND or
  * IP_TRANSPARENT). */
@@ -354,6 +370,12 @@ niqlr_sys_route_tcp(uint32_t dst,
  * niqlr_sys_route_tcp. */
 NIQL_HIDDEN int
 niqlr_sys_route_any(uint32_t dst, int oif, uint32_t from, uint32_t *src, int *out_oif);
+/* rc8.34.5 (fabric ports, piece 3): whether dst is reached from src out of netdev oif by a route of
+ * this host's own: the kernel's exact-match lookup (RTM_F_FIB_MATCH) through oif, a unicast route
+ * that is not a default one. 0; -ENETUNREACH none; or -errno (it could not be asked: -ENOTSUP off
+ * Linux). *len: the route's prefix length, -1 none. Tier 3's per-peer proof (niql_team). */
+NIQL_HIDDEN int
+niqlr_sys_route_own(uint32_t src, int oif, uint32_t dst, int *len);
 /* A netdev's interface index (/sys/class/net/<netdev>/ifindex under root), -1 unreadable (and off
  * Linux). */
 NIQL_HIDDEN long
@@ -395,6 +417,15 @@ niqlr_sys_port_netdev(const char *root, const char *netdev, int port, char *uppe
 #define NIQLR_CARD_NETDEVS 64
 NIQL_HIDDEN int
 niqlr_sys_card_netdevs(const char *root, const char *dev, char (*names)[32], int max);
+/* rc8.34.5 (fabric ports): NCCL's value of variable name, as NCCL reads it (its initEnv): the
+ * environment when it holds name (even empty); else the first "name=value" line of $NCCL_CONF_FILE
+ * (when set and not empty) or else of
+ * ~/.nccl.conf (the passwd entry's home), then of /etc/nccl.conf: NCCL sets each file's lines
+ * without overwriting, in that order. A line's name is everything before its first '=', as written.
+ * Under a sys_root the files are read there. The value (in buf, cut at cap - 1 bytes, unless it is
+ * the environment's), or NULL: set nowhere. */
+NIQL_HIDDEN const char *
+niqlr_nccl_value(const char *root, const char *name, char *buf, size_t cap);
 /* NIQL_REMOTE_RULE_DEFAULT resolved: NIQL_REMOTE_RULE_EVIDENCE; any other rule as given. */
 NIQL_HIDDEN uint32_t
 niqlr_rule(uint32_t rule);

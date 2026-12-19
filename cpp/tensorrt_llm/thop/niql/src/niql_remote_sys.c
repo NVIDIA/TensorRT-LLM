@@ -36,6 +36,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <limits.h>
+#include <pwd.h>
 #if defined(__linux__)
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -563,7 +564,7 @@ niqlr_sys_vectors(const char *root, const char *dev, int *irq, int *cpu, int max
     for (int k = 0; k < max; ++k) {
         irq[k] = cpu[k] = -1;
     }
-    int top = 0, err = 0;
+    int top = 0, err = 0, aerr = 0;
     struct dirent *e;
     while ((e = dir_next(d, &err)) != NULL) {
         if (!isdigit((unsigned char)e->d_name[0])) {
@@ -572,7 +573,15 @@ niqlr_sys_vectors(const char *root, const char *dev, int *irq, int *cpu, int max
         int n = atoi(e->d_name);
         char act[256], aff[256];
         snprintf(path, sizeof path, "/sys/kernel/irq/%d/actions", n);
-        if (niqlr_sys_read(root, path, act, sizeof act) < 0) {
+        const int ar = niqlr_sys_read(root, path, act, sizeof act);
+        if (ar < 0) {
+            /* rc8.34.5 (CodeRabbit 6405530601 I2's mechanism): an IRQ whose actions cannot be read
+             * may be a completion vector, so the vectors are not all known: unknown (-errno), as
+             * for a listing that fails, never a list read as whole without it. One gone (ENOENT)
+             * is none, as before. */
+            if (ar != -ENOENT) {
+                aerr = aerr ? aerr : -ar;
+            }
             continue;
         }
         /* mlx5: "mlx5_comp<K>@pci:0000:..."; one action name per vector. */
@@ -598,7 +607,7 @@ niqlr_sys_vectors(const char *root, const char *dev, int *irq, int *cpu, int max
         }
     }
     dir_close(d);
-    return err ? -err : top;
+    return err ? -err : aerr ? -aerr : top;
 }
 
 int
@@ -898,9 +907,13 @@ niqlr_sys_addr_master(const char *root,
      * the first holder by name whose VRF, or whose master of a kind the kernel could not give, was
      * read: where a bind may try once the main table proves not to have the address (before, it
      * named none). rc8.34.2 (CodeRabbit on #23525): a holder past the 64 kept may be in no VRF, so
-     * where every one kept is in a VRF, a cut list is unknown (-E2BIG); rc8.34.1 gave the VRF. */
-    int first = -1, unknown = 0;
-    char vrf[IFNAMSIZ];
+     * where every one kept is in a VRF, a cut list is unknown (-E2BIG); rc8.34.1 gave the VRF.
+     * rc8.34.5 (CodeRabbit 6405530601 O6): holders in two VRFs, each read, leave
+     * which one a caller screened unsaid: -ENOTUNIQ, both names "" (rc8.34 took the first by
+     * name's, which could be another than the screened card's). A holder in no VRF still makes it
+     * the main table's (-ENOENT), as before. */
+    int first = -1, unknown = 0, two = 0;
+    char vrf[IFNAMSIZ], seen[IFNAMSIZ] = ""; /* seen: the first VRF read */
     for (int k = 0; k < n; ++k) {
         vrf[0] = 0; /* holder_vrf names a VRF or master only where it read one */
         const int r = holder_vrf(root, names[k], vrf, sizeof vrf);
@@ -910,6 +923,10 @@ niqlr_sys_addr_master(const char *root,
         }
         if (r < 0) {
             unknown = unknown ? unknown : r;
+        } else if (!seen[0]) {
+            memcpy(seen, vrf, sizeof seen); /* holder_vrf's cap is IFNAMSIZ, as seen's */
+        } else if (strcmp(seen, vrf)) {
+            two = 1;
         }
         if (first < 0 && vrf[0]) {
             if (strlen(vrf) >= mcap || strlen(names[k]) >= ifcap) {
@@ -921,7 +938,92 @@ niqlr_sys_addr_master(const char *root,
             first = k;
         }
     }
+    if (two) {
+        ifname[0] = master[0] = 0;
+        return -ENOTUNIQ;
+    }
     return unknown ? unknown : cut ? -E2BIG : first < 0 ? -ENOENT : 0;
+}
+
+/* rc8.34.5 (CodeRabbit 6405530601 O6): the VRF of RDMA device dev's port (1 or
+ * more) where it holds IPv4 addr: among the netdevs of its function (niqlr_sys_card_netdevs) that
+ * are that port's (niqlr_sys_port_netdev), the one holding addr, or the bond it is in, as the
+ * pair's card address reads the card. 1 with that holder in ifname and its VRF in master; 0 it is
+ * in no VRF (the main local table has the address); -ENOENT the card holds no such address (or no
+ * port is named); -ENOTUNIQ two of its holders are in different VRFs, or one in none; else -errno
+ * unknown. */
+int
+niqlr_sys_card_vrf(const char *root,
+                   const char *dev,
+                   int port,
+                   const uint8_t addr[16],
+                   char *ifname,
+                   size_t ifcap,
+                   char *master,
+                   size_t mcap) {
+    if (!ifcap || !mcap) {
+        return -EINVAL;
+    }
+    ifname[0] = master[0] = 0;
+    if (port < 1) {
+        return -ENOENT;
+    }
+    char held[64][IFNAMSIZ], names[NIQLR_CARD_NETDEVS][32];
+    int cut = 0;
+    const int n = addr_holders(root, 4, addr, held, 64, &cut);
+    if (n < 0) {
+        return n;
+    }
+    const int nn = niqlr_sys_card_netdevs(root, dev, names, NIQLR_CARD_NETDEVS);
+    if (nn < 0) {
+        return nn;
+    }
+    int found = -1, unknown = 0; /* found: holder_vrf's answer for the card's holder */
+    for (int k = 0; k < nn; ++k) {
+        char up[IFNAMSIZ];
+        const int pn = niqlr_sys_port_netdev(root, names[k], port, up, sizeof up);
+        if (pn == 0) {
+            continue;
+        }
+        if (pn < 0) { /* its bond unknown: its own address alone, and the answer unsure */
+            up[0] = 0;
+            unknown = unknown ? unknown : pn;
+        }
+        const char *cand[2] = {names[k], up[0] ? up : NULL};
+        for (int c = 0; c < 2; ++c) {
+            int holds = 0;
+            for (int h = 0; cand[c] && h < n && !holds; ++h) {
+                holds = !strcmp(held[h], cand[c]);
+            }
+            if (!holds) {
+                continue;
+            }
+            char vrf[IFNAMSIZ];
+            const int r = holder_vrf(root, cand[c], vrf, sizeof vrf);
+            if (r < 0) {
+                unknown = unknown ? unknown : r;
+                continue;
+            }
+            if (found >= 0 && (r != found || (r && strcmp(vrf, master)))) {
+                ifname[0] = master[0] = 0;
+                return -ENOTUNIQ;
+            }
+            if (found < 0) {
+                if (strlen(cand[c]) >= ifcap || (r && strlen(vrf) >= mcap)) {
+                    unknown = unknown ? unknown : -ENAMETOOLONG;
+                    continue;
+                }
+                snprintf(ifname, ifcap, "%s", cand[c]);
+                snprintf(master, mcap, "%s", r ? vrf : "");
+                found = r;
+            }
+        }
+    }
+    if (unknown) {
+        ifname[0] = master[0] = 0;
+        return unknown;
+    }
+    return found >= 0 ? found : cut ? -E2BIG : -ENOENT;
 }
 
 int
@@ -1715,11 +1817,25 @@ route4_more_add(void *arg, uint32_t dest, uint32_t mask, int metric, const uint3
         }
         const size_t len = strlen(name);
         if (h == 0) { /* the route /proc printed: the line of its first next hop */
+            int other = 0;
             for (int k = 0; k < m->n && group < 0; ++k) {
-                if (m->r[k].dest == dest && m->r[k].mask == mask && m->r[k].metric == metric &&
-                    !strcmp(m->r[k].ifname, name)) {
-                    group = m->r[k].group;
+                if (m->r[k].dest == dest && m->r[k].mask == mask && m->r[k].metric == metric) {
+                    if (!strcmp(m->r[k].ifname, name)) {
+                        group = m->r[k].group;
+                    } else {
+                        other = 1;
+                    }
                 }
+            }
+            if (group < 0 && other) {
+                /* rc8.34.5 (CodeRabbit 6405530601 O1): /proc printed this route, but with another
+                 * first hop and none with this one: the table changed between the two reads (a
+                 * route replaced by others), and its stale line would win route_best's tie while
+                 * the new hops read clean. Not one table: what the scan did not mark is unchecked.
+                 * Two routes of one destination, mask and metric (one appended) each find their
+                 * own line, as before. */
+                m->err = -EAGAIN;
+                return;
             }
             if (group < 0) {
                 group = m->next_group++;
@@ -1979,6 +2095,9 @@ route_each(const topo_route *r,
 /* rc8.34.4 (CodeRabbit on #21362, F6): a readable card whose netdevs are not all known */
 #define STORAGE_SCAN_CARD_NDS \
     "a card whose netdevs could not all be listed may hold a storage network"
+/* rc8.34.5 (CodeRabbit 6405530601 O4): a topology cut at NIQL_REMOTE_TOPO_CARDS ports, and a
+ * storage mark that names no port or netdev of a card it holds: the mark may be a dropped card's */
+#define STORAGE_SCAN_CUT "a storage mark names a port past the 256 the topology holds"
 /* rc8.34's review: a Ceph mount whose monitors could not be read, so the netdevs that reach them
  * are unknown. rc8.34's re-review (entry 38): a mount with any monitor NIQL cannot read (a host
  * name, say: none is looked up), or with none; rc8.34 gave it only when neither its source nor a
@@ -2992,6 +3111,88 @@ job_parse(const char *v, int ucx, topo_job *j) {
     j->set = j->n > 0 || j->cut; /* a list held in part still applies */
 }
 
+/* rc8.34.5 (fabric ports, piece 1): the most of a value NCCL keeps (its envValue), and of a
+ * configuration file read */
+#define NCCL_VALUE 1024
+#define NCCL_CONF_MAX (1u << 20)
+
+const char *
+niqlr_nccl_value(const char *root, const char *name, char *buf, size_t cap) {
+    const char *e = getenv(name);
+    if (e) {
+        return e;
+    }
+    if (!cap) {
+        return NULL;
+    }
+    char home[PATH_MAX];
+    const char *conf = getenv("NCCL_CONF_FILE");
+    if (!conf || !*conf) {
+        struct passwd pw, *res = NULL;
+        char pbuf[4096];
+        conf = getpwuid_r(getuid(), &pw, pbuf, sizeof pbuf, &res) == 0 && res && res->pw_dir &&
+                snprintf(home, sizeof home, "%s/.nccl.conf", res->pw_dir) < (int)sizeof home ?
+            home :
+            NULL;
+    }
+    const char *const files[2] = {conf, "/etc/nccl.conf"};
+    const size_t nl = strlen(name);
+    for (int k = 0; k < 2; ++k) {
+        char *t = files[k] ? read_all_err(root, files[k], NCCL_CONF_MAX, NULL) : NULL;
+        int found = 0;
+        for (char *line = t; line && *line && !found;) {
+            char *end = strchr(line, '\n');
+            const size_t len = end ? (size_t)(end - line) : strlen(line);
+            if (len > nl && !strncmp(line, name, nl) && line[nl] == '=') {
+                const size_t vl = len - nl - 1 < cap - 1 ? len - nl - 1 : cap - 1;
+                memcpy(buf, line + nl + 1, vl);
+                buf[vl] = 0;
+                found = 1;
+            }
+            line = end ? end + 1 : line + len;
+        }
+        free(t);
+        if (found) {
+            return buf;
+        }
+    }
+    return NULL;
+}
+
+/* rc8.34.5: whether list s (job_parse's form; ucx: UCX's) names an RDMA device here (names, n of
+ * them), read from the whole string as job_parse reads it, past what a cut list holds (CodeRabbit
+ * 6405530601 O3): an NCCL name by prefix unless the list is exact ("="), a UCX name exactly. The
+ * leading "^" of an exclusion list is skipped. */
+static int
+job_names_here(const char *s, int ucx, char (*names)[64], int n) {
+    if (!s) {
+        return 0;
+    }
+    while (*s == ' ') {
+        ++s;
+    }
+    int exact = ucx;
+    if (!ucx && *s == '^') {
+        ++s;
+    }
+    if (!ucx && *s == '=') {
+        exact = 1;
+        ++s;
+    }
+    while (*s) {
+        const size_t len = strcspn(s, ","), nc = strcspn(s, ",:"), nl = nc < len ? nc : len;
+        for (int i = 0; nl && i < n; ++i) {
+            if (exact ? strlen(names[i]) == nl && !strncmp(s, names[i], nl) :
+                        !strncmp(s, names[i], nl)) {
+                return 1;
+            }
+        }
+        s += len;
+        s += *s == ',';
+    }
+    return 0;
+}
+
 /* rc8.34.4 (CodeRabbit on #21362, F2): an exclusion list not held whole may exclude any card, so it
  * lists none (selection declines, NOT_JOB_LISTED); rc8.34.3 took an excluded card past the 64th
  * name, or one named too long, for allowed. A cut inclusion list only admits fewer cards. */
@@ -3836,13 +4037,40 @@ pin_holders(const char *root, uint32_t a, const char *netdev, int *own, uint32_t
     return n;
 }
 
+/* rc8.34.5 (CodeRabbit 6405530601 O2): the card subnet's routes, for gate d's filters: r (nr
+ * entries, topo_routes'), the subnet net and mask, and group, its first route's (-1: none). */
+typedef struct pin_routes {
+    const topo_route *r;
+    int nr, group;
+    uint32_t net, mask;
+} pin_routes;
+
+/* 1 when a route inside the card's subnet leaves by dev: one of the next hops of the subnet's first
+ * route, or any narrower route's. The kernel reaches an asker there by it, so dev's arp_filter or
+ * strict rp_filter, which route from the card's address to the asker, let dev answer that asker. */
+static int
+pin_route_via(const pin_routes *pr, const char *dev) {
+    for (int k = 0; pr && k < pr->nr; ++k) {
+        const topo_route *t = &pr->r[k];
+        if ((t->dest & pr->mask) != pr->net || (t->mask & pr->mask) != pr->mask ||
+            strcmp(t->ifname, dev)) {
+            continue;
+        }
+        if (t->mask != pr->mask || t->group == pr->group) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Gate d for one other port o (see niql_pair_pin.arp_ok): 1 it does not hear the card's ARP or
  * will not answer for the card's address; 0 an IPoIB port on the card's L2 that can answer; -1 a
  * port whose L2 cannot be read that can, or one that can unless it holds no address, which the
  * cut address list cannot say. addressed: o holds an IPv4 address (1, 0, or -1 unknown: the list
  * is cut), in_subnet one in the card's subnet (likewise). card: the card's netdev; ib: it is
  * IPoIB, its prefix mine and partition mkey (-1 unreadable). first: the netdev the subnet's first
- * route leaves by, NULL unknown. h: the host's addresses, cut: h's list is cut (stor_ifaddrs' 1).
+ * route leaves by, NULL unknown; pr: the subnet's routes. h: the host's addresses, cut: h's list is
+ * cut (stor_ifaddrs' 1).
  *
  * Linux answers a request for any local address on the port it reaches (arp_ignore 0) unless:
  * - the port's effective arp_ignore (the larger of conf/all and its own) is 1 or 2 (only its own
@@ -3870,7 +4098,8 @@ pin_port_arp(const char *root,
              int ib,
              const uint8_t mine[8],
              long mkey,
-             const char *first) {
+             const char *first,
+             const pin_routes *pr) {
     uint8_t theirs[8];
     const int known = ib && pin_ib_prefix(root, o, theirs) == 0;
     if (known) {
@@ -3897,7 +4126,11 @@ pin_port_arp(const char *root,
         return 1;
     }
     int unsure = 0; /* refused only if it holds no address, which the cut list cannot say */
-    if (first && strcmp(first, a)) {
+    /* rc8.34.5 (CodeRabbit 6405530601 O2): the first route stands for the route to the asker only
+     * where no route inside the subnet leaves by the port (or its master): a narrower route, or
+     * another next hop of the first route, reaches some asker by it, and that asker gets an answer
+     * (rc8.34.4 took the filters as proof from the first route alone). */
+    if (first && strcmp(first, a) && !pin_route_via(pr, a) && !pin_route_via(pr, o)) {
         const long rpf = pin_conf(root, a, "rp_filter");
         if (pin_conf(root, a, "arp_filter") >= 1 || rpf == 1 || (!addressed && rpf > 0)) {
             return 1;
@@ -3992,6 +4225,7 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
         const char *first = f->route_first == 1 ? netdev :
             f->route_first == 0                 ? f->route_dev :
                                                   NULL;
+        const pin_routes pr = {r, rwhy ? 0 : nr, best >= 0 ? r[best].group : -1, net, mask};
         int arp = 1;
         for (int k = 0; k < h->nifa && arp != 0; ++k) {
             const stor_ifa *o = &h->ifa[k];
@@ -4008,7 +4242,8 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
                                            ib,
                                            mine,
                                            mkey,
-                                           first),
+                                           first,
+                                           &pr),
                               o->name);
             }
         }
@@ -4048,7 +4283,8 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
                                                ib,
                                                mine,
                                                mkey,
-                                               first),
+                                               first,
+                                               &pr),
                                   e->d_name);
                 }
             }
@@ -5836,9 +6072,10 @@ plain_reason(niql_remote_card *C, const topo_nds *nds, const topo_nds *storage) 
     }
 }
 
-/* A card's reason under the storage rule, once its why is known. */
+/* A card's reason under the storage rule, once its why is known; rc8.34.5, what names a card that
+ * qualifies: "fabric" (the storage rule), or "by elimination" (tier 3, elim_reason). */
 static void
-stor_reason(niql_remote_card *C, const stor_text *x) {
+stor_reason(niql_remote_card *C, const stor_text *x, const char *what) {
     char *r = C->reason;
     size_t cap = sizeof C->reason, n = 0;
 #define R(...) niqlr_appendf(r, cap, &n, __VA_ARGS__) /* rc8.34.4 (F5): never past r */
@@ -5904,7 +6141,8 @@ stor_reason(niql_remote_card *C, const stor_text *x) {
             /* A copy: snprintf's arguments are never fields of the card it writes. */
             char owners[sizeof C->owners];
             memcpy(owners, C->owners, sizeof owners);
-            R("fabric (%s, no storage use%s%s)",
+            R("%s (%s, no storage use%s%s)",
+              what,
               C->link_layer == 1 ? "IB" : "RoCE",
               owners[0] ? "; unclassified RDMA owners: " : "",
               owners);
@@ -6127,9 +6365,143 @@ scan_card(const char *root,
     return 0;
 }
 
+/* rc8.34.5 (fabric ports, piece 3): tier 3's candidates on a host topo_run admitted: each usable
+ * RoCE v2 port whose GID is an IPv4 address its GID's own netdev holds in the caller's network
+ * namespace (h, the storage scan's address list, read whole: a pod that sees a host's ports holds
+ * none of their addresses), with nothing in out (the never rules, the storage scan's findings),
+ * into elim[]. Then the stray-port guard: every candidate alike in link rate, MTU and IPv4 prefix
+ * length, each known. Rails are built alike; a port that differs (a storage or management network
+ * the rules did not mark, a port at another speed) or one whose facts cannot be read could be a
+ * stray, so then no port is taken: tier 3 refuses rather than guess. A card that is no candidate
+ * gets why in note[] (96 bytes each), and a refusal also goes in t->why_text. */
+static void
+elim_pass(const char *root,
+          niql_remote_topo *t,
+          const stor_host *h,
+          uint32_t out,
+          int *elim,
+          char (*note)[96]) {
+    int mtu[NIQL_REMOTE_TOPO_CARDS], plen[NIQL_REMOTE_TOPO_CARDS];
+    for (int c = 0; c < t->ncards; ++c) {
+        const niql_remote_card *C = &t->cards[c];
+        mtu[c] = plen[c] = -1;
+        if (!C->active || C->gid_index < 0 || (C->flags & out)) {
+            continue; /* its reason or tags say why */
+        }
+        const niql_remote_gid *G = NULL;
+        for (int k = 0; k < C->ngids && !G; ++k) {
+            G = C->gids[k].index == C->gid_index ? &C->gids[k] : NULL;
+        }
+        if (C->link_layer != 2 || !G || !is_v4_mapped(G->gid)) {
+            stor_fmt(note[c], sizeof note[c], "by elimination: no RoCE v2 IPv4 address");
+            continue;
+        }
+        uint32_t a;
+        memcpy(&a, G->gid + 12, 4);
+        const stor_ifa *f = NULL;
+        for (int k = 0; k < h->nifa && !f && G->netdev[0]; ++k) {
+            f = h->ifa[k].addr == a && !strcmp(h->ifa[k].name, G->netdev) ? &h->ifa[k] : NULL;
+        }
+        if (!f) {
+            char ip[INET_ADDRSTRLEN] = "?";
+            inet_ntop(AF_INET, &a, ip, sizeof ip);
+            stor_fmt(note[c],
+                     sizeof note[c],
+                     "by elimination: %s is not held by %s in this network namespace",
+                     ip,
+                     G->netdev[0] ? G->netdev : "its netdev");
+            continue;
+        }
+        char path[96], b[32];
+        snprintf(path, sizeof path, "/sys/class/net/%s/mtu", G->netdev);
+        mtu[c] = niqlr_sys_read(root, path, b, sizeof b) >= 0 && isdigit((unsigned char)b[0]) ?
+            atoi(b) :
+            -1;
+        plen[c] = f->mask ? __builtin_popcount(f->mask) : -1;
+        elim[c] = 1;
+    }
+    char refuse[96] = "";
+    for (int c = 0, first = -1; c < t->ncards && !refuse[0]; ++c) {
+        if (!elim[c]) {
+            continue;
+        }
+        const niql_remote_card *C = &t->cards[c];
+        const char *unknown = C->rate_gbps <= 0 ? "link rate" :
+            mtu[c] < 0                          ? "MTU" :
+            plen[c] < 0                         ? "prefix length" :
+                                                  NULL;
+        if (unknown) {
+            stor_fmt(refuse,
+                     sizeof refuse,
+                     "by elimination: refused, %s:%d's %s unknown",
+                     C->device,
+                     C->port,
+                     unknown);
+            continue;
+        }
+        if (first < 0) {
+            first = c;
+            continue;
+        }
+        const niql_remote_card *F = &t->cards[first];
+        if (C->rate_gbps != F->rate_gbps) {
+            stor_fmt(refuse,
+                     sizeof refuse,
+                     "by elimination: refused, rates differ (%dG %s:%d, %dG %s:%d)",
+                     F->rate_gbps,
+                     F->device,
+                     F->port,
+                     C->rate_gbps,
+                     C->device,
+                     C->port);
+        } else if (mtu[c] != mtu[first] || plen[c] != plen[first]) {
+            const int m = mtu[c] != mtu[first];
+            stor_fmt(refuse,
+                     sizeof refuse,
+                     "by elimination: refused, %s differ (%s%d %s:%d, %s%d %s:%d)",
+                     m ? "MTUs" : "prefix lengths",
+                     m ? "" : "/",
+                     m ? mtu[first] : plen[first],
+                     F->device,
+                     F->port,
+                     m ? "" : "/",
+                     m ? mtu[c] : plen[c],
+                     C->device,
+                     C->port);
+        }
+    }
+    if (refuse[0]) {
+        for (int c = 0; c < t->ncards; ++c) {
+            if (elim[c]) {
+                elim[c] = 0;
+                memcpy(note[c], refuse, sizeof refuse);
+            }
+        }
+        stor_cpy(t->why_text, sizeof t->why_text, refuse, strlen(refuse));
+    }
+}
+
+/* rc8.34.5 (fabric ports, piece 3): a card's reason where tier 3 judged the host (topo_run), under
+ * the evidence rule: a card a never rule excludes keeps that rule's words alone, as before tier 3
+ * (its tags, and plain_reason's); else a candidate's "by elimination (RoCE, no storage use)", a
+ * card the storage scan marked in the storage rule's words, or why it is no candidate (note). */
+static void
+elim_reason(niql_remote_card *C, const stor_text *x, int cand, const char *note, uint32_t never) {
+    const uint32_t scanned = NIQL_REMOTE_CF_STORAGE_USE | NIQL_REMOTE_CF_STORAGE_NET |
+        NIQL_REMOTE_CF_UNCHECKED | NIQL_REMOTE_CF_NOT_RULED_OUT;
+    if (C->flags & never) {
+        return;
+    }
+    if (cand || (C->flags & scanned)) {
+        stor_reason(C, x, "by elimination");
+    } else if (note[0]) {
+        stor_cpy(C->reason, sizeof C->reason, note, strlen(note));
+    }
+}
+
 /* A card's place for the caller: C->fabric, then C->tier (1 its GPU's card, or listed; 2 another
- * fabric card on its node) or, with tier 0, C->why. full: its netdevs are more than the rules'
- * list holds. */
+ * fabric card on its node; rc8.34.5, 3 a card on its node by elimination) or, with tier 0, C->why.
+ * full: its netdevs are more than the rules' list holds. elim: tier 3's candidate (elim_pass). */
 static void
 card_rank(const niql_remote_topo *t,
           niql_remote_card *C,
@@ -6138,14 +6510,15 @@ card_rank(const niql_remote_topo *t,
           uint32_t stored,
           uint32_t evidence,
           int srule,
+          int elim,
           const char *devices,
           const topo_job *job) {
     const niql_remote_gpu *mine = t->gpu >= 0 ? &t->gpus[t->gpu] : NULL;
     int usable = C->active && C->gid_index >= 0;
     /* The storage rule: InfiniBand, or a RoCE v2 GID of an IPv4 address, is enough. */
     int plain = srule && usable && (C->link_layer == 1 || gid_v4(C));
-    C->fabric =
-        usable && !full && !(C->flags & (never | stored)) && ((C->flags & evidence) || plain);
+    C->fabric = usable && !full && !(C->flags & (never | stored)) &&
+        ((C->flags & evidence) || plain || elim);
     int socket = C->numa >= 0 ? C->numa : C->gpu >= 0 ? t->gpus[C->gpu].numa : -1;
     if (!C->active) {
         C->why = NIQL_REMOTE_X_DOWN;
@@ -6173,9 +6546,15 @@ card_rank(const niql_remote_topo *t,
         }
     } else if (job->set && !(C->flags & NIQL_REMOTE_CF_JOB_LISTED)) {
         C->why = NIQL_REMOTE_X_NOT_JOB_LISTED;
-    } else if (!(C->flags & evidence) && !plain) {
+    } else if (!(C->flags & evidence) && !plain && !elim) {
         /* The storage rule needs an IPv4 RoCE v2 address where nothing else is evidence. */
         C->why = srule ? NIQL_REMOTE_X_NO_ADDRESS : NIQL_REMOTE_X_NOT_FABRIC;
+    } else if (elim) { /* rc8.34.5 (fabric ports, piece 3): by elimination, on the caller's node */
+        if (t->numa < 0 || socket == t->numa) {
+            C->tier = 3;
+        } else {
+            C->why = NIQL_REMOTE_X_OTHER_SOCKET;
+        }
     } else if ((C->flags & NIQL_REMOTE_CF_PAIRED) && mine && C->dist == mine->dist &&
                (mine->dist == NIQL_REMOTE_DIST_PIX || mine->dist == NIQL_REMOTE_DIST_PXB)) {
         C->tier = 1;
@@ -6256,7 +6635,7 @@ scan_rank(niql_remote_topo *t,
         }
     }
     card_rank(
-        t, &w, (own & OWN_NDS) ? 0 : cnds[c].full, never, stored, evidence, srule, devices, job);
+        t, &w, (own & OWN_NDS) ? 0 : cnds[c].full, never, stored, evidence, srule, 0, devices, job);
     const niql_remote_gpu *G = t->gpu >= 0 ? &t->gpus[t->gpu] : NULL;
     const int sw = G && (G->dist == NIQL_REMOTE_DIST_PIX || G->dist == NIQL_REMOTE_DIST_PXB);
     if (w.why == NIQL_REMOTE_X_OK && !devices && G && (own & OWN_PCI) &&
@@ -6435,26 +6814,42 @@ topo_run(const char *root,
             t->ncards++;
         }
     }
-    /* The job's list: NCCL_IB_HCA, else UCX_NET_DEVICES only if it names an RDMA device here (it
-     * may name netdevs for UCX's TCP transport). */
+    /* The job's list, where NCCL reads it (rc8.34.5, fabric ports, piece 1): job_devices; else
+     * NCCL_IB_HCA from the environment or NCCL's configuration files (niqlr_nccl_value); else
+     * UCX_NET_DEVICES, then NIXL_UCX_NET_DEVICES, a UCX list only if it names an RDMA device here
+     * (it may name netdevs for UCX's TCP transport). An inclusion list in NCCL's form that names no
+     * RDMA device here is ignored (a warning): from the environment, the next one decides; the
+     * caller's own, no list does. NCCL itself would stay on sockets with it, but it names nothing
+     * NIQL could take (an image carrying another site's names, say). An exclusion list always
+     * applies. rc8.34.5 (CodeRabbit 6405530601 O3): whether a list names a device here is read from
+     * its whole string (job_names_here), past the TOPO_JOB names a cut list holds. */
     topo_job *job = calloc(1, sizeof *job);
     if (!job) {
         free(gpci), free(cpci), free(cnds), free(names);
         return -ENOMEM;
     }
-    if (job_devices) {
-        job_parse(job_devices, 0, job);
-    } else if (getenv("NCCL_IB_HCA") && *getenv("NCCL_IB_HCA")) {
-        job_parse(getenv("NCCL_IB_HCA"), 0, job);
-    } else {
-        job_parse(getenv("UCX_NET_DEVICES"), 1, job);
-        int any = 0;
-        for (int k = 0; k < job->n && !any; ++k) {
-            for (int i = 0; i < ndev && !any; ++i) {
-                any = !strcmp(job->name[k], names[i]);
-            }
+    char hbuf[NCCL_VALUE];
+    const char *list =
+        job_devices ? job_devices : niqlr_nccl_value(root, "NCCL_IB_HCA", hbuf, sizeof hbuf);
+    if (list && *list) {
+        job_parse(list, 0, job);
+        if (job->set && !job->exclude && !job_names_here(list, 0, names, ndev)) {
+            niql__log(
+                NIQL_LOG_WARN,
+                "niql_remote: %s \"%.80s\" names no RDMA device on this host: ignored, as no list "
+                "(NCCL would stay on sockets with it)",
+                job_devices ? "the job's list" : "NCCL_IB_HCA",
+                list);
+            memset(job, 0, sizeof *job);
         }
-        job->set = job->set && any;
+    }
+    static const char *const ucx[2] = {"UCX_NET_DEVICES", "NIXL_UCX_NET_DEVICES"};
+    for (int k = 0; k < 2 && !job_devices && !job->set; ++k) {
+        const char *u = getenv(ucx[k]);
+        job_parse(u, 1, job);
+        if (job->set && !job_names_here(u, 1, names, ndev)) {
+            memset(job, 0, sizeof *job);
+        }
     }
     if (job->exclude && job->cut) { /* rc8.34.4 (CodeRabbit on #21362, F2) */
         niql__log(NIQL_LOG_WARN,
@@ -6535,10 +6930,9 @@ topo_run(const char *root,
         NIQL_REMOTE_CF_JOB_LISTED | NIQL_REMOTE_CF_PAIRED;
     const int srule = rule == NIQL_REMOTE_RULE_STORAGE;
     /* An incomplete storage scan: each card it didn't mark is unchecked, under either rule */
-    const uint32_t stored = srule ? NIQL_REMOTE_CF_STORAGE_USE | NIQL_REMOTE_CF_STORAGE_NET |
-            NIQL_REMOTE_CF_UNCHECKED | NIQL_REMOTE_CF_NOT_RULED_OUT :
-        sfull ? NIQL_REMOTE_CF_UNCHECKED :
-                0;
+    const uint32_t sstored = NIQL_REMOTE_CF_STORAGE_USE | NIQL_REMOTE_CF_STORAGE_NET |
+        NIQL_REMOTE_CF_UNCHECKED | NIQL_REMOTE_CF_NOT_RULED_OUT;
+    uint32_t stored = srule ? sstored : sfull ? NIQL_REMOTE_CF_UNCHECKED : 0;
     for (int c = 0; c < t->ncards; ++c) {
         niql_remote_card *C = &t->cards[c];
         C->dist = mine ? topo_dist(&gpci[t->gpu], mine->numa, &cpci[c], C->numa) : 0;
@@ -6554,9 +6948,27 @@ topo_run(const char *root,
     if (sfull && !srule) {
         stor_cpy(t->inconclusive, sizeof t->inconclusive, sfull, strlen(sfull));
     }
+    /* rc8.34.5 (fabric ports, piece 3): tier 3, by elimination. Under the evidence rule, a host
+     * with no list (no operator's, no job's: an ignored one is none), no fabric evidence on any
+     * card (InfiniBand, a VRF, a pairing), and read whole (every list the rules read; every card,
+     * its netdevs, GPU and PCI function; no card past the cut) takes its RoCE v2 ports by
+     * elimination: the storage rule's scan on every card, with the never rules, then elim_pass's
+     * guards. Each peer's route is the team's to prove (niql_team). A host with evidence or a list,
+     * or not read whole, keeps rc8.34.4's answer. */
+    int t3 = !srule && !devices && !job->set && !sfull && !t->truncated && !nunk;
+    for (int g = 0; t3 && g < t->ngpus; ++g) {
+        t3 = !gpci[g].oom;
+    }
+    for (int c = 0; t3 && c < t->ncards; ++c) {
+        t3 = !cnds[c].scan && !cnds[c].full &&
+            !(t->cards[c].flags & (evidence | NIQL_REMOTE_CF_UNCHECKED));
+    }
+    stored = t3 ? sstored : stored;
     stor_host *h = NULL;
     stor_text *tx = NULL;
-    if (srule) {
+    int *elim = NULL;
+    char(*note)[96] = NULL;
+    if (srule || t3) {
         h = stor_read(root, routes, nroutes);
         /* rc8.30: the guard's networks fail the scan like its other tables, never skip the guard */
         stor_net *nets = niql__calloc(STOR_NETS, sizeof *nets);
@@ -6609,14 +7021,52 @@ topo_run(const char *root,
                 stor_why(h, cnds[c].full_err, "%s", STORAGE_SCAN_CARD_NDS);
             }
         }
+        /* rc8.34.5 (CodeRabbit 6405530601 O4): past NIQL_REMOTE_TOPO_CARDS ports the cards are cut,
+         * and a storage mark naming no port or netdev of a card kept (a GPFS verbsPorts entry on a
+         * dropped device, say) may be a dropped card's: its networks never enter the guard, so a
+         * kept card inside them would pass. Every card unchecked, as for a scan not read whole; a
+         * mark on a kept card keeps its exact check. rc8.34.4 set only truncated, which the
+         * description alone reads. */
+        for (int k = 0; t->truncated && k < h->nmarks; ++k) {
+            const stor_mark *m = &h->marks[k];
+            int kept = !(m->flag & CF_STORE);
+            for (int q = 0; q < t->ncards && !kept; ++q) {
+                kept = m->netdev[0] ? nds_has(&cnds[q], m->netdev, strlen(m->netdev)) :
+                                      !strcmp(m->device, t->cards[q].device) &&
+                        (!m->port || m->port == t->cards[q].port);
+            }
+            if (!kept) {
+                stor_why(h, 0, "%s", STORAGE_SCAN_CUT);
+                break;
+            }
+        }
         stor_apply(h, t, cnds, tx, nets);
         free(nets);
+    }
+    if (t3) {
+        elim = calloc((size_t)(t->ncards ? t->ncards : 1), sizeof *elim);
+        note = calloc((size_t)(t->ncards ? t->ncards : 1), sizeof *note);
+        if (!elim || !note) {
+            free(elim), free(note), free(h), free(tx), free(routes), free(defaults), free(storage);
+            free(lnet), free(job), free(gpci), free(cpci), free(cnds);
+            return -ENOMEM;
+        }
+        elim_pass(root, t, h, never | stored, elim, note);
     }
     for (int c = 0; c < t->ncards; ++c) {
         if (cnds[c].scan) { /* rc8.34 (review entry 30): never chosen; what it would have been */
             scan_rank(t, c, cnds, gpci, cpci, never, stored, evidence, srule, devices, job);
         } else {
-            card_rank(t, &t->cards[c], cnds[c].full, never, stored, evidence, srule, devices, job);
+            card_rank(t,
+                      &t->cards[c],
+                      cnds[c].full,
+                      never,
+                      stored,
+                      evidence,
+                      srule,
+                      elim ? elim[c] : 0,
+                      devices,
+                      job);
         }
     }
     /* A list's own cards give the reason when nothing it names survives: an operator's list, else
@@ -6740,7 +7190,7 @@ topo_run(const char *root,
             }
             w.why = NIQL_REMOTE_X_OK;
             w.tier = 0;
-            card_rank(t, &w, cnds[c].full, never, stored, evidence, srule, devices, job);
+            card_rank(t, &w, cnds[c].full, never, stored, evidence, srule, 0, devices, job);
             const niql_remote_card *B = t->choice >= 0 ? &t->cards[t->choice] : NULL;
             if (w.why == NIQL_REMOTE_X_OK && w.tier &&
                 (!B || w.tier < B->tier || (w.tier == B->tier && c < t->choice))) {
@@ -6889,19 +7339,22 @@ topo_run(const char *root,
         }
     }
     for (int c = 0; srule && c < t->ncards; ++c) {
-        stor_reason(&t->cards[c], &tx[c]);
+        stor_reason(&t->cards[c], &tx[c], "fabric");
     }
     for (int c = 0; !srule && c < t->ncards; ++c) {
+        if (t3) { /* rc8.34.5: what elimination found */
+            elim_reason(&t->cards[c], &tx[c], elim[c], note[c], never);
+        }
         plain_reason(&t->cards[c], &cnds[c], storage);
     }
     /* rc8.34's re-review (entries 84 and 91): no choice for a storage check the scan could not
      * finish, out of memory its only cause: the nearest miss's own reason's under the storage rule
      * (the host's, else its own), the lists' under the evidence rule */
     if (nomem && t->choice < 0 && t->why == NIQL_REMOTE_X_STORAGE_UNCHECKED) {
-        *nomem = srule ? miss >= 0 && tx[miss].unchecked_oom : all.oom && !all.other;
+        *nomem = srule || t3 ? miss >= 0 && tx[miss].unchecked_oom : all.oom && !all.other;
     }
     free(routes), free(defaults), free(storage), free(lnet), free(job);
-    free(tx);
+    free(tx), free(elim), free(note);
     if (keep) {
         *keep = h;
     } else {
@@ -6990,18 +7443,79 @@ ifaddrs4_each(const char *root, void (*fn)(void *arg, const char *name, uint32_t
     return 0;
 }
 
-/* ifaddrs4_each's walks for the path screen: the holder of ip, the first by name ("" none); and
- * whether netdev name holds an address. */
+/* ifaddrs4_each's walks for the path screen: the holder of ip, the first by name ("" none), and
+ * (rc8.34.5) whether another netdev holds it too (more); and whether netdev name holds an address.
+ */
 typedef struct path_holder {
     uint32_t ip;
     char dev[32];
+    int more;
 } path_holder;
 
 static void
 path_holder_fn(void *arg, const char *name, uint32_t addr) {
     path_holder *h = arg;
-    if (addr == h->ip && (!h->dev[0] || strcmp(name, h->dev) < 0)) {
+    if (addr != h->ip) {
+        return;
+    }
+    h->more |= h->dev[0] && strcmp(name, h->dev);
+    if (!h->dev[0] || strcmp(name, h->dev) < 0) {
         stor_cpy(h->dev, sizeof h->dev, name, strlen(name));
+    }
+}
+
+/* rc8.34.5 (the path screen in two VRFs, Dec 18): whether IPv4 address
+ * ip's holders span two VRFs, which leaves unsaid which holder's path a socket of that address
+ * takes (O6's bind refuses the same address, -ENOTUNIQ). "" when they do not; else why, into buf:
+ * two VRFs read (holder_vrf), or a VRF read beside a holder whose VRF could not be (it may be a
+ * second one), or holders that could not be listed whole while one is in a VRF. A holder in no VRF
+ * beside one in a VRF is not two VRFs: the main table has the address, as rc8.34's documented
+ * plain bind keeps it. For an address with two holders or more (path_holder's more). */
+static void
+path_vrfs(const char *root, uint32_t ip, char *buf, size_t cap) {
+    char names[64][IFNAMSIZ], v0[IFNAMSIZ] = "";
+    uint8_t a[16] = {0};
+    memcpy(a, &ip, 4);
+    int cut = 0, first = -1, unknown = -1, uerr = 0;
+    buf[0] = 0;
+    const int n = addr_holders(root, 4, a, names, 64, &cut);
+    if (n < 0) {
+        stor_fmt(buf, cap, "its address's holders could not be listed (%s)", niqlr_errno_name(n));
+        return;
+    }
+    for (int k = 0; k < n; ++k) {
+        char vrf[IFNAMSIZ];
+        const int r = holder_vrf(root, names[k], vrf, sizeof vrf);
+        if (r < 0 && unknown < 0) {
+            unknown = k, uerr = r;
+        } else if (r > 0 && first < 0) {
+            first = k;
+            memcpy(v0, vrf, sizeof v0); /* holder_vrf's cap is IFNAMSIZ, as v0's */
+        } else if (r > 0 && strcmp(v0, vrf)) {
+            stor_fmt(buf,
+                     cap,
+                     "its address is held in two VRFs: %s by %s, %s by %s",
+                     v0,
+                     names[first],
+                     vrf,
+                     names[k]);
+            return;
+        }
+    }
+    if (first >= 0 && unknown >= 0) {
+        stor_fmt(buf,
+                 cap,
+                 "its address is held in VRF %s by %s, and by %s, whose VRF could not be read (%s)",
+                 v0,
+                 names[first],
+                 names[unknown],
+                 niqlr_errno_name(uerr));
+    } else if (first >= 0 && cut) {
+        stor_fmt(buf,
+                 cap,
+                 "its address is held in VRF %s by %s, and by more netdevs than NIQL lists (64)",
+                 v0,
+                 names[first]);
     }
 }
 
@@ -7232,7 +7746,9 @@ path_words(char *r, size_t cap, uint32_t flags, const char *sw, const char *uwhy
  * or when the default routes' or LNet's list dropped a name (lists_unchecked: each list judged by
  * its own mark); under the storage rule its storage checks too (path_storage). Into out: netdev,
  * flags, why and reason. niqlr_sys_path_check judges the device it finds for an address with it,
- * and niqlr_sys_netdev_check a device by name, so the two agree. 0 or -ENOMEM. */
+ * and niqlr_sys_netdev_check a device by name, so the two agree. vwhy (rc8.34.5; NULL or "" none):
+ * the address's holders span two VRFs (path_vrfs), so the path is unchecked for that, first. 0 or
+ * -ENOMEM. */
 static int
 path_judge(const char *root,
            const topo_route *routes,
@@ -7243,6 +7759,7 @@ path_judge(const char *root,
            const char *dev,
            size_t len,
            uint32_t rule,
+           const char *vwhy,
            niql_remote_path *out) {
     topo_nds *storage = calloc(1, sizeof *storage), *lnet = calloc(1, sizeof *lnet);
     if (!storage || !lnet) {
@@ -7260,6 +7777,7 @@ path_judge(const char *root,
      * mark may reach a server, or leave by a netdev, it dropped (rc8.32: each list by its own mark)
      */
     const char *uwhy = lists_unchecked(out->flags, &lists);
+    uwhy = vwhy && vwhy[0] ? vwhy : uwhy; /* rc8.34.5: two VRFs first, the screen's own doubt */
     if (uwhy) {
         out->flags |= NIQL_REMOTE_CF_UNCHECKED;
     }
@@ -7312,13 +7830,17 @@ niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_p
         goto out;
     }
     /* The holder, the first by name, of every address the host holds; else the main table's
-     * longest matching route. */
+     * longest matching route. rc8.34.5: an address held in two VRFs is unchecked (path_vrfs). */
     path_holder ph = {.ip = ip};
     r = ifaddrs4_each(root, path_holder_fn, &ph);
     if (r < 0) {
         goto out;
     }
     const char *dev = ph.dev[0] ? ph.dev : NULL;
+    char vwhy[160] = "";
+    if (ph.more) {
+        path_vrfs(root, ip, vwhy, sizeof vwhy);
+    }
     int nroutes = topo_routes(root, &routes, defaults, &rwhy, NULL);
     if (nroutes < 0) {
         r = nroutes;
@@ -7337,7 +7859,7 @@ niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_p
         r = -ENOSPC;
         goto out;
     }
-    r = path_judge(root, routes, nroutes, rwhy, w6, defaults, dev, len, rule, out);
+    r = path_judge(root, routes, nroutes, rwhy, w6, defaults, dev, len, rule, vwhy, out);
 out:
     free(routes);
     free(defaults);
@@ -7386,7 +7908,7 @@ niqlr_sys_netdev_check(const char *root, const char *name, uint32_t rule, niql_r
             stat(path, &st) == 0 && S_ISDIR(st.st_mode);
     }
     if (have) {
-        r = path_judge(root, routes, nroutes, rwhy, w6, defaults, name, len, rule, out);
+        r = path_judge(root, routes, nroutes, rwhy, w6, defaults, name, len, rule, NULL, out);
     }
 out:
     free(routes);
@@ -8366,6 +8888,116 @@ niqlr_sys_route_any(uint32_t dst, int oif, uint32_t from, uint32_t *src, int *ou
     return rtnl_exchange(fd, fake, fake_arg, &req, off, from, src, out_oif);
 }
 
+/* rc8.34.5 (fabric ports, piece 3): the kernel's exact-match route (RTM_F_FIB_MATCH, as UCX asks
+ * it) from src out of netdev oif to dst: a lookup that takes only next hops through oif, so a
+ * default route on another netdev never answers it. A unicast route, not a default one, with a
+ * next hop through oif proves dst is reached through that port by a route of its own (a rail's
+ * /31 neighbour, a plane's /16 via the leaf). 0 for such a route; -ENETUNREACH for none (the
+ * kernel's EHOSTUNREACH or ENETUNREACH: no route through oif; a default route; another type; a
+ * route naming no next hop through oif); or the -errno it could not be asked or read with. *len:
+ * the matched route's prefix length, -1 none. Before Linux 4.13 the kernel ignores the flag and
+ * names its cached route, whose prefix length is always 32: the check then proves only a route
+ * through oif. */
+int
+niqlr_sys_route_own(uint32_t src, int oif, uint32_t dst, int *len) {
+    *len = -1;
+    if (oif <= 0) {
+        return -EINVAL;
+    }
+    rtnl_req req;
+    size_t off;
+    const uint32_t ifx = (uint32_t)oif;
+    int r = rtnl_route_req(&req, dst, &off);
+    req.r.flags = RTNL_F_FIB_MATCH;
+    if (r == 0 && src) { /* its source rules (ip rule from) choose the table, as for the QP's */
+        req.r.src_len = 32;
+        r = rtnl_put(req.attrs, sizeof req.attrs, &off, RTNL_A_SRC, &src, 4);
+    }
+    if (r == 0) {
+        r = rtnl_put(req.attrs, sizeof req.attrs, &off, RTNL_A_OIF, &ifx, 4);
+    }
+    if (r < 0) {
+        return r;
+    }
+    const size_t rl = offsetof(rtnl_req, attrs) + off;
+    req.h.nlmsg_len = (uint32_t)rl;
+
+    union { /* h: the alignment of the messages in b */
+        struct nlmsghdr h;
+        uint8_t b[4096];
+    } reply;
+
+    const ssize_t n = rtnl_ask(&req, rl, reply.b, sizeof reply.b);
+    if (n < 0) {
+        return (int)n;
+    }
+    int left = (int)n;
+    for (const struct nlmsghdr *h = (const struct nlmsghdr *)(const void *)reply.b;
+         NLMSG_OK(h, left);
+         h = NLMSG_NEXT(h, left)) {
+        if (h->nlmsg_seq != 1) {
+            continue;
+        }
+        if (h->nlmsg_type == NLMSG_ERROR) {
+            const struct nlmsgerr *e = NLMSG_DATA(h);
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof *e) || e->error >= 0) {
+                return -EPROTO;
+            }
+            return e->error == -EHOSTUNREACH ? -ENETUNREACH : e->error;
+        }
+        if (h->nlmsg_type != RTNL_NEWROUTE ||
+            h->nlmsg_len < NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)))) {
+            continue;
+        }
+        rtnl_rtmsg rm;
+        memcpy(&rm, NLMSG_DATA(h), sizeof rm);
+        const uint8_t *p = (const uint8_t *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(rtnl_rtmsg));
+        size_t rest = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)));
+        uint32_t hops[ROUTE6_HOPS], nhid = 0;
+        int nh = 0, over = 0;
+        while (rest >= (size_t)NLA_HDRLEN) {
+            struct nlattr a;
+            memcpy(&a, p, sizeof a);
+            if (a.nla_len < NLA_HDRLEN || a.nla_len > rest) {
+                return -EPROTO;
+            }
+            const int type = a.nla_type & NLA_TYPE_MASK;
+            const uint8_t *q = p + NLA_HDRLEN;
+            const size_t qr = a.nla_len - NLA_HDRLEN;
+            if (type == RTNL_A_OIF && qr == 4) {
+                uint32_t x;
+                memcpy(&x, q, 4);
+                if (x) {
+                    route6_hop(x, hops, &nh, &over);
+                }
+            } else if (type == RTNL_A_NH_ID && qr == 4) {
+                memcpy(&nhid, q, 4);
+            } else if (type == RTNL_A_MULTIPATH && rtnl_hops(q, qr, hops, &nh, &over) < 0) {
+                return -EPROTO;
+            }
+            const size_t step = NLA_ALIGN(a.nla_len);
+            if (step >= rest) {
+                break;
+            }
+            p += step;
+            rest -= step;
+        }
+        if (!nh && !over && nhid) {
+            const int nr = route6_nexthop(nhid, 0, hops, &nh, &over);
+            if (nr < 0 && nr != -ENODEV) {
+                return nr;
+            }
+        }
+        *len = rm.dst_len;
+        int through = 0;
+        for (int k = 0; k < nh && !through; ++k) {
+            through = hops[k] == ifx;
+        }
+        return rm.type == RTNL_UNICAST && rm.dst_len > 0 && through ? 0 : -ENETUNREACH;
+    }
+    return -EPROTO;
+}
+
 /* A netdev's kind (IFLA_INFO_KIND: "vrf", "bond", "team", "openvswitch"; "" for a device with
  * none, a physical port), from the kernel: RTM_GETLINK by name (IFLA_IFNAME), its answer's
  * IFLA_LINKINFO. With the test's stand-in for link requests (niql_test_set_rtnl_link) when one is
@@ -8537,6 +9169,14 @@ niqlr_sys_route_any(uint32_t dst, int oif, uint32_t from, uint32_t *src, int *ou
     return 1;
 }
 
+/* Nor an exact-match one: no route of its own is proven (tier 3 is Linux only, as the topology). */
+int
+niqlr_sys_route_own(uint32_t src, int oif, uint32_t dst, int *len) {
+    (void)src, (void)oif, (void)dst;
+    *len = -1;
+    return -ENOTSUP;
+}
+
 #if NIQL_TEST_HOOKS
 void
 niql_test_set_rtnl(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
@@ -8655,6 +9295,20 @@ niqlr_sys_addr_master(const char *root,
                       char *master,
                       size_t mcap) {
     (void)root, (void)family, (void)addr, (void)ifname, (void)ifcap, (void)master, (void)mcap;
+    return -ENOTSUP;
+}
+
+int
+niqlr_sys_card_vrf(const char *root,
+                   const char *dev,
+                   int port,
+                   const uint8_t addr[16],
+                   char *ifname,
+                   size_t ifcap,
+                   char *master,
+                   size_t mcap) {
+    (void)root, (void)dev, (void)port, (void)addr, (void)ifname, (void)ifcap, (void)master;
+    (void)mcap;
     return -ENOTSUP;
 }
 

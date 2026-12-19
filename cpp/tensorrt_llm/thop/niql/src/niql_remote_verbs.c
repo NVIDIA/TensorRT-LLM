@@ -45,6 +45,7 @@
 
 #if NIQL_REMOTE_HAVE_VERBS
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -88,7 +89,12 @@ struct niqlr_verbs_dom {
     uint32_t max_msg; /* the port's largest message; 0 when the provider does not say */
     union ibv_gid gid;
     int vector, irq, irq_cpu, affine, num_vectors;
+    int tc,
+        sl; /* rc8.34.5: the traffic class and service level its queue pairs take (port_class) */
 };
+
+static void
+port_class(niql_remote_domain *d, struct niqlr_verbs_dom *v);
 
 struct niqlr_verbs_ep {
     struct ibv_comp_channel *ch; /* RECV role */
@@ -235,6 +241,11 @@ pick_fabric(niql_remote_domain *d, struct niqlr_verbs_dom *v, int *err) {
         } else if (t->choice < 0) {
             d->info.fabric_why = t->why;
             why = t->ncards ? NIQL_REMOTE_R_NOT_FABRIC : NIQL_REMOTE_R_NO_DEVICE;
+        } else if (t->cards[t->choice].tier == 3) {
+            /* rc8.34.5 (fabric ports, piece 3): a card by elimination is a team's, which proves
+             * each peer's route (niql_team); a domain's peers come without one: none, as before */
+            d->info.fabric_why = NIQL_REMOTE_X_NOT_FABRIC;
+            why = NIQL_REMOTE_R_NOT_FABRIC;
         } else {
             const niql_remote_card *c = &t->cards[t->choice];
             snprintf(v->dev, sizeof v->dev, "%s", c->device);
@@ -439,6 +450,7 @@ niqlr_verbs_domain_open(niql_remote_domain *d) {
         free_dom(v);
         return;
     }
+    port_class(d, v);
     v->pd = v->I.alloc_pd(v->ctx);
     if (!v->pd) {
         reason(d, NIQL_REMOTE_R_RESOURCES, errno);
@@ -665,6 +677,84 @@ fail:
     return r;
 }
 
+/* rc8.34.5 (fabric ports, piece 2): a whole number 0 to max at s, after leading spaces, ending at a
+ * space, newline or the end; -1 otherwise. */
+static long
+class_value(const char *s, long max) {
+    while (*s == ' ') {
+        ++s;
+    }
+    char *end;
+    errno = 0;
+    const long x = isdigit((unsigned char)*s) ? strtol(s, &end, 10) : -1;
+    return x < 0 || x > max || errno || (*end && *end != ' ' && *end != '\n') ? -1 : x;
+}
+
+/* rc8.34.5 (fabric ports, piece 2): the class NCCL's own queue pairs take, so that NIQL's RDMA
+ * shares the job's (Spectrum-X runs a lossless, congestion-controlled class: NCCL_IB_TC=96 in
+ * production). The traffic class: NCCL_IB_TC (the environment or NCCL's configuration files,
+ * niqlr_nccl_value), else the port's configured default: the RDMA CM's default ToS (configfs, where
+ * root made the device's group), else the device's tc setting
+ * (/sys/class/infiniband/<dev>/tc/<port>/traffic_class, "Global tclass=N" once set); else 0. The
+ * service level: NCCL_IB_SL, else 0, NCCL's default too. All read-only, none needs privilege. A
+ * value out of range is no value (a warning). rc8.34.4 sent class 0 and level 0 always. */
+static void
+port_class(niql_remote_domain *d, struct niqlr_verbs_dom *v) {
+    const char *root = d->o.sys_root;
+    char b[1024], path[256], t[128];
+    const char *from = "no setting";
+    v->tc = v->sl = 0;
+    const char *e = niqlr_nccl_value(root, "NCCL_IB_TC", b, sizeof b);
+    long x = e && *e ? class_value(e, 255) : -1;
+    if (x >= 0) {
+        v->tc = (int)x;
+        from = "NCCL_IB_TC";
+    } else {
+        if (e && *e) {
+            niql__log(NIQL_LOG_WARN,
+                      "niql_remote: verbs: NCCL_IB_TC \"%.32s\" is no class (0 to 255)",
+                      e);
+        }
+        snprintf(path,
+                 sizeof path,
+                 "/sys/kernel/config/rdma_cm/%s/ports/%d/default_roce_tos",
+                 v->dev,
+                 v->port);
+        x = niqlr_sys_read(root, path, t, sizeof t) > 0 ? class_value(t, 255) : -1;
+        if (x >= 0) {
+            v->tc = (int)x;
+            from = "the RDMA CM's default ToS";
+        } else {
+            snprintf(
+                path, sizeof path, "/sys/class/infiniband/%s/tc/%d/traffic_class", v->dev, v->port);
+            const int got = niqlr_sys_read(root, path, t, sizeof t);
+            const char *c = got > 0 ? strstr(t, "tclass=") : NULL;
+            x = c ? class_value(c + 7, 255) : got > 0 ? class_value(t, 255) : -1;
+            if (x >= 0) {
+                v->tc = (int)x;
+                from = "the device's tc setting";
+            }
+        }
+    }
+    e = niqlr_nccl_value(root, "NCCL_IB_SL", b, sizeof b);
+    x = e && *e ? class_value(e, 15) : -1;
+    if (x >= 0) {
+        v->sl = (int)x;
+    } else if (e && *e) {
+        niql__log(NIQL_LOG_WARN,
+                  "niql_remote: verbs: NCCL_IB_SL \"%.32s\" is no service level (0 to 15)",
+                  e);
+    }
+    niql__log(NIQL_LOG_INFO,
+              "niql_remote: verbs: %s port %d: traffic class %d (%s), service level %d%s",
+              v->dev,
+              v->port,
+              v->tc,
+              from,
+              v->sl,
+              v->sl ? " (NCCL_IB_SL)" : "");
+}
+
 /* An RC queue pair to INIT: SEND/RECV only, no remote memory access. 0 or -errno. */
 static int
 qp_init(niql_remote_domain *d, struct ibv_qp *qp) {
@@ -688,7 +778,7 @@ qp_rts(niql_remote_domain *d, struct ibv_qp *qp, uint32_t my_psn, const niqlr_rl
                             .path_mtu = (enum ibv_mtu)(v->mtu < peer->mtu ? v->mtu : peer->mtu),
                             .rq_psn = peer->psn,
                             .dest_qp_num = peer->qpn,
-                            .ah_attr = {.sl = 0, .port_num = (uint8_t)v->port},
+                            .ah_attr = {.sl = (uint8_t)v->sl, .port_num = (uint8_t)v->port},
                             .max_dest_rd_atomic = 0,
                             .min_rnr_timer = 12}; /* 0.64 ms */
     if (v->link_layer == 2) { /* RoCE: always routed by GID */
@@ -696,7 +786,7 @@ qp_rts(niql_remote_domain *d, struct ibv_qp *qp, uint32_t my_psn, const niqlr_rl
         memcpy(a.ah_attr.grh.dgid.raw, peer->gid, 16);
         a.ah_attr.grh.sgid_index = (uint8_t)v->gid_index;
         a.ah_attr.grh.hop_limit = 64;
-        a.ah_attr.grh.traffic_class = 0;
+        a.ah_attr.grh.traffic_class = (uint8_t)v->tc;
     } else { /* InfiniBand: LID; a GRH only across subnets */
         a.ah_attr.dlid = peer->lid;
         if (peer->gid_valid && memcmp(peer->gid, v->gid.raw, 8) != 0) {
@@ -704,6 +794,7 @@ qp_rts(niql_remote_domain *d, struct ibv_qp *qp, uint32_t my_psn, const niqlr_rl
             memcpy(a.ah_attr.grh.dgid.raw, peer->gid, 16);
             a.ah_attr.grh.sgid_index = (uint8_t)v->gid_index;
             a.ah_attr.grh.hop_limit = 64;
+            a.ah_attr.grh.traffic_class = (uint8_t)v->tc;
         }
     }
     niqlr_ibv *I = &v->I;

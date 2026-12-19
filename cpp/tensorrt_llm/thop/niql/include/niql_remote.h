@@ -165,8 +165,10 @@ typedef struct niql_remote_domain_opts {
                     in its affinity; else NIQL_REMOTE_R_NO_CPU for
                     VERBS under AFFINE_ONLY) */
     int32_t comp_vector; /* -1: auto (affine to cpu, else 0); >= 0: forced */
-    const char *device; /* RDMA device name; NULL: auto (NUMA-local first) */
-    int32_t port; /* 0: first ACTIVE port */
+    /* RDMA device name; NULL: auto (NUMA-local first). rc8.34.5: with port, also the card whose VRF
+     * the TCP binds of an IPv4 local_ip take (see local_ip) */
+    const char *device;
+    int32_t port; /* 0: first ACTIVE port (for VERBS; the TCP binds take no card without one) */
     int32_t gid_index; /* -1: auto (RoCE v2 GID of local_ip; IB: 0) */
     /* This host's peer-reachable IPv4/IPv6: TCP bind address and RoCE GID selector; NULL: TCP
      * cannot receive, and RoCE takes the first RoCE v2 IPv4 GID. An address that only interfaces
@@ -174,15 +176,18 @@ typedef struct niql_remote_domain_opts {
      * plain bind would do. A VRF is a netdev whose IFLA_INFO_KIND is "vrf" (a bond, bridge, team
      * or Open vSwitch master is none); an interface is in one when its master is one, and the VRF
      * device itself, holding the address, is its own VRF. A labelled address ("eth0:1") is its
-     * netdev's (eth0). With holders in two VRFs, the first holder by name gives the VRF. Where a
-     * holder's VRF cannot be read (its master link or sysfs directory, the kernel's answer for a
-     * kind, or the address list), the socket binds plainly only where ip_nonlocal_bind (net.ipv4,
-     * or net.ipv6 for IPv6) reads 0 and that bind succeeds; where that bind fails with
-     * EADDRNOTAVAIL, it binds inside the first holder's VRF or master NIQL could read. Otherwise
-     * it fails closed, with a warning. So with ip_nonlocal_bind 1 or unreadable, a holder lookup
-     * that fails fails every bind of the address that no bind_device pins, a way to lose the TCP
-     * tier: a receiver's plain listener, without which it does not receive over TCP (nor opens a
-     * pinned listener), and the dials of an end without a bind_device. */
+     * netdev's (eth0). A domain that names its card (device and port: the card its caller
+     * screened) binds in the VRF where that card holds the address (rc8.34.5). Without such a card,
+     * holders in two VRFs fail the bind (-ENOTUNIQ, with a warning) rather than take either;
+     * rc8.34 to rc8.34.4 took the first holder by name's. Where a holder's VRF cannot be read (its
+     * master link or sysfs directory, the kernel's answer for a kind, or the address list), the
+     * socket binds plainly only where ip_nonlocal_bind (net.ipv4, or net.ipv6 for IPv6) reads 0 and
+     * that bind succeeds; where that bind fails with EADDRNOTAVAIL, it binds inside the first
+     * holder's VRF or master NIQL could read. Otherwise it fails closed, with a warning. So with
+     * ip_nonlocal_bind 1 or unreadable, a holder lookup that fails fails every bind of the address
+     * that no bind_device pins, a way to lose the TCP tier: a receiver's plain listener, without
+     * which it does not receive over TCP (nor opens a pinned listener), and the dials of an end
+     * without a bind_device. */
     const char *local_ip;
     uint32_t max_msg; /* largest message, bytes; 0 = 256 */
     uint32_t recv_depth; /* receives kept posted per RECV endpoint; 0 = 16 */
@@ -190,6 +195,11 @@ typedef struct niql_remote_domain_opts {
     int32_t rnr_retry; /* -1: 7 (retry forever); 0..6 for fault tests */
     int32_t ack_timeout; /* -1: 14 (about 67 ms per try); IB local ACK timeout */
     int32_t retry_cnt; /* -1: 7 */
+    /* rc8.34.5: a queue pair's RoCE traffic class is NCCL_IB_TC (the environment, else NCCL's
+     * configuration files, as niql_remote_topo_opts.job_devices reads NCCL_IB_HCA), else the port's
+     * configured default (the RDMA CM's default_roce_tos in configfs, else the device's tc
+     * setting in sysfs; both read without privilege), else 0, the RDMA traffic class NCCL's
+     * own lands in; its service level NCCL_IB_SL (0 to 15), else 0. The domain logs both. */
     const char *verbs_lib; /* NULL: "libibverbs.so.1" (tests: a fake provider) */
     const char *sys_root; /* NULL: "" (tests: a fake /sys and /proc tree) */
     const char *gpu_pci; /* the caller's GPU as a PCI address ("0000:1b:00.0"; NVML's 8-digit
@@ -233,7 +243,9 @@ typedef struct niql_remote_info {
     uint32_t mtu; /* IB MTU enum (1..5) */
     uint32_t memlock_kib; /* soft RLIMIT_MEMLOCK in KiB; UINT32_MAX = unlimited */
     int32_t park_cpu; /* PARK_ON_IRQ_CPU: the CPU sleeps are pinned to, else -1 */
-    /* NIQL_REMOTE_F_FABRIC: the chosen card's tier (1 or 2), 0 none or without the flag. */
+    /* NIQL_REMOTE_F_FABRIC: the chosen card's tier (1 or 2), 0 none or without the flag. A card
+     * the topology takes by elimination (tier 3, rc8.34.5) is none here (NIQL_REMOTE_R_NOT_FABRIC,
+     * as before): a domain's peers come without the team's per-peer route proof. */
     int32_t fabric_tier;
     int32_t fabric_why; /* ... NIQL_REMOTE_X_* when no card was chosen */
     /* The TCP pin (niql_remote_open_ep's bind_device). */
@@ -566,15 +578,29 @@ niql_remote_reason_name(int32_t reason);
  * started, while NIQL matches the addresses of its caller's namespace as they are now. A
  * card is a fabric card when it also has fabric evidence: InfiniBand; a netdev enslaved to an L3
  * master (a VRF: a rail's plane); the job's own list names it (NCCL_IB_HCA, NCCL's syntax with ^
- * and =; else UCX_NET_DEVICES when it names an RDMA device); or it is some GPU's nearest card
- * behind a shared PCIe switch (PIX or PXB). A job list, when set, also narrows: a card it does not
- * name is not chosen. For the caller: tier 1 is its GPU's card behind a shared switch; tier 2 every
- * other fabric card on its NUMA node. The choice is the first of tier 1, else of tier 2, by name
- * and port. rc8.34: a card whose port state, or whose device's ports, cannot be read is kept but
- * never chosen (NIQL_REMOTE_X_SCAN, unchecked); it fails the caller's choice only where it could
- * have been that choice. Nothing is chosen by host name or by a device or netdev name pattern.
- * opts.devices, an operator's ordered list, replaces the evidence and the tiers, but not the never
- * rules.
+ * and =, where NCCL reads it: the environment, else $NCCL_CONF_FILE or ~/.nccl.conf, then
+ * /etc/nccl.conf; else UCX_NET_DEVICES, then NIXL_UCX_NET_DEVICES, when it names an RDMA device);
+ * or it is some GPU's nearest card behind a shared PCIe switch (PIX or PXB). A job list, when set,
+ * also narrows: a card it does not name is not chosen. rc8.34.5: an inclusion list naming no RDMA
+ * device on this host is no list (a warning; NCCL itself would stay on sockets with it). For the
+ * caller: tier 1 is its GPU's card behind a shared switch; tier 2 every other fabric card on its
+ * NUMA node. The choice is the first of tier 1, else of tier 2, by name and port.
+ * rc8.34.5, tier 3, by elimination: on a host with no list (no operator's, no job's), no fabric
+ * evidence on any card, and read whole (every list the rules read, every card with its netdevs,
+ * every GPU and PCI function; no card past the cut), each ACTIVE RoCE v2 port whose GID is an IPv4
+ * address that its GID's netdev holds in the caller's network namespace qualifies when the storage
+ * rule's checks (below) find no storage use on it and no never rule holds; then only if every such
+ * port has the same link rate, MTU and prefix length (rails are built alike; a port that differs,
+ * or whose facts cannot be read, may be a stray network's, so then none qualifies, and the line
+ * says why). Tier 3 is a qualifying port on the caller's NUMA node, the choice where tiers 1 and
+ * 2 are empty. A card by elimination is a team's alone (niql_remote_team_open), which proves each
+ * peer's route; niql_endpoint_describe and NIQL_REMOTE_F_FABRIC take none (not-fabric). The
+ * residual risk: a storage network NIQL sees no use of (nothing mounted) whose peers are routed
+ * alike; a job or operator list overrides. rc8.34: a card whose port state, or whose device's
+ * ports, cannot be read is kept but never chosen (NIQL_REMOTE_X_SCAN, unchecked); it fails the
+ * caller's choice only where it could have been that choice. Nothing is chosen by host name or by a
+ * device or netdev name pattern. opts.devices, an operator's ordered list, replaces the evidence
+ * and the tiers, but not the never rules.
  *
  * A second rule, NIQL_REMOTE_RULE_STORAGE, chosen per call (opts.rule), replaces the
  * evidence by the storage use found on each card, so that a plain RoCE port with no storage use
@@ -744,7 +770,8 @@ typedef struct niql_remote_card {
     int32_t gpu; /* the first GPU (index in gpus[]) whose card it is, -1 none */
     int32_t dist; /* to the caller's GPU, NIQL_REMOTE_DIST_* */
     int32_t fabric; /* 1: a fabric card (evidence, and no never rule), wherever its socket */
-    int32_t tier; /* for the caller: 1 its GPU's card, 2 another fabric card on its node, 0 none */
+    int32_t tier; /* for the caller: 1 its GPU's card, 2 another fabric card on its node, 3
+                     (rc8.34.5) a card on its node by elimination, 0 none */
     int32_t why; /* NIQL_REMOTE_X_* when tier is 0 */
     int32_t gid_index; /* the GID an endpoint on this card uses, -1 none (from every GID) */
     int32_t ngids; /* GIDs recorded (IB: index 0; Ethernet: RoCE v2 GIDs), at most 8: the first
@@ -779,9 +806,11 @@ typedef struct niql_remote_topo_opts {
     const char *local_ip; /* prefer the RoCE v2 GID of this address (as domain opts), NULL none */
     const char *devices; /* as niql_remote_domain_opts.devices */
     const char *sys_root; /* NULL: "" (tests: a fake /sys and /proc tree) */
-    /* The job's list, NCCL_IB_HCA's syntax; NULL: from the environment (NCCL_IB_HCA, else
-     * UCX_NET_DEVICES when it names an RDMA device); "": none. A receiving domain reads the
-     * environment. */
+    /* The job's list, NCCL_IB_HCA's syntax; NULL: where NCCL reads it (NCCL_IB_HCA from the
+     * environment, else $NCCL_CONF_FILE or ~/.nccl.conf, then /etc/nccl.conf), else
+     * UCX_NET_DEVICES, then NIXL_UCX_NET_DEVICES, when it names an RDMA device; "": none. rc8.34.5:
+     * an inclusion list that names no RDMA device on this host is ignored, with a warning, as if
+     * none. A receiving domain reads the environment. */
     const char *job_devices;
     /* NIQL_REMOTE_RULE_* (0: the library's default). */
     uint32_t rule;
@@ -871,13 +900,16 @@ niql_remote_why_name(int32_t why);
  * rule), the storage scan could not allocate its lists (rc8.34), an LNet networks parameter is
  * unreadable or cut (past 64 KiB or at the sysfs page), an LNet network names no interface NIQL can
  * resolve (rc8.34), or more than 64 netdevs reach the servers, carry default routes, or are named
- * by LNet; each list judged by its own mark). The holder is looked for among every address the
- * host holds (rc8.34's re-review: the first 256 alone before). sys_root as niql_remote_topo_opts
- * (NULL: ""). 0; -ENODEV when no device holds or routes the address; -EAFNOSUPPORT (IPv6);
- * -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address list's -errno (getifaddrs, when no
- * <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It applies the library's default rule
- * (NIQL_REMOTE_RULE_DEFAULT): with the storage rule, *flags also holds the storage checks of
- * niql_remote_path_check. */
+ * by LNet; each list judged by its own mark; rc8.34.5: or the address's holders span two VRFs, or
+ * one in a VRF beside one whose VRF cannot be read, which leaves which holder's path a socket of
+ * the address takes unsaid, as the TCP bind refuses it; the first holder by name is still named).
+ * The holder is looked for among every address the host holds (rc8.34's re-review: the first 256
+ * alone before). A holder in no VRF beside one in a VRF is not two VRFs. sys_root as
+ * niql_remote_topo_opts (NULL: ""). 0; -ENODEV when no device holds or routes the address;
+ * -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address list's -errno
+ * (getifaddrs, when no <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It applies the
+ * library's default rule (NIQL_REMOTE_RULE_DEFAULT): with the storage rule, *flags also holds the
+ * storage checks of niql_remote_path_check. */
 NIQL_API int32_t
 niql_remote_path_rules(const char *sys_root,
                        const char *ipv4,
@@ -1402,7 +1434,8 @@ typedef struct niql_pair_card {
     char ipv4[16]; /* a socket's address on this card: IPoIB's, or the RoCE v2 GID's; "" none */
     char vrf[32]; /* that netdev's L3 master, "" none */
     int32_t port;
-    int32_t tier; /* for the endpoint: 1 its GPU's card, 2 a card on its NUMA node, 0 none */
+    int32_t tier; /* for the endpoint: 1 its GPU's card, 2 a card on its NUMA node, 0 none (never
+                     3: a card by elimination is a team's alone, rc8.34.5) */
     /* tier 0: NIQL_REMOTE_X_*, the topology's or (rc8.34) describe's own: NIQL_REMOTE_X_SCAN from
      * its affinity tie-break, NIQL_REMOTE_X_RESOURCES when memory ran out */
     int32_t why;
@@ -1646,17 +1679,22 @@ niql_struct_size(const char *name);
  * frame on a socket per remote reader, written by the writer's progress thread) when each has a
  * TCP address, else the team declines (NIQL_TEAM_R_REMOTE; info names the member and errno) and
  * runs stock. A member's card is the remote tier's for a pair (niql_endpoint_describe's, for its
- * CPU: one the card rule passes, on its NUMA node), one card for both kinds: its RDMA link opens on
- * it, and its address (IPoIB's, or the RoCE v2 GID's) is the TCP address unless opts.tcp_if names
- * one. Either address must pass the path screen (niql_remote_path_check), and each TCP end's
- * route to its peer must leave by its own address's netdev (the source the kernel picks for that
- * connection), or the team declines (ENETUNREACH). A TCP team carries from
- * max(T, tcp_from): the measured cost of the thread's wake after a gap; a team whose slots are
- * smaller than tcp_from offers no TCP link (the writer's errno ERANGE). A remote reader keeps one
- * receive per slot and gives each back with a credit once it released the message; the writer
- * fills a slot only when every link has a free receive, parked for a credit up to its deadline. A
- * team with remote readers sets up in four rounds: the last carries each link's HELLO (over TCP,
- * each reader accepts the writer's connection in that round, so members' steps may run apart).
+ * CPU: one the card rule passes, on its NUMA node; rc8.34.5, also one by elimination, tier 3, on a
+ * host with no fabric evidence), one card for both kinds: its RDMA link opens on it, and its
+ * address (IPoIB's, or the RoCE v2 GID's) is the TCP address unless opts.tcp_if names one. From a
+ * tier-3 card each RDMA link needs the kernel's exact-match route (RTM_F_FIB_MATCH) from the card's
+ * address, out its netdev, to the peer's GID address: a route through that netdev that is not a
+ * default one (a rail's neighbour, a plane's route via the leaf), else the team declines
+ * (ENETUNREACH), as for TCP's route. Either address must pass the path screen
+ * (niql_remote_path_check), and each TCP end's route to its peer must leave by its own address's
+ * netdev (the source the kernel picks for that connection), or the team declines (ENETUNREACH). A
+ * TCP team carries from max(T, tcp_from): the measured cost of the thread's wake after a gap; a
+ * team whose slots are smaller than tcp_from offers no TCP link (the writer's errno ERANGE). A
+ * remote reader keeps one receive per slot and gives each back with a credit once it released the
+ * message; the writer fills a slot only when every link has a free receive, parked for a credit up
+ * to its deadline. A team with remote readers sets up in four rounds: the last carries each link's
+ * HELLO (over TCP, each reader accepts the writer's connection in that round, so members' steps may
+ * run apart).
  *
  * Same-node readers share one ring (niql_ring, layout ABI 1). Each slot holds a near copy (the
  * writer's socket) and, from socket_ring_from, a far copy (the far readers' socket); the slot's
