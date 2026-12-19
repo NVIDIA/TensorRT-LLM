@@ -46,9 +46,14 @@ DEFAULT_QK = "nvfp4"
 # up to the compensation channels of the QK build.
 COMP_CHANNELS = 64
 MXFP8_COMP_CHANNELS = 64
-# Fused Q/K smoothing (prepare: qk_smoothing=True): K is centered by its sampled mean m, then channel c of Q is
-# multiplied and channel c of (K - m) divided by d_c = clamp(sqrt(rms(K_c - m_c) / rms(Q_c)), 1 / MAX_FACTOR,
-# MAX_FACTOR). Dead channels where both RMS magnitudes are below MIN_RMS keep d_c = 1.
+# Fused Q/K smoothing (prepare: qk_smoothing=True): over a deterministic stratified draw of up to
+# QK_SMOOTHING_SAMPLE_ROWS tokens (QK_SMOOTHING_EDGE_ROWS leading, strided interior, and QK_SMOOTHING_EDGE_ROWS
+# trailing tokens), K is centered by m_safe (mean bounded by the midrange toward zero so neither peak magnitude nor
+# second moment increases), then channel c of Q is multiplied and channel c of (K - m_safe) divided by
+# d_c = clamp(sqrt((s_K(c) + eps) / (s_Q(c) + eps)), 1 / MAX_FACTOR, MAX_FACTOR), where s(c) = max_i |x_{i,c}| /
+# (rho_L0.5(x_i) + eps) and rho_L0.5(x_i) = (mean_d sqrt(|x_{i,d}|))^2. Dead channels keep d_c = 1.
+QK_SMOOTHING_SAMPLE_ROWS = 512
+QK_SMOOTHING_EDGE_ROWS = 64
 QK_SMOOTHING_MIN_RMS = 1.0e-6
 QK_SMOOTHING_MAX_FACTOR = 32.0
 # Per-(batch, head) record of fused Q/K smoothing: d and 1 / d as BF16 [128] each, then rotated center c as FP32 [128].

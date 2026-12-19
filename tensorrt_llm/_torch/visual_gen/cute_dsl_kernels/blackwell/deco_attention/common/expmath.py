@@ -28,13 +28,21 @@ from cutlass.cute.typing import (
     Float32,
     Int16,
     Int32,
+    Int64,
     Uint16,
     Uint32,
 )
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .. import target
-from ..constants import E4M3_MAX, QK_SMOOTHING_MAX_FACTOR, QK_SMOOTHING_MIN_RMS, SUBNORMAL_ULPS
+from ..constants import (
+    E4M3_MAX,
+    QK_SMOOTHING_EDGE_ROWS,
+    QK_SMOOTHING_MAX_FACTOR,
+    QK_SMOOTHING_MIN_RMS,
+    QK_SMOOTHING_SAMPLE_ROWS,
+    SUBNORMAL_ULPS,
+)
 from .dsl import (
     FPRoundingMode,
     SaturationMode,
@@ -163,21 +171,50 @@ def scale_bf16x2(x, a):
     return Int32(bf16x2(*cute.arch.mul_packed_f32x2((lo, hi), (a, a))))
 
 
-def smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live):
-    """Return (d_bits, d_q, inv_bits, d_k) for one channel under fused Q/K smoothing (constants.py).
+def ht512_token(sample, valid_count):
+    """Return the token in [0, max(valid_count - 1, 0)] for slot `sample` in [0, min(valid_count, 512)) of the
+    deterministic head-interior-tail stratified draw over `valid_count` valid prefix tokens."""
+    total = Int32(QK_SMOOTHING_SAMPLE_ROWS)
+    edge = Int32(QK_SMOOTHING_EDGE_ROWS)
+    mid_end = Int32(QK_SMOOTHING_SAMPLE_ROWS - QK_SMOOTHING_EDGE_ROWS)
+    denom = Int64(QK_SMOOTHING_SAMPLE_ROWS - 2 * QK_SMOOTHING_EDGE_ROWS - 1)
+    n = cutlass.max(valid_count, Int32(1))
+    mid_span = Int64(cutlass.max(n - Int32(2 * QK_SMOOTHING_EDGE_ROWS + 1), Int32(0)))
+    mid_idx = Int64(cutlass.max(sample - edge, Int32(0)))
+    mid_tok = edge + Int32((mid_idx * mid_span) // denom)
+    tail_tok = n - total + sample
+    strat = Int32(
+        cutlass.select_(
+            sample < edge,
+            sample,
+            Int32(cutlass.select_(sample >= mid_end, tail_tok, mid_tok)),
+        )
+    )
+    tok = Int32(cutlass.select_(n <= total, sample, strat))
+    return cutlass.max(cutlass.min(tok, n - Int32(1)), Int32(0))
 
-    ga_diag, gk_diag are the diagonal sums (or mean outer products with nq_f = nk_f = 1, sa = m) of Q and K;
-    d_q and d_k are the exact FP32 values of the rounded BF16 bits d_bits and inv_bits.
-    """
+
+def safe_k_center(mu, hi, lo):
+    """Return m_safe for channel mean `mu` and sampled bounds [`lo`, `hi`]: sign(mu) * min(|mu|, |(hi + lo) / 2|)
+    when mu and (hi + lo) / 2 share a strict sign, else 0."""
+    zero = Float32(0.0)
+    mid = Float32(0.5) * (hi + lo)
+    mag = cute.arch.fmin(cute.math.abs(mu), cute.math.abs(mid))
+    signed = Float32(cutlass.select_(mu >= zero, mag, -mag))
+    ok = (mu * mid > zero) & (signed - signed == zero)
+    return Float32(cutlass.select_(ok, signed, zero))
+
+
+def smoothing_factors(s_q, s_k, live):
+    """Return (d_bits, d_q, inv_bits, d_k) for one channel from its Row-L0.5 relative peaks `s_q` and `s_k`
+    (constants.py); d_q and d_k are the exact FP32 values of the rounded BF16 bits d_bits and inv_bits."""
     one = Float32(1.0)
     zero = Float32(0.0)
-    rms_q = cute.math.sqrt(cute.arch.fmax(ga_diag / nq_f, zero))
-    rms_k = cute.math.sqrt(cute.arch.fmax((gk_diag - (sa + sa) * m + nk_f * m * m) / nk_f, zero))
-    min_rms = Float32(QK_SMOOTHING_MIN_RMS)
+    eps = Float32(QK_SMOOTHING_MIN_RMS)
     max_f = Float32(QK_SMOOTHING_MAX_FACTOR)
     inv_max_f = Float32(1.0 / QK_SMOOTHING_MAX_FACTOR)
-    active = (live != 0) & ((rms_q >= min_rms) | (rms_k >= min_rms))
-    ratio = rms_k / cute.arch.fmax(rms_q, Float32(1.0e-30))
+    active = (live != 0) & ((s_q > eps) | (s_k > eps))
+    ratio = (s_k + eps) / (s_q + eps)
     d_raw = cute.arch.fmin(cute.arch.fmax(cute.math.sqrt(ratio), inv_max_f), max_f)
     d = Float32(cutlass.select_(active & (d_raw - d_raw == zero), d_raw, one))
     d_bits = d.to(BFloat16).bitcast(Uint16)
@@ -185,6 +222,13 @@ def smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live):
     inv_bits = (one / d_q).to(BFloat16).bitcast(Uint16)
     d_k = u2f(inv_bits.to(Uint32) << Uint32(16))
     return d_bits, d_q, inv_bits, d_k
+
+
+def halfwarp_sum(x):
+    """Return the sum of the f32 x over a 16-lane half-warp, by four butterfly shuffles."""
+    for o in (8, 4, 2, 1):
+        x = x + cute.arch.shuffle_sync_bfly(x, offset=Int32(o))
+    return x
 
 
 def warp_sum(x):

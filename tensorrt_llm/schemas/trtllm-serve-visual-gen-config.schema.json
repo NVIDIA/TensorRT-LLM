@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the\nper-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and\nquantized to fp8, or to nvfp4 on SM120.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The two compensation terms use one shared basis or two\nseparate bases estimated from sampled Q/K rows. qk_smoothing safely centers K and equalizes\nthe per-channel Row-L0.5 relative peaks of Q and K before the rotation. V is smoothed over\nblocks of keys and quantized to fp8, or to nvfp4 on SM120.",
       "not": {
         "properties": {
           "qk_dtype": {
@@ -512,8 +512,8 @@
           "type": "string"
         },
         "qk_smoothing": {
-          "default": false,
-          "description": "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation and quantization.",
+          "default": true,
+          "description": "Enable fused safe K-centering (midrange-guarded mean) followed by per-channel Row-L0.5 relative-peak Q/K equalization (clamped to [1/32, 32]) over a deterministic stratified 512-row draw before Hadamard rotation and quantization.",
           "status": "prototype",
           "title": "Qk Smoothing",
           "type": "boolean"
