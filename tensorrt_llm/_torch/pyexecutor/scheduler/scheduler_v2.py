@@ -3954,16 +3954,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Drop the generation rows from a pass that also runs context chunks.
 
         Each dropped row gives back the KV growth phase 1 gave it (the revert the
-        executor applies to a skipped attention-DP batch) and loses its overlap
-        bookkeeping (``py_batch_idx``): its previous step's sample is read on the
-        host while this context step runs, so its next step takes the host token
-        instead of a stale overlap tensor, as a resumed request does.
+        executor applies to a skipped attention-DP batch) and keeps its overlap
+        bookkeeping (``py_batch_idx``) until its previous step's sample is
+        harvested: the executor clears it once that harvest runs while this
+        context step is launched (``_process_previous_batch``), so the next step
+        takes the host token. If the fleet vetoes this step, the harvest does not
+        run and the row still reads its pending sample from the previous batch.
         """
         for req in scheduled_gen:
             self.kv_cache_manager.revert_allocate_generation(req)
             if self._joint_draft_manager is not None:
                 self._joint_draft_manager.revert_allocate_generation(req)
-            self._clear_request_runtime_state(req)
         return []
 
     def _try_preempt_for_pages(
