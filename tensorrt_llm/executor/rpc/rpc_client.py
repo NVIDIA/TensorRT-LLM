@@ -17,7 +17,7 @@ from tensorrt_llm._utils import (customized_gc_thresholds, nvtx_mark_debug,
                                  nvtx_range_debug)
 
 from ...llmapi.utils import (AsyncQueue, _SyncQueue, enable_llmapi_debug,
-                             logger_debug)
+                             logger_debug, logger_debug_enabled)
 from ...logger import logger
 from ..ipc import ZeroMqQueue
 from .rpc_common import (RPCCancelled, RPCParams, RPCRequest, RPCResponse,
@@ -289,7 +289,7 @@ class RPCClient:
                                 f"[client] Future already done for request_id: {response.request_id}, skipping"
                             )
 
-                if enable_llmapi_debug() or logger.level == 'debug':
+                if logger_debug_enabled():
                     if response.error is None:
                         logger_debug(
                             f"[client] Setting result for request_id: {response.request_id}"
@@ -381,9 +381,10 @@ class RPCClient:
                                           category="RPC"):
                         try:
                             response = await self._wait_for_response()
-                            logger_debug(
-                                f"[client] [{datetime.now().isoformat()}] Received response: {response}"
-                            )
+                            if logger_debug_enabled():
+                                logger_debug(
+                                    f"[client] [{datetime.now().isoformat()}] Received response: {response}"
+                                )
 
                             nvtx_mark_debug(
                                 f"RPC.response.{'streaming' if response.is_streaming else 'sync'}",
@@ -516,7 +517,8 @@ class RPCClient:
             finally:
                 with self._call_lock:
                     self._sending_tasks.discard(task)
-            logger_debug(f"[client] RPC Client sent request: {request}")
+            if logger_debug_enabled():
+                logger_debug(f"[client] RPC Client sent request: {request}")
             with self._call_lock:
                 if self._closed:
                     raise RPCCancelled("RPC client closed")

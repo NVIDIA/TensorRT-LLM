@@ -8,6 +8,7 @@ import errno
 import hashlib
 import inspect
 import io
+import logging
 import math
 import os
 import re
@@ -117,6 +118,13 @@ def get_current_location(skip_frames: int = 2) -> str:
         return f"{module_name}.{class_name}.{function_name}"
     else:
         return f"{module_name}.{function_name}"
+
+
+def logger_debug_enabled() -> bool:
+    """Return whether logger_debug will emit a message."""
+    return enable_llmapi_debug() or (logger.is_debug_enabled()
+                                     and logger.python_logger.isEnabledFor(
+                                         logging.DEBUG))
 
 
 def logger_debug(message,
