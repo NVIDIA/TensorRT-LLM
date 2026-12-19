@@ -401,7 +401,9 @@ class IdleNotificationUndelivered(RuntimeError):
 
     Either its send of the notice failed, or a completed loop could not
     confirm its last notices: not every rank reached teardown either, and one
-    more look after the meeting still found them unconfirmed. The error that
+    more look after the meeting still found them unconfirmed. A same-node wake
+    that fails after the notice went out counts as a failed send: the failed
+    loop closes the remote channels without confirming it. The error that
     ends the leader's loop does not reach such a follower, so the executor
     treats this error as a crashed loop whose kill does not stand down once a
     client has the error, and the world ends instead of leaving the follower
@@ -2284,7 +2286,19 @@ class IdleNotificationRuntime:
                     f"MPI idle notification: could not send a notice to remote followers ({why})"
                 ) from error
             if node_group is not None:
-                node_group.publish(value)
+                try:
+                    node_group.publish(value)
+                except Exception as error:
+                    if not direct and not senders:
+                        raise  # same-node followers alone: closing the group wakes them
+                    # This notice already went to remote followers, but a failed loop closes their
+                    # channels and queues without confirming it, which can drop it. Such a
+                    # follower stays parked, as when the send itself fails.
+                    why = _error_name(error) if isinstance(error, OSError) else type(error).__name__
+                    raise IdleNotificationUndelivered(
+                        "MPI idle notification: could not wake the same-node followers after a "
+                        f"notice went to remote followers ({why})"
+                    ) from error
 
         def open_epoch(epoch: int) -> None:
             check_owner()

@@ -5908,14 +5908,16 @@ def test_the_executor_contains_the_job_only_for_undelivered_notices(monkeypatch,
         assert gates == [gate, gate]
 
 
-@pytest.mark.parametrize("path", ["fanout", "channel", "queue"])
+@pytest.mark.parametrize("path", ["fanout", "channel", "node", "queue"])
 def test_a_notice_the_leader_cannot_send_fails_its_loop_as_undelivered(monkeypatch, path) -> None:
     """A remote follower parks until the leader's notice reaches it: its receive has no bound, and
     its hang detector is paused. When the leader's send of that notice fails (the wake group's
     send, a channel's send or a ZeroMqQueue's put), the error that ends the leader's loop never
     reaches the follower, so the leader raises IdleNotificationUndelivered from it, which keeps
     the executor's rank-crash kill armed once a client has the error. Fail-before: the send's own
-    error ended the loop, and the kill stood down once a client had it."""
+    error ended the loop, and the kill stood down once a client had it. A same-node wake that
+    fails after the channel took the notice ("node") counts as a failed send. Fail-before
+    ("node"): the wake's own error ended the loop."""
     import zmq
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
@@ -5924,8 +5926,11 @@ def test_a_notice_the_leader_cannot_send_fails_its_loop_as_undelivered(monkeypat
     error = {
         "fanout": OSError(errno.EIO, "the wake group's send failed"),
         "channel": OSError(errno.ECONNRESET, "the peer reset the connection"),
+        "node": OSError(errno.EFAULT, "the same-node wake failed"),
         "queue": zmq.ZMQError(errno.ENOTSOCK),
     }[path]
+    # Rank 0's node wake group, whose wake fails ("node").
+    group = SimpleNamespace(publish=Mock(side_effect=error), close=Mock())
     if path == "queue":
         _, _, queues, comm, executor = _held_notice_group(monkeypatch, met=False)
         worker = IdleNotificationRuntime(comm, None).worker(executor)
@@ -5964,23 +5969,49 @@ def test_a_notice_the_leader_cannot_send_fails_its_loop_as_undelivered(monkeypat
         )
         executor = _remote_executor(0, completed=False)
         tiers = [runtime.WakeTier.REMOTE] * 2
-        worker = IdleNotificationRuntime(comm, None, tiers, None, remote=("rdma",)).worker(executor)
+        worker = IdleNotificationRuntime(
+            comm, None, tiers, group if path == "node" else None, remote=("rdma",)
+        ).worker(executor)
 
         def fail_the_send() -> None:
             if path == "channel":  # the leader's channel to the follower, with no wake group
                 fabric.channels[1].send = Mock(side_effect=error)
 
-    with pytest.raises(
-        runtime.IdleNotificationUndelivered, match="could not send a notice to remote followers"
-    ) as raised:
+    match = (
+        "could not wake the same-node followers after a notice went to remote followers"
+        if path == "node"
+        else "could not send a notice to remote followers"
+    )
+    with pytest.raises(runtime.IdleNotificationUndelivered, match=match) as raised:
         with worker:
             fail_the_send()
             notification = executor.request_broadcaster.idle_notification
             notification.count(0, [], Mock(side_effect=[-1]), lambda: ["request"])
     assert raised.value.__cause__ is error
+    if path == "node":  # teardown still closes the group
+        group.close.assert_called_once_with()
     # The loop failed: its ranks do not meet, and no teardown frees the communicator.
     comm.Ibarrier.assert_not_called()
     comm.Free.assert_not_called()
+
+
+def test_a_failed_same_node_wake_without_remote_followers_keeps_its_error(monkeypatch) -> None:
+    """With same-node followers alone, a failed wake ends the loop with its own error. No notice
+    went to a remote follower, and the group's close at teardown wakes the same-node ones."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    error = OSError(errno.EFAULT, "the same-node wake failed")
+    group = SimpleNamespace(publish=Mock(side_effect=error), close=Mock())
+    comm = SimpleNamespace(gather=Mock(return_value=[None, None]), Ibarrier=Mock(), Free=Mock())
+    executor = _remote_executor(0, completed=False)
+    tiers = [runtime.WakeTier.NODE] * 2
+    worker = IdleNotificationRuntime(comm, None, tiers, group).worker(executor)
+    with pytest.raises(OSError) as raised:
+        with worker:
+            notification = executor.request_broadcaster.idle_notification
+            notification.count(0, [], Mock(side_effect=[-1]), lambda: ["request"])
+    assert raised.value is error
+    group.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
