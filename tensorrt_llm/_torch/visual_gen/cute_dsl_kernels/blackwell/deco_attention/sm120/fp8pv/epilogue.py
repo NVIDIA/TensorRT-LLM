@@ -28,22 +28,13 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 
-from ...common.expmath import RN
+from ...common.expmath import RN, quad_sum
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import LSE_LANDING_BIAS_LOG2
 from ..valid_len import live_rows, valid_len
 from .layout import EP, NTHR, QT
 
 PART_N = 68  # FP32 words per thread of a piece's partials: 64 of O, 2 anchors, 2 row sums
-
-
-def quad_sums(l0, l1):
-    """Return the row sums of the rows g and g + 8 of the lane from the partial row sums l0, l1 of the quad."""
-    l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=1)
-    l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=1)
-    l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=2)
-    l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=2)
-    return l0, l1
 
 
 @cute.jit
@@ -55,7 +46,7 @@ def store_lse(lse_ptr, anc0, anc1, l0, l1, pre, g, q, warp, qt, bb, hh, SQ, H, n
       the landing bias (constants.LSE_LANDING_BIAS_LOG2).
     * A row without weight (l = 0), or from nv on (with lengths), gets -inf.
     """
-    l0, l1 = quad_sums(l0, l1)
+    l0, l1 = quad_sum(l0, l1)
     if q == 0:
         for rr in cutlass.range_constexpr(2):
             anc, l = (anc0, l0) if rr == 0 else (anc1, l1)
@@ -84,10 +75,7 @@ def store_empty_lse(lse_ptr, lane, warp, qt, bb, hh, SQ, H):
 
 def inv_row_sums(l0, l1, q):
     """Return 1 / l of the O^T columns of the lane from the partial row sums l0, l1 of the quad (module docstring)."""
-    l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=1)
-    l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=1)
-    l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=2)
-    l1 = l1 + cute.arch.shuffle_sync_bfly(l1, offset=2)
+    l0, l1 = quad_sum(l0, l1)
     r0 = Float32(1.0) / l0
     r1 = Float32(1.0) / l1
     return (
