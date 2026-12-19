@@ -2562,15 +2562,18 @@ class KVCacheV2Scheduler(RequestScheduler):
     def release_context_admission(self, req: LlmRequest) -> None:
         """Free a first-chunk context's caches in every pool and rewind its cursor.
 
-        Its next admission then starts from a fresh prefix match.
+        Its next admission then starts from a fresh prefix match. The caches are
+        freed with ``free_unadmitted``, so the aborted attempt does not feed the
+        pool-ratio auto-tuner.
         """
+        rid = req.py_request_id
         for manager in (
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
             self.cross_kv_cache_manager,
         ):
-            if manager is not None and req.py_request_id in manager.kv_cache_map:
-                manager.free_resources(req)
+            if manager is not None and rid in manager.kv_cache_map:
+                manager.free_unadmitted(req)
         rewind_context_after_cache_drop(req, self.tokens_per_block)
 
     def _reject_request(self, req: LlmRequest, message: str) -> None:
@@ -3102,7 +3105,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if max(draft_reuse, served_prefix) != max(common_reuse, served_prefix):
             # The shorter re-claim can itself fall short, so drop straight to
             # no reuse rather than iterate against an eviction we do not own.
-            draft_manager.free_resources(req)
+            draft_manager.free_unadmitted(req)
             draft_reuse = draft_manager.prepare_context_cache(req, common_reuse)
             if draft_reuse != common_reuse:
                 self._free_kv_caches(req)
@@ -3140,7 +3143,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self.kv_cache_manager.revert_allocate_context(req):
             # The target dropped its cache and rewound the shared cursor, so
             # drop the draft pool too or it still describes abandoned progress.
-            draft_manager.free_resources(req)
+            draft_manager.free_unadmitted(req)
         self._suspend_request(req)
         return False
 
@@ -4067,9 +4070,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
 
     def _free_kv_caches(self, req: LlmRequest) -> None:
-        self.kv_cache_manager.free_resources(req)
+        """Free the target and draft caches of a paired admission that did not go through."""
+        self.kv_cache_manager.free_unadmitted(req)
         if self.draft_kv_cache_manager is not None:
-            self.draft_kv_cache_manager.free_resources(req)
+            self.draft_kv_cache_manager.free_unadmitted(req)
 
     def _has_pending_connector_load(self, req: LlmRequest) -> bool:
         connector = self.kv_cache_manager.kv_connector_manager
