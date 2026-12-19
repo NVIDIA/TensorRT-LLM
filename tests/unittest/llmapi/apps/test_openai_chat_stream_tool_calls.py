@@ -31,8 +31,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ChatCompletionToolsParam
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.postprocess_handlers import ChatPostprocArgs, chat_stream_post_processor
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 
 from .openai_server_stub import make_stub_openai_server
 

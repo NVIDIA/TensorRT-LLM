@@ -26,6 +26,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.serve.extensions.kimi_k3 import (
     dynamic_tool_dicts,
     enforce_kimi_param_policy,
@@ -37,13 +38,13 @@ from tensorrt_llm.serve.openai_protocol import (
     StreamOptions,
     _response_format_to_guided_decoding_params,
 )
-from tensorrt_llm.serve.serving_extensions import apply_model_chat_extensions
-from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import (
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import (
     KimiK3ToolParser,
     _escape_attr,
     _parse_attrs,
     _unescape_attr,
 )
+from tensorrt_llm.serve.serving_extensions import apply_model_chat_extensions
 
 # The L0 CPU stage invokes registered files with `-m cpu_only`; without this
 # marker every test is deselected and pytest exits with code 5.
@@ -501,7 +502,7 @@ class TestKimiGenericThinkingKwargs:
         ]
 
     def test_thinking_off_is_parsed_as_an_answer_from_the_start(self) -> None:
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         req = self.apply(chat_template_kwargs={"enable_thinking": False})
         parser = ReasoningParserFactory.create_reasoning_parser("kimi_k3", req.chat_template_kwargs)
@@ -611,7 +612,7 @@ class TestKimiResponseFormatGuidedDecoding:
 
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="kimi_k3",
+            structured_output_format=ReasoningParserFactory.structured_output_format("kimi_k3"),
             chat_template_kwargs={"thinking": True},
         )
         stag = json.loads(params.structural_tag)
@@ -627,7 +628,7 @@ class TestKimiResponseFormatGuidedDecoding:
 
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="kimi_k3",
+            structured_output_format=ReasoningParserFactory.structured_output_format("kimi_k3"),
             chat_template_kwargs={"thinking": False},
         )
         assert params.structural_tag is None
@@ -701,7 +702,7 @@ class TestKimiK3StrictGrammar:
         from unittest.mock import patch
 
         from tensorrt_llm.serve.openai_server import _build_tool_strict_guided_decoding_params
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import ToolParserFactory
 
         monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
         omitted = ChatCompletionToolsParam.model_validate(WEATHER_TOOL)
@@ -797,7 +798,7 @@ class TestKimiK3StrictGrammar:
         from unittest.mock import patch
 
         from tensorrt_llm.serve.openai_server import _build_tool_strict_guided_decoding_params
-        from tensorrt_llm.serve.tool_parser import kimi_k3_tool_parser
+        from tensorrt_llm.serve.parsers.tool import kimi_k3_tool_parser
 
         monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
         strict_tool = ChatCompletionToolsParam.model_validate(

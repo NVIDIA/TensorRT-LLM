@@ -48,9 +48,8 @@ from tensorrt_llm.serve.openai_protocol.common import (
     ConversationParams, DisaggregatedParams, OpenAIBaseModel,
     _materialize_validator_iterators)
 from tensorrt_llm.serve.openai_protocol.sampling import (
-    _record_sampling_params_request_fields,
+    StructuredOutputFormat, _record_sampling_params_request_fields,
     _response_format_text_config_to_guided_decoding_params)
-from tensorrt_llm.serve.serving_extensions import validate_tools_for
 
 # The trailing dict keeps a client's own item types from failing the request
 # outright. Codex multi-agent sessions carry "agent_message" items, which no
@@ -307,10 +306,10 @@ class ResponsesRequest(OpenAIBaseModel):
     def to_sampling_params(
         self,
         default_sampling_params: Optional[dict] = None,
-        reasoning_parser: Optional[str] = None,
+        *,
+        structured_output_format: Optional[StructuredOutputFormat] = None,
         chat_template_kwargs: Optional[Dict[str, Any]] = None,
     ) -> SamplingParams:
-        validate_tools_for(reasoning_parser, self.tools)
         max_tokens = None
         if self.max_output_tokens is not None:
             max_tokens = self.max_output_tokens
@@ -329,7 +328,7 @@ class ResponsesRequest(OpenAIBaseModel):
         if self.text is not None and self.text.format is not None:
             guided_decoding = _response_format_text_config_to_guided_decoding_params(
                 self.text.format,
-                reasoning_parser=reasoning_parser,
+                structured_output_format=structured_output_format,
                 chat_template_kwargs=chat_template_kwargs)
 
         # Responses output carries no logprobs: leave them unset unless the

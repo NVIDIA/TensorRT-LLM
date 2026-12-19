@@ -44,13 +44,12 @@ from tensorrt_llm.serve.openai_protocol.common import (
     _materialize_validator_iterators, _OmitsAbsentSpecDecodeStats,
     _strip_streaming_tool_call_index)
 from tensorrt_llm.serve.openai_protocol.sampling import (
-    _early_stopping_to_int, _logit_bias_to_embedding_bias,
-    _record_sampling_params_request_fields,
+    StructuredOutputFormat, _early_stopping_to_int,
+    _logit_bias_to_embedding_bias, _record_sampling_params_request_fields,
     _response_format_to_guided_decoding_params)
 from tensorrt_llm.serve.openai_protocol.tools import (
     ChatCompletionNamedToolChoiceParam, ChatCompletionToolsParam, DeltaToolCall,
     ToolCall)
-from tensorrt_llm.serve.serving_extensions import validate_tools_for
 
 
 class ChatMessage(OpenAIBaseModel):
@@ -459,10 +458,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
             self,
             vocab_size: Optional[int] = None,
             gather_generation_logits: bool = False,
-            reasoning_parser: Optional[str] = None,
+            *,
+            structured_output_format: Optional[StructuredOutputFormat] = None,
             backend: Optional[str] = None,
             sampled_token_logprobs_only: bool = False) -> SamplingParams:
-        validate_tools_for(reasoning_parser, self.tools)
         sampling_logprobs = None
         if self.logprobs:
             logprobs = 1 if not self.top_logprobs else self.top_logprobs
@@ -512,7 +511,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             truncate_prompt_tokens=self.truncate_prompt_tokens,
             guided_decoding=_response_format_to_guided_decoding_params(
                 self.response_format,
-                reasoning_parser=reasoning_parser,
+                structured_output_format=structured_output_format,
                 chat_template_kwargs=self.chat_template_kwargs),
             thinking_token_budget=self.thinking_token_budget,
             watermarking=self.watermarking,
