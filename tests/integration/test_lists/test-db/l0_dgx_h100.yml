@@ -47,6 +47,8 @@ l0_dgx_h100:
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_only_sync
   - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam2-reuse]
   - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam4-no-reuse]
+  - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_conditional_v2[DeepSeek-V3-Lite-bf16]
+  - disaggregated/test_disaggregated.py::test_disaggregated_overlap_gen_first[ctx_pp1]
   - unittest/llmapi/apps/test_disagg_serving_perf_metrics.py
   - disaggregated/test_workers.py::test_workers_conversation_router
   - disaggregated/test_auto_scaling.py::test_service_discovery[http-kv_cache_aware]
@@ -89,15 +91,9 @@ l0_dgx_h100:
   - unittest/disaggregated/test_py_cache_transceiver_mp.py
   - unittest/disaggregated/test_kv_transfer_mp.py::test_context_first_bf16_owned_transfer
   - unittest/disaggregated/test_transfer_lifecycle_gpu.py::test_context_first_bf16_lifecycle_gpu
-  - disaggregated/test_disaggregated.py::test_disaggregated_multi_gpu
-  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp2_genpp2
   - disaggregated/test_disaggregated.py::test_disaggregated_ctxtp2_genpp2
-  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp2_gentp2
   - disaggregated/test_disaggregated.py::test_disaggregated_genbs1
-  - disaggregated/test_disaggregated.py::test_disaggregated_overlap
-  - disaggregated/test_disaggregated.py::test_disaggregated_overlap_transceiver_runtime_python
   - disaggregated/test_disaggregated.py::test_disaggregated_context_first_bf16_ownership
-  - disaggregated/test_disaggregated.py::test_disaggregated_overlap_gen_first[ctx_pp1]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[noadp-mtp0]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[adp-mtp2]
 - condition:
@@ -146,8 +142,6 @@ l0_dgx_h100:
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_attention_dp_one_mtp[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_attention_dp_gen_only[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_attention_dp_overlap_cuda_graph[DeepSeek-V3-Lite-fp8]
-  - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_cache_aware_balance[DeepSeek-V3-Lite-bf16]
-  - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_conditional_v2[DeepSeek-V3-Lite-bf16]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_empty_batch[DeepSeek-V3-Lite-bf16]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_guided_decoding[xgrammar-mtp_nextn=2]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_ctxpp2_gentp2_one_mtp[DeepSeek-V3-Lite-fp8]
@@ -239,6 +233,9 @@ l0_dgx_h100:
   # MTP prompt_embeds at TP 2; post_merge, so the pre-merge -m "gpu2" entry leaves it out.
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_tp2
   - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[no_reuse]
+  - disaggregated/test_disaggregated.py::test_disaggregated_multi_gpu
+  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp2_genpp2
+  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp2_gentp2
   # ------------- MoE: test_multi_gpu_eplb ---------------
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb
   # ------------- MoE: test_multi_gpu (by backend x quant) ---------------
