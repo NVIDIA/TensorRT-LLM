@@ -68,9 +68,9 @@ from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
 from tensorrt_llm.llmapi.llm import RequestOutput
-from tensorrt_llm.llmapi.reasoning_parser import (BaseReasoningParser,
-                                                  ReasoningParserFactory,
-                                                  ReasoningParserResult)
+from tensorrt_llm.llmapi.reasoning import (BaseReasoningParser,
+                                           ReasoningParserFactory,
+                                           ReasoningParserResult)
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase, TransformersTokenizer
@@ -88,15 +88,18 @@ from tensorrt_llm.serve.openai_protocol import (
     StreamingResponsesResponse, UCompletionRequest, UCompletionResponse,
     _response_format_text_config_to_guided_decoding_params,
     to_disaggregated_params)
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
+    BaseToolParser, warn_if_tool_call_unparsed)
+from tensorrt_llm.serve.parsers.tool.core_types import ToolCallItem
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.render import (RenderResources,
                                        prefer_native_ids_for_chat,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
-from tensorrt_llm.serve.serving_extensions import normalize_reasoning_effort
-from tensorrt_llm.serve.tool_parser.base_tool_parser import (
-    BaseToolParser, warn_if_tool_call_unparsed)
-from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
+from tensorrt_llm.serve.serving_extensions import (
+    get_serving_extension, normalize_reasoning_effort,
+    resolve_structured_output_format, validate_tools_for)
 from tensorrt_llm.serve.web_search import load_web_search_config
 
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
@@ -1881,6 +1884,12 @@ async def request_preprocess(
     """Prepare prompt inputs and sampling parameters for a Responses request."""
     model_type = (None if use_harmony else
                   resolve_top_level_model_type(model_config))
+    validate_tools_for(reasoning_parser, request.tools)
+    structured_output_format = resolve_structured_output_format(
+        use_harmony=use_harmony,
+        extension=get_serving_extension(
+            "gpt_oss" if use_harmony else model_type),
+        reasoning_parser=reasoning_parser)
     sampling_params = request.to_sampling_params(
         default_sampling_params={
             "stop_token_ids":
@@ -1888,7 +1897,7 @@ async def request_preprocess(
             "max_tokens":
             responses_default_max_output_tokens(),
         },
-        reasoning_parser=reasoning_parser,
+        structured_output_format=structured_output_format,
         chat_template_kwargs=(None if use_harmony else
                               reasoning_chat_template_kwargs(
                                   request, model_type=model_type)),
@@ -1964,7 +1973,7 @@ async def request_preprocess(
                 sampling_params.guided_decoding = (
                     _response_format_text_config_to_guided_decoding_params(
                         request.text.format,
-                        reasoning_parser=reasoning_parser,
+                        structured_output_format=structured_output_format,
                         chat_template_kwargs=reasoning_chat_template_kwargs(
                             request, model_type=model_type),
                     ))

@@ -52,6 +52,24 @@ packs one expert at a time using the [same packing rules](../core/trtllm_gen/nvf
 At inference, both paths use the [regular launcher](../core/trtllm_gen/launcher.py)
 in `moe/core/`. V1's [runner](moe_op_backend.py) also has a separate decode path.
 
+For MegaMoE NVFP4, the [V1 backend](mega_moe/mega_moe_cute_dsl.py) and the
+[V2 catalog op](../../modeling_v2/catalog/moe/megamoe_cutedsl_nvfp4.py) use the
+[CuTe DSL core](../core/mega_moe/cutedsl.py) for packed operands, staging and
+fixed-tactic launches. On SM107, [GLM-5.2 high throughput](../../modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/_experts.py),
+[Kimi K3 DEP16](../../modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__dep16/modeling.py)
+and [MiniMax M3.1 DEP](../../modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep/moe.py)
+schedule their own calls and use the [workspace helpers](../core/mega_moe/workspace.py)
+to select the same launch capacity across ranks. Each layer owns its bucket
+views, but layers in the same EP group share symmetric storage. Closing one
+workspace drops only its views. The CuTe DSL providers remain cached in the
+worker process.
+
+The two DeepGEMM cores currently have V1 callers. The
+[FP8 block-scale core](../core/deepgemm_fp8_block_scales.py) computes experts
+after dispatch. The [MegaMoE DeepGEMM core](../core/mega_moe/deepgemm.py)
+packs MXFP4 weights and launches fused expert-parallel dispatch, computation
+and combine with MXFP8 activations.
+
 | When | Modeling V1 (`moe/fused_moe/`) | Modeling V2 (`modeling_v2/`) |
 |---|---|---|
 | At load | The selected implementation registers parameters it can later refit or rebind | The `ModelCore` binds packed weights and scales and fixes the available paths and thresholds |
@@ -434,12 +452,12 @@ for the actual layer and deployment.
 |------|------|----------|----------|-----------|
 | `CUTLASS` | `cutlass/` | SM80+ | High throughput, widest quant support, default fallback (`CutlassMoELoraMixin` on `none`/`fp8`; FP8 block scales run DeepGEMM/Triton on SM90 and Triton on SM120/121) | `EXTERNAL_COMM` |
 | `TRTLLM` | `trtllm_gen/` | SM100/SM103/SM107 | Min-latency and high-throughput on Blackwell/Rubin (`fp4_block_scale.py`, `fp8_block_scale.py`, and native BF16 cubins) | `EXTERNAL_COMM` |
-| `DEEPGEMM` | `fused_moe_deepgemm.py` (`DeepgemmCudaFp8BlockScalesImpl`) | SM100/SM103/SM107 | FP8 Block Scales on Blackwell/Rubin | `EXTERNAL_COMM` |
+| `DEEPGEMM` | [`DeepgemmCudaFp8BlockScalesImpl`](fused_moe_deepgemm.py), [FP8 core](../core/deepgemm_fp8_block_scales.py) | SM100/SM103/SM107 | FP8 Block Scales on Blackwell/Rubin | `EXTERNAL_COMM` |
 | `DENSEGEMM` | `cutedsl/dense_gemm.py` | SM100/SM103 | NVFP4 min-latency; packs all experts into one dense GEMM for small token counts. The default FC2 requires `intermediate_size_per_partition % 256 == 0` | `EXTERNAL_COMM` |
 | `CUTEDSL` | `cutedsl/grouped_gemm/`, `cutedsl/fused_fc12/mxfp8.py`, `fused_moe_cute_dsl_b12x.py` | Grouped GEMM: SM100/103/107 (`NVFP4_PLUS` and BF16 SM107 only). MXFP8 fused FC12: SM100/103/107. B12x: SM120/121 | High-throughput NVFP4; Rubin `NVFP4_PLUS` and BF16 SwiGLU; MXFP8 fused FC1+FC2 (`sm_specs` per SM); FlashInfer B12x on SM120/121 (single-GPU-shaped topology, BF16 activations) | `EXTERNAL_COMM` |
 | `CUTEDSL_FC12` | `cutedsl/fused_fc12/nvfp4.py` | SM107 (Rubin) | NVFP4 fused FC1+FC2 persistent kernel (`cute_dsl_nvfp4_fc12_fused_rubin`, SwiGLU/SiTU) keeping intermediate on-chip; shares grouped-GEMM NVFP4 weight layout. V1 requires `hidden_size` and `intermediate_size_per_partition` to be multiples of 256 | `EXTERNAL_COMM` |
-| `MEGAMOE_DEEPGEMM` | `mega_moe/mega_moe_deepgemm.py` | SM100/SM103/SM107 | `W4A8_MXFP4_MXFP8` fused dispatch+GEMM+act+GEMM+combine (`fp8_fp4_mega_moe`, `hidden_size % 512 == 0`) | `FUSED_COMM` |
-| `MEGAMOE_CUTEDSL` | `mega_moe/mega_moe_cute_dsl.py` | SM100/SM103/SM107 | NVFP4 fused dispatch+FC1+act+FC2+combine (`moe/kernels/cutedsl_megamoe/`, optional DeepSeek-V4 `megamoe_fuse_shared_expert` on SM100/103) | `FUSED_COMM` |
+| `MEGAMOE_DEEPGEMM` | [V1 backend](mega_moe/mega_moe_deepgemm.py), [MXFP4 core](../core/mega_moe/deepgemm.py) | SM100/SM103/SM107 | `W4A8_MXFP4_MXFP8` fused dispatch+GEMM+act+GEMM+combine (`fp8_fp4_mega_moe`, `hidden_size % 512 == 0`) | `FUSED_COMM` |
+| `MEGAMOE_CUTEDSL` | [V1 backend](mega_moe/mega_moe_cute_dsl.py), [NVFP4 core](../core/mega_moe/cutedsl.py), [workspace](../core/mega_moe/workspace.py) | SM100/SM103/SM107 | NVFP4 fused dispatch+FC1+act+FC2+combine (`moe/kernels/cutedsl_megamoe/`, optional DeepSeek-V4 `megamoe_fuse_shared_expert` on SM100/103) | `FUSED_COMM` |
 | `MARLIN` | `marlin/` | SM89-SM99 | W4A16 NVFP4 on Ada/Hopper (`marlin_nvfp4_moe_gemm`, BF16 activations, no dynamic EPLB) | `EXTERNAL_COMM` |
 | `TRITON` | `fused_moe_triton.py` (`TritonFusedMoE`) | SM90 only | GPT-OSS on Hopper (`swiglu_gptoss_style=True`) | (legacy standalone) |
 | `VANILLA` | `fused_moe_vanilla.py` (`VanillaMoE`) | All devices | Reference / debugging only (`NO_FALLBACK_BACKENDS`) | (legacy standalone) |
@@ -673,10 +691,10 @@ Choose the test directory by the behavior under test, regardless of GPU count.
 | Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
 | `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
 | Communication and routing | `test_moe_comm.py`, `test_moe_routing.py`. Standalone multi-GPU communication tests currently live in `multi_gpu/`. |
-| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Under `impls/<provider>_<technique>_<kernel_name>/`, create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. |
+| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Replace the file with an `impls/<provider>_<technique>_<kernel_name>/` package containing `__init__.py`. Create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. |
 | Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py`. Use `parallel/` for tests that can safely share GPU resources. Use `serial/` for tests that require lower concurrency. Default to `parallel/` for CPU-only files. |
 | Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>Use `features/test_moe_load_balancer.py` for `MoeLoadBalancer` tests. These cover host expert sharing and weight migration, including W4A16 block scales. |
-| Modeling V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Borrowing a model shape alone does not make a test model-specific. |
+| Modeling V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Use `models/<model>/` only when the test verifies model-specific behavior. |
 | Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. Share across directories from a common import path. |
 
 **CI test selection**
