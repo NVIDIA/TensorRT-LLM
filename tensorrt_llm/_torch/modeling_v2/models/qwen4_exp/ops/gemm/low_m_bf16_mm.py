@@ -94,8 +94,8 @@ _TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
     # the attention input projections concatenated: q|gate (12288), k, v (512 each),
     # index (640), zero-padded to 55 heads of 256 (14080)
     (14080, 2560): ((2, _d(64, 2)), (8, _s(128, 8, 1, 6))),
-    # PLE value projection (decoder layer 1 only); the PLE key projection is [10240, 2560]
-    (2560, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (4, _d(32, 2)), (8, _s(64, 8, 2, 10))),
+    # PLE value projection (decoder layer 1 only) and MTP fc_h [2560 -> 2560]
+    (2560, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (4, _d(32, 2)), (8, _s(128, 8, 4, 6))),
 }
 # Measured and left on cuBLAS: (2560, 640) shared-expert down (the direct kernel
 # cannot tile K=640; split-K and TGV were within 4% of cuBLAS), the GDN concat
@@ -156,38 +156,39 @@ _WIDE32: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
     (4120, 2560): ((32, _s(64, 32, 1, 9)),),  # GDN in_proj at a tp4/tep4 rank
     (4352, 2560): ((32, _s(64, 32, 1, 9)),),  # attention input at a tp4/tep4 rank
     (2560, 1536): ((32, _s(64, 32, 1, 9)),),  # attention o / GDN out at a tp4/tep4 rank
+    (2560, 2560): ((32, _s(64, 32, 2, 8)),),  # MTP fc_h / PLE value (4.01 us vs cuBLAS 5.19 us)
 }
 
 
 #: Opt-in (`tep8_low_m=True`, gated in `modeling.py` by `TRTLLM_QWEN4_EXP_TEP8_GEMV_K768`) M <= 8
-#: table entries for a tp8/tep8 rank's exact decode projections so M <= 8 stop falling into `_WIDE`'s
-#: `mma_n=16` (4x row waste at M=4, 2x at M=8) and `_WIDE`'s 2-wave overflow on (2816, 2560):
-#: - (2064, 2560) GDN in_proj: 2064 = 16*129 (n_tiles=33 @ mma_m=64), K=2560 = 20*128; direct at
-#:   M<=2 (2560 % (64*8) == 0), split-K (64, 8, 4, 10) at M<=8 -> 33*4 = 132 CTAs (1 wave on 152 SMs,
-#:   33 <= 36 max 4-CTA clusters, 5 k-tiles/CTA, 190,728 B SMEM).
-#: - (2816, 2560) attention in_proj: 2816 = 44*64, K=2560 = 20*128; direct at M<=2, split-K
-#:   (64, 8, 2, 10) at M<=8 -> 44*2 = 88 CTAs (1 wave on 152 SMs; split_k=4 would be 176 > 152 CTAs,
-#:   10 k-tiles/CTA, 186,632 B SMEM).
-#: - (2560, 768) attention o / GDN out: 2560 = 40*64, K=768 = 6*128; direct (32, 2) at M<=4
-#:   (768 % (32*8) == 0, 3 k-tiles/thread; modeling.py routes M<=4 to `bf16_gemv_pdl`), split-K
-#:   (64, 8, 3, 10) at M<=8 -> 40*3 = 120 CTAs (1 wave on 152 SMs, 40 <= 48 max 3-CTA clusters,
-#:   2 k-tiles/CTA, 188,680 B SMEM).
+#: table entries tuned on GB300 (cold L2 per-layer ring, CUDA-graph ABBA, PDL on):
+#: - (2064, 2560) GDN in_proj (36L): split-K (64, 8, 2, 10) at M<=8 (2.78/2.82 us vs 3.16/3.15 us
+#:   for split_k=4 -> avoids 4-CTA cluster sync overhead, saving -12..-13.5 us/step).
+#: - (2816, 2560) attention in_proj (12+1L): split-K (128, 8, 4, 6) at M<=8 (3.05/3.07 us vs
+#:   3.42/3.45 us for (64, 8, 2, 10) and 5.30 us for stock _WIDE).
+#: - (2560, 768) attention o / GDN out (48L): direct (32, 2) at M<=4 (modeling.py routes M<=4 to
+#:   `bf16_gemv_pdl`), split-K (64, 8, 2, 6) at M<=8 (2.02 us vs 2.18 us for split_k=3).
+#: - (2560, 2560) MTP fc_h (3x draft/step) & PLE value: split-K (128, 8, 4, 6) at M=3..8
+#:   (2.96 us at M=4 vs 4.39 us direct / 6.99 us cuBLAS; 2.98 us at M=8 vs 3.30 us).
 _TEP8_TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
-    (2064, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(64, 8, 4, 10))),
-    (2816, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(64, 8, 2, 10))),
-    (2560, 768): ((4, _d(32, 2)), (8, _s(64, 8, 3, 10))),
+    (2064, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(64, 8, 2, 10))),
+    (2816, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(128, 8, 4, 6))),
+    (2560, 768): ((4, _d(32, 2)), (8, _s(64, 8, 2, 6))),
+    (2560, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(128, 8, 4, 6))),
 }
 
-#: Opt-in (`tep8_low_m=True` with `wide >= 1`) M = 9..16 overrides ahead of `_WIDE` for a tp8/tep8
-#: rank on 152-SM GB300:
-#: - (2816, 2560): split-K (64, 16, 2, 9) -> 44*2 = 88 CTAs (1 wave, eliminating `_WIDE`'s 176-CTA
-#:   2-wave tail, 188,680 B SMEM).
-#: - (2560, 768): split-K (64, 16, 3, 8) -> 40*3 = 120 CTAs (1 wave, 79% SM fill vs 80 CTAs = 53%
-#:   in `_WIDE`, 172,296 B SMEM).
-#: (2064, 2560) at M=9..16 keeps `_WIDE`'s (64, 16, 4, 9) (132 CTAs, 1 wave), and M=17..32 keep `_WIDE`.
+#: Opt-in (`tep8_low_m=True` with `wide >= 1`) M = 9..32 overrides ahead of `_WIDE` on GB300:
+#: - (2816, 2560): split-K (64, 16, 2, 10) at M=9..16 (3.63..3.76 us vs 3.92 us for 9 stages and
+#:   5.31..5.40 us in `_WIDE`).
+#: - (2560, 768): split-K (64, 16, 1, 8) (no split-K cluster overhead on short K=768: 2.18/2.21 us
+#:   vs 2.44/2.45 us for split_k=3 which caused +10 us regression at M=12, and 2.26/2.27 us in `_WIDE`).
+#: - (2560, 2560): split-K (64, 16, 2, 10) at M=9..16 (3.46/3.48 us vs cuBLAS 4.91..5.05 us) and
+#:   (64, 32, 2, 8) at M=17..32 (3.98..4.01 us vs cuBLAS 5.19 us).
+#: (2064, 2560) at M=9..16 keeps stock `_WIDE`'s (64, 16, 4, 9) (3.32 us, consistent across nodes).
 _TEP8_WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
-    (2816, 2560): ((16, _s(64, 16, 2, 9)),),
-    (2560, 768): ((16, _s(64, 16, 3, 8)),),
+    (2816, 2560): ((16, _s(64, 16, 2, 10)),),
+    (2560, 768): ((16, _s(64, 16, 1, 8)),),
+    (2560, 2560): ((16, _s(64, 16, 2, 10)), (32, _s(64, 32, 2, 8))),
 }
 
 
@@ -213,9 +214,9 @@ def plan(m: int, n: int, k: int, wide: int = 0, tep8_low_m: bool = False) -> _Pl
             return _Plan("splitk", t)
         except Exception:  # noqa: BLE001 — a refused shape takes the table's rows below
             pass
-    table_rows = _TABLE.get((n, k), ())
-    if not table_rows and tep8_low_m:
-        table_rows = _TEP8_TABLE.get((n, k), ())
+    table_rows = _TEP8_TABLE.get((n, k), ()) if tep8_low_m else ()
+    if not table_rows:
+        table_rows = _TABLE.get((n, k), ())
     for bound, choice in table_rows:
         if m <= bound:
             if choice[0] == "direct":
