@@ -23,7 +23,7 @@ class Qwen3ToolParser(BaseToolParser):
 
     Format Structure:
     ```
-    <tool_call>\n{"name":"func1", "arguments":{...}}\n</tool_call>\n<tool_call>\n{"name":"func2", "arguments":{...}}\n</tool_call>
+    <tool_call>\n{"name": "func1", "arguments": {...}}\n</tool_call>\n<tool_call>\n{"name": "func2", "arguments": {...}}\n</tool_call>
     ```
 
     Key Components:
@@ -602,7 +602,7 @@ class Qwen3ToolParser(BaseToolParser):
 
     def structure_info(self) -> _GetInfoFunc:
         return lambda name: StructureInfo(
-            begin='<tool_call>\n{"name":"' + name + '", "arguments":',
+            begin='<tool_call>\n{"name": "' + name + '", "arguments": ',
             end="}\n</tool_call>",
             trigger="<tool_call>",
         )
