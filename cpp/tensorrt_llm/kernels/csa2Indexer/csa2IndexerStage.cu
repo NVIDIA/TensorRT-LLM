@@ -883,7 +883,7 @@ __device__ __forceinline__ uint32_t f32x2ToE4m3x2(float lo, float hi)
 __device__ __forceinline__ float ue8m0ToF32(uint32_t scaleByte)
 {
     uint32_t const byte = scaleByte & 0xFFu;
-    uint32_t const bits = (byte == 0u) ? 0x00400000u : (byte << 23);
+    uint32_t const bits = (byte == 0u) ? 0x00400000u : ((byte == 255u) ? 0x7FC00000u : (byte << 23));
     return __uint_as_float(bits);
 }
 
