@@ -1416,7 +1416,7 @@ def test_auto_load_reads_model_owned_draft_checkpoint_once() -> None:
         model_config=object(),
         model=Target(),
         mapping=mapping,
-        llm_args=None,
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.NATIVE),
         spec_config=SimpleNamespace(needs_separate_draft_weights=True, speculative_model="/draft"),
         source_identity=None,
         qualification=None,
