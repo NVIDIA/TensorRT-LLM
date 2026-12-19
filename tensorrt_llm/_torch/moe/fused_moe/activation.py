@@ -63,6 +63,7 @@ __all__ = [
     "MoEActivationSupport",
     "resolve_activation_support",
     "SimpleActivation",
+    "TanhClampedRelu2Activation",
     "SiTuActivation",
     "SwigluActivation",
     "SwigluBiasActivation",
@@ -225,6 +226,25 @@ class SiTuActivation:
 
 
 @dataclass(frozen=True, eq=False)
+class TanhClampedRelu2Activation:
+    """Non-gated squared ReLU with a smooth cap on the FC1 output.
+
+    Args:
+        scale: Positive, finite layer-wide scale for ``scale * tanh(x / scale)``.
+    """
+
+    scale: float
+    kind: ClassVar[ActivationType] = ActivationType.Relu2
+
+    def __post_init__(self) -> None:
+        if not 0 < self.scale < float("inf"):
+            raise ValueError("ReLU2 tanh scale must be finite and positive.")
+
+    def constants(self) -> ActivationConstants:
+        return ActivationConstants(limit=self.scale)
+
+
+@dataclass(frozen=True, eq=False)
 class SimpleActivation:
     """A kind whose kernels take no activation constants (Silu, Geglu, Relu2 ...)."""
 
@@ -247,7 +267,13 @@ class SimpleActivation:
         return ActivationConstants()
 
 
-MoEActivation = SwigluActivation | SwigluBiasActivation | SiTuActivation | SimpleActivation
+MoEActivation = (
+    SwigluActivation
+    | SwigluBiasActivation
+    | SiTuActivation
+    | SimpleActivation
+    | TanhClampedRelu2Activation
+)
 
 
 #: Entry point for a config-driven caller that knows only a kind: the member's
@@ -307,8 +333,15 @@ class MoEActivationSupport:
     limit: ActivationParamShape = ActivationParamShape.UNSUPPORTED
     limit_when_absent: float | None = None
     clamp_after_silu: bool = False
+    # A SwiGLU limit alone does not imply support for a ReLU2 tanh cap.
+    relu2_tanh_clamp: bool = False
 
     def __post_init__(self) -> None:
+        if self.relu2_tanh_clamp and (
+            ActivationType.Relu2 not in self.kinds
+            or self.limit is not ActivationParamShape.UNIFORM_SCALAR
+        ):
+            raise ValueError("ReLU2 tanh clamping requires Relu2 with a uniform limit.")
         if self.limit_when_absent is not None and self.limit is ActivationParamShape.UNSUPPORTED:
             raise ValueError(
                 "limit_when_absent names the value a clamp-less layer must still pass, so it "
@@ -338,6 +371,8 @@ class MoEActivationSupport:
         if kind not in self.kinds:
             executes = ", ".join(sorted(k.name for k in self.kinds))
             return f"{owner} does not execute {kind.name} (executes: {executes})"
+        if kind == ActivationType.Relu2 and "clamp" in constants and not self.relu2_tanh_clamp:
+            return f"{owner} does not implement tanh-clamped ReLU2"
         if clamp_after_silu and not self.clamp_after_silu:
             return f"{owner} does not implement post-SiLU clamping"
         # Sorted so the rejection names the same register every run.
@@ -423,6 +458,12 @@ def materialize_activation_params(
         raise ValueError(f"{owner} does not implement post-SiLU clamping.")
 
     constants = activation.constants()
+    if (
+        kind == ActivationType.Relu2
+        and constants.limit is not None
+        and not support.relu2_tanh_clamp
+    ):
+        raise ValueError(f"{owner} does not implement tanh-clamped ReLU2.")
     alpha = _materialize_to_declared_shape(
         constants.alpha,
         support.alpha_beta,

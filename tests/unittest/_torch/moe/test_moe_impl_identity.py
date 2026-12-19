@@ -41,6 +41,9 @@ from tensorrt_llm._torch.moe.fused_moe.activation import (
     ActivationParamShape,
     MoEActivationSupport,
     SwigluActivation,
+    TanhClampedRelu2Activation,
+    activation_constant_names,
+    materialize_activation_params,
 )
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe_backend
@@ -2503,6 +2506,38 @@ _CUTEDSL_GROUPED_GEMM_IDS = (
 )
 
 
+def test_tanh_clamped_relu2_requires_explicit_backend_support() -> None:
+    """A SwiGLU limit must not opt other ReLU2 implementations into a tanh cap."""
+    for scale in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            TanhClampedRelu2Activation(scale)
+    activation = TanhClampedRelu2Activation(16.0)
+    constants = activation_constant_names(activation)
+    assert constants == {"clamp"}
+    for leaf in (
+        TrtllmCutedslGroupedGemmNvfp4Impl,
+        TrtllmTrtllmGenNvfp4Impl,
+        TrtllmCutlassNvfp4Impl,
+    ):
+        support = leaf.activation_support
+        detail = support.rejection_detail(
+            leaf.__name__, activation.kind, clamp_after_silu=False, constants=constants
+        )
+        if leaf is TrtllmCutedslGroupedGemmNvfp4Impl:
+            assert detail is None
+            params = materialize_activation_params(
+                activation, support, num_local_experts=2, device="cpu", owner=leaf.__name__
+            )
+            assert params.activation_type == ActivationType.Relu2
+            assert params.clamp == 16.0
+        else:
+            assert detail and "tanh-clamped ReLU2" in detail
+            with pytest.raises(ValueError, match="tanh-clamped ReLU2"):
+                materialize_activation_params(
+                    activation, support, num_local_experts=2, device="cpu", owner=leaf.__name__
+                )
+
+
 def _cutedsl_environment(sm: int = 107) -> MoEEnvironment:
     """``sm``, with CuTe DSL's Rubin support present on SM107."""
     deps = (MoEDep.CUTEDSL_RUBIN.value,) if sm == 107 else ()
@@ -2538,6 +2573,7 @@ _CUTEDSL_DECLARATIONS = (
             alpha_beta=ActivationParamShape.UNIFORM_SCALAR,
             limit=ActivationParamShape.UNIFORM_SCALAR,
             limit_when_absent=float("inf"),
+            relu2_tanh_clamp=True,
         ),
         id="nvfp4",
     ),

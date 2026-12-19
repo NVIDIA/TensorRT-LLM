@@ -484,8 +484,8 @@ Activation is **declared, never class-inspected** (`activation.py`):
 
 | Layer | Type | Written by |
 |-------|------|------------|
-| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU); `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers |
-| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
+| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `SimpleActivation` \| `TanhClampedRelu2Activation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU); `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers |
+| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`, `relu2_tanh_clamp`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
 | Adapter | `install_activation_params` → `materialize_activation_params` | Installed by `apply_moe_impl_construction_state()` and `ConfigurableMoE.create_weights` into `act_alpha`, `act_beta`, `act_clamp`, `act_clamp_after_silu` (`PER_EXPERT_TENSOR`, `UNIFORM_SCALAR`, or `UNSUPPORTED`) |
 
 - **`SwigluBias` / `supports_gptoss_style`**: admitted per format on `TRTLLM` and `CUTLASS` (`NVFP4` sets `rejects_gptoss_expert_bias` for 1-D bias while admitting bias-free MiniMax-M3).

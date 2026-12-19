@@ -294,6 +294,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
         swiglu_limit: float = float("inf"),
+        relu2_clamp: Optional[float] = None,
     ):
         self.a_path = a_path
         # locality domain half-GEMM: two partitions write their N-half into a shared
@@ -302,6 +303,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         self.sf_vec_size = sf_vec_size
         self.topk = topk
         self.activation_type = validate_activation_type(activation_type)
+        if relu2_clamp is not None:
+            if self.activation_type != ActivationType.Relu2:
+                raise ValueError("relu2_clamp requires ActivationType.Relu2")
+            if not 0 < relu2_clamp < float("inf"):
+                raise ValueError("relu2_clamp must be finite and positive")
+        self.relu2_clamp = None if relu2_clamp is None else float(relu2_clamp)
         if self.activation_type == ActivationType.SiTu:
             if situ_beta is None or situ_linear_beta is None:
                 raise ValueError(
@@ -3632,7 +3639,18 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         tCompute: cute.Tensor,
     ):
         """Relu2: ``tCompute[i] = relu(alpha * up[i]) ** 2``."""
-        if cutlass.const_expr(self.vectorized_f32):
+        if cutlass.const_expr(self.relu2_clamp is not None):
+            # Match the BF16 rounding in the Blackwell ReLU2 epilogue.
+            inv_c = cutlass.Float32(1.0 / self.relu2_clamp)
+            cap = cutlass.Float32(self.relu2_clamp)
+            for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
+                scaled = acc_vec_up[i] * cutlass.Float32(alpha_val)
+                value = scaled.to(cutlass.BFloat16).to(cutlass.Float32)
+                value = cute.arch.fmax(value, 0.0)
+                value = cute.arch.fmax(cap * cute.math.tanh(value * inv_c), 0.0)
+                value = value.to(cutlass.BFloat16).to(cutlass.Float32)
+                tCompute[i] = (value * value).to(cutlass.BFloat16).to(cutlass.Float32)
+        elif cutlass.const_expr(self.vectorized_f32):
             for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
                 scaled = cute.arch.mul_packed_f32x2(
                     (acc_vec_up[i], acc_vec_up[i + 1]),

@@ -96,6 +96,20 @@ _F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
 SITU_BETA_DISABLED = -1.0
 
 
+def _canonicalize_relu2_clamp(activation_type: ActivationType,
+                              relu2_clamp: Optional[float],
+                              swiglu_limit: float) -> Optional[float]:
+    if relu2_clamp is None:
+        return None
+    if activation_type != ActivationType.Relu2:
+        raise ValueError("relu2_clamp requires ActivationType.Relu2")
+    if not _F32_MIN_NORMAL <= relu2_clamp <= _F32_MAX_RECIP_NORMAL:
+        raise ValueError("relu2_clamp and its reciprocal must be normal float32")
+    if swiglu_limit != float("inf"):
+        raise ValueError("relu2_clamp cannot be combined with swiglu_limit")
+    return float(relu2_clamp)
+
+
 def _canonicalize_situ_beta(situ_beta: float) -> Optional[float]:
     return None if situ_beta <= 0 else float(situ_beta)
 
@@ -4461,18 +4475,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             self.situ_linear_beta = situ_linear_beta
             self.swiglu_limit_scalar = swiglu_limit_scalar
             self.has_row_scales = has_row_scales
-            if relu2_clamp is not None:
-                if self.activation_type != ActivationType.Relu2:
-                    raise ValueError(
-                        "relu2_clamp requires ActivationType.Relu2")
-                if not _F32_MIN_NORMAL <= relu2_clamp <= _F32_MAX_RECIP_NORMAL:
-                    raise ValueError(
-                        "relu2_clamp and its reciprocal must be normal float32")
-                if self.swiglu_limit_scalar != float("inf"):
-                    raise ValueError(
-                        "relu2_clamp cannot be combined with swiglu_limit")
-            self.relu2_clamp = None if relu2_clamp is None else float(
-                relu2_clamp)
+            self.relu2_clamp = _canonicalize_relu2_clamp(
+                self.activation_type, relu2_clamp, self.swiglu_limit_scalar)
             self.num_experts = num_experts
             self.top_k = top_k
             self.num_local_experts = num_local_experts
@@ -18420,7 +18424,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     situ_beta: Optional[float] = None,
                     situ_linear_beta: Optional[float] = None,
                     swiglu_limit_scalar: float = float("inf"),
-                    sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN):
+                    sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN,
+                    relu2_clamp: Optional[float] = None):
                 super().__init__()
                 self.num_experts = num_experts
                 self.top_k = top_k
@@ -18440,6 +18445,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # share a compilation or a tuning result.
                 self.swiglu_limit = _canonicalize_swiglu_limit_scalar(
                     swiglu_limit_scalar)
+                self.relu2_clamp = _canonicalize_relu2_clamp(
+                    self.activation_type, relu2_clamp, self.swiglu_limit)
                 self.is_gated = is_gated_activation(self.activation_type)
 
                 if (sm_version := get_sm_version()) != 107:
@@ -18464,7 +18471,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.situ_beta,
                     self.situ_linear_beta,
                     self.swiglu_limit,
-                ) + _rubin_sf_dtype_key(self.sf_dtype)
+                ) + _rubin_sf_dtype_key(self.sf_dtype) + (
+                    () if self.relu2_clamp is None else
+                    ("relu2_clamp", self.relu2_clamp))
 
             def get_valid_tactics(
                 self,
@@ -18792,6 +18801,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              int(self.activation_type), self.situ_beta,
                              self.situ_linear_beta, self.swiglu_limit,
                              max_active_clusters)
+                if self.relu2_clamp is not None:
+                    cache_key += ("relu2_clamp", self.relu2_clamp)
                 if cache_key not in self.__class__.kernel_cache:
                     gemm = self.__class__.kernel_class(
                         sf_vec_size=self.scaling_vector_size,
@@ -18806,6 +18817,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         activation_type=self.activation_type,
                         situ_beta=self.situ_beta,
                         situ_linear_beta=self.situ_linear_beta,
+                        relu2_clamp=self.relu2_clamp,
                         swiglu_limit=self.swiglu_limit,
                     )
                     compiled_gemm = cute.compile(
@@ -18889,6 +18901,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             precomputed_tactic: Optional[str],
             tuner_key: str,
             sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN,
+            relu2_clamp: Optional[float] = None,
         ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
             tuner = AutoTuner.get()
             if output_tensor is not None or output_sf_tensor is not None:
@@ -18915,6 +18928,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 activation_type=activation_type,
                 situ_beta=_canonicalize_situ_beta(situ_beta),
                 situ_linear_beta=_canonicalize_situ_beta(situ_linear_beta),
+                relu2_clamp=relu2_clamp,
                 swiglu_limit_scalar=_canonicalize_swiglu_limit_scalar(
                     swiglu_limit_scalar),
                 sf_dtype=sf_dtype,
@@ -18960,7 +18974,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             f"SymInt activation_type={int(ActivationType.Swiglu)}, "
             "float situ_beta=-1.0, float situ_linear_beta=-1.0, "
             "float swiglu_limit_scalar=-1.0, "
-            "str? precomputed_tactic=None) -> (Tensor?, Tensor?)",
+            "str? precomputed_tactic=None, float? relu2_clamp=None) -> (Tensor?, Tensor?)",
             device_types="cuda")
         def cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin(
             input: torch.Tensor,
@@ -18987,6 +19001,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             situ_linear_beta: float = SITU_BETA_DISABLED,
             swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
             precomputed_tactic: Optional[str] = None,
+            relu2_clamp: Optional[float] = None,
         ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
             return _run_nvfp4_gather_grouped_gemm_act_fusion_rubin(
                 input, weight, input_scale, weight_scale, alpha,
@@ -18997,7 +19012,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 scaling_vector_size, partition_id,
                 ActivationType(activation_type), situ_beta, situ_linear_beta,
                 swiglu_limit_scalar, precomputed_tactic,
-                "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin")
+                "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin",
+                relu2_clamp=relu2_clamp)
 
         @torch.library.register_fake(
             "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin")
@@ -19026,6 +19042,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             situ_linear_beta: float = SITU_BETA_DISABLED,
             swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
             precomputed_tactic: Optional[str] = None,
+            relu2_clamp: Optional[float] = None,
         ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
             m = permuted_idx_to_expanded_idx.size(0)
             n = weight.size(1)

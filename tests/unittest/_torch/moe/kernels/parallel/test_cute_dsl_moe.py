@@ -1884,6 +1884,63 @@ def test_rubin_act_fusion_kernel_rejects_finite_swiglu_limit_for_non_swiglu(
 
 
 @pytest.mark.skipif(
+    get_sm_version() not in (100, 103, 107)
+    or not IS_CUTLASS_DSL_AVAILABLE
+    or (get_sm_version() == 107 and not IS_CUTLASS_DSL_RUBIN_AVAILABLE),
+    reason="Requires Blackwell or Rubin NVFP4 CuTe DSL",
+)
+def test_nvfp4_fc1_tanh_clamped_relu2() -> None:
+    """Exercise both cache orders with exactly representable FC1 inputs and scales."""
+    rows, width = 128, 512
+    ids = torch.zeros((rows, 1), device="cuda", dtype=torch.int32)
+    groups, limits, _, permutation, _, tiles = torch.ops.trtllm.moe_sort(
+        ids, torch.ones_like(ids, dtype=torch.float32), 1, 1, 0, 1, rows
+    )
+    # Packed E2M1 pairs: 1, -1, 0.5 and 2. E4M3 block scales are all 1.
+    a = torch.full((rows, width // 2), 0x22, device="cuda", dtype=torch.uint8)
+    b = torch.tensor([0x22, 0xAA, 0x11, 0x44], device="cuda", dtype=torch.uint8)
+    b = b.view(1, 4, 1).repeat(1, width // 4, width // 2)
+    a_sf = torch.full((rows, width // 16), 0x38, device="cuda", dtype=torch.uint8)
+    b_sf = torch.full((1, width, width // 16), 0x38, device="cuda", dtype=torch.uint8)
+    alpha = torch.tensor([32.0 / width], device="cuda")
+    global_sf = torch.full((1,), 0.5, device="cuda")
+    x = torch.tensor([32.0, -32.0, 16.0, 64.0], device="cuda").repeat(rows, width // 4)
+    rubin = get_sm_version() == 107
+    op = (
+        torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin
+        if rubin
+        else torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell
+    )
+    kwargs = dict(output_tensor=None, output_sf_tensor=None) if rubin else {}
+    for scale in (None, 16.0, 8.0, None):
+        out, sf = op(
+            a.view(torch.float4_e2m1fn_x2),
+            b.view(torch.float4_e2m1fn_x2),
+            a_sf,
+            b_sf,
+            alpha,
+            groups,
+            limits,
+            permutation,
+            tiles,
+            global_sf,
+            1,
+            1,
+            1,
+            0,
+            rows,
+            activation_type=int(ActivationType.Relu2),
+            relu2_clamp=scale,
+            **kwargs,
+        )
+        capped = x if scale is None else scale * torch.tanh(x / scale)
+        ref = capped.bfloat16().relu().square()
+        expected, expected_sf = torch.ops.trtllm.fp4_quantize(ref, global_sf, 16, False)
+        assert torch.equal(out[:rows].view(torch.uint8), expected.view(torch.uint8))
+        assert torch.equal(sf.flatten()[: expected_sf.numel()], expected_sf.flatten())
+
+
+@pytest.mark.skipif(
     get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
     reason="This test requires an SM 107 GPU and Rubin CuTe DSL helpers",
 )
