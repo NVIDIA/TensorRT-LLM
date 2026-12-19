@@ -37,7 +37,14 @@ def _mapping(**overrides):
 
 
 def _sparse(**overrides):
-    fields = dict(implementation="msa", indexer_kv_dtype="nvfp4", fuse_qkv_index_projection=True)
+    fields = dict(
+        implementation="msa",
+        indexer_kv_dtype="nvfp4",
+        fuse_qkv_index_projection=True,
+        sparse_topk_blocks=16,
+        sparse_init_blocks=0,
+        sparse_local_blocks=1,
+    )
     fields.update(overrides)
     return SimpleNamespace(**fields)
 
@@ -82,6 +89,7 @@ def test_the_run_deployment_is_admitted(deployment):
         (dict(sparse=_sparse(implementation="triton")), "implementation other than msa"),
         (dict(sparse=_sparse(indexer_kv_dtype="fp8")), "index-K cache other than NVFP4"),
         (dict(sparse=_sparse(fuse_qkv_index_projection=False)), "fused QKV and index projection"),
+        (dict(sparse=_sparse(sparse_init_blocks=1)), "1 / 1, not 16 / 0 / 1"),
         (dict(sparse=None), "implementation other than msa"),
         (dict(spec_config=None), "no speculative decoding"),
         (dict(speculation_miss="speculative decoding EAGLE3, not standalone DSpark"), "EAGLE3"),
