@@ -56,8 +56,11 @@ std::vector<torch::Tensor> moe_topk_sort_impl(torch::optional<torch::Tensor> con
     torch::optional<torch::Tensor> new_token_final_scales;
     if (token_final_scales_ptr == nullptr)
     {
+        // MiniMax2 routing writes bf16 weights whatever the bias dtype; the other methods write the bias dtype.
+        auto const token_final_scales_dtype
+            = routing_method_type == RoutingMethodType::MiniMax2 ? torch::kBFloat16 : routing_bias_dtype;
         new_token_final_scales
-            = torch::empty({num_tokens, top_k}, torch::dtype(routing_bias_dtype).device(torch::kCUDA));
+            = torch::empty({num_tokens, top_k}, torch::dtype(token_final_scales_dtype).device(torch::kCUDA));
         token_final_scales_ptr = new_token_final_scales->data_ptr();
     }
 

@@ -1127,9 +1127,10 @@ def _check_minimax2_topk_sort(logits, bias, scale, tile, outs, token_order):
     ref_idx = torch.topk(scores + bias.float(), top_k, dim=-1).indices
     ref_w = scores.gather(1, ref_idx)
     ref_w = ref_w * scale / (ref_w.sum(dim=-1, keepdim=True) + 1e-20)
-    # The routing kernels write bf16 weights; the buffer is allocated in the bias dtype.
-    w = weights.view(-1).view(torch.bfloat16)[:rows * top_k].float().view(
-        rows, top_k)
+    # MiniMax2 routing returns bf16 weights whatever the bias dtype.
+    assert weights.dtype == torch.bfloat16
+    assert weights.shape == (rows, top_k)
+    w = weights.float()
 
     e2p = e2p.long()
     experts = t2e.long()[e2p // tile]
