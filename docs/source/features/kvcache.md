@@ -749,13 +749,12 @@ Discard sleep resets arena residency instead. Wakeup restores pool and arena
 backing, resumes members, and republishes their indices before execution.
 Batch mutation and sparse fetch are not permitted while memory is released.
 
-V2 KV sleep is rejected with a cache transceiver or a KV-moving
-connector because sleep/wake does not rebuild their memory registrations. This
-connector restriction also applies to host-staged transfers until connector
-sleep/wake compatibility is qualified. Capacity-only connectors move no KV and
+A cache transceiver or a KV-moving connector prevents V2 KV sleep because
+peers can retain registrations for the original pools. Capacity-only connectors
 do not prevent sleep. These restrictions do not affect weights-only release.
-An attached KV cache lender also prevents KV sleep because its retained leases,
-staging copies, and backend access have no sleep/wake lifecycle.
+A host-staging KV cache lender can remain attached during sleep once all leases,
+arrival marks, region holds, copies and fetches have finished. The manager
+refuses release if staging access remains unconfirmed.
 MiniMax-M3 rejects KV sleep with sparse KV offload or optional index-V buffers.
 The index-V buffers are indexed by KV slot outside the native pools and are not
 remapped when restored pages change slots. Fused KDA MTP replay on Kimi K3 and

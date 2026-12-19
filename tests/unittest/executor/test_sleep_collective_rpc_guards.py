@@ -125,7 +125,7 @@ class TestRegisteredV2KvCacheSleepRejection:
         executor.resource_manager = SimpleNamespace(
             resource_managers={"main": MagicMock(spec=KVCacheManagerV2)} if use_v2 else {}
         )
-        executor.kv_cache_transceiver = MagicMock() if has_transceiver else None
+        executor.kv_cache_transceiver = object() if has_transceiver else None
         executor.kv_connector_manager = (
             None
             if connector_capacity_only is None
@@ -371,7 +371,7 @@ class TestBaseWorkerRetrySemantics:
 
         expected = [ExecutorMemoryType.MODEL_ENGINE_MAIN]
         w.engine.begin_wakeup_transition.assert_called_once_with(expected)
-        materialize.assert_called_once_with(*expected, resource=w.engine)
+        materialize.assert_called_once_with(*expected, resource=w.engine, deadline=None)
         w.engine.complete_wakeup_transition.assert_called_once_with()
 
     def test_transitional_state_rejects_operations(self):
@@ -636,6 +636,116 @@ class TestMultiRankAckErrorPropagation:
     Covers both single-peer and multi-peer error aggregation.
     """
 
+    @pytest.mark.parametrize(
+        "peer_backup", [{"host_backup_bytes": 4, "disk_backup_bytes": 8}, None]
+    )
+    def test_managed_sleep_requires_backup_counts_from_every_rank(
+        self,
+        peer_backup: dict[str, int] | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import torch
+
+        from tensorrt_llm._torch import virtual_memory
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+        from tensorrt_llm.executor.standby import StandbyInstance
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        worker, _ = _make_proto_worker(
+            [{"status": "ok"}, {"status": "ok", "backup": peer_backup}], world_size=2
+        )
+        queue = worker.engine.executor_request_queue = ExecutorRequestQueue(
+            SimpleNamespace(rank=0), 2, False, 0
+        )
+        owner = queue.standby = StandbyInstance(queue, "active")
+        owner.thread.authorized = True
+        monkeypatch.setattr(owner, "begin_mutation", Mock())
+        comm = worker.engine._sleep_wakeup_comm
+        comm.send = Mock(wraps=comm.send)
+
+        worker._fail_stop_divergent_sleep_wakeup = Mock()
+        monkeypatch.setattr(virtual_memory, "release_with_tag", Mock())
+        monkeypatch.setattr(
+            virtual_memory,
+            "backup_bytes",
+            lambda tags: {"host_backup_bytes": 10, "disk_backup_bytes": 20},
+            raising=False,
+        )
+        monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+        monkeypatch.setattr(torch.cuda, "empty_cache", Mock())
+        if peer_backup is None:
+            with pytest.raises(RuntimeError, match="invalid backup counts"):
+                worker._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.MODEL_ENGINE_MAIN])
+            worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
+        else:
+            worker._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.MODEL_ENGINE_MAIN])
+            assert owner.backup == {"host_backup_bytes": 14, "disk_backup_bytes": 28}
+        prepare = comm.send.call_args_list[0].args[0]
+        assert prepare["standby"] and prepare["managed"]
+
+    @pytest.mark.parametrize("action", ["sleep", "wakeup"])
+    def test_disk_io_overlaps_peer_and_allows_slow_ack(
+        self, action: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tensorrt_llm._torch.pyexecutor import py_executor
+        from tensorrt_llm.executor import base_worker
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+        worker, _ = _make_proto_worker([], world_size=2)
+        worker.engine.llm_args = worker.llm_args
+        worker.llm_args.sleep_config = SleepConfig(
+            disk_backup_dir="/scratch", restore_modes={"model_weights": "DISK", "kv_cache": "NONE"}
+        )
+        assert not py_executor._sleep_wakeup_profile(worker.engine, [ExecutorMemoryType.KV_CACHE])[
+            1
+        ]
+        comm = worker.engine._sleep_wakeup_comm
+        phases = py_executor._SleepWakeupAction
+        io_phase = phases.COMMIT if action == "sleep" else phases.MATERIALIZE
+        now = [100.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None)
+        monkeypatch.setattr(base_worker, "time", clock)
+        monkeypatch.setattr(py_executor, "time", clock)
+        monkeypatch.setattr(py_executor, "_SLEEP_WAKEUP_ACK_TIMEOUT_S", 30.0)
+        worker._fail_stop_divergent_sleep_wakeup = Mock()
+        tags = [ExecutorMemoryType.KV_CACHE, ExecutorMemoryType.MODEL_WEIGHTS_MAIN]
+
+        def release_native(selected: tuple) -> None:
+            assert selected == tuple(tags)
+            assert comm.phase_by_source[1] == phases.PREPARE
+
+        def local_io(*args: object, **kwargs: object) -> None:
+            assert comm.phase_by_source[1] == io_phase
+            now[0] += 20
+
+        def probe(source: int, tag: object) -> bool:
+            if comm.phase_by_source[source] == io_phase and now[0] == 120:
+                now[0] += 35
+                return False
+            return True
+
+        worker.engine.release_memory = Mock(side_effect=release_native)
+        comm.iprobe = probe
+        with (
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.empty_cache"),
+            patch("gc.collect"),
+            patch(
+                "tensorrt_llm._torch.virtual_memory.release_with_tag", side_effect=local_io
+            ) as write,
+            patch(
+                "tensorrt_llm._torch.virtual_memory.materialize_with_tag", side_effect=local_io
+            ) as read,
+        ):
+            worker._multi_rank_sleep_wakeup(action, tags)
+        if action == "sleep":
+            worker.engine.release_memory.assert_called_once()
+            write.assert_called_once_with(*tags)
+        else:
+            read.assert_called_once_with(*tags, resource=worker.engine, deadline=None)
+        assert now[0] == 155
+        worker._fail_stop_divergent_sleep_wakeup.assert_not_called()
+
     @pytest.mark.parametrize("peer_ready", [True, False])
     def test_mnnvl_waits_for_materialization(self, monkeypatch, peer_ready):
         from tensorrt_llm._torch.pyexecutor import py_executor
@@ -687,7 +797,7 @@ class TestMultiRankAckErrorPropagation:
                 assert phases == [action.PREPARE, action.MATERIALIZE]
                 worker.engine._run_mnnvl_checkpoint_resources.assert_not_called()
                 worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
-            materialize.assert_called_once_with(*tags, resource=worker.engine)
+            materialize.assert_called_once_with(*tags, resource=worker.engine, deadline=None)
 
     def test_wakeup_commit_waits_without_fixed_deadline(
         self, monkeypatch: pytest.MonkeyPatch
@@ -838,7 +948,9 @@ class TestMultiRankAckErrorPropagation:
             ),
             pytest.raises(RuntimeError, match="release failed"),
         ):
-            worker._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.KV_CACHE])
+            worker._multi_rank_sleep_wakeup(
+                "sleep", [ExecutorMemoryType.MODEL_ENGINE_MAIN, ExecutorMemoryType.KV_CACHE]
+            )
 
         assert len(received) == 4
         assert worker._fail_stop_divergent_sleep_wakeup.call_count == int(
@@ -954,6 +1066,112 @@ class TestMnnvlSleepWakeupCoordination:
         resources[1].checkpoint_prepare.assert_not_called()
         assert not executor._has_mnnvl_checkpoint_resources([ExecutorMemoryType.KV_CACHE])
 
+    def test_allreduce_sleep_uses_fabric_workspaces_and_their_tp_comm(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import torch
+
+        from tensorrt_llm._torch.distributed import ops
+        from tensorrt_llm._torch.distributed.mnnvl_fused_allreduce import _SlotWorkspace
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _SleepWakeupAction
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        def make_workspace(fabric_handle: bool) -> dict:
+            return {
+                "handle": Mock(),
+                "comm": Mock(),
+                "use_fabric_handle": fabric_handle,
+                "buffer_flags_tag": None,
+            }
+
+        fabric, captured, ipc = (make_workspace(value) for value in (True, True, False))
+        mapping = object()
+        monkeypatch.setattr(ops.MNNVLAllReduce, "allreduce_mnnvl_workspaces", {mapping: fabric})
+        monkeypatch.setattr(
+            ops.MNNVLAllReduce, "allreduce_mnnvl_retired_workspaces", {mapping: [captured, ipc]}
+        )
+        monkeypatch.setattr(ops, "mpi_disabled", lambda: False)
+        reset = Mock()
+        monkeypatch.setattr(ops, "_initialize_allreduce_mnnvl_protocol", reset)
+
+        slot = object.__new__(_SlotWorkspace)
+        slot.handle = Mock()
+        slot.state_tag = str(ExecutorMemoryType.MODEL_ENGINE_MAIN)
+        slot.use_fabric_handle = True
+        with torch.inference_mode():
+            slot._buffers = (torch.ones(3), Mock())
+            slot.state = torch.ones(1, dtype=torch.int32)
+        monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+        layers = torch.nn.ModuleList()
+        for _ in range(2):
+            layer = object.__new__(ops.MNNVLAllReduce)
+            torch.nn.Module.__init__(layer)
+            layer.mapping = mapping
+            layer.fused_norm = SimpleNamespace(slot=slot)
+            layers.append(layer)
+        executor = object.__new__(PyExecutor)
+        executor.model_engine = SimpleNamespace(model=layers)
+        executor.draft_model_engine = None
+        tags = [ExecutorMemoryType.MODEL_ENGINE_MAIN]
+        executor.executor_request_queue = SimpleNamespace(standby=None)
+        executor.validate_sleep_config(tags)
+        assert not executor._has_mnnvl_checkpoint_resources(tags)
+        control = executor.executor_request_queue.standby = SimpleNamespace(
+            thread=SimpleNamespace()
+        )
+        executor.validate_sleep_config(tags)
+        assert not executor._has_mnnvl_checkpoint_resources(tags)
+        executor._run_mnnvl_checkpoint_resources(_SleepWakeupAction.SLEEP, tags)
+        slot.handle.checkpoint_prepare.assert_not_called()
+        control.thread.authorized = True
+        assert not executor._has_mnnvl_checkpoint_resources([ExecutorMemoryType.KV_CACHE])
+        for current, retired in ((fabric, [captured, ipc]), (ipc, [captured])):
+            monkeypatch.setattr(
+                ops.MNNVLAllReduce, "allreduce_mnnvl_workspaces", {mapping: current}
+            )
+            monkeypatch.setattr(
+                ops.MNNVLAllReduce, "allreduce_mnnvl_retired_workspaces", {mapping: retired}
+            )
+            with pytest.raises(
+                ValueError, match="MNNVL workspace sleep requires fabric memory handles"
+            ):
+                executor.validate_sleep_config(tags)
+            for workspace in (fabric, captured, ipc):
+                workspace["handle"].checkpoint_prepare.assert_not_called()
+        monkeypatch.setattr(ops.MNNVLAllReduce, "allreduce_mnnvl_workspaces", {mapping: fabric})
+        monkeypatch.setattr(
+            ops.MNNVLAllReduce, "allreduce_mnnvl_retired_workspaces", {mapping: [captured]}
+        )
+        extra = ExecutorMemoryType.EXTRA_RESOURCES
+        fabric["buffer_flags_tag"] = str(extra)
+        slot.use_fabric_handle = False
+        with pytest.raises(ValueError, match="requires fabric memory handles"):
+            executor.validate_sleep_config(tags)
+        slot.use_fabric_handle = True
+        executor.validate_sleep_config([*tags, extra])
+        executor._run_mnnvl_checkpoint_resources(_SleepWakeupAction.SLEEP, [*tags, extra])
+        executor._run_mnnvl_checkpoint_resources(_SleepWakeupAction.WAKEUP, tags)
+        fabric["handle"].checkpoint_restore.assert_not_called()
+        reset.assert_called_once_with(captured, converge_errors=False)
+        executor._run_mnnvl_checkpoint_resources(_SleepWakeupAction.WAKEUP, [extra])
+        for workspace in (captured, fabric):
+            handle, comm = workspace["handle"], workspace["comm"]
+            handle.checkpoint_prepare.assert_called_once_with()
+            handle.checkpoint_restore.assert_called_once_with(comm.py2f.return_value)
+            reset.assert_any_call(workspace, converge_errors=False)
+            handle.checkpoint_restore_complete.assert_called_once_with(True)
+            comm.Free.assert_not_called()
+            comm.Dup.assert_not_called()
+        assert ipc["handle"].mock_calls == []
+        slot.handle.checkpoint_prepare.assert_called_once_with()
+        slot.handle.checkpoint_restore.assert_called_once_with(fabric["comm"].py2f.return_value)
+        slot.handle.checkpoint_restore_complete.assert_called_once_with(True)
+        assert torch.all(slot._buffers[0] == 0) and torch.all(torch.signbit(slot._buffers[0]))
+        assert not torch.count_nonzero(slot.state)
+        control.thread.authorized = False
+        assert not executor._has_mnnvl_checkpoint_resources(tags)
+
     @pytest.mark.parametrize("draft", [False, True], ids=["main", "draft"])
     def test_live_megamoe_workspace_blocks_sleep_without_mnnvl_hooks(self, draft: bool) -> None:
         from torch import nn
@@ -1033,7 +1251,11 @@ class TestMnnvlSleepWakeupCoordination:
         events = []
         original_send = worker.engine._sleep_wakeup_comm.send
 
+        worker.engine.executor_request_queue = SimpleNamespace(standby=object())
+
         def record_send(payload, *args, **kwargs):
+            if payload["action"] == _SleepWakeupAction.PREPARE:
+                assert payload["standby"] and not payload["managed"]
             events.append(("send", payload["action"]))
             return original_send(payload, *args, **kwargs)
 
@@ -1754,13 +1976,16 @@ class TestListenerUncaughtExceptionSendsErrorAck:
 class TestListenerAbortAndShutdown:
     """Listener control messages must unblock cleanly and ACK rank-0."""
 
-    @pytest.mark.parametrize("failure_stage", [None, "sync", "owner", "config", "capacity"])
+    @pytest.mark.parametrize(
+        "failure_stage", [None, "sync", "owner", "config", "capacity", "standby", "managed"]
+    )
     def test_prepare_does_not_execute_vmm_or_release_control(self, failure_stage):
         """Prepare quiesces the peer but leaves VMM and control_action_done untouched."""
         import threading
         from unittest.mock import patch
 
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _SleepWakeupAction
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
         sent_acks = []
         op_id = "prepare-only-op"
@@ -1775,8 +2000,10 @@ class TestListenerAbortAndShutdown:
                     raise StopIteration
                 return {
                     "action": _SleepWakeupAction.PREPARE,
+                    "standby": failure_stage not in ("standby", "managed"),
+                    "managed": failure_stage in (None, "managed"),
                     "target_action": _SleepWakeupAction.SLEEP,
-                    "tags": ["kv_cache"],
+                    "tags": ["kv_cache", "model"],
                     "op_id": op_id,
                 }
 
@@ -1791,6 +2018,11 @@ class TestListenerAbortAndShutdown:
         executor.control_request_barrier.set()
         executor.control_action_done = threading.Event()
         executor._active_control_id = op_id
+        executor.executor_request_queue = SimpleNamespace(
+            standby=None if failure_stage == "managed" else object()
+        )
+        provider = SimpleNamespace(checkpoint_workspaces=lambda: iter([(None, Mock())]))
+        executor.model_engine = SimpleNamespace(model=SimpleNamespace(modules=lambda: [provider]))
         executor.resource_manager = SimpleNamespace(resource_managers={})
         if failure_stage == "owner":
             from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -1822,10 +2054,10 @@ class TestListenerAbortAndShutdown:
 
         release.assert_not_called()
         assert executor.validate_sleep_config.call_count == int(
-            failure_stage not in ("sync", "owner")
+            failure_stage not in ("sync", "owner", "standby", "managed")
         )
         assert executor.validate_memory_release.call_count == int(
-            failure_stage not in ("sync", "owner", "config")
+            failure_stage not in ("sync", "owner", "config", "standby", "managed")
         )
         assert executor.control_request_barrier.is_set()
         assert not executor.control_action_done.is_set()
@@ -1835,15 +2067,19 @@ class TestListenerAbortAndShutdown:
             expected = (
                 "memory re-registration" if failure_stage == "owner" else f"{failure_stage} failed"
             )
+            if failure_stage in ("standby", "managed"):
+                expected = "Ranks disagree on standby enrollment"
             assert expected in sent_acks[0]["error"]
             return
+        executor._active_control_id = "next-operation"
+        assert not executor._has_mnnvl_checkpoint_resources([ExecutorMemoryType.MODEL_ENGINE_MAIN])
         assert sent_acks == [
             {
                 "status": "ok",
                 "error": None,
                 "op_id": op_id,
                 "phase": _SleepWakeupAction.PREPARE,
-                "has_mnnvl_resources": False,
+                "has_mnnvl_resources": True,
             }
         ]
 

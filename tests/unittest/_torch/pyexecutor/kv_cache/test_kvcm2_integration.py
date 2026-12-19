@@ -8366,6 +8366,7 @@ def test_sleep_rechecks_lender_after_successful_validation(mode: RestoreMode) ->
     )
     manager.validate_sleep_config(mode)
     manager._sharing = Mock()
+    manager._sharing._can_release_memory.return_value = False
     with pytest.raises(ValueError, match="attached KV cache lender"):
         manager.validate_memory_release(mode)
     with pytest.raises(ValueError, match="attached KV cache lender"):
@@ -8422,14 +8423,17 @@ def test_sleep_rejects_locality_domains_before_mutation(mode: RestoreMode) -> No
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("mode", list(RestoreMode))
-def test_sleep_rejects_attached_lender_before_mutation(mode: RestoreMode) -> None:
+def test_sleep_rechecks_lender_after_drained_preflight(mode: RestoreMode) -> None:
     manager = object.__new__(KVCacheManagerV2)
     manager._sharing = Mock()
+    manager._sharing._can_release_memory.side_effect = [True, False]
     manager._sleep_restore_mode = None
-    manager.impl = Mock()
-
-    with pytest.raises(ValueError, match="attached KV cache lender"):
-        manager.validate_sleep_config(mode)
+    manager.impl = Mock(
+        init_config=SimpleNamespace(
+            cache_tiers=[GpuCacheTierConfig(quota=32 << 20), HostCacheTierConfig(quota=32 << 20)]
+        )
+    )
+    manager.validate_memory_release(mode)
     with pytest.raises(ValueError, match="attached KV cache lender"):
         manager.release_memory(mode)
 

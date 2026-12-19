@@ -197,6 +197,28 @@ add_tllm_gtest(
   tllm::runtime_buffers
   LABELS
   "unit;runtime;gpu")
+# Keep the current runtime definitions across a shared library boundary from the
+# consumer of the pre-DISK header.
+add_library(virtualMemoryAbiRuntime SHARED EXCLUDE_FROM_ALL
+            $<TARGET_OBJECTS:tllm_runtime_buffers>)
+target_link_libraries(virtualMemoryAbiRuntime PRIVATE tllm::runtime_buffers)
+set_target_properties(virtualMemoryAbiRuntime
+                      PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+add_tllm_gtest(
+  legacyVirtualMemoryTest
+  OWNER
+  runtime
+  SOURCES
+  legacyVirtualMemoryTest.cpp
+  LINK_LIBRARIES
+  virtualMemoryAbiRuntime
+  CUDA::cudart
+  CUDA::cuda_driver
+  LABELS
+  "unit;runtime;gpu")
+set_target_properties(
+  legacyVirtualMemoryTest PROPERTIES CXX_VISIBILITY_PRESET hidden
+                                     VISIBILITY_INLINES_HIDDEN ON)
 add_tllm_gtest(
   workerPoolTest
   OWNER

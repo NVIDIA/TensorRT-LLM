@@ -110,6 +110,7 @@ class AggConfig:
     governor_queue: bool = False  # FakeExecutor(resource_governor_queue=object())
     rl_control: bool = False  # FakeAsyncLLM + enable_rl_control_endpoints
     runtime_control: bool = False  # sleep_config + enable_runtime_control_endpoints
+    managed_standby: bool = False
     # memory_monitor_config.mode="full" + a runtime-control key: registers GET /memory_report
     memory_report: bool = False
     num_serve_frontends: int = 1  # FakeLlmArgs.num_serve_frontends
@@ -216,6 +217,11 @@ class ServeTestEnv:
         for name, value in config.env:
             os.environ[name] = value
 
+        env_overrides = {}
+        if config.checkpoint:
+            env_overrides["TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE"] = "1"
+        if config.managed_standby:
+            env_overrides["TRTLLM_STANDBY_ROLE"] = "active"
         args = FakeLlmArgs(
             model=str(self._write_fake_checkpoint(config.model_type, config.hidden_size)),
             return_perf_metrics=config.return_perf_metrics,
@@ -236,9 +242,7 @@ class ServeTestEnv:
             memory_monitor_config=resolve_memory_monitor_environment(
                 MemoryMonitorConfig(mode="full") if config.memory_report else None
             ),
-            env_overrides={"TRTLLM_ENABLE_CHECKPOINT_LIFECYCLE": "1"}
-            if config.checkpoint
-            else None,
+            env_overrides=env_overrides or None,
         )
         executor = FakeExecutor(resource_governor_queue=object() if config.governor_queue else None)
         if config.checkpoint:

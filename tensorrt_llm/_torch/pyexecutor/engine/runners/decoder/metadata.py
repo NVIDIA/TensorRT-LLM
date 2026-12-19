@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -234,9 +235,17 @@ class DecoderMetadata:
     ) -> SpecMetadata | None:
         if self.spec_metadata is not None:
             return self.spec_metadata
-        self.spec_metadata = create_spec_metadata(
-            self._config, self.model.config, spec_resource_manager, self.mapping
-        )
+        scope = self._config.spec_metadata_scope
+        with scope("metadata") if scope is not None else nullcontext():
+            metadata = create_spec_metadata(
+                self._config, self.model.config, spec_resource_manager, self.mapping
+            )
+        if metadata is None:
+            return None
+        if scope is not None and metadata.use_rejection_sampling:
+            with scope("scratch"):
+                metadata.prepare_rejection_sampling_buffers()
+        self.spec_metadata = metadata
         self.spec_metadata.skip_greedy_rng_upload = self.runtime_hooks.skip_greedy_rng_upload
         self.spec_metadata.pack_rng_uploads = self.runtime_hooks.pack_spec_rng_uploads
         self.spec_metadata.skip_verify_row_gather = self.runtime_hooks.skip_verify_row_gather

@@ -11,7 +11,7 @@ import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Iterator, Literal, Optional, Tuple
 
 import torch
 from strenum import StrEnum
@@ -46,7 +46,7 @@ from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 
 if TYPE_CHECKING:
     from tensorrt_llm.executor.ipc import IpcQueue
-    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
+    from tensorrt_llm.llmapi.llm_args import SleepConfig, StoreHostDonorConfig
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
@@ -68,6 +68,7 @@ from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
                            should_use_separate_draft_kv_cache)
+from ..virtual_memory import RestoreMode, preserve_contents
 from ..virtual_memory import scope as virtual_memory_scope
 from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     create_py_executor_instance, create_py_executor_resources,
@@ -102,6 +103,43 @@ _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS_STR = "/".join(
 _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS_STR = "/".join(
     f"SM{sm_version}"
     for sm_version in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS)
+
+
+@contextmanager
+def _runtime_memory_scope(
+        sleep_config: "SleepConfig",
+        vm_pools: dict,
+        tag: ExecutorMemoryType,
+        *,
+        restore_mode: Optional[RestoreMode] = None) -> Iterator[None]:
+    with virtual_memory_scope(
+            tag.value,
+            sleep_config.restore_modes[tag]
+            if restore_mode is None else restore_mode,
+            disk_backup_dir=sleep_config.disk_backup_dir) as pool:
+        # Repeated stages can retain tensors from distinct pools until teardown.
+        vm_pools.setdefault(tag.value, []).append(pool)
+        yield
+
+
+@contextmanager
+def _spec_metadata_scope(
+        sleep_config: "SleepConfig", vm_pools: dict,
+        kind: Literal["metadata", "scratch"]) -> Iterator[None]:
+    tag = ExecutorMemoryType.SPEC_RESOURCES
+    if kind == "scratch":
+        # Sleep drains all requests. Unmapped draft vocabulary columns must
+        # start at zero on wake, even when the tag normally discards contents.
+        with _runtime_memory_scope(sleep_config,
+                                   vm_pools,
+                                   tag,
+                                   restore_mode=RestoreMode.MEMSET):
+            yield
+    else:
+        # The first forward can run during profiling. Its metadata survives KV sizing.
+        with _runtime_memory_scope(sleep_config, vm_pools,
+                                   tag), preserve_contents():
+            yield
 
 
 def _validate_fp4_mla_chunk_unit(
@@ -1340,11 +1378,8 @@ def _create_py_executor(
             if not enable_sleep or stage.startswith("_no_capture"):
                 yield
             else:
-                restore_mode = sleep_config.restore_modes[current_stage]
-                with virtual_memory_scope(stage, restore_mode) as memory_pool:
-                    # Repeated stages can retain startup tensors from distinct
-                    # pools; transfer every pool owner to executor teardown.
-                    vm_pools.setdefault(stage, []).append(memory_pool)
+                with _runtime_memory_scope(sleep_config, vm_pools,
+                                           current_stage):
                     yield
 
     with allocation_scope(ExecutorMemoryType.MODEL_ENGINE_MAIN):
@@ -1365,6 +1400,9 @@ def _create_py_executor(
             checkpoint_loader=checkpoint_loader,
             model_weights_memory_tag=model_weights_memory_tag,
             model_weights_restore_mode=model_weights_restore_mode,
+            spec_metadata_scope=functools.partial(_spec_metadata_scope,
+                                                  sleep_config, vm_pools)
+            if enable_sleep else None,
             startup_timer=_startup_timer,
         )
         model_engine_slot[0] = model_engine
@@ -1756,6 +1794,8 @@ def _create_py_executor(
     logger.info(
         f"[create_py_executor] Created execution_stream: {execution_stream}")
 
+    from tensorrt_llm.executor.standby import standby_role
+    role = standby_role(llm_args.env_overrides)
     is_disagg = is_disagg_enabled(cache_transceiver_config)
     is_hybrid = declares_recurrent_state(model_engine.model.model_config)
 
@@ -2043,6 +2083,8 @@ def _create_py_executor(
             with _startup_timer.phase("store_host_donor_late"):
                 _register_store_host_donor_late(py_executor, store_host_donor,
                                                 dist)
+        if role is not None:
+            py_executor.configure_standby(role)
         if start_worker:
             _start_worker(py_executor, store_host_donor, _startup_timer,
                           creation_metrics)

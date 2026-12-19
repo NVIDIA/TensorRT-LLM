@@ -31,6 +31,7 @@ from tensorrt_llm._torch.distributed.symm_mem_allreduce import \
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._torch.utils import get_model_extra_attrs
+from tensorrt_llm._torch.virtual_memory import current_tag
 from tensorrt_llm._utils import mpi_comm, mpi_disabled, torch_pybind11_abi
 from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
@@ -39,6 +40,9 @@ from tensorrt_llm.functional import (AllReduceFusionOp, AllReduceParams,
                                      AllReduceStrategy, MoEAllReduceParams)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+
+if typing.TYPE_CHECKING:
+    from .mnnvl_fused_allreduce import _SlotWorkspace
 
 # Feature flag: GEMM→NCCL-window zero-copy (writes GEMM output directly into
 # the window buffer so the allreduce needs no extra copy).  On by default
@@ -109,6 +113,7 @@ class _MnnvlWorkspace(TypedDict):
     handle: McastGPUBuffer
     uc_buffer: torch.Tensor
     buffer_flags: torch.Tensor
+    buffer_flags_tag: Optional[str]
     buffer_size_bytes: int
     # An MPI communicator under MPI, the TP ProcessGroup under a non-MPI orchestrator (Ray).
     # None between checkpoint_prepare() and a successful checkpoint_restore().
@@ -116,6 +121,7 @@ class _MnnvlWorkspace(TypedDict):
     # Set once the workspace is handed out during CUDA graph capture: the captured graphs launch on its buffers and
     # flags, so a larger workspace that replaces it must keep it alive.
     captured: bool
+    use_fabric_handle: bool
 
 
 _named_allreduce_topology_warmups = set()
@@ -219,6 +225,82 @@ def _initialize_allreduce_mnnvl_protocol(workspace: _MnnvlWorkspace,
             ) from local_error
     if local_error is not None:
         raise local_error
+
+
+class _MnnvlWorkspaceCheckpoint:
+    """In-process sleep keeps the TP communicator alive across fabric detach."""
+
+    def __init__(self,
+                 workspace: _MnnvlWorkspace,
+                 slot: Optional["_SlotWorkspace"] = None) -> None:
+        self.workspace = workspace
+        self.slot = slot
+        self.handle = workspace["handle"] if slot is None else slot.handle
+
+    def checkpoint_resource_key(self) -> int:
+        return id(self.handle)
+
+    def checkpoint_prepare(self) -> None:
+        self.handle.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        comm = self.workspace["comm"]
+        if comm is None:
+            raise RuntimeError(
+                "MNNVL workspace has no sleep/wakeup communicator")
+        self.restore_with_comm(comm)
+
+    def validate_sleep_config(self) -> None:
+        fabric = (self.workspace["use_fabric_handle"]
+                  if self.slot is None else self.slot.use_fabric_handle)
+        if not fabric:
+            raise ValueError(
+                "MNNVL workspace sleep requires fabric memory handles")
+
+    def restore_with_comm(
+        self, comm: Union[_MpiCommProtocol,
+                          "torch.distributed.ProcessGroup"]) -> None:
+        workspace = self.workspace
+        mpi_group = None if mpi_disabled() else typing.cast(
+            _MpiCommProtocol, comm)
+        if mpi_group is None:
+            restore_pending = self.handle.checkpoint_restore(
+                process_group=comm, pybind11_abi=torch_pybind11_abi())
+        else:
+            restore_pending = self.handle.checkpoint_restore(mpi_group.py2f())
+        if not restore_pending:
+            return
+        replace_comm = comm is not workspace["comm"]
+        owned_mpi_group = None
+        protocol_error: Optional[Exception] = None
+        try:
+            # Under MPI the workspace keeps its own duplicate so the caller can release theirs.
+            # A ProcessGroup is already shared and refcounted, so hold it directly.
+            if replace_comm:
+                if mpi_group is None:
+                    workspace["comm"] = comm
+                else:
+                    owned_mpi_group = mpi_group.Dup()
+                    workspace["comm"] = owned_mpi_group
+            if self.slot is None:
+                _initialize_allreduce_mnnvl_protocol(workspace,
+                                                     converge_errors=False)
+            else:
+                self.slot.reset()
+        except Exception as error:
+            protocol_error = error
+        try:
+            self.handle.checkpoint_restore_complete(protocol_error is None)
+        except Exception as completion_error:
+            if replace_comm:
+                workspace["comm"] = None
+                if owned_mpi_group is not None:
+                    owned_mpi_group.Free()
+            if protocol_error is not None:
+                raise protocol_error from completion_error
+            raise
+        if protocol_error is not None:
+            raise protocol_error
 
 
 def _get_mnnvl_workspace_comm(mapping: Mapping):
@@ -442,9 +524,11 @@ def _get_or_scale_allreduce_mnnvl_workspace(
                 "handle": mcast_buf_handle,
                 "uc_buffer": buffer,
                 "buffer_flags": buffer_flags,
+                "buffer_flags_tag": current_tag(),
                 "buffer_size_bytes": buffer_size_bytes,
                 "comm": comm,
                 "captured": False,
+                "use_fabric_handle": use_fabric_handle,
             }
         except Exception as error:
             candidate_error = error
@@ -1077,37 +1161,20 @@ class MNNVLAllReduce(nn.Module):
                 after the method returns.
         """
         workspace = self.allreduce_mnnvl_workspaces[self.mapping]
-        if mpi_disabled():
-            restore_pending = workspace["handle"].checkpoint_restore(
-                process_group=comm, pybind11_abi=torch_pybind11_abi())
-        else:
-            restore_pending = workspace["handle"].checkpoint_restore(
-                comm.py2f())
-        if not restore_pending:
-            return
-        owned_comm = None
-        protocol_error: Optional[Exception] = None
-        try:
-            # Under MPI the workspace keeps its own duplicate so the caller can release theirs.
-            # A ProcessGroup is already shared and refcounted, so hold it directly.
-            owned_comm = comm if mpi_disabled() else comm.Dup()
-            workspace["comm"] = owned_comm
-            _initialize_allreduce_mnnvl_protocol(workspace,
-                                                 converge_errors=False)
-        except Exception as error:
-            protocol_error = error
-        try:
-            workspace["handle"].checkpoint_restore_complete(
-                protocol_error is None)
-        except Exception as completion_error:
-            workspace["comm"] = None
-            if owned_comm is not None and not mpi_disabled():
-                owned_comm.Free()
-            if protocol_error is not None:
-                raise protocol_error from completion_error
-            raise
-        if protocol_error is not None:
-            raise protocol_error
+        _MnnvlWorkspaceCheckpoint(workspace).restore_with_comm(comm)
+
+    def checkpoint_workspaces(
+        self,
+    ) -> typing.Iterator[tuple[str | None, _MnnvlWorkspaceCheckpoint]]:
+        """Expose live and graph-retained workspaces with their flag allocation scopes."""
+        retired = self.allreduce_mnnvl_retired_workspaces.get(self.mapping, [])
+        live = self.allreduce_mnnvl_workspaces[self.mapping]
+        for workspace in (*retired, live):
+            yield workspace["buffer_flags_tag"], _MnnvlWorkspaceCheckpoint(
+                workspace)
+        if self.fused_norm is not None:
+            slot = self.fused_norm.slot
+            yield slot.state_tag, _MnnvlWorkspaceCheckpoint(live, slot)
 
     def prescale_workspace(self, max_num_tokens: int, hidden_dim: int) -> None:
         """Grow the lamport workspace to cover the largest shard forward() can see.

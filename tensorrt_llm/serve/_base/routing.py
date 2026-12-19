@@ -57,10 +57,13 @@ class ServerCapabilities:
 
     role: Optional[ServerRole]
     role_group: RoleGroup
+    managed_standby: bool = False
 
     @classmethod
-    def for_role(cls, role: Optional[ServerRole]) -> ServerCapabilities:
-        return cls(role=role, role_group=role_group_of(role))
+    def for_role(
+        cls, role: Optional[ServerRole], *, managed_standby: bool = False
+    ) -> ServerCapabilities:
+        return cls(role=role, role_group=role_group_of(role), managed_standby=managed_standby)
 
 
 def _always(caps: ServerCapabilities) -> bool:
@@ -80,6 +83,11 @@ class RouterSpec:
 # order: a router that registers GET /metrics must come before the Prometheus mount.
 ROUTERS: tuple[RouterSpec, ...] = (
     RouterSpec("tensorrt_llm.serve.api.ops.system.api_router", roles=ALL_ROLE_GROUPS),
+    RouterSpec(
+        "tensorrt_llm.serve.api.ops.standby.api_router",
+        roles=ALL_ROLE_GROUPS,
+        when=lambda caps: caps.managed_standby,
+    ),
 )
 
 

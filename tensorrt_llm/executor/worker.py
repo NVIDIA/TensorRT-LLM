@@ -43,8 +43,8 @@ from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from .mpi_session import set_mpi_session_cpp
-from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
-                      StopProfileRequest)
+from .request import (CancellingRequest, GenerationRequest, StandbyStreamEnd,
+                      StartProfileRequest, StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
                     RequestError, RequestRejectedError, WorkerCommIpcAddrs,
@@ -143,7 +143,9 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     def start_thread(self, thread: ManagedThread) -> None:
         if not (self.engine.can_enqueue_requests()
                 or self._is_checkpoint_leader()):
-            return
+            queue = getattr(self.engine, "executor_request_queue", None)
+            if self.rank != 0 or getattr(queue, "standby", None) is None:
+                return
         if thread.is_alive():
             return
         with _START_THREAD_LOCK:
@@ -996,6 +998,9 @@ def worker_main(
                             serve_engine_wire_mode=serve_engine_wire_mode):
                         if isinstance(req, CancellingRequest):
                             worker.abort_request(req.id)
+                        elif isinstance(req, StandbyStreamEnd):
+                            worker.engine.executor_request_queue.finish_standby_stream(
+                                req.id)
                         elif isinstance(req, StartProfileRequest):
                             ack_err: str | ValueError | None = None
                             try:
@@ -1031,7 +1036,7 @@ def worker_main(
                             # only that client gets the error. Ensure the response
                             # thread is running even if this is the very first request.
                             worker.start()
-                            worker._await_response_helper.temp_error_responses.put(
+                            worker._await_response_helper.submission_responses.put(
                                 req)
                         elif isinstance(req, GenerationRequest):
                             try:
@@ -1047,7 +1052,7 @@ def worker_main(
                                     logger.error(traceback.format_exc())
                                 # A fresh rejection, as e's traceback would keep
                                 # req alive; no local outlives this block.
-                                worker._await_response_helper.temp_error_responses.put(
+                                worker._await_response_helper.submission_responses.put(
                                     ErrorResponse(
                                         req.id,
                                         RequestRejectedError(str(e))

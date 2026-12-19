@@ -107,6 +107,9 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicCountTokensResponse,
                                                    AnthropicCreateBatchRequest,
                                                    AnthropicMessagesRequest)
+from tensorrt_llm.serve.api.ops.standby.serving import (
+    StandbyServing, await_completion_admission, await_stream_admission,
+    standby_configured)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,
@@ -921,6 +924,12 @@ class OpenAIServer(_VideoRoutesMixin):
             raise ValueError(
                 "Checkpoint mode requires an authenticated, single-frontend "
                 "aggregated LLM server.")
+        if (isinstance(generator, LLM)
+                and generator._managed_standby_configured() is True
+                and not enable_runtime_control_endpoints):
+            raise ValueError(
+                "Managed standby requires authenticated runtime control endpoints."
+            )
         if enable_rl_control_endpoints:
             logger.warning(
                 "RL control endpoints are deprecated; use generic runtime "
@@ -1296,7 +1305,17 @@ class OpenAIServer(_VideoRoutesMixin):
             model=self.model,
             health_probe=self._health_probe,
             readiness_probe=self._frontend_is_ready)
-        attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
+        managed = self._enable_runtime_control_endpoints and standby_configured(
+            self.generator)
+        if managed:
+            self.app.state.ops_serving_standby = StandbyServing(
+                self.generator, self._require_runtime_control_auth,
+                self._runtime_control_error,
+                self._runtime_control_error_response)
+        attach_routers(
+            self.app,
+            ServerCapabilities.for_role(self.server_role,
+                                        managed_standby=managed))
 
         if self.server_role is ServerRole.VISUAL_GEN:
             assert self._is_visual_gen, \
@@ -1688,6 +1707,15 @@ class OpenAIServer(_VideoRoutesMixin):
             status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
             error_code: Optional[Union[int, str]] = None) -> Response:
         message = sanitize_opaque_state_text(message)
+        from tensorrt_llm.executor.standby import (ADMISSION_CLOSED,
+                                                   ADMISSION_FAILED,
+                                                   ADMISSION_TIMEOUT)
+        if message in (ADMISSION_CLOSED, ADMISSION_TIMEOUT):
+            status_code = HTTPStatus.SERVICE_UNAVAILABLE
+            err_type = "ServiceUnavailableError"
+        elif message == ADMISSION_FAILED:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+            err_type = "InternalServerError"
         # Over-length prompts are detected from the message text: this takes
         # only a message, and no exception type marks that one refusal (a
         # RequestRejectedError does not say why the request was rejected).
@@ -1949,6 +1977,8 @@ class OpenAIServer(_VideoRoutesMixin):
             route_path = getattr(route, "path", None)
             if route_path is None:
                 raise ValueError("Runtime control route is unavailable.")
+            if route_path == "/standby/{action}":
+                route_path = "/standby/" + raw_request.path_params["action"]
             validate_runtime_control_request(
                 self._runtime_control_api_key,
                 raw_request.method,
@@ -2524,8 +2554,9 @@ class OpenAIServer(_VideoRoutesMixin):
                     logger.error(f"Health generate check response body: {body}")
                 except Exception:
                     pass  # Ignore errors trying to get body details
-                return Response(status_code=500,
-                                content="Generation health check failed")
+                return Response(
+                    status_code=503 if response.status_code == 503 else 500,
+                    content="Generation health check failed")
 
         except Exception as e:
             logger.error(f"Health generate check encountered exception: {e}")
@@ -3525,6 +3556,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 postproc_args.num_prompt_tokens = _prompt_token_count(promise)
 
             if request.stream:
+                await await_stream_admission(self.generator, promise)
                 response_generator = chat_stream_generator(
                     promise, postproc_params)
                 return StreamingResponse(content=response_generator,
@@ -4244,6 +4276,7 @@ class OpenAIServer(_VideoRoutesMixin):
             prompts = prompt = tokens_prompt = None
 
             if request.stream:
+                await await_completion_admission(self.generator, promises)
                 generators = [
                     completion_generator(promise, params) for promise, params in
                     zip(promises, postproc_params_collection)
@@ -4430,6 +4463,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
             # Handle streaming
             if request.stream:
+                await await_stream_admission(self.generator, promise)
                 return StreamingResponse(content=create_streaming_generator(
                     promise, postproc_params),
                                          media_type="text/event-stream")
@@ -4759,6 +4793,7 @@ class OpenAIServer(_VideoRoutesMixin):
             asyncio.create_task(self.await_disconnected(raw_request, promise))
 
             if request.stream:
+                await await_stream_admission(self.generator, promise)
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
@@ -4959,8 +4994,24 @@ class OpenAIServer(_VideoRoutesMixin):
         return JSONResponse(content={"message": "Profiling stopped"})
 
     @staticmethod
+    def _runtime_control_error(status_code: int,
+                               message: str,
+                               snapshot: dict | None = None) -> JSONResponse:
+        return JSONResponse(status_code=status_code,
+                            content={
+                                **(snapshot or {}), "error": {
+                                    "message": message
+                                }
+                            })
+
+    @staticmethod
     def _runtime_control_error_response(error: Exception) -> JSONResponse:
-        if isinstance(error, ValueError):
+        from tensorrt_llm.executor.standby import StandbyConflictError
+
+        if isinstance(error, StandbyConflictError) or isinstance(
+                getattr(error, "cause", None), StandbyConflictError):
+            status_code = HTTPStatus.CONFLICT
+        elif isinstance(error, ValueError):
             status_code = HTTPStatus.BAD_REQUEST
         elif (isinstance(error, RuntimeError) and
               ("already parked" in str(error) or "while state is" in str(error)
@@ -4968,10 +5019,7 @@ class OpenAIServer(_VideoRoutesMixin):
             status_code = HTTPStatus.CONFLICT
         else:
             status_code = HTTPStatus.INTERNAL_SERVER_ERROR
-        return JSONResponse(status_code=status_code,
-                            content={"error": {
-                                "message": str(error)
-                            }})
+        return OpenAIServer._runtime_control_error(status_code, str(error))
 
     async def _call_runtime_memory_method(self, method: str, *args:
                                           object) -> object:
@@ -5010,10 +5058,7 @@ class OpenAIServer(_VideoRoutesMixin):
         try:
             status = await self._call_runtime_memory_method("get_memory_status")
         except Exception as error:
-            return JSONResponse(status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                                content={"error": {
-                                    "message": str(error)
-                                }})
+            return self._runtime_control_error(500, str(error))
         return JSONResponse(content=status.model_dump(mode="json"))
 
     async def memory_report(self) -> JSONResponse:
@@ -5091,10 +5136,13 @@ class OpenAIServer(_VideoRoutesMixin):
         return capacity.get("tokensPerBlock") or None
 
     async def get_server_info(self) -> JSONResponse:
-        # Note: calling self.generator.disaggregated_params and startup_metrics below
-        # may trigger an RPC sync call, blocking the server event loop. Since this server_info
-        # is usually called only once before accepting requests, it's not a big concern.
-        content = {"disaggregated_params": self.generator.disaggregated_params}
+        # A managed disaggregated worker may need to retry the metadata RPC.
+        if standby_configured(self.generator):
+            params = await asyncio.to_thread(getattr, self.generator,
+                                             "disaggregated_params", None)
+        else:
+            params = getattr(self.generator, "disaggregated_params", None)
+        content = {"disaggregated_params": params}
         # A router or caller checks this before trusting prompt token ids that
         # another process rendered; it is computed once, then reused.
         render_fingerprint = getattr(self, "_render_fingerprint", None)

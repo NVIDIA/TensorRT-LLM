@@ -45,6 +45,7 @@ from tensorrt_llm.mapping import Mapping
 
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, graph_safe_cute_tensor
 from ..flashinfer_utils import get_env_enable_pdl
+from ..virtual_memory import current_tag, preserve_contents
 
 # Rows from which a call takes the two-shot kernel's arithmetic (on the slot transport up to SLOT_MAX_ROWS rows, on
 # the two-shot kernel above).
@@ -294,11 +295,13 @@ class _LamportTable:
     def __init__(self, mapping, dtype: torch.dtype):
         self.mapping = mapping
         self.dtype = dtype
-        self.table = torch.zeros(
-            (3 + mapping.tp_size,),
-            dtype=torch.int64,
-            device=torch.device("cuda", torch.cuda.current_device()),
-        )
+        # Captured kernels reuse this address table without calling __call__ again.
+        with preserve_contents():
+            self.table = torch.zeros(
+                (3 + mapping.tp_size,),
+                dtype=torch.int64,
+                device=torch.device("cuda", torch.cuda.current_device()),
+            )
         self._ws = None
 
     def __call__(self, nbytes: int) -> torch.Tensor:
@@ -344,19 +347,26 @@ class _SlotWorkspace:
         self.region_bytes = max_ctas * mapping.tp_size * threads * 16
         size = 3 * self.region_bytes
         dev = torch.device("cuda", torch.cuda.current_device())
-        self.handle = _make_mnnvl_mcast_buffer(
-            comm, size, mapping, use_mnnvl_fabric_handle(mapping)
-        )
+        self.use_fabric_handle = use_mnnvl_fabric_handle(mapping)
+        self.handle = _make_mnnvl_mcast_buffer(comm, size, mapping, self.use_fabric_handle)
         uc = self.handle.get_uc_buffer(mapping.tp_rank, (size // 4,), torch.float32, 0)
-        uc.fill_(-0.0)  # every 32-bit word = 0x80000000 = "not written"
         mc = self.handle.get_mc_buffer((size // 4,), torch.float32, 0)
+        self._buffers = (uc, mc)
+        self.state_tag = current_tag()
         self.state = torch.zeros((max_ctas * 32,), dtype=torch.int32, device=dev)
+        uc.fill_(-0.0)
         torch.cuda.synchronize()
         # Every rank has cleared its slots before any rank can write into them.
         if not _mnnvl_workspace_all_succeeded(comm, True):
             raise RuntimeError("slot all-reduce workspace setup failed on at least one rank")
-        self._buffers = (uc, mc)
         self.own, self.mcast, self.ctl = uc.data_ptr(), mc.data_ptr(), self.state.data_ptr()
+
+    def reset(self) -> None:
+        """Clear all three slot regions before restarting the participation counters."""
+        with torch.inference_mode():
+            self._buffers[0].fill_(-0.0)  # Each 32-bit word now means "not written".
+            self.state.zero_()
+        torch.cuda.synchronize()
 
 
 class MnnvlAllReduceNorm:
