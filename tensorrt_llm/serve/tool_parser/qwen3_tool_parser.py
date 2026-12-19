@@ -394,6 +394,15 @@ class Qwen3ToolParser(BaseToolParser):
 
         return calls
 
+    @staticmethod
+    def _may_become_json(text: str) -> bool:
+        """Return whether `text` is a prefix of some JSON value."""
+        try:
+            partial_json_loads(text, Allow.ALL, strict=False)
+        except (ValueError, IndexError, AssertionError, RecursionError):
+            return False
+        return True
+
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         if (self._stream_mode == self._STREAM_MODE_UNDECIDED
                 and self._bare_json_buffer):
@@ -402,11 +411,34 @@ class Qwen3ToolParser(BaseToolParser):
                 return first
             if self._stream_mode == self._STREAM_MODE_WRAPPED:
                 rest = super().finish(tools)
-                return StreamingParseResult(
-                    normal_text=first.normal_text + rest.normal_text,
-                    calls=first.calls + rest.calls,
-                )
-        return super().finish(tools)
+                return self._flush_held_text(
+                    StreamingParseResult(
+                        normal_text=first.normal_text + rest.normal_text,
+                        calls=first.calls + rest.calls,
+                    ))
+        return self._flush_held_text(super().finish(tools))
+
+    def _flush_held_text(self,
+                         result: StreamingParseResult) -> StreamingParseResult:
+        """Report plain text the wrapped path still holds at stream end.
+
+        The wrapped path holds a possible `</tool_call>` prefix in
+        `_normal_text_buffer` and a possible `<tool_call>` prefix in the base
+        `_buffer` (e.g. the trailing "<" of "Hello <"). When no call has
+        started, that text is content. After a call starts, `_buffer` holds
+        the call's tail and stays unreported.
+        """
+        if self._stream_mode != self._STREAM_MODE_WRAPPED:
+            return result
+        held = self._normal_text_buffer
+        self._normal_text_buffer = ""
+        if (not self._calls_started and self.current_tool_id == -1
+                and self.bot_token not in self._buffer):
+            held += self._buffer
+            self._buffer = ""
+        if held:
+            result.normal_text += held
+        return result
 
     def _emit_bare_streaming_calls(
             self, calls: List[ToolCallItem]) -> StreamingParseResult:
@@ -481,17 +513,13 @@ class Qwen3ToolParser(BaseToolParser):
         parsed, end, used_non_strict = self._decode_leading_json(
             accumulated, leading_ws)
         if parsed is None:
-            if accumulated.find(self.bot_token, leading_ws) != -1:
-                if final:
-                    return self._switch_to_wrapped_after_prefix(
-                        accumulated, 0, tools)
-                try:
-                    partial_json_loads(accumulated[leading_ws:],
-                                       Allow.ALL,
-                                       strict=False)
-                except (ValueError, IndexError, AssertionError, RecursionError):
-                    return self._switch_to_wrapped_after_prefix(
-                        accumulated, 0, tools)
+            # Text that no continuation can turn into JSON (e.g. "[Note] ...")
+            # is a plain answer, and so is a value still open when the stream
+            # ends (e.g. a bare call truncated by max_tokens). Route both
+            # through the wrapped path so the text is reported as content.
+            if final or not self._may_become_json(accumulated[leading_ws:]):
+                return self._switch_to_wrapped_after_prefix(
+                    accumulated, 0, tools)
             return StreamingParseResult()
 
         has_bot_in_tail = accumulated.find(self.bot_token, end) != -1
