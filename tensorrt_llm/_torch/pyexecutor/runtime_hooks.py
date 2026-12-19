@@ -250,7 +250,9 @@ class KvBalancedAdmissionPlanner(Protocol):
     each rank's call returned for its own active requests (those its rank state
     counts), gathered with the rank states, as `plan(..., rank_payloads=...)`
     (indexed by rank). It is called only while KV-balanced admission is on. Every
-    call on every rank must return the same number of ints.
+    call on every rank must return the same number of ints. Such a planner is
+    refused with Helix context parallelism or pipeline parallelism, whose peers
+    the gather does not span.
     """
 
     def window(self, max_new_requests: int, free_slots: int) -> int:

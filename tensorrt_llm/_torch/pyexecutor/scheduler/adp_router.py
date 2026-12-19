@@ -826,6 +826,19 @@ class DefaultADPRouter(ADPRouter):
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
         self._kv_balanced_admission_planner = kv_balanced_admission_planner
+        if (
+            kv_balanced_admission
+            and getattr(kv_balanced_admission_planner, "rank_payload", None) is not None
+            and (dist.has_cp_helix or dist.mapping.has_pp())
+        ):
+            # The planner's per-rank ints are gathered across TP only, so Helix CP peers or
+            # pipeline stages could plan different placements for the same request.
+            raise ValueError(
+                "A KV-balanced admission planner with rank_payload is not supported with Helix "
+                "context parallelism or pipeline parallelism: its per-rank state is gathered "
+                "across the attention-DP ranks only. "
+                f"Planner: {type(kv_balanced_admission_planner).__name__}"
+            )
         if kv_balanced_admission and kv_balanced_admission_planner is not None:
             logger.info(
                 "Attention DP: KV-balanced admission uses the model's planner "
