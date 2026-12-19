@@ -22,9 +22,11 @@ Covers two fixes:
      - _merge_consecutive_deltas, cached_tokens in usage info, stream_options support.
 """
 
+import asyncio
 import json
 import os
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from utils.llm_data import llm_datasets_root
@@ -1560,6 +1562,262 @@ class TestStripIncompleteMessagesReporting:
 def test_none_tokenizer_num_postprocess_workers():
     with pytest.raises(ValueError, match="logit_bias requires a tokenizer"):
         _logit_bias_to_embedding_bias({"0": 1.0}, vocab_size=None)
+
+
+# ===========================================================================
+# Incomplete (never-closed) tool call guard
+# ===========================================================================
+
+
+class TestIncompleteToolCallGuard:
+    """Verify cleanup warnings using real Harmony token streams."""
+
+    def _make_adapter_state(self, request_id="test-guard-tool"):
+        from tensorrt_llm.serve.harmony_adapter import HarmonyAdapter
+
+        adapter = HarmonyAdapter(harmony_input=False, harmony_output=False)
+        state = adapter.create_stream_state(
+            request_id=request_id, available_tools=None, tool_choice=None
+        )
+        return adapter, request_id, state
+
+    def test_cancelled_server_stream_cleans_active_call(self):
+        adapter, request_id, state = self._make_adapter_state(request_id="42")
+        state.process_token_batch(
+            adapter.encoding.encode(
+                ' to=functions.search<|channel|>analysis<|message|>{"q":',
+                allowed_special="all",
+            )
+        )
+        started = asyncio.Event()
+
+        class BlockingPromise:
+
+            def __init__(self):
+                self.request_id = int(request_id)
+                self.prompt_token_ids = [1]
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                started.set()
+                await asyncio.Future()
+
+        promise = BlockingPromise()
+        server = object.__new__(OpenAIServer)
+        server.harmony_adapter = adapter
+        server.allow_request_chat_template = False
+        server.generator = Mock()
+        server.generator.args = SimpleNamespace(num_postprocess_workers=0)
+        server.generator.generate_async.return_value = promise
+        server._logit_bias_vocab_size = Mock(return_value=None)
+        server._validate_internal_disagg_request = Mock()
+        server.await_disconnected = AsyncMock()
+
+        request = Mock()
+        request.stream = True
+        request.stop_token_ids = None
+        request.tools = []
+        request.tool_choice = "auto"
+        request.to_sampling_params.return_value = SimpleNamespace(
+            thinking_token_budget=None, detokenize=True
+        )
+        request.disaggregated_params = None
+        request.conversation_params = None
+        request.priority = None
+        request.agent_hierarchy = None
+        request.lora_request = None
+
+        raw_request = Mock()
+        raw_request.headers = {}
+        raw_request.state = SimpleNamespace()
+
+        async def cancel_stream():
+            response = await server.chat_harmony(request, raw_request)
+            next_item = asyncio.create_task(anext(response.body_iterator))
+            await started.wait()
+            next_item.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await next_item
+
+        with (
+            patch(
+                "tensorrt_llm.serve.openai_server.ensure_request_chat_template_allowed"
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.tokenize_harmony_chat_request",
+                return_value=[],
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.to_llm_disaggregated_params",
+                return_value=None,
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.tracing.extract_trace_headers",
+                return_value=None,
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.ChatCompletionPostprocArgs.from_request",
+                return_value=SimpleNamespace(num_prompt_tokens=0),
+            ),
+            patch("tensorrt_llm.serve.openai_server.resolve_request_conversation_id"),
+            patch(
+                "tensorrt_llm.serve.openai_server.to_llm_conversation_params",
+                return_value=None,
+            ),
+            patch(
+                "tensorrt_llm.serve.openai_server.SchedulingParams",
+                return_value=None,
+            ),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+        ):
+            asyncio.run(cancel_stream())
+
+        mock_warn.assert_called_once()
+        assert request_id not in adapter._stream_states
+
+    @pytest.mark.parametrize(
+        ("channel", "recipient", "name"),
+        [
+            ("analysis", "functions.search", "search"),
+            ("commentary", "functions.search", "search"),
+            ("commentary", "browser.search", "browser.search"),
+            ("commentary", "python", "python"),
+        ],
+    )
+    @pytest.mark.parametrize("batch_size", [1, 128])
+    @pytest.mark.parametrize("complete", [False, True])
+    def test_cleanup_reports_only_open_calls(self, channel, recipient, name, batch_size, complete):
+        adapter, request_id, state = self._make_adapter_state()
+        text = f" to={recipient}<|channel|>{channel}<|message|>secret-argument"
+        if complete:
+            text += "<|call|>"
+        tokens = adapter.encoding.encode(text, allowed_special="all")
+        deltas = []
+        for start in range(0, len(tokens), batch_size):
+            deltas.extend(state.process_token_batch(tokens[start : start + batch_size]))
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert calls and calls[0]["function"]["name"] == name
+        assert state.active_tool_call_names() == ([] if complete else [name])
+        with patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn:
+            adapter.cleanup_stream_state(request_id)
+        assert request_id not in adapter._stream_states
+        if complete:
+            mock_warn.assert_not_called()
+        else:
+            mock_warn.assert_called_once()
+            message = " ".join(str(arg) for arg in mock_warn.call_args.args)
+            assert request_id in message
+            assert name in message
+            assert "secret-argument" not in message
+
+    def test_repeated_calls_to_same_function_have_separate_ids(self):
+        adapter, request_id, state = self._make_adapter_state()
+        first = " to=functions.search<|channel|>analysis<|message|>{}<|end|>"
+        second = "<|start|>assistant to=functions.search<|channel|>analysis<|message|>{}"
+        tokens = adapter.encoding.encode(first + second, allowed_special="all")
+        try:
+            deltas = state.process_token_batch(tokens)
+            calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+            assert len({call["id"] for call in calls}) == 2
+            assert state.active_tool_call_names() == ["search"]
+        finally:
+            adapter.cleanup_stream_state(request_id)
+
+    @pytest.mark.parametrize(
+        ("finish_reason", "stop_reason", "warns"),
+        [
+            ("stop", 200012, False),
+            ("stop", "<|call|>", False),
+            ("stop", 200002, True),
+            ("stop", None, True),
+            ("length", None, True),
+            ("length", 200012, True),
+            ("cancelled", 200012, True),
+        ],
+    )
+    @pytest.mark.parametrize("final_tokens", [False, True])
+    def test_terminal_stop_reason_at_stream_cleanup(
+        self, finish_reason, stop_reason, warns, final_tokens
+    ):
+        adapter, request_id, state = self._make_adapter_state()
+        args = '{"q":' if final_tokens else '{"q":"x"}'
+        prefix = f" to=functions.search<|channel|>analysis<|message|>{args}"
+        state.process_token_batch(adapter.encoding.encode(prefix, allowed_special="all"))
+        remaining = adapter.encoding.encode('"x"}') if final_tokens else []
+        result = _make_mock_result(
+            token_ids_diff=remaining, finish_reason=finish_reason, stop_reason=stop_reason
+        )
+        with (
+            patch("tensorrt_llm.serve.harmony_adapter.get_harmony_adapter", return_value=adapter),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+        ):
+            handle_streaming_response(
+                tools=[],
+                tool_choice="auto",
+                result=result,
+                model="test",
+                request_id=request_id,
+                done=True,
+                num_prompt_tokens=0,
+                first_iteration=False,
+                stream_options=Mock(include_usage=False),
+            )
+        assert mock_warn.call_count == int(warns)
+        assert request_id not in adapter._stream_states
+
+    def test_early_parser_stop_does_not_use_terminal_reason(self):
+        adapter, request_id, state = self._make_adapter_state()
+        prefix = ' to=functions.search<|channel|>analysis<|message|>{"q":'
+        state.process_token_batch(adapter.encoding.encode(prefix, allowed_special="all"))
+        result = _make_mock_result(token_ids_diff=[1], finish_reason="stop", stop_reason=200012)
+        with (
+            patch("tensorrt_llm.serve.harmony_adapter.get_harmony_adapter", return_value=adapter),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+            patch.object(adapter, "create_openai_streaming_response", return_value=([], True)),
+        ):
+            handle_streaming_response(
+                tools=[],
+                tool_choice="auto",
+                result=result,
+                model="test",
+                request_id=request_id,
+                done=False,
+                num_prompt_tokens=0,
+                first_iteration=False,
+                stream_options=Mock(include_usage=False),
+            )
+        mock_warn.assert_called_once()
+        result.abort.assert_called_once()
+
+    def test_matched_call_stop_does_not_hide_other_active_calls(self):
+        adapter, request_id, state = self._make_adapter_state()
+        state.process_token_batch(
+            adapter.encoding.encode(
+                " to=functions.search<|channel|>analysis<|message|>{}", allowed_special="all"
+            )
+        )
+        state.tool_calls["other"] = {"name": "other", "active": True}
+        result = _make_mock_result(finish_reason="stop", stop_reason=200012)
+        with (
+            patch("tensorrt_llm.serve.harmony_adapter.get_harmony_adapter", return_value=adapter),
+            patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn,
+        ):
+            handle_streaming_response(
+                tools=[],
+                tool_choice="auto",
+                result=result,
+                model="test",
+                request_id=request_id,
+                done=True,
+                num_prompt_tokens=0,
+                first_iteration=False,
+                stream_options=Mock(include_usage=False),
+            )
+        mock_warn.assert_called_once()
+        assert "other" in mock_warn.call_args.args[0]
+        assert "search" not in mock_warn.call_args.args[0]
 
 
 if __name__ == "__main__":
