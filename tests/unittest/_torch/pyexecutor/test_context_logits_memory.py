@@ -4,6 +4,7 @@
 """Context output storage, bounded projection and mixed-request row ownership."""
 
 from types import SimpleNamespace
+from typing import NoReturn
 
 import pytest
 import torch
@@ -151,14 +152,16 @@ def test_mixed_prefill_selects_only_requested_rows() -> None:
 def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     import tensorrt_llm.executor.logprobs as logprobs_mod
 
-    # Streaming CUDA path: verify parity (fp32/bf16, strided/contiguous,
-    # normalized/raw, with/without targets, top_k=0 and top_k>0) and bounded
-    # scratch memory before injecting an OOM to exercise the CPU fallback.
+    # Streaming CUDA path: verify parity across dtypes, layouts, modes, and OOV targets.
+    # Also verify bounded scratch memory before injecting an OOM for CPU fallback.
     generator = torch.Generator(device="cuda").manual_seed(42)
     vocab = 4099
-    fp32_strided = torch.randn(
-        (5, vocab + 7), device="cuda", dtype=torch.float32, generator=generator
-    )[:, :vocab]
+    fp32_strided = (
+        torch.randn((5, vocab + 7), device="cuda", dtype=torch.float32, generator=generator)[
+            :, :vocab
+        ]
+        * 4096
+    ).round() / 4096
     fp32_strided[1].zero_()
     fp32_strided[2, ::2] = float("-inf")
     fp32_strided[3].fill_(float("-inf"))
@@ -167,26 +170,29 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     fp32_near_tie = torch.zeros((1, vocab), device="cuda", dtype=torch.float32)
     fp32_near_tie[0, 1] = 1e-8
     tokens = [3, 10, 0, 0, 4098]
+    oov_tokens = [vocab, -1, 0, vocab + 5, -7]
     bf16_contig = fp32_strided.to(torch.bfloat16).contiguous()
     bf16_norm = torch.log_softmax(fp32_strided, dim=-1).to(torch.bfloat16).contiguous()
 
     # Prevent silent CPU fallback from masking failures in the streaming CUDA checks.
     orig_cpu_fallback = logprobs_mod._reduce_prompt_logprobs_cpu_chunked
 
-    def _forbid_cpu_fallback(*args, **kwargs):
+    def _forbid_cpu_fallback(*args: object, **kwargs: object) -> NoReturn:
         raise AssertionError("Unexpected CPU fallback during streaming CUDA prompt logprobs")
 
     monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cpu_chunked", _forbid_cpu_fallback)
 
     # Representative scenarios covering every distinct branch:
-    # - strided fp32 raw + targets + top_k>0 (torch.topk fallback + multi-tile LSE)
-    # - contiguous bf16 raw + targets + top_k>0 (FlashInfer radix_topk fast path + bf16 load)
+    # - strided fp32 raw + targets + top_k>0 (sliced torch.topk + multi-tile LSE)
+    # - strided fp32 raw + OOV targets + top_k=0 (bounds-checked OOV -> -inf)
+    # - contiguous bf16 raw + targets + top_k>0 (contiguous torch.topk + bf16 load)
     # - contiguous bf16 raw + targets + top_k=0 (pure streaming kernel)
     # - contiguous bf16 normalized + targets + top_k>0 (NORMALIZED=True skip-LSE path)
     # - contiguous bf16 normalized + no targets + top_k>0 (skip Triton launch entirely)
     # - fp32 near-tie raw + target + top_k=0 (preserve FP32 normalization ties in rank)
     cases = [
         (fp32_strided, tokens, 5, False),
+        (fp32_strided, oov_tokens, 0, False),
         (bf16_contig, tokens, 5, False),
         (bf16_contig, tokens, 0, False),
         (bf16_norm, tokens, 5, True),
@@ -195,7 +201,7 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     ]
     if hasattr(torch, "float8_e4m3fn"):
         fp8_norm = bf16_norm[:1].to(torch.float8_e4m3fn).contiguous()
-        cases.append((fp8_norm, None, 1, True))
+        cases.append((fp8_norm, [vocab], 1, True))
 
     for src, token_arg, top_k, normalized in cases:
         actual = logprobs_mod.reduce_prompt_logprobs(src, token_arg, top_k, normalized=normalized)
@@ -207,6 +213,9 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
         if token_arg is not None:
             torch.testing.assert_close(actual[:, 0], expected[:, 0], atol=2e-6, rtol=1e-6)
             torch.testing.assert_close(actual[:, 1], expected[:, 1], atol=0, rtol=0)
+            for row_idx, tok in enumerate(token_arg):
+                if tok < 0 or tok >= src.shape[-1]:
+                    assert actual[row_idx, 0].item() == float("-inf")
             col = 2
         if top_k > 0:
             top_vals = actual[:, col : col + top_k]
@@ -226,8 +235,23 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
             gathered = ref_logprobs.gather(1, top_ids).to(torch.float64)
             torch.testing.assert_close(top_vals, gathered, atol=2e-6, rtol=1e-6)
 
+    # Row-strided 4096-row chunk with top_k=1 must slice torch.topk to bound scratch (< 32 MiB).
+    large_strided = torch.randn(
+        (4096, vocab + 7), device="cuda", dtype=torch.float32, generator=generator
+    )[:, :vocab]
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    strided_base = torch.cuda.memory_allocated()
+    strided_out = logprobs_mod.reduce_prompt_logprobs(large_strided, None, 1)
+    strided_peak = torch.cuda.max_memory_allocated() - strided_base
+    assert strided_out.shape == (4096, 2)
+    assert strided_peak < 32 * 1024 * 1024, f"Unexpected strided topk scratch: {strided_peak} bytes"
+    del large_strided, strided_out
+
     # One row beyond the 16 MiB FP32 CPU fallback chunk (17 * 262144 * 4B = 17 MiB).
-    logits = torch.randn(17, 262144, device="cuda")
+    # Values on a 2**-12 grid stay distinct after FP32 normalization, so ranks do not
+    # depend on the log-sum's last bits.
+    logits = (torch.randn(17, 262144, device="cuda", generator=generator) * 4096).round() / 4096
     oom_tokens = [11 + 7 * index for index in range(17)]
     # Verify streaming path does not materialize a [rows, vocab] FP32 buffer
     # (which would exceed 16 MiB for this tensor; streaming scratch is < 1 MiB).
@@ -257,11 +281,13 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     cuda_calls = []
     cpu_calls = []
 
-    def fail_cuda_streaming(chunk, *args, **kwargs):
+    def fail_cuda_streaming(chunk: torch.Tensor, *args: object, **kwargs: object) -> NoReturn:
         cuda_calls.append((chunk.device.type, chunk.shape[0]))
         raise torch.OutOfMemoryError("injected reduction allocation failure")
 
-    def record_cpu_log_softmax(input, *args, **kwargs):
+    def record_cpu_log_softmax(
+        input: torch.Tensor, *args: object, **kwargs: object
+    ) -> torch.Tensor:
         cpu_calls.append((input.device.type, input.shape[0]))
         return original(input, *args, **kwargs)
 
@@ -274,11 +300,11 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     assert_logprobs_equal(result.prompt, expected_oom)
 
     # Cross the 4096-row CUDA chunk boundary: first chunk succeeds on CUDA, second OOMs to CPU.
-    chunked_logits = torch.randn(4097, 3, device="cuda")
+    chunked_logits = torch.randn(4097, 3, device="cuda", generator=generator)
     chunked_tokens = [i % 3 for i in range(4097)]
     chunked_cuda_sizes: list[int] = []
 
-    def fail_second_chunk(chunk, *args, **kwargs):
+    def fail_second_chunk(chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
         chunked_cuda_sizes.append(chunk.shape[0])
         if len(chunked_cuda_sizes) == 2:
             raise torch.OutOfMemoryError("injected second-chunk OOM")
