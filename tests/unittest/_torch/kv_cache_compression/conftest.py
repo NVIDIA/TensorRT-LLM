@@ -221,45 +221,6 @@ def run_compaction(compaction):
     compact(compaction["params"], compaction["request_count"])
 
 
-def make_bare_staging(device, *, max_requests, staged_blocks_per_seq):
-    """A bare manager carrying only the page-table staging attributes."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
-        TriAttentionCompressionManager,
-    )
-
-    staging = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    staging.kv_cache_manager = None
-    staging.draft_kv_cache_manager = None
-    staging.budget = 4
-    staging._swa_window = None
-    staging._draft_protected_tail_capacity = 0
-    staging._compaction_done_event = torch.cuda.Event()
-    staging._staging_reuse_event = torch.cuda.Event()
-    staging._block_offsets_host = torch.empty(
-        1, max_requests, 2, staged_blocks_per_seq, dtype=torch.int32, device="cpu", pin_memory=True
-    )
-    staging._identity_copy_indices_host = torch.arange(
-        max_requests, dtype=torch.int32, device="cpu", pin_memory=True
-    )
-    staging._block_offsets_device = torch.empty(
-        1, max_requests, 2, staged_blocks_per_seq, dtype=torch.int32, device=device
-    )
-    return staging
-
-
-def make_staging_manager(host_table, gather, manager_stream, *, num_slots=1):
-    """The manager surface ``_stage_block_offset_snapshot`` consumes."""
-    return SimpleNamespace(
-        host_kv_cache_block_offsets=host_table,
-        kv_factor=2,
-        index_mapper=SimpleNamespace(gather_k_block_offsets=gather),
-        index_scales=torch.full((num_slots,), 2, dtype=torch.int32, pin_memory=True),
-        kv_offset=torch.ones(num_slots, dtype=torch.int32, pin_memory=True),
-        uses_device_page_table=False,
-        _stream=manager_stream,
-    )
-
-
 def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     """Build an unallocated V2 double with TriAttention's production contract."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -276,7 +237,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.num_extra_kv_tokens = 0
     fake_v2.max_draft_len = 0
     fake_v2.max_total_draft_tokens = 0
-    fake_v2._kv_reserve_draft_tokens = 0
+    fake_v2._generation_kv_capacity_headroom = 1
     fake_v2.max_seq_len = 65536
     fake_v2.tokens_per_block = 64
     fake_v2.max_blocks_per_seq = 1028
@@ -493,6 +454,7 @@ def make_cute_buffers(
     normalize_scores=True,
 ):
     """Build a bare manager with a real score pipeline over test pools."""
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_kv_layout
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
     )
@@ -503,34 +465,26 @@ def make_cute_buffers(
         decode_width = seq_len
     if layer_pool_ids is None:
         layer_pool_ids = [0] * num_layers
-    requested_tokens = seq_len + protected_tail_capacity
-    tokens_per_block = int(layer_pools[0].shape[3])
-    source_blocks = -(-int(requested_tokens) // tokens_per_block)
-    source_blocks = (source_blocks + 3) // 4 * 4
-    layout = dict(
-        layer_pools=layer_pools,
-        dense_layers=list(range(num_layers)),
-        swa_layers=[],
-        swa_window=None,
-        layer_pool_ids=layer_pool_ids,
-    )
+    target = make_fake_v2()
+    target.max_batch_size = max_requests
+    target.max_seq_len = seq_len
+    target.num_pools = max(layer_pool_ids) + 1
+    target._generation_kv_capacity_headroom = protected_tail_capacity
+    target.tokens_per_block = target._ledger_tokens_per_block = int(layer_pools[0].shape[3])
+    target.max_blocks_per_seq = target._get_max_blocks_per_seq(seq_len)
+    target.mapping = SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True)
+    target._stream = torch.cuda.current_stream(layer_pools[0].device)
+    target.pp_layers = list(range(num_layers))
+    target.layer_offsets = list(range(num_layers))
+    target.layer_to_pool_mapping_dict = dict(enumerate(layer_pool_ids))
+    target.get_buffers = lambda layer, kv_layout: layer_pools[layer]
     manager = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    manager.kv_cache_manager = SimpleNamespace(
-        max_seq_len=requested_tokens,
-        max_batch_size=max_requests,
-        num_pools=max(layer_pool_ids) + 1,
-        tokens_per_block=tokens_per_block,
-        max_blocks_per_seq=source_blocks,
-        host_kv_cache_block_offsets=torch.empty(1, 1, 2, source_blocks, dtype=torch.int32),
-        mapping=SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True),
-        uses_device_page_table=False,
-    )
+    manager.kv_cache_manager = target
     manager.draft_kv_cache_manager = None
     manager._draft_protected_tail_capacity = 0
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
     manager._request_capacity = max_requests
-    manager._device = layer_pools[0].device
     manager._selection_width_capacity = decode_width
     manager._phase_omega = omega
     manager.budget = keep_count
@@ -539,18 +493,18 @@ def make_cute_buffers(
     manager._score_q_real = q_real
     manager._score_q_imag = q_imag
     manager._score_mlr_coef = mlr_coef
-    manager._target_layout = layout
-    manager._draft_layout = None
+    layout = build_kv_layout(target)
     manager._num_layers = num_layers
     manager._num_q_heads = num_q_heads
     manager._num_kv_heads = int(layer_pools[0].shape[2])
-    manager._union_tp_mapping = None
-    manager._swa_window = None
-    manager._allocate_round_metadata()
+    manager._shared_score_mapping = None
+    manager._device = layer_pools[0].device
     manager._allocate_phase_buffers(int(q_real.shape[2]))
     manager._allocate_selection_buffers(tp_size=1)
-    manager._bind_compaction()
-    manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
+    manager._bind_compaction(layout, manager._kept_ordinal_rows)
+    manager._build_score_runtime(
+        layout, score_token_capacity=seq_len, resident_requests=max_requests
+    )
     return manager
 
 

@@ -20,12 +20,38 @@ each round the caller writes its keep decision into the agreed rows and
 ``compact`` packs every cache's move sources and fires its native launches.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+if TYPE_CHECKING:
+    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+
+def build_kv_layout(
+    manager: "KVCacheManagerV2",
+    dense_layers: Sequence[int] | None = None,
+    swa_layers: Sequence[int] = (),
+    swa_window: int | None = None,
+):
+    """Bind HND K/V views and the page-table pool for each local layer."""
+    layers = tuple(map(int, manager.pp_layers))
+    pools = [manager.get_buffers(i, kv_layout="HND") for i in layers]
+    if not pools or any(pool is None or pool.ndim != 5 or pool.shape[1] != 2 for pool in pools):
+        raise ValueError("Token compaction requires paired K/V pages in HND layout")
+    return dict(
+        layer_pools=pools,
+        dense_layers=range(len(pools)) if dense_layers is None else dense_layers,
+        swa_layers=swa_layers,
+        swa_window=swa_window,
+        layer_pool_ids=tuple(
+            manager.layer_to_pool_mapping_dict[manager.layer_offsets[i]] for i in layers
+        ),
+    )
 
 
 @triton.jit
@@ -130,22 +156,16 @@ def build_compaction_params(
     dense_layers = tuple(int(layer) for layer in layout["dense_layers"])
     swa_layers = tuple(int(layer) for layer in layout["swa_layers"])
     layer_pool_ids = tuple(int(pool_id) for pool_id in layout["layer_pool_ids"])
-    kv_block_offsets = block_offsets
-    kept_ordinal_rows = kept_ordinals
-    valid_seq_lens = source_lengths
-    token_starts = dense_destination_bases
-    protected_tail_capacity = int(protected_tail_capacity)
-
     params = CompactionParams()
     first_pool = layer_pools[dense_layers[0]]
     device = first_pool.device
-    max_requests = int(valid_seq_lens.shape[0])
-    keep_count = int(kept_ordinal_rows.shape[1])
-    params.decision_rows = int(kept_ordinal_rows.shape[0]) // max_requests
+    max_requests = int(source_lengths.shape[0])
+    keep_count = int(kept_ordinals.shape[1])
+    params.decision_rows = int(kept_ordinals.shape[0]) // max_requests
     # Pool shape [pages, K/V, heads, tokens, dim].
     num_kv_heads = int(first_pool.shape[2])
-    if params.decision_rows * max_requests != int(kept_ordinal_rows.shape[0]):
-        raise ValueError("kept_ordinal_rows rows must be a multiple of max_requests")
+    if params.decision_rows * max_requests != int(kept_ordinals.shape[0]):
+        raise ValueError("kept_ordinals rows must be a multiple of max_requests")
     if params.decision_rows not in (1, num_kv_heads, len(dense_layers) * num_kv_heads):
         raise ValueError(
             f"unsupported decision layout: {params.decision_rows} rows for "
@@ -160,24 +180,17 @@ def build_compaction_params(
         dtype=torch.int32,
         device=device,
     )
-    dense_entries = [
+    move_groups = [
         (
-            layer,
-            layer_pools[layer],
-            kv_block_offsets[layer_pool_ids[layer], :max_requests, 0],
-        )
-        for layer in dense_layers
+            dense_layers,
+            dense_move_indices,
+            dense_move_offsets,
+            dense_destination_bases,
+            per_layer_sources,
+        ),
     ]
-    dense_slots = (
-        {layer: slot for slot, layer in enumerate(dense_layers)} if per_layer_sources else None
-    )
-
     swa_move_indices = None
     swa_window = 0
-    # One move group per family axis (dense / SWA): the layers + the tensors driving their moves.
-    move_groups = [
-        (dense_entries, dense_move_indices, dense_move_offsets, token_starts, dense_slots),
-    ]
     if swa_layers:
         swa_window = int(layout["swa_window"])
         swa_move_indices = torch.empty(
@@ -185,27 +198,13 @@ def build_compaction_params(
             dtype=torch.int32,
             device=device,
         )
-        # SWA layers stage against their own page-table slots.
-        swa_entries = [
-            (
-                layer,
-                layer_pools[layer],
-                kv_block_offsets[layer_pool_ids[layer], :max_requests, 0],
-            )
-            for layer in swa_layers
-        ]
         move_groups.append(
-            (swa_entries, swa_move_indices, swa_move_offsets, swa_destination_bases, None)
+            (swa_layers, swa_move_indices, swa_move_offsets, swa_destination_bases, False)
         )
 
-    # Widest per-request move count any staged offsets may express.
-    move_capacity = keep_count + protected_tail_capacity
-    if swa_layers:
-        move_capacity = max(move_capacity, swa_window + protected_tail_capacity)
-
     params.pack_args = (
-        kept_ordinal_rows,
-        valid_seq_lens,
+        kept_ordinals,
+        source_lengths,
         dense_move_offsets,
         dense_move_indices,
         swa_move_offsets,
@@ -214,47 +213,38 @@ def build_compaction_params(
     params.pack_constexprs = dict(
         KEEP_COUNT=keep_count,
         DECISION_ROWS=params.decision_rows,
-        MOVE_CAPACITY=move_capacity,
+        MOVE_CAPACITY=max(keep_count, swa_window) + protected_tail_capacity,
         NUM_KV_HEADS=num_kv_heads,
         PER_LAYER=per_layer_sources,
         DENSE_TOTAL=int(dense_move_indices.shape[-1]),
         SWA_TOTAL=int(swa_move_indices.shape[-1]) if swa_move_indices is not None else 0,
         SWA_WINDOW=swa_window,
     )
-    for entries, move_indices, move_offsets, destination_bases, slots in move_groups:
+    for layers, move_indices, move_offsets, bases, per_layer in move_groups:
+        # Keep each layer's original decision slot when grouping pools for a single launch.
         grouped = {}
-        for layer, pool, page_table in entries:
-            key = (
-                layer_pool_ids[layer],
-                str(pool.dtype),
-                str(pool.device),
-                tuple(int(value) for value in pool.shape[1:]),
-                tuple(int(value) for value in page_table.shape),
-            )
-            grouped.setdefault(key, []).append((layer, pool, page_table))
-        for group_entries in grouped.values():
-            layers = tuple(entry[0] for entry in group_entries)
-            pools = list(entry[1] for entry in group_entries)
-            source_layer_indices = None
-            if slots is not None:
-                source_layer_indices = torch.tensor(
-                    [slots[layer] for layer in layers],
-                    dtype=torch.int32,
-                    device=device,
+        for slot, layer in enumerate(layers):
+            pool = layer_pools[layer]
+            key = (layer_pool_ids[layer], pool.dtype, pool.device, pool.shape[1:])
+            grouped.setdefault(key, []).append((slot, pool))
+        for (pool_id, *_), entries in grouped.items():
+            pools = [pool for _, pool in entries]
+            slots = None
+            if per_layer:
+                slots = torch.tensor(
+                    [slot for slot, _ in entries], dtype=torch.int32, device=device
                 )
             params.compact_args.append(
                 (
                     pools,
                     torch.tensor(
-                        [pool.data_ptr() for pool in pools],
-                        dtype=torch.int64,
-                        device=device,
+                        [pool.data_ptr() for pool in pools], dtype=torch.int64, device=device
                     ),
-                    group_entries[0][2],
+                    block_offsets[pool_id, :max_requests, 0],
                     move_indices,
                     move_offsets,
-                    destination_bases,
-                    source_layer_indices,
+                    bases,
+                    slots,
                 )
             )
 

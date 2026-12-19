@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -16,7 +17,6 @@ from .conftest import make_cute_buffers as _make_cute_buffers
 from .conftest import make_eviction_request as _make_eviction_request
 from .conftest import make_ramp_pools as _make_ramp_pools
 from .conftest import make_request as _make_request
-from .conftest import make_staging_manager as _make_staging_manager
 from .conftest import rect_to_score_scratch as _rect_to_score_scratch
 
 
@@ -372,14 +372,12 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         source[0, 0, 0, :2].copy_(page_tables[0][0].cpu())
         source[1, 0, 0, :2].copy_(page_tables[1][0].cpu())
 
-    manager = _make_staging_manager(
-        torch.zeros(2, 1, 2, 8, dtype=torch.int32),
-        gather_k_block_offsets,
-        torch.cuda.Stream(device=device),
-        num_slots=2,
-    )
+    manager = tri.kv_cache_manager
+    manager.index_mapper = SimpleNamespace(gather_k_block_offsets=gather_k_block_offsets)
+    manager.index_scales = torch.full((2,), 2, dtype=torch.int32, pin_memory=True)
+    manager.kv_offset = torch.ones(2, dtype=torch.int32, pin_memory=True)
+    manager._stream = torch.cuda.Stream(device=device)
     eviction_requests = [_make_eviction_request(request_id=7, source_length=seq_len)]
-    tri.kv_cache_manager = manager
     tri._execute_eviction_round(eviction_requests)
     assert torch.equal(tri._kept_ordinal_rows.view_as(expected_keep), expected_keep)
     torch.cuda.synchronize(device)

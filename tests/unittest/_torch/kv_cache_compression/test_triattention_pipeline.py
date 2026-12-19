@@ -15,7 +15,7 @@
 
 """Unit tests for the TriAttention compression-manager pipeline.
 
-Config, construction, eviction lifecycle, page-table staging, and admission-sized
+Config, construction, eviction lifecycle, and admission-sized
 score state; the manager publishes evicted counts via
 ``LlmRequest.py_num_compressed_tokens``. Draft contracts live in
 ``test_triattention_draft_cocompaction.py``.
@@ -40,10 +40,8 @@ from tensorrt_llm._torch.pyexecutor._util import (
     validate_kv_cache_compression_compatibility,
 )
 
-from .conftest import make_bare_staging as _make_bare_staging
 from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
-from .conftest import make_staging_manager as _make_staging_manager
 from .conftest import make_test_pretrained_config as _make_test_pretrained_config
 from .conftest import make_tri_config as _make_tri_config
 from .conftest import make_triattention as _make_triattention
@@ -321,7 +319,7 @@ class TestEvictionLifecycle:
         batch = SimpleNamespace(generation_requests=[request])
         fake_v2 = _make_fake_v2()
         fake_v2.num_extra_kv_tokens = num_extra_kv_tokens
-        fake_v2._kv_reserve_draft_tokens = kv_reserve_draft_tokens
+        fake_v2._generation_kv_capacity_headroom = num_extra_kv_tokens + 1 + kv_reserve_draft_tokens
         with mock.patch.object(TriAttentionCompressionManager, "_initialize_eviction_state"):
             mgr = TriAttentionCompressionManager(
                 _make_tri_config(budget=8),
@@ -334,14 +332,8 @@ class TestEvictionLifecycle:
             is_active=True,
             resize=mock.Mock(return_value=True),
         )
-        mgr.kv_cache_manager = SimpleNamespace(
-            get_buffers=lambda *args, **kwargs: None,
-            kv_cache_map={7: cache},
-            pp_layers=[0, 1],
-            _stream=mock.Mock(),
-            num_extra_kv_tokens=num_extra_kv_tokens,
-            _kv_reserve_draft_tokens=kv_reserve_draft_tokens,
-        )
+        fake_v2.kv_cache_map = {7: cache}
+        fake_v2._stream = mock.Mock()
         mgr.beta = 128
         mgr.budget = 4096
         mgr._selection_width_capacity = mgr.budget + mgr.beta + 1
@@ -501,121 +493,13 @@ class TestFixedScoreMetadata:
         triattention = _make_triattention(budget=4, eviction_mode="union", normalize_scores=False)
         assert triattention.normalize_scores is True
 
-    def test_bulk_page_table_copy_snapshots_on_current_stream(self):
-        """Snapshot and order bulk page-table copies on the caller's current stream."""
-        device = torch.device("cuda", torch.cuda.current_device())
-        current_stream = torch.cuda.current_stream(device)
-        host_table = torch.zeros(
-            1,
-            2,
-            2,
-            12,
-            dtype=torch.int32,
-            device="cpu",
-            pin_memory=True,
-        )
-        host_table[0, 0, 0, :5] = torch.tensor([3, 4, 5, 6, 7], dtype=torch.int32)
-        host_table[0, 1, 0, :5] = torch.tensor([8, 9, 10, 11, 12], dtype=torch.int32)
-        selected_slot = [0]
-
-        def gather_k_block_offsets(source, destination, request_ids, num_blocks):
-            assert request_ids == [7]
-            destination[:, :1, 0, :num_blocks].copy_(
-                source[:, selected_slot[0], 0, :num_blocks].unsqueeze(1)
-            )
-
-        gather = mock.Mock(side_effect=gather_k_block_offsets)
-        staging = _make_bare_staging(device, max_requests=1, staged_blocks_per_seq=8)
-        manager = _make_staging_manager(host_table, gather, current_stream)
-
-        def stage_once():
-            # Raises on any staging failure; success returns None.
-            with torch.cuda.stream(current_stream):
-                staging._stage_block_offset_snapshot(
-                    manager,
-                    [7],
-                    staging._block_offsets_host,
-                    staging._block_offsets_device,
-                )
-
-        # Round 1: mutate the host table and the slot assignment right after
-        # staging. The staged result must still reflect the gathered snapshot.
-        with mock.patch.object(
-            torch,
-            "index_select",
-            side_effect=AssertionError("page-table staging used torch.index_select"),
-        ):
-            stage_once()
-        assert staging._block_offsets_host.shape == (1, 1, 2, 8)
-        host_table[0, 0, 0, :5] = torch.tensor([13, 14, 15, 16, 17], dtype=torch.int32)
-        selected_slot[0] = 1
-        current_stream.synchronize()
-
-        assert staging._block_offsets_device[0, 0, 0, :5].tolist() == [6, 8, 10, 12, 14]
-        assert staging._block_offsets_device[0, 0, 1, :5].tolist() == [7, 9, 11, 13, 15]
-
-        # Round 2: same contract on a re-staged request group.
-        host_table[0, 0, 0, :5] = torch.tensor([18, 19, 20, 21, 22], dtype=torch.int32)
-        selected_slot[0] = 0
-        stage_once()
-        host_table[0, 0, 0, :5] = torch.tensor([23, 24, 25, 26, 27], dtype=torch.int32)
-        selected_slot[0] = 1
-        current_stream.synchronize()
-
-        assert staging._block_offsets_device[0, 0, 0, :5].tolist() == [36, 38, 40, 42, 44]
-        assert staging._block_offsets_device[0, 0, 1, :5].tolist() == [37, 39, 41, 43, 45]
-
-        # Round 3: a consumer queued before restaging sees the prior table.
-        selected_slot[0] = 0
-        snapshot = torch.empty_like(staging._block_offsets_device)
-        snapshot.copy_(staging._block_offsets_device)
-
-        stage_once()
-        current_stream.synchronize()
-
-        assert snapshot[0, 0, 0, :5].tolist() == [36, 38, 40, 42, 44]
-        assert staging._block_offsets_device[0, 0, 0, :5].tolist() == [46, 48, 50, 52, 54]
-
-    def test_device_page_table_snapshot_delegates_to_manager(self):
-        device = torch.device("cuda", torch.cuda.current_device())
-        current_stream = torch.cuda.current_stream(device)
-        host_table = torch.empty(
-            1,
-            1,
-            2,
-            8,
-            dtype=torch.int32,
-            device="cpu",
-            pin_memory=True,
-        )
-        gather = mock.Mock()
-        manager = _make_staging_manager(host_table, gather, current_stream)
-        manager.uses_device_page_table = True
-        manager.materialize_block_offsets_snapshot = mock.Mock()
-        staging = _make_bare_staging(device, max_requests=1, staged_blocks_per_seq=8)
-
-        staging._stage_block_offset_snapshot(
-            manager,
-            [7],
-            staging._block_offsets_host,
-            staging._block_offsets_device,
-        )
-
-        manager.materialize_block_offsets_snapshot.assert_called_once_with(
-            staging._block_offsets_device,
-            [7],
-            host_staging=staging._block_offsets_host,
-            stream=current_stream,
-        )
-        gather.assert_not_called()
-
 
 class TestKernelMaskedSwa:
     @pytest.mark.parametrize("budget,fits_window", [(128, True), (127, False)])
     def test_attention_layers_use_local_config_and_validate_window(self, budget, fits_window):
         mgr = _make_triattention()
         mgr.budget = budget
-        mgr._global_layers = [0, 1, 2, 3]
+        mgr.kv_cache_manager.pp_layers = [0, 1, 2, 3]
         config = _make_hf_config(
             layer_types=[
                 "sliding_attention",

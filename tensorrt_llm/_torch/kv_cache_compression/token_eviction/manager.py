@@ -18,35 +18,24 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Sequence
-from itertools import pairwise
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
-import triton
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-    KVCacheManagerV2,
-    _check_page_table_is_gpu_addressable,
-)
 from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
-from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
-    copy_batch_block_offsets_to_device,
-)
 from tensorrt_llm.logger import logger
 
-from ...distributed import allgather
 from ...distributed.communicator import Distributed
 from ...memory_buffer_utils import get_memory_buffers
-from ...modules.top_k import TopK, TopKImplementation
 from ...pyexecutor.resource_manager import KVCacheCompressionManager
-from .compaction import build_compaction_params, compact
-from .selection import fold_union_ranks, settle_ties
+from .compaction import build_compaction_params, build_kv_layout, compact
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
+    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from ...pyexecutor.llm_request import LlmRequest
 
 
@@ -60,28 +49,13 @@ class _EvictionRequest(NamedTuple):
     target_tail_length: int
 
 
-def _allocate_block_offset_snapshot(
-    manager: KVCacheManagerV2, capacity: int, device: torch.device, tail: int
-):
-    """The native copy uses four-block alignment up to the manager's limit."""
-    blocks = triton.cdiv(int(manager.max_seq_len) + tail, int(manager.tokens_per_block))
-    width = min(triton.cdiv(blocks, 4) * 4, int(manager.max_blocks_per_seq))
-    shape = (int(manager.num_pools), capacity, 2, width)
-    host = torch.empty(shape, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
-    if not manager.uses_device_page_table:
-        _check_page_table_is_gpu_addressable(host_rows=host)
-    return host, torch.empty(shape, dtype=torch.int32, device=device)
-
-
 class TokenEvictionManager(KVCacheCompressionManager):
     """Compact confirmed decode tokens. Preserve the prompt and in-flight tail."""
 
     budget: int
-    _selection_width_capacity: int
     _score_scratch: torch.Tensor | None = None
-    _host_indices: np.ndarray | None = None
     _compaction_done_event: torch.cuda.Event | None = None
-    _union_tp_mapping: Mapping | None = None
+    _shared_score_mapping: Mapping | None = None
 
     def bind_kv_cache_managers(
         self,
@@ -89,59 +63,32 @@ class TokenEvictionManager(KVCacheCompressionManager):
         draft_kv_cache_manager: KVCacheManagerV2 | None = None,
     ) -> None:
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
-        target, draft = kv_cache_manager, draft_kv_cache_manager
-        self._num_extra_kv_tokens = int(target.num_extra_kv_tokens)
-        self._overlap_tail_length = 1 + int(target._kv_reserve_draft_tokens)
-        self._protected_tail_capacity = self._num_extra_kv_tokens + self._overlap_tail_length
+        self._request_capacity = int(kv_cache_manager.max_batch_size)
+        self._protected_tail_capacity = kv_cache_manager.generation_capacity_headroom
         self._draft_protected_tail_capacity = (
-            1 + int(draft.num_extra_kv_tokens) + int(draft._kv_reserve_draft_tokens)
-            if draft is not None
+            draft_kv_cache_manager.generation_capacity_headroom
+            if draft_kv_cache_manager is not None
             else 0
         )
         tail = max(self._protected_tail_capacity, self._draft_protected_tail_capacity)
-        if int(target.max_batch_size) * (self.budget + tail) >= 2**31:
+        if self._request_capacity * (self.budget + tail) >= 2**31:
             raise ValueError("KV compaction offsets exceed the int32 range")
-        self._global_layers = list(map(int, target.pp_layers))
-        self._initialize_eviction_state()
 
-    def _resolve_attention_layers(self) -> tuple[list[int], list[int], int | None]:
-        return list(range(len(self._global_layers))), [], None
-
-    def _initialize_eviction_state(self) -> None:
-        self._target_layout = layout = self._create_kv_layout()
-        self._swa_window = layout["swa_window"]
-        pool = layout["layer_pools"][layout["dense_layers"][0]]
-        self._request_capacity = int(self.kv_cache_manager.max_batch_size)
-        self._device = pool.device
-        self._bind_selector(pool)
-
-    def _bind_selector(self, anchor_pool: torch.Tensor) -> None:
-        self._allocate_round_metadata(host_indices=True)
-        self._bind_compaction()
-
-    def _allocate_round_metadata(self, *, host_indices: bool = False) -> None:
+    def _allocate_round_metadata(self, device: torch.device, swa_window: int | None = None) -> None:
         """Stage three lengths and three cumulative move offsets in one upload."""
-        n, device = self._request_capacity, self._device
-        extra = self.budget + int(self._swa_window is not None) if host_indices else 0
-        shape = (6 + extra, n + 1)
-        host = dict(dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
-        self._request_metadata_host = torch.empty(shape, **host)
+        self._swa_window = swa_window
+        n = self._request_capacity
+        shape = (6, n + 1)
+        self._request_metadata_host = torch.empty(
+            shape, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
+        )
         self._request_metadata_host_np = self._request_metadata_host.numpy()
-        self._identity_copy_indices_host = torch.arange(n, **host)
         self._request_metadata_device = rows = torch.zeros(shape, dtype=torch.int32, device=device)
         self._logical_source_lengths_device = rows[0, :n]
         self._source_lengths_device = rows[1, :n]
         self._prompt_lengths_device = rows[2, :n]
-        if host_indices:
-            # Each offset row has an extra column. Exclude the spare decision row.
-            indices = slice(6, 6 + self.budget)
-            self._host_indices = self._request_metadata_host_np[indices].reshape(n + 1, -1)[:n]
-            self._kept_ordinal_rows = rows[indices].view(n + 1, -1)[:n]
-        self._swa_destination_bases = None
-        self._swa_rebase_delta = 0
-        if self._swa_window is not None:
-            self._swa_destination_bases = rows[-1, :n] if host_indices else rows.new_empty((n,))
-            self._swa_rebase_delta = self.budget - self._swa_window
+        self._swa_destination_bases = rows.new_empty((n,)) if swa_window is not None else None
+        self._swa_rebase_delta = 0 if swa_window is None else self.budget - swa_window
         self._staging_reuse_event = torch.cuda.current_stream(device).record_event()
         self._compaction_done_event = torch.cuda.Event()
 
@@ -151,24 +98,23 @@ class TokenEvictionManager(KVCacheCompressionManager):
             self._compaction_done_event.synchronize()
         super().shutdown()
 
-    def _bind_compaction(self) -> None:
-        """Both caches use the same decisions. Only the target has sliding layers."""
+    def _bind_compaction(self, target_layout, kept_ordinals: torch.Tensor) -> None:
+        """Bind both caches to the policy's decision rows. Only the target has sliding layers."""
+        self._allocate_round_metadata(kept_ordinals.device, target_layout["swa_window"])
         params = []
         moves = self._request_metadata_device
 
-        def bind(manager, layout, tail, *, draft=False):
-            host, device = _allocate_block_offset_snapshot(
-                manager, self._request_capacity, self._device, tail
-            )
+        def bind(manager, layout, *, draft=False):
+            host, device = manager.allocate_block_offsets_snapshot(self._request_capacity)
             params.append(
                 build_compaction_params(
                     layout,
                     block_offsets=device,
-                    kept_ordinals=self._kept_ordinal_rows,
+                    kept_ordinals=kept_ordinals,
                     source_lengths=self._source_lengths_device,
                     dense_destination_bases=self._prompt_lengths_device,
                     dense_move_offsets=moves[5 if draft else 3],
-                    protected_tail_capacity=tail,
+                    protected_tail_capacity=manager.generation_capacity_headroom,
                     swa_move_offsets=None if draft else moves[4],
                     swa_destination_bases=None if draft else self._swa_destination_bases,
                 )
@@ -176,62 +122,23 @@ class TokenEvictionManager(KVCacheCompressionManager):
             return host, device
 
         self._block_offsets_host, self._block_offsets_device = bind(
-            self.kv_cache_manager, self._target_layout, self._protected_tail_capacity
+            self.kv_cache_manager, target_layout
         )
-        self._draft_layout = self._draft_offsets = None
+        self._draft_offsets = None
         draft = self.draft_kv_cache_manager
         if draft is not None:
-            self._draft_layout = layout = self._create_kv_layout(draft=True)
-            self._draft_offsets = bind(
-                draft, layout, self._draft_protected_tail_capacity, draft=True
-            )
+            self._draft_offsets = bind(draft, build_kv_layout(draft), draft=True)
         self._compaction_params = tuple(params)
-
-    def _create_kv_layout(self, *, draft: bool = False) -> dict[str, object]:
-        if draft:
-            manager = self.draft_kv_cache_manager
-            layers = list(map(int, manager.pp_layers))
-            dense, sliding, window = list(range(len(layers))), [], None
-        else:
-            manager, layers = self.kv_cache_manager, self._global_layers
-            dense, sliding, window = self._resolve_attention_layers()
-        pool = manager.layer_to_pool_mapping_dict
-        offsets = manager.layer_offsets
-        return dict(
-            layer_pools=[manager.get_buffers(i, kv_layout="HND") for i in layers],
-            dense_layers=dense,
-            swa_layers=sliding,
-            swa_window=window,
-            layer_pool_ids=tuple(int(pool[offsets[i]]) for i in layers),
-        )
 
     def _eviction_due(self, request: LlmRequest, decode_width: int) -> bool:
         return decode_width > self.budget
-
-    def select_tokens(self, prompt_length: int, source_length: int) -> Sequence[int]:
-        """Return increasing absolute positions in [prompt_length, source_length)."""
-        raise NotImplementedError
-
-    def _stage_positions(self, prompt: int, source: int, row: int) -> None:
-        positions = self.select_tokens(prompt, source)
-        if (
-            len(positions) != self.budget
-            or not all(isinstance(position, (int, np.integer)) for position in positions)
-            or positions[0] < prompt
-            or positions[-1] >= source
-            or any(left >= right for left, right in pairwise(positions))
-        ):
-            raise ValueError("Kept ordinals must increase within the confirmed decode interval")
-        self._host_indices[row] = positions
-        if self._swa_window is not None:
-            self._request_metadata_host_np[-1, row] = prompt + self._swa_rebase_delta
 
     def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
         """Call after writers have finished. Include next-step reservations in reserved_ids.
 
         Ranks sharing scores must call together, including ranks with no candidates.
         """
-        mapping = self._union_tp_mapping
+        mapping = self._shared_score_mapping
         group = Distributed.get(mapping) if mapping is not None else None
         try:
             due = self._collect_eviction_requests(requests, reserved_ids)
@@ -261,9 +168,11 @@ class TokenEvictionManager(KVCacheCompressionManager):
             paired = draft.kv_cache_map[rid] if draft is not None else None
             if paired is not None and not paired.is_active:
                 continue
-            tail = self._num_extra_kv_tokens
-            if rid in reserved_ids:
-                tail += self._overlap_tail_length
+            tail = (
+                self._protected_tail_capacity
+                if rid in reserved_ids
+                else self.kv_cache_manager.num_extra_kv_tokens
+            )
             length = int(target.capacity) - tail
             if length < target.history_length:
                 raise RuntimeError(
@@ -291,7 +200,11 @@ class TokenEvictionManager(KVCacheCompressionManager):
 
     def _try_score_workspace(self, request_count: int) -> torch.Tensor | None:
         # All TP peers must run the same number of score collectives.
-        if request_count <= 1 or self._union_tp_mapping is not None or self._score_scratch is None:
+        if (
+            request_count <= 1
+            or self._shared_score_mapping is not None
+            or self._score_scratch is None
+        ):
             return None
         if request_count > self._request_capacity:
             raise ValueError("Score workspace exceeds batch capacity")
@@ -315,7 +228,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
             return None
 
     def _run_eviction(self, requests: list[_EvictionRequest]) -> None:
-        if self._host_indices is not None or len(requests) == 1:
+        if len(requests) == 1:
             self._execute_eviction_round(requests)
         elif (workspace := self._try_score_workspace(len(requests))) is not None:
             self._execute_eviction_round(requests, score_workspace=workspace)
@@ -338,11 +251,17 @@ class TokenEvictionManager(KVCacheCompressionManager):
             self._staging_reuse_event.synchronize()
             ids = self._stage_request_metadata(requests)
             try:
-                self._stage_block_offset_snapshot(
-                    target, ids, self._block_offsets_host, self._block_offsets_device
+                target.materialize_block_offsets_snapshot(
+                    self._block_offsets_device,
+                    ids,
+                    host_staging=self._block_offsets_host,
+                    stream=stream,
                 )
                 if draft is not None:
-                    self._stage_block_offset_snapshot(draft, ids, *self._draft_offsets)
+                    draft_host, draft_device = self._draft_offsets
+                    draft.materialize_block_offsets_snapshot(
+                        draft_device, ids, host_staging=draft_host, stream=stream
+                    )
                 host = self._request_metadata_host
                 CUASSERT(
                     cudart.cudaMemcpyAsync(
@@ -357,13 +276,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 self._staging_reuse_event.record(stream)
 
             count = len(requests)
-            if self._host_indices is None:
-                self._score_requests(count, score_workspace)
-                if self._union_tp_mapping is not None:
-                    scores = self._selection_scores_rows
-                    gathered = allgather(scores[:count], self._union_tp_mapping, dim=0)
-                    fold_union_ranks(gathered, scores, request_count=count)
-                self._select_kept_ordinals(count)
+            self._select_tokens(count, score_workspace)
             compact(self._compaction_params, count)
         finally:
             self._compaction_done_event.record(stream)
@@ -373,16 +286,14 @@ class TokenEvictionManager(KVCacheCompressionManager):
     def _stage_request_metadata(self, requests: Sequence[_EvictionRequest]) -> list[int]:
         """Write lengths and cumulative move offsets into the reusable pinned rows."""
         host = self._request_metadata_host_np
-        logical, sources, prompts, dense, swa, draft = host[:6]
+        logical, sources, prompts, dense, swa, draft = host
         ids = []
         tails = 0
-        host[3:6, 0] = 0
+        host[3:, 0] = 0
         for row, (req, _, _, source, tail) in enumerate(requests):
             ids.append(req.py_request_id)
             logical[row] = source + int(req.py_num_compressed_tokens)
             sources[row], prompts[row] = source, req.py_prompt_len
-            if self._host_indices is not None:
-                self._stage_positions(int(req.py_prompt_len), source, row)
             # Both target layouts protect the same tail. The draft reserves a fixed tail.
             tails += tail
             end = row + 1
@@ -393,25 +304,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 draft[end] = end * (self.budget + self._draft_protected_tail_capacity)
         n = len(ids)
         host[:3, n:] = 0
-        host[3:6, n + 1 :] = host[3:6, n : n + 1]  # Repeated offsets give padded requests no moves.
+        host[3:, n + 1 :] = host[3:, n : n + 1]  # Repeated offsets give padded requests no moves.
         return ids
-
-    def _stage_block_offset_snapshot(
-        self, manager: KVCacheManagerV2, request_ids: list[int], host, dst
-    ) -> None:
-        stream = torch.cuda.current_stream(dst.device)
-        if manager.uses_device_page_table:
-            manager.materialize_block_offsets_snapshot(
-                dst, request_ids, host_staging=host, stream=stream
-            )
-            return
-        manager.index_mapper.gather_k_block_offsets(
-            manager.host_kv_cache_block_offsets, host, request_ids, host.shape[-1]
-        )
-        indices = self._identity_copy_indices_host[: len(request_ids)]
-        copy_batch_block_offsets_to_device(
-            host, dst, indices, manager.index_scales, manager.kv_offset, stream.cuda_stream
-        )
 
     def _publish_eviction(self, requests: Sequence[_EvictionRequest]) -> None:
         """Publish all moves before a resize or the next round can fail."""
@@ -433,51 +327,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
                     f"Failed to resize compacted draft KV cache for request {req.py_request_id} to {size} tokens"
                 )
 
-    def _bind_top_k(self, rows_per_request: int, tp_size: int) -> None:
-        width = self._selection_width_capacity
-        if max(rows_per_request, tp_size) * self._request_capacity * width >= 2**31:
-            raise ValueError("Selection rectangle overflows 32-bit indexing")
-        self._selection_rows_per_request = rows_per_request
-        self._selection_top_k = TopK(
-            self.budget, decode_implementation=TopKImplementation.CUTE_DSL_RADIX
-        )
-        rows = self._request_capacity * rows_per_request
-        self._selection_scores_rows = torch.empty(
-            (rows, width), dtype=torch.float32, device=self._device
-        )
-        self._selection_row_lengths = torch.full(
-            (rows,), width, dtype=torch.int32, device=self._device
-        )
-        self._provisional_rows = torch.zeros(
-            (rows, self.budget), dtype=torch.int32, device=self._device
-        )
-        self._kept_ordinal_rows = torch.empty_like(self._provisional_rows)
-
-    def _score_requests(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
-        """Write local scores, row lengths and any SWA destination bases."""
+    def _select_tokens(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
+        """Write increasing absolute positions to the device rows bound to compaction."""
         raise NotImplementedError
-
-    def _select_kept_ordinals(self, request_count: int) -> None:
-        """Select top-k and settle ties by lowest token index."""
-        n = request_count * self._selection_rows_per_request
-        scores, lengths = self._selection_scores_rows[:n], self._selection_row_lengths[:n]
-        indices = self._provisional_rows[:n]
-        if request_count == 1:
-            # REREAD uses the warmed resident path without spill storage.
-            from ...custom_ops.cute_dsl_custom_ops import CuteDSLTopKDecodeSingleCTARunner
-
-            CuteDSLTopKDecodeSingleCTARunner.forward(
-                scores, lengths, self.budget, 1, output_indices=indices, overflow_policy="REREAD"
-            )
-        else:
-            self._selection_top_k(
-                scores, indices, is_prefill=False, sequence_lengths=lengths, scan_lengths=lengths
-            )
-        settle_ties(
-            scores,
-            lengths,
-            self._prompt_lengths_device,
-            indices,
-            self._kept_ordinal_rows,
-            request_count=request_count,
-        )

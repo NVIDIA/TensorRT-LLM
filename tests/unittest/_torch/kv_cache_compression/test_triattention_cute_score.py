@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kv_cache_compression.token_eviction import manager as eviction
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_kv_layout
 
 from .conftest import encode_block_offsets as _encode_block_offsets
 from .conftest import launch_split_scores as _launch_split_scores
@@ -288,7 +289,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     scratch_sizes = []
     for compact, capacity in ((False, 8192), (True, 384)):
         scratch, launch = build_score_pipeline(
-            tri._target_layout,
+            build_kv_layout(tri.kv_cache_manager),
             block_offsets=tri._block_offsets_device,
             source_lengths=lengths,
             prompt_lengths=prompts,
@@ -353,7 +354,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
 
     with mock.patch.object(torch.cuda, "mem_get_info") as query:
         assert tri._try_score_workspace(1) is None
-        with mock.patch.object(tri, "_union_tp_mapping", object()):
+        with mock.patch.object(tri, "_shared_score_mapping", object()):
             assert tri._try_score_workspace(2) is None
         with pytest.raises(ValueError, match="batch capacity"):
             tri._try_score_workspace(tri._request_capacity + 1)
@@ -365,34 +366,35 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
 
     from .conftest import make_eviction_request, make_request
 
-    original_pools = [pool.clone() for pool in tri._target_layout["layer_pools"]]
+    layout = build_kv_layout(tri.kv_cache_manager)
+    original_pools = [pool.clone() for pool in layout["layer_pools"]]
     original_offsets = tri._block_offsets_device.clone()
     requests = [make_request(i, py_prompt_len=int(prompts[i])) for i in range(2)]
     batch = SimpleNamespace(generation_requests=requests)
     tri.kv_cache_manager._stream = torch.cuda.current_stream()
     tri._prepared_generation_batch = None
-    tri._num_extra_kv_tokens = 0
-    tri._overlap_tail_length = 1
     tri.beta = 64
-    tri._global_layers = list(range(2))
     tri._calibration_q_real = tri._score_q_real
     tri._calibration_q_imag = tri._score_q_imag
     tri._calibration_mlr_coef = tri._score_mlr_coef
     tri._omega = tri._phase_omega
-    layout = tri._target_layout
 
-    def stage(manager, request_ids, host, device):
+    def stage(device, request_ids, *, host_staging, stream):
         for row, request_id in enumerate(request_ids):
             device[:, row].copy_(original_offsets[:, request_id])
 
-    with mock.patch.object(tri, "_stage_block_offset_snapshot", side_effect=stage):
+    with mock.patch.object(
+        tri.kv_cache_manager, "materialize_block_offsets_snapshot", side_effect=stage
+    ):
         for mode in ("union", "per_head", "per_layer_perhead"):
             tri.eviction_mode = mode
             tri.budget = 32
             tri._selection_width_capacity = 256
             for pool, original in zip(layout["layer_pools"], original_pools):
                 pool.copy_(original)
-            with mock.patch.object(tri, "_create_kv_layout", return_value=layout):
+            with mock.patch.object(
+                tri, "_resolve_attention_layers", return_value=([0, 1], [], None)
+            ):
                 tri._initialize_eviction_state()
             # Initialization launches the fallback kernels with no KV reads or
             # moves: the entire nonzero pool must remain unchanged.

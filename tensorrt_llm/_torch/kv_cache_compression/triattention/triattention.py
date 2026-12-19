@@ -33,8 +33,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.logger import logger
 
-from ..token_eviction.compaction import compact
+from ...distributed import allgather
+from ...modules.top_k import TopK, TopKImplementation
+from ..token_eviction.compaction import build_kv_layout, compact
 from ..token_eviction.manager import TokenEvictionManager
+from ..token_eviction.selection import fold_union_ranks, settle_ties
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import compute_mean_phase, reduce_per_head_scores
 
@@ -103,10 +106,11 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             * _SELECTION_WIDTH_ALIGNMENT
         )
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
+        self._initialize_eviction_state()
 
     def _resolve_attention_layers(self) -> Tuple[List[int], List[int], Optional[int]]:
         """SWA layers here are stored at full length; the window applies only in the kernel."""
-        global_layers = self._global_layers
+        global_layers = self.kv_cache_manager.pp_layers
         num_layers = len(global_layers)
 
         config_values = self.pretrained_config.get_text_config().to_dict()
@@ -289,6 +293,39 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         return decode_width > self.budget
 
+    def _select_tokens(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
+        self._score_requests(request_count, score_workspace)
+        if self._shared_score_mapping is not None:
+            scores = self._selection_scores_rows
+            gathered = allgather(scores[:request_count], self._shared_score_mapping, dim=0)
+            fold_union_ranks(gathered, scores, request_count=request_count)
+        self._select_kept_ordinals(request_count)
+
+    def _select_kept_ordinals(self, request_count: int) -> None:
+        """Select top-k and settle ties by lowest token index."""
+        n = request_count * self._selection_rows_per_request
+        scores, lengths = self._selection_scores_rows[:n], self._selection_row_lengths[:n]
+        indices = self._provisional_rows[:n]
+        if request_count == 1:
+            # REREAD uses the warmed resident path without spill storage.
+            from ...custom_ops.cute_dsl_custom_ops import CuteDSLTopKDecodeSingleCTARunner
+
+            CuteDSLTopKDecodeSingleCTARunner.forward(
+                scores, lengths, self.budget, 1, output_indices=indices, overflow_policy="REREAD"
+            )
+        else:
+            self._selection_top_k(
+                scores, indices, is_prefill=False, sequence_lengths=lengths, scan_lengths=lengths
+            )
+        settle_ties(
+            scores,
+            lengths,
+            self._prompt_lengths_device,
+            indices,
+            self._kept_ordinal_rows,
+            request_count=request_count,
+        )
+
     def _score_requests(
         self, request_count: int, score_workspace: Optional[torch.Tensor] = None
     ) -> None:
@@ -327,11 +364,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     # ---- persistent state + score runtime ----
 
-    def _bind_selector(self, anchor_pool: torch.Tensor) -> None:
+    def _initialize_eviction_state(self) -> None:
         """Bind the local calibration and compile the score pipeline."""
-        device = anchor_pool.device
+        layout = build_kv_layout(self.kv_cache_manager, *self._resolve_attention_layers())
+        anchor_pool = layout["layer_pools"][layout["dense_layers"][0]]
+        self._device = device = anchor_pool.device
         _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
-        global_layers = self._global_layers
+        global_layers = self.kv_cache_manager.pp_layers
         if global_layers and max(global_layers) >= self._calibration_q_real.shape[0]:
             raise ValueError(
                 f"TriAttention calibration has {self._calibration_q_real.shape[0]} layers, "
@@ -355,7 +394,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             tensor.to(device=device, dtype=torch.float32).contiguous()
             for tensor in (q_real, q_imag, mlr_coef, self._freq_scale_sq)
         )
-        self._union_tp_mapping = (
+        self._shared_score_mapping = (
             mapping if (self.eviction_mode == "union" and tp_size > 1) else None
         )
         num_q_heads = int(q_real.shape[1])
@@ -365,14 +404,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._score_mlr_coef = mlr_coef
 
         self._phase_omega = self._omega.to(device=device, dtype=torch.float32).contiguous()
-        self._num_layers = len(self._target_layout["dense_layers"])
+        self._num_layers = len(layout["dense_layers"])
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
-        self._allocate_round_metadata()
         self._allocate_phase_buffers(num_freqs)
         self._allocate_selection_buffers(tp_size=tp_size)
-        self._bind_compaction()
-        self._build_score_runtime(score_token_capacity=self._selection_width_capacity + 128)
+        self._bind_compaction(layout, self._kept_ordinal_rows)
+        self._build_score_runtime(layout, score_token_capacity=self._selection_width_capacity + 128)
         self._warmup_eviction()
 
         logger.info(
@@ -403,14 +441,31 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._mean_sin = torch.empty_like(self._mean_cos)
 
     def _allocate_selection_buffers(self, *, tp_size: int) -> None:
-        if self.eviction_mode == "union":
-            self._bind_top_k(1, tp_size)
+        union = self.eviction_mode == "union"
+        layers = self._num_layers if self.eviction_mode == "per_layer_perhead" else 1
+        self._selection_rows_per_request = 1 if union else layers * self._num_kv_heads
+        rows = self._request_capacity * self._selection_rows_per_request
+        width = self._selection_width_capacity
+        if rows * width * (tp_size if union else 1) >= 2**31:
+            raise ValueError("Selection rectangle overflows 32-bit indexing")
+        self._selection_top_k = TopK(
+            self.budget, decode_implementation=TopKImplementation.CUTE_DSL_RADIX
+        )
+        self._selection_scores_rows = torch.empty(
+            (rows, width), dtype=torch.float32, device=self._device
+        )
+        self._selection_row_lengths = torch.full(
+            (rows,), width, dtype=torch.int32, device=self._device
+        )
+        self._provisional_rows = torch.zeros(
+            (rows, self.budget), dtype=torch.int32, device=self._device
+        )
+        self._kept_ordinal_rows = torch.empty_like(self._provisional_rows)
+        if union:
             self._decode_lengths_device = self._selection_row_lengths
             return
-        layers = self._num_layers if self.eviction_mode == "per_layer_perhead" else 1
-        self._bind_top_k(self._num_kv_heads * layers, 1)
-        self._decode_lengths_device = torch.full_like(
-            self._prompt_lengths_device, self._selection_width_capacity
+        self._decode_lengths_device = torch.full(
+            (self._request_capacity,), width, dtype=torch.int32, device=self._device
         )
         shape = (self._request_capacity, self._num_layers, self._num_q_heads, 1)
         self._row_mean = torch.empty(shape, dtype=torch.float32, device=self._device)
@@ -418,13 +473,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def _build_score_runtime(
         self,
+        layout,
         *,
         score_token_capacity: int,
         resident_requests: int = 1,
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
         score_scratch, launch_score = build_score_pipeline(
-            self._target_layout,
+            layout,
             block_offsets=self._block_offsets_device,
             source_lengths=self._source_lengths_device,
             prompt_lengths=self._prompt_lengths_device,

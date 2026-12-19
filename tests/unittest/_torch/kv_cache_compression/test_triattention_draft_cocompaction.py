@@ -40,9 +40,11 @@ def test_execute_eviction_round_uses_current_stream_and_hands_back_to_target():
     tri._block_offsets_device = torch.zeros(1, dtype=torch.int32)
     tri._draft_offsets = (None, None)
     execution_stream = mock.Mock()
-    manager = SimpleNamespace(_stream=execution_stream)
+    manager = SimpleNamespace(
+        _stream=execution_stream, materialize_block_offsets_snapshot=mock.Mock()
+    )
     draft_manager = SimpleNamespace(
-        _stream=execution_stream, num_extra_kv_tokens=0, _kv_reserve_draft_tokens=0
+        _stream=execution_stream, materialize_block_offsets_snapshot=mock.Mock()
     )
     tri.kv_cache_manager = manager
     tri.draft_kv_cache_manager = draft_manager
@@ -60,13 +62,17 @@ def test_execute_eviction_round_uses_current_stream_and_hands_back_to_target():
         mock.patch.object(
             torch.cuda, "current_stream", return_value=compute_stream
         ) as current_stream,
-        mock.patch.object(tri, "_stage_block_offset_snapshot") as stage,
     ):
         with pytest.raises(Boom):
             tri._execute_eviction_round(eviction_requests)
 
     # Both page-table planes were snapshotted before the round body fired.
-    assert stage.call_count == 2
+    manager.materialize_block_offsets_snapshot.assert_called_once_with(
+        tri._block_offsets_device, [7], host_staging=None, stream=compute_stream
+    )
+    draft_manager.materialize_block_offsets_snapshot.assert_called_once_with(
+        None, [7], host_staging=None, stream=compute_stream
+    )
     assert upload.call_args.args[:3] == (metadata_device.data_ptr(), host.data_ptr(), host.nbytes)
     assert upload.call_args.args[-1] == compute_stream.cuda_stream
     # One event records the current execution stream. Only the target manager
@@ -241,26 +247,6 @@ def test_request_admission_accepts_unaligned_sequence_limit_without_growth():
     manager._compaction_done_event.synchronize.assert_not_called()
 
 
-# Not cpu_only: reads the page-table snapshot back from a device tensor.
-def test_block_offset_snapshot_width_is_aligned_and_capped():
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
-        _allocate_block_offset_snapshot,
-    )
-
-    manager = SimpleNamespace(
-        num_pools=1,
-        tokens_per_block=32,
-        max_seq_len=128,
-        max_blocks_per_seq=4,
-        uses_device_page_table=False,
-    )
-    host, device_table = _allocate_block_offset_snapshot(manager, 2, torch.device("cpu"), tail=1)
-    assert host.shape[-1] == 4 and device_table.shape[-1] == 4
-    manager.max_blocks_per_seq = 64
-    host, device_table = _allocate_block_offset_snapshot(manager, 2, torch.device("cpu"), tail=1)
-    assert host.shape[-1] == 8 and device_table.shape[-1] == 8
-
-
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("fail_second", [False, True])
 def test_serial_eviction_publishes_each_completed_request(fail_second):
@@ -319,7 +305,7 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
 
     manager = _make_triattention()
     manager._request_capacity = 2
-    manager._union_tp_mapping = None
+    manager._shared_score_mapping = None
     manager._score_scratch = torch.empty(16, dtype=torch.float32)
     workspace = torch.empty(32, dtype=torch.float32)
     with (
