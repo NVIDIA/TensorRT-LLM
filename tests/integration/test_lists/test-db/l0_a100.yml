@@ -193,6 +193,7 @@ l0_a100:
     # executor
     - unittest/executor/test_proxy_postproc_terminate.py
     - unittest/executor/test_proxy_profile_sync.py
+    - unittest/executor/test_executor_create_single_device.py
     # trtllm-serve CPU-only
     - unittest/llmapi/test_rerank_arch_routing.py
     - unittest/llmapi/test_reranker.py

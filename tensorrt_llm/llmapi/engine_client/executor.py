@@ -29,7 +29,8 @@ from ..._errors import ConfigInputError
 from ..._utils import mpi_world_size
 from ...conversation_params import ConversationParams
 from ...disaggregated_params import DisaggregatedParams
-from ...executor.mpi_session import (MpiSession, external_mpi_comm_available,
+from ...executor.mpi_session import (ENABLE_MULTI_DEVICE, MpiSession,
+                                     external_mpi_comm_available,
                                      need_spawn_mpi_workers)
 from ...executor.request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest,
                                  LoRARequest, PostprocParams,
@@ -804,7 +805,11 @@ class GenerationExecutor(ABC):
         # Partition the workload to multiple processes for streaming performance.
         # While this requires users to protect their entrypoint to
         # `if __name__ == "__main__":`.
-        if not platform.system() == 'Windows':
+        # mpi4py is unavailable on Windows and in builds without multi-device
+        # support, so those spawn the worker with a ProcessPoolExecutorSession,
+        # unless the caller supplied a session of its own.
+        if platform.system() != 'Windows' and (ENABLE_MULTI_DEVICE
+                                               or mpi_session is not None):
             if orchestrator_is_rpc:
                 return GenerationExecutor._create_rpc_executor(
                     worker_kwargs,
@@ -821,18 +826,30 @@ class GenerationExecutor(ABC):
                 is_llm_executor=is_llm_executor,
                 use_worker=False)
         else:
+            if orchestrator_is_rpc and platform.system() != 'Windows':
+                # The RPC proxy creates an MpiPoolSession when given none,
+                # and this build has no mpi4py to back it.
+                raise ValueError(
+                    "orchestrator_type='rpc' needs multi-device support "
+                    "(mpi4py) when no mpi_session is supplied; this build "
+                    "has ENABLE_MULTI_DEVICE off")
             ctx = multiprocessing.get_context("spawn")
-            # The ProcessPoolExecutorSession is used to support Windows, as mpi4py cannot.
             mpi_session = ProcessPoolExecutorSession(n_workers=1,
                                                      mp_context=ctx)
             # TODO: add rpc worker here
-            executor = GenerationExecutor._create_ipc_executor(
-                worker_kwargs,
-                model_world_size=model_world_size,
-                mpi_session=mpi_session,
-                postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor,
-                use_worker=False)
+            try:
+                executor = GenerationExecutor._create_ipc_executor(
+                    worker_kwargs,
+                    model_world_size=model_world_size,
+                    mpi_session=mpi_session,
+                    postproc_worker_config=postproc_worker_config,
+                    is_llm_executor=is_llm_executor,
+                    use_worker=False)
+            except BaseException:
+                # The proxy only takes ownership once it is built, so a
+                # failed constructor would leave the worker it started.
+                mpi_session.abort()
+                raise
             # The session was created right here with no outer owner, so the
             # proxy must shut it down despite it arriving as "external".
             executor._owns_mpi_session = True

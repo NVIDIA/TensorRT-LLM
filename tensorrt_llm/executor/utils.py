@@ -241,6 +241,9 @@ class ProcessPoolExecutorSession(MpiSession):
         self.n_workers = n_workers
         self.mpi_pool = ProcessPoolExecutor(max_workers=self.n_workers,
                                             **kwargs)
+        # Workers seen at shutdown. The pool forgets them there even when it
+        # does not wait, and abort() must still be able to kill them.
+        self._workers_at_shutdown = []
 
     def submit(self, task: Callable, *args,
                **kwargs) -> List[concurrent.futures.Future]:
@@ -256,8 +259,26 @@ class ProcessPoolExecutorSession(MpiSession):
         ]
         return [future.result() for future in futures]
 
-    def shutdown(self):
-        self.mpi_pool.shutdown(wait=True)
+    def shutdown(self, wait=True):
+        self._workers_at_shutdown = self._workers()
+        self.mpi_pool.shutdown(wait=wait)
+
+    def _workers(self):
+        return list((self.mpi_pool._processes
+                     or {}).values()) or self._workers_at_shutdown
+
+    def abort(self):
+        # The counterpart of MPI_Abort: kill the workers rather than wait for
+        # them, then drop the work they never started.
+        for process in self._workers():
+            process.kill()
+        self.mpi_pool.shutdown(wait=False, cancel_futures=True)
+
+    def abandon(self):
+        # The engine is dead, so a worker may never return. Interpreter exit
+        # joins the pool's manager thread, which waits on that worker, so
+        # kill it rather than leave it behind.
+        self.abort()
 
 
 class ErrorResponse(NamedTuple):
