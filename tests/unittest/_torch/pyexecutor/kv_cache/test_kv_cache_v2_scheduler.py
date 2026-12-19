@@ -54,9 +54,15 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextChunkingPolicy,
     ContextSchedulingPolicy,
 )
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _clear_recompute_pause_wait_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS", raising=False)
 
 
 def _manager_for_release(request_id: int, is_draft: bool = False):
@@ -543,6 +549,7 @@ def make_kv_cache_manager(
     gpu_evictable: bool = True,
 ) -> Mock:
     mgr = Mock()
+    mgr.mapping = Mapping()
     mgr.kv_connector_manager = None
     mgr.dkv = None
     mgr.tokens_per_block = tokens_per_block
@@ -653,6 +660,7 @@ def make_peft_cache_manager(max_device_pages, pages_per_task=1):
     mgr = Mock()
     mgr.max_device_pages = max_device_pages
     mgr.determine_num_pages.return_value = pages_per_task
+    mgr.is_task_cached_device.return_value = False
     return mgr
 
 
@@ -674,7 +682,7 @@ def make_scheduler(
     recover_lost_kv_per_rank: bool = True,
     scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
     **scheduler_kwargs,
-) -> object:
+) -> KVCacheV2Scheduler:
     """Create KVCacheV2Scheduler, patching isinstance check for mock mgr."""
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
@@ -1011,6 +1019,16 @@ def ids(reqs):
 
 
 class TestConstruction:
+    @pytest.mark.parametrize("value", ["", "4.0"])
+    def test_invalid_recompute_pause_wait_names_variable(self, value: str) -> None:
+        with (
+            patch.dict("os.environ", {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": value}),
+            pytest.raises(
+                ValueError, match="TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS must be an integer"
+            ),
+        ):
+            make_scheduler(make_kv_cache_manager())
+
     def test_valid_construction(self):
         mgr = make_kv_cache_manager()
         sched = make_scheduler(mgr)
@@ -1548,41 +1566,403 @@ class TestKVCacheFailuresGen:
         # gen99 evicted as victim for gen1; gen1 self-evicts after
         assert set(ids(out.paused_requests)) == {1, 99}
 
-    def test_secondary_tier_recompute_pause_retries_immediately(self):
+    @pytest.mark.parametrize("generation_ahead", [False, True])
+    def test_secondary_tier_recompute_pause_retries_immediately(
+        self, generation_ahead: bool
+    ) -> None:
         """Full teardown is retried without conservatively waiting one pass."""
         call_count = [0]
 
-        def alloc_fn(req):
+        def alloc_fn(req: Mock) -> bool:
             call_count[0] += 1
-            # gen0 succeeds, then gen1 succeeds only on the immediate retry
-            # after its ordinary victim is upgraded to full recompute teardown.
-            return call_count[0] in (1, 4)
+            return call_count[0] in ((1, 4) if generation_ahead else (3,))
 
         mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
-        sched = make_scheduler(mgr, max_num_tokens=100)
+        env = {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": "0"} if generation_ahead else {}
+        with patch.dict("os.environ", env):
+            sched = make_scheduler(mgr, max_num_tokens=100)
         victim = make_gen_request(99)
-        reqs = [make_gen_request(0), make_gen_request(1), victim]
+        reqs = [make_gen_request(1), victim]
+        if generation_ahead:
+            reqs.insert(0, make_gen_request(0))
         out = sched.schedule_request(reqs, set())
-        assert ids(out.generation_requests) == [0, 1]
+        assert ids(out.generation_requests) == ([0, 1] if generation_ahead else [1])
         assert ids(out.paused_requests) == []
         assert ids(out.recompute_paused_requests) == [99]
-        assert call_count[0] == 4
+        assert call_count[0] == (4 if generation_ahead else 3)
         mgr.free_resources.assert_called_once_with(victim)
 
-    def test_recompute_pause_gate_stops_destructive_fallback(self):
+    @pytest.mark.parametrize(
+        ("max_wait_iters", "native"),
+        [(None, False), (-1, False), (None, True)],
+        ids=["auto-python", "unbounded-python", "auto-native"],
+    )
+    def test_recompute_pause_waits_while_generation_progresses(
+        self, monkeypatch: pytest.MonkeyPatch, max_wait_iters: int | None, native: bool
+    ) -> None:
+        """No teardown while a generation request is scheduled ahead in the pass.
+
+        The scheduled request releases pages as it finishes, so the blocked
+        request suspends itself and waits; re-prefilling a victim instead
+        would redo work that is not needed for progress.
+        """
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(native)))
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters)
+        results = _observe_native_prefix(sched, native)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert set(ids(out.paused_requests)) == {1, 99}
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+        assert results == ([(0, 0, 1)] if native else [])
+
+    def test_recompute_pause_waits_while_generation_progresses_gpu_only(self) -> None:
+        """Explicitly opt into waiting in a GPU-only pool, where suspension frees nothing.
+
+        There the teardown candidate is a request suspended in an earlier pass:
+        it still holds its pages, and recompute pause is the only way to get
+        them back.
+        """
+
+        sched, mgr, reqs = self._bounded_wait_case(-1, gpu_only=True)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert ids(out.paused_requests) == [1]
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+    @staticmethod
+    def _bounded_wait_case(
+        max_wait_iters: int | None,
+        gpu_only: bool = False,
+        fits: set[int] | None = None,
+        helix: bool = False,
+        attention_dp: bool = False,
+    ) -> tuple[KVCacheV2Scheduler, Mock, list[LlmRequest]]:
+        """Scheduler and requests [0, 1, 99] where 1 fits only once 99 is torn down.
+
+        *fits* holds the ids that fit without a teardown (default: only 0).
+        In a GPU-only pool the victim is a request suspended in an earlier
+        pass, which still holds its pages.
+        """
+        fits = {0} if fits is None else fits
+        freed_request_ids = set()
+
+        def alloc_fn(req: LlmRequest) -> bool:
+            return req.request_id in fits or 99 in freed_request_ids
+
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=alloc_fn,
+            can_evict=not gpu_only,
+            has_cache_tier_below_gpu=not gpu_only,
+        )
+        mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.request_id)
+        mgr.max_beam_width = 1
+        mgr._has_cp_helix = helix
+        if attention_dp:
+            mgr.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+        env = (
+            {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": str(max_wait_iters)}
+            if max_wait_iters is not None
+            else {}
+        )
+        with patch.dict("os.environ", env):
+            sched = make_scheduler(mgr, max_num_tokens=100)
+        reqs = [_make_native_prefix_request(request_id, 0) for request_id in (0, 1, 99)]
+        if gpu_only:
+            mgr.kv_cache_map[99].is_active = False
+        return sched, mgr, reqs
+
+    @pytest.mark.parametrize("gpu_only", [False, True])
+    def test_recompute_pause_after_bounded_wait(self, gpu_only: bool) -> None:
+        """The wait is bounded: after TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS
+        iterations the blocked request tears down a victim, as the first
+        generation request of a pass would."""
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters=2, gpu_only=gpu_only)
+        for _ in range(2):
+            out = sched.schedule_request(reqs, set())
+            assert ids(out.generation_requests) == [0]
+            if gpu_only:
+                assert ids(out.paused_requests) == [1]
+            assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 1]
+        assert ids(out.recompute_paused_requests) == [99]
+        mgr.free_resources.assert_called_once_with(reqs[2])
+
+    @pytest.mark.parametrize("helix", [False, True])
+    def test_gpu_only_default_recompute_pauses_right_away(self, helix: bool) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(None, gpu_only=True, helix=helix)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 1]
+        assert out.paused_requests == []
+        assert ids(out.recompute_paused_requests) == [99]
+        mgr.free_resources.assert_called_once_with(reqs[2])
+
+    @pytest.mark.parametrize("max_wait_iters", [None, -1])
+    def test_wait_policy_follows_retired_cache_tier(self, max_wait_iters: int | None) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+        mgr.has_cache_tier_below_gpu = False
+        mgr.can_evict = False
+        out = sched.schedule_request(reqs, set())
+        if max_wait_iters is None:
+            assert ids(out.generation_requests) == [0, 1]
+            assert ids(out.recompute_paused_requests) == [99]
+            mgr.free_resources.assert_called_once_with(reqs[2])
+        else:
+            assert ids(out.generation_requests) == [0]
+            assert out.recompute_paused_requests == []
+            mgr.free_resources.assert_not_called()
+
+    @pytest.mark.parametrize(("max_wait_iters", "wait_passes"), [(None, 0), (-1, None), (2, 2)])
+    def test_attention_dp_recompute_pause_wait_policy(
+        self, max_wait_iters: int | None, wait_passes: int | None
+    ) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters, attention_dp=True)
+        for _wait_pass in range(3 if wait_passes is None else wait_passes):
+            out = sched.schedule_request(reqs, set())
+            assert ids(out.generation_requests) == [0]
+            assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+        if wait_passes is not None:
+            out = sched.schedule_request(reqs, set())
+            assert ids(out.generation_requests) == [0, 1]
+            assert ids(out.recompute_paused_requests) == [99]
+            mgr.free_resources.assert_called_once_with(reqs[2])
+
+    @pytest.mark.parametrize("gpu_only", [False, True])
+    def test_wait_restarts_after_a_token_budget_gap(self, gpu_only: bool) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(1, gpu_only=gpu_only, fits={0, 7})
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+
+        budget_filler = make_gen_request(7, num_draft_tokens=99)
+        out = sched.schedule_request([budget_filler, *reqs], set())
+        assert ids(out.generation_requests) == [7]
+        assert out.recompute_paused_requests == []
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 1]
+        assert ids(out.recompute_paused_requests) == [99]
+        mgr.free_resources.assert_called_once_with(reqs[2])
+
+    @pytest.mark.parametrize("max_wait_iters", [-1, 0])
+    def test_helix_recompute_pause_wait_override(self, max_wait_iters: int) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters, gpu_only=True, helix=True)
+        reqs[1].py_batch_idx = 7
+        out = sched.schedule_request(reqs, set())
+        assert out.paused_requests == []
+        mgr.suspend_request.assert_not_called()
+        if max_wait_iters < 0:
+            assert ids(out.generation_requests) == [0]
+            assert out.recompute_paused_requests == []
+            assert reqs[1].py_batch_idx is None
+            mgr.free_resources.assert_not_called()
+        else:
+            assert ids(out.generation_requests) == [0, 1]
+            assert ids(out.recompute_paused_requests) == [99]
+            mgr.free_resources.assert_called_once_with(reqs[2])
+
+    @pytest.mark.parametrize("max_wait_iters", [-1, -4])
+    def test_negative_wait_lasts_while_generation_progresses(self, max_wait_iters: int) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters=max_wait_iters)
+        for _ in range(8):
+            out = sched.schedule_request(reqs, set())
+            assert ids(out.generation_requests) == [0]
+            assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("native", "waiter_first"),
+        [(False, False), (True, False), (True, True)],
+        ids=["python", "native-prefix", "native-head"],
+    )
+    def test_wait_restarts_after_the_request_runs(
+        self, monkeypatch: pytest.MonkeyPatch, native: bool, waiter_first: bool
+    ) -> None:
+        """Only iterations waited since the request last ran count."""
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(native)))
+        fits = {0}
+        sched, mgr, reqs = self._bounded_wait_case(max_wait_iters=1, fits=fits)
+        results = _observe_native_prefix(sched, native)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+
+        fits.update((1, 99))
+        running_requests = [reqs[1], reqs[0], reqs[2]] if waiter_first else reqs
+        out = sched.schedule_request(running_requests, set())
+        assert out.generation_requests == running_requests
+        assert results == ([(0, 0, 1), (2, 2, None)] if native else [])
+
+        fits.difference_update((1, 99))
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 1]
+        assert ids(out.recompute_paused_requests) == [99]
+
+    def test_wait_restarts_when_another_request_takes_over(self) -> None:
+        fits = {0, 7}
+        freed_request_ids: set[int] = set()
+
+        def alloc_fn(req: Mock) -> bool:
+            return (
+                req.request_id in fits
+                or (req.request_id == 7 and 99 in freed_request_ids)
+                or (req.request_id == 1 and 98 in freed_request_ids)
+            )
+
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
+        mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.request_id)
+        with patch.dict("os.environ", {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": "1"}):
+            sched = make_scheduler(mgr, max_num_tokens=100)
+        reqs = [make_gen_request(request_id) for request_id in (0, 7, 1, 98, 99)]
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 7]
+        assert out.recompute_paused_requests == []
+
+        fits.remove(7)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 7]
+        assert ids(out.recompute_paused_requests) == [99]
+
+        out = sched.schedule_request(reqs[:-1], set())
+        assert ids(out.generation_requests) == [0, 7, 1]
+        assert ids(out.recompute_paused_requests) == [98]
+
+    @pytest.mark.parametrize("gpu_only", [False, True])
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_wait_restarts_after_the_request_is_torn_down(
+        self, gpu_only: bool, deferred: bool
+    ) -> None:
+        """A request torn down while it waits starts a fresh wait once it is back.
+
+        Suspension makes the mock cache inactive in either pool, but does not
+        make the allocation fit. The future victim sits out a first-generation
+        pass, without taking the waiter's slot, before the requester returns.
+        """
+        fits = {0}
+        freed_request_ids = set()
+
+        def alloc_fn(req: Mock) -> bool:
+            return req.request_id in fits or (req.request_id == 0 and 1 in freed_request_ids)
+
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=alloc_fn,
+            can_evict=not gpu_only,
+            has_cache_tier_below_gpu=not gpu_only,
+        )
+
+        def suspend_fn(req: Mock) -> None:
+            mgr.kv_cache_map[req.py_request_id].is_active = False
+
+        mgr.suspend_request.side_effect = suspend_fn
+        mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.request_id)
+        deferred_request_ids = defer_preemption(mgr, 1) if deferred else set()
+        with patch.dict("os.environ", {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": "1"}):
+            sched = make_scheduler(mgr, max_num_tokens=100)
+        reqs = [make_gen_request(0), make_gen_request(1), make_gen_request(99)]
+        # While 99 is in flight it is neither a victim nor scheduled.
+        in_flight = {99}
+
+        out = sched.schedule_request(reqs, in_flight)
+        assert ids(out.generation_requests) == [0]
+
+        # 0 is blocked first in its pass, so it tears down the waiting request.
+        fits.clear()
+        out = sched.schedule_request(reqs, in_flight)
+        assert ids(out.generation_requests) == ([] if deferred else [0])
+        assert ids(out.recompute_paused_requests) == ([] if deferred else [1])
+        if deferred:
+            mgr.free_resources.assert_not_called()
+            mgr.free_resources(reqs[1])
+            deferred_request_ids.clear()
+        mgr.free_resources.assert_called_once_with(reqs[1])
+
+        out = sched.schedule_request([reqs[2]], set())
+        assert out.generation_requests == []
+        assert ids(out.paused_requests) == [99]
+        assert out.recompute_paused_requests == []
+
+        # Blocked again once it is back, 1 waits instead of tearing down 99.
+        mgr.kv_cache_map[1].is_active = True
+        fits.add(0)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0]
+        assert out.recompute_paused_requests == []
+
+    @pytest.mark.parametrize("native", [False, True], ids=["python", "native-head"])
+    def test_first_generation_request_recompute_pauses_gpu_only(
+        self, monkeypatch: pytest.MonkeyPatch, native: bool
+    ) -> None:
+        """In a GPU-only pool the first generation request of a pass still tears
+        down a request suspended in an earlier pass, which is the only way out
+        of a full pool there.
+        """
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(native)))
+        sched, mgr, reqs = self._bounded_wait_case(None, gpu_only=True, fits=set())
+        # The trailing decode is already suspended and cannot be an ordinary victim.
+        mgr.kv_cache_map[1].is_active = False
+        results = _observe_native_prefix(sched, native)
+        victim = reqs[2]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 1]
+        assert out.paused_requests == []
+        assert ids(out.recompute_paused_requests) == [99]
+        mgr.free_resources.assert_called_once_with(victim)
+        assert results == []
+
+    def test_requests_in_flight_do_not_hold_back_recompute_pause(self) -> None:
+        """Work in flight from an earlier pass does not count as progress.
+
+        Under pipeline parallelism the previous micro-batch is still in flight
+        while this one is scheduled. When only a teardown makes room for the
+        first generation request of the pass, it still happens, so the
+        micro-batch schedules generation work.
+        """
+        sched, mgr, reqs = self._bounded_wait_case(None, fits=set())
+        out = sched.schedule_request(reqs, {reqs[0].request_id})
+        assert ids(out.generation_requests) == [1]
+        assert out.paused_requests == []
+        assert ids(out.recompute_paused_requests) == [99]
+        mgr.free_resources.assert_called_once_with(reqs[2])
+
+    def test_recompute_pause_gate_stops_destructive_fallback(self) -> None:
         """Disabling recompute pause keeps ordinary suspension as the last fallback."""
         call_count = [0]
 
-        def alloc_fn(req):
+        def alloc_fn(req: Mock) -> bool:
             call_count[0] += 1
             return call_count[0] == 1
 
         mgr = make_kv_cache_manager(try_allocate_generation_fn=alloc_fn, can_evict=True)
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=100,
-            enable_recompute_pause=False,
-        )
+        with patch.dict("os.environ", {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": "0"}):
+            sched = make_scheduler(
+                mgr,
+                max_num_tokens=100,
+                enable_recompute_pause=False,
+            )
         victim = make_gen_request(99)
 
         out = sched.schedule_request(
@@ -1664,17 +2044,18 @@ class TestKVCacheFailuresGen:
         mgr.kv_cache_map[agg_finishing.py_request_id].is_active = True
         assert sched._is_evictable(agg_finishing, set())
 
-    def test_recompute_frontier_survives_ordinary_frontier_shrink(self):
+    @pytest.mark.parametrize("generation_ahead", [False, True])
+    def test_recompute_frontier_survives_ordinary_frontier_shrink(
+        self, generation_ahead: bool
+    ) -> None:
         """Recompute still sees a suspended tail after ordinary eviction skips it."""
-        attempts = {}
         freed_request_ids = set()
 
-        def alloc_fn(req):
+        def alloc_fn(req: Mock) -> bool:
             request_id = req.request_id
-            attempts[request_id] = attempts.get(request_id, 0) + 1
-            if request_id == 0:
-                return attempts[request_id] == 2
-            if request_id == 1:
+            if generation_ahead and request_id == 0:
+                return not mgr.kv_cache_map[2].is_active
+            if request_id == (1 if generation_ahead else 0):
                 return 3 in freed_request_ids
             raise AssertionError(f"Evicted request {request_id} was revisited")
 
@@ -1683,20 +2064,24 @@ class TestKVCacheFailuresGen:
             can_evict=True,
         )
         mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.request_id)
-        sched = make_scheduler(mgr, max_num_tokens=100)
+        env = {"TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS": "0"} if generation_ahead else {}
+        with patch.dict("os.environ", env):
+            sched = make_scheduler(mgr, max_num_tokens=100)
 
+        # Suspending the active victim shrinks the ordinary frontier to it and
+        # does not make room; the recompute frontier must still reach the
+        # suspended tail behind it.
         current = make_gen_request(0)
-        next_request = make_gen_request(1)
         active_victim = make_gen_request(2)
         suspended_tail = make_gen_request(3)
         mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
 
-        out = sched.schedule_request(
-            [current, next_request, active_victim, suspended_tail],
-            set(),
-        )
+        reqs = [current, active_victim, suspended_tail]
+        if generation_ahead:
+            reqs.insert(1, make_gen_request(1))
+        out = sched.schedule_request(reqs, set())
 
-        assert ids(out.generation_requests) == [0, 1]
+        assert ids(out.generation_requests) == ([0, 1] if generation_ahead else [0])
         assert ids(out.paused_requests) == [2]
         assert ids(out.recompute_paused_requests) == [3]
         mgr.suspend_request.assert_called_once_with(active_victim)
@@ -1810,25 +2195,31 @@ class TestKVCacheFailuresGen:
         assert recompute_pause_state.victim_indices == set()
         mgr.free_resources.assert_not_called()
 
-    def test_recompute_pause_asks_the_draft_pool_when_it_refused(self):
+    @pytest.mark.parametrize("generation_ahead", [False, True])
+    def test_recompute_pause_asks_the_draft_pool_when_it_refused(self, generation_ahead):
         """When the draft pool refuses, a suspended request whose target pages
         sit below GPU still holds draft pages on GPU, so it is torn down."""
         current = make_gen_request(0)
         suspended_tail = make_gen_request(1)
         mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
         mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
-        draft_calls = []
+        freed_request_ids = set()
 
         def draft_alloc(req):
-            draft_calls.append(req.py_request_id)
-            return len(draft_calls) > 1
+            return req.py_request_id == 2 or 1 in freed_request_ids
 
-        draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=draft_alloc)
+        draft_mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=draft_alloc, has_cache_tier_below_gpu=False
+        )
+        draft_mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.py_request_id)
         sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
 
-        out = sched.schedule_request([current, suspended_tail], set())
+        reqs = [current, suspended_tail]
+        if generation_ahead:
+            reqs.insert(0, make_gen_request(2))
+        out = sched.schedule_request(reqs, set())
 
-        assert ids(out.generation_requests) == [0]
+        assert ids(out.generation_requests) == ([2, 0] if generation_ahead else [0])
         assert ids(out.recompute_paused_requests) == [1]
         draft_mgr.free_resources.assert_called_once_with(suspended_tail)
 
@@ -3982,6 +4373,32 @@ class TestDeadlockDetection:
 
 
 class TestPEFT:
+    @pytest.mark.parametrize("resident_id", [1, 99])
+    def test_waiting_generation_keeps_resident_peft_claims(self, resident_id):
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: req.py_request_id == 0, can_evict=True
+        )
+        peft = make_peft_cache_manager(max_device_pages=1)
+        peft.is_task_cached_device.side_effect = lambda task_id: task_id == 10
+        sched = make_scheduler(mgr, max_batch_size=3, max_num_tokens=3, peft_cache_manager=peft)
+        generation = [
+            make_gen_request(request_id, lora_task_id=10 if request_id == resident_id else None)
+            for request_id in (0, 1, 99)
+        ]
+        context = [
+            make_ctx_request(4, 1, lora_task_id=5),
+            make_ctx_request(3, 1),
+            make_ctx_request(2, 1, lora_task_id=10),
+        ]
+
+        out = sched.schedule_request([*context, *generation], set())
+
+        assert ids(out.generation_requests) == [0]
+        assert set(ids(out.context_requests)) == {2, 3}
+        assert set(ids(out.paused_requests)) == {1, 99}
+        assert out.recompute_paused_requests == []
+        mgr.free_resources.assert_not_called()
+
     @pytest.mark.parametrize("retained_adapter", [None, 0, 1])
     @pytest.mark.parametrize("pending_termination", [False, True])
     def test_executor_defers_lora_while_cancelled_request_retains_adapter(

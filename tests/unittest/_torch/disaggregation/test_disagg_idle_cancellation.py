@@ -5142,6 +5142,7 @@ def test_peer_fatal_closes_gen_admission_before_scheduler_prepares_kv(
         dkv=None,
         enable_joint_kv_cache_reuse=False,
         can_share_inflight_prefix=False,
+        has_cache_tier_below_gpu=False,
         tokens_per_block=16,
         _has_cp_helix=False,
         max_beam_width=1,

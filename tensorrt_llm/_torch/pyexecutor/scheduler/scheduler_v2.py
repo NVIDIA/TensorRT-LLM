@@ -364,6 +364,30 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
         # Disaggregated generation-init requests admitted per pass (None: all that fit).
         self.max_gen_init_admissions_per_pass = max_gen_init_admissions_per_pass
+        # Wait before a destructive recompute pause. A generation request that
+        # suspension cannot make room for, while another generation request is
+        # scheduled ahead of it in the pass, waits up to this many consecutive
+        # passes as the first blocked generation request. Another waiter restarts
+        # the count. 0 recompute-pauses right away; a negative value is unbounded.
+        # Default to immediate reclaim for attention DP and GPU-only pools.
+        wait_env = os.environ.get("TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS")
+        max_wait_iters = None
+        if wait_env is not None:
+            try:
+                max_wait_iters = int(wait_env)
+            except ValueError as error:
+                raise ValueError(
+                    "TLLM_V2_RECOMPUTE_PAUSE_MAX_WAIT_ITERS must be an integer "
+                    "(0 disables waiting; negative means unbounded), "
+                    f"got {wait_env!r}"
+                ) from error
+        self._recompute_pause_max_wait_iters: int | None = max_wait_iters
+        # The request currently waiting and the iterations it has waited. The
+        # count restarts when another request starts waiting, and ends when the
+        # request is scheduled or its KV cache is given up.
+        self._recompute_pause_waiter_id: int | None = None
+        self._recompute_pause_wait_iters = 0
+        self._recompute_pause_last_qualifying_iter: int | None = None
         # Opt-in (the constructor argument, e.g. a model's RuntimeHooks.ctx_only_preemption;
         # TLLM_V2_CTX_PREEMPT_LEAST_PROGRESS=1 / 0 turns it on / off either way):
         # a context request out of pages preempts the eligible request with the
@@ -497,6 +521,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         cross_mgr_name = (
             type(cross_kv_cache_manager).__name__ if cross_kv_cache_manager is not None else "None"
         )
+        wait_bound = self._recompute_pause_max_wait_iters
+        wait_label = (
+            "auto" if wait_bound is None else "unbounded" if wait_bound < 0 else str(wait_bound)
+        )
         logger.info(
             f"KVCacheV2Scheduler: tokens_per_block={self.tokens_per_block}, "
             f"max_num_tokens={max_num_tokens}, max_batch_size={max_batch_size}, "
@@ -504,7 +532,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"enable_prefix_aware_scheduling={enable_prefix_aware_scheduling}, "
             f"prefix_skip_enabled={self._prefix_skip_enabled}, "
             f"enable_recompute_pause={enable_recompute_pause}, "
-            f"max_gen_init_admissions_per_pass={max_gen_init_admissions_per_pass}"
+            f"max_gen_init_admissions_per_pass={max_gen_init_admissions_per_pass}, "
+            f"recompute_pause_max_wait_iters={wait_label}"
         )
         if ctx_chunk_config is not None:
             self.chunking_enabled = True
@@ -1221,8 +1250,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Index of each pending context request in requests_list.
         pending_ctx_index: dict[int, int] = {}
 
-        # Pre-claim PEFT pages for terminal requests and, with GEN preemption,
-        # every live decode, including requests omitted from this batch.
+        # Pre-claim PEFT pages for terminal requests, resident live decodes and,
+        # with GEN preemption, every live decode, including those omitted from this batch.
         # In the overlap executor these requests are no longer scheduled
         # (state outside schedulable range) but their adapters haven't
         # been released yet (mark_request_done runs after prepare_resources
@@ -1245,7 +1274,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # Paused and displaced decode requests still hold their adapters.
                     budget.pre_claim_peft(req)
                 elif (
-                    req.request_id in inflight_request_ids
+                    (req.request_id in inflight_request_ids or req.is_generation_in_progress_state)
                     and req.lora_task_id is not None
                     and self.peft_cache_manager.is_task_cached_device(req.lora_task_id)
                 ):
@@ -1309,6 +1338,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                             inflight_request_ids,
                             1,
                             failed_allocation_tokens,
+                            generation_scheduled=bool(scheduled_gen),
                         )
                     )
                     if action is ScheduleAction.STOP:
@@ -1433,6 +1463,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                     recompute_paused,
                     inflight_request_ids,
                     scheduled_beam_width,
+                    # Requests still in flight from an earlier pass (another
+                    # pipeline-parallel micro-batch) do not count: without a
+                    # teardown this pass would schedule no generation request.
+                    generation_scheduled=bool(scheduled_gen),
                 )
                 if action is ScheduleAction.STOP:
                     break
@@ -3425,8 +3459,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         inflight_request_ids: set[int],
         scheduled_beam_width: int,
         failed_allocation_tokens: int | None = None,
+        *,
+        generation_scheduled: bool,
     ) -> tuple[ScheduleAction, int, int, int]:
         """Try to schedule a generation request.
+
+        *generation_scheduled* says whether another generation request has
+        already been scheduled in this pass. If so, a request that suspension
+        cannot make room for may wait for pages (see `_try_wait_for_pages`)
+        rather than tear down another started request.
 
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
@@ -3501,7 +3542,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req, requests_list, req_it, req_it_end, evicted, inflight_request_ids
                 )
 
-        if not success and self._lost_kv_error is None:
+        waiting = (
+            not success
+            and self._lost_kv_error is None
+            and generation_scheduled
+            and self.enable_recompute_pause
+            and self._try_wait_for_pages(req)
+        )
+        if not success and self._lost_kv_error is None and not waiting:
             req_it_end, success = self._try_recompute_pause_for_gen(
                 req,
                 requests_list,
@@ -3530,7 +3578,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             # The request still sits out this step, so clear its stale batch
             # index.
             logger.debug(
-                f"[V2Scheduler] Helix request {req.py_request_id} found no pages or victim; waiting"
+                f"[V2Scheduler] Helix request {req.py_request_id} has no free pages; "
+                "sitting out this step"
             )
             self._clear_request_runtime_state(req)
         elif self.kv_cache_manager.is_request_active(
@@ -3568,10 +3617,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             return False
 
         draft_manager = self._joint_draft_manager
-        if draft_manager is None:
-            if self._admit_unpaired_draft(req):
-                return True
-        elif draft_manager.try_allocate_generation(req):
+        success = (
+            self._admit_unpaired_draft(req)
+            if draft_manager is None
+            else draft_manager.try_allocate_generation(req)
+        )
+        if success:
+            if self._recompute_pause_waiter_id is not None:
+                self._reset_recompute_pause_wait(req)
             return True
 
         self._short_manager = self.draft_kv_cache_manager
@@ -4144,6 +4197,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         victim, so one drains at a time and the next pass finds those pages
         instead of a second request having given up its cache for nothing.
         """
+        self._reset_recompute_pause_wait(req)
         if not self.kv_cache_manager.preempt_request(req):
             logger.debug(
                 f"[V2Scheduler] Preemption of request {req.py_request_id} "
@@ -4198,6 +4252,54 @@ class KVCacheV2Scheduler(RequestScheduler):
                 break  # no victim brings its pages back
 
         return req_it_end, False
+
+    def _reset_recompute_pause_wait(self, req: LlmRequest) -> None:
+        if req.py_request_id == self._recompute_pause_waiter_id:
+            self._recompute_pause_waiter_id = None
+            self._recompute_pause_wait_iters = 0
+            self._recompute_pause_last_qualifying_iter = None
+
+    def _try_wait_for_pages(self, req: LlmRequest) -> bool:
+        """Count one more iteration of *req* waiting for pages, if its wait is not over.
+
+        Called when suspension cannot make room for generation request *req*
+        while another generation request is scheduled ahead of it in the pass.
+        Scheduled requests release pages as they finish, so *req* waits rather
+        than tearing down a victim, which would cost the victim a re-prefill.
+        The bound counts consecutive passes as the first blocked generation
+        request; another waiter or a nonqualifying pass restarts the count.
+        The unset bound uses the failing pool's current lower-tier availability
+        and attention-DP policy. Once the count reaches the bound (never for a
+        negative bound), *req* tears down a victim as with nothing else scheduled.
+
+        Returns True if *req* waits in this iteration.
+        """
+        waited = (
+            self._recompute_pause_wait_iters
+            if req.py_request_id == self._recompute_pause_waiter_id
+            and self._recompute_pause_last_qualifying_iter
+            in (self._sched_iter - 1, self._sched_iter)
+            else 0
+        )
+        self._recompute_pause_last_qualifying_iter = self._sched_iter
+        bound = self._recompute_pause_max_wait_iters
+        if bound is None:
+            bound = (
+                -1
+                if self._short_manager.has_cache_tier_below_gpu
+                and not self.kv_cache_manager.mapping.enable_attention_dp
+                else 0
+            )
+        if bound >= 0 and waited >= bound:
+            return False
+        self._recompute_pause_waiter_id = req.py_request_id
+        self._recompute_pause_wait_iters = waited + 1
+        logger.debug(
+            f"[V2Scheduler] Request {req.py_request_id} waits for pages "
+            f"({waited + 1}/{bound if bound >= 0 else 'unbounded'}) "
+            "instead of recompute-pausing a started request"
+        )
+        return True
 
     def _try_recompute_pause_for_gen(
         self,
