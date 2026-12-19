@@ -6034,6 +6034,9 @@ class PyExecutor:
                 if self._is_kv_manager_v2:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                     self._pause_recompute_paused_requests(scheduled_batch)
+                else:
+                    self._terminate_requests(scheduled_batch.paused_requests)
+                    self._pause_requests(scheduled_batch.paused_requests)
 
                 # For requests that are fitting disagg gen init, also prepare resources for KV cache manager
                 self.disagg.receive_gen_init(fitting_disagg_gen_init_requests)
