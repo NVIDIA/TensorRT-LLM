@@ -423,13 +423,14 @@ class WhisperLogMelFrontend(nn.Module):
             window=self._window,
             return_complex=True,
         )
-        magnitudes = stft[..., :-1].abs() ** 2
+        magnitudes = stft[..., :-1].abs().square_()
+        del stft
         mel_spec = self._mel_filters.T @ magnitudes
-        log_spec = torch.clamp(mel_spec, min=1e-10).log10_()
+        log_spec = mel_spec.clamp_min_(1e-10).log10_()
         # Per-sample dynamic-range floor (batched samples must not share a max).
-        max_val = log_spec.max(dim=2, keepdim=True)[0].max(dim=1, keepdim=True)[0]
+        max_val = log_spec.amax(dim=(1, 2), keepdim=True)
         log_spec = torch.maximum(log_spec, max_val - 8.0)
-        return (log_spec + 4.0) / 4.0
+        return log_spec.add_(4.0).div_(4.0)
 
 
 @nccl_window_tensor_scoped_module
