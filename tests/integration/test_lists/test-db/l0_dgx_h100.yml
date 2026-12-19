@@ -192,6 +192,7 @@ l0_dgx_h100:
       orchestrator: ray
   tests:
     - unittest/_torch/ray_orchestrator/multi_gpu -m "gpu2"
+    - unittest/_torch/visual_gen/multi_gpu/test_gemm_allreduce_torchdist.py -m "gpu2"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_inflight_weight_update.py
     - unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py
     - unittest/llmapi/test_llm_multi_gpu_pytorch.py -m "gpu2"
@@ -216,6 +217,7 @@ l0_dgx_h100:
       orchestrator: ray
   tests:
     - unittest/_torch/ray_orchestrator/multi_gpu -m "gpu4"
+    - unittest/_torch/visual_gen/multi_gpu/test_gemm_allreduce_torchdist.py -m "gpu4"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_multi_instance.py
     - unittest/llmapi/test_async_llm.py -m "gpu4"
 
@@ -234,6 +236,8 @@ l0_dgx_h100:
       auto_trigger: others
       orchestrator: mpi
   tests:
+  # MTP prompt_embeds at TP 2; post_merge, so the pre-merge -m "gpu2" entry leaves it out.
+  - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_tp2
   - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[no_reuse]
   # ------------- MoE: test_multi_gpu_eplb ---------------
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb

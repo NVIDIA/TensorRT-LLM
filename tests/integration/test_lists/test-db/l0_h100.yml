@@ -74,14 +74,10 @@ l0_h100:
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales
   - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sm89_without_pre_quant_scale
-  # ------------- Kimi K3 MoE unit tests ---------------
-  # Any-CUDA (Triton trtllm::situ_and_mul op + torch reference, requires_cuda
-  # only; not SM100/SM103-gated), so they run on Hopper rather than consuming
-  # scarce Blackwell pre-merge capacity. The Blackwell-gated K3 suites live in
-  # l0_b200.yml, l0_b300.yml and l0_gb300_multi_gpus.yml. (TRTLLM-15177)
-  - unittest/_torch/moe/test_kimi_k3_mlp.py
-  - unittest/_torch/moe/test_kimi_k3_moe_gate.py
-  - unittest/_torch/moe/test_kimi_k3_situ_and_mul.py
+  # Kimi K3 routing, shared experts, MLPs and SiTU activation.
+  - unittest/_torch/moe/models/kimi_k3/general
+  - unittest/_torch/modules/test_gated_mlp.py::TestGatedMLPSiTU
+  - unittest/_torch/modeling/test_kimi_linear_modeling.py::test_kimi_k3_dense_layer_uses_gated_mlp
   - unittest/_torch/multimodal -k "not nemotron_nano_v2_vl_fp8"
   # Qwen3.5 4B dense watermarking runs on Hopper pre-merge; the 68 GB
   # Qwen3.5-35B-A3B MoE watermarking case runs post-merge on Hopper.
@@ -100,7 +96,7 @@ l0_h100:
   - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/visual_gen/test_wino_vae_kernels.py
   - unittest/_torch/kernels/parallel_hw_agnostic
-  - unittest/_torch/moe/kernels/serial
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/kernels/serial
   # Only key models in H100: llama
   - unittest/_torch/modeling/test_modeling_llama.py

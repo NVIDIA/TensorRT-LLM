@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
@@ -90,6 +91,7 @@ def request_batch_key(req: DiffusionRequest) -> str | None:
         or req.prepared_inputs
         or req.ref_handles
         or req.batch_info is not None
+        or req._batching_finalized
     ):
         return None
     try:
@@ -103,6 +105,23 @@ def request_batch_key(req: DiffusionRequest) -> str | None:
         )
     except (TypeError, ValueError):
         return None
+
+
+def _merge_requests(requests: list[DiffusionRequest]) -> DiffusionRequest:
+    if len(requests) == 1:
+        return requests[0]
+    first = requests[0]
+    return replace(
+        first,
+        prompt=[prompt for req in requests for prompt in req.prompt],
+        params=first.params.model_copy(deep=True),
+        prepared_inputs={},
+        batch_info=BatchInfo(
+            request_ids=tuple(req.request_id for req in requests),
+            sample_counts=tuple(request_sample_count(req) for req in requests),
+            seeds=tuple(req.params.seed for req in requests),
+        ),
+    )
 
 
 class DynamicBatchScheduler:
@@ -174,19 +193,90 @@ class DynamicBatchScheduler:
             requests.append(candidate)
             samples += candidate_samples
 
-        if len(requests) == 1:
-            return first
-        return replace(
-            first,
-            prompt=[prompt for req in requests for prompt in req.prompt],
-            params=first.params.model_copy(deep=True),
-            prepared_inputs={},
-            batch_info=BatchInfo(
-                request_ids=tuple(req.request_id for req in requests),
-                sample_counts=tuple(request_sample_count(req) for req in requests),
-                seeds=tuple(req.params.seed for req in requests),
-            ),
-        )
+        return _merge_requests(requests)
+
+
+class NonBlockingBatchCollector:
+    """Form a worker batch without delaying the coordinator's response loop."""
+
+    def __init__(
+        self,
+        max_batch_size: int,
+        max_queue_delay_ms: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_batch_size = max_batch_size
+        self.max_queue_delay = max_queue_delay_ms / 1000
+        self._clock = clock
+        self._pending: tuple[DiffusionRequest | None, float] | None = None
+        self._requests: list[DiffusionRequest] = []
+        self._key: str | None = None
+        self._samples = 0
+        self._deadline = 0.0
+
+    @property
+    def queued_request_count(self) -> int:
+        """Original requests held outside the coordinator queue."""
+        pending = self._pending
+        return len(self._requests) + int(pending is not None and pending[0] is not None)
+
+    def try_next_request(
+        self, receive_nowait: Callable[[], DiffusionRequest | None]
+    ) -> tuple[bool, DiffusionRequest | None]:
+        """Return ``(ready, request)``; a ready ``None`` is the shutdown sentinel."""
+        if not self._requests:
+            try:
+                if self._pending is not None:
+                    first, received_at = self._pending
+                    self._pending = None
+                else:
+                    first = receive_nowait()
+                    received_at = self._clock()
+            except queue.Empty:
+                return False, None
+            if first is None:
+                return True, None
+            key = request_batch_key(first)
+            if key is None or self.max_batch_size == 1:
+                return True, replace(first, _batching_finalized=True)
+            self._requests = [first]
+            self._key = key
+            self._samples = request_sample_count(first)
+            self._deadline = received_at + self.max_queue_delay
+
+        while self._samples < self.max_batch_size:
+            try:
+                candidate = receive_nowait()
+            except queue.Empty:
+                if self._clock() < self._deadline:
+                    return False, None
+                break
+            candidate_at = self._clock()
+            if candidate is None:
+                self._pending = (None, candidate_at)
+                break
+            if request_batch_key(candidate) != self._key:
+                self._pending = (candidate, candidate_at)
+                break
+            candidate_samples = request_sample_count(candidate)
+            if self._samples + candidate_samples > self.max_batch_size:
+                self._pending = (candidate, candidate_at)
+                break
+            self._requests.append(candidate)
+            self._samples += candidate_samples
+
+        requests, self._requests = self._requests, []
+        self._key = None
+        return True, replace(_merge_requests(requests), _batching_finalized=True)
+
+    def drain_unsent(self) -> list[DiffusionRequest]:
+        """Release requests retained outside the coordinator queue on failure."""
+        requests, self._requests = self._requests, []
+        if self._pending is not None and self._pending[0] is not None:
+            requests.append(self._pending[0])
+        self._pending = None
+        return requests
 
 
 def randn_tensor_for_batch(
