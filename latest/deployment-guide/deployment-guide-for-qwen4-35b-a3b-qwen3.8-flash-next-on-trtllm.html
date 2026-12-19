@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware &#8212; TensorRT LLM</title>
+    <title>Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware &#8212; TensorRT LLM</title>
   
   
   
@@ -58,11 +58,11 @@
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm';</script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -695,7 +696,7 @@
     
     <li class="breadcrumb-item"><a href="index.html" class="nav-link">Model Recipes</a></li>
     
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</span></li>
   </ul>
 </nav>
 </div>
@@ -712,13 +713,13 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-qwen3-8-flash-next-on-tensorrt-llm-blackwell-hardware">
-<span id="deployment-guide-for-qwen38-flash-next-on-tensorrt-llm---blackwell-hardware"></span><h1>Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware<a class="headerlink" href="#deployment-guide-for-qwen3-8-flash-next-on-tensorrt-llm-blackwell-hardware" title="Link to this heading">#</a></h1>
+  <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-qwen4-35b-a3b-and-qwen3-8-flash-next-on-tensorrt-llm-blackwell-hopper-hardware">
+<h1>Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware<a class="headerlink" href="#deployment-guide-for-qwen4-35b-a3b-and-qwen3-8-flash-next-on-tensorrt-llm-blackwell-hopper-hardware" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
-<p>This guide describes how to serve Qwen3.8-Flash-Next with the TensorRT LLM PyTorch backend. It covers the BF16, block-scaled FP8, and NVFP4 checkpoints, aggregated and disaggregated serving, MTP speculative decoding, and image-language input.</p>
-<p>The Hugging Face checkpoint is a composite vision-language model registered as <code class="docutils literal notranslate"><span class="pre">Qwen4ExpForConditionalGeneration</span></code>. Language-only serving flattens it to the <code class="docutils literal notranslate"><span class="pre">qwen4_exp_text</span></code> decoder, which TensorRT LLM registers as <code class="docutils literal notranslate"><span class="pre">Qwen4ExpForCausalLM</span></code>. The same decoder serves both modes; the vision tower is loaded only when the server accepts image input.</p>
-<p>The decoder is a hybrid model rather than a plain MoE transformer. It interleaves Gated DeltaNet (GDN) linear-attention layers with QSA sparse full-attention layers, routes tokens through 512 experts with top-10 routing plus a shared expert, mixes several residual streams with Hyper-Connections, and adds a PLE n-gram side path. One recurrent MTP module ships with the checkpoint.</p>
+<p>This guide describes how to serve Qwen4-35B-A3B and Qwen3.8-Flash-Next with the TensorRT LLM PyTorch backend. It covers the BF16, block-scaled FP8, and NVFP4 checkpoints, aggregated and disaggregated serving, MTP speculative decoding, and image- and video-language input.</p>
+<p>The Hugging Face checkpoints are composite vision-language models mapped to <code class="docutils literal notranslate"><span class="pre">Qwen4ExpForConditionalGeneration</span></code> (<code class="docutils literal notranslate"><span class="pre">Qwen4MoeForConditionalGeneration</span></code> with <code class="docutils literal notranslate"><span class="pre">model_type:</span> <span class="pre">qwen4_moe</span></code> for Qwen4-35B-A3B; <code class="docutils literal notranslate"><span class="pre">model_type:</span> <span class="pre">qwen4_exp</span></code> for Qwen3.8-Flash-Next). Language-only serving flattens them to the text decoder, which TensorRT LLM registers as <code class="docutils literal notranslate"><span class="pre">Qwen4ExpForCausalLM</span></code>. The same decoder serves both modes; the vision tower is loaded unless <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> is set.</p>
+<p>The decoder is a hybrid model rather than a plain MoE transformer. It interleaves Gated DeltaNet (GDN) linear-attention layers with QSA sparse full-attention layers, routes tokens through routed experts (256 experts with top-8 routing on Qwen4-35B-A3B; 512 experts with top-10 routing on Qwen3.8-Flash-Next) plus a shared expert, mixes several residual streams with Hyper-Connections, and adds a PLE n-gram side path. One recurrent MTP module ships with the checkpoint.</p>
 </section>
 <section id="support-status">
 <h2>Support Status<a class="headerlink" href="#support-status" title="Link to this heading">#</a></h2>
@@ -731,13 +732,13 @@
 </thead>
 <tbody>
 <tr class="row-even"><td><p>Aggregated and disaggregated serving</p></td>
-<td><p>Supported</p></td>
+<td><p>Supported (text-only for disaggregated)</p></td>
 </tr>
 <tr class="row-odd"><td><p>MTP speculative decoding with draft length 3</p></td>
 <td><p>Supported</p></td>
 </tr>
-<tr class="row-even"><td><p>Image-language input</p></td>
-<td><p>Supported</p></td>
+<tr class="row-even"><td><p>Image- and video-language input</p></td>
+<td><p>Supported (aggregated; precomputed embeddings require <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">off</span></code> on <code class="docutils literal notranslate"><span class="pre">sm_103</span></code>)</p></td>
 </tr>
 <tr class="row-odd"><td><p>Tensor, expert, and attention data parallelism (TP, EP, ADP)</p></td>
 <td><p>Supported</p></td>
@@ -745,7 +746,7 @@
 <tr class="row-even"><td><p>Chunked prefill</p></td>
 <td><p>Supported</p></td>
 </tr>
-<tr class="row-odd"><td><p>FP8 KV cache</p></td>
+<tr class="row-odd"><td><p>FP8 and NVFP4 KV cache</p></td>
 <td><p>Supported</p></td>
 </tr>
 <tr class="row-even"><td><p>Prefix caching (block reuse)</p></td>
@@ -763,7 +764,7 @@
 <section id="prerequisites">
 <h2>Prerequisites<a class="headerlink" href="#prerequisites" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>GPU: NVIDIA Blackwell architecture. The BF16 checkpoint also runs on Hopper.</p></li>
+<li><p>GPU: NVIDIA Hopper or Blackwell architecture (see <a class="reference internal" href="#gpu-requirements">GPU Requirements</a>)</p></li>
 <li><p>OS: Linux</p></li>
 <li><p>Drivers: CUDA Driver 575 or later</p></li>
 <li><p>Docker with NVIDIA Container Toolkit installed</p></li>
@@ -773,6 +774,8 @@
 <section id="models">
 <h2>Models<a class="headerlink" href="#models" title="Link to this heading">#</a></h2>
 <ul class="simple">
+<li><p><a class="reference external" href="https://huggingface.co/Qwen/Qwen4-35B-A3B">Qwen/Qwen4-35B-A3B</a> (base, BF16)</p></li>
+<li><p><a class="reference external" href="https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8">Qwen/Qwen4-35B-A3B-FP8</a> (block-scaled FP8 routed experts)</p></li>
 <li><p><a class="reference external" href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next">Qwen/Qwen3.8-Flash-Next</a> (base, BF16)</p></li>
 <li><p><a class="reference external" href="https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8">Qwen/Qwen3.8-Flash-Next-FP8</a> (block-scaled FP8 routed experts)</p></li>
 <li><p><a class="reference external" href="https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4">nvidia/Qwen3.8-Flash-Next-NVFP4</a> (mixed-precision NVFP4)</p></li>
@@ -782,7 +785,7 @@
 </section>
 <section id="gpu-requirements">
 <h2>GPU Requirements<a class="headerlink" href="#gpu-requirements" title="Link to this heading">#</a></h2>
-<p>The following table lists the minimum resources for each checkpoint. All three configurations enable PLE host offload, which is what makes the host-memory floor part of the requirement.</p>
+<p>The following table lists the minimum resources for each checkpoint. These minimums assume the PLE n-gram table stays in host memory (always on host for the Qwen4-35B-A3B <code class="docutils literal notranslate"><span class="pre">sm_103</span></code> ModelCore, or via <code class="docutils literal notranslate"><span class="pre">TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1</span></code> on the built-in model). Configurations that also add a host KV cache tier require additional host memory.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Checkpoint</p></th>
@@ -793,19 +796,31 @@
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>BF16</p></td>
+<tr class="row-even"><td><p>Qwen4-35B-A3B BF16</p></td>
+<td><p>Hopper or Blackwell</p></td>
+<td class="text-right"><p>1</p></td>
+<td class="text-right"><p>96 GB</p></td>
+<td class="text-right"><p>64 GiB</p></td>
+</tr>
+<tr class="row-odd"><td><p>Qwen4-35B-A3B Block-FP8</p></td>
+<td><p>Hopper or Blackwell</p></td>
+<td class="text-right"><p>1</p></td>
+<td class="text-right"><p>80 GB</p></td>
+<td class="text-right"><p>64 GiB</p></td>
+</tr>
+<tr class="row-even"><td><p>Qwen3.8-Flash-Next BF16</p></td>
 <td><p>Hopper or Blackwell</p></td>
 <td class="text-right"><p>2</p></td>
 <td class="text-right"><p>142 GB</p></td>
 <td class="text-right"><p>128 GiB</p></td>
 </tr>
-<tr class="row-odd"><td><p>Block-FP8</p></td>
+<tr class="row-odd"><td><p>Qwen3.8-Flash-Next Block-FP8</p></td>
 <td><p>Blackwell</p></td>
 <td class="text-right"><p>1</p></td>
 <td class="text-right"><p>145 GB</p></td>
 <td class="text-right"><p>96 GiB</p></td>
 </tr>
-<tr class="row-even"><td><p>NVFP4</p></td>
+<tr class="row-even"><td><p>Qwen3.8-Flash-Next NVFP4</p></td>
 <td><p>Blackwell</p></td>
 <td class="text-right"><p>1</p></td>
 <td class="text-right"><p>100 GB</p></td>
@@ -826,7 +841,7 @@
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612190008<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -841,11 +856,13 @@ nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008<span class="w"> </s
 </section>
 <section id="ple-table-host-offload">
 <h3>PLE Table Host Offload<a class="headerlink" href="#ple-table-host-offload" title="Link to this heading">#</a></h3>
-<p>The PLE n-gram table is a large weight that is read once per token. Offloading it to pinned host memory frees device memory for the KV cache at the cost of host memory and a host-to-device read. Enable it in the environment of every worker before starting the server:</p>
+<p>The PLE n-gram table is a large weight read once per token. Keeping it in pinned host memory frees GPU memory for the KV cache at the cost of host memory and a host-to-device read.</p>
+<p>Under <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">auto</span></code>, routing builds the Qwen4-35B-A3B ModelCore on <code class="docutils literal notranslate"><span class="pre">sm_103</span></code> when it admits the deployment. The ModelCore always keeps the PLE table in pinned host memory, ignores <code class="docutils literal notranslate"><span class="pre">TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD</span></code>, and logs <code class="docutils literal notranslate"><span class="pre">ple</span> <span class="pre">n-gram</span> <span class="pre">table:</span> <span class="pre">...</span></code> at startup. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_MODELING_V2_PLE_HOST_TABLE</span></code> to choose one copy per <code class="docutils literal notranslate"><span class="pre">node</span></code> (default, shared among one user’s processes in one network namespace, falling back to <code class="docutils literal notranslate"><span class="pre">server</span></code> or <code class="docutils literal notranslate"><span class="pre">rank</span></code> with a warning), per <code class="docutils literal notranslate"><span class="pre">server</span></code>, or per <code class="docutils literal notranslate"><span class="pre">rank</span></code>.</p>
+<p>On the built-in model (for example Qwen3.8-Flash-Next, RTX PRO 6000, or <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">off</span></code>), enable host offload in the environment of every worker before starting the server (or via <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code> as in <a class="reference download internal" download="" href="../_downloads/8b0d64ec08982dca581520e6c4864984/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-bf16-rtx-pro-6000.yaml</span></code></span></a>):</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD</span><span class="o">=</span><span class="m">1</span>
 </pre></div>
 </div>
-<p>This is an environment-only option; there is no YAML field for it. It moves the table only. The per-request PLE short-convolution state and n-gram context stay in the cache manager on the device, and remain part of every disaggregated handoff.</p>
+<p>In both implementations, offloading moves the n-gram table only. The per-request PLE short-convolution state and n-gram context stay in the cache manager on the device and remain part of every disaggregated handoff.</p>
 </section>
 <section id="recommended-performance-settings">
 <h3>Recommended Performance Settings<a class="headerlink" href="#recommended-performance-settings" title="Link to this heading">#</a></h3>
@@ -862,23 +879,41 @@ nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008<span class="w"> </s
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>Aggregated serving</p></td>
+<tr class="row-even"><td><p>Qwen4-35B-A3B BF16 on GB300 (general)</p></td>
+<td><p><a class="reference download internal" download="" href="../_downloads/cfa2ceea27c0e83138330c874d5aef27/qwen4-35b-a3b-bf16.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-bf16.yaml</span></code></span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Qwen4-35B-A3B FP8 on GB300 (general)</p></td>
+<td><p><a class="reference download internal" download="" href="../_downloads/22d7a4e889a0da9294d4b9776483f53e/qwen4-35b-a3b-fp8.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-fp8.yaml</span></code></span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Qwen4-35B-A3B FP8 on GB300 (TP4 low latency)</p></td>
+<td><p><a class="reference download internal" download="" href="../_downloads/0c31edad793ea94c4137ec0afc38e361/qwen4-35b-a3b-fp8-tp4-low-latency.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-fp8-tp4-low-latency.yaml</span></code></span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Qwen4-35B-A3B FP8 on GB300 (high throughput, NVFP4 KV)</p></td>
+<td><p><a class="reference download internal" download="" href="../_downloads/ef9990be5cb5b786741744d1c3b950ab/qwen4-35b-a3b-fp8-high-throughput.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-fp8-high-throughput.yaml</span></code></span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Qwen4-35B-A3B BF16 on RTX PRO 6000</p></td>
+<td><p><a class="reference download internal" download="" href="../_downloads/8b0d64ec08982dca581520e6c4864984/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-bf16-rtx-pro-6000.yaml</span></code></span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Qwen4-35B-A3B FP8 on RTX PRO 6000</p></td>
+<td><p><a class="reference download internal" download="" href="../_downloads/ee6d67b8f96e93b568623aedae226410/qwen4-35b-a3b-fp8-rtx-pro-6000.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-fp8-rtx-pro-6000.yaml</span></code></span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Qwen3.8-Flash-Next aggregated serving</p></td>
 <td><p><a class="reference download internal" download="" href="../_downloads/9d46e6d71d60d66a0484c287f86047cb/qwen3.8-flash-next.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next.yaml</span></code></span></a></p></td>
 </tr>
-<tr class="row-odd"><td><p>Disaggregated context worker</p></td>
+<tr class="row-odd"><td><p>Qwen3.8-Flash-Next disaggregated context worker</p></td>
 <td><p><a class="reference download internal" download="" href="../_downloads/f2405b9ab5046484b5e15fa9fdb33988/qwen3.8-flash-next-disagg-ctx.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next-disagg-ctx.yaml</span></code></span></a></p></td>
 </tr>
-<tr class="row-even"><td><p>Disaggregated generation worker</p></td>
+<tr class="row-even"><td><p>Qwen3.8-Flash-Next disaggregated generation worker</p></td>
 <td><p><a class="reference download internal" download="" href="../_downloads/f9a3df3a02999fd6c7fcc274e0e0e19b/qwen3.8-flash-next-disagg-gen.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next-disagg-gen.yaml</span></code></span></a></p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">Qwen4ExpForCausalLM</span></code> already selects QSA sparse attention and KV cache manager V2, and already disables block reuse, so these files set only what differs from those defaults. They target the block-FP8 and NVFP4 checkpoints on one GPU; size <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, and <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> for your workload before treating them as a performance baseline.</p>
-<p>To adapt them:</p>
+<p><code class="docutils literal notranslate"><span class="pre">Qwen4ExpForCausalLM</span></code> already selects QSA sparse attention and KV cache manager V2, and already disables block reuse, so these files set only what differs from those defaults. Size <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, and <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> for your workload before treating them as a performance baseline.</p>
+<p>To adapt the <code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next*.yaml</span></code> files (which target block-FP8 and NVFP4 on one GPU):</p>
 <ul class="simple">
-<li><p><strong>BF16</strong>: set <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size:</span> <span class="pre">2</span></code> and <code class="docutils literal notranslate"><span class="pre">moe_config.backend:</span> <span class="pre">CUTLASS</span></code>.</p></li>
-<li><p><strong>Four GPUs</strong>: set <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size:</span> <span class="pre">4</span></code> and <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">4</span></code>, and leave <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code> at <code class="docutils literal notranslate"><span class="pre">1</span></code> so each expert keeps its complete intermediate dimension. Add <code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">true</span></code> with <code class="docutils literal notranslate"><span class="pre">enable_lm_head_tp_in_adp:</span> <span class="pre">true</span></code> for the throughput-oriented layout.</p></li>
+<li><p><strong>Qwen3.8-Flash-Next BF16</strong>: set <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size:</span> <span class="pre">2</span></code> and <code class="docutils literal notranslate"><span class="pre">moe_config.backend:</span> <span class="pre">CUTLASS</span></code>. (For Qwen4-35B-A3B BF16 on one B300/GB300 GPU, use <code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-bf16.yaml</span></code> directly; setting <code class="docutils literal notranslate"><span class="pre">moe_config.backend:</span> <span class="pre">CUTLASS</span></code> or <code class="docutils literal notranslate"><span class="pre">DEEPGEMM</span></code> on Qwen4-35B-A3B falls back to the built-in model.)</p></li>
+<li><p><strong>Four GPUs</strong>: set <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size:</span> <span class="pre">4</span></code> and <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">4</span></code>, and leave <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code> at <code class="docutils literal notranslate"><span class="pre">1</span></code> so each expert keeps its complete intermediate dimension. Add <code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">true</span></code> with <code class="docutils literal notranslate"><span class="pre">enable_lm_head_tp_in_adp:</span> <span class="pre">true</span></code> for the throughput-oriented layout (note: <code class="docutils literal notranslate"><span class="pre">enable_lm_head_tp_in_adp</span></code> falls back to the built-in model on Qwen4-35B-A3B).</p></li>
 <li><p><strong>No speculative decoding</strong>: remove the <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> block.</p></li>
 </ul>
 <section id="non-greedy-mtp">
@@ -911,17 +946,17 @@ nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008<span class="w"> </s
 <h3>Launch the TensorRT LLM Server<a class="headerlink" href="#launch-the-tensorrt-llm-server" title="Link to this heading">#</a></h3>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span>&lt;model_path_or_hf_id&gt;<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--reasoning_parser<span class="w"> </span>qwen3_5<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--tool_parser<span class="w"> </span>qwen3<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--reasoning_parser<span class="w"> </span>auto<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--tool_parser<span class="w"> </span>auto<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--config<span class="w"> </span><span class="si">${</span><span class="nv">EXTRA_LLM_API_FILE</span><span class="si">}</span>
 </pre></div>
 </div>
-<p>The chat template pre-injects a <code class="docutils literal notranslate"><span class="pre">&lt;think&gt;</span></code> block, so reasoning starts at the beginning of the response and the <code class="docutils literal notranslate"><span class="pre">qwen3_5</span></code> reasoning parser applies. This architecture is not in the parser auto-detection table, so pass both parsers explicitly. Thinking is controlled per request through <code class="docutils literal notranslate"><span class="pre">chat_template_kwargs</span></code>, for example <code class="docutils literal notranslate"><span class="pre">{&quot;chat_template_kwargs&quot;:</span> <span class="pre">{&quot;enable_thinking&quot;:</span> <span class="pre">false}}</span></code> to answer directly, or <code class="docutils literal notranslate"><span class="pre">{&quot;chat_template_kwargs&quot;:</span> <span class="pre">{&quot;enable_thinking&quot;:</span> <span class="pre">true,</span> <span class="pre">&quot;reasoning_effort&quot;:</span> <span class="pre">&quot;xhigh&quot;}}</span></code> for a longer trace.</p>
+<p>The chat template pre-injects a <code class="docutils literal notranslate"><span class="pre">&lt;think&gt;</span></code> block, so reasoning starts at the beginning of the response. When <code class="docutils literal notranslate"><span class="pre">&lt;model_path_or_hf_id&gt;</span></code> is a local checkpoint directory, <code class="docutils literal notranslate"><span class="pre">auto</span></code> selects <code class="docutils literal notranslate"><span class="pre">qwen4</span></code> / <code class="docutils literal notranslate"><span class="pre">qwen4</span></code> for Qwen4-35B-A3B and <code class="docutils literal notranslate"><span class="pre">qwen3_5</span></code> / <code class="docutils literal notranslate"><span class="pre">qwen3_coder</span></code> for Qwen3.8-Flash-Next from <code class="docutils literal notranslate"><span class="pre">config.json</span></code>; when serving by Hugging Face Hub ID, pass those parser names explicitly. Thinking is controlled per request through <code class="docutils literal notranslate"><span class="pre">chat_template_kwargs</span></code>, for example <code class="docutils literal notranslate"><span class="pre">{&quot;chat_template_kwargs&quot;:</span> <span class="pre">{&quot;enable_thinking&quot;:</span> <span class="pre">false}}</span></code> to answer directly, or <code class="docutils literal notranslate"><span class="pre">{&quot;chat_template_kwargs&quot;:</span> <span class="pre">{&quot;enable_thinking&quot;:</span> <span class="pre">true,</span> <span class="pre">&quot;reasoning_effort&quot;:</span> <span class="pre">&quot;xhigh&quot;}}</span></code> for a longer trace.</p>
 </section>
 <section id="disaggregated-serving">
 <h3>Disaggregated Serving<a class="headerlink" href="#disaggregated-serving" title="Link to this heading">#</a></h3>
-<p>Disaggregated serving separates prefill (context) and decode (generation) onto different workers. For this model the transferred request state is larger than an attention KV cache: it also carries the QSA index state, the GDN recurrent state, and the PLE n-gram context and short-convolution state. Only the Python NIXL transceiver can move that state, and this model does not declare a preferred runtime, so both workers must set <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.transceiver_runtime</span></code> to <code class="docutils literal notranslate"><span class="pre">PYTHON</span></code> explicitly. Leaving it at its <code class="docutils literal notranslate"><span class="pre">auto</span></code> default selects the C++ transceiver, and KV cache manager V2 then rejects the configuration rather than serving wrong results.</p>
-<p>Use <a class="reference download internal" download="" href="../_downloads/f2405b9ab5046484b5e15fa9fdb33988/qwen3.8-flash-next-disagg-ctx.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next-disagg-ctx.yaml</span></code></span></a> and <a class="reference download internal" download="" href="../_downloads/f9a3df3a02999fd6c7fcc274e0e0e19b/qwen3.8-flash-next-disagg-gen.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next-disagg-gen.yaml</span></code></span></a> for the two workers. Both must load the same checkpoint revision, use the same parallel layout, and use the same PLE host-offload setting. Add <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> to the generation worker only. For long generations, raise <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.kv_transfer_timeout_ms</span></code> above the expected request duration.</p>
+<p>Disaggregated serving separates prefill (context) and decode (generation) onto different workers (text requests only; image and video requests require aggregated serving). For this model the transferred request state is larger than an attention KV cache: it also carries the QSA index state, the GDN recurrent state, and the PLE n-gram context and short-convolution state. Only the Python NIXL transceiver can move that state, and this model does not declare a preferred runtime, so both workers must set <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.transceiver_runtime</span></code> to <code class="docutils literal notranslate"><span class="pre">PYTHON</span></code> explicitly. Leaving it at its <code class="docutils literal notranslate"><span class="pre">auto</span></code> default selects the C++ transceiver, and KV cache manager V2 then rejects the configuration rather than serving wrong results.</p>
+<p>Use <a class="reference download internal" download="" href="../_downloads/f2405b9ab5046484b5e15fa9fdb33988/qwen3.8-flash-next-disagg-ctx.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next-disagg-ctx.yaml</span></code></span></a> and <a class="reference download internal" download="" href="../_downloads/f9a3df3a02999fd6c7fcc274e0e0e19b/qwen3.8-flash-next-disagg-gen.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">qwen3.8-flash-next-disagg-gen.yaml</span></code></span></a> for the two workers (for Qwen4-35B-A3B, pass <code class="docutils literal notranslate"><span class="pre">--set</span> <span class="pre">moe_config.backend=AUTO</span></code> on both workers). Both must load the same checkpoint revision and use the same parallel layout. Add <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> to the generation worker only. For long generations, raise <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.kv_transfer_timeout_ms</span></code> above the expected request duration.</p>
 <p>The orchestrator is launched with a disaggregated config that lists the worker URLs:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">hostname</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">localhost</span>
 <span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8000</span>
@@ -947,54 +982,55 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
 </section>
 <section id="image-language-serving">
 <h3>Image-Language Serving<a class="headerlink" href="#image-language-serving" title="Link to this heading">#</a></h3>
-<p>The same configurations serve image input; the vision tower is loaded unless <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> is set. For image workloads, size the encoder separately from the decoder:</p>
+<p>The same configurations serve image input; the vision tower is loaded unless <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> is set. On the built-in model (and Qwen3.8-Flash-Next), size the encoder separately from the decoder:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">encoder_max_batch_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8</span>
 <span class="nt">encoder_max_num_tokens</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">65536</span>
 </pre></div>
 </div>
-<p>Image input is supported in aggregated serving with a local encoder. A separate encoder-to-prefill handoff is not part of this guide.</p>
+<p>For Qwen4-35B-A3B on <code class="docutils literal notranslate"><span class="pre">sm_103</span></code>, the default ModelCore runs the vision tower inline during prefill, does not read <code class="docutils literal notranslate"><span class="pre">encoder_max_batch_size</span></code> or <code class="docutils literal notranslate"><span class="pre">encoder_max_num_tokens</span></code>, does not maintain a cross-request encoder cache, and rejects precomputed image/video embeddings. Set <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">off</span></code> to use the built-in path instead; setting <code class="docutils literal notranslate"><span class="pre">multimodal_config.encoder_cuda_graph</span></code>, <code class="docutils literal notranslate"><span class="pre">multimodal_config.encoder_side_stream_max_ahead</span></code>, or <code class="docutils literal notranslate"><span class="pre">multimodal_config.encoder_scheduling_policy:</span> <span class="pre">EAGER</span></code> selects the built-in model under <code class="docutils literal notranslate"><span class="pre">auto</span></code> (and fails at routing under <code class="docutils literal notranslate"><span class="pre">require</span></code>).</p>
+<p>Image and video input is supported in aggregated serving with a local encoder. Disaggregated serving is text-only.</p>
 </section>
 <section id="key-configuration-options">
 <h3>Key Configuration Options<a class="headerlink" href="#key-configuration-options" title="Link to this heading">#</a></h3>
 <p>These options control TensorRT LLM behavior and are set in the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> with the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument.</p>
 <section id="tensor-parallel-size">
-<span id="tensor_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h4>
 <p>Sets the tensor-parallel size for attention, GDN, and PLE layers. This should typically match the number of GPUs used by one model instance.</p>
 </section>
 <section id="moe-tensor-parallel-size">
-<span id="moe_tensor_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code><a class="headerlink" href="#moe-tensor-parallel-size" title="Link to this heading">#</a></h4>
-<p>Sets the tensor-parallel size for routed experts, independently of <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>. Keep it at <code class="docutils literal notranslate"><span class="pre">1</span></code> and use expert parallelism instead: the routed-expert intermediate dimension is five 128-element blocks, so a pure MoE tensor-parallel split of 2 or 4 would cut FP8 scale blocks.</p>
+<h4><code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code><a class="headerlink" href="#moe-tensor-parallel-size" title="Link to this heading">#</a></h4>
+<p>Sets the tensor-parallel size for routed experts, independently of <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>. On Qwen3.8-Flash-Next, keep it at <code class="docutils literal notranslate"><span class="pre">1</span></code> and use expert parallelism instead: the routed-expert intermediate dimension is five 128-element blocks, so a pure MoE tensor-parallel split of 2 or 4 would cut FP8 scale blocks. Qwen4-35B-A3B (intermediate size 512, four 128-element blocks) also supports <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size:</span> <span class="pre">2</span></code> or <code class="docutils literal notranslate"><span class="pre">4</span></code> on GB300, as in <code class="docutils literal notranslate"><span class="pre">qwen4-35b-a3b-fp8-tp4-low-latency.yaml</span></code>.</p>
 </section>
 <section id="moe-expert-parallel-size">
-<span id="moe_expert_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h4>
 <p>Sets the expert-parallel size for MoE layers. Use it together with <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size:</span> <span class="pre">1</span></code> for multi-GPU deployments.</p>
 </section>
 <section id="enable-attention-dp">
-<span id="enable_attention_dp"></span><h4><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#enable-attention-dp" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#enable-attention-dp" title="Link to this heading">#</a></h4>
 <p>Runs attention and linear-attention layers data-parallel while the MoE layers stay expert-parallel. This is the throughput-oriented layout. Pair it with <code class="docutils literal notranslate"><span class="pre">enable_lm_head_tp_in_adp:</span> <span class="pre">true</span></code> to keep the LM head tensor-parallel.</p>
 </section>
 <section id="kv-cache-config-free-gpu-memory-fraction">
-<span id="kv_cache_configfree_gpu_memory_fraction"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code><a class="headerlink" href="#kv-cache-config-free-gpu-memory-fraction" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code><a class="headerlink" href="#kv-cache-config-free-gpu-memory-fraction" title="Link to this heading">#</a></h4>
 <p>Fraction of free GPU memory reserved for the KV cache and recurrent state after the model is loaded. Reduce it if initialization reports an out-of-memory error.</p>
 </section>
 <section id="kv-cache-config-mamba-ssm-cache-dtype">
-<span id="kv_cache_configmamba_ssm_cache_dtype"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_cache_dtype</span></code><a class="headerlink" href="#kv-cache-config-mamba-ssm-cache-dtype" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_cache_dtype</span></code><a class="headerlink" href="#kv-cache-config-mamba-ssm-cache-dtype" title="Link to this heading">#</a></h4>
 <p>Selects the GDN recurrent-state dtype independently of the attention KV-cache dtype. Supported values are <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">float16</span></code>, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, and <code class="docutils literal notranslate"><span class="pre">float32</span></code>.</p>
 </section>
 <section id="kv-cache-config-mamba-state-config-periodic-snapshot-interval">
-<span id="kv_cache_configmamba_state_configperiodic_snapshot_interval"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_state_config.periodic_snapshot_interval</span></code><a class="headerlink" href="#kv-cache-config-mamba-state-config-periodic-snapshot-interval" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_state_config.periodic_snapshot_interval</span></code><a class="headerlink" href="#kv-cache-config-mamba-state-config-periodic-snapshot-interval" title="Link to this heading">#</a></h4>
 <p>Number of tokens between recurrent-state snapshots in the prefix cache. Snapshots at a fixed interval suit a workload whose shared prefixes vary in length; see <a class="reference internal" href="#prefix-caching">Prefix caching</a>.</p>
 </section>
 <section id="kv-cache-config-mamba-state-config-additional-snapshot-offsets-from-start-from-end">
-<span id="kv_cache_configmamba_state_configadditional_snapshot_offsets_from_start-_from_end"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_state_config.additional_snapshot_offsets_from_start</span></code>, <code class="docutils literal notranslate"><span class="pre">..._from_end</span></code><a class="headerlink" href="#kv-cache-config-mamba-state-config-additional-snapshot-offsets-from-start-from-end" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_state_config.additional_snapshot_offsets_from_start</span></code>, <code class="docutils literal notranslate"><span class="pre">..._from_end</span></code><a class="headerlink" href="#kv-cache-config-mamba-state-config-additional-snapshot-offsets-from-start-from-end" title="Link to this heading">#</a></h4>
 <p>Snapshot the recurrent state at fixed token offsets measured from the start or the end of each prompt, instead of, or in addition to, a periodic interval. An offset of <code class="docutils literal notranslate"><span class="pre">0</span></code> from the end selects the prompt end, which suits multi-turn workloads that reuse a whole previous turn. Offsets that fall outside a prompt are ignored.</p>
 </section>
 <section id="max-batch-size-max-num-tokens-max-seq-len">
-<span id="max_batch_size-max_num_tokens-max_seq_len"></span><h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-batch-size-max-num-tokens-max-seq-len" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-batch-size-max-num-tokens-max-seq-len" title="Link to this heading">#</a></h4>
 <p>Set the maximum number of requests per scheduled batch, the maximum total tokens per scheduled batch, and the maximum length of a single request including generated tokens.</p>
 </section>
 <section id="cuda-graph-config">
-<span id="cuda_graph_config"></span><h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
 <p>Controls CUDA graph capture and padding. The model defaults to eager execution, so set this explicitly:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">enable_padding</span></code>: Pads input batches to a captured CUDA graph batch size.</p></li>
@@ -1002,29 +1038,29 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
 </ul>
 </section>
 <section id="moe-config">
-<span id="moe_config"></span><h4><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h4>
 <p>Controls MoE execution:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">backend</span></code>: Selects the MoE backend. Use <code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code> for BF16 and <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> for the FP8 and NVFP4 checkpoints; <code class="docutils literal notranslate"><span class="pre">DEEPGEMM</span></code> is an alternative for block-scaled FP8 on SM100 or later.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">backend</span></code>: Selects the MoE backend. On the built-in model, use <code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code> for BF16 and <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> for FP8 and NVFP4 (<code class="docutils literal notranslate"><span class="pre">DEEPGEMM</span></code> is an alternative for block-scaled FP8 on SM100+). The Qwen4-35B-A3B <code class="docutils literal notranslate"><span class="pre">sm_103</span></code> ModelCore accepts <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> or <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>; other values fall back to the built-in model.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>: Limits the tokens processed by one fused MoE invocation before chunking.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">disable_finalize_fusion</span></code>: Uses the separate deterministic finalization path on the CUTLASS BF16 backend. The fused path is numerically valid but not bitwise reproducible, so set this only when exact run-to-run replay is required.</p></li>
 </ul>
 </section>
 <section id="speculative-config">
-<span id="speculative_config"></span><h4><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code><a class="headerlink" href="#speculative-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code><a class="headerlink" href="#speculative-config" title="Link to this heading">#</a></h4>
 <p>Configures MTP speculative decoding:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">decoding_type</span></code>: Set to <code class="docutils literal notranslate"><span class="pre">MTP</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code>: Draft length; the checkpoint’s recurrent MTP module supports up to <code class="docutils literal notranslate"><span class="pre">3</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code>: Draft length; typically <code class="docutils literal notranslate"><span class="pre">3</span></code> (the Qwen4-35B-A3B <code class="docutils literal notranslate"><span class="pre">sm_103</span></code> ModelCore supports <code class="docutils literal notranslate"><span class="pre">1</span></code> to <code class="docutils literal notranslate"><span class="pre">7</span></code>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">use_rejection_sampling</span></code> and <code class="docutils literal notranslate"><span class="pre">advanced_sampling_mode</span></code>: See <a class="reference internal" href="#non-greedy-mtp">Non-greedy MTP</a>.</p></li>
 </ul>
 </section>
 <section id="cache-transceiver-config">
-<span id="cache_transceiver_config"></span><h4><code class="docutils literal notranslate"><span class="pre">cache_transceiver_config</span></code><a class="headerlink" href="#cache-transceiver-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">cache_transceiver_config</span></code><a class="headerlink" href="#cache-transceiver-config" title="Link to this heading">#</a></h4>
 <p>Configures the disaggregated state transfer. This model requires <code class="docutils literal notranslate"><span class="pre">backend:</span> <span class="pre">NIXL</span></code> with <code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON</span></code>; see <a class="reference internal" href="#disaggregated-serving">Disaggregated Serving</a>.</p>
 </section>
 <section id="trust-remote-code">
-<span id="trust_remote_code"></span><h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
 <p>Allows Hugging Face to load custom model and tokenizer code from the model repository. Enable it only for trusted model sources.</p>
 <p>See the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> API reference</a> for the complete configuration schema, <a class="reference internal" href="../features/kvcache.html"><span class="std std-doc">KV cache documentation</span></a> for hybrid-state cache settings, and <a class="reference internal" href="../features/speculative-decoding.html"><span class="std std-doc">speculative decoding documentation</span></a> for MTP details.</p>
 </section>
@@ -1094,17 +1130,27 @@ trtllm-eval<span class="w"> </span>--model<span class="w"> </span>&lt;model_path
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>BF16</p></td>
+<tr class="row-even"><td><p>Qwen4-35B-A3B BF16 with MTP3</p></td>
+<td class="text-right"><p>95.45</p></td>
+<td class="text-right"><p>—</p></td>
+<td class="text-right"><p>59.00</p></td>
+</tr>
+<tr class="row-odd"><td><p>Qwen4-35B-A3B Block-FP8 with MTP3</p></td>
+<td class="text-right"><p>95.00</p></td>
+<td class="text-right"><p>—</p></td>
+<td class="text-right"><p>60.44</p></td>
+</tr>
+<tr class="row-even"><td><p>Qwen3.8-Flash-Next BF16</p></td>
 <td class="text-right"><p>95.72</p></td>
 <td class="text-right"><p>87.82</p></td>
 <td class="text-right"><p>—</p></td>
 </tr>
-<tr class="row-odd"><td><p>Block-FP8 with MTP3</p></td>
+<tr class="row-odd"><td><p>Qwen3.8-Flash-Next Block-FP8 with MTP3</p></td>
 <td class="text-right"><p>95.11</p></td>
 <td class="text-right"><p>87.91</p></td>
 <td class="text-right"><p>—</p></td>
 </tr>
-<tr class="row-even"><td><p>NVFP4 with MTP3</p></td>
+<tr class="row-even"><td><p>Qwen3.8-Flash-Next NVFP4 with MTP3</p></td>
 <td class="text-right"><p>95.57</p></td>
 <td class="text-right"><p>87.57</p></td>
 <td class="text-right"><p>59.22</p></td>
@@ -1112,7 +1158,7 @@ trtllm-eval<span class="w"> </span>--model<span class="w"> </span>&lt;model_path
 </tbody>
 </table>
 </div>
-<p>The GSM8K and MMLU runs use the chat template with <code class="docutils literal notranslate"><span class="pre">enable_thinking</span></code> on and off respectively; see <code class="docutils literal notranslate"><span class="pre">TestQwen3_8_Flash_Next</span></code> in <code class="docutils literal notranslate"><span class="pre">tests/integration/defs/accuracy/test_llm_api_pytorch.py</span></code> for the exact evaluator settings. Small differences of roughly half a point are expected across checkpoint and dependency revisions.</p>
+<p>The GSM8K and MMLU runs use the chat template with <code class="docutils literal notranslate"><span class="pre">enable_thinking</span></code> on and off respectively; see <code class="docutils literal notranslate"><span class="pre">TestQwen4_35B_A3B</span></code> and <code class="docutils literal notranslate"><span class="pre">TestQwen3_8_Flash_Next</span></code> in <code class="docutils literal notranslate"><span class="pre">tests/integration/defs/accuracy/test_llm_api_pytorch.py</span></code> for the exact evaluator settings. Small differences of roughly half a point are expected across checkpoint and dependency revisions.</p>
 </section>
 <section id="benchmarking-performance">
 <h2>Benchmarking Performance<a class="headerlink" href="#benchmarking-performance" title="Link to this heading">#</a></h2>
@@ -1166,12 +1212,12 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <section id="troubleshooting-tips">
 <h2>Troubleshooting Tips<a class="headerlink" href="#troubleshooting-tips" title="Link to this heading">#</a></h2>
 <ul class="simple">
-<li><p>If you encounter CUDA out-of-memory errors, try reducing <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, or <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>. If the error occurs during CUDA graph capture, also reduce <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.max_batch_size</span></code>. Enabling <code class="docutils literal notranslate"><span class="pre">TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1</span></code> frees additional device memory at the cost of host memory.</p></li>
+<li><p>If you encounter CUDA out-of-memory errors, try reducing <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, or <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>. If the error occurs during CUDA graph capture, also reduce <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.max_batch_size</span></code>. On the built-in model, enabling <code class="docutils literal notranslate"><span class="pre">TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1</span></code> frees additional device memory at the cost of host memory (the Qwen4-35B-A3B <code class="docutils literal notranslate"><span class="pre">sm_103</span></code> ModelCore already keeps the PLE table in host memory).</p></li>
 <li><p>If weight loading fails on the FP8 or NVFP4 checkpoint after a multi-GPU change, check that <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code> is <code class="docutils literal notranslate"><span class="pre">1</span></code>. A pure MoE tensor-parallel split of 2 or 4 cuts the routed experts’ quantization blocks.</p></li>
 <li><p>If block reuse appears to have no effect, check the effective LLM arguments for <code class="docutils literal notranslate"><span class="pre">enable_block_reuse</span></code>. The runtime turns it off when <code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_state_config</span></code> configures no snapshot placement, because the recurrent state cannot be restored from attention blocks alone.</p></li>
 <li><p>If a disaggregated worker fails to start with a KV cache manager V2 error, check that both workers set <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.backend:</span> <span class="pre">NIXL</span></code> and <code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON</span></code>.</p></li>
 <li><p>If MTP output is empty or incorrect, confirm that the checkpoint contains its MTP weights and that <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> is configured identically on every rank.</p></li>
-<li><p>If reasoning content is not separated from the answer, confirm that the server was started with <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">qwen3_5</span></code>; this architecture is not auto-detected.</p></li>
+<li><p>If reasoning content is not separated from the answer, confirm that the server was started with <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">auto</span></code> for a local checkpoint directory, or <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">qwen4</span></code> (for Qwen4-35B-A3B) / <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">qwen3_5</span></code> (for Qwen3.8-Flash-Next) when serving by Hub ID.</p></li>
 <li><p>If the container fails to start, verify that the NVIDIA Container Toolkit is properly installed.</p></li>
 <li><p>For connection issues, make sure the server port (<code class="docutils literal notranslate"><span class="pre">8000</span></code> in this guide) is not being used by another application.</p></li>
 </ul>
@@ -1362,9 +1408,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

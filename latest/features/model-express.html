@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -828,7 +829,7 @@ profiles:</p>
 <td><p>Complete model</p></td>
 <td><p>1</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1</span></code></p></td>
-<td><p>Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model</p></td>
+<td><p>Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1, 2 or 4, MoE TP=1, 2 or 4 and MoE EP=1, 2 or 4 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">GlmMoeDsaForCausalLM</span></code></p></td>
@@ -935,15 +936,19 @@ backend and partition pins: every decoder layer holds a replicated router,
 CUTLASS routed experts, a fused shared expert, and a replicated shared-expert
 gate. Qwen3.5-35B-A3B is the qualified canary; Qwen3.6-35B-A3B declares the same
 identity and layout. FP8 and GPTQ variants fall back. Qwen3.5-122B-A10B shares
-the identity and the per-layer tensor layout, so it qualifies wherever TP=2 holds
-its roughly 234 GiB of BF16 weights, which takes GPUs with more than about 120 GiB
-of memory each, such as B200 or B300; the Qwen3.5-35B-A3B rows exercise that
-layout and no row loads the 122B. Qwen3.5-397B-A17B shares the identity too,
-but its BF16 weights need TP greater than 2 on every current GPU, and a
-deployment at TP greater than 2 falls back at the TP constraint. The text-only
+the identity and the per-layer tensor layout. It qualifies wherever TP=2 or TP=4
+holds its roughly 234 GiB of BF16 weights. At TP=2 that takes GPUs with more
+than about 120 GiB of memory each, such as B200 or B300. At TP=4 it takes about
+59 GiB per GPU, which H200 holds. Qwen3.5-397B-A17B shares the identity too. At
+TP=4 its roughly 807 GB of BF16 weights take about 188 GiB per GPU. It qualifies
+on GPUs with more memory than that, such as B300 or GB300. The Qwen3.5-35B-A3B
+rows exercise the TP=2 and TP=4 layouts, and no row loads the 122B or the 397B.
+A deployment at TP greater than 4 falls back at the TP constraint. The text-only
 <code class="docutils literal notranslate"><span class="pre">Qwen3_5MoeForCausalLM</span></code> root is a different identity and falls back. The profile
 pins the CUTLASS MoE backend, which <code class="docutils literal notranslate"><span class="pre">moe_config.backend:</span> <span class="pre">AUTO</span></code> selects for BF16
-weights, and admits MoE TP=2 and MoE EP=2 at TP=2 like the Qwen3 MoE profile.
+weights. At TP=2 it admits MoE TP=2 or MoE EP=2, like the Qwen3 MoE profile. At
+TP=4 it admits MoE TP=4 (the default), MoE TP=2 x MoE EP=2
+(<code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">2</span></code>), or MoE EP=4 (<code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size:</span> <span class="pre">4</span></code>).
 Qwen3.5-35B-A3B holds about 66 GiB of BF16 weights after loading, so a TP=1
 donor or receiver needs an 80 GB GPU. The stacked expert tensors of the checkpoint are
 unfused into the CUTLASS layout while loading; the receiver never loads, and the
@@ -1055,7 +1060,8 @@ formats other than SM90 FP8 block scales on Qwen3 and GLM-5, a quantized KV
 cache, alternate attention backends, YaRN or LongRoPE scaling, tied embeddings,
 TP greater than 2, PP greater than 1, CP greater than 1, LoRA, sparse attention
 other than the GLM-5 DSA layout, attention DP, multi-node transfer, and
-speculative decoding require separate qualification rows. The Qwen3 FP8
+speculative decoding require separate qualification rows. The Qwen3.5 MoE
+vision-language root also qualifies TP=4. The Qwen3 FP8
 block-scale and GLM-5 profiles are pinned to SM90 because their realized weight
 and scale layouts differ on other GPU architectures. Each profile also pins its
 qualified RoPE realization: Llama, Qwen2, Mistral, Phi3, DeepSeek-V3, and GLM-5
@@ -1225,11 +1231,14 @@ the default <code class="docutils literal notranslate"><span class="pre">Qwen3/Q
 <code class="docutils literal notranslate"><span class="pre">deepseek-v3-bf16-tp2-ep2</span></code> (MoE EP=2), with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_DEEPSEEK_V3_MODEL</span></code>
 overriding the default <code class="docutils literal notranslate"><span class="pre">DeepSeek-V3-Lite/bf16</span></code> checkpoint. The TP=1 row needs a
 GPU with at least 80 GB of memory, as the Qwen3 MoE TP=1 row does. The Qwen3.5
-MoE rows use <code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp1</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp2</span></code> (MoE TP=2), and
-<code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp2-ep2</span></code> (MoE EP=2), with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_QWEN3_5_MOE_MODEL</span></code>
-overriding the default <code class="docutils literal notranslate"><span class="pre">Qwen3.5-35B-A3B</span></code> checkpoint; they probe with images, and
-their TP=1 row holds about 66 GiB of weights after loading (about 71 GiB at the
-memory-profiling peak), so it also needs an 80 GB GPU. The GLM-5 rows use
+MoE rows are <code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp1</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp2</span></code> (MoE TP=2),
+<code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp2-ep2</span></code> (MoE EP=2), <code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp4</span></code> (MoE TP=4),
+<code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp4-ep2</span></code> (MoE TP=2 x MoE EP=2), and <code class="docutils literal notranslate"><span class="pre">qwen3_5-moe-bf16-tp4-ep4</span></code>
+(MoE EP=4). <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_QWEN3_5_MOE_MODEL</span></code> overrides their default
+<code class="docutils literal notranslate"><span class="pre">Qwen3.5-35B-A3B</span></code> checkpoint. They probe with images. Their TP=1 row holds about
+66 GiB of weights after loading and about 71 GiB at the memory-profiling peak.
+Thus it also needs an 80 GB GPU. The model has two KV heads, fewer than the four
+ranks of TP=4, so in the TP=4 rows two ranks hold each KV head. The GLM-5 rows use
 <code class="docutils literal notranslate"><span class="pre">glm5-fp8-block-tp1</span></code>, <code class="docutils literal notranslate"><span class="pre">glm5-fp8-block-tp2</span></code> (MoE TP=2), and
 <code class="docutils literal notranslate"><span class="pre">glm5-fp8-block-tp2-ep2</span></code> (MoE EP=2), with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_GLM5_MODEL</span></code> overriding the
 default <code class="docutils literal notranslate"><span class="pre">GLM-5-FP8</span></code> checkpoint. Every role of these rows loads only the first
@@ -1255,8 +1264,8 @@ donor-readiness wait; increase it for slow model storage or startup. The tied
 Qwen3 profile rows <code class="docutils literal notranslate"><span class="pre">qwen3-tied-bf16-tp1</span></code> / <code class="docutils literal notranslate"><span class="pre">qwen3-tied-bf16-tp2</span></code> load the tied
 Qwen3-4B checkpoint, with an optional model path override in
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_QWEN3_TIED_MODEL</span></code>.</p>
-<p>The H100 stages run isolated Redis and ModelExpress 0.5.1 servers as pod
-sidecars; the Blackwell stage runs them as Slurm job steps (below). Coverage is
+<p>The H100 and H200 stages run isolated Redis and ModelExpress 0.5.1 servers as
+pod sidecars; the Blackwell stage runs them as Slurm job steps (below). Coverage is
 tiered so that pull requests pay for one lightweight end-to-end canary while
 every qualified family still runs on each main commit:</p>
 <div class="pst-scrollable-table-container"><table class="table">
@@ -1279,7 +1288,11 @@ every qualified family still runs on each main commit:</p>
 <td><p>On demand only</p></td>
 <td><p>Every TP=2 row</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">DGX_H200-8_GPUs-PyTorch-ModelExpress-OnDemand-1</span></code></p></td>
+<td><p>On demand only</p></td>
+<td><p>Every TP=4 row</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1</span></code></p></td>
 <td><p>On demand only</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">llama-bf16-tp1</span></code> and <code class="docutils literal notranslate"><span class="pre">qwen3-bf16-tp1</span></code> on Blackwell</p></td>
 </tr>
@@ -1300,6 +1313,11 @@ multi-GPU runs:</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/bot run --stage-list "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1"
 </pre></div>
 </div>
+<p>A TP=4 row needs eight GPUs, a TP=4 donor and a TP=4 receiver, so the TP=4
+rows run in their own on-demand stage on 8xH200:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>/bot run --stage-list "DGX_H200-8_GPUs-PyTorch-ModelExpress-OnDemand-1"
+</pre></div>
+</div>
 <p>The Blackwell stage runs under Slurm, where there are no Kubernetes sidecars:
 the job starts Redis and the ModelExpress server as extra steps from the same
 images, on ports chosen per job (see
@@ -1310,10 +1328,10 @@ images, on ports chosen per job (see
 </div>
 <p>All stages set <code class="docutils literal notranslate"><span class="pre">TRTLLM_MX_E2E_REQUIRED=1</span></code>, so missing service, model,
 client, or NIXL prerequisites fail instead of skipping. Do not grow pre-merge
-coverage with each new family: its TP=1 row belongs in the <code class="docutils literal notranslate"><span class="pre">post_merge</span></code> block of
-<code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/test-db/l0_model_express.yml</span></code> and its TP=2 row
-in the on-demand stage, while the pre-merge block keeps a single
-representative row.</p>
+coverage with each new family. Put its TP=1 row in the <code class="docutils literal notranslate"><span class="pre">post_merge</span></code> block of
+<code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/test-db/l0_model_express.yml</span></code>. Put its TP=2 rows
+in the four-GPU on-demand stage. Put any TP=4 rows in the eight-GPU on-demand
+stage. Keep a single representative row in the pre-merge block.</p>
 </section>
 <section id="accuracy-canaries-post-merge">
 <h3>Accuracy Canaries (Post-Merge)<a class="headerlink" href="#accuracy-canaries-post-merge" title="Link to this heading">#</a></h3>
@@ -1398,6 +1416,13 @@ alias relationship, one-shot transform result, or receiver-side
 <code class="docutils literal notranslate"><span class="pre">setup_aliases()</span></code>/<code class="docutils literal notranslate"><span class="pre">cache_derived_state()</span></code> interpretation. Keep the existing ID
 for implementation-only changes that preserve all of those observable
 semantics.</p>
+<p>Admitting a new partition, such as a new TP size, keeps the ID when no
+partition that the profile already admits changes its layout. Builds that
+predate the change do not admit the new partition, so they never publish or
+receive it. <code class="docutils literal notranslate"><span class="pre">SourceIdentity</span></code> records the parallel sizes, the rank indices, and
+the shape and dtype of each local tensor. Thus, except under the <code class="docutils literal notranslate"><span class="pre">ENFORCE</span></code>
+identity policy, a receiver does not take weights from a donor of another
+partition. Describe the layout of the new partition at the definition of the ID.</p>
 <p>When adding an ABI ID:</p>
 <ol class="arabic simple">
 <li><p>Give the qualified profile the new ID and propagate it through
@@ -1724,9 +1749,9 @@ is already registered.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

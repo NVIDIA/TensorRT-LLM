@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +81,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -417,7 +417,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -607,6 +607,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -942,7 +943,7 @@
 <section id="deepseek-sparse-attention-dsa">
 <h3>DeepSeek Sparse Attention (DSA)<a class="headerlink" href="#deepseek-sparse-attention-dsa" title="Link to this heading">#</a></h3>
 <section id="id1">
-<span id="introduction-1"></span><h4>Introduction<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
+<h4>Introduction<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
 <p>DeepSeek Sparse Attention (DSA) is a model-native sparse attention mechanism introduced with <a class="reference external" href="https://api-docs.deepseek.com/news/news251201">DeepSeek V3.2</a>. Unlike RocketKV, which is a training-free technique applicable to standard attention architectures, DSA is an architectural modification that uses a learned indexer for fine-grained token-level sparse MLA computation.</p>
 <div align="center">
 <figure>
@@ -958,7 +959,7 @@
 </ol>
 </section>
 <section id="id2">
-<span id="how-it-works-in-tensorrt-llm-1"></span><h4>How It Works in TensorRT LLM<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
+<h4>How It Works in TensorRT LLM<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
 <p>DSA integrates into TensorRT LLM through the same <code class="docutils literal notranslate"><span class="pre">sparse_attn_predict</span></code> interface used by RocketKV, validating the framework’s generality beyond the use case it was originally designed for. The key differences are that DSA’s prediction module is a <strong>neural network</strong> (the indexer) rather than a heuristic scoring function, and it produces <strong>token-level</strong> indices rather than page-level ones.</p>
 <p>The indexer consists of two low-rank linear projections (for Q and K), a LayerNorm, RoPE, and a weight projection layer. Given query token <span class="math notranslate nohighlight">\(c_t^Q\)</span> and hidden state <span class="math notranslate nohighlight">\(h_t\)</span>, it computes index scores via an MQA-style dot product:</p>
 <div class="math notranslate nohighlight">
@@ -988,7 +989,7 @@
 <h2>Evaluation<a class="headerlink" href="#evaluation" title="Link to this heading">#</a></h2>
 <p>This section consolidates accuracy and performance results for the sparse attention algorithms supported in TensorRT LLM.</p>
 <section id="id3">
-<span id="rocketkv-1"></span><h3>RocketKV<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
+<h3>RocketKV<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
 <p>Unless otherwise specified, the experiments below use the following default settings: <code class="docutils literal notranslate"><span class="pre">budget=2048</span></code>, <code class="docutils literal notranslate"><span class="pre">window_size=32</span></code>, <code class="docutils literal notranslate"><span class="pre">kt_page_size=4</span></code>, <code class="docutils literal notranslate"><span class="pre">kt_cache_dtype=fp8</span></code>, and <code class="docutils literal notranslate"><span class="pre">topk=64</span></code>.</p>
 <section id="accuracy">
 <h4>Accuracy<a class="headerlink" href="#accuracy" title="Link to this heading">#</a></h4>
@@ -1089,11 +1090,11 @@
 </section>
 </section>
 <section id="id4">
-<span id="deepseek-sparse-attention-dsa-1"></span><h3>DeepSeek Sparse Attention (DSA)<a class="headerlink" href="#id4" title="Link to this heading">#</a></h3>
+<h3>DeepSeek Sparse Attention (DSA)<a class="headerlink" href="#id4" title="Link to this heading">#</a></h3>
 <p>For comprehensive DSA evaluation results—including kernel optimizations, precision strategies, and benchmarks with MTP, disaggregated serving, and Wide-EP—please refer to the dedicated blog post: <a class="reference internal" href="blog15_Optimizing_DeepSeek_V32_on_NVIDIA_Blackwell_GPUs.html"><span class="std std-doc">Optimizing DeepSeek-V3.2 on NVIDIA Blackwell GPUs</span></a>.</p>
 </section>
 <section id="id5">
-<span id="skip-softmax-attention-blasst-1"></span><h3>Skip Softmax Attention (BLASST)<a class="headerlink" href="#id5" title="Link to this heading">#</a></h3>
+<h3>Skip Softmax Attention (BLASST)<a class="headerlink" href="#id5" title="Link to this heading">#</a></h3>
 <p>For Skip Softmax Attention accuracy evaluation and performance benchmarks, please refer to: <a class="reference internal" href="blog16_Accelerating_Long_Context_Inference_with_Skip_Softmax_Attention.html"><span class="std std-doc">Accelerating Long-Context Inference with Skip Softmax Attention</span></a>.</p>
 </section>
 </section>
@@ -1300,9 +1301,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

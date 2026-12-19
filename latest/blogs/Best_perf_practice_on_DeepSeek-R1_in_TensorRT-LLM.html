@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -775,7 +776,7 @@
 <h2>Prerequisites: Install TensorRT LLM and download models<a class="headerlink" href="#prerequisites-install-tensorrt-llm-and-download-models" title="Link to this heading">#</a></h2>
 <p>This section can be skipped if you already have TensorRT LLM installed and have already downloaded the DeepSeek R1 model checkpoint.</p>
 <section id="download-tensorrt-llm">
-<span id="1-download-tensorrt-llm"></span><h3>1. Download TensorRT LLM<a class="headerlink" href="#download-tensorrt-llm" title="Link to this heading">#</a></h3>
+<h3>1. Download TensorRT LLM<a class="headerlink" href="#download-tensorrt-llm" title="Link to this heading">#</a></h3>
 <p><strong>You can also find more comprehensive instructions to install TensorRT LLM in this <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/installation/build-from-source-linux.html">TensorRT LLM installation guide</a>, refer to that guide for common issues if you encounter any here.</strong></p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Prerequisites</span>
 apt-get<span class="w"> </span>update<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>apt-get<span class="w"> </span>-y<span class="w"> </span>install<span class="w"> </span>git<span class="w"> </span>git-lfs
@@ -795,7 +796,7 @@ git<span class="w"> </span>lfs<span class="w"> </span>pull
 <p><strong>Note</strong>: Replace <code class="docutils literal notranslate"><span class="pre">&lt;*_PATH&gt;</span></code> to your actual path.</p>
 </section>
 <section id="download-the-deepseek-r1-models">
-<span id="2-download-the-deepseek-r1-models"></span><h3>2. Download the DeepSeek R1 models<a class="headerlink" href="#download-the-deepseek-r1-models" title="Link to this heading">#</a></h3>
+<h3>2. Download the DeepSeek R1 models<a class="headerlink" href="#download-the-deepseek-r1-models" title="Link to this heading">#</a></h3>
 <p>For NVIDIA Blackwell GPUs, it’s recommended to use the <a class="reference external" href="https://huggingface.co/nvidia/DeepSeek-R1-FP4">FP4 quantized version of DeepSeek R1</a> to get the best performance.
 For NVIDIA Hopper GPUs, it’s recommended to use the FP8 version of the DeepSeek R1 model.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Replace with your actual path</span>
@@ -815,7 +816,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/d
 </div>
 </section>
 <section id="build-and-run-tensorrt-llm-container">
-<span id="3-build-and-run-tensorrt-llm-container"></span><h3>3. Build and run TensorRT LLM container<a class="headerlink" href="#build-and-run-tensorrt-llm-container" title="Link to this heading">#</a></h3>
+<h3>3. Build and run TensorRT LLM container<a class="headerlink" href="#build-and-run-tensorrt-llm-container" title="Link to this heading">#</a></h3>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>TensorRT-LLM
 make<span class="w"> </span>-C<span class="w"> </span>docker<span class="w"> </span>run<span class="w"> </span><span class="nv">LOCAL_USER</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="nv">DOCKER_RUN_ARGS</span><span class="o">=</span><span class="s2">"-v </span><span class="nv">$YOUR_MODEL_PATH</span><span class="s2">:</span><span class="nv">$YOUR_MODEL_PATH</span><span class="s2">:ro -v </span><span class="nv">$YOUR_WORK_PATH</span><span class="s2">:</span><span class="nv">$YOUR_WORK_PATH</span><span class="s2">"</span>
 </pre></div>
@@ -823,7 +824,7 @@ make<span class="w"> </span>-C<span class="w"> </span>docker<span class="w"> </s
 <p>Here we set <code class="docutils literal notranslate"><span class="pre">LOCAL_USER=1</span></code> argument to set up the local user instead of root account inside the container, you can remove it if running as root inside container is fine.</p>
 </section>
 <section id="compile-and-install-tensorrt-llm">
-<span id="4-compile-and-install-tensorrt-llm"></span><h3>4. Compile and Install TensorRT LLM<a class="headerlink" href="#compile-and-install-tensorrt-llm" title="Link to this heading">#</a></h3>
+<h3>4. Compile and Install TensorRT LLM<a class="headerlink" href="#compile-and-install-tensorrt-llm" title="Link to this heading">#</a></h3>
 <p>Here we compile the source inside the container:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python3<span class="w"> </span>./scripts/build_wheel.py<span class="w"> </span>--cuda_architectures<span class="w"> </span><span class="s2">"90;100"</span><span class="w"> </span>--clean
 </pre></div>
@@ -837,7 +838,7 @@ make<span class="w"> </span>-C<span class="w"> </span>docker<span class="w"> </s
 </div>
 </section>
 <section id="optional-tune-gpu-clocks">
-<span id="5-optional-tune-gpu-clocks"></span><h3>5. Optional: Tune GPU clocks<a class="headerlink" href="#optional-tune-gpu-clocks" title="Link to this heading">#</a></h3>
+<h3>5. Optional: Tune GPU clocks<a class="headerlink" href="#optional-tune-gpu-clocks" title="Link to this heading">#</a></h3>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">sudo</span> <span class="n">nvidia</span><span class="o">-</span><span class="n">smi</span> <span class="o">-</span><span class="n">pm</span> <span class="mi">0</span><span class="p">;</span> <span class="n">sudo</span> <span class="n">nvidia</span><span class="o">-</span><span class="n">smi</span> <span class="o">-</span><span class="n">pm</span> <span class="mi">1</span><span class="p">;</span> <span class="n">sudo</span> <span class="n">nvidia</span><span class="o">-</span><span class="n">smi</span> <span class="n">boost</span><span class="o">-</span><span class="n">slider</span> <span class="o">--</span><span class="n">vboost</span> <span class="mi">4</span>
 </pre></div>
 </div>
@@ -845,7 +846,7 @@ make<span class="w"> </span>-C<span class="w"> </span>docker<span class="w"> </s
 This is not a required step, it’s provided here to make sure the perf numbers in this doc can be reproduced more closely to our internal run.</p>
 </section>
 <section id="dataset-preparation">
-<span id="6-dataset-preparation"></span><h3>6. Dataset preparation<a class="headerlink" href="#dataset-preparation" title="Link to this heading">#</a></h3>
+<h3>6. Dataset preparation<a class="headerlink" href="#dataset-preparation" title="Link to this heading">#</a></h3>
 <p>The trtllm-bench tool requires a dataset file to read prompts and output sequence length of each prompt. Format details of this dataset file can be seen in <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/performance/perf-benchmarking.html#preparing-a-dataset">preparing a dataset</a>.</p>
 <p>For min-latency benchmarking, <strong>real dataset is required</strong> since the MTP accept rate is affected by the dataset thus affecting the performance. You can use your own dataset following the format described in the link above.</p>
 <p>For the max-throughput benchmarking, synthetic dataset is enough to be representative, since it does not use MTP.
@@ -975,7 +976,7 @@ trtllm-bench<span class="w">  </span>--model<span class="w"> </span>nvidia/DeepS
 <p>The results are reproduced with TensorRT LLM commit b6261862419c33d6ce2313aff1e7116067d6037d.</p>
 <p>!! Note that the exact command to reproduce numbers can change as the API/options are refactored, the option and numbers here is a reference at given exact commit.</p>
 <section id="id1">
-<span id="benchmark-1"></span><h4>Benchmark<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
+<h4>Benchmark<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
 <p>To do the benchmark, run the following command:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># generate synthetic dataset</span>
 trtllm-bench<span class="w"> </span>--model<span class="w"> </span>nvidia/DeepSeek-R1-FP4<span class="w"> </span><span class="se">\</span>
@@ -1135,7 +1136,7 @@ trtllm-bench<span class="w"> </span>-m<span class="w"> </span>deepseek-ai/DeepSe
 </section>
 </section>
 <section id="exploring-more-isl-osl-combinations">
-<span id="exploring-more-islosl-combinations"></span><h2>Exploring more ISL/OSL combinations<a class="headerlink" href="#exploring-more-isl-osl-combinations" title="Link to this heading">#</a></h2>
+<h2>Exploring more ISL/OSL combinations<a class="headerlink" href="#exploring-more-isl-osl-combinations" title="Link to this heading">#</a></h2>
 <p>To benchmark TensorRT LLM on DeepSeek models with more ISL/OSL combinations, you can use the <code class="docutils literal notranslate"><span class="pre">trtllm-bench</span> <span class="pre">prepare-dataset</span></code> subcommand to generate the dataset and use similar commands mentioned in the previous section. TensorRT LLM is working on enhancements that can make the benchmark process smoother.</p>
 <section id="wip-enable-more-features-by-default">
 <h3>WIP: Enable more features by default<a class="headerlink" href="#wip-enable-more-features-by-default" title="Link to this heading">#</a></h3>
@@ -1337,9 +1338,9 @@ trtllm-bench<span class="w"> </span>-m<span class="w"> </span>deepseek-ai/DeepSe
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

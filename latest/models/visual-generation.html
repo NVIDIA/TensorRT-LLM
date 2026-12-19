@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -1059,7 +1060,7 @@ actively evolving and may change in future releases.</p>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
 <td><p>No</p></td>
-<td><p>No</p></td>
+<td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
 <td><p>Yes</p></td>
@@ -1282,6 +1283,52 @@ actively evolving and may change in future releases.</p>
 </div>
 <p>The asynchronous <code class="docutils literal notranslate"><span class="pre">/v1/videos</span></code> job advances through <code class="docutils literal notranslate"><span class="pre">GET</span> <span class="pre">/v1/videos/{id}</span></code>: <code class="docutils literal notranslate"><span class="pre">queued</span></code> → <code class="docutils literal notranslate"><span class="pre">generating</span></code> (model inference) → <code class="docutils literal notranslate"><span class="pre">postprocessing</span></code> (encode the media and/or write the output file) → <code class="docutils literal notranslate"><span class="pre">completed</span></code>. The <code class="docutils literal notranslate"><span class="pre">generating</span></code> → <code class="docutils literal notranslate"><span class="pre">postprocessing</span></code> transition marks the end of inference; the video is downloadable via <code class="docutils literal notranslate"><span class="pre">/content</span></code> once <code class="docutils literal notranslate"><span class="pre">completed</span></code>.</p>
 <p><code class="docutils literal notranslate"><span class="pre">response_format=&quot;path&quot;</span></code> returns the generated file’s server-side path (under <code class="docutils literal notranslate"><span class="pre">TRTLLM_MEDIA_STORAGE_PATH</span></code>) for co-located clients, enabled by default. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1</span></code> to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than <code class="docutils literal notranslate"><span class="pre">0</span></code>, <code class="docutils literal notranslate"><span class="pre">1</span></code> or empty. The former name <code class="docutils literal notranslate"><span class="pre">TRTLLM_DISALLOW_LOCAL_MEDIA_PATH</span></code> is no longer read: a VisualGen server started with it set to a value other than <code class="docutils literal notranslate"><span class="pre">0</span></code> or empty refuses to start and names the new variable. A reference sent with <code class="docutils literal notranslate"><span class="pre">format=&quot;path&quot;</span></code> is the other direction, the server reading a file: it is read only when the server is started with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MEDIA_ALLOWED_INPUT_DIR=&lt;directory&gt;</span></code> and the file is a regular file inside that directory, the same policy <code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code> applies to local media URLs. See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve">serve examples</a> for the full <code class="docutils literal notranslate"><span class="pre">response_format</span></code> reference.</p>
+<p>MP4 output needs an <code class="docutils literal notranslate"><span class="pre">ffmpeg</span></code> with the libx264 encoder on the server’s <code class="docutils literal notranslate"><span class="pre">PATH</span></code>; check that your runtime has one. The server encodes MP4s with the libx264 preset from <code class="docutils literal notranslate"><span class="pre">TRTLLM_VIDEO_ENCODING_X264_PRESET</span></code> (default <code class="docutils literal notranslate"><span class="pre">medium</span></code>) and constant rate factor 23. A video request can set either for its own MP4 with <code class="docutils literal notranslate"><span class="pre">x264_preset</span></code> and <code class="docutils literal notranslate"><span class="pre">x264_crf</span></code> (0 to 51). The server rejects a request that sets them for an output that is not an MP4 with HTTP 400. An AVI that ffmpeg encodes uses the preset from <code class="docutils literal notranslate"><span class="pre">TRTLLM_VIDEO_ENCODING_X264_PRESET</span></code> and CRF 23. Without ffmpeg, the server writes AVI as Motion JPEG. <code class="docutils literal notranslate"><span class="pre">VisualGenOutput.save</span></code> refuses an invalid <code class="docutils literal notranslate"><span class="pre">x264_preset</span></code> or <code class="docutils literal notranslate"><span class="pre">x264_crf</span></code> on a save that encodes a video (MP4 or AVI), and applies valid values only to the MP4 files that it writes. Image and tensor saves ignore them. An invalid <code class="docutils literal notranslate"><span class="pre">TRTLLM_VIDEO_ENCODING_X264_PRESET</span></code> stops <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> before the model loads. Slower presets can increase the encode time. Lower CRF values can increase the file size. On a server that clients can reach directly, limit these fields at your gateway.</p>
+</section>
+<section id="visualgen-work-records">
+<h3>VisualGen work records<a class="headerlink" href="#visualgen-work-records" title="Link to this heading">#</a></h3>
+<p>The server writes each work record at INFO level as a tag followed by a JSON object on one line.
+Each object includes the integer <code class="docutils literal notranslate"><span class="pre">schema_version</span></code>. Version 1 uses the fields below. Readers should ignore additional fields.
+The records omit prompts and model paths.
+The server writes non-finite numbers as the JSON strings <code class="docutils literal notranslate"><span class="pre">&quot;Infinity&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;-Infinity&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">&quot;NaN&quot;</span></code> to distinguish them from <code class="docutils literal notranslate"><span class="pre">null</span></code>.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Tag</p></th>
+<th class="head"><p>When the server writes the record</p></th>
+<th class="head"><p>Fields</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">visual_gen_args</span></code></p></td>
+<td><p>Once at startup, after the server resolves its settings and removes free-form text from the record</p></td>
+<td><p>Every <code class="docutils literal notranslate"><span class="pre">VisualGenArgs</span></code> field except <code class="docutils literal notranslate"><span class="pre">model</span></code>, <code class="docutils literal notranslate"><span class="pre">revision</span></code> and <code class="docutils literal notranslate"><span class="pre">runtime_lora_config</span></code>, plus <code class="docutils literal notranslate"><span class="pre">runtime_lora_enabled</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">visual_gen_engine</span></code></p></td>
+<td><p>On rank 0 when the pipeline is ready</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">pipeline</span></code>, <code class="docutils literal notranslate"><span class="pre">world_size</span></code>, <code class="docutils literal notranslate"><span class="pre">ulysses_size</span></code>, <code class="docutils literal notranslate"><span class="pre">tp_size</span></code>, <code class="docutils literal notranslate"><span class="pre">cfg_size</span></code>, <code class="docutils literal notranslate"><span class="pre">dit_dtypes</span></code>, <code class="docutils literal notranslate"><span class="pre">attention_backend</span></code>, <code class="docutils literal notranslate"><span class="pre">quant_algo</span></code>, <code class="docutils literal notranslate"><span class="pre">quant_algos</span></code>, <code class="docutils literal notranslate"><span class="pre">quant_attention</span></code>, <code class="docutils literal notranslate"><span class="pre">sparse_attention</span></code>, <code class="docutils literal notranslate"><span class="pre">step_cache</span></code>, <code class="docutils literal notranslate"><span class="pre">lora</span></code>, <code class="docutils literal notranslate"><span class="pre">cpu_offload</span></code>, <code class="docutils literal notranslate"><span class="pre">torch_compile</span></code>, <code class="docutils literal notranslate"><span class="pre">cuda_graphs</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">visual_gen_request</span></code></p></td>
+<td><p>After the server submits a <code class="docutils literal notranslate"><span class="pre">/v1/videos</span></code> or <code class="docutils literal notranslate"><span class="pre">/v1/videos/sync</span></code> request to the engine</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">job_id</span></code>, <code class="docutils literal notranslate"><span class="pre">request_id</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">visual_gen_denoise</span></code></p></td>
+<td><p>On rank 0 after a pipeline call, including failures, once per request in the batch. <code class="docutils literal notranslate"><span class="pre">StreamingVisualGen</span></code> requests write none</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">request_id</span></code>, <code class="docutils literal notranslate"><span class="pre">seed</span></code>, <code class="docutils literal notranslate"><span class="pre">width</span></code>, <code class="docutils literal notranslate"><span class="pre">height</span></code>, <code class="docutils literal notranslate"><span class="pre">num_frames</span></code>, <code class="docutils literal notranslate"><span class="pre">fps</span></code>, <code class="docutils literal notranslate"><span class="pre">from_output</span></code>, <code class="docutils literal notranslate"><span class="pre">num_inference_steps</span></code>, <code class="docutils literal notranslate"><span class="pre">completed</span></code>, <code class="docutils literal notranslate"><span class="pre">total</span></code>, <code class="docutils literal notranslate"><span class="pre">loops</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Use <code class="docutils literal notranslate"><span class="pre">request_id</span></code> to match a job to its denoise record. A <code class="docutils literal notranslate"><span class="pre">request_id</span></code> is unique only within one VisualGen engine lifetime, so join records within one server’s log, between two <code class="docutils literal notranslate"><span class="pre">visual_gen_args</span></code> startup records. This example links job <code class="docutils literal notranslate"><span class="pre">video_abc</span></code> to request 7.</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>visual_gen_request: {"job_id": "video_abc", "request_id": 7, "schema_version": 1}
+</pre></div>
+</div>
+<p>The attention fields of <code class="docutils literal notranslate"><span class="pre">visual_gen_engine</span></code> give the pipeline’s attention settings. Some layers, such as cross-attention layers, can run on another backend or without sparse attention.
+When <code class="docutils literal notranslate"><span class="pre">from_output</span></code> is true, the dimensions, frame count and frame rate describe the output.
+If the output carries no frame rate, <code class="docutils literal notranslate"><span class="pre">fps</span></code> is the requested value, which the server also uses to save the video.
+Otherwise, the record uses the request values after the server applies defaults.
+<code class="docutils literal notranslate"><span class="pre">num_inference_steps</span></code> is the requested step count. <code class="docutils literal notranslate"><span class="pre">completed</span></code> and <code class="docutils literal notranslate"><span class="pre">total</span></code> count completed and scheduled steps across all denoise loops.
+<code class="docutils literal notranslate"><span class="pre">total</span></code> is <code class="docutils literal notranslate"><span class="pre">null</span></code> if a loop with an unknown step count stops early.
+If the server cannot write a <code class="docutils literal notranslate"><span class="pre">visual_gen_engine</span></code> or <code class="docutils literal notranslate"><span class="pre">visual_gen_denoise</span></code> record, it logs a warning and continues the load or the request.</p>
 </section>
 <section id="reference-inputs">
 <h3>Reference Inputs<a class="headerlink" href="#reference-inputs" title="Link to this heading">#</a></h3>
@@ -1703,7 +1750,8 @@ transformer and <code class="docutils literal notranslate"><span class="pre">cac
 </tbody>
 </table>
 </div>
-<p>SeaCache is currently available for Cosmos3 base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint’s per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached. The cached steps are logged after each denoising loop.</p>
+<p>For Cosmos3, SeaCache supports base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint’s per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached.</p>
+<p>MiniMax-H3 supports SeaCache for text-to-video with audio on one GPU. It requires resident weights and fixed Linear precision. VC-Attention V grouping (<code class="docutils literal notranslate"><span class="pre">repair_budget:</span> <span class="pre">0</span></code>) is incompatible with caching. Requests with keyframes, references, or sparse attention bypass the cache. The shared defaults can skip too many steps for MiniMax-H3 and affect both video and audio quality. A lower threshold and a limit of one consecutive cached step reduce this risk.</p>
 </section>
 </section>
 <section id="sparse-attention">
@@ -1760,7 +1808,7 @@ peer or the coordinator exits.</p>
 <section id="experimental-features">
 <h2>Experimental Features<a class="headerlink" href="#experimental-features" title="Link to this heading">#</a></h2>
 <section id="sleep-wake-for-visualgen-models-currently-supported-for-minimax-h3">
-<span id="sleepwake-for-visualgen-models-currently-supported-for-minimax-h3"></span><h3>Sleep/Wake for VisualGen Models (currently supported for MiniMax H3)<a class="headerlink" href="#sleep-wake-for-visualgen-models-currently-supported-for-minimax-h3" title="Link to this heading">#</a></h3>
+<h3>Sleep/Wake for VisualGen Models (currently supported for MiniMax H3)<a class="headerlink" href="#sleep-wake-for-visualgen-models-currently-supported-for-minimax-h3" title="Link to this heading">#</a></h3>
 <p>Sleep/wake lets a worker switch between large checkpoints on one GPU without
 keeping every model’s weights on the device or repeatedly loading checkpoints
 from disk. An idle MiniMax-H3 pipeline backs its persistent GPU allocations in
@@ -1791,11 +1839,10 @@ further generation and requires restarting the worker. Callers manage external
 request queues and must not access model tensors directly during transitions.
 Warmup and inference allocations are outside the captured pool; live outputs and
 the CUDA context remain on the GPU, so sleep does not reduce GPU usage to zero.</p>
-<p>Sleep/wake requires <code class="docutils literal notranslate"><span class="pre">world_size=1</span></code>. H3 already rejects CUDA graphs, CPU stage
-offload, and cache acceleration; sleep additionally rejects runtime LoRA because
-that combination has not been validated. Other pipelines retain their ordinary
-loading behavior and reject explicit sleep requests unless they implement the
-internal loading hook and generation coordination.</p>
+<p>Sleep/wake requires <code class="docutils literal notranslate"><span class="pre">world_size=1</span></code>. H3 sleep cannot be combined with CUDA graphs,
+CPU stage offloading, cache acceleration, or runtime LoRA. Other pipelines retain
+their ordinary loading behavior and reject explicit sleep requests unless they
+implement the internal loading hook and generation coordination.</p>
 <p>Validation covers lifecycle and allocator regressions, unchanged default loading
 for tiny Wan/FLUX checkpoints, and checkpoint-backed H3 restoration of video,
 audio, and parameter addresses. Full-model sleep coverage is FP8 text-to-video/audio
@@ -1843,9 +1890,9 @@ unvalidated. The checkpoint-backed regression is
 <td><p><code class="docutils literal notranslate"><span class="pre">visual_gen/pipeline_loader.py</span></code></p></td>
 <td><p>Resolves checkpoint, loads config/weights, creates pipeline</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">TeaCacheAccelerator</span></code> / <code class="docutils literal notranslate"><span class="pre">CacheDiTAccelerator</span></code> / <code class="docutils literal notranslate"><span class="pre">SeaCacheAccelerator</span></code></p></td>
+<tr class="row-odd"><td><p>Step cache controllers and accelerators</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">visual_gen/cache/</span></code></p></td>
-<td><p>Runtime caching backends (TeaCache, Cache-DiT, SeaCache) wrapping the transformer forward or its block stack</p></td>
+<td><p>Runtime caching for TeaCache, Cache-DiT, and SeaCache</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">WeightLoader</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">visual_gen/checkpoints/</span></code></p></td>
@@ -1860,7 +1907,7 @@ unvalidated. The checkpoint-backed regression is
 <h3>Implementing a New Diffusion Model<a class="headerlink" href="#implementing-a-new-diffusion-model" title="Link to this heading">#</a></h3>
 <p>Adding a new model (e.g., a hypothetical “MyDiT”) requires four steps. The framework handles weight loading, parallelism, quantization, and serving automatically once the pipeline is registered.</p>
 <section id="create-the-transformer-module">
-<span id="1-create-the-transformer-module"></span><h4>1. Create the Transformer Module<a class="headerlink" href="#create-the-transformer-module" title="Link to this heading">#</a></h4>
+<h4>1. Create the Transformer Module<a class="headerlink" href="#create-the-transformer-module" title="Link to this heading">#</a></h4>
 <p>Create the DiT backbone in <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/visual_gen/models/mydit/transformer_mydit.py</span></code>. It should be an <code class="docutils literal notranslate"><span class="pre">nn.Module</span></code> that:</p>
 <ul class="simple">
 <li><p>Uses existing modules (e.g., <code class="docutils literal notranslate"><span class="pre">Attention</span></code> with configurable attention backend, <code class="docutils literal notranslate"><span class="pre">Linear</span></code> for builtin linear ops) wherever possible.</p></li>
@@ -1868,15 +1915,15 @@ unvalidated. The checkpoint-backed regression is
 </ul>
 </section>
 <section id="create-the-pipeline-class">
-<span id="2-create-the-pipeline-class"></span><h4>2. Create the Pipeline Class<a class="headerlink" href="#create-the-pipeline-class" title="Link to this heading">#</a></h4>
+<h4>2. Create the Pipeline Class<a class="headerlink" href="#create-the-pipeline-class" title="Link to this heading">#</a></h4>
 <p>Create a pipeline class extending <code class="docutils literal notranslate"><span class="pre">BasePipeline</span></code> in <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/visual_gen/models/mydit/</span></code>. Override methods for transformer initialization, component loading, and inference. <code class="docutils literal notranslate"><span class="pre">BasePipeline</span></code> provides the denoising loop, CFG handling, and TeaCache integration — your pipeline only needs to implement model-specific logic. See <code class="docutils literal notranslate"><span class="pre">WanPipeline</span></code> for a reference implementation.</p>
 </section>
 <section id="register-the-pipeline">
-<span id="3-register-the-pipeline"></span><h4>3. Register the Pipeline<a class="headerlink" href="#register-the-pipeline" title="Link to this heading">#</a></h4>
+<h4>3. Register the Pipeline<a class="headerlink" href="#register-the-pipeline" title="Link to this heading">#</a></h4>
 <p>Use the <code class="docutils literal notranslate"><span class="pre">&#64;register_pipeline(&quot;MyDiTPipeline&quot;)</span></code> decorator on your pipeline class to register it in the global <code class="docutils literal notranslate"><span class="pre">PIPELINE_REGISTRY</span></code>. Make sure to export it from <code class="docutils literal notranslate"><span class="pre">models/__init__.py</span></code>.</p>
 </section>
 <section id="update-autopipeline-detection">
-<span id="4-update-autopipeline-detection"></span><h4>4. Update AutoPipeline Detection<a class="headerlink" href="#update-autopipeline-detection" title="Link to this heading">#</a></h4>
+<h4>4. Update AutoPipeline Detection<a class="headerlink" href="#update-autopipeline-detection" title="Link to this heading">#</a></h4>
 <p>In <code class="docutils literal notranslate"><span class="pre">pipeline_registry.py</span></code>, add detection logic for your model’s <code class="docutils literal notranslate"><span class="pre">_class_name</span></code> in <code class="docutils literal notranslate"><span class="pre">model_index.json</span></code>.</p>
 <p>After these steps, the framework automatically handles:</p>
 <ul class="simple">
@@ -1947,6 +1994,7 @@ unvalidated. The checkpoint-backed regression is
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#quick-start">Quick Start</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#usage-with-trtllm-serve">Usage with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#serving-endpoints">Serving Endpoints</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#visualgen-work-records">VisualGen work records</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#reference-inputs">Reference Inputs</a></li>
 </ul>
 </li>
@@ -2078,9 +2126,9 @@ unvalidated. The checkpoint-backed regression is
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

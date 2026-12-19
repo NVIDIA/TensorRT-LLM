@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -718,8 +719,8 @@ SPDX-License-Identifier: Apache-2.0
 <blockquote>
 <div><p><strong>Prototype.</strong> The prompt embedding inputs may change in later releases.</p>
 </div></blockquote>
-<p><code class="docutils literal notranslate"><span class="pre">LLM.generate</span></code> and <code class="docutils literal notranslate"><span class="pre">LLM.generate_async</span></code> accept precomputed input embeddings for some or all prompt positions, on the PyTorch backend. The rows replace the token embeddings at those positions; everything after the embedding layer is unchanged. Use this to feed embeddings produced outside the model (for example soft prompts or a separate encoder) without writing a custom model.</p>
-<p>If your rows come from the image or video encoder of a vision-language model that accepts attached embeddings (such as Qwen2.5-VL, Qwen3-VL or Qwen3.5), use <code class="docutils literal notranslate"><span class="pre">multi_modal_embeddings</span></code> instead (see <a class="reference internal" href="#precomputed-image-and-video-embeddings">Precomputed image and video embeddings</a>): the model then expands the placeholders and computes multimodal positions itself. Unlike <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code>, attached embeddings work with <code class="docutils literal notranslate"><span class="pre">LLM.preprocess</span></code> and speculative decoding; the rows must still be in the range of the model’s dtype.</p>
+<p><code class="docutils literal notranslate"><span class="pre">LLM.generate</span></code>, <code class="docutils literal notranslate"><span class="pre">LLM.generate_async</span></code> and <code class="docutils literal notranslate"><span class="pre">LLM.preprocess</span></code> accept precomputed input embeddings for some or all prompt positions, on the PyTorch backend. The rows replace the token embeddings at those positions; everything after the embedding layer is unchanged. Use this to feed embeddings produced outside the model (for example soft prompts or a separate encoder) without writing a custom model.</p>
+<p>If your rows come from the image or video encoder of a vision-language model that accepts attached embeddings (such as Qwen2.5-VL, Qwen3-VL or Qwen3.5), use <code class="docutils literal notranslate"><span class="pre">multi_modal_embeddings</span></code> instead (see <a class="reference internal" href="#precomputed-image-and-video-embeddings">Precomputed image and video embeddings</a>): the model then expands the placeholders and computes multimodal positions itself. Unlike <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code>, attached embeddings work with speculative decoding; the rows must still be in the range of the model’s dtype.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Rows you have</p></th>
@@ -792,12 +793,13 @@ SPDX-License-Identifier: Apache-2.0
 <li><p>Rows replace the input embedding layer’s output at their positions, so they must be in that layer’s output space, including any scaling it applies. They are copied when the request is submitted.</p></li>
 <li><p>Placeholder ids still feed repetition penalties and prompt logprobs. A prompt given only as embeddings schedules id 0 at every position.</p></li>
 <li><p>KV cache blocks are reused only across identical ids and rows. With the V2 KV cache manager and no KV connector, blocks before the first row are shared with plain-token prompts; otherwise the whole request is scoped by a salt derived from the rows. KV cache events from the V2 manager report embedding positions as hexadecimal row keys in <code class="docutils literal notranslate"><span class="pre">token_ids</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">LLM.preprocess</span></code> copies the rows and places them on the final prompt ids; <code class="docutils literal notranslate"><span class="pre">generate_async</span></code> copies and hashes the rows of the <code class="docutils literal notranslate"><span class="pre">PreprocessedInputs</span></code> again, on its calling thread.</p></li>
 <li><p>Gemma4 per-layer embeddings read the token id after the embedding layer; at embedding positions they see the pad id, so the output can depend on that choice.</p></li>
 </ul>
 </section>
 <section id="limitations">
 <h2>Limitations<a class="headerlink" href="#limitations" title="Link to this heading">#</a></h2>
-<p>The request is rejected with speculative decoding, attention data parallelism, context parallelism, a model that does not support prompt embeddings, rows whose hidden size differs from the model’s, or rows outside the range of a float16 or bfloat16 model’s dtype. Disaggregated serving requires <code class="docutils literal notranslate"><span class="pre">kv_cache_config.use_kv_cache_manager_v2=True</span></code>. The context result’s <code class="docutils literal notranslate"><span class="pre">disaggregated_params</span></code> carries the identity of the rows, so the generation-only request needs only the prompt token ids; rows it passes anyway must match. With <code class="docutils literal notranslate"><span class="pre">schedule_style</span></code> <code class="docutils literal notranslate"><span class="pre">generation_first</span></code> the generation request arrives before any context result, so it must carry the same rows as the context request, in the same dtype and with the same <code class="docutils literal notranslate"><span class="pre">prompt_embeds_mask</span></code>, or neither carries any. The context worker compares the two before writing any KV cache; when they differ, both requests fail, the generation request with <code class="docutils literal notranslate"><span class="pre">Error</span> <span class="pre">in</span> <span class="pre">kv</span> <span class="pre">cache</span> <span class="pre">transfer</span> <span class="pre">for</span> <span class="pre">generation</span> <span class="pre">requests</span></code>, and the context worker logs which side carries prompt embeddings. Such a request asks for a single sequence (<code class="docutils literal notranslate"><span class="pre">n=1</span></code>, no <code class="docutils literal notranslate"><span class="pre">best_of</span></code> or beam search). CSA2 remote-tail replay (DeepSeek-V4.1 disaggregated serving) does not take prompt embeddings. <code class="docutils literal notranslate"><span class="pre">LLM.encode</span></code> and <code class="docutils literal notranslate"><span class="pre">LLM.preprocess</span></code> do not accept prompt embeddings.</p>
+<p>Prompt embeddings need a decoder-only generation model: the request is rejected on an encoder-decoder model and on an LLM started with <code class="docutils literal notranslate"><span class="pre">mm_encoder_only</span></code>. The request is also rejected with speculative decoding, attention data parallelism, context parallelism, a model that does not support prompt embeddings, rows whose hidden size differs from the model’s, or rows outside the range of a float16 or bfloat16 model’s dtype. Disaggregated serving requires <code class="docutils literal notranslate"><span class="pre">kv_cache_config.use_kv_cache_manager_v2=True</span></code>. The context result’s <code class="docutils literal notranslate"><span class="pre">disaggregated_params</span></code> carries the identity of the rows, so the generation-only request needs only the prompt token ids; rows it passes anyway must match. With <code class="docutils literal notranslate"><span class="pre">schedule_style</span></code> <code class="docutils literal notranslate"><span class="pre">generation_first</span></code> the generation request arrives before any context result, so it must carry the same rows as the context request, in the same dtype and with the same <code class="docutils literal notranslate"><span class="pre">prompt_embeds_mask</span></code>, or neither carries any. The context worker compares the two before writing any KV cache; when they differ, both requests fail, the generation request with <code class="docutils literal notranslate"><span class="pre">Error</span> <span class="pre">in</span> <span class="pre">kv</span> <span class="pre">cache</span> <span class="pre">transfer</span> <span class="pre">for</span> <span class="pre">generation</span> <span class="pre">requests</span></code>, and the context worker logs which side carries prompt embeddings. Such a request asks for a single sequence (<code class="docutils literal notranslate"><span class="pre">n=1</span></code>, no <code class="docutils literal notranslate"><span class="pre">best_of</span></code> or beam search). CSA2 remote-tail replay (DeepSeek-V4.1 disaggregated serving) does not take prompt embeddings. <code class="docutils literal notranslate"><span class="pre">LLM.encode</span></code> does not accept prompt embeddings.</p>
 </section>
 </section>
 
@@ -946,9 +948,9 @@ SPDX-License-Identifier: Apache-2.0
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -766,7 +766,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -956,6 +956,7 @@ window.runMermaid = runMermaid;</script>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../../../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -1102,6 +1103,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...metrics.perf_utils</span><span class="w"> </span><span class="kn">import</span> \
     <span class="n">process_req_perf_metrics</span> <span class="k">as</span> <span class="n">_process_req_perf_metrics</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...sampling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">LogprobParams</span><span class="p">,</span> <span class="n">SamplingParams</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">...tokenizer</span><span class="w"> </span><span class="kn">import</span> <span class="n">TransformersTokenizer</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..tracer</span><span class="w"> </span><span class="kn">import</span> <span class="n">global_tracer</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncQueue</span><span class="p">,</span> <span class="n">print_traceback_on_error</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.postprocessor_hook</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">PostProcessorHook</span><span class="p">,</span> <span class="n">apply_post_processor_hook</span><span class="p">,</span>
@@ -1167,6 +1169,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        logprobs_diff (TokenLogprobs | SimpleTokenLogprobs): Logprobs of newly generated tokens.</span>
 <span class="sd">        text_diff (str): Newly generated tokens.</span>
 <span class="sd">        routed_experts (Optional[torch.Tensor]): Per-token pre-EPLB logical top-k MoE expert ids (Router Replay / R3), or None when not requested.</span>
+<span class="sd">        postprocess_result (Any): What the post-processor returned for this output when post-processing ran in a postproc worker; None otherwise.</span>
 <span class="sd">    """</span>
     <span class="n">index</span><span class="p">:</span> <span class="nb">int</span>
     <span class="n">text</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span>
@@ -1265,7 +1268,15 @@ window.runMermaid = runMermaid;</script>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">logprobs_diff</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">TokenLogprobs</span> <span class="o">|</span> <span class="n">SimpleTokenLogprobs</span><span class="p">:</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">logprobs</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">_last_logprobs_len</span><span class="p">:]</span></div>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">logprobs</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">_last_logprobs_len</span><span class="p">:]</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">postprocess_result</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""The post-processor's return value stored by a postproc worker.</span>
+
+<span class="sd">        None when post-processing did not run in a postproc worker.</span>
+<span class="sd">        """</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_postprocess_result</span></div>
 
 
 
@@ -1428,6 +1439,11 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">error</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
 <span class="w">        </span><span class="sd">"""Return the error message if this result completed with an error."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_error_msg</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">finished</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Whether the whole request has finished. A read-only view of ``_done``."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_done</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_maybe_fill_spec_dec_perf_metrics</span><span class="p">(</span>
             <span class="bp">self</span><span class="p">,</span> <span class="n">perf_metrics</span><span class="p">:</span> <span class="s2">"tllm.RequestPerfMetrics"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -2349,6 +2365,28 @@ window.runMermaid = runMermaid;</script>
                 <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="p">,</span> <span class="s1">'decode_incrementally'</span><span class="p">)</span>
                 <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_streaming</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">use_beam_search</span>
                 <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_logprobs_reported_cumulatively</span><span class="p">)</span>
+            <span class="n">hold_trailing_ws</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'_hold_trailing_whitespace'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">hold_trailing_ws</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="c1"># Hold whitespace-only tokens when an excluded stop string starts</span>
+                <span class="c1"># with whitespace, so streaming deltas do not leak its prefix.</span>
+                <span class="n">stop_opt</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">stop</span>
+                <span class="n">stops</span> <span class="o">=</span> <span class="p">([</span><span class="n">stop_opt</span><span class="p">]</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">stop_opt</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="k">else</span>
+                         <span class="p">(</span><span class="n">stop_opt</span> <span class="ow">or</span> <span class="p">()))</span>
+                <span class="n">tok_cls</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="p">)</span>
+                <span class="n">hold_trailing_ws</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">can_decode_incrementally</span>
+                    <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">include_stop_str_in_output</span>
+                    <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span>
+                        <span class="nb">isinstance</span><span class="p">(</span><span class="n">s</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">s</span><span class="p">)</span> <span class="ow">and</span> <span class="n">s</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">isspace</span><span class="p">()</span>
+                        <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">stops</span><span class="p">)</span>
+                    <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">tok_cls</span><span class="p">,</span> <span class="s1">'decode_incrementally'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                    <span class="ow">is</span> <span class="n">TransformersTokenizer</span><span class="o">.</span><span class="n">decode_incrementally</span>
+                    <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">tok_cls</span><span class="p">,</span> <span class="s1">'trtllm_decode_incrementally'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                    <span class="ow">is</span> <span class="n">TransformersTokenizer</span><span class="o">.</span><span class="n">trtllm_decode_incrementally</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="s1">'_hold_trailing_whitespace'</span><span class="p">]</span> <span class="o">=</span> <span class="n">hold_trailing_ws</span>
+            <span class="n">incremental_kwargs</span> <span class="o">=</span> <span class="p">({</span>
+                <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span> <span class="s1">'hold_trailing_whitespace'</span><span class="p">:</span> <span class="kc">True</span>
+            <span class="p">}</span> <span class="k">if</span> <span class="n">hold_trailing_ws</span> <span class="k">else</span> <span class="n">kwargs</span><span class="p">)</span>
             <span class="k">for</span> <span class="n">seq_idx</span><span class="p">,</span> <span class="n">beam_output</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_outputs</span><span class="p">):</span>
                 <span class="n">output_key</span> <span class="o">=</span> <span class="nb">id</span><span class="p">(</span><span class="n">beam_output</span><span class="p">)</span>
                 <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">use_beam_search</span>
@@ -2370,7 +2408,7 @@ window.runMermaid = runMermaid;</script>
                                 <span class="n">flush</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
                                 <span class="n">stream_interval</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span>
                                 <span class="n">_stream_interval</span><span class="p">,</span>
-                                <span class="o">**</span><span class="n">kwargs</span><span class="p">))</span>
+                                <span class="o">**</span><span class="n">incremental_kwargs</span><span class="p">))</span>
                     <span class="k">continue</span>
                 <span class="c1"># A stop word matched by token id is trimmed from token_ids in</span>
                 <span class="c1"># _handle_sequence. If some of its ids came in earlier streamed</span>
@@ -2400,7 +2438,7 @@ window.runMermaid = runMermaid;</script>
                         <span class="n">flush</span><span class="o">=</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_done</span>
                                <span class="ow">or</span> <span class="n">beam_output</span><span class="o">.</span><span class="n">finish_reason</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">),</span>
                         <span class="n">stream_interval</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">sampling_params</span><span class="o">.</span><span class="n">_stream_interval</span><span class="p">,</span>
-                        <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+                        <span class="o">**</span><span class="n">incremental_kwargs</span><span class="p">)</span>
                     <span class="n">beam_output</span><span class="o">.</span><span class="n">_text_append_only</span> <span class="o">=</span> <span class="kc">True</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">beam_output</span><span class="o">.</span><span class="n">text</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span>
@@ -2556,10 +2594,6 @@ window.runMermaid = runMermaid;</script>
         <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">_executor</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">,</span> <span class="s2">"The executor is not set for this result."</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_executor</span><span class="p">()</span><span class="o">.</span><span class="n">abort_request</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">request_id</span><span class="p">)</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">abort</span><span class="p">()</span>
-
-    <span class="nd">@property</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">finished</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_done</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">clear_logprob_params</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="c1"># Remove temporary attribute used in executor</span>
@@ -2852,9 +2886,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

@@ -1,0 +1,1452 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../../" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM &#8212; TensorRT LLM</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
+    <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="../../_static/autodoc_pydantic.css" />
+    <link rel="stylesheet" type="text/css" href="../../_static/togglebutton.css?v=9c3e77be" />
+    <link rel="stylesheet" type="text/css" href="../../_static/config_selector.css?v=4351f35f" />
+    <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=19d20f17" />
+  
+  <!-- So that users can add custom icons -->
+  <script defer src="../../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+
+
+
+    <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="../../_static/copybutton.js?v=65e89d2a"></script>
+    <script src="../../_static/config_selector.js?v=db50c9f4"></script>
+    <script>let toggleHintShow = 'Click to show';</script>
+    <script>let toggleHintHide = 'Click to hide';</script>
+    <script>let toggleOpenOnPrint = 'true';</script>
+    <script src="../../_static/togglebutton.js?v=b8b12719"></script>
+    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
+    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
+    <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
+    <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM';</script>
+    <script>
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
+        DOCUMENTATION_OPTIONS.show_version_warning_banner =
+            false;
+        </script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+
+    <link rel="icon" href="../../_static/favicon.png"/>
+
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html" />
+    <link rel="prev" title="Telemetry" href="../../developer-guide/telemetry.html" />
+
+
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="color-scheme" content="light dark"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
+  
+    
+    <script src="../../_static/searchtools.js"></script>
+    <script src="../../_static/language_data.js"></script>
+    <script src="../../searchindex.js"></script>
+  
+
+
+  </head>
+
+  <body data-default-mode="">
+
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+  
+  
+  
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button type="button" class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation" aria-expanded="false" aria-controls="pst-primary-sidebar-modal">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="TensorRT LLM - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="TensorRT LLM - Home"/>
+  
+  
+    <p class="title logo__title">TensorRT LLM</p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+
+
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-2"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-2"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-2"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-2">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button type="button" class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page" aria-expanded="false" aria-controls="pst-secondary-sidebar-modal">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+      <dialog id="pst-primary-sidebar-modal" tabindex="-1"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar">
+        
+
+
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../../index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="TensorRT LLM - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="TensorRT LLM - Home"/>
+  
+  
+    <p class="title logo__title">TensorRT LLM</p>
+  
+</a>
+
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+
+
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-3"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-3"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-3"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-3">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button type="button" class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg me-1"></i>System Settings</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg me-1"></i>Light</button></li>
+    <li><button type="button" class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+    <div class="sidebar-primary-items__start sidebar-primary__section">
+        <div class="sidebar-primary-item">
+
+
+
+<nav class="bd-docs-nav bd-links"
+     aria-label="Table of Contents">
+  <p class="bd-links__title" role="heading" aria-level="1">Table of Contents</p>
+  <div class="bd-toc-item navbar-nav"><p aria-level="2" class="caption" role="heading"><span class="caption-text">Getting Started</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../overview.html">Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../quick-start-guide.html">Quick Start Guide</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../installation/index.html">Installation</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../installation/installation-guide.html">Installation Guide</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../installation/build-from-source.html">Build from Source</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../installation/containers.html">Container Images</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../supported-hardware.html">Supported Hardware</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Deployment Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../examples/llm_api_examples.html">LLM Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference.html">Generate text</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference_async.html">Generate text asynchronously</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference_async_streaming.html">Generate text in streaming</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_inference_distributed.html">Distributed LLM Generation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_guided_decoding.html">Generate text with guided decoding</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_logits_processor.html">Control generated text using logits processor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_multilora.html">Generate text with multiple LoRA adapters</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_sparse_attention.html">Sparse Attention</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_speculative_decoding.html">Speculative Decoding</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_compression.html">KV Cache Compression</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector.html">KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector_vswa.html">KV Cache Connector under VSWA</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_offloading.html">KV Cache Offloading</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_runtime.html">Runtime Configuration Examples</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_sampling.html">Sampling Techniques Showcase</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_kv_cache_connector_adp.html">Attention-DP KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_lmcache_connector.html">LMCache KV Cache Connector</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/eval_gsm8k.html">Evaluate GSM8K through a chat endpoint</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_llm_distributed.html">Run LLM-API with pytorch backend on Slurm</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_bench.html">Run trtllm-bench with pytorch backend on Slurm</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/llm_mgmn_trtllm_serve.html">Run trtllm-serve with pytorch backend on Slurm</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../examples/visual_gen_examples.html">VisualGen Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/api_walkthrough.html">API walkthrough</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../examples/trtllm_serve_examples.html">Online Serving Examples</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/aiperf_client.html">Aiperf Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/aiperf_client_for_multimodal.html">Aiperf Client For Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_chat_client.html">Curl Chat Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_chat_client_for_multimodal.html">Curl Chat Client For Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_completion_client.html">Curl Completion Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/curl_responses_client.html">Curl Responses Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/deepseek_r1_reasoning_parser.html">Deepseek R1 Reasoning Parser</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_chat_client.html">OpenAI Chat Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_chat_client_for_multimodal.html">OpenAI Chat Client for Multimodal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_completion_client.html">OpenAI Completion Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_completion_client_for_lora.html">Openai Completion Client For Lora</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_completion_client_json_schema.html">OpenAI Completion Client with JSON Schema</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/openai_responses_client.html">OpenAI Responses Client</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../examples/prometheus_metrics.html">Prometheus Metrics</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm.html">Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.html">Deployment Guide for MiniMax-M3 on TensorRT LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.html">Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm.html">Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../deployment-guide/configuring-cpu-affinity.html">CPU Affinity configuration in TensorRT LLM</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Models</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../models/supported-models.html">Supported Models</a></li>
+
+
+
+<li class="toctree-l1"><a class="reference internal" href="../../models/visual-generation.html">Visual Generation (Beta)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../models/adding-new-model.html">Adding a New Model</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">CLI Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../commands/trtllm-bench.html">trtllm-bench</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../commands/trtllm-eval.html">trtllm-eval</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../commands/trtllm-serve/index.html">trtllm-serve</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/trtllm-serve.html">trtllm-serve</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/render-endpoints.html">Render endpoints</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/performance-metrics-collection.html">Shared performance metrics collection</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../commands/trtllm-serve/run-benchmark-with-trtllm-serve.html">Run benchmarking with <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">API Reference</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../llm-api/index.html">LLM API Introduction</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../llm-api/reference.html">API Reference</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LLM.html">LLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AsyncLLM.html">AsyncLLM</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ExecutorMemoryType.html">ExecutorMemoryType</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RuntimeMemoryStatus.html">RuntimeMemoryStatus</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SleepConfig.html">SleepConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MemoryMonitorConfig.html">MemoryMonitorConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MultimodalEncoder.html">MultimodalEncoder</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CompletionOutput.html">CompletionOutput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RequestOutput.html">RequestOutput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/GuidedDecodingParams.html">GuidedDecodingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SamplingParams.html">SamplingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvHintAction.html">KvHintAction</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvHintsEnvelope.html">KvHintsEnvelope</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvHintsInput.html">KvHintsInput</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DisaggregatedParams.html">DisaggregatedParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ConversationParams.html">ConversationParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DisaggScheduleStyle.html">DisaggScheduleStyle</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/BlockReuseConfig.html">BlockReuseConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvCacheConfig.html">KvCacheConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KVEventsConfig.html">KVEventsConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MambaStateConfig.html">MambaStateConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/KvCacheRetentionConfig.html">KvCacheRetentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CudaGraphConfig.html">CudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DecodeCudaGraphConfig.html">DecodeCudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/EncodeCudaGraphConfig.html">EncodeCudaGraphConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/EncodeExtraInputSpec.html">EncodeExtraInputSpec</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MoeConfig.html">MoeConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/EagleDecodingConfig.html">EagleDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/Eagle3DecodingConfig.html">Eagle3DecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MTPDecodingConfig.html">MTPDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SchedulerConfig.html">SchedulerConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CapacitySchedulerPolicy.html">CapacitySchedulerPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CheckpointIOPolicy.html">CheckpointIOPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CheckpointFormat.html">CheckpointFormat</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/QuantConfig.html">QuantConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/QuantAlgo.html">QuantAlgo</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CalibConfig.html">CalibConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RequestError.html">RequestError</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MpiCommSession.html">MpiCommSession</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ContextChunkingPolicy.html">ContextChunkingPolicy</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DynamicBatchConfig.html">DynamicBatchConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/CacheTransceiverConfig.html">CacheTransceiverConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/NGramDecodingConfig.html">NGramDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PARDDecodingConfig.html">PARDDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DFlashDecodingConfig.html">DFlashDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DSparkDecodingConfig.html">DSparkDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SADecodingConfig.html">SADecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SAEnhancerConfig.html">SAEnhancerConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/UserProvidedDecodingConfig.html">UserProvidedDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/TorchCompileConfig.html">TorchCompileConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DraftTargetDecodingConfig.html">DraftTargetDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LlmArgs.html">LlmArgs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/TorchLlmArgs.html">TorchLlmArgs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AutoDecodingConfig.html">AutoDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AutoTunerNvMMHConfig.html">AutoTunerNvMMHConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/AttentionDpConfig.html">AttentionDpConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LoraConfig.html">LoraConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/LoRARequest.html">LoRARequest</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SaveHiddenStatesDecodingConfig.html">SaveHiddenStatesDecodingConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/RocketSparseAttentionConfig.html">RocketSparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/QSASparseAttentionConfig.html">QSASparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ReorderRequestPolicyConfig.html">ReorderRequestPolicyConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DeepSeekSparseAttentionConfig.html">DeepSeekSparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/DeepSeekV4SparseAttentionConfig.html">DeepSeekV4SparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MiniMaxM3SparseAttentionConfig.html">MiniMaxM3SparseAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SparseKvCacheOffloadConfig.html">SparseKvCacheOffloadConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SchedulingParams.html">SchedulingParams</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/SkipSoftmaxAttentionConfig.html">SkipSoftmaxAttentionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ColdPageQuantizationCompressionConfig.html">ColdPageQuantizationCompressionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/TriAttentionKvCacheCompressionConfig.html">TriAttentionKvCacheCompressionConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PrometheusMetricsConfig.html">PrometheusMetricsConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PromptTokenCacheConfig.html">PromptTokenCacheConfig</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/PrefillCudaGraphBackend.html">PrefillCudaGraphBackend</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/ThinkingBudgetLogitsProcessor.html">ThinkingBudgetLogitsProcessor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/add_thinking_budget_logits_processor.html">add_thinking_budget_logits_processor</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../llm-api/reference/MultimodalConfig.html">MultimodalConfig</a></li>
+</ul>
+</details></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Features</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../features/feature-combination-matrix.html">Feature Combination Matrix</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/attention.html">Multi-Head, Multi-Query, and Group-Query Attention</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/disagg-serving.html">Disaggregated Serving</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/subagent-routing.html">Sub-agent Routing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/decisions.html">Decision APIs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/embeddings.html">Embeddings (Encoder-Only Models)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/reranking.html">Reranking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kvcache.html">KV Cache System</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kv-hints.html">KV hint request metadata</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/locality-domains.html">Locality Domains</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kv-cache-compression.html">KV Cache Compression</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/long-sequence.html">Long Sequences</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/lora.html">LoRA (Low-Rank Adaptation)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/prompt-embeds.html">Prompt Embeddings</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sampling.html">Sampling</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/watermarking.html">Text Watermarking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/beam-search-shared-prefix-attention.html">Shared-Prefix Attention for Wide Beam Search (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/additional-outputs.html">Additional Outputs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/post-processor-hook.html">Post-Processing Hook</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/guided-decoding.html">Guided Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/speculative-decoding.html">Speculative Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-loading.html">Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/helix.html">Helix Parallelism</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kv-cache-connector.html">KV Cache Connector</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/sparse-attention.html">Sparse Attention</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../features/visual-generation.html">Visual Generation (Beta)</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-cuda-graph.html">CUDA Graphs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-dynamic-batching.html">Dynamic Batching</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-quantized-attention.html">Quantized Attention</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../features/visualgen-sparse-attention.html">Sparse Attention</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/prefix-tokenization-cache.html">Prefix-Tokenization Cache</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Developer Guide</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/overview.html">Architecture Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/multimodal.html">Multimodal Request Data</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="../../developer-guide/moe-perf-dashboard.html">MoE Perf Dashboard</a></li>
+</ul>
+</details></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/ci-overview.html">Continuous Integration Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/static-type-checking.html">Static Type Checking</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/dev-containers.html">Using Dev Containers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/api-change.html">LLM API Change Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-transfer.html">Introduction to KV Cache Transmission</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-cache-cold-page-codec.html">KVCacheManagerV2 Cold-Page Codec Design</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/kv-cache-compression-development.html">KV Cache Compression Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/sparse-attention-development-guide.html">Sparse Attention Development Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/device-copy-plan.html">Per-Step Device Copies: the Copy Plan</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../developer-guide/telemetry.html">Telemetry</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
+<ul class="current nav bd-sidenav">
+<li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era.html">Modeling V2: Exploring a Refactor of Modeling Code for the Agent Era</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html">NVFP4 MLA: Unified 4-bit KV Cache Storage and Attention Compute in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog32_ISER-MoE_In-Switch_Expert_Replication_for_Load-Balanced_MoE_Prefill.html">ISER-MoE: In-Switch Expert Replication for Load-Balanced MoE Prefill</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog31_Dense_DWDP_Extending_Distributed_Weight_Data_Parallelism_to_Dense_Weights_on_Vera_Rubin_NVL72.html">Dense DWDP: Extending Distributed Weight Data Parallelism to Dense Weights on Vera Rubin NVL72</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog30_KV_Cache_Compression_in_TensorRT-LLM.html">KV Cache Compression in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog29_GVR_V2_Self_Sampling_Exact_TopK_for_Sparse_Attention.html">GVR V2: Self-Sampling and Multi-Thresholding for Faster Exact Top-K</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog28_Accelerating_Video_Generation_with_GEMM_Quantization_Attention_Quantization_and_Skip_Softmax_Attention_in_TensorRT-LLM.html">Accelerating Video Generation with GEMM Quantization, Attention Quantization and Skip Softmax Attention in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog27_Evaluating_Agentic_Serving_with_Trace_Replay_and_Job_Level_Metrics.html">Evaluating Agentic Serving with Trace Replay and Job-Level Metrics</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html">DeepSeek-V4 on NVIDIA Blackwell: Model-Specific and Agentic-Workload Optimizations in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html">Scaling Video Generation Across NVL72 rack with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog24_MoE_as_Dense_GEMM.html">MoE as Dense GEMM: Optimizing Low-Latency MoE Inference on NVIDIA Blackwell</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog23_Joint_Optimization_of_Agent_Applications_and_TensorRT-LLM.html">Joint Optimization of Agent Applications and TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.html">Helix Parallelism in TensorRT LLM: Scaling Multi-Million-Token Decoding with KV Cache Sharding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog21_Temporal_Correlation_Meets_Sparse_Attention.html">Temporal Correlation Meets Sparse Attention: Guess-Verify-Refine Top-K for Blackwell</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog20_Tuning_CUDA_Graph_Batch_Sizes_for_Higher_Output_Throughput.html">Tuning CUDA Graph Batch Sizes for Higher Output Throughput</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html">DWDP: Distributed Weight Data Parallelism for High-Performance LLM Inference on NVL72</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog18_Optimizing_MoE_Communication_with_One_Sided_AlltoAll_Over_NVLink.html">Optimizing MoE Communication with One-Sided AlltoAll Over NVLink</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog17_Sparse_Attention_in_TensorRT-LLM.html">Sparse Attention in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog16_Accelerating_Long_Context_Inference_with_Skip_Softmax_Attention.html">Accelerating Long-Context Inference with Skip Softmax Attention</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog15_Optimizing_DeepSeek_V32_on_NVIDIA_Blackwell_GPUs.html">Optimizing DeepSeek-V3.2 on NVIDIA Blackwell GPUs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog14_Scaling_Expert_Parallelism_in_TensorRT-LLM_part3.html">Scaling Expert Parallelism in TensorRT LLM (Part 3: Pushing the Performance Boundary)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog13_Inference_Time_Compute_Implementation_in_TensorRT-LLM.html">Inference Time Compute Implementation in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog12_Combining_Guided_Decoding_and_Speculative_Decoding.html">Combining Guided Decoding and Speculative Decoding: Making CPU and GPU Cooperate Seamlessly</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog11_GPT_OSS_Eagle3.html">Running GPT-OSS-120B with Eagle3 Speculative Decoding on GB200/B200 (TensorRT LLM)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog10_ADP_Balance_Strategy.html">ADP Balance Strategy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog09_Deploying_GPT_OSS_on_TRTLLM.html">Running a High Performance GPT-OSS-120B Inference Server with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog08_Scaling_Expert_Parallelism_in_TensorRT-LLM_part2.html">Scaling Expert Parallelism in TensorRT LLM (Part 2: Performance Status and Optimization)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog07_NGram_performance_Analysis_And_Auto_Enablement.html">N-Gram Speculative Decoding in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog06_Llama4_maverick_eagle_guide.html">How to launch Llama4 Maverick + Eagle3 TensorRT LLM server</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog05_Disaggregated_Serving_in_TensorRT-LLM.html">Disaggregated Serving in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog04_Scaling_Expert_Parallelism_in_TensorRT-LLM.html">Scaling Expert Parallelism in TensorRT LLM (Part 1: Design and Implementation of Large-scale EP)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog03_Optimizing_DeepSeek_R1_Throughput_on_NVIDIA_Blackwell_GPUs.html">Optimizing DeepSeek R1 Throughput on NVIDIA Blackwell GPUs: A Deep Dive for Developers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog02_DeepSeek_R1_MTP_Implementation_and_Optimization.html">DeepSeek R1 MTP Implementation and Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="blog01_Pushing_Latency_Boundaries_Optimizing_DeepSeek-R1_Performance_on_NVIDIA_B200_GPUs.html">Pushing Latency Boundaries: Optimizing DeepSeek-R1 Performance on NVIDIA B200 GPUs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Best_perf_practice_on_DeepSeek-R1_in_TensorRT-LLM.html">How to get best performance on DeepSeek-R1 in TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../H200launch.html">H200 achieves nearly 12,000 tokens/sec on Llama2-13B with TensorRT LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../XQA-kernel.html">New XQA-kernel provides 2.4x more Llama-70B throughput within the same latency budget</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../H100vsA100.html">H100 has 4.6x A100 Performance in TensorRT LLM, achieving 10,000 tok/s at 100ms to first token</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Falcon180B-H200.html">Falcon-180B on a single H200 GPU with INT4 AWQ, and 6.7x faster Llama-70B over A100</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../quantization-in-TRT-LLM.html">Speed up inference with SOTA quantization techniques in TRT-LLM</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Quick Links</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/releases">Releases</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM">Github Code</a></li>
+<li class="toctree-l1"><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/issues?q=is%3Aissue%20state%3Aopen%20label%3Aroadmap">Roadmap</a></li>
+</ul>
+<p aria-level="2" class="caption" role="heading"><span class="caption-text">Migration</span></p>
+<ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../legacy/tensorrt-backend-removal.html">Migration Guide: TensorRT Backend Removed</a></li>
+</ul>
+</div>
+</nav></div>
+    </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+  </div>
+
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-house"></i>
+      </a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<section class="tex2jax_ignore mathjax_ignore" id="winovae-faster-video-encoding-and-decoding-in-tensorrt-llm">
+<h1>WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM<a class="headerlink" href="#winovae-faster-video-encoding-and-decoding-in-tensorrt-llm" title="Link to this heading">#</a></h1>
+<p>By NVIDIA TensorRT LLM Team</p>
+<section id="abstract">
+<h2>Abstract<a class="headerlink" href="#abstract" title="Link to this heading">#</a></h2>
+<p>In a 901-frame Cosmos3-Nano-Sim-Bimanual generation run on one NVIDIA B300, the Wan variational autoencoder (VAE) decoder accounted for nearly half of the measured GPU activity. WinoVAE accelerates the Wan 2.2 TI2V-5B VAE used by Cosmos3 in TensorRT LLM VisualGen by fusing memory passes and applying Winograd filtering to suitable layers. It also folds nearest-neighbor upsampling followed by a 3 × 3 convolution into phase-specific 2 × 2 filters. FP16 intermediates and optimized interpolation points control rounding error. With the released four-step checkpoint and guardrails disabled in both runs, WinoVAE reduced median end-to-end generation time from <strong>20.49 to 14.09 seconds (31.2%)</strong> on the same GPU.</p>
+</section>
+<section id="contents">
+<h2>Contents<a class="headerlink" href="#contents" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p><a class="reference internal" href="#motivation-and-decoder-architecture">Motivation and decoder architecture</a></p></li>
+<li><p><a class="reference internal" href="#methodology">Methodology</a></p></li>
+<li><p><a class="reference internal" href="#results">Results</a></p></li>
+<li><p><a class="reference internal" href="#benchmark-and-measurement-notes">Benchmark and measurement notes</a></p></li>
+<li><p><a class="reference internal" href="#conclusions">Conclusions</a></p></li>
+<li><p><a class="reference internal" href="#appendix">Appendix</a></p></li>
+<li><p><a class="reference internal" href="#references">References</a></p></li>
+</ul>
+</section>
+<section id="motivation-and-decoder-architecture">
+<h2>Motivation and decoder architecture<a class="headerlink" href="#motivation-and-decoder-architecture" title="Link to this heading">#</a></h2>
+<section id="decoding-cost-in-cosmos3-video-generation">
+<h3>Decoding cost in Cosmos3 video generation<a class="headerlink" href="#decoding-cost-in-cosmos3-video-generation" title="Link to this heading">#</a></h3>
+<p>The transformer produces compressed video tensors called latents. The VAE decoder turns them into pixels. Cosmos3-Nano-Sim-Bimanual generates video in chunks using a fixed four-step denoising schedule. Fewer steps reduce transformer work per chunk, while the VAE still decodes every output frame. Earlier TensorRT LLM work identified this shift as a consequence of few-step generation. <a class="reference internal" href="blog25_Scaling_Video_Generation_Across_NVL72_Rack_with_TensorRT-LLM.html#limitations-and-future-work"><span class="std std-ref">Scaling video generation across an NVL72 rack</span></a></p>
+<p>For the released checkpoint on one B300, the BF16 Wan VAE decoder and its output handoff accounted for <strong>9.65 of 20.35 seconds of recorded GPU activity</strong> on an 832 × 480, 901-frame generation run. The bottom panel zooms in on the decoder itself.</p>
+<p><a id="figure-1"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/motivation.png"><img alt="GPU activity for the baseline Sim-Bimanual generation run, split into decode and handoff, conditioning encode, and other activity" src="../../_images/motivation.png" style="width: 490px;" />
+</a>
+</div>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/decoder_breakdown.png"><img alt="Baseline decoder activity by operation. Convolution takes 3.93 seconds and RMSNorm takes 2.39 seconds." src="../../_images/decoder_breakdown.png" style="width: 490px;" />
+</a>
+</div>
+<p><em>Figure 1. Measured BF16 Wan VAE profile for the released four-step Sim-Bimanual generation run on one B300. The upper panel sums GPU activity for the generation run. The lower panel shows the work inside 114 decoder calls, before output handoff. Both panels use recorded CUPTI kernel and memory activity.</em></p>
+<p>Convolutions account for 40.8% of decoder GPU activity. RMSNorm alone accounts for 2.39 seconds. Elementwise operations, copies, and upsampling account for much of the rest. Winograd reduces the convolution work, while fusion reduces the memory passes between operations.</p>
+</section>
+<section id="wan-vae-decoder-architecture">
+<h3>Wan VAE decoder architecture<a class="headerlink" href="#wan-vae-decoder-architecture" title="Link to this heading">#</a></h3>
+<p>The baseline, <strong>BF16 Wan VAE</strong>, is TensorRT LLM’s PyTorch implementation of the Wan 2.2 TI2V-5B VAE used in Cosmos3. We run both VAE implementations without <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>. The standalone benchmark replays CUDA graphs for both.</p>
+<p>The decoder expands the latent representation through upsampling blocks. Spatial dimensions grow while channel counts decrease, so successive convolutions have different compute and memory costs. Residual blocks add a computed update to their input. Normalization and activation surround the convolutions with additional tensor reads and writes.</p>
+<p>A typical 3 × 3 × 3 convolution mixes input channels over a 3 × 3 spatial neighborhood and three frames. It is causal: each output depends on the current and preceding frames. When decoding in chunks, the implementation carries the required history into the next call.</p>
+<p>WinoVAE retains the trained weights and preserves these convolutions in exact arithmetic. Its starting point is an algebraic change: reuse combinations of neighboring inputs instead of computing every output’s products independently. That creates fewer products, but also introduces transforms, temporary tensors, and new rounding errors. The implementation has to account for all of them.</p>
+<p><a id="figure-2"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/decoder_graph.png"><img alt="Decoder graph showing the mid block, four up blocks, channel counts, and frame dimensions" src="../../_images/decoder_graph.png" style="width: 390px;" />
+</a>
+</div>
+<p><em>Figure 2. Decoder structure for a steady-state chunk containing one latent frame at 720p. Operations within each box run from top to bottom. Dimensions at the right are the outputs of each stage. The first chunk has separate causal-start behavior. The green stages have larger spatial maps and fewer channels. Unpatchify rearranges 12 feature channels into RGB pixels at twice the height and width.</em></p>
+<p>Attention runs in the mid block at the smallest spatial resolution. All three upsampling stages increase the spatial resolution, and two also increase the frame count. The final rearrangement produces RGB video.</p>
+<p>At inference, each residual block computes</p>
+<p><a id="eq-residual-block"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+h_1 &amp;= C_1\bigl(\mathrm{SiLU}(N_1(x))\bigr),\\
+h_2 &amp;= C_2\bigl(\mathrm{SiLU}(N_2(h_1))\bigr),\\
+y &amp;= S(x)+h_2.
+\end{aligned}
+\qquad (1)
+\end{split}\]</div>
+<p>In <a href="#eq-residual-block">Eq. 1</a>, <span class="math notranslate nohighlight">\(N_1\)</span> and <span class="math notranslate nohighlight">\(N_2\)</span> are root-mean-square normalization (RMSNorm) over each pixel’s channels. The activation is <span class="math notranslate nohighlight">\(\mathrm{SiLU}(x)=x\,\mathrm{sigmoid}(x)\)</span>. Each <span class="math notranslate nohighlight">\(C_j\)</span> is a learned causal 3 × 3 × 3 convolution, including its bias. The shortcut <span class="math notranslate nohighlight">\(S(x)\)</span> is <span class="math notranslate nohighlight">\(x\)</span> when channel counts match, or a learned 1 × 1 × 1 projection otherwise.</p>
+<p>Early convolutions have many channels and small spatial maps. Later convolutions have fewer channels and many more pixels. This shift changes how much time a kernel spends moving data relative to multiplying channels.</p>
+</section>
+</section>
+<section id="methodology">
+<h2>Methodology<a class="headerlink" href="#methodology" title="Link to this heading">#</a></h2>
+<p>WinoVAE first fuses operations and avoids redundant tensor copies. It then folds nearest-neighbor upsampling into a smaller convolution and uses spatial or temporal Winograd according to the feature-map dimensions and channel counts. The model still takes BF16 inputs and produces BF16 outputs.</p>
+<section id="fusions-and-rewrites">
+<h3>Fusions and rewrites<a class="headerlink" href="#fusions-and-rewrites" title="Link to this heading">#</a></h3>
+<section id="fusion-of-normalization-activation-and-residual-addition">
+<h4>Fusion of normalization, activation, and residual addition<a class="headerlink" href="#fusion-of-normalization-activation-and-residual-addition" title="Link to this heading">#</a></h4>
+<p>Memory traffic also arises between convolutions. Bias addition, residual addition, normalization, and activation need many of the same tensor values. Executing each as a separate pass repeatedly writes and rereads an intermediate. WinoVAE combines compatible operations and writes directly into the buffer required by the next convolution.</p>
+<p><a id="figure-3"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/fusion.png"><img alt="Separate kernels write and reread two intermediate tensors; a fused kernel keeps those values on chip" src="../../_images/fusion.png" style="width: 340px;" />
+</a>
+</div>
+<p><em>Figure 3. A representative normalization and activation path. Both versions read the operands and write the convolution input. Fusion removes the two intermediate tensor write/read passes shown on the left.</em></p>
+<p>Normalization reduces across channels in FP32. The fused path also applies the affine transformation and SiLU. Its output can include the convolution’s temporal transform or be placed beside the causal history, avoiding a separate concatenation of the full input window.</p>
+</section>
+<section id="fused-padding-and-shortcut-averaging-in-the-encoder">
+<h4>Fused padding and shortcut averaging in the encoder<a class="headerlink" href="#fused-padding-and-shortcut-averaging-in-the-encoder" title="Link to this heading">#</a></h4>
+<p>The encoder maps pixels into latents by reducing spatial dimensions. A downsampling block processes its input through residual blocks and strided convolutions, then adds an averaged shortcut. BF16 Wan VAE makes a full tensor copy to lay out each of these intermediates.</p>
+<p>The first copy prepares the spatial stride-2 convolution. Let <span class="math notranslate nohighlight">\(a\)</span> be the last residual block’s convolution output and <span class="math notranslate nohighlight">\(s\)</span> its shortcut. BF16 Wan VAE first materializes <span class="math notranslate nohighlight">\(u=a+s\)</span>, then copies <span class="math notranslate nohighlight">\(u\)</span> into a buffer with an extra zero row at the bottom and zero column at the right. WinoVAE combines the addition and padding into one write. For each frame and channel, it produces</p>
+<p><a id="eq-padded-residual"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+p_{i,j}=
+\begin{cases}
+a_{i,j}+s_{i,j}, &amp; 0\le i\lt H,\quad 0\le j\lt W,\\
+0, &amp; i=H\ \text{or}\ j=W.
+\end{cases}
+\qquad (2)
+\end{split}\]</div>
+<p>The stride-2 convolution consumes the padded sum in <a href="#eq-padded-residual">Eq. 2</a> directly. This removes the write and reread of the unpadded sum <span class="math notranslate nohighlight">\(u\)</span> while retaining the same padding and convolution.</p>
+<p>The second copy is in the downsampling block’s averaged shortcut. Let <span class="math notranslate nohighlight">\(r\)</span> be the block input, and let <span class="math notranslate nohighlight">\(f_t\)</span> and <span class="math notranslate nohighlight">\(f_s\)</span> be the temporal and spatial reduction factors. BF16 Wan VAE gathers each <span class="math notranslate nohighlight">\(f_t\times f_s\times f_s\)</span> neighborhood into channels using <code class="docutils literal notranslate"><span class="pre">reshape</span></code>, <code class="docutils literal notranslate"><span class="pre">permute</span></code>, and <code class="docutils literal notranslate"><span class="pre">contiguous</span></code>, then averages groups of</p>
+<p><a id="eq-shortcut-group-size"></a></p>
+<div class="math notranslate nohighlight">
+\[
+g=\frac{C_{\mathrm{in}}f_tf_s^2}{C_{\mathrm{out}}}
+\qquad (3)
+\]</div>
+<p>values. The <code class="docutils literal notranslate"><span class="pre">contiguous</span></code> operation copies the rearranged tensor. With spatial reduction by two, no temporal reduction, and twice as many output channels, <a href="#eq-shortcut-group-size">Eq. 3</a> gives <span class="math notranslate nohighlight">\(g=2\)</span>. One input channel’s 2 × 2 patch supplies two output channels:</p>
+<p><a id="eq-shortcut-average"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+A(r)_{2c,t,i,j}
+ &amp;=\tfrac12\bigl(r_{c,t,2i,2j}+r_{c,t,2i,2j+1}\bigr),\\
+A(r)_{2c+1,t,i,j}
+ &amp;=\tfrac12\bigl(r_{c,t,2i+1,2j}+r_{c,t,2i+1,2j+1}\bigr).
+\end{aligned}
+\qquad (4)
+\end{split}\]</div>
+<p>WinoVAE reads the source elements in <a href="#eq-shortcut-average">Eq. 4</a> directly instead of materializing the rearrangement. The same kernel computes the mean and adds it to the main path’s convolution output <span class="math notranslate nohighlight">\(z\)</span> and deferred bias <span class="math notranslate nohighlight">\(b\)</span>:</p>
+<p><a id="eq-downsample-add"></a></p>
+<div class="math notranslate nohighlight">
+\[
+y_{c,t,i,j}=z_{c,t,i,j}+b_c+A(r)_{c,t,i,j}.
+\qquad (5)
+\]</div>
+<p>Other reduction factors use their corresponding groups, including the leading temporal zeros in BF16 Wan VAE when needed. The optimization preserves the grouping and averaging operation while removing the rearrangement buffer and separate addition passes. The timing of these changes appears in the <a class="reference internal" href="#impact-of-the-optimizations">incremental measurements</a>.</p>
+</section>
+<section id="first-frame-convolution-with-zero-temporal-history">
+<h4>First-frame convolution with zero temporal history<a class="headerlink" href="#first-frame-convolution-with-zero-temporal-history" title="Link to this heading">#</a></h4>
+<p>A causal 3 × 3 × 3 convolution can be written as three spatial convolutions. Split its weights into temporal slices <span class="math notranslate nohighlight">\(W_0\)</span>, <span class="math notranslate nohighlight">\(W_1\)</span>, and <span class="math notranslate nohighlight">\(W_2\)</span>, each containing a 3 × 3 spatial filter for every input/output-channel pair. Then</p>
+<p><a id="eq-causal-convolution"></a></p>
+<div class="math notranslate nohighlight">
+\[
+y_t=W_0\ast x_{t-2}+W_1\ast x_{t-1}+W_2\ast x_t+b,
+\qquad (6)
+\]</div>
+<p>where <span class="math notranslate nohighlight">\(\ast\)</span> denotes spatial convolution with summation over input channels. The first two inputs are earlier feature frames, supplied from the causal history when available.</p>
+<p><a id="figure-4"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/causal_first_frame.png"><img alt="Temporal slices each contribute a spatial convolution. At the first frame, the earlier inputs are zero and only the current frame contributes." src="../../_images/causal_first_frame.png" style="width: 390px;" />
+</a>
+</div>
+<p><em>Figure 4. Splitting a causal 3D convolution along time. Each highlighted patch represents a 3 × 3 spatial neighborhood, with the same operation across all input channels. At sequence start, the two earlier feature frames are zero padding. Their convolution terms vanish. Bias is added once in either case.</em></p>
+<p>At sequence start, <span class="math notranslate nohighlight">\(x_{-2}=x_{-1}=0\)</span>, so <a href="#eq-causal-convolution">Eq. 6</a> reduces to</p>
+<p><a id="eq-first-frame"></a></p>
+<div class="math notranslate nohighlight">
+\[
+y_0=W_2\ast x_0+b.
+\qquad (7)
+\]</div>
+<p>WinoVAE evaluates <a href="#eq-first-frame">Eq. 7</a> by selecting the current-frame weight slice <span class="math notranslate nohighlight">\(W_2\)</span> and running a 2D convolution with the original spatial padding and bias. It avoids assembling a three-frame input and executing the two zero-valued temporal contributions. This is a threefold reduction in convolution products for that output, before accounting for kernel overhead.</p>
+<p>For an image-only decode, this first-frame case applies throughout the decoder. In a video, later frames need their history and use the full temporal computation. A one-frame chunk with nonzero history still needs all three temporal contributions. The image and video gains are measured separately in the <a class="reference internal" href="#impact-of-the-optimizations">incremental measurements</a>.</p>
+</section>
+</section>
+<section id="folding-a-3-3-filter-into-2-2-filters">
+<h3>Folding a 3 × 3 filter into 2 × 2 filters<a class="headerlink" href="#folding-a-3-3-filter-into-2-2-filters" title="Link to this heading">#</a></h3>
+<p>Nearest-neighbor 2× upsampling repeats each source pixel in a 2 × 2 block. A subsequent 3 × 3 convolution reads only four distinct input values. Instead of multiplying each copy separately, WinoVAE sums the weights that multiply the same value. The resulting 2 × 2 filter operates on the original low-resolution input.</p>
+<p><a id="figure-5"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/upsample_fold.png"><img alt="The same low-resolution input follows two paths: upsample then convolve with a 3 by 3 filter, or convolve with a folded 2 by 2 filter. The highlighted window contains four distinct pixel values." src="../../_images/upsample_fold.png" style="width: 420px;" />
+</a>
+</div>
+<p><em>Figure 5. Equivalent computations of one output for one input/output-channel pair. The upper path repeats each input pixel into a 2 × 2 block, then applies the 3 × 3 filter to the dashed window. The lower path applies a folded 2 × 2 filter to the original input. In the highlighted window, four weights multiply A, two multiply B, two multiply C, and one multiplies D. Summing each group gives the lower filter and the same output <span class="math notranslate nohighlight">\(y\)</span> in exact arithmetic. This example shows the odd-row, odd-column output phase (zero-based). The symbol <span class="math notranslate nohighlight">\(\ast\)</span> denotes convolution.</em></p>
+<p>The grouping depends on whether the output row and column are even or odd. These four combinations are the <strong>output phases</strong>. WinoVAE prepares one 2 × 2 filter per phase and packs them into one convolution with <span class="math notranslate nohighlight">\(C_{\mathrm{in}}\)</span> input channels and <span class="math notranslate nohighlight">\(4C_{\mathrm{out}}\)</span> output channels. A gather interleaves the four channel groups into the enlarged image, using phase-dependent spatial offsets to preserve the original zero padding. The gather also adds the convolution bias and the upsampling block’s shortcut.</p>
+<p>This replaces nine products per output and channel pair with four, approaching a 2.25× arithmetic reduction on large images. The padded low-resolution convolution computes some unused border values, so the implementation’s reduction is slightly smaller. It also avoids materializing the repeated input at four times the spatial size. Preparing the weight sums once preserves the convolution in exact arithmetic but changes floating-point rounding.</p>
+</section>
+<section id="winograd-minimal-filtering">
+<h3>Winograd minimal filtering<a class="headerlink" href="#winograd-minimal-filtering" title="Link to this heading">#</a></h3>
+<p>The example below is Winograd’s <span class="math notranslate nohighlight">\(F(2,3)\)</span> minimal-filtering algorithm, reproduced in <a class="reference external" href="https://arxiv.org/pdf/1509.09308#page=2">Lavin and Gray, <em>Fast Algorithms for Convolutional Neural Networks</em>, Section 4.1, Eq. (5)</a>.</p>
+<p>Consider one channel and a three-tap filter. The inputs overlap between neighboring outputs:</p>
+<p><a id="eq-direct-f23"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+y_0 &amp;= d_0g_0+d_1g_1+d_2g_2,\\
+y_1 &amp;= d_1g_0+d_2g_1+d_3g_2.
+\end{aligned}
+\qquad (8)
+\end{split}\]</div>
+<p>Direct convolution in <a href="#eq-direct-f23">Eq. 8</a> computes six products. Winograd’s <span class="math notranslate nohighlight">\(F(2,3)\)</span> construction computes four:</p>
+<p><a id="eq-winograd-f23"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+m_0&amp;=(d_0-d_2)g_0,\\
+m_1&amp;=(d_1+d_2)(g_0+g_1+g_2)/2,\\
+m_2&amp;=(d_2-d_1)(g_0-g_1+g_2)/2,\\
+m_3&amp;=(d_1-d_3)g_2.
+\end{aligned}
+\qquad (9)
+\end{split}\]</div>
+<p>The outputs are recovered with <span class="math notranslate nohighlight">\(y_0=m_0+m_1+m_2\)</span> and <span class="math notranslate nohighlight">\(y_1=m_1-m_2-m_3\)</span>. Substituting the products from <a href="#eq-winograd-f23">Eq. 9</a> into these expressions recovers <a href="#eq-direct-f23">Eq. 8</a>. WinoVAE computes each transformed filter variant on first use and caches it for reuse. If the weights change, the next use rebuilds the transform. Input combinations and reconstruction are evaluated for each tile.</p>
+<p>In <span class="math notranslate nohighlight">\(F(m,r)\)</span>, <span class="math notranslate nohighlight">\(m\)</span> is the number of outputs and <span class="math notranslate nohighlight">\(r\)</span> the filter length. The construction replaces <span class="math notranslate nohighlight">\(mr\)</span> direct products with <span class="math notranslate nohighlight">\(m+r-1\)</span> transformed products. “Direct” below means ordinary convolution without the Winograd transforms.</p>
+<p><a id="figure-6"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/transform_stages.png"><img alt="Winograd input and filter transforms feed products, then an output transform reconstructs the tile" src="../../_images/transform_stages.png" style="width: 360px;" />
+</a>
+</div>
+<p><em>Figure 6. The one-dimensional construction. The fixed matrices B, G, and A implement input transformation, filter transformation, and reconstruction. WinoVAE transforms filters on first use and caches them for reuse. Input and output transforms run per tile on ordinary GPU execution units. With multiple channels, the product stage can use batched GEMMs on Tensor Cores. Each product index identifies one transform coordinate.</em></p>
+<section id="batched-gemms-across-winograd-tiles">
+<h4>Batched GEMMs across Winograd tiles<a class="headerlink" href="#batched-gemms-across-winograd-tiles" title="Link to this heading">#</a></h4>
+<p>With multiple input channels, each <span class="math notranslate nohighlight">\(m_i\)</span> becomes a sum of products over channels. We can evaluate the same coordinate <span class="math notranslate nohighlight">\(i\)</span> for many tiles in one GEMM. Put each tile’s transformed input channels in a row of <span class="math notranslate nohighlight">\(V_i\)</span>, and the transformed filters in <span class="math notranslate nohighlight">\(U_i\)</span>:</p>
+<p><a id="eq-coordinate-gemm"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+M_i &amp;= V_iU_i,\\
+V_i &amp;: N_{\mathrm{tiles}}\times C_{\mathrm{in}},\\
+U_i &amp;: C_{\mathrm{in}}\times C_{\mathrm{out}}.
+\end{aligned}
+\qquad (10)
+\end{split}\]</div>
+<p>The subscript 0 in <span class="math notranslate nohighlight">\(V_0\)</span> selects the input combination for <span class="math notranslate nohighlight">\(m_0\)</span> in <a href="#eq-winograd-f23">Eq. 9</a>. Its coefficients are <span class="math notranslate nohighlight">\((1,0,-1,0)\)</span> over a four-sample window. Figure 7 applies those coefficients at two window positions. Both resulting rows multiply the same filter matrix <span class="math notranslate nohighlight">\(U_0\)</span>, whose entries are the <span class="math notranslate nohighlight">\(g_0\)</span> weights for each input/output-channel pair. Each of the other three products uses its own input combination and filter matrix. Together the four GEMMs supply the terms for reconstructing both output pairs.</p>
+<p><a id="figure-7"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/channel_flow.png"><img alt="Tile A places weights +1 and −1 at positions 0 and 2. Tile B shifts the same weights to positions 2 and 4. These differences form rows of V₀." src="../../_images/channel_flow.png" style="width: 430px;" />
+</a>
+</div>
+<p><em>Figure 7. Each <span class="math notranslate nohighlight">\(\mathbf{x}_j\)</span> is the row vector of input channels at spatial position <span class="math notranslate nohighlight">\(j\)</span>. Shading marks the four samples in each tile. The shared sample <span class="math notranslate nohighlight">\(\mathbf{x}_2\)</span> contributes with opposite signs in the two tiles. Each entry in the resulting <span class="math notranslate nohighlight">\(V_0\)</span> row is the difference for one input channel.</em></p>
+<p>The important reuse is across outputs within a tile. Overlapping tiles still read shared input samples, but their reconstructed outputs are disjoint. Applying the one-dimensional construction along both rows and columns gives a two-dimensional Winograd convolution, denoted <span class="math notranslate nohighlight">\(F(h\times w, h_f\times w_f)\)</span>. Here, <span class="math notranslate nohighlight">\(h\)</span> and <span class="math notranslate nohighlight">\(w\)</span> are the <strong>output tile height and width</strong>, and <span class="math notranslate nohighlight">\(h_f\)</span> and <span class="math notranslate nohighlight">\(w_f\)</span> are the <strong>filter height and width</strong>. For stride 1 and no dilation, the required input tile has dimensions <span class="math notranslate nohighlight">\((h+h_f-1)\times(w+w_f-1)\)</span>, as shown in Figure 8.</p>
+<p><a id="figure-8"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/spatial_tiles.png"><img alt="Two-dimensional Winograd notation for the input patch, filter and output tile dimensions" src="../../_images/spatial_tiles.png" style="width: 390px;" />
+</a>
+</div>
+<p><em>Figure 8. In <span class="math notranslate nohighlight">\(F(h\times w,h_f\times w_f)\)</span>, the first pair gives the output tile dimensions and the second gives the filter dimensions. The input extends far enough to cover the last filter position along each axis (unit stride and unit dilation).</em></p>
+<p>For <span class="math notranslate nohighlight">\(F(2\times2,3\times3)\)</span>, a 4 × 4 input patch produces a 2 × 2 output tile through 16 channel dot products instead of 36. For <span class="math notranslate nohighlight">\(F(4\times4,3\times3)\)</span>, a 6 × 6 input patch produces 4 × 4 outputs through 36 dot products instead of 144. Below, <strong>spatial F2</strong> and <strong>spatial F4</strong> abbreviate these two-dimensional constructions. More generally, spatial Fm means <span class="math notranslate nohighlight">\(F(m\times m,3\times3)\)</span>. Temporal or width-only Fm means the one-dimensional <span class="math notranslate nohighlight">\(F(m,3)\)</span> along time or width, respectively.</p>
+<p>For a 360 × 640 feature frame with 256 input and output channels, spatial F2 produces 57,600 tiles. Each of its 16 coordinate GEMMs multiplies a 57,600 × 256 matrix by a 256 × 256 matrix. F4 produces 14,400 tiles and uses 36 GEMMs. The coordinate index is the batch dimension, so these are batched GEMMs rather than a separate launch for every tile.</p>
+<p><a id="figure-9"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/coordinate_gemm.png"><img alt="Input and filter transforms produce 16 pairs of coordinate matrices for GEMMs; the output transform reconstructs tile A from one row of every product" src="../../_images/coordinate_gemm.png" style="width: 680px;" />
+</a>
+</div>
+<p><em>Figure 9. Follow tile A (green) through the 16 coordinate GEMMs for spatial F2. Its 4 × 4 input patch supplies one row to each <span class="math notranslate nohighlight">\(V_i\)</span>. Each <span class="math notranslate nohighlight">\(U_i\)</span> holds the corresponding coefficients of the 3 × 3 filters. WinoVAE transforms these filters on first use and caches them for reuse. The green lines gather tile A’s row from every product <span class="math notranslate nohighlight">\(M_i = V_iU_i\)</span>. The output transform combines those 16 rows into a 2 × 2 tile for each output channel. Tile B (orange) and the tiles below it use the same filters and occupy their own rows.</em></p>
+<p>The same idea applies along time. Temporal F4 combines four current frames and two history frames into six spatial-convolution problems, replacing twelve direct temporal contributions. Combined with spatial F4, the product count is <span class="math notranslate nohighlight">\(6\times36/(4\times16)=3.375\)</span> per output and input/output-channel pair, compared with 27 for direct 3D convolution. This eightfold arithmetic reduction applies to that convolution. A complete decoder still includes transforms and other layers, and some levels have too few frames available to use temporal F4.</p>
+</section>
+<section id="interpolation-points-and-fp16-intermediate-storage">
+<h4>Interpolation points and FP16 intermediate storage<a class="headerlink" href="#interpolation-points-and-fp16-intermediate-storage" title="Link to this heading">#</a></h4>
+<p>Model precision and intermediate precision are separate choices. WinoVAE keeps BF16 model inputs and outputs but stores transformed intermediates in FP16. Both formats occupy 16 bits. FP16 spends three more bits on the fraction, giving roughly eightfold finer spacing in its normal range, in exchange for a narrower exponent range.</p>
+<p>Winograd evaluates polynomials at fixed interpolation points. It reconstructs the result from products of the evaluated values. The point set determines the transform coefficients. Different sets give the same convolution in exact arithmetic but change the sizes of the transformed values and how they cancel during reconstruction. The <a class="reference internal" href="#winograd-transforms-from-polynomial-interpolation">appendix</a> derives the transforms, and <a href="#eq-reconstruction-error">Eq. 14</a> shows how product error reaches the output.</p>
+<p>We searched for points that reduce rounding sensitivity across the input, filter, and output transforms together. A continuous numerical search found a low-error set. A separate fraction grid found the nearby set <span class="math notranslate nohighlight">\(0,\pm3/2,\pm5/8,\infty\)</span>, which WinoVAE uses for spatial F4. The search does not prove global optimality. The <a class="reference internal" href="../media/winovae/measurement_notes.html#precision-study"><span class="std std-ref">measurement notes</span></a> give the sensitivity objective and search procedure. The <a class="reference internal" href="#spatial-winograd-rounding-error">single-convolution simulations</a> report the measured errors.</p>
+<p>The temporal <span class="math notranslate nohighlight">\(F(4,3)\)</span> transform uses a different set: <span class="math notranslate nohighlight">\(0,1,-1,2,-1/2,\infty\)</span>. Its transformed inputs, weights, and products also use FP16 storage. The point search and isolated error measurements in Table 1 apply only to spatial F4.</p>
+<p>We also evaluated larger spatial tiles with balanced transform ranges. That balancing rescales input and filter coordinates by powers of two and compensates in the output transform. It prevents some underflow and subnormal precision loss, but cannot add fraction bits.</p>
+</section>
+<section id="spatial-winograd-rounding-error">
+<h4>Spatial Winograd rounding error<a class="headerlink" href="#spatial-winograd-rounding-error" title="Link to this heading">#</a></h4>
+<p>The simulation in Table 1 compares storage formats and point sets for one spatial F4 convolution.</p>
+<p><a id="table-spatial-precision"></a></p>
+<p><em>Table 1. Spatial-F4 simulation with BF16-rounded Gaussian source tensors. V, U, and M are rounded to the indicated storage type. Other arithmetic uses FP64. Ranges cover three held-out seeds. Final output rounding is excluded.</em></p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head text-left"><p>Spatial F4 points</p></th>
+<th class="head text-right"><p>FP16 error</p></th>
+<th class="head text-right"><p>BF16 error</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td class="text-left"><p>0, 1, −1, 2, −1/2, ∞</p></td>
+<td class="text-right"><p>0.2468 to 0.2486%</p></td>
+<td class="text-right"><p>1.958 to 1.977%</p></td>
+</tr>
+<tr class="row-odd"><td class="text-left"><p>Best-found continuous set</p></td>
+<td class="text-right"><p>0.1657 to 0.1674%</p></td>
+<td class="text-right"><p>1.331 to 1.335%</p></td>
+</tr>
+<tr class="row-even"><td class="text-left"><p>Implemented: 0, ±3/2, ±5/8, ∞</p></td>
+<td class="text-right"><p>0.1699 to 0.1716%</p></td>
+<td class="text-right"><p>1.362 to 1.365%</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The implemented fractions retain nearly all the accuracy benefit of the continuous search and reduce simulated rounding error compared with the point set used for temporal F4. Their effect on runtime would require a separate timing comparison.</p>
+<p>Larger tiles increase the numerical difficulty. In separate simulations, F6 reached about 0.73% FP16 storage error and optimized F8 about 4.0%, even after balancing the transform ranges. F4 provided a more useful combination of arithmetic reduction and accuracy for this implementation.</p>
+</section>
+<section id="winograd-arithmetic-and-workspace-per-output-pixel">
+<h4>Winograd arithmetic and workspace per output pixel<a class="headerlink" href="#winograd-arithmetic-and-workspace-per-output-pixel" title="Link to this heading">#</a></h4>
+<p>The next obstacle is data movement. A direct cuDNN implicit-GEMM kernel computes a matrix multiplication using convolution patches assembled on demand, without storing the expanded input matrix. A Winograd implementation that materializes transformed inputs V and products M pays for those buffers as well as the transforms.</p>
+<p>Figure 10 compares these costs for 1024 input and output channels. The arithmetic curve falls rapidly with tile size. Transform work grows, however, and runs on ordinary GPU execution units rather than Tensor Cores. Counting their FLOPs together would hide that difference.</p>
+<p><a id="figure-10"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/cost_flops.png"><img alt="GEMM arithmetic falls with tile size while transform work grows" src="../../_images/cost_flops.png" style="width: 460px;" />
+</a>
+</div>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/cost_workspace.png"><img alt="Extra transformed-input and product workspace per output pixel" src="../../_images/cost_workspace.png" style="width: 460px;" />
+</a>
+</div>
+<p><em>Figure 10. Analytical costs per output pixel across all 1024 channels, with FP16 V and M. The axis labels <span class="math notranslate nohighlight">\(F(m\times m)\)</span> denote <span class="math notranslate nohighlight">\(F(m\times m,3\times3)\)</span> spatial convolutions. Transform counts use illustrative interpolation points. The lower panel measures extra high-bandwidth memory (HBM) capacity, not bytes transferred.</em></p>
+<p>For equal channel counts <span class="math notranslate nohighlight">\(C\)</span>, direct spatial convolution takes <span class="math notranslate nohighlight">\(18C^2\)</span> FLOPs per output pixel, counting a multiply-add as two. Winograd’s GEMMs take <span class="math notranslate nohighlight">\(2C^2(m+2)^2/m^2\)</span>. At 1024 channels, this is 18.9 million FLOPs for direct convolution, 8.4 million for F2, and 4.7 million for F4.</p>
+<p>The V and M buffers occupy <span class="math notranslate nohighlight">\(4C(m+2)^2/m^2\)</span> bytes per output pixel. That is 16 KiB for F2 and 9 KiB for F4 at 1024 channels, or 16 and 9 bytes per channel. Reading and writing both buffers doubles those bytes before cache effects: 32 KiB and 18 KiB per pixel. Original inputs, outputs, weights, and library workspace are outside this count. A fused kernel can avoid an intermediate round trip if it retains those values on chip.</p>
+</section>
+<section id="convolution-kernel-selection-by-layer-shape">
+<h4>Convolution kernel selection by layer shape<a class="headerlink" href="#convolution-kernel-selection-by-layer-shape" title="Link to this heading">#</a></h4>
+<p>GEMM work grows with <span class="math notranslate nohighlight">\(C_{\mathrm{in}}C_{\mathrm{out}}\)</span>, while intermediate traffic grows with the individual channel counts. At high channel counts, reducing GEMM work can save more time than the transforms add. Later, when the feature maps are larger and channel counts smaller, eliminating memory passes becomes more important.</p>
+<p>The two-dimensional paths apply Winograd along both height and width: <span class="math notranslate nohighlight">\(F(2\times2,3\times3)\)</span> uses cuBLAS batched GEMMs, while <span class="math notranslate nohighlight">\(F(4\times4,3\times3)\)</span> uses specialized Blackwell kernels in this comparison. The final 256-output-channel level uses a different decomposition: one-dimensional <span class="math notranslate nohighlight">\(F(2,3)\)</span> along width, with direct filtering along height. This fused kernel keeps intermediates on chip and applies the output transform to accumulated GEMM sums held in Blackwell’s Tensor Memory, an on-chip store for Tensor Core accumulators.</p>
+<p>cuDNN’s Winograd algorithms apply within a convolution. Folding upsampling and writing causal history during fused normalization require changes across operation boundaries. WinoVAE combines those changes with its own spatial and temporal transforms, and retains cuDNN where it runs faster. <a class="reference external" href="https://docs.nvidia.com/deeplearning/cudnn/backend/v9.8.0/api/cudnn-ops-library.html#cudnnconvolutionfwdalgo-t">cuDNN convolution algorithms</a></p>
+<p><a id="figure-11"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/cudnn_sweep.png"><img alt="Speedup over cuDNN for two-dimensional Winograd and fused width-only Winograd with direct height filtering" src="../../_images/cudnn_sweep.png" style="width: 470px;" />
+</a>
+</div>
+<p><em>Figure 11. Different implementations of the same spatial 3 × 3 convolution on one GB200, using random FP16 operands and four input frames. Blue and orange apply two-dimensional Winograd. Green applies one-dimensional Winograd along width and direct filtering along height in a fused kernel. Each timing includes transforms and reconstruction. Values above the horizontal dashed line beat direct cuDNN. The green series was measured only at 256 channels and the shown sizes.</em></p>
+<p>At 1024 channels, spatial F4 is 1.8 to 2.4× faster than cuDNN. At 512 channels the gain falls to 1.3 to 1.7×. At 256 channels, unfused F4 is slower than cuDNN from 180 × 320 upward. For a 360 × 640 feature map it takes 858.2 µs, against 654.8 µs for cuDNN. The fused width-only F2 kernel finishes in 516.7 µs, 1.66× faster than unfused F4 even though it computes about 2.7× as many products. It beats cuDNN by 1.27 to 1.35× across the tested 256-channel sizes. Applying Winograd along width reduces the product count from nine to six per output pixel and input/output channel pair. Fusion keeps the transformed inputs and products on chip.</p>
+<p>WinoVAE selects a path using the channel count, feature-map dimensions, and number of frames at each decoder level. At the 1024-channel levels in Table 2 that produce one frame per chunk, spatial F2 groups the current frame and its two history frames along the GEMM reduction dimension. The cuBLAS path runs separate input and output transforms around batched GEMMs. On compute capability 10.x, specialized spatial F4 applies to eligible maps with at least 512 input channels and at most <span class="math notranslate nohighlight">\(360 \times 640\)</span> pixels. Fused width F2 covers 256-output-channel layers with eligible input channels, a height divisible by 8, and a width divisible by 32.</p>
+<p><a id="table-kernel-selection"></a></p>
+<p><em>Table 2. Representative steady-state routing on Blackwell GPUs with compute capability 10.x, for one latent frame per chunk at 720p. The first chunk and layers with other dimensions can use different paths.</em></p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head text-left"><p>Decoder level</p></th>
+<th class="head text-right"><p>Frames</p></th>
+<th class="head text-left"><p>Convolution path</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td class="text-left"><p>Mid and first up block: 1024 channels</p></td>
+<td class="text-right"><p>1</p></td>
+<td class="text-left"><p>Spatial F2. Temporal taps in the channel reduction</p></td>
+</tr>
+<tr class="row-odd"><td class="text-left"><p>Next up block: 1024 channels</p></td>
+<td class="text-right"><p>2</p></td>
+<td class="text-left"><p>Temporal F2 + spatial F4</p></td>
+</tr>
+<tr class="row-even"><td class="text-left"><p>Next up block: 512 channels</p></td>
+<td class="text-right"><p>4</p></td>
+<td class="text-left"><p>Temporal F4 + spatial F4</p></td>
+</tr>
+<tr class="row-odd"><td class="text-left"><p>Final residual level: 256 output channels</p></td>
+<td class="text-right"><p>4</p></td>
+<td class="text-left"><p>Temporal F4 + fused width F2. Direct height filtering</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+</section>
+<section id="impact-of-the-optimizations">
+<h3>Impact of the optimizations<a class="headerlink" href="#impact-of-the-optimizations" title="Link to this heading">#</a></h3>
+<p>On one GB200, successive optimizations took a 189-frame 720p decode from 5.96 s to 3.16 s before the first Winograd change. Fusing RMSNorm and SiLU was the largest measured step, from 5.96 s to 4.25 s. Folding upsampling and gathering the output phases took the decode from 4.22 s to 3.36 s. The first Winograd change brought it to 2.40 s, and the next frame-operations change to 2.36 s.</p>
+<p>On the encoder, the final step fused padding and shortcut averaging alongside block-exit Winograd combines and deferred biases. That group reduced 720p encode time from 921 ms to 741 ms. For one 1024 × 1024 image, the separate first-frame rewrite reduced decode time from 20.95 ms to 9.17 ms. In the 189-frame video, the first-frame rewrite saved about 6 ms.</p>
+<p><a id="figure-12"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/incremental_latency.png"><img alt="GB200 encode and decode latency across successive optimization stages, with decode falling from 5.96 to 2.36 seconds" src="../../_images/incremental_latency.png" style="width: 610px;" />
+</a>
+</div>
+<p><em>Figure 12. Median GPU time across successive 189-frame 720p benchmark runs on one GB200. Each point measures the complete encoder or decoder at that stage. The separate 1.61-second decode marker came from a later measurement and has no per-change attribution.</em></p>
+</section>
+</section>
+<section id="results">
+<h2>Results<a class="headerlink" href="#results" title="Link to this heading">#</a></h2>
+<section id="standalone-encoder-and-decoder-latency">
+<h3>Standalone encoder and decoder latency<a class="headerlink" href="#standalone-encoder-and-decoder-latency" title="Link to this heading">#</a></h3>
+<p>The standalone benchmark uses 189 frames at 1280 × 720 with seeded random inputs and weights at Cosmos3 VAE dimensions. Both implementations ran on the same B300. Times are median GPU spans from the first to last kernel under CUDA-graph replay.</p>
+<p><a id="table-component-latency"></a></p>
+<p><em>Table 3. Standalone VAE latency for 189 frames at 1280 × 720 using the same TensorRT LLM revision as the Sim-Bimanual test.</em></p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head text-left"><p>GPU</p></th>
+<th class="head text-right"><p>BF16 encode</p></th>
+<th class="head text-right"><p>WinoVAE encode</p></th>
+<th class="head text-right"><p>BF16 decode</p></th>
+<th class="head text-right"><p>WinoVAE decode</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td class="text-left"><p>B300</p></td>
+<td class="text-right"><p>1.427 s</p></td>
+<td class="text-right"><p>0.440 s</p></td>
+<td class="text-right"><p>4.356 s</p></td>
+<td class="text-right"><p>1.235 s</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>On B300, WinoVAE is <strong>3.53× faster for decode</strong> and <strong>3.24× faster for encode</strong>. Both decoders process one latent frame per chunk. Both encoders start with one input frame, then process four frames per pass in BF16 Wan VAE and up to 24 in WinoVAE. The encode speedup includes this change from 48 to 9 encoder passes.</p>
+</section>
+<section id="end-to-end-generation-latency-on-b300">
+<h3>End-to-end generation latency on B300<a class="headerlink" href="#end-to-end-generation-latency-on-b300" title="Link to this heading">#</a></h3>
+<p>On one B300, WinoVAE reduced the median time to generate 901 frames at 832 × 480 from <strong>20.49 to 14.09 seconds</strong>, a <strong>31.2% reduction</strong>. Both runs used the released Cosmos3-Nano-Sim-Bimanual checkpoint and four-step schedule, identical inputs, and transformer CUDA graphs. Guardrails were disabled in both runs. The baseline streamed the stock BF16 Wan VAE through a benchmark adapter with the same chunk boundaries and output handoff as WinoVAE. For each backend, we timed five generation runs after two warmups. <a class="reference download internal" download="" href="../../_downloads/6d9b80047e460fbdcfb430e3850a2e58/bench_sim_bimanual.py"><span class="xref download myst">End-to-end benchmark script</span></a> · <a class="reference internal" href="../media/winovae/measurement_notes.html#run-the-paired-benchmark"><span class="std std-ref">Measurement notes</span></a></p>
+<p>A separate GPU profile of the same workload shows decoder activity falling from <strong>9.63 to 2.41 seconds</strong> over 114 calls. Convolution and its transforms fell from 3.93 to 1.75 seconds while their share of decoder activity rose from 40.8% to 72.6%. One conditioning-frame encode took 5.07 ms with BF16 Wan VAE and 2.16 ms with WinoVAE. The decode savings account for most of the end-to-end improvement.</p>
+<p><a id="figure-13"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/final_profile.png"><img alt="Matched BF16 and WinoVAE decoder GPU activity. Total activity falls from 9.63 to 2.41 seconds." src="../../_images/final_profile.png" style="width: 540px;" />
+</a>
+</div>
+<p><em>Figure 13. Decoder activity on the same 901-frame Sim-Bimanual workload as Figure 1. The bars share a scale and sum CUPTI kernel and memory operations over 114 calls. Each fused kernel is counted in one category. The Other operations category includes GEMMs without a more specific kernel name. Separate unprofiled runs supply the end-to-end wall times.</em></p>
+</section>
+<section id="encoder-and-decoder-accuracy-against-fp32-wan-vae">
+<h3>Encoder and decoder accuracy against FP32 Wan VAE<a class="headerlink" href="#encoder-and-decoder-accuracy-against-fp32-wan-vae" title="Link to this heading">#</a></h3>
+<p>We tested three public 121-frame excerpts at 1280 × 720 using the released Sim-Bimanual VAE weights on B300. The two BF16 encoders processed the same clip, and both decoders received the same BF16-rounded latents from the FP32 reference encoder. This isolates decoder error from encoder differences.</p>
+<p><a id="table-accuracy"></a></p>
+<p><em>Table 4. BF16 Wan VAE → WinoVAE, each compared with FP32 Wan VAE. Relative L2 is the norm of the difference divided by the reference norm. PSNR measures pixel differences in decibels. LPIPS estimates perceptual difference per frame using AlexNet.</em></p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head text-left"><p>Clip</p></th>
+<th class="head text-right"><p>Encode relative L2</p></th>
+<th class="head text-right"><p>Decode relative L2</p></th>
+<th class="head text-right"><p>Decode PSNR (dB)</p></th>
+<th class="head text-right"><p>Decode LPIPS</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td class="text-left"><p>Big Buck Bunny</p></td>
+<td class="text-right"><p>0.560% → 0.494%</p></td>
+<td class="text-right"><p>0.297% → 0.257%</p></td>
+<td class="text-right"><p>60.58 → 61.84</p></td>
+<td class="text-right"><p>8.31e-05 → 6.74e-05</p></td>
+</tr>
+<tr class="row-odd"><td class="text-left"><p>Sintel (official trailer)</p></td>
+<td class="text-right"><p>0.932% → 0.898%</p></td>
+<td class="text-right"><p>0.227% → 0.184%</p></td>
+<td class="text-right"><p>60.16 → 61.97</p></td>
+<td class="text-right"><p>1.72e-04 → 1.19e-04</p></td>
+</tr>
+<tr class="row-even"><td class="text-left"><p>Tears of Steel</p></td>
+<td class="text-right"><p>0.898% → 0.907%</p></td>
+<td class="text-right"><p>0.229% → 0.185%</p></td>
+<td class="text-right"><p>60.99 → 62.83</p></td>
+<td class="text-right"><p>1.02e-04 → 7.34e-05</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><a id="figure-14"></a></p>
+<div align="center">
+<a class="reference internal image-reference" href="../../_images/accuracy_comparison.png"><img alt="The same Big Buck Bunny frame reconstructed by FP32 Wan VAE, BF16 Wan VAE, and WinoVAE." src="../../_images/accuracy_comparison.png" style="width: 690px;" />
+</a>
+</div>
+<p><em>Figure 14. Frame 61 of the Big Buck Bunny excerpt. Every decoder receives the same latents. Each reconstruction is resized for display. Big Buck Bunny © 2008 Blender Foundation / www.bigbuckbunny.org.</em> <a class="reference external" href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a></p>
+<p>Both decoders have comparable error on these excerpts. WinoVAE has slightly lower relative L2 and LPIPS in this decode test, while encode error is close in both directions. <a class="reference internal" href="../media/winovae/measurement_notes.html#trained-checkpoint-accuracy"><span class="std std-ref">Clip sources and measurement protocol</span></a></p>
+</section>
+<section id="frame-buffer-capacity-and-peak-memory">
+<h3>Frame-buffer capacity and peak memory<a class="headerlink" href="#frame-buffer-capacity-and-peak-memory" title="Link to this heading">#</a></h3>
+<p>The transformed tensors in Figure 10 are only part of the memory footprint. WinoVAE also reserves frame buffers to reuse storage across chunks. <code class="docutils literal notranslate"><span class="pre">frame_buffer_chunks</span></code> controls their capacity: smaller buffers wrap more often and need more history copies, but reduce peak allocated memory.</p>
+<p><a id="table-frame-buffer"></a></p>
+<p><em>Table 5. One B300, 189 frames at 1280 × 720, random Cosmos3-sized weights, and one latent frame per chunk. Timing uses CUDA graphs and the median of three CUPTI measurements. Memory is peak PyTorch allocation, expressed in GiB (2³⁰ bytes), rather than reserved allocator capacity.</em></p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head text-right"><p>Buffered chunks</p></th>
+<th class="head text-right"><p>Decode time</p></th>
+<th class="head text-right"><p>Peak allocated memory</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td class="text-right"><p>4</p></td>
+<td class="text-right"><p>1300.2 ms</p></td>
+<td class="text-right"><p>17.48 GiB</p></td>
+</tr>
+<tr class="row-odd"><td class="text-right"><p>2</p></td>
+<td class="text-right"><p>1304.9 ms</p></td>
+<td class="text-right"><p>16.47 GiB</p></td>
+</tr>
+<tr class="row-even"><td class="text-right"><p>1</p></td>
+<td class="text-right"><p>1310.3 ms</p></td>
+<td class="text-right"><p>15.96 GiB</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Reducing capacity from four chunks to one saves 1.52 GiB at a measured latency cost of 0.8%. The spatial Winograd workspace remains allocated at every frame-buffer capacity.</p>
+<p>On the matched 189-frame 720p workload in Table 3, peak allocation on the first B300 decode increased from <strong>12.74 to 17.30 GiB</strong>. Peak encode allocation was <strong>7.09 GiB</strong> with four-frame BF16 Wan VAE chunks and <strong>23.53 GiB</strong> with WinoVAE chunks of up to 24 frames. Both measurements use fresh models, with weights and inputs already resident. <a class="reference internal" href="../media/winovae/measurement_notes.html#memory"><span class="std std-ref">Measurement notes</span></a></p>
+</section>
+</section>
+<section id="benchmark-and-measurement-notes">
+<h2>Benchmark and measurement notes<a class="headerlink" href="#benchmark-and-measurement-notes" title="Link to this heading">#</a></h2>
+<p>Run the standalone benchmark from the TensorRT LLM repository root on an NVIDIA Blackwell GPU with a CUDA-enabled build. It generates random weights and inputs and compares the BF16 Wan VAE and WinoVAE without downloading a checkpoint.</p>
+<p>Timing requires the <code class="docutils literal notranslate"><span class="pre">cupti-python</span></code> and <code class="docutils literal notranslate"><span class="pre">nvidia-cuda-cupti</span></code> packages even with <code class="docutils literal notranslate"><span class="pre">--skip-accuracy</span></code>. Use the versions specified in the development requirements. <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/requirements-dev.txt">Development requirements</a></p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>tests/microbenchmarks/bench_wan_vae.py<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--label<span class="w"> </span>wino<span class="w"> </span>--out-dir<span class="w"> </span>/tmp/wan_vae<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--shapes<span class="w"> </span>t2v_720p_189f<span class="w"> </span>--ops<span class="w"> </span>decode<span class="w"> </span>--skip-accuracy
+</pre></div>
+</div>
+<p>To test trained weights on a clip, install PyAV (<code class="docutils literal notranslate"><span class="pre">av</span></code>), pass <code class="docutils literal notranslate"><span class="pre">--checkpoint</span> <span class="pre">/path/to/vae</span> <span class="pre">--video</span> <span class="pre">/path/to/clip.mp4</span></code>, and omit <code class="docutils literal notranslate"><span class="pre">--skip-accuracy</span></code>. The benchmark uses FP32 Wan VAE as its accuracy reference by default. The chosen frame count must fit the clip. <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tests/microbenchmarks/bench_wan_vae.py">Wan VAE benchmark</a></p>
+<p>The released Cosmos3-Nano-Sim-Bimanual pipeline uses BF16 WinoVAE automatically for encoding and decoding. The fused and Winograd paths covered here use batch size 1 and require the CuTe DSL package (<code class="docutils literal notranslate"><span class="pre">nvidia-cutlass-dsl</span></code>). The kernels compile on first use. The model guide gives the checkpoint, configuration, and full-generation command. <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/94bb5e0b166faf1ac690138e1a8b6dc9c0dad726/examples/visual_gen/models/cosmos3/README.md#L293-L313">Sim-Bimanual forward-dynamics example</a></p>
+<p>The companion notes give the benchmark setups, recorded values, and commands for regenerating the plots. <a class="reference internal" href="../media/winovae/measurement_notes.html"><span class="std std-doc">Measurement notes</span></a></p>
+</section>
+<section id="conclusions">
+<h2>Conclusions<a class="headerlink" href="#conclusions" title="Link to this heading">#</a></h2>
+<p>Fusion saves time by reducing intermediate tensor traffic between convolutions. The 3 × 3-to-2 × 2 filter fold eliminates the enlarged convolution input, and Winograd kernel selection accounts for the different channel counts and feature-map sizes in each layer. In the released Sim-Bimanual workload, the combined changes reduce one-B300 generation time from <strong>20.49 to 14.09 seconds</strong>. The decoder spends about 73% of its remaining GPU activity on convolution and its transforms. Future work could evaluate which of these fusions and convolution kernels carry over to other VisualGen VAEs.</p>
+</section>
+<section id="appendix">
+<h2>Appendix<a class="headerlink" href="#appendix" title="Link to this heading">#</a></h2>
+<section id="winograd-transforms-from-polynomial-interpolation">
+<h3>Winograd transforms from polynomial interpolation<a class="headerlink" href="#winograd-transforms-from-polynomial-interpolation" title="Link to this heading">#</a></h3>
+<p>The transform coefficients come from polynomial arithmetic. To see the construction, take an auxiliary two-element sequence <span class="math notranslate nohighlight">\(a=[a_0,a_1]\)</span> and the three filter coefficients <span class="math notranslate nohighlight">\(g=[g_0,g_1,g_2]\)</span>, and write</p>
+<p><a id="eq-polynomials"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+a(z)&amp;=a_0+a_1z,\\
+g(z)&amp;=g_0+g_1z+g_2z^2.
+\end{aligned}
+\qquad (11)
+\end{split}\]</div>
+<p>The product of the polynomials in <a href="#eq-polynomials">Eq. 11</a>, <span class="math notranslate nohighlight">\(c(z)=a(z)g(z)\)</span>, has four coefficients. Those coefficients are the full convolution of the two sequences, and the coefficient of <span class="math notranslate nohighlight">\(z\)</span> is <span class="math notranslate nohighlight">\(c_1=a_0g_1+a_1g_0\)</span>. The variable <span class="math notranslate nohighlight">\(z\)</span> records coefficient positions. It is not a pixel coordinate.</p>
+<p>Instead of forming all six pairwise products, evaluate the polynomials at <span class="math notranslate nohighlight">\(0\)</span>, <span class="math notranslate nohighlight">\(1\)</span>, and <span class="math notranslate nohighlight">\(-1\)</span>, multiply their values, and also multiply their leading coefficients:</p>
+<p><a id="eq-polynomial-products"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+q_0 &amp;= a_0g_0,\\
+q_+ &amp;= (a_0+a_1)(g_0+g_1+g_2),\\
+q_- &amp;= (a_0-a_1)(g_0-g_1+g_2),\\
+q_\infty &amp;= a_1g_2.
+\end{aligned}
+\qquad (12)
+\end{split}\]</div>
+<p>The notation <span class="math notranslate nohighlight">\(\infty\)</span> means selecting the leading coefficient, not evaluating floating-point arithmetic at infinity. The products in <a href="#eq-polynomial-products">Eq. 12</a> determine all four coefficients of <span class="math notranslate nohighlight">\(c(z)\)</span>:</p>
+<p><a id="eq-interpolation"></a></p>
+<div class="math notranslate nohighlight">
+\[\begin{split}
+\begin{aligned}
+c_0 &amp;= q_0,\\
+c_1 &amp;= (q_+-q_-)/2-q_\infty,\\
+c_2 &amp;= (q_++q_-)/2-q_0,\\
+c_3 &amp;= q_\infty.
+\end{aligned}
+\qquad (13)
+\end{split}\]</div>
+<p>Recovering polynomial coefficients with <a href="#eq-interpolation">Eq. 13</a> from the values in <a href="#eq-polynomial-products">Eq. 12</a> is <strong>interpolation</strong>. Evaluation at <span class="math notranslate nohighlight">\(0\)</span> and <span class="math notranslate nohighlight">\(\pm1\)</span> requires only sums and differences because their powers are zeros, ones, or signs. The interpolation step supplies the fixed factors such as <span class="math notranslate nohighlight">\(1/2\)</span>.</p>
+<p>This example maps two sequence elements to four full-convolution coefficients. To obtain the sliding filter in <a href="#eq-direct-f23">Eq. 8</a>, hold <span class="math notranslate nohighlight">\(g\)</span> fixed and transpose that <span class="math notranslate nohighlight">\(4\times2\)</span> linear map: its transpose maps the four inputs <span class="math notranslate nohighlight">\(d_0,\ldots,d_3\)</span> to <span class="math notranslate nohighlight">\(y_0,y_1\)</span>. Transposing the evaluation and interpolation steps produces the Winograd input and output transforms. The term <span class="math notranslate nohighlight">\(q_0\)</span> contributes <span class="math notranslate nohighlight">\(+q_0\)</span> to <span class="math notranslate nohighlight">\(c_0\)</span> and <span class="math notranslate nohighlight">\(-q_0\)</span> to <span class="math notranslate nohighlight">\(c_2\)</span>. The transposed step combines inputs as <span class="math notranslate nohighlight">\(d_0-d_2\)</span>. This is the first input combination in <a href="#eq-winograd-f23">Eq. 9</a>. The <a class="reference external" href="https://arxiv.org/abs/1509.09308">Cook-Toom construction described by Lavin and Gray</a> generalizes this approach to larger tiles. <!-- codespell:ignore toom --></p>
+<p>For one-dimensional <span class="math notranslate nohighlight">\(F(m,r)\)</span>, the polynomial product has <span class="math notranslate nohighlight">\(m+r-1\)</span> coefficients, so the construction needs that many independent values: four for <span class="math notranslate nohighlight">\(F(2,3)\)</span>, six for <span class="math notranslate nohighlight">\(F(4,3)\)</span>. Applying the six-point construction along both spatial axes gives the 36 coordinates of spatial F4. Other valid point sets give the same convolution in exact arithmetic, but change the transform coefficients, intermediate magnitudes, and cancellation during reconstruction. That changes how much rounding error reaches the output. <a class="reference external" href="https://arxiv.org/abs/1803.10986">Floating-point analysis by Barabasz et al.</a></p>
+</section>
+<section id="rounding-error-in-winograd-reconstruction">
+<h3>Rounding error in Winograd reconstruction<a class="headerlink" href="#rounding-error-in-winograd-reconstruction" title="Link to this heading">#</a></h3>
+<p>The four-product construction in <a href="#eq-winograd-f23">Eq. 9</a> is exact, but its terms can be much larger than the final output. Large intermediate values may cancel during reconstruction while their rounding errors remain. FP32 accumulation cannot recover bits already lost when the GEMM operands were stored.</p>
+<p>For a spatial tile, the input transform <span class="math notranslate nohighlight">\(V=B^TdB\)</span> and filter transform <span class="math notranslate nohighlight">\(U=GgG^T\)</span> create the GEMM operands. Their coefficients can increase magnitudes before storage rounding occurs. The coordinate products accumulate over input channels to form <span class="math notranslate nohighlight">\(M\)</span>. The output transform then reconstructs <span class="math notranslate nohighlight">\(Y=A^TMA\)</span>. If the accumulated error in those coordinates is <span class="math notranslate nohighlight">\(\Delta M\)</span>, its contribution to the output is</p>
+<p><a id="eq-reconstruction-error"></a></p>
+<div class="math notranslate nohighlight">
+\[
+\Delta Y \approx A^T(\Delta M)A + \Delta Y_{\mathrm{out}},
+\qquad (14)
+\]</div>
+<p>In <a href="#eq-reconstruction-error">Eq. 14</a>, <span class="math notranslate nohighlight">\(\Delta Y_{\mathrm{out}}\)</span> represents rounding in reconstruction itself. Errors introduced in V, U, or stored M pass through the output transform. Cancellation can make the exact output small without making the independently rounded errors small. Point optimization must account for the input, filter, and output transforms together. The size of the GEMM operands alone does not determine output error.</p>
+</section>
+</section>
+<section id="references">
+<h2>References<a class="headerlink" href="#references" title="Link to this heading">#</a></h2>
+<p>vLLM-Omni’s Wan VAE work shares several optimizations with WinoVAE, including channels-last layouts, normalization and activation fusion, encoder downsampling improvements, and first-frame 2D convolution. vLLM-Omni incorporated some of our Wan VAE optimizations with different fusion boundaries. <a class="reference external" href="https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/vae_fast_path/">vLLM-Omni fast path</a> · <a class="reference external" href="https://github.com/vllm-project/vllm-omni/pull/7056">Decoder fusions</a> · <a class="reference external" href="https://github.com/vllm-project/vllm-omni/pull/8067">Encoder fusions</a> · <a class="reference external" href="https://github.com/vllm-project/vllm-omni/pull/8179">First-frame convolution</a></p>
+<p>Other related work on VAE kernels and compilation includes Triton operator fusions in fastvae and the layout, chunking, and <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> optimizations in Reactor’s Wan decoder. <a class="reference external" href="https://github.com/Occipital-Labs/fastvae">fastvae</a> · <a class="reference external" href="https://www.reactor.inc/blog/optimizing-wan-decoder">Reactor’s Wan decoder</a></p>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+    <a class="left-prev"
+       href="../../developer-guide/telemetry.html"
+       title="previous page">
+      <i class="fa-solid fa-angle-left"></i>
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">previous</p>
+        <p class="prev-next-title">Telemetry</p>
+      </div>
+    </a>
+    <a class="right-next"
+       href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html"
+       title="next page">
+      <div class="prev-next-info">
+        <p class="prev-next-subtitle">next</p>
+        <p class="prev-next-title">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</p>
+      </div>
+      <i class="fa-solid fa-angle-right"></i>
+    </a>
+</div>
+                </footer>
+              
+            </div>
+            
+            
+
+
+              
+                <dialog id="pst-secondary-sidebar-modal" tabindex="-1"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#abstract">Abstract</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#contents">Contents</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#motivation-and-decoder-architecture">Motivation and decoder architecture</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#decoding-cost-in-cosmos3-video-generation">Decoding cost in Cosmos3 video generation</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#wan-vae-decoder-architecture">Wan VAE decoder architecture</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#methodology">Methodology</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#fusions-and-rewrites">Fusions and rewrites</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#fusion-of-normalization-activation-and-residual-addition">Fusion of normalization, activation, and residual addition</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#fused-padding-and-shortcut-averaging-in-the-encoder">Fused padding and shortcut averaging in the encoder</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#first-frame-convolution-with-zero-temporal-history">First-frame convolution with zero temporal history</a></li>
+</ul>
+</li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#folding-a-3-3-filter-into-2-2-filters">Folding a 3 × 3 filter into 2 × 2 filters</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#winograd-minimal-filtering">Winograd minimal filtering</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#batched-gemms-across-winograd-tiles">Batched GEMMs across Winograd tiles</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#interpolation-points-and-fp16-intermediate-storage">Interpolation points and FP16 intermediate storage</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#spatial-winograd-rounding-error">Spatial Winograd rounding error</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#winograd-arithmetic-and-workspace-per-output-pixel">Winograd arithmetic and workspace per output pixel</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#convolution-kernel-selection-by-layer-shape">Convolution kernel selection by layer shape</a></li>
+</ul>
+</li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#impact-of-the-optimizations">Impact of the optimizations</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#results">Results</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#standalone-encoder-and-decoder-latency">Standalone encoder and decoder latency</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#end-to-end-generation-latency-on-b300">End-to-end generation latency on B300</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#encoder-and-decoder-accuracy-against-fp32-wan-vae">Encoder and decoder accuracy against FP32 Wan VAE</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#frame-buffer-capacity-and-peak-memory">Frame-buffer capacity and peak memory</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#benchmark-and-measurement-notes">Benchmark and measurement notes</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#conclusions">Conclusions</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#appendix">Appendix</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#winograd-transforms-from-polynomial-interpolation">Winograd transforms from polynomial interpolation</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#rounding-error-in-winograd-reconstruction">Rounding error in Winograd reconstruction</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#references">References</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+<a class="footer-brand logo" href="https://www.nvidia.com">
+  <img src="../../_static/nvidia-logo-horiz-rgb-1c-blk-for-screen.svg" class="logo__image only-light" alt="NVIDIA"/>
+  <img src="../../_static/nvidia-logo-horiz-rgb-1c-wht-for-screen.svg" class="logo__image only-dark" alt="NVIDIA"/>
+</a></div>
+      
+        <div class="footer-item">
+
+<div class="footer-links">
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/privacy-policy/">Privacy Policy</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/privacy-center/">Your Privacy Choices</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/terms-of-service/">Terms of Service</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/accessibility/">Accessibility</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/about-nvidia/company-policies/">Corporate Policies</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/product-security/">Product Security</a>
+   | 
+  
+  
+  
+  <a class="external" href="https://www.nvidia.com/en-us/contact/">Contact</a>
+  
+  
+  
+</div>
+</div>
+      
+        <div class="footer-item">
+
+
+
+
+  <p class="copyright">
+    
+      Copyright © 2025, NVidia.
+      <br/>
+    
+  </p>
+</div>
+      
+        <div class="footer-item">
+<div class="extra_footer">
+  
+  <p>Last updated on December 19, 2026.</p>
+  
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
+  
+</div></div>
+      
+    </div>
+  
+  
+  
+</div>
+
+  </footer>
+  </body>
+</html>

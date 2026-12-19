@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +81,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -417,7 +417,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -607,6 +607,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -785,25 +786,27 @@
 </li>
 </ul>
 <section id="rank-imbalance-in-expert-parallel-moe-prefill">
-<span id="1-rank-imbalance-in-expert-parallel-moe-prefill"></span><h2>1. Rank Imbalance in Expert-Parallel MoE Prefill<a class="headerlink" href="#rank-imbalance-in-expert-parallel-moe-prefill" title="Link to this heading">#</a></h2>
+<h2>1. Rank Imbalance in Expert-Parallel MoE Prefill<a class="headerlink" href="#rank-imbalance-in-expert-parallel-moe-prefill" title="Link to this heading">#</a></h2>
 <p>Agentic workloads send long, multi-turn prompts, so prefill holds most of the GPUs in disaggregated serving: TensorRT LLM’s AgentPerf configurations of DeepSeek-V4-Pro on GB300 used 24 context GPUs against 8 or 16 for generation (<a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog26_DeepSeek_V4_on_NVIDIA_Blackwell_Model_Specific_and_Agentic_Workload_Optimizations_in_TensorRT-LLM.html#agentperf-results-and-external-validation">DeepSeek-V4 on NVIDIA Blackwell</a>).</p>
 <section id="expert-parallel-moe">
-<span id="11-expert-parallel-moe"></span><h3>1.1 Expert-Parallel MoE<a class="headerlink" href="#expert-parallel-moe" title="Link to this heading">#</a></h3>
+<h3>1.1 Expert-Parallel MoE<a class="headerlink" href="#expert-parallel-moe" title="Link to this heading">#</a></h3>
 <p>An MoE layer routes each token to <span class="math notranslate nohighlight">\(k\)</span> of its <span class="math notranslate nohighlight">\(E\)</span> experts. EP spreads the experts over <span class="math notranslate nohighlight">\(P\)</span> ranks (one GPU each; EP8 means <span class="math notranslate nohighlight">\(P=8\)</span>), each holding <span class="math notranslate nohighlight">\(H=E/P\)</span> <em>home</em> experts; every invocation <em>dispatches</em> tokens to their experts’ ranks and <em>combines</em> the outputs back (<a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog18_Optimizing_MoE_Communication_with_One_Sided_AlltoAll_Over_NVLink.html">One-Sided AlltoAll over NVLink</a>). Under DEP, each rank contributes its own tokens (tokens/rank, counted before top-<span class="math notranslate nohighlight">\(k\)</span> expansion), and DeepSeek-V4 also runs a <em>shared expert</em> on every token. MegaMoE, the <code class="docutils literal notranslate"><span class="pre">MEGAMOE_CUTEDSL</span></code> backend, is TensorRT LLM’s fused MoE kernel in the CuTe domain-specific language (DSL), after <a class="reference external" href="https://github.com/deepseek-ai/DeepGEMM">DeepGEMM</a>’s Mega MoE design: one persistent kernel runs dispatch, both expert general matrix multiplications (GEMMs) and combine, and synchronizes all ranks, <strong>so every rank finishes with the most loaded one.</strong></p>
 <p>Per layer, the <em>load</em> <span class="math notranslate nohighlight">\(L_r\)</span> of rank <span class="math notranslate nohighlight">\(r\)</span> counts its <em>routes</em> (token-expert assignments), and the rank imbalance ratio is</p>
 <div class="math notranslate nohighlight">
-\[R=\frac{\max_r L_r}{\bar{L}},\qquad 1\le R\le P,\]</div>
+\[
+R=\frac{\max_r L_r}{\bar{L}},\qquad 1\le R\le P,
+\]</div>
 <p>where <span class="math notranslate nohighlight">\(\bar{L}\)</span> is the mean load; <span class="math notranslate nohighlight">\(R-1\)</span> is the <em>excess</em>, and ranks above (below) the mean are <em>hot</em> (<em>cold</em>). On GB200 (EP8, 8,192 tokens/rank, trace-derived routing), MegaMoE without replicas took <span class="math notranslate nohighlight">\(513+1{,}051\thinspace R\)</span> µs per layer, a fit across the 61 MoE layers (Pearson correlation 0.938).</p>
 </section>
 <section id="rank-imbalance-across-workloads-and-layers">
-<span id="12-rank-imbalance-across-workloads-and-layers"></span><h3>1.2 Rank Imbalance Across Workloads and Layers<a class="headerlink" href="#rank-imbalance-across-workloads-and-layers" title="Link to this heading">#</a></h3>
+<h3>1.2 Rank Imbalance Across Workloads and Layers<a class="headerlink" href="#rank-imbalance-across-workloads-and-layers" title="Link to this heading">#</a></h3>
 <p>DeepSeek-V4-Pro’s prefill routing (<a class="reference external" href="https://arxiv.org/abs/2606.19348">DeepSeek-V4 report</a>: 61 MoE layers, <span class="math notranslate nohighlight">\(E=384\)</span>, <span class="math notranslate nohighlight">\(k=6\)</span>) was recorded before load balancing on random tokens and five public workloads: <a class="reference external" href="https://arxiv.org/abs/2110.14168">GSM8K</a>, Massive Multitask Language Understanding (MMLU), IFBench, SciCode and <a class="reference external" href="https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126">agentic coding traces from SemiAnalysis</a>. At EP8, the 61-layer mean of whole-trace <span class="math notranslate nohighlight">\(R\)</span> was 1.40–1.45 for four workloads, 1.69 for GSM8K and 2.00 for random tokens (Figure 1); it ranged over 1.13–2.51 across the agentic traces’ layers, and any two workloads share at most one of their five most imbalanced layers, much as <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog04_Scaling_Expert_Parallelism_in_TensorRT-LLM.html#observation-over-gsm8k-dataset">Part 1</a> saw DeepSeek-R1’s hot layer move between datasets. The means also grow with EP size (Figure 1(b)).</p>
 <p><img alt="Heat strips of per-layer R at EP8 for six workloads, with 61-layer means from 1.40 to 2.00, and lines in which every workload's mean R rises from EP4 to EP8." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_rank_imbalance.svg" /></p>
 <p><em>Figure 1. Rank imbalance ratio R (the most loaded rank’s routed tokens over the mean) of DeepSeek-V4-Pro prefill before load balancing (whole-trace loads, contiguous experts per rank): (a) per MoE layer at EP8, with 61-layer means; (b) 61-layer means at EP4, EP6 and EP8.</em></p>
 <p><strong>Per-invocation load imbalance.</strong> In a mixed trace interleaving the five workloads by request (4,340 requests, 18.2M prefill tokens, 91% agentic), <span class="math notranslate nohighlight">\(R\)</span> per iteration (forward pass) at 8,192 tokens/rank averaged 1.20, 1.44, 1.84 and 2.24 at EP4, EP8, EP16 and EP24, against 1.41 whole-trace at EP8. Most of the skew in a fixed workload mix persists across invocations: a static plan from load history, as in DeepSeek’s <a class="reference external" href="https://github.com/deepseek-ai/EPLB">EPLB</a>, can remove most of it, but not its drift between batches.</p>
 </section>
 <section id="long-tail-distribution-and-hot-expert-replication">
-<span id="13-long-tail-distribution-and-hot-expert-replication"></span><h3>1.3 Long-Tail Distribution and Hot-Expert Replication<a class="headerlink" href="#long-tail-distribution-and-hot-expert-replication" title="Link to this heading">#</a></h3>
+<h3>1.3 Long-Tail Distribution and Hot-Expert Replication<a class="headerlink" href="#long-tail-distribution-and-hot-expert-replication" title="Link to this heading">#</a></h3>
 <p>Expert load is long-tailed (Figure 2): over the mixed trace, the four busiest of 384 experts received 13.02% of a layer’s assignments on average (1.04% if uniform), and 13.6% per iteration (EP8, 16,384 tokens/rank). At EP8, the four busiest home experts of a layer’s hottest rank carried at least that rank’s load above the mean in 59 of the 61 layers.</p>
 <p><img alt="Six panels of the cumulative share of a layer's assignments over experts sorted by load, all bowed above the uniform diagonal; in the mixed trace, the top 4 of 384 experts take 13.02%." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_long_tail.svg" /></p>
 <p><em>Figure 2. Expert load is long-tailed (DeepSeek-V4-Pro, whole datasets): cumulative share of a layer’s assignments over its 384 experts sorted by load. Thin lines: MoE layers; thick: 61-layer average, labeled with the Top-1 to Top-16 shares; dashed: uniform load. Mixed: the mixed trace.</em></p>
@@ -811,13 +814,15 @@
 </section>
 </section>
 <section id="challenges-in-per-layer-expert-replication">
-<span id="2-challenges-in-per-layer-expert-replication"></span><h2>2. Challenges in Per-Layer Expert Replication<a class="headerlink" href="#challenges-in-per-layer-expert-replication" title="Link to this heading">#</a></h2>
+<h2>2. Challenges in Per-Layer Expert Replication<a class="headerlink" href="#challenges-in-per-layer-expert-replication" title="Link to this heading">#</a></h2>
 <p>Replicas balance a layer only if whole experts arrive within the layer that uses them, and three obstacles stand in the way: copies compete with token traffic for link time, one owner must feed several replicas, and each of the three broadcast options examined below pays a latency or bandwidth overhead.</p>
 <section id="more-weight-copy-overhead-than-routed-expert-computation">
-<span id="21-more-weight-copy-overhead-than-routed-expert-computation"></span><h3>2.1 More Weight-Copy Overhead Than Routed-Expert Computation<a class="headerlink" href="#more-weight-copy-overhead-than-routed-expert-computation" title="Link to this heading">#</a></h3>
+<h3>2.1 More Weight-Copy Overhead Than Routed-Expert Computation<a class="headerlink" href="#more-weight-copy-overhead-than-routed-expert-computation" title="Link to this heading">#</a></h3>
 <p>A peak-rate model, not a measurement, counts the copies that computation can hide. Per MoE layer and rank, <span class="math notranslate nohighlight">\(\tau\)</span> tokens make <span class="math notranslate nohighlight">\(\tau k\)</span> token-expert pairs, each costing <span class="math notranslate nohighlight">\(6H_eI\)</span> floating-point operations (FLOPs) in its routed expert (expert input width <span class="math notranslate nohighlight">\(H_e\)</span> and intermediate width <span class="math notranslate nohighlight">\(I\)</span>) and, under uniform routing, moving <span class="math notranslate nohighlight">\(H_eb\)</span> bytes off the rank with probability <span class="math notranslate nohighlight">\((P-1)/P\)</span> in both dispatch and combine (<span class="math notranslate nohighlight">\(b=0.5625\)</span> B per NVFP4 element). Each of the <span class="math notranslate nohighlight">\(n\)</span> expert copies a rank sends or receives moves <span class="math notranslate nohighlight">\(W=3H_eIb\)</span> bytes. Per link direction,</p>
 <div class="math notranslate nohighlight">
-\[\frac{\text{math}}{\text{comm}}=\frac{6\thinspace\tau k H_e I}{2\thinspace\frac{P-1}{P}\thinspace\tau k H_e b+nW}.\]</div>
+\[
+\frac{\text{math}}{\text{comm}}=\frac{6\thinspace\tau k H_e I}{2\thinspace\frac{P-1}{P}\thinspace\tau k H_e b+nW}.
+\]</div>
 <p>Communication hides at peak rates only if this ratio exceeds the <em>device ratio</em> of dense FP4 FLOP/s to per-direction link bandwidth, 16,667 FLOP/B on GB300 (15 PFLOP/s, 900 GB/s; <a class="reference external" href="https://www.nvidia.com/en-us/data-center/gb300-nvl72/">GB300 NVL72</a>). For DeepSeek-V4-Pro and <a class="reference external" href="https://huggingface.co/moonshotai/Kimi-K3">Kimi K3</a>, both assumed NVFP4, the routed-only ratio without copies is 18,725 FLOP/B at EP8; each copy lowers it, and 12 of 16 scenarios (0, 1, 2 or 4 copies; 8,192 or 16,384 tokens/rank; two models) stay above GB300’s ratio (Figure 3(a), orange). At 8,192 tokens/rank, DeepSeek-V4-Pro’s routed computation (432.9 µs) exceeds its dispatch plus combine (385.4 µs) by only 1.15 copies of 41.3 µs; four copies would outlast it by 117.6 µs and delay the combine (Figure 3(b)).</p>
 <p>The shared expert needs neither the plan nor token communication, so it can run before dispatch while the links are idle. GB300 computes FP4 at three times its 8-bit floating-point (FP8) rate, so weighting the shared expert’s FP8 FLOPs by 3 (FP8 shared experts assumed in both models) raises the math/comm ratio to 19,661–32,768 FLOP/B, and all 16 scenarios allow overlap (Figure 3(a), green). DeepSeek-V4-Pro’s shared expert lasts 216.5 µs at 8,192 tokens/rank, room for about five more copies at line rate. <strong>Planning and weight replication should start immediately after routing to overlap with shared-expert computation.</strong></p>
 <p><img alt="Bars of the math/comm ratio with 0 to 4 copies per rank: four routed-only bars fall below the 16,667 FLOP/B line, but no bar with the shared expert does; timelines show four copies delaying the combine but hiding beside the shared expert." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_copy_vs_compute.svg" /></p>
@@ -825,7 +830,7 @@
 <p>With MegaMoE’s default 16-bit brain floating-point (BF16) combine instead of the modeled FP4 one, the combine alone (685 µs) outlasts DeepSeek-V4-Pro’s routed computation (433 µs) at 8,192 tokens/rank, so copies hide only beside the shared expert.</p>
 </section>
 <section id="source-broadcast-hot-spot">
-<span id="22-source-broadcast-hot-spot"></span><h3>2.2 Source Broadcast Hot Spot<a class="headerlink" href="#source-broadcast-hot-spot" title="Link to this heading">#</a></h3>
+<h3>2.2 Source Broadcast Hot Spot<a class="headerlink" href="#source-broadcast-hot-spot" title="Link to this heading">#</a></h3>
 <p>Hot experts often need several replicas each, and a hot rank’s busiest home experts share one owner. If an owner replicates <span class="math notranslate nohighlight">\(K\)</span> experts, expert <span class="math notranslate nohighlight">\(e\)</span> to <span class="math notranslate nohighlight">\(d_e\)</span> ranks, point-to-point copies send <span class="math notranslate nohighlight">\(\sum_e d_e\le K(P-1)\)</span> payloads out of it; relays, as in <a class="reference external" href="https://arxiv.org/abs/2606.04101">UltraEP</a>, which identified this fan-out bottleneck, relieve the owner but add a store-and-forward hop. In-switch multicast, part of the NVLink Scalable Hierarchical Aggregation and Reduction Protocol (NVLink SHARP, NVLS), replicates stores inside the NVLink switches: a store to a <a class="reference external" href="https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MULTICAST.html">CUDA multicast object</a> reaches every member GPU’s memory, so each byte leaves the owner once (Figure 4(a, b)).</p>
 <p>In simulated replay of the mixed trace (8,192 tokens/rank, four helper slots per rank), a greedy point-to-point planner modeled on UltraEP and <a class="reference external" href="https://arxiv.org/abs/2610.00671">MegaFlux</a>, with no limit on an owner’s send-outs, balanced slightly better than HALO-Q (<span class="math notranslate nohighlight">\(R\)</span> = 1.001–1.009 against 1.006–1.020 at EP8–EP24), but its busiest owner sent 7/9/10 expert weights per invocation at EP8/16/24 at the 99th percentile, 289–413 µs at line rate and longer than the 216.5 µs shared-expert window, and up to 10/12/14, against four or fewer with multicast (Figure 4(c)).</p>
 <p><img alt="Eight GPUs: point to point, GPU 0 sends hot expert A five times; with multicast, it sends once and the switch replicates. Bars of worst-case owner send-outs: 10, 12 and 14 point to point against 4 with multicast." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_owner_hotspot.svg" /></p>
@@ -833,7 +838,7 @@
 <p>Multicast membership is fixed before use, and only members map the object, so a writer is a member and receives its own replica. Stores land at the same offset on all members, and each object takes one of a limited number of switch multicast IDs (MLIDs; 1,024 per GB200 NVLink domain, per the <a class="reference external" href="https://docs.nvidia.com/multi-node-nvlink-systems/partition-guide-v1-2.pdf">partition guide</a>). Yet the GPUs that need a replica change with every layer and batch, which is why UltraEP set in-switch multicast aside.</p>
 </section>
 <section id="latency-and-bandwidth-overheads-in-baseline-broadcasts">
-<span id="23-latency-and-bandwidth-overheads-in-baseline-broadcasts"></span><h3>2.3 Latency and Bandwidth Overheads in Baseline Broadcasts<a class="headerlink" href="#latency-and-bandwidth-overheads-in-baseline-broadcasts" title="Link to this heading">#</a></h3>
+<h3>2.3 Latency and Bandwidth Overheads in Baseline Broadcasts<a class="headerlink" href="#latency-and-bandwidth-overheads-in-baseline-broadcasts" title="Link to this heading">#</a></h3>
 <p>Multicast lets each byte leave the owner once, but each of the following three ways to broadcast one expert to <span class="math notranslate nohighlight">\(g\)</span> GPUs pays a latency or bandwidth overhead (Figure 5); A and B are modeled for one 37.16 MB expert at 900 GB/s per link direction and 5 µs per step, and C is measured:</p>
 <ul class="simple">
 <li><p><strong>A, software ring.</strong> The NVIDIA Collective Communications Library (<a class="reference external" href="https://github.com/NVIDIA/nccl">NCCL</a>) 2.31.2 broadcasts only along a pipelined ring (<a class="reference external" href="https://arxiv.org/abs/2507.04786">Demystifying NCCL</a>), whose pipeline fill grows with the group: with 2-MiB slices, its algorithm bandwidth (payload/time) falls to 250 GB/s at <span class="math notranslate nohighlight">\(g=16\)</span>.</p></li>
@@ -846,12 +851,12 @@
 </section>
 </section>
 <section id="iser-moe-design">
-<span id="3-iser-moe-design"></span><h2>3. ISER-MoE Design<a class="headerlink" href="#iser-moe-design" title="Link to this heading">#</a></h2>
+<h2>3. ISER-MoE Design<a class="headerlink" href="#iser-moe-design" title="Link to this heading">#</a></h2>
 <p><strong>ISER-MoE uses prebuilt multicast groups with per-invocation expert placement.</strong> Right after routing, <a class="reference internal" href="#halo-q-scheduler">HALO-Q</a> decides which hot experts to replicate where, bounding each owner’s exports, and maps every route to an expert slot. A replication kernel then multicasts each replica with the Tensor Memory Accelerator (TMA) into one of a few <a class="reference internal" href="#multi-level-symmetric-multicast">prebuilt aligned groups</a>, from its owner or through <a class="reference internal" href="#tma-weight-replication-and-sami-multi-port-broadcast">SAMI</a>. Both <a class="reference internal" href="#runtime-overlap">run beside the shared expert</a>: MegaMoE waits only for the plan, and only its <em>helper tiles</em>, its work on replicas, wait for the weights (Figure 6).</p>
 <p><img alt="Schematic: the MAIN and COPY streams of one rank with the READY gate; HALO-Q balancing four ranks to 1,000 routes each and repairing quotas; SAMI members multicasting slices; the original reference levels of 16, 8 and 4 ranks." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_design_overview.svg" /></p>
 <p><em>Figure 6. ISER-MoE in one MoE layer (schematic). (a) One rank under DEP: the highest-priority COPY stream runs HALO-Q and the weight replication (one fused kernel in the merged implementation) beside the shared expert; helper tiles wait at the READY gate until every rank has reached READY counter γ, which advances once per invocation, and a reuse fence orders the next layer’s HALO-Q after MegaMoE. (b) HALO-Q on ranks 0–3: balance to the water level T, then quota repair. (c) SAMI with g = 4 and owner GPU 0. (d) Original reference levels of P, P/2 and P/4 ranks at EP16 with S = 4 helper slots per rank (h0–h3); PR #21373 adds the aligned two-rank level.</em></p>
 <section id="halo-q-scheduler">
-<span id="31-halo-q-scheduler"></span><h3>3.1 HALO-Q Scheduler<a class="headerlink" href="#halo-q-scheduler" title="Link to this heading">#</a></h3>
+<h3>3.1 HALO-Q Scheduler<a class="headerlink" href="#halo-q-scheduler" title="Link to this heading">#</a></h3>
 <p>HALO-Q runs on the GPU once per MoE layer invocation, with no host step, and pursues two objectives in order:</p>
 <ul class="simple">
 <li><p><strong>Objective 1, balance.</strong> MegaMoE finishes a layer with its most loaded rank, so HALO-Q uses the <em>water level</em> <span class="math notranslate nohighlight">\(T=\lceil\sum_r L_r/P\rceil\)</span> (the mean rank load rounded up) as its target.</p></li>
@@ -867,7 +872,7 @@
 </ol>
 </section>
 <section id="multi-level-symmetric-multicast">
-<span id="32-multi-level-symmetric-multicast"></span><h3>3.2 Multi-Level Symmetric Multicast<a class="headerlink" href="#multi-level-symmetric-multicast" title="Link to this heading">#</a></h3>
+<h3>3.2 Multi-Level Symmetric Multicast<a class="headerlink" href="#multi-level-symmetric-multicast" title="Link to this heading">#</a></h3>
 <p>ISER-MoE predefines aligned rank groups and lets HALO-Q select the destination group for each exported expert. For power-of-two EP, the placement hierarchy can extend through groups of <span class="math notranslate nohighlight">\(P,P/2,\ldots,2\)</span> consecutive ranks: <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/21373">PR #21373</a> adds the aligned two-rank level. Figure 6(d) illustrates the original 16/8/4-rank levels at EP16. The <a class="reference internal" href="#lower-bound-analysis-of-hierarchical-and-free-slot-usage">slot-usage comparison</a> is presented in the Discussion.</p>
 <p>The extension separates logical placement groups from their copy paths. At power-of-two EP4–EP16, the multicast ladder includes pairs. At EP32 and non-power-of-two EP, pair records support multicast of the large weight planes and unicast of the small planes into receiver helper rows. Pair and transport-team multicast objects are reused across helper sets; coarse levels retain per-set mappings.</p>
 <p>In the original arena, the default <a class="reference internal" href="#configuration">helper-slot mode</a>, <code class="docutils literal notranslate"><span class="pre">per_layer_resident</span></code>, gives each MoE layer its own helper set, so the coarse-level multicast-object count grows with the number of MoE layers; <code class="docutils literal notranslate"><span class="pre">shared_banks</span></code> uses two sets for all layers. The pair extension’s reuse scheme changes the object accounting, so the number of logical groups is not itself the CUDA multicast-object count. This post does not measure the MLID budget at large EP sizes or with multiple model instances.</p>
@@ -875,13 +880,13 @@
 <p><strong>Symmetric helper slots.</strong> A multicast store lands at the same offset on every member, so a broadcast needs one helper index free on all members. For power-of-two EP, aligned groups are nested or disjoint: coarse-to-fine coloring needs at most as many indices as the maximum number of broadcasts containing any rank. <a class="reference internal" href="#lower-bound-analysis-of-hierarchical-and-free-slot-usage">Section 6.1</a> compares the achievable load-balance bounds under Hierarchical and Free usage.</p>
 </section>
 <section id="tma-weight-replication-and-sami-multi-port-broadcast">
-<span id="33-tma-weight-replication-and-sami-multi-port-broadcast"></span><h3>3.3 TMA Weight Replication and SAMI Multi-Port Broadcast<a class="headerlink" href="#tma-weight-replication-and-sami-multi-port-broadcast" title="Link to this heading">#</a></h3>
+<h3>3.3 TMA Weight Replication and SAMI Multi-Port Broadcast<a class="headerlink" href="#tma-weight-replication-and-sami-multi-port-broadcast" title="Link to this heading">#</a></h3>
 <p>The replication kernel copies with TMA from streaming multiprocessors (SMs), avoiding a CE’s host round trip: warps stage 8-KiB slices in shared memory and store them to the group’s multicast address (<code class="docutils literal notranslate"><span class="pre">multimem.cp.async.bulk</span></code>), and the switch writes each slice into every member’s helper slot. In <em>owner-direct</em> replication, the owner, a group member, multicasts the whole bundle through its own port. With SAMI, the <span class="math notranslate nohighlight">\(g\)</span> members share the injection in two pipelined steps, with no barrier or reassembly: member <span class="math notranslate nohighlight">\(i\)</span> pulls each slice <span class="math notranslate nohighlight">\(j\equiv i \pmod g\)</span> from the owner (s1) and stores it through its own port to the multicast address (s2), and the switch delivers it to every member (s3).</p>
 <p>SAMI is thus a scatter + all-gather broadcast whose all-gather is in-switch multicast, as in NCCL’s NVLS AllGather: the owner still sends the expert’s <span class="math notranslate nohighlight">\(W\)</span> bytes, but each member injects only <span class="math notranslate nohighlight">\(W/g\)</span>, so the switch output fed by one port falls from <span class="math notranslate nohighlight">\(gW\)</span> to <span class="math notranslate nohighlight">\(W\)</span> and the issue work is shared, at the price of <span class="math notranslate nohighlight">\(W/g\)</span> extra inbound traffic per non-owner member. Since a multicast writer must be a member, SAMI also serves owners outside the group.</p>
 <p><strong>Per-slot replication policy.</strong> In the original runtime evaluated here, owner-direct replication serves a slot whose owner is in the group <span class="math notranslate nohighlight">\(G\)</span> if every broadcast that meets <span class="math notranslate nohighlight">\(G\)</span> targets exactly <span class="math notranslate nohighlight">\(G\)</span> with its owner inside, or if this is the owner’s widest broadcast into a group containing it; SAMI serves the rest. Whether this rule pays off with many owners is untested, and <a class="reference internal" href="#sami-broadcast-on-gb200">one measurement</a> shows it picking the slower path.</p>
 </section>
 <section id="runtime-overlap">
-<span id="34-runtime-overlap"></span><h3>3.4 Runtime Overlap<a class="headerlink" href="#runtime-overlap" title="Link to this heading">#</a></h3>
+<h3>3.4 Runtime Overlap<a class="headerlink" href="#runtime-overlap" title="Link to this heading">#</a></h3>
 <p>Planning and weight replication start immediately after routing to overlap with shared-expert computation, as motivated by the <a class="reference internal" href="#more-weight-copy-overhead-than-routed-expert-computation">peak-rate analysis</a>:</p>
 <ul class="simple">
 <li><p><strong>Two streams.</strong> The COPY stream, the model’s highest-priority stream, runs HALO-Q and then the copy, in the merged implementation as one fused kernel with one cooperative thread array (CTA) on each of <code class="docutils literal notranslate"><span class="pre">auxiliary_sms</span></code> SMs (four by default). Meanwhile, the MAIN stream quantizes the routed input and computes the shared expert, which DeepSeek-V4 hands to <code class="docutils literal notranslate"><span class="pre">MoE.load_balancer_overlap(fn)</span></code> to run right after the COPY work is submitted.</p></li>
@@ -892,15 +897,15 @@
 </section>
 </section>
 <section id="performance-evaluation">
-<span id="4-performance-evaluation"></span><h2>4. Performance Evaluation<a class="headerlink" href="#performance-evaluation" title="Link to this heading">#</a></h2>
+<h2>4. Performance Evaluation<a class="headerlink" href="#performance-evaluation" title="Link to this heading">#</a></h2>
 <section id="methodology">
-<span id="41-methodology"></span><h3>4.1 Methodology<a class="headerlink" href="#methodology" title="Link to this heading">#</a></h3>
+<h3>4.1 Methodology<a class="headerlink" href="#methodology" title="Link to this heading">#</a></h3>
 <p>The five experiments in this section test ISER-MoE from the plan alone up to the whole serving system, all with DeepSeek-V4-Pro’s MoE layer and NVFP4 routed experts; OFF has no helper slots, and ON has <span class="math notranslate nohighlight">\(S\)</span> per rank. A GB200 compute tray holds four GPUs, so EP8 spans two trays. Unless stated otherwise, kernel times are the slowest rank’s median over 20 iterations, reported as the time reduction (OFF − ON)/OFF or the speedup OFF/ON, and component results come from pre-merge builds, each labeled where it appears.</p>
 </section>
 <section id="component-evaluation">
-<span id="42-component-evaluation"></span><h3>4.2 Component Evaluation<a class="headerlink" href="#component-evaluation" title="Link to this heading">#</a></h3>
+<h3>4.2 Component Evaluation<a class="headerlink" href="#component-evaluation" title="Link to this heading">#</a></h3>
 <section id="halo-q-trace-replay">
-<span id="421-halo-q-trace-replay"></span><h4>4.2.1 HALO-Q Trace Replay<a class="headerlink" href="#halo-q-trace-replay" title="Link to this heading">#</a></h4>
+<h4>4.2.1 HALO-Q Trace Replay<a class="headerlink" href="#halo-q-trace-replay" title="Link to this heading">#</a></h4>
 <p>A simulator replays the mixed trace at 8,192 tokens/rank through the reference HALO-Q planner’s stages, planning each (iteration, layer) independently and counting assignments, not time.</p>
 <p><strong>With four helper slots per rank, HALO-Q removed 98.4–99.0% of the excess load</strong>: the 61-layer mean <span class="math notranslate nohighlight">\(R\)</span> fell from 1.20/1.44/1.84/2.24 to 1.002/1.006/1.010/1.020 at EP4/8/16/24, and every layer stayed within 13% of balance (Figure 7(a)); three slots removed 94.9–95.9%. An earlier <em>all-rank policy</em>, replicating four experts on every rank, left a mean <span class="math notranslate nohighlight">\(R\)</span> of 1.038/1.193/1.348 at EP8/16/24.</p>
 <p><img alt="Per-layer R at EP4 to EP24, flat near 1 with HALO-Q (means 1.002 to 1.020), and bars of the largest per-rank token send-out and receive-in, down 2–8% and 19–55%." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_haloq_eval.svg" /></p>
@@ -910,7 +915,7 @@
 <p>HALO-Q’s chosen group excluded the owner in 53% of broadcasts at EP8 and 76% at EP16–EP24, and the evaluated copy path uses SAMI for these groups; restricted to groups containing the owner, <span class="math notranslate nohighlight">\(R\)</span> rose to 1.038/1.201/1.296 at EP8/16/24.</p>
 </section>
 <section id="sami-broadcast-on-gb200">
-<span id="422-sami-broadcast-on-gb200"></span><h4>4.2.2 SAMI Broadcast on GB200<a class="headerlink" href="#sami-broadcast-on-gb200" title="Link to this heading">#</a></h4>
+<h4>4.2.2 SAMI Broadcast on GB200<a class="headerlink" href="#sami-broadcast-on-gb200" title="Link to this heading">#</a></h4>
 <p>These reference measurements, taken with a CE prototype and pre-merge builds of the replication kernel rather than the merged implementation, broadcast bundles from one owner to <span class="math notranslate nohighlight">\(g\)</span> GPUs (Figure 8).</p>
 <p><img alt="Four panels: SAMI 1.13×, 2.03× and 3.76× faster than owner-direct multicast at 4, 8 and 16 GPUs; SAMI at 481 GB/s from four copy SMs; SAMI above tuned ncclBroadcast; span increases of 2.0/0.6/0.3% for SAMI against 36.3/14.7/2.9%." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_sami_eval.svg" /></p>
 <p><em>Figure 8. Broadcasts from one owner on GB200 (reference measurements). (a) CE prototype (g = 4: two trays, 144 MiB; g = 8, 16: four trays, 160 MiB). (b) Pre-merge replication kernel, standalone, slowest rank: eight 37.16 MB bundles (283.5 MiB) to 8 GPUs, owner included. (c) One broadcast at a time, until the slowest rank holds it: fastest SAMI variant against fastest tuned ncclBroadcast (nccl-tests, NCCL 2.31.2). (d) Time increase from the shared expert’s start to the end of MegaMoE while the build of (b) copies four experts (4 × 36 MiB) during the shared expert (EP8). Labels in (a, d): SAMI’s speedup.</em></p>
@@ -921,7 +926,7 @@
 <p><strong>The overlap degrades when the copy competes for SMs.</strong> With an earlier revision of the replication kernel on eight SMs, none set aside, SAMI slowed the shared expert at 8K tokens/rank by 49%: the copy ran beside the shared expert’s GEMMs for 99.9% of its time. The merged implementation’s <code class="docutils literal notranslate"><span class="pre">auxiliary_sms</span></code> budget is the design response; this post does not evaluate its effect.</p>
 </section>
 <section id="megamoe-kernel-time-with-replicas">
-<span id="423-megamoe-kernel-time-with-replicas"></span><h4>4.2.3 MegaMoE Kernel Time with Replicas<a class="headerlink" href="#megamoe-kernel-time-with-replicas" title="Link to this heading">#</a></h4>
+<h4>4.2.3 MegaMoE Kernel Time with Replicas<a class="headerlink" href="#megamoe-kernel-time-with-replicas" title="Link to this heading">#</a></h4>
 <p>Each measurement times one MegaMoE call for a DeepSeek-V4-Pro layer on GB200, OFF and ON with four helper slots per rank, on a pre-merge revision with an FP4 combine instead of the default BF16. ON’s replicas, routes (from the all-rank policy) and READY flags were installed before timing, so <strong>the times exclude HALO-Q, the copy and any READY wait</strong>; OFF ran before and after ON and was averaged, and outputs matched bitwise.</p>
 <p><img alt="MegaMoE kernel time OFF and ON: 1.24×, 1.52×, 1.21× and 1.22× on power-law cells, ON near balanced routing; over 61 layers, mean 1,999 µs OFF against 1,624 µs ON (1.23×)." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_megamoe_kernel.svg" /></p>
 <p><em>Figure 9. MegaMoE kernel time on GB200 (DeepSeek-V4-Pro layer, NVFP4, FP4 combine, four helper slots per rank; slowest rank, median of 20 iterations; replicas and routes from an earlier all-rank policy, installed before timing). (a) Power-law routing (exponent 0.8) at EP4 and EP8, 8K or 16K tokens/rank. (b) 61 layers, routes sampled from the trace (EP8, 8,192 tokens/rank); L20: layer 20. Dashes: balanced routing (OFF).</em></p>
@@ -931,16 +936,16 @@
 </section>
 </section>
 <section id="end-to-end-serving-evaluation">
-<span id="43-end-to-end-serving-evaluation"></span><h3>4.3 End-to-End Serving Evaluation<a class="headerlink" href="#end-to-end-serving-evaluation" title="Link to this heading">#</a></h3>
+<h3>4.3 End-to-End Serving Evaluation<a class="headerlink" href="#end-to-end-serving-evaluation" title="Link to this heading">#</a></h3>
 <section id="end-to-end-prefill-serving">
-<span id="431-end-to-end-prefill-serving"></span><h4>4.3.1 End-to-End Prefill Serving<a class="headerlink" href="#end-to-end-prefill-serving" title="Link to this heading">#</a></h4>
+<h4>4.3.1 End-to-End Prefill Serving<a class="headerlink" href="#end-to-end-prefill-serving" title="Link to this heading">#</a></h4>
 <p>Figure 10 shows the whole system serving prefill only: DeepSeek-V4-Pro (NVFP4) in TensorRT LLM with attention DP. For GSM8K, <code class="docutils literal notranslate"><span class="pre">trtllm-bench</span></code> measured OFF and ON request throughput at DEP8 with one output token, using the A/B/C runs reported in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/19646">PR #19646</a>. ON used three helper slots per rank and four auxiliary SMs. FB uses TensorRT LLM’s <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/developer-guide/perf-analysis.md#moe-expert-load-balance-analysis-perfect-router">perfect router</a> to force synthetic, perfectly balanced routing.</p>
 <p>On GB200, ON raised request throughput by <strong>6.9%</strong>, from 2,285 to 2,444 requests/s, against FB’s 7.8%, reaching <strong>99.2% of FB’s throughput</strong> (Figure 10). On pre-release Rubin GPUs, ON gained <strong>12.6%</strong> against FB’s 13.4%, reaching <strong>99.3% of FB</strong>; a second run on other nodes reached 99.1%. These serving measurements do not isolate multicast against a point-to-point copy baseline.</p>
 <p><img alt="Context-only GSM8K results at DEP8: OFF, ON and forced balanced routing on GB200 and pre-release Rubin GPUs; ON raises request throughput by 6.9% and 12.6% and reaches 99.2% and 99.3% of forced balanced-routing throughput." src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog32_e2e_context_only.svg" /></p>
 <p><em>Figure 10. End-to-end (E2E) context-only (prefill-only) serving of DeepSeek-V4-Pro (NVFP4) on GSM8K at DEP8 on GB200 and pre-release Rubin GPUs: request throughput normalized to OFF (load balancer off), with ON (ISER-MoE) and FB (force expert balance: OFF with routing forced to be perfectly balanced; its outputs are not meaningful).</em></p>
 </section>
 <section id="end-to-end-disaggregated-serving-on-a-gb300-nvl72-rack">
-<span id="432-end-to-end-disaggregated-serving-on-a-gb300-nvl72-rack"></span><h4>4.3.2 End-to-End Disaggregated Serving on a GB300 NVL72 Rack<a class="headerlink" href="#end-to-end-disaggregated-serving-on-a-gb300-nvl72-rack" title="Link to this heading">#</a></h4>
+<h4>4.3.2 End-to-End Disaggregated Serving on a GB300 NVL72 Rack<a class="headerlink" href="#end-to-end-disaggregated-serving-on-a-gb300-nvl72-rack" title="Link to this heading">#</a></h4>
 <p>DeepSeek-V4-Pro (NVFP4) was also served with prefill and decode disaggregated (<a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog05_Disaggregated_Serving_in_TensorRT-LLM.html">Disaggregated Serving in TensorRT LLM</a>) on a GB300 NVL72 rack, in configurations C1–C4. Decoding used speculative decoding with three draft tokens and acceptance fixed at 2.01; clients replayed the agentic coding traces with <a class="reference external" href="https://github.com/ai-dynamo/aiperf">AIPerf</a> for 1,200 s after warm-up. ISER-MoE ran on the prefill instances with three helper slots per rank, and key-value (KV) cache reuse was 94.6–95.2%, equal in both arms of every configuration.</p>
 <p>In C3 and C4, ON kept replicas resident, as the merged implementation’s default <code class="docutils literal notranslate"><span class="pre">per_layer_resident</span></code> mode does, and C4 also skipped replications that would move fewer than 256 routes, a threshold the merged implementation does not have. In C1–C3, the arms split the prefill instances and shared the decode instance; C4 ran each arm in its own job. Since serving varies between runs, each arm reports the best of repeated runs of one fixed configuration.</p>
 <div class="pst-scrollable-table-container"><table class="table">
@@ -998,10 +1003,10 @@
 </section>
 </section>
 <section id="using-iser-moe-in-tensorrt-llm">
-<span id="5-using-iser-moe-in-tensorrt-llm"></span><h2>5. Using ISER-MoE in TensorRT LLM<a class="headerlink" href="#using-iser-moe-in-tensorrt-llm" title="Link to this heading">#</a></h2>
+<h2>5. Using ISER-MoE in TensorRT LLM<a class="headerlink" href="#using-iser-moe-in-tensorrt-llm" title="Link to this heading">#</a></h2>
 <p>Per-layer dynamic EPLB is a prototype feature: all four of its configuration fields carry prototype status. It copies helper weights GPU to GPU through the NVLink switch, so online EPLB’s host shared-memory and GDRCopy setup does not apply.</p>
 <section id="configuration">
-<span id="51-configuration"></span><h3>5.1 Configuration<a class="headerlink" href="#configuration" title="Link to this heading">#</a></h3>
+<h3>5.1 Configuration<a class="headerlink" href="#configuration" title="Link to this heading">#</a></h3>
 <p>The <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#per-layer-dynamic-ep-load-balancer">per-layer dynamic EPLB guide</a> gives this example for a model with 384 routed experts on 8 GPUs:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cat<span class="w"> </span>&gt;<span class="w"> </span>./config_per_layer_dynamic.yaml<span class="w"> </span><span class="s">&lt;&lt;EOF</span>
 <span class="s">enable_attention_dp: true</span>
@@ -1024,7 +1029,7 @@
 </ul>
 </section>
 <section id="requirements-and-constraints">
-<span id="52-requirements-and-constraints"></span><h3>5.2 Requirements and Constraints<a class="headerlink" href="#requirements-and-constraints" title="Link to this heading">#</a></h3>
+<h3>5.2 Requirements and Constraints<a class="headerlink" href="#requirements-and-constraints" title="Link to this heading">#</a></h3>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head text-left"><p>Item</p></th>
@@ -1059,7 +1064,7 @@
 <p><strong>Failure handling:</strong> HALO-Q traps once a peer exceeds its spin bound (<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md#scheduler--eplb-constraints">MoE developer guide</a>), MegaMoE traps after 120 s at the READY gate, and there is no fallback to home experts.</p>
 </section>
 <section id="performance-measurement">
-<span id="53-performance-measurement"></span><h3>5.3 Performance Measurement<a class="headerlink" href="#performance-measurement" title="Link to this heading">#</a></h3>
+<h3>5.3 Performance Measurement<a class="headerlink" href="#performance-measurement" title="Link to this heading">#</a></h3>
 <p><strong>First measure the imbalance</strong> with the expert statistics (<code class="docutils literal notranslate"><span class="pre">EXPERT_STATISTIC_PATH</span></code>, <code class="docutils literal notranslate"><span class="pre">EXPERT_STATISTIC_ITER_RANGE</span></code>) and <code class="docutils literal notranslate"><span class="pre">report_load_statistics.py</span></code> from the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#step-1-run-inference-and-collect-statistics">offline EPLB guide</a>: its <code class="docutils literal notranslate"><span class="pre">imbalance-ratio</span></code> column, (max − mean)/mean of the ranks’ routed tokens averaged over iterations, is the mean of <span class="math notranslate nohighlight">\(R-1\)</span>. In this mode, the statistics record expert IDs before HALO-Q, so they show the imbalance HALO-Q starts from.</p>
 <p><strong>Then compare OFF and ON in serving:</strong> OFF has no <code class="docutils literal notranslate"><span class="pre">load_balancer</span></code> section, and both use otherwise identical configurations with <code class="docutils literal notranslate"><span class="pre">cuda_graph_config:</span> <span class="pre">null</span></code>. OFF with <code class="docutils literal notranslate"><span class="pre">ENABLE_PERFECT_ROUTER=expert_ids</span></code> (<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/developer-guide/perf-analysis.md#moe-expert-load-balance-analysis-perfect-router">perfect router</a>) adds a balanced-routing reference (not a strict ceiling); its model outputs are not meaningful.</p>
 <p><strong>On a layer slice</strong>, the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/layer_wise_benchmarks/README.md">layer-wise benchmarks</a> run three DeepSeek-V4 arms: load balancer off, per-layer dynamic, and perfect router. The per-layer dynamic arm, run from <code class="docutils literal notranslate"><span class="pre">examples/layer_wise_benchmarks/</span></code> on one node with eight GPUs through the README’s OpenMPI launcher:</p>
@@ -1072,7 +1077,7 @@
 <p>Here <code class="docutils literal notranslate"><span class="pre">eplb_per_layer_dynamic.yaml</span></code> is a file you create in that directory with the two lines <code class="docutils literal notranslate"><span class="pre">mode:</span> <span class="pre">per_layer_dynamic</span></code> and <code class="docutils literal notranslate"><span class="pre">num_slots:</span> <span class="pre">408</span></code>. <code class="docutils literal notranslate"><span class="pre">$DSV4</span></code> is a local checkpoint directory, and <code class="docutils literal notranslate"><span class="pre">MEGAMOE_COMBINE_FORMAT=16e2m1xbf16</span></code> selects the FP4 combine; <code class="docutils literal notranslate"><span class="pre">CUDA_SCALE_LAUNCH_QUEUES=4x</span></code> is exported because the layer-wise runner does not go through the LLM API, which sets it. Without <code class="docutils literal notranslate"><span class="pre">--replay-file-path</span></code>, repeated inputs leave the planned experts in the helper slots, so copies are skipped: a best case. On GB200 or GB300 NVL72 compute trays, which hold four GPUs each, run the same <code class="docutils literal notranslate"><span class="pre">./run.sh</span></code> arguments over two trays with the README’s Slurm launcher (<code class="docutils literal notranslate"><span class="pre">NODES=2</span> <span class="pre">NP=8</span> <span class="pre">./slurm_launch.sh</span></code>), setting the environment variables in front of it instead of with <code class="docutils literal notranslate"><span class="pre">-x</span></code>.</p>
 </section>
 <section id="applicability-and-evaluated-configurations">
-<span id="54-applicability-and-evaluated-configurations"></span><h3>5.4 Applicability and Evaluated Configurations<a class="headerlink" href="#applicability-and-evaluated-configurations" title="Link to this heading">#</a></h3>
+<h3>5.4 Applicability and Evaluated Configurations<a class="headerlink" href="#applicability-and-evaluated-configurations" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong>Routing imbalance.</strong> In the <a class="reference internal" href="#megamoe-kernel-time-with-replicas">kernel measurements</a> (GB200, planning and copy excluded), the time saved at EP8 grew with <span class="math notranslate nohighlight">\(R\)</span>, from 1.3% (layer 45, <span class="math notranslate nohighlight">\(R=1.12\)</span>) to 42.8% (layer 20, <span class="math notranslate nohighlight">\(R=2.36\)</span>), while balanced routing changed by −0.7% to +0.4%.</p></li>
 <li><p><strong>Shared-expert overlap.</strong> Without one, only home tiles hide the copy: at most about one DeepSeek-V4-Pro-sized copy (GB300 peak-rate model, EP8, 8,192 tokens/rank), and none with the BF16 combine.</p></li>
@@ -1082,15 +1087,17 @@
 </section>
 </section>
 <section id="discussion">
-<span id="6-discussion"></span><h2>6. Discussion<a class="headerlink" href="#discussion" title="Link to this heading">#</a></h2>
+<h2>6. Discussion<a class="headerlink" href="#discussion" title="Link to this heading">#</a></h2>
 <section id="lower-bound-analysis-of-hierarchical-and-free-slot-usage">
-<span id="61-lower-bound-analysis-of-hierarchical-and-free-slot-usage"></span><h3>6.1 Lower-Bound Analysis of Hierarchical and Free Slot Usage<a class="headerlink" href="#lower-bound-analysis-of-hierarchical-and-free-slot-usage" title="Link to this heading">#</a></h3>
+<h3>6.1 Lower-Bound Analysis of Hierarchical and Free Slot Usage<a class="headerlink" href="#lower-bound-analysis-of-hierarchical-and-free-slot-usage" title="Link to this heading">#</a></h3>
 <p><strong>Hierarchical and Free slot usage have nearly the same algorithmic load-balancing limit in the tested Zipf workloads.</strong> Across EP8–EP512 and one to four helper slots per rank, the largest difference in the <strong>64-layer mean optimal imbalance ratio is below 0.0041 in R</strong>, or <strong>0.41 percentage points of mean rank load</strong>, at EP8 with one slot (Figure 13). This measures the best achievable balance under each placement rule, independently of the HALO-Q heuristic.</p>
 <p><strong>Optimization problem.</strong> For <span class="math notranslate nohighlight">\(m\in\{\mathrm{Free},\mathrm{Hierarchical}\}\)</span>, given expert-token counts <span class="math notranslate nohighlight">\(w_e\)</span> and their owner ranks, choose binary replica placements <span class="math notranslate nohighlight">\(x\)</span> and token assignments <span class="math notranslate nohighlight">\(a_{er}\in\mathbb Z_{\ge0}\)</span> to minimize the largest final rank load <span class="math notranslate nohighlight">\(T\)</span>. With <span class="math notranslate nohighlight">\(\bar L=\sum_e w_e/P\)</span>, the objective and load constraints are</p>
 <div class="math notranslate nohighlight">
-\[R_m^*=\min_{T,a,x}\frac{T}{\bar L},\qquad
+\[
+R_m^*=\min_{T,a,x}\frac{T}{\bar L},\qquad
 \sum_r a_{er}=w_e,\qquad
-\sum_e a_{er}\le T.\]</div>
+\sum_e a_{er}\le T.
+\]</div>
 <p>Tokens may execute only on an expert’s owner or a rank holding its replica. Each rank may export at most <span class="math notranslate nohighlight">\(S\)</span> distinct experts and hold at most <span class="math notranslate nohighlight">\(S\)</span> helper replicas; no rank both exports home-expert load and processes other owners’ tokens. The placement constraints distinguish the two models:</p>
 <ul class="simple">
 <li><p><strong>Free:</strong> each exported expert may use any subset of receiver ranks.</p></li>
@@ -1105,7 +1112,7 @@
 <p>These are load-only optimization bounds: they exclude copy time and GEMM efficiency, and do not imply that a runtime planner attains the optimum.</p>
 </section>
 <section id="limitations">
-<span id="62-limitations"></span><h3>6.2 Limitations<a class="headerlink" href="#limitations" title="Link to this heading">#</a></h3>
+<h3>6.2 Limitations<a class="headerlink" href="#limitations" title="Link to this heading">#</a></h3>
 <p>Beyond the <a class="reference internal" href="#applicability-and-evaluated-configurations">tested range</a>:</p>
 <ul class="simple">
 <li><p><strong>Missing measurements.</strong> On GB200, a layer with the real shared expert was not measured, and no hardware result compares ISER-MoE with a static plan; the 85–88% estimate comes from a model fit.</p></li>
@@ -1115,7 +1122,7 @@
 </ul>
 </section>
 <section id="related-work">
-<span id="63-related-work"></span><h3>6.3 Related Work<a class="headerlink" href="#related-work" title="Link to this heading">#</a></h3>
+<h3>6.3 Related Work<a class="headerlink" href="#related-work" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong>Static plans from load history</strong> complement per-invocation replication: <a class="reference external" href="https://arxiv.org/abs/2412.19437">DeepSeek-V3</a>’s redundant prefill experts, DeepSeek’s <a class="reference external" href="https://github.com/deepseek-ai/EPLB">EPLB</a>, TensorRT LLM’s online EPLB, <a class="reference external" href="https://github.com/vllm-project/vllm/releases/tag/v0.23.0">vLLM v0.23.0</a>’s EPLB for DeepSeek-V4 Mega-MoE and the Linear-Programming-Based Load Balancer (<a class="reference external" href="https://github.com/deepseek-ai/LPLB">LPLB</a>).</p></li>
 <li><p><strong>Per-invocation replication</strong> copies replica weights point to point in <a class="reference external" href="https://arxiv.org/abs/2606.04101">UltraEP</a>, <a class="reference external" href="https://github.com/MoonshotAI/MoonEP">MoonEP</a> (from the <a class="reference external" href="https://arxiv.org/abs/2607.24653">Kimi K3 report</a>), the concurrent <a class="reference external" href="https://arxiv.org/abs/2610.00671">MegaFlux</a>, Elastic Cloning for Hot Experts (ECHO) in <a class="reference external" href="https://arxiv.org/abs/2603.07685">Megatron Core</a> and <a class="reference external" href="https://github.com/deepseek-ai/DeepEP">DeepEP</a> V2.5; ISER-MoE multicasts them into fixed groups, as <a class="reference external" href="https://doi.org/10.1145/3503221.3508418">FasterMoE</a> broadcasts to one fixed group.</p></li>
@@ -1125,14 +1132,14 @@
 </section>
 </section>
 <section id="conclusion-and-further-reading">
-<span id="7-conclusion-and-further-reading"></span><h2>7. Conclusion and Further Reading<a class="headerlink" href="#conclusion-and-further-reading" title="Link to this heading">#</a></h2>
+<h2>7. Conclusion and Further Reading<a class="headerlink" href="#conclusion-and-further-reading" title="Link to this heading">#</a></h2>
 <section id="conclusion">
-<span id="71-conclusion"></span><h3>7.1 Conclusion<a class="headerlink" href="#conclusion" title="Link to this heading">#</a></h3>
+<h3>7.1 Conclusion<a class="headerlink" href="#conclusion" title="Link to this heading">#</a></h3>
 <p>Per-invocation replicas of hot experts can remove most of the rank imbalance in expert-parallel MoE layers, but only if their weights arrive within the layer. <strong>ISER-MoE multicasts hot experts through aligned NVLink multicast groups created at initialization, so each byte leaves its owner once.</strong> HALO-Q plans balance, then locality, on the GPU; SAMI spreads the injection over the group’s ports; and planning and replication overlap the shared expert, so only helper tiles wait for their weights.</p>
 <p>The generation phase, training, attention-side imbalance, replication across NVLink domains and a hardware comparison with static plans remain future work. To try ISER-MoE, <a class="reference internal" href="#using-iser-moe-in-tensorrt-llm">enable</a> <code class="docutils literal notranslate"><span class="pre">moe_config.load_balancer.mode:</span> <span class="pre">per_layer_dynamic</span></code> and compare it against OFF on your own traffic.</p>
 </section>
 <section id="further-reading">
-<span id="72-further-reading"></span><h3>7.2 Further Reading<a class="headerlink" href="#further-reading" title="Link to this heading">#</a></h3>
+<h3>7.2 Further Reading<a class="headerlink" href="#further-reading" title="Link to this heading">#</a></h3>
 <p>Using per-layer dynamic EPLB:</p>
 <ul class="simple">
 <li><p><a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer#per-layer-dynamic-ep-load-balancer">Per-layer dynamic EPLB guide</a>: how the mode works, an example configuration and its constraints.</p></li>
@@ -1341,9 +1348,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       

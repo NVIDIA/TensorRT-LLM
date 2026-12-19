@@ -10,12 +10,6 @@ __________
 .. doxygenfile:: executor.h
    :project: TensorRT-LLM
 
-dataTransceiverState.h
-______________________
-
-.. doxygenfile:: dataTransceiverState.h
-   :project: TensorRT-LLM
-
 tensor.h
 ________
 
@@ -28,16 +22,22 @@ _______________
 .. doxygenfile:: transferAgent.h
    :project: TensorRT-LLM
 
+serialization.h
+_______________
+
+.. doxygenfile:: serialization.h
+   :project: TensorRT-LLM
+
 cacheCommunicator.h
 ___________________
 
 .. doxygenfile:: cacheCommunicator.h
    :project: TensorRT-LLM
 
-serialization.h
-_______________
+dataTransceiverState.h
+______________________
 
-.. doxygenfile:: serialization.h
+.. doxygenfile:: dataTransceiverState.h
    :project: TensorRT-LLM
 
 types.h

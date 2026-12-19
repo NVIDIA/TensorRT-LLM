@@ -8,4 +8,4 @@ TorchLlmArgs
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_json_schema,model_validate,parse_file,dict,construct,model_parametrized_name,model_computed_fields,parse_raw,validate,json,model_extra,model_copy,model_dump_json,model_post_init,model_validate_json,update_forward_refs,schema_json,Config,model_validate_strings,model_dump,model_fields_set,copy,parse_obj,schema,model_config,model_fields,from_orm,model_construct,model_rebuild
+    :exclude-members: model_construct,model_validate_strings,update_forward_refs,model_fields,parse_file,schema,json,model_fields_set,from_orm,model_json_schema,model_rebuild,parse_obj,model_validate,model_dump,model_validate_json,schema_json,validate,model_dump_json,construct,model_computed_fields,copy,model_post_init,model_extra,model_copy,dict,model_parametrized_name,parse_raw,Config,model_config

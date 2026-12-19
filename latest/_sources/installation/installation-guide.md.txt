@@ -18,9 +18,9 @@ Replace `x.y.z` with the desired version tag. The [available tags on NGC](https:
 include both regular and `.dev` nightly releases.
 
 ```bash
-docker pull nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008
+docker pull nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612190008
 
-docker run --rm -it --ipc host --gpus all --ulimit memlock=-1 --ulimit stack=67108864 -p 8000:8000 nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612180008
+docker run --rm -it --ipc host --gpus all --ulimit memlock=-1 --ulimit stack=67108864 -p 8000:8000 nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612190008
 ```
 
 {{container_tag_admonition}}
@@ -43,7 +43,7 @@ python3 -c "import tensorrt_llm"
 > **Note:** The TensorRT LLM wheel on PyPI is built with the [public PyTorch package](https://pypi.org/project/torch/). This version may be incompatible with the NVIDIA NGC PyTorch container, which uses a different PyTorch build.
 > If you are using the NGC PyTorch container, follow [Install in an NGC PyTorch container](#install-in-an-ngc-pytorch-container) to install a wheel built specifically for that container.
 
-Tested on Ubuntu 24.04 (x86_64 and aarch64) and Ubuntu 26.04 (x86_64).
+Tested on Ubuntu 24.04 and Ubuntu 26.04 (x86_64 and aarch64).
 
 ### Install prerequisites
 

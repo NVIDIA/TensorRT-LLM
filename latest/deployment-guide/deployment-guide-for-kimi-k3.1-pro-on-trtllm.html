@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612180008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612180008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -717,7 +718,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-kimi-k3-1-pro-on-tensorrt-llm-blackwell-gb300">
-<span id="deployment-guide-for-kimi-k31-pro-on-tensorrt-llm---blackwell-gb300"></span><h1>Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)<a class="headerlink" href="#deployment-guide-for-kimi-k3-1-pro-on-tensorrt-llm-blackwell-gb300" title="Link to this heading">#</a></h1>
+<h1>Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)<a class="headerlink" href="#deployment-guide-for-kimi-k3-1-pro-on-tensorrt-llm-blackwell-gb300" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This guide describes how to serve Kimi K3.1 Pro with TensorRT LLM on NVIDIA GB300 NVL72 systems. It covers the checkpoints, the supported deployments, building the software, aggregated and disaggregated serving with the DFlash2 drafter, the model-specific API behavior, example requests, accuracy verification and the known limitations. The configurations below are validated on GB300; configurations outside these tables are not validated.</p>
@@ -1040,19 +1041,19 @@ The number of ranks must equal <code class="docutils literal notranslate"><span 
 <h3>Key YAML Options<a class="headerlink" href="#key-yaml-options" title="Link to this heading">#</a></h3>
 <p>These options are set in the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">--config</span></code>. See the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="modeling-v2">
-<span id="modeling_v2"></span><h4><code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code><a class="headerlink" href="#modeling-v2" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code><a class="headerlink" href="#modeling-v2" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Set it to <code class="docutils literal notranslate"><span class="pre">require</span></code>, so that a configuration no Kimi K3.1 target serves fails at startup with the reason. <code class="docutils literal notranslate"><span class="pre">auto</span></code> (the default) selects the same targets, but reports a refused configuration only as “no target”. <code class="docutils literal notranslate"><span class="pre">trust_remote_code:</span> <span class="pre">true</span></code> is also required: the checkpoint’s tokenizer and image processor are Python code in the checkpoint.</p></li>
 </ul>
 </section>
 <section id="tensor-parallel-size-moe-expert-parallel-size-moe-tensor-parallel-size-enable-attention-dp">
-<span id="tensor_parallel_size-moe_expert_parallel_size-moe_tensor_parallel_size-enable_attention_dp"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size-moe-tensor-parallel-size-enable-attention-dp" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size-moe-tensor-parallel-size-enable-attention-dp" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Select the layout; see <a class="reference internal" href="#supported-configurations">Supported Configurations</a>. The world size equals <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>; pipeline parallelism is not supported. With attention DP, use 16 ranks.</p></li>
 </ul>
 </section>
 <section id="kv-cache-config">
-<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Options:</strong></p>
 <ul>
@@ -1068,35 +1069,35 @@ The number of ranks must equal <code class="docutils literal notranslate"><span 
 </ul>
 </section>
 <section id="sparse-attention-config">
-<span id="sparse_attention_config"></span><h4><code class="docutils literal notranslate"><span class="pre">sparse_attention_config</span></code><a class="headerlink" href="#sparse-attention-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">sparse_attention_config</span></code><a class="headerlink" href="#sparse-attention-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">dsa</span></code> with FP8 indexer keys (<code class="docutils literal notranslate"><span class="pre">indexer_k_dtype:</span> <span class="pre">fp8</span></code>). The indexer always runs an exact Top-K in a fixed order (the deterministic GVR on GB300), so the Top-K options <code class="docutils literal notranslate"><span class="pre">enable_heuristic_topk</span></code> and <code class="docutils literal notranslate"><span class="pre">gvr_deterministic_topk</span></code> have no effect. <code class="docutils literal notranslate"><span class="pre">q_split_threshold:</span> <span class="pre">1024</span></code> on the context servers splits the indexer queries of long prefill chunks across the ranks. The DSA sizes come from the checkpoint and the target’s model defaults.</p></li>
 </ul>
 </section>
 <section id="speculative-config">
-<span id="speculative_config"></span><h4><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code><a class="headerlink" href="#speculative-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code><a class="headerlink" href="#speculative-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> <code class="docutils literal notranslate"><span class="pre">decoding_type:</span> <span class="pre">DFlash</span></code> with the DFlash2 drafter as <code class="docutils literal notranslate"><span class="pre">speculative_model</span></code> and <code class="docutils literal notranslate"><span class="pre">use_rejection_sampling:</span> <span class="pre">true</span></code> (block verification). The verify width is <code class="docutils literal notranslate"><span class="pre">max_draft_len</span> <span class="pre">+</span> <span class="pre">1</span></code>. <code class="docutils literal notranslate"><span class="pre">advanced_sampling_mode:</span> <span class="pre">no_topk</span></code> skips the sampler’s top-k filter; top-p still applies.</p></li>
 </ul>
 </section>
 <section id="attention-dp-config">
-<span id="attention_dp_config"></span><h4><code class="docutils literal notranslate"><span class="pre">attention_dp_config</span></code><a class="headerlink" href="#attention-dp-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">attention_dp_config</span></code><a class="headerlink" href="#attention-dp-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> DEP16 only. <code class="docutils literal notranslate"><span class="pre">kv_cache_routing_conversation_affinity:</span> <span class="pre">true</span></code> pins the requests that carry the same <code class="docutils literal notranslate"><span class="pre">conversation_params.conversation_id</span></code> (or, without one, the same <code class="docutils literal notranslate"><span class="pre">X-Session-ID</span></code> header) to the attention-DP rank of the conversation’s first turn, so its cached prefix is reused there. <code class="docutils literal notranslate"><span class="pre">kv_cache_routing_new_conv_placement:</span> <span class="pre">least_tokens</span></code> places a new conversation on the rank with the fewest active prompt tokens. <code class="docutils literal notranslate"><span class="pre">enable_kv_balanced_admission:</span> <span class="pre">true</span></code> on a disaggregated generation server admits transferred requests by per-rank KV load.</p></li>
 </ul>
 </section>
 <section id="cache-transceiver-config">
-<span id="cache_transceiver_config"></span><h4><code class="docutils literal notranslate"><span class="pre">cache_transceiver_config</span></code><a class="headerlink" href="#cache-transceiver-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">cache_transceiver_config</span></code><a class="headerlink" href="#cache-transceiver-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Disaggregated serving only: <code class="docutils literal notranslate"><span class="pre">backend:</span> <span class="pre">NIXL</span></code> with <code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON</span></code>, the only transceiver that moves the KDA recurrent state. See <a class="reference internal" href="#disaggregated-serving">Disaggregated Serving</a>.</p></li>
 </ul>
 </section>
 </section>
 <section id="kimi-k3-1-pro-api-behavior">
-<span id="kimi-k31-pro-api-behavior"></span><h3>Kimi K3.1 Pro API Behavior<a class="headerlink" href="#kimi-k3-1-pro-api-behavior" title="Link to this heading">#</a></h3>
+<h3>Kimi K3.1 Pro API Behavior<a class="headerlink" href="#kimi-k3-1-pro-api-behavior" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong>Reasoning:</strong> Thinking is on by default, with effort <code class="docutils literal notranslate"><span class="pre">max</span></code>. Turn it off per request with <code class="docutils literal notranslate"><span class="pre">&quot;thinking&quot;:</span> <span class="pre">{&quot;type&quot;:</span> <span class="pre">&quot;disabled&quot;}</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;reasoning_effort&quot;:</span> <span class="pre">&quot;none&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;chat_template_kwargs&quot;:</span> <span class="pre">{&quot;thinking&quot;:</span> <span class="pre">false}</span></code>. Set the effort with <code class="docutils literal notranslate"><span class="pre">thinking.effort</span></code> or <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code>: <code class="docutils literal notranslate"><span class="pre">low</span></code>, <code class="docutils literal notranslate"><span class="pre">high</span></code> or <code class="docutils literal notranslate"><span class="pre">max</span></code>; a <code class="docutils literal notranslate"><span class="pre">thinking.effort</span></code> outside these values returns HTTP 400, and a <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code> with no Kimi equivalent (for example <code class="docutils literal notranslate"><span class="pre">medium</span></code>) leaves the default. Explicit <code class="docutils literal notranslate"><span class="pre">chat_template_kwargs</span></code> take precedence, then the <code class="docutils literal notranslate"><span class="pre">thinking</span></code> object, then <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code>. With <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">kimi_k31</span></code>, the reasoning is returned in <code class="docutils literal notranslate"><span class="pre">reasoning_content</span></code> and the answer in <code class="docutils literal notranslate"><span class="pre">content</span></code>.</p></li>
-<li><p><strong>Tool calling:</strong> With <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">kimi_k3</span></code>, calls are returned in <code class="docutils literal notranslate"><span class="pre">tool_calls</span></code>. <code class="docutils literal notranslate"><span class="pre">tool_choice</span></code> accepts <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">required</span></code> and <code class="docutils literal notranslate"><span class="pre">none</span></code>. Tools can also be declared on system messages (message-level tools, a Kimi API extension). With DFlash2, <code class="docutils literal notranslate"><span class="pre">tool_choice:</span> <span class="pre">&quot;required&quot;</span></code> is requested through the chat template: the model normally calls a tool, but a response without one is possible.</p></li>
+<li><p><strong>Tool calling:</strong> With <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">kimi_k3</span></code>, calls are returned in <code class="docutils literal notranslate"><span class="pre">tool_calls</span></code>. <code class="docutils literal notranslate"><span class="pre">tool_choice</span></code> accepts <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">required</span></code> and <code class="docutils literal notranslate"><span class="pre">none</span></code>. Tools can also be declared on system messages (message-level tools, a Kimi API extension). With DFlash2, <code class="docutils literal notranslate"><span class="pre">tool_choice:</span> <span class="pre">&quot;required&quot;</span></code> is requested through the chat template: the model normally calls a tool, but a response without one is possible. Setting <code class="docutils literal notranslate"><span class="pre">TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1</span></code> (default <code class="docutils literal notranslate"><span class="pre">0</span></code>, off; requires <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code>) enables strict JSON-schema tool constraints for <code class="docutils literal notranslate"><span class="pre">tool_choice:</span> <span class="pre">&quot;auto&quot;</span></code> and template-fallback <code class="docutils literal notranslate"><span class="pre">&quot;required&quot;</span></code> on <code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code> and <code class="docutils literal notranslate"><span class="pre">/v1/messages</span></code>, defaulting omitted/null <code class="docutils literal notranslate"><span class="pre">strict</span></code> to <code class="docutils literal notranslate"><span class="pre">true</span></code> (pass <code class="docutils literal notranslate"><span class="pre">strict:</span> <span class="pre">false</span></code> to opt out; schemas xgrammar cannot compile fall back to unconstrained bodies on omitted <code class="docutils literal notranslate"><span class="pre">strict</span></code>; K3.1’s native required-tool grammar checks explicit <code class="docutils literal notranslate"><span class="pre">strict:</span> <span class="pre">true</span></code>). Keep it off unless needed—see the device-side assert note in the <a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html#kimi-specific-api-behavior-and-environment-variables"><span class="std std-ref">Kimi K3 deployment guide</span></a>.</p></li>
 <li><p><strong>Sampling:</strong> Use <code class="docutils literal notranslate"><span class="pre">temperature</span></code> 1.0 and <code class="docutils literal notranslate"><span class="pre">top_p</span></code> 0.95. <code class="docutils literal notranslate"><span class="pre">TRTLLM_KIMI_PARAM_POLICY=1</span></code> in the server environment enforces Kimi’s pinned sampling parameters: <code class="docutils literal notranslate"><span class="pre">top_p</span></code> 0.95 (unset or <code class="docutils literal notranslate"><span class="pre">1.0</span></code> is coerced, other values return HTTP 400), no presence or frequency penalty, <code class="docutils literal notranslate"><span class="pre">n</span></code> 1 and <code class="docutils literal notranslate"><span class="pre">temperature</span></code> within [0, 1]. Kimi Vendor Verifier certification runs need it.</p></li>
 <li><p><strong>Images:</strong> Aggregated servers and the disaggregated router accept images as <code class="docutils literal notranslate"><span class="pre">image_url</span></code> content parts (data URLs, or <code class="docutils literal notranslate"><span class="pre">http(s)</span></code> URLs that the server downloads). Image tokens count against <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>.</p></li>
 <li><p><strong>Usage reporting:</strong> Streaming responses report <code class="docutils literal notranslate"><span class="pre">usage</span></code> in the final chunk without <code class="docutils literal notranslate"><span class="pre">stream_options</span></code>. <code class="docutils literal notranslate"><span class="pre">usage.prompt_tokens</span></code> excludes the 3-token generation-channel opener that ends the rendered prompt.</p></li>
@@ -1639,9 +1640,9 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 18, 2026.</p>
+  <p>Last updated on December 19, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/b320e3c">b320e3c</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
   
 </div></div>
       
