@@ -7707,7 +7707,12 @@ class KVCacheManagerV2(BaseResourceManager):
         return locality_domain_id
 
     def get_num_available_tokens(
-        self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
+        self,
+        *,
+        token_num_upper_bound: int,
+        batch_size: int = 1,
+        max_num_draft_tokens: int = 0,
+        is_gen: bool = False,
     ) -> int:
         """Clamp ``token_num_upper_bound`` to the allocatable token capacity.
 
@@ -7719,6 +7724,8 @@ class KVCacheManagerV2(BaseResourceManager):
         ``max_num_tokens``) stay consistent because a helix context forward
         replicates all tokens on every rank, so both bounds constrain the
         same request-length variable.
+        ``is_gen`` is accepted by the shared warmup-capacity interface;
+        V2 uses global ledger lengths in both phases.
         """
         extra_tokens = self._kv_alloc_extra_tokens + max_num_draft_tokens
         # Token num upper bound is the maximum number of tokens that can be allocated in the kv cache manager.
@@ -7833,6 +7840,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 # max_total_draft_tokens, so reserve for the padded width.
                 draft_len = max(draft_len, self.max_total_draft_tokens)
         return draft_len
+
+    def helix_local_prefix_len(
+        self, global_len: int, global_prompt_len: Optional[int] = None
+    ) -> int:
+        """Count this rank's tokens in V2's continuous global ledger."""
+        return self._helix_local_len(global_len)
 
     def _helix_local_len(self, global_len: int) -> int:
         """Tokens of the first ``global_len`` owned by this CP rank
@@ -11831,8 +11844,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     req.total_input_len_cp = token_num - 1
                     req.prompt_len = request_token_num - 1
                     req.py_prompt_len = req.prompt_len
-                    self._set_helix_rank_fields(req)
                     req.py_decoding_iter = 1
+                    self._set_helix_rank_fields(req)
                 if not self._ensure_generation_beam_width(req, kv_cache):
                     release_resources(req, free_draft_resources=draft_kv_cache is not None)
                     return None

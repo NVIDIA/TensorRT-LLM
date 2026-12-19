@@ -123,6 +123,10 @@ class CopySite(CopySiteEnum):
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    FLASHINFER_HELIX_RUNTIME = ("flashinfer.helix_runtime", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_INDICES = ("flashinfer.helix_window_indices", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_MASK = ("flashinfer.helix_window_mask", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_MASK_INDPTR = ("flashinfer.helix_window_mask_indptr", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)

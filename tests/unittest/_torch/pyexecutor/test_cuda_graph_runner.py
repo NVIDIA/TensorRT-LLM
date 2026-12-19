@@ -1190,6 +1190,7 @@ class SparseGraphKeyTestCase(unittest.TestCase):
         sparse_config.needs_separate_short_long_cuda_graphs.return_value = True
         sparse_config.seq_len_threshold = 16
         runner = _empty_runner()
+        runner.config = _decoder_runner().config
         runner.sparse_config = sparse_config
         runner.spec_config = None
         runner.graphs = {}
@@ -2145,7 +2146,7 @@ class KvRegimeGraphKeyTestCase(unittest.TestCase):
 
     def _runner(self, ceilings: tuple[int, ...] | None = CEILINGS) -> CUDAGraphRunner:
         runner = _empty_runner()
-        runner.config = SimpleNamespace(enable_in_graph_sampling=False, enable_attention_dp=False)
+        runner.config = _decoder_runner().config
         runner.enabled = True
         runner.sparse_config = None
         runner.spec_config = SimpleNamespace(
@@ -2285,7 +2286,7 @@ class KvRegimeGraphKeyTestCase(unittest.TestCase):
             enable_in_graph_sampling=False,
             enable_attention_dp=True,
             skip_adp_count_gather=False,
-            mapping=SimpleNamespace(tp_size=2),
+            mapping=Mapping(world_size=2, tp_size=2, enable_attention_dp=True),
             dist=SimpleNamespace(tp_allgather_int64=allgather),
         )
         runner._resolve_sample_type = lambda *_args: SampleType.FULL
@@ -2383,7 +2384,7 @@ class PackedSplitGraphKeyTestCase(unittest.TestCase):
 
     def _runner(self, variants: tuple[bool, ...] | None = (False, True)) -> CUDAGraphRunner:
         runner = _empty_runner()
-        runner.config = SimpleNamespace(enable_in_graph_sampling=False, enable_attention_dp=False)
+        runner.config = _decoder_runner().config
         runner.enabled = True
         runner.sparse_config = None
         runner.spec_config = SimpleNamespace(
@@ -2447,7 +2448,7 @@ class PackedSplitGraphKeyTestCase(unittest.TestCase):
             enable_in_graph_sampling=False,
             enable_attention_dp=True,
             skip_adp_count_gather=False,
-            mapping=SimpleNamespace(tp_size=2),
+            mapping=Mapping(world_size=2, tp_size=2, enable_attention_dp=True),
             dist=SimpleNamespace(tp_allgather_int64=allgather),
         )
         runner._resolve_sample_type = lambda *_args: SampleType.FULL

@@ -2,26 +2,40 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import weakref
 from dataclasses import dataclass
 from typing import Callable, Optional, Sequence
+from unittest.mock import Mock, patch
 
 import flashinfer
 import pytest
 import torch
-from utils.util import getSMVersion
+from _torch.pyexecutor.engine.runners.decoder import utils as decoder_test_utils
+from _torch.pyexecutor.engine_test_utils import DummyModel
+from utils.util import getSMVersion, isSM100Family
 
 import tensorrt_llm
+from tensorrt_llm._torch.attention import attention as attention_module
+from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import (AttentionBackend,
                                                     FlashInferAttention,
+                                                    TrtllmAttention,
                                                     VanillaAttention)
-from tensorrt_llm._torch.attention.backends.interface import \
-    PredefinedAttentionMask
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs, AttentionMetadata, PredefinedAttentionMask)
 from tensorrt_llm._torch.metadata import KVCacheParams
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor import resource_manager
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import \
+    DummyRequestFactory
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import \
+    DecoderInputBuffers
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.utils import model_extra_attrs, torch_compiling
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -44,6 +58,267 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 atol = 1e-2
 rtol = 1e-3
 fp8_atol = 5e-2
+
+
+@pytest.mark.skipif(
+    not isSM100Family(),
+    reason="Requires the native SM100-family HELIX statistics runner")
+@pytest.mark.parametrize("manager_version,max_tokens,batch_size", [(1, 1024, 1),
+                                                                   (2, 1024, 1),
+                                                                   (1, 64, 1),
+                                                                   (1, 128, 2)])
+@torch.inference_mode()
+def test_helix_trtllm_rank_local_capture(manager_version: int, max_tokens: int,
+                                         batch_size: int) -> None:
+    cp_size, rank, page_size, max_seq_len = 4, 3, 64, 512
+    num_heads, num_kv_heads, head_dim = 8, 4, 128
+    mapping = Mapping(world_size=cp_size,
+                      cp_size=cp_size,
+                      rank=rank,
+                      cp_config={"cp_type": CpType.HELIX})
+    manager_type = KVCacheManager if manager_version == 1 else KVCacheManagerV2
+    manager = manager_type(
+        KvCacheConfig(max_tokens=max_tokens,
+                      enable_block_reuse=False,
+                      host_cache_size=0),
+        tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        tokens_per_block=page_size,
+        max_seq_len=max_seq_len,
+        max_batch_size=batch_size,
+        mapping=mapping,
+        dtype=tensorrt_llm.bindings.DataType.BF16)
+    try:
+        resources = resource_manager.ResourceManager(
+            {resource_manager.ResourceManagerType.KV_CACHE_MANAGER: manager})
+        config = decoder_test_utils.decoder_config(
+            max_batch_size=batch_size,
+            max_num_tokens=batch_size,
+            max_seq_len=max_seq_len,
+            cuda_graph_batch_sizes=[batch_size],
+            enable_autotuner=False,
+            dtype=torch.bfloat16,
+            attention_backend=TrtllmAttention)
+        model = DummyModel(torch.bfloat16)
+        factory = DummyRequestFactory(
+            config=config,
+            model=model,
+            get_runtime_tokens_per_gen_step=lambda draft_len: draft_len + 1,
+            release_request_state=None)
+        preparer = decoder_test_utils.input_preparer(
+            config,
+            model=model,
+            mapping=mapping,
+            buffers=DecoderInputBuffers.for_config(config, False))
+        captured_lengths = []
+
+        def capture_forward(batch, current_resources, *, enable_spec_decode,
+                            runtime_draft_len):
+            assert not enable_spec_decode and runtime_draft_len == 0
+            assert current_resources is resources
+            assert len(batch.generation_requests) == batch_size
+            longest_index = max(
+                range(batch_size),
+                key=lambda request_index: batch.generation_requests[
+                    request_index].total_input_len_cp)
+            dummy = batch.generation_requests[longest_index]
+            minimum_global_history = (max_seq_len - 2 if max_tokens >= 512 else
+                                      cp_size * page_size - 2)
+            assert dummy.total_input_len_cp >= minimum_global_history
+            pages = manager.get_batch_cache_indices([dummy.py_request_id])[0]
+            assert len(pages) * page_size < max_seq_len
+            expected_visible = sum(
+                (position // page_size) % cp_size == rank
+                for position in range(dummy.total_input_len_cp))
+            owns_query = (rank == 0 if manager_version == 1 else
+                          (dummy.total_input_len_cp // page_size) %
+                          cp_size == rank)
+            expected_visible += int(owns_query)
+            assert 0 < expected_visible <= len(pages) * page_size
+            cache = manager.get_buffers(0, kv_layout="HND")
+            cache[:, 0].zero_()
+            cache[:, 1].fill_(1)
+            metadata = TrtllmAttention.Metadata(
+                seq_lens=torch.ones(batch_size, dtype=torch.int32),
+                num_contexts=0,
+                request_ids=[
+                    request.py_request_id
+                    for request in batch.generation_requests
+                ],
+                max_num_requests=batch_size,
+                max_num_tokens=batch_size,
+                kv_cache_manager=manager,
+                kv_cache_params=KVCacheParams(use_cache=True),
+                mapping=mapping).create_cuda_graph_metadata(batch_size)
+            query = torch.zeros((batch_size, num_heads * head_dim),
+                                device="cuda",
+                                dtype=torch.bfloat16)
+            key = torch.zeros((batch_size, num_kv_heads * head_dim),
+                              device="cuda",
+                              dtype=torch.bfloat16)
+            value = torch.ones_like(key)
+            packed_qkv = torch.cat((query, key, value), dim=-1)
+            statistics = torch.full((batch_size, num_heads, 2),
+                                    float("nan"),
+                                    device="cuda")
+            attention = TrtllmAttention(layer_idx=0,
+                                        num_heads=num_heads,
+                                        num_kv_heads=num_kv_heads,
+                                        head_dim=head_dim)
+            args = AttentionForwardArgs(softmax_stats_tensor=statistics)
+            with model_extra_attrs(
+                {"attention_metadata": weakref.ref(metadata)}):
+                preparer.prepare_inputs(scheduled_requests=batch,
+                                        kv_cache_manager=manager,
+                                        attn_metadata=metadata,
+                                        enable_spec_decode=False,
+                                        runtime_draft_len=0,
+                                        is_dummy=True,
+                                        maybe_graph=True)
+                captured_length = int(metadata.kv_lens_runtime.max())
+                assert captured_length > 0
+                captured_lengths.append(captured_length)
+                attention.forward(packed_qkv,
+                                  None,
+                                  None,
+                                  metadata,
+                                  forward_args=args)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = attention.forward(packed_qkv,
+                                               None,
+                                               None,
+                                               metadata,
+                                               forward_args=args)
+                statistics.fill_(float("nan"))
+                graph.replay()
+                longest_output = output[longest_index:longest_index + 1]
+                longest_statistics = statistics[longest_index:longest_index + 1]
+                torch.testing.assert_close(longest_output,
+                                           torch.ones_like(longest_output),
+                                           atol=1e-2,
+                                           rtol=1e-2)
+                assert torch.isfinite(longest_statistics).all()
+                assert torch.all(longest_statistics[..., 1] > 0)
+                torch.testing.assert_close(longest_statistics[..., 0],
+                                           torch.zeros_like(
+                                               longest_statistics[..., 0]),
+                                           atol=0,
+                                           rtol=0)
+                torch.testing.assert_close(longest_statistics[..., 1],
+                                           torch.full_like(
+                                               longest_statistics[..., 1],
+                                               expected_visible),
+                                           atol=1e-4,
+                                           rtol=1e-4)
+
+        controls = Mock(spec_set=[
+            "enabled", "is_warmup_only", "short_long_seq_len_threshold",
+            "set_capture_sample_type"
+        ],
+                        enabled=True,
+                        is_warmup_only=False,
+                        short_long_seq_len_threshold=None)
+        graphs = decoder_test_utils.decoder_graphs(
+            config,
+            model=model,
+            mapping=mapping,
+            cuda_graph_runner=controls,
+            dummy_requests=factory,
+            forward_warmup=capture_forward)
+        with patch.object(graphs, "_get_graphs_to_capture", return_value=[(batch_size, 0)]), \
+                patch.object(graphs._agreement, "agree_capture_batch", return_value=True):
+            graphs._capture_generation_cuda_graphs(resources)
+        assert captured_lengths and min(captured_lengths) > 0
+    finally:
+        torch.cuda.synchronize()
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("compile_graph", [False, True],
+                         ids=["inplace", "compiled"])
+@torch.inference_mode()
+def test_helix_compiled_attention_output(monkeypatch: pytest.MonkeyPatch,
+                                         compile_graph: bool) -> None:
+    mapping = Mapping(world_size=2,
+                      cp_size=2,
+                      rank=0,
+                      cp_config={"cp_type": CpType.HELIX})
+    config = ModelConfig(mapping=mapping, attn_backend="TRTLLM")
+    attention = Attention(hidden_size=512,
+                          num_attention_heads=4,
+                          num_key_value_heads=2,
+                          max_position_embeddings=64,
+                          bias=False,
+                          layer_idx=0,
+                          dtype=torch.bfloat16,
+                          config=config,
+                          reduce_output=False).cuda()
+    attention.qkv_proj.weight.fill_(0.125)
+    attention.o_proj.weight.zero_()
+    attention.o_proj.weight[:256].copy_(
+        torch.eye(256, device="cuda", dtype=torch.bfloat16))
+    metadata = attention.attn.Metadata(seq_lens=torch.tensor([1],
+                                                             dtype=torch.int),
+                                       num_contexts=0,
+                                       max_num_requests=1,
+                                       max_num_tokens=1)
+    config.extra_attrs["attention_metadata"] = weakref.ref(metadata)
+    combined = torch.arange(256, device="cuda", dtype=torch.bfloat16).view(
+        1, -1) / 256
+
+    def run_kernel(query: torch.Tensor, key: Optional[torch.Tensor],
+                   value: Optional[torch.Tensor],
+                   attn_metadata: AttentionMetadata,
+                   forward_args: AttentionForwardArgs) -> torch.Tensor:
+        assert forward_args.softmax_stats_tensor is not None
+        forward_args.softmax_stats_tensor.fill_(1)
+        return query.new_zeros((attn_metadata.num_tokens, 512))
+
+    def exchange_partials(
+        partial_output: torch.Tensor,
+        softmax_stats: torch.Tensor,
+        mapping: Mapping,
+        num_heads_tp_cp: int,
+        head_dim: int,
+        *,
+        zero_kv_mask: Optional[torch.Tensor],
+        is_cuda_graph: bool,
+        is_lse: bool = False,
+    ) -> torch.Tensor:
+        assert not is_lse
+        return combined
+
+    captured_graphs: list[torch.fx.GraphModule] = []
+
+    def capture_graph(
+        graph_module: torch.fx.GraphModule,
+        example_inputs: Sequence[torch.Tensor],
+    ) -> Callable[..., torch.Tensor]:
+        captured_graphs.append(graph_module)
+        return graph_module.forward
+
+    monkeypatch.setattr(attention.attn, "forward", run_kernel)
+    monkeypatch.setattr(attention_module, "_helix_post_process",
+                        exchange_partials)
+    hidden_states = torch.ones((1, 512), device="cuda", dtype=torch.bfloat16)
+    compiled_attention = (torch.compile(
+        attention, backend=capture_graph, fullgraph=True)
+                          if compile_graph else attention)
+    with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]) as profiler:
+        with model_extra_attrs(config.extra_attrs), torch_compiling(True):
+            output = compiled_attention(None, hidden_states, metadata)
+    expected = attention.o_proj(combined)
+    torch.testing.assert_close(output, expected)
+    assert any(event.key == "trtllm::attn_custom_op_inplace"
+               for event in profiler.key_averages())
+    if compile_graph:
+        assert any(
+            node.target == torch.ops.trtllm.attn_custom_op_inplace.default
+            for graph in captured_graphs for node in graph.graph.nodes)
 
 
 @dataclass(kw_only=True, frozen=True)
