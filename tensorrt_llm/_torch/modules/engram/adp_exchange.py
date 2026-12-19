@@ -22,7 +22,7 @@ tokens' rows (``alltoallv_tokens``).
 
 Here a forward does:
 
-1. :meth:`EngramAdpExchange.exchange_hashes` (model stream, one launch for every Engram layer):
+1. :meth:`EngramAdpExchange.exchange_hashes` (one launch for every Engram layer):
    every rank pushes its row count and hash rows to every rank of its group and gathers theirs.
 2. :meth:`EngramAdpExchange.push` (one launch per layer where the lookup runs): every rank looks up
    its heads of every group token, dequantizing exactly like the lookup kernel, and stores each row
@@ -42,9 +42,9 @@ all ranks share), so it is the same on every rank of a group.
   rank has read round ``e + 1``, which it pushed after reading round ``e``.
 - The row buffers need one slot per layer: an owner pushes round ``e + 1`` rows to a rank only after
   it has that rank's round ``e + 1`` hashes, which the rank pushed after its round ``e`` receives.
-- Only the exchange and the receive wait on other ranks, both on the model stream. The push never
-  waits, so it may run on a side stream; a rank's model stream waits for its own push before its
-  receive, so no rank sits in a later collective while its push is still pending.
+- The native SM103 path can exchange small batches on the lookup stream. Layer zero joins
+  the exchange before MoE. Each receive follows the local push on the same stream or waits
+  on its event. The next round starts after the model has consumed all the projections.
 """
 
 from __future__ import annotations
@@ -407,6 +407,7 @@ class ExchangeRound:
     max_count: int
     local_count: int
     hashes: tuple
+    hash_done: torch.cuda.Event | None = None
 
 
 class EngramAdpExchange:
@@ -456,6 +457,7 @@ class EngramAdpExchange:
             if use_sm103 is not None
             else _supports_sm103_fast_exchange(nranks, dim, block_size)
         )
+        self.hash_done = torch.cuda.Event() if self._use_sm103_cuda else None
         self._hash_ctas = max(1, min(_SM103_HASH_MAX_CTAS, num_sms))
         (
             self._fast_hash_flags_byte_base,

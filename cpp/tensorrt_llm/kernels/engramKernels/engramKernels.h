@@ -100,6 +100,10 @@ struct AdpReceiveWaitParams
 //! Parameters for SM103 1-ahead L2-prefetch fused Engram gate + mHC collapse + RMSNorm (+ MXFP8).
 struct FusedEngramGateCollapseNormParams
 {
+    uint8_t const* packed = nullptr;
+    __nv_bfloat16 const* scales = nullptr;
+    int64_t const* experts = nullptr;
+    int32_t numExperts = 0;
     __nv_bfloat16 const* xPrev = nullptr;
     __nv_bfloat16 const* hiddenIn = nullptr;
     float const* postMixPrev = nullptr;

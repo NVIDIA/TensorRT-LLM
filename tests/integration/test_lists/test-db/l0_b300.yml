@@ -20,6 +20,7 @@ l0_b300:
   tests:
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
+  - unittest/_torch/modules/test_engram_sm103.py
   - unittest/_torch/speculative/hw_agnostic/test_dspark_v41.py
   # SM103 kernels of the DS-V4.1 replay, DSpark draft and DS-V4 MoE routing paths.
   - unittest/_torch/modeling/test_deepseek_v41_ced.py

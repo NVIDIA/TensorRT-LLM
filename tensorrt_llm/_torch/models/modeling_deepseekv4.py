@@ -2684,12 +2684,13 @@ class DeepseekV4MoE(nn.Module):
         do_finalize: Optional[bool] = True,
         image_mask: Optional[torch.Tensor] = None,
         unrouted_rows: Optional[torch.Tensor] = None,
-        defer_moe_fold: bool = False,
+        defer_moe_fold: bool | Literal["engram_fp4"] = False,
     ) -> Any:
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip.
         ``defer_moe_fold`` lets a downstream split mHC boundary fold either an unreduced BF16
         MegaMoE combine plane (:class:`MoeCombinePlane`) or ``shared + routed``
-        (:class:`MoeSharedAdd`) directly into its post-update launch."""
+        (:class:`MoeSharedAdd`) directly into its post-update launch. The Engram consumer
+        can also fold existing E2M1 rows with BF16 maxima."""
         if not do_finalize:
             assert not self.use_dp
 
@@ -2703,13 +2704,22 @@ class DeepseekV4MoE(nn.Module):
         max_chunk_tokens = (
             max(all_rank_num_tokens) if all_rank_num_tokens else int(hidden_states.shape[0])
         )
+        packed_engram = defer_moe_fold == "engram_fp4"
+        if packed_engram:
+            fold_eligible = (
+                fold_eligible
+                and self.shared_experts is not None
+                and self.top_k == 6
+                and hasattr(backend, "supports_engram_fp4_fold")
+                and backend.supports_engram_fp4_fold(max_chunk_tokens)
+            )
         defer_backend = (
             backend
             if (
                 fold_eligible
                 and backend is not None
                 and hasattr(backend, "supports_deferred_bf16_topk_reduce")
-                and backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens)
+                and (packed_engram or backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens))
             )
             else None
         )
@@ -2839,6 +2849,7 @@ class DeepseekV4MoE(nn.Module):
                 return MoeCombinePlane(
                     shared=shared_output,
                     combine_plane=u.combine_plane,
+                    fp4_scales=u.fp4_scales if packed_engram else None,
                     topk_idx=u.topk_idx,
                     num_experts=u.num_experts,
                     topk_score=u.topk_score,
@@ -3416,7 +3427,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         skip_allreduce: bool = False,
         trigger_allreduce_at_end: bool = True,
         unfinalized: bool = False,
-        defer_moe_fold: bool = False,
+        defer_moe_fold: bool | Literal["engram_fp4"] = False,
     ) -> Any:
         """``skip_allreduce`` / ``unfinalized``: the next mHC boundary all-reduces the partial
         output, or also combines the un-finalized expert rows, itself. ``defer_moe_fold`` lets
@@ -3448,7 +3459,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
                 image_mask=image_mask,
                 unrouted_rows=unrouted_rows,
                 **(
-                    {"defer_moe_fold": True}
+                    {"defer_moe_fold": defer_moe_fold}
                     if defer_moe_fold and not self.fusion_config.POST_MOE_FUSION
                     else {}
                 ),
