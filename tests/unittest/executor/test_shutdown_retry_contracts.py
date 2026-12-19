@@ -10,6 +10,7 @@ import types
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -51,6 +52,48 @@ def _extract_class(source, class_name, methods, namespace, bases=()):
     module = ast.fix_missing_locations(ast.Module(body=[derived], type_ignores=[]))
     exec(compile(module, str(source), "exec"), namespace)
     return namespace[class_name]
+
+
+class _FakeSyncQueue:
+    def __init__(self, loop=None):
+        self.loop = loop
+        self.items = []
+        self.notified = False
+
+    def put_nowait(self, item):
+        self.items.append(item)
+
+    @classmethod
+    def notify_many(cls, loop, queues):
+        del loop
+        for q in queues:
+            q.notified = True
+
+
+class _FakeErrorResponse:
+    def __init__(self, client_id, error_msg, request_id):
+        self.client_id = client_id
+        self.error_msg = error_msg
+        self.request_id = request_id
+
+
+_RpcExecutorMixin = _extract_class(
+    _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py",
+    "RpcExecutorMixin",
+    {
+        "_get_shutdown_lock",
+        "_close_rpc_client",
+        "_get_admission_lock",
+        "_close_request_admission",
+    },
+    {
+        "threading": threading,
+        "Any": object,
+        "_SyncQueue": _FakeSyncQueue,
+        "ErrorResponse": _FakeErrorResponse,
+        "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
+    },
+)
 
 
 _uses_collective_shutdown = _extract_function(
@@ -126,6 +169,8 @@ class _FakeRay:
 
     @staticmethod
     def get(ref, timeout=None):
+        if isinstance(ref, list):
+            return [value.get() for value in ref]
         return ref.get()
 
     def kill(self, worker, no_restart=True):
@@ -144,8 +189,10 @@ def _ray_executor(ray, per_layer_dynamic=True):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
         "RayExecutor",
-        {"shutdown", "_shutdown_workers_collectively"},
+        {"shutdown", "_shutdown_workers_collectively", "_cleanup_ray_resources"},
         {
+            "RpcExecutorMixin": _RpcExecutorMixin,
+            "Optional": object,
             "ray": ray,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "time": __import__("time"),
@@ -154,6 +201,7 @@ def _ray_executor(ray, per_layer_dynamic=True):
             ),
             "logger_debug": lambda *args, **kwargs: None,
         },
+        bases=("RpcExecutorMixin",),
     )
     executor = cls()
     executor.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
@@ -227,6 +275,73 @@ def test_ray_shutdown_without_per_layer_eplb_tears_down_best_effort():
 
     assert ray.killed == [worker]
     assert executor.workers is None
+
+
+@pytest.mark.parametrize("per_layer_dynamic", [False, True])
+def test_ray_client_close_failure_retries_only_client(per_layer_dynamic: bool) -> None:
+    ray = _FakeRay()
+    ray.is_initialized = lambda: True
+    ray.util.remove_placement_group = Mock()
+    ray.shutdown = Mock()
+    worker = _RayWorker([_Ref([None])])
+    executor = _ray_executor(ray, per_layer_dynamic)
+    executor.workers = [worker]
+    executor.placement_group = object()
+    executor.has_start_local_cluser = True
+    executor._wait_for_cluster_resource_release = Mock()
+    close_error = ConnectionError("client close failed")
+    executor.rpc_client.close = Mock(side_effect=[close_error, None])
+
+    with pytest.raises(ConnectionError) as raised:
+        executor.shutdown()
+    assert raised.value is close_error
+    assert executor._shutdown_event.is_set()
+    assert executor.workers is None
+    assert worker.shutdown.calls == 1
+    assert ray.killed == [worker]
+    ray.util.remove_placement_group.assert_called_once()
+    executor._wait_for_cluster_resource_release.assert_called_once_with(timeout=30.0)
+    ray.shutdown.assert_called_once()
+
+    executor.shutdown()
+    executor.shutdown()
+    assert executor.rpc_client.close.call_count == 2
+    assert worker.shutdown.calls == 1
+    assert ray.killed == [worker]
+    ray.util.remove_placement_group.assert_called_once()
+    executor._wait_for_cluster_resource_release.assert_called_once()
+    ray.shutdown.assert_called_once()
+
+
+def test_ray_initialization_preserves_error_when_client_cleanup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_error = ConnectionError("Ray initialization failed")
+    ray = SimpleNamespace(init=Mock(side_effect=initial_error))
+    cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {"__init__"},
+        {
+            "Base": type("Base", (), {"__init__": lambda self, *args: None}),
+            "Dict": dict,
+            "PostprocWorkerConfig": object,
+            "os": __import__("os"),
+            "ray": ray,
+            "threading": threading,
+            "logger": SimpleNamespace(warning=Mock(), error=Mock()),
+        },
+        bases=("Base",),
+    )
+    cls.shutdown = Mock(side_effect=RuntimeError("client close failed"))
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setenv("RAY_DEDUP_LOGS", "0")
+    monkeypatch.setenv("TLLM_RAY_FORCE_LOCAL_CLUSTER", "1")
+
+    with pytest.raises(ConnectionError) as raised:
+        cls({}, 1, object(), True)
+    assert raised.value is initial_error
+    cls.shutdown.assert_called_once()
 
 
 class _BaseWorker:
@@ -336,20 +451,50 @@ class _RpcClient:
 
 
 def _rpc_proxy(per_layer_dynamic=True):
+    import concurrent.futures
+    import os
+    import time
+    from typing import Any, Optional
+
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
-        {"_uses_collective_shutdown", "shutdown_remote", "shutdown", "_shutdown_rank_local"},
         {
+            "_uses_collective_shutdown",
+            "shutdown_remote",
+            "_is_worker_process_gone",
+            "_is_mpi_worker_world_dead",
+            "_abandon_mpi_session",
+            "_wait_for_worker_futures",
+            "shutdown",
+            "_shutdown_rank_local",
+        },
+        {
+            "RpcExecutorMixin": _RpcExecutorMixin,
+            "Any": Any,
+            "Optional": Optional,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
             "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
+            "os": os,
             "threading": threading,
+            "concurrent": concurrent,
+            "time": time,
         },
+        bases=("RpcExecutorMixin",),
     )
     cls._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
+    cls._RANK_LOCAL_SHUTDOWN_TIMEOUT_S = 30.0
+    cls._WORKER_SHUTDOWN_TIMEOUT_S = 180.0
     proxy = cls()
     proxy.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
+    proxy._shutdown_event = threading.Event()
+    proxy._rpc_client_close_pending = False
+    proxy.main_loop = None
+    proxy.main_loop_task_obj = None
+    proxy.main_loop_thread = None
+    proxy.mpi_session = None
+    proxy._owns_mpi_session = True
     return proxy
 
 
@@ -370,7 +515,7 @@ def test_rpc_proxy_without_per_layer_eplb_sends_one_unacknowledged_shutdown():
 
     proxy.shutdown_remote()
 
-    assert calls == [("cleanup", False, None)]
+    assert calls == [("cleanup", False, 30.0)]
 
 
 def test_rpc_proxy_cleanup_failure_keeps_retry_gate_and_resources_live():
@@ -389,6 +534,844 @@ def test_rpc_proxy_cleanup_failure_keeps_retry_gate_and_resources_live():
     assert not proxy._shutdown_event.is_set()
     assert proxy.mpi_session is not None
     assert calls == [("cleanup", True, 300.0)]
+
+
+@pytest.mark.parametrize(
+    ("per_layer_dynamic", "prior_failure"),
+    [(False, None), (True, None), (True, "mpi"), (True, "worker_future")],
+)
+def test_rpc_proxy_client_close_failure_retries_only_client(
+    per_layer_dynamic: bool, prior_failure: str | None
+) -> None:
+    calls = []
+    proxy = _rpc_proxy(per_layer_dynamic)
+    proxy.rpc_client = _RpcClient(calls)
+    close_error = ConnectionError("client close failed")
+    prior_error = RuntimeError("worker teardown failed")
+    proxy.rpc_client.close = Mock(side_effect=[close_error, None])
+    session = SimpleNamespace(
+        shutdown=Mock(side_effect=[prior_error, None] if prior_failure == "mpi" else None),
+        abandon=Mock(),
+    )
+    proxy.mpi_session = session
+    worker_future = SimpleNamespace(
+        result=Mock(side_effect=prior_error if prior_failure == "worker_future" else None)
+    )
+    proxy.worker_futures = [worker_future]
+    proxy.main_loop = SimpleNamespace(call_soon_threadsafe=Mock())
+    proxy.main_loop_task_obj = SimpleNamespace(cancel=Mock())
+    proxy.main_loop_thread = SimpleNamespace(join=Mock(), is_alive=lambda: False)
+
+    expected_error = prior_error if prior_failure else close_error
+    with pytest.raises(type(expected_error)) as raised:
+        proxy.shutdown()
+    assert raised.value is expected_error
+    assert proxy._shutdown_event.is_set()
+    if prior_failure == "mpi":
+        assert proxy.mpi_session is session
+        assert proxy._mpi_session_graceful_shutdown_pending is True
+        assert not getattr(proxy, "_mpi_session_abandon_pending", False)
+    else:
+        assert proxy.mpi_session is None
+    assert calls == (
+        [("cleanup", True, 300.0), ("commit", True, 300.0)]
+        if per_layer_dynamic
+        else [("cleanup", False, 30.0)]
+    )
+    session.shutdown.assert_called_once()
+    session.abandon.assert_not_called()
+    assert worker_future.result.call_count == int(per_layer_dynamic)
+
+    proxy.shutdown()
+    proxy.shutdown()
+    assert proxy.rpc_client.close.call_count == 2
+    assert session.shutdown.call_count == (2 if prior_failure == "mpi" else 1)
+    session.abandon.assert_not_called()
+    assert proxy.mpi_session is None
+    assert not getattr(proxy, "_mpi_session_graceful_shutdown_pending", False)
+    assert not getattr(proxy, "_mpi_session_abandon_pending", False)
+    proxy.main_loop.call_soon_threadsafe.assert_called_once()
+    proxy.main_loop_thread.join.assert_called_once()
+    assert len(calls) == (2 if per_layer_dynamic else 1)
+
+
+@pytest.mark.parametrize("failure_site", ["remote", "mpi"])
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_rpc_rank_local_prior_failure_cleans_local_resources_and_retries_failed_client_close(
+    failure_site: str, close_fails: bool
+) -> None:
+    error = RuntimeError("worker teardown failed")
+    close_error = ConnectionError("client close failed")
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock(side_effect=[close_error, None] if close_fails else None)
+    session = SimpleNamespace(
+        shutdown=Mock(side_effect=[error, None]),
+        abandon=Mock(),
+    )
+    proxy.mpi_session = session
+    proxy.main_loop = SimpleNamespace(call_soon_threadsafe=Mock())
+    proxy.main_loop_task_obj = SimpleNamespace(cancel=Mock())
+    proxy.main_loop_thread = SimpleNamespace(join=Mock(), is_alive=lambda: False)
+    teardown_entered = threading.Event()
+    release_teardown = threading.Event()
+    errors = []
+
+    def shutdown_remote() -> None:
+        teardown_entered.set()
+        assert release_teardown.wait(timeout=5)
+        if failure_site == "remote":
+            raise error
+
+    proxy.shutdown_remote = Mock(side_effect=shutdown_remote)
+
+    def shutdown() -> None:
+        try:
+            proxy.shutdown()
+        except BaseException as caught:
+            errors.append(caught)
+
+    thread = threading.Thread(target=shutdown)
+    thread.start()
+    try:
+        assert teardown_entered.wait(timeout=5)
+        assert proxy._shutdown_event.is_set()
+        # A concurrent caller must not close the client during worker teardown.
+        shutdown()
+        assert errors == []
+        proxy.rpc_client.close.assert_not_called()
+        assert not getattr(proxy, "_rpc_client_close_pending", False)
+    finally:
+        release_teardown.set()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and errors[0] is error
+    if failure_site == "remote":
+        # Remote shutdown failed: owned MPI session is abandoned non-blockingly immediately.
+        assert proxy.mpi_session is None
+        session.abandon.assert_called_once()
+        session.shutdown.assert_not_called()
+    else:
+        # Graceful mpi_session.shutdown() failed after convergence: retained for graceful retry.
+        assert proxy.mpi_session is session
+        session.shutdown.assert_called_once()
+        session.abandon.assert_not_called()
+        assert proxy._mpi_session_graceful_shutdown_pending is True
+        assert not getattr(proxy, "_mpi_session_abandon_pending", False)
+    # Local loop and RPC client cleanup still ran on the first call.
+    proxy.main_loop.call_soon_threadsafe.assert_called_once()
+    proxy.main_loop_thread.join.assert_called_once()
+    proxy.rpc_client.close.assert_called_once()
+    assert proxy._rpc_client_close_pending is close_fails
+    assert proxy._shutdown_event.is_set()
+
+    proxy.shutdown()
+    proxy.shutdown()
+    assert proxy.rpc_client.close.call_count == (2 if close_fails else 1)
+    assert not proxy._rpc_client_close_pending
+    assert proxy.mpi_session is None
+    assert not getattr(proxy, "_mpi_session_graceful_shutdown_pending", False)
+    assert not getattr(proxy, "_mpi_session_abandon_pending", False)
+    proxy.shutdown_remote.assert_called_once()
+    if failure_site == "remote":
+        session.abandon.assert_called_once()
+        session.shutdown.assert_not_called()
+    else:
+        session.abandon.assert_not_called()
+        assert session.shutdown.call_count == 2
+
+
+@pytest.mark.parametrize("worker_world_dead", [False, True])
+def test_rpc_rank_local_remote_failure_preserves_pending_shared_worker_teardown(
+    worker_world_dead: bool,
+) -> None:
+    """Failed shutdown_remote on a shared pool retries remote send if alive, or releases joins if dead."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        check_worker_error=Mock(
+            return_value=RuntimeError("pool died") if worker_world_dead else None
+        ),
+    )
+    proxy.mpi_session = session
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+    remote_attempts = 0
+
+    def flaky_remote() -> None:
+        nonlocal remote_attempts
+        remote_attempts += 1
+        if remote_attempts <= 2:
+            raise RuntimeError(f"remote timed out #{remote_attempts}")
+
+    proxy.shutdown_remote = Mock(side_effect=flaky_remote)
+
+    with pytest.raises(RuntimeError, match="remote timed out #1"):
+        proxy.shutdown()
+
+    session.abandon.assert_not_called()
+    session.shutdown.assert_not_called()
+    assert session.release_exit_joins.call_count == int(worker_world_dead)
+    assert proxy.mpi_session is session
+    assert proxy._worker_futures_wait_pending is True
+
+    if worker_world_dead:
+        assert not getattr(proxy, "_remote_shutdown_pending", False)
+        proxy.rpc_client.close.assert_called_once()
+        # Retrying while the dead pool's future is still pending must NOT silently succeed.
+        with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+            proxy.shutdown()
+        assert proxy.mpi_session is session
+        assert proxy._worker_futures_wait_pending is True
+        assert proxy.shutdown_remote.call_count == 1
+        stuck_future.set_result(None)
+        proxy.shutdown()
+        assert proxy.mpi_session is None
+        assert not proxy._worker_futures_wait_pending
+        assert proxy.shutdown_remote.call_count == 1
+    else:
+        # Shared pool is still alive: rpc_client stays open so retry can re-send shutdown_remote().
+        assert proxy._remote_shutdown_pending is True
+        assert proxy._rpc_client_close_pending is True
+        proxy.rpc_client.close.assert_not_called()
+
+        # Second attempt still fails remote send: rpc_client remains open and retry stays pending.
+        with pytest.raises(RuntimeError, match="remote timed out #2"):
+            proxy.shutdown()
+        assert proxy.shutdown_remote.call_count == 2
+        assert proxy._remote_shutdown_pending is True
+        assert proxy._worker_futures_wait_pending is True
+        assert proxy._rpc_client_close_pending is True
+        proxy.rpc_client.close.assert_not_called()
+
+        # Third attempt delivers shutdown_remote(); worker still takes a bit -> times out,
+        # remote retry clears, and rpc_client closes now that rank 0 received shutdown.
+        with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+            proxy.shutdown()
+        assert proxy.shutdown_remote.call_count == 3
+        assert not proxy._remote_shutdown_pending
+        assert proxy._worker_futures_wait_pending is True
+        proxy.rpc_client.close.assert_called_once()
+
+        # Once the worker future finishes, final retry completes cleanly without resending RPC.
+        stuck_future.set_result(None)
+        proxy.shutdown()
+        assert proxy.mpi_session is None
+        assert not proxy._worker_futures_wait_pending
+        assert proxy.shutdown_remote.call_count == 3
+        proxy.rpc_client.close.assert_called_once()
+
+
+def test_rpc_rank_local_concurrent_shutdown_retry_raises_instead_of_false_success() -> None:
+    """Concurrent caller during an active shutdown retry must not return None prematurely."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        check_worker_error=Mock(return_value=None),
+    )
+    proxy.mpi_session = session
+
+    # First shutdown delivers RPC but worker wait times out, arming retry state.
+    with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+        proxy.shutdown()
+    assert proxy._worker_futures_wait_pending is True
+
+    # Pause thread 1 inside its retry worker wait; thread 2 must get an error, not None.
+    retry_entered = threading.Event()
+    allow_retry_exit = threading.Event()
+    orig_wait = proxy._wait_for_worker_futures
+
+    def blocking_retry_wait(timeout: float):
+        retry_entered.set()
+        assert allow_retry_exit.wait(timeout=5)
+        return orig_wait(timeout)
+
+    proxy._wait_for_worker_futures = blocking_retry_wait
+    retry_errors: list[BaseException] = []
+
+    def run_retry() -> None:
+        try:
+            proxy.shutdown()
+        except BaseException as exc:
+            retry_errors.append(exc)
+
+    t = threading.Thread(target=run_retry)
+    t.start()
+    try:
+        assert retry_entered.wait(timeout=5)
+        with pytest.raises(RuntimeError, match="already in progress"):
+            proxy.shutdown()
+        assert proxy.mpi_session is session
+    finally:
+        allow_retry_exit.set()
+        t.join(timeout=5)
+
+    assert not t.is_alive()
+    assert len(retry_errors) == 1 and isinstance(retry_errors[0], TimeoutError)
+    assert proxy._worker_futures_wait_pending is True
+
+
+@pytest.mark.parametrize(
+    "signal_kind",
+    [
+        "worker_identity_gone",
+        "worker_identity_recycled",
+        "broken_executor_future",
+        "broken_executor_all_done_initial",
+        "broken_executor_on_retry",
+        "pool_dead_flag",
+    ],
+)
+def test_rpc_rank_local_detects_dead_shared_worker_even_if_manager_thread_alive(
+    monkeypatch: pytest.MonkeyPatch,
+    signal_kind: str,
+) -> None:
+    """Dead-world detection catches vanished/recycled PIDs, BrokenExecutor (initial or retry), and _pool_dead."""
+    import builtins
+    import concurrent.futures
+    import io
+
+    dead_pid = 999999
+    orig_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if str(path) == f"/proc/{dead_pid}/stat":
+            if signal_kind == "worker_identity_gone":
+                raise FileNotFoundError(path)
+            if signal_kind == "worker_identity_recycled":
+                fields = " ".join(["0"] * 19 + ["99999"])
+                return io.BytesIO(f"{dead_pid} (worker) S {fields}\n".encode())
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    late_broken: concurrent.futures.Future | None = None
+    identities: tuple = ()
+    pool_dead = False
+    if signal_kind in ("worker_identity_gone", "worker_identity_recycled"):
+        proxy.worker_futures = [stuck_future]
+        identities = ((dead_pid, b"12345"),)
+    elif signal_kind == "broken_executor_future":
+        broken_future: concurrent.futures.Future = concurrent.futures.Future()
+        broken_future.set_exception(concurrent.futures.BrokenExecutor("worker crashed"))
+        proxy.worker_futures = [broken_future, stuck_future]
+    elif signal_kind == "broken_executor_all_done_initial":
+        broken_only: concurrent.futures.Future = concurrent.futures.Future()
+        broken_only.set_exception(concurrent.futures.BrokenExecutor("worker crashed immediately"))
+        proxy.worker_futures = [broken_only]
+    elif signal_kind == "broken_executor_on_retry":
+        late_broken = concurrent.futures.Future()
+        proxy.worker_futures = [late_broken, stuck_future]
+    else:
+        proxy.worker_futures = [stuck_future]
+        pool_dead = True
+
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        # Simulate MPIPoolExecutor whose manager thread stays alive blocked in MPI.
+        check_worker_error=Mock(return_value=None),
+        _worker_identities=identities,
+        _pool_dead=pool_dead,
+    )
+    proxy.mpi_session = session
+
+    if signal_kind == "broken_executor_all_done_initial":
+        proxy.shutdown()
+        session.release_exit_joins.assert_called_once()
+        assert proxy.mpi_session is None
+        assert not getattr(proxy, "_worker_futures_wait_pending", False)
+        return
+
+    with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+        proxy.shutdown()
+
+    if signal_kind == "broken_executor_on_retry":
+        # Initial timeout saw no death signal yet; BrokenExecutor arrives before retry.
+        session.release_exit_joins.assert_not_called()
+        assert late_broken is not None
+        late_broken.set_exception(concurrent.futures.BrokenExecutor("worker crashed later"))
+        with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+            proxy.shutdown()
+
+    session.release_exit_joins.assert_called_once()
+    assert proxy._worker_futures_wait_pending is True
+
+
+@pytest.mark.parametrize("proc_err", [PermissionError("EACCES"), OSError(24, "EMFILE")])
+def test_rpc_rank_local_proc_read_error_does_not_poison_healthy_shared_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    proc_err: OSError,
+) -> None:
+    """Transient/permission errors reading /proc/<pid>/stat must not mark a live shared pool dead."""
+    import builtins
+    import concurrent.futures
+
+    live_pid = 888888
+    orig_open = builtins.open
+
+    def flaky_open(path, *args, **kwargs):
+        if str(path) == f"/proc/{live_pid}/stat":
+            raise proc_err
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", flaky_open)
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+    proxy.shutdown_remote = Mock(side_effect=[RuntimeError("transient send"), None])
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        check_worker_error=Mock(return_value=None),
+        _worker_identities=((live_pid, b"12345"),),
+    )
+    proxy.mpi_session = session
+
+    with pytest.raises(RuntimeError, match="transient send"):
+        proxy.shutdown()
+
+    session.release_exit_joins.assert_not_called()
+    assert proxy._remote_shutdown_pending is True
+    assert proxy._rpc_client_close_pending is True
+    proxy.rpc_client.close.assert_not_called()
+
+    # Recovery still succeeds once worker finishes.
+    stuck_future.set_result(None)
+    proxy.shutdown()
+    session.release_exit_joins.assert_not_called()
+    proxy.rpc_client.close.assert_called_once()
+    assert proxy.mpi_session is None
+
+
+def test_rpc_rank_local_concurrent_remote_retry_keeps_client_open_and_restores_flags() -> None:
+    """Concurrent shutdown during active remote retry raises, leaves client open, and preserves flags."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        check_worker_error=Mock(return_value=None),
+    )
+    proxy.mpi_session = session
+
+    second_entered = threading.Event()
+    release_second = threading.Event()
+    attempts = 0
+
+    def flaky_remote() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("remote fail #1")
+        if attempts == 2:
+            second_entered.set()
+            assert release_second.wait(timeout=5)
+            raise RuntimeError("remote fail #2")
+
+    proxy.shutdown_remote = Mock(side_effect=flaky_remote)
+
+    with pytest.raises(RuntimeError, match="remote fail #1"):
+        proxy.shutdown()
+    assert proxy._remote_shutdown_pending is True
+    assert proxy._worker_futures_wait_pending is True
+    assert proxy._rpc_client_close_pending is True
+    proxy.rpc_client.close.assert_not_called()
+
+    retry_errors: list[BaseException] = []
+
+    def run_second() -> None:
+        try:
+            proxy.shutdown()
+        except BaseException as exc:
+            retry_errors.append(exc)
+
+    t = threading.Thread(target=run_second)
+    t.start()
+    try:
+        assert second_entered.wait(timeout=5)
+        with pytest.raises(RuntimeError, match="already in progress"):
+            proxy.shutdown()
+        proxy.rpc_client.close.assert_not_called()
+    finally:
+        release_second.set()
+        t.join(timeout=5)
+
+    assert not t.is_alive()
+    assert len(retry_errors) == 1 and "remote fail #2" in str(retry_errors[0])
+    assert proxy._remote_shutdown_pending is True
+    assert proxy._worker_futures_wait_pending is True
+    assert proxy._rpc_client_close_pending is True
+    assert proxy._mpi_retry_inflight == 0
+    proxy.rpc_client.close.assert_not_called()
+
+    # Final retry succeeds and closes client exactly once.
+    stuck_future.set_result(None)
+    proxy.shutdown()
+    assert proxy.mpi_session is None
+    assert not proxy._remote_shutdown_pending
+    assert not proxy._worker_futures_wait_pending
+    assert not proxy._rpc_client_close_pending
+    proxy.rpc_client.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "transition",
+    [
+        "alive_to_dead",
+        "alive_to_pool_dead",
+        "pending_to_all_done",
+        "remote_ok_then_close_fails",
+    ],
+)
+def test_rpc_rank_local_shared_remote_retry_state_transitions(
+    transition: str,
+) -> None:
+    """Verify live->dead, live->_pool_dead, pending->done, and remote-success->close-failure transitions."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    close_err = ConnectionError("close failed")
+    proxy.rpc_client.close = Mock(
+        side_effect=[close_err, None] if transition == "remote_ok_then_close_fails" else None
+    )
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+    worker_err: list[BaseException | None] = [None]
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        check_worker_error=Mock(side_effect=lambda: worker_err[0]),
+        _pool_dead=False,
+    )
+    proxy.mpi_session = session
+    proxy.shutdown_remote = Mock(side_effect=[RuntimeError("send timed out"), None])
+
+    with pytest.raises(RuntimeError, match="send timed out"):
+        proxy.shutdown()
+    assert proxy._remote_shutdown_pending is True
+    proxy.rpc_client.close.assert_not_called()
+
+    if transition in ("alive_to_dead", "alive_to_pool_dead"):
+        if transition == "alive_to_dead":
+            worker_err[0] = RuntimeError("worker crashed")
+        else:
+            session._pool_dead = True
+        with pytest.raises(TimeoutError, match="worker world died"):
+            proxy.shutdown()
+        assert proxy.shutdown_remote.call_count == 1
+        session.release_exit_joins.assert_called_once()
+        assert not proxy._remote_shutdown_pending
+        assert proxy._worker_futures_wait_pending is True
+        proxy.rpc_client.close.assert_called_once()
+    elif transition == "pending_to_all_done":
+        stuck_future.set_result(None)
+        proxy.shutdown()
+        assert proxy.shutdown_remote.call_count == 1
+        session.release_exit_joins.assert_not_called()
+        assert proxy.mpi_session is None
+        proxy.rpc_client.close.assert_called_once()
+    else:
+
+        def send_and_finish() -> None:
+            stuck_future.set_result(None)
+
+        proxy.shutdown_remote = Mock(side_effect=send_and_finish)
+        with pytest.raises(ConnectionError, match="close failed"):
+            proxy.shutdown()
+        assert proxy.shutdown_remote.call_count == 1
+        assert proxy.mpi_session is None
+        assert not proxy._remote_shutdown_pending
+        assert not proxy._worker_futures_wait_pending
+        assert proxy._rpc_client_close_pending is True
+        assert proxy.rpc_client.close.call_count == 1
+
+        # Next retry only retries client close without resending RPC.
+        proxy.shutdown()
+        assert proxy.shutdown_remote.call_count == 1
+        assert proxy.rpc_client.close.call_count == 2
+        assert not proxy._rpc_client_close_pending
+
+
+@pytest.mark.parametrize("owns_session", [True, False])
+def test_rpc_rank_local_bounds_stuck_worker_future_after_send_success(
+    owns_session: bool,
+) -> None:
+    """Rank-local shutdown bounds worker completion without poisoning a recovering shared pool."""
+    import concurrent.futures
+    from typing import Optional
+
+    mpi_pool_session_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "MpiPoolSession",
+        {"shutdown", "release_exit_joins", "check_worker_error"},
+        {
+            "Optional": Optional,
+            "logger": SimpleNamespace(info=lambda *args, **kwargs: None),
+            "_abandon_mpi_pool_threads": lambda pool: None,
+        },
+    )
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = owns_session
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.05
+    calls: list[tuple[str, bool, float]] = []
+    proxy.rpc_client = _RpcClient(calls)
+    proxy.rpc_client.close = Mock()
+    fake_pool = SimpleNamespace(
+        shutdown=Mock(),
+        _shutdown=False,
+        _pool=SimpleNamespace(thread=SimpleNamespace(is_alive=lambda: True)),
+    )
+    if owns_session:
+        session = SimpleNamespace(
+            shutdown=Mock(),
+            abandon=Mock(),
+            release_exit_joins=Mock(),
+        )
+    else:
+        session = mpi_pool_session_cls()
+        session.n_workers = 1
+        session.mpi_pool = fake_pool
+        session._wait_shutdown = False
+        session._pool_dead = False
+    proxy.mpi_session = session
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+    proxy.main_loop = SimpleNamespace(call_soon_threadsafe=Mock())
+    proxy.main_loop_task_obj = SimpleNamespace(cancel=Mock())
+    proxy.main_loop_thread = SimpleNamespace(join=Mock(), is_alive=lambda: False)
+
+    with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+        proxy.shutdown()
+
+    # Send succeeded, local teardown still ran, and blocking session.shutdown was skipped.
+    assert calls == [("cleanup", False, 30.0)]
+    proxy.rpc_client.close.assert_called_once()
+
+    if owns_session:
+        session.shutdown.assert_not_called()
+        session.abandon.assert_called_once()
+        assert proxy.mpi_session is None
+        proxy.shutdown()
+        assert len(calls) == 1
+    else:
+        # A timeout alone must NOT mark the shared MpiPoolSession dead.
+        assert session._pool_dead is False
+        assert proxy.mpi_session is session
+        assert proxy._worker_futures_wait_pending is True
+        with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+            proxy.shutdown()
+        assert session._pool_dead is False
+        assert proxy.mpi_session is session
+        assert proxy._worker_futures_wait_pending is True
+        assert len(calls) == 1
+
+        # Once the slow worker recovers, retry completes and the shared owner's
+        # later shutdown(wait=True) still requests a blocking join on the pool.
+        stuck_future.set_result(None)
+        proxy.shutdown()
+        assert proxy.mpi_session is None
+        assert not proxy._worker_futures_wait_pending
+        assert len(calls) == 1
+        proxy.rpc_client.close.assert_called_once()
+
+        session.shutdown(wait=True)
+        fake_pool.shutdown.assert_called_once_with(wait=True)
+
+
+def test_rpc_rank_local_shared_session_concurrent_retry_preserves_failed_release_exit_joins() -> (
+    None
+):
+    """Concurrent shutdown during failed release_exit_joins() on a dead pool preserves MPI abandon retry."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+
+    release_entered = threading.Event()
+    resume_release = threading.Event()
+    release_attempts = 0
+
+    def flaky_release() -> None:
+        nonlocal release_attempts
+        release_attempts += 1
+        if release_attempts == 1:
+            release_entered.set()
+            assert resume_release.wait(timeout=5)
+            raise RuntimeError("release_exit_joins failed")
+
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=flaky_release,
+        check_worker_error=Mock(return_value=RuntimeError("pool died")),
+    )
+    proxy.mpi_session = session
+
+    first_errors: list[BaseException] = []
+
+    def first_shutdown() -> None:
+        try:
+            proxy.shutdown()
+        except BaseException as exc:
+            first_errors.append(exc)
+
+    thread = threading.Thread(target=first_shutdown)
+    thread.start()
+    try:
+        assert release_entered.wait(timeout=5)
+        # Worker completes and a concurrent caller invokes shutdown() while
+        # thread 1 is still inside release_exit_joins().
+        stuck_future.set_result(None)
+        proxy.shutdown()
+        assert proxy.mpi_session is session
+    finally:
+        resume_release.set()
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert len(first_errors) == 1 and isinstance(first_errors[0], TimeoutError)
+    assert proxy.mpi_session is session
+    assert proxy._worker_futures_wait_pending is True
+    assert proxy._mpi_session_abandon_pending is True
+
+    # Retry converges both the now-finished worker future and the failed release_exit_joins().
+    proxy.shutdown()
+    assert release_attempts == 2
+    assert proxy.mpi_session is None
+    assert not proxy._worker_futures_wait_pending
+    assert not proxy._mpi_session_abandon_pending
+
+
+@pytest.mark.parametrize("interrupt_on_retry", [False, True])
+def test_rpc_rank_local_worker_wait_interrupt_preserves_retry_and_closes_client(
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt_on_retry: bool,
+) -> None:
+    """BaseException during worker-future wait preserves MPI/worker retry state and still closes RPC client."""
+    import concurrent.futures
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+
+    release_attempts = 0
+
+    def flaky_release() -> None:
+        nonlocal release_attempts
+        release_attempts += 1
+        if release_attempts == 1:
+            raise RuntimeError("release_exit_joins failed")
+
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=flaky_release,
+        check_worker_error=Mock(return_value=RuntimeError("pool died")),
+    )
+    proxy.mpi_session = session
+
+    orig_wait = concurrent.futures.wait
+    wait_calls = 0
+
+    def interrupting_wait(fs, timeout=None, return_when=concurrent.futures.ALL_COMPLETED):
+        nonlocal wait_calls
+        wait_calls += 1
+        target_call = 2 if interrupt_on_retry else 1
+        if wait_calls == target_call:
+            raise KeyboardInterrupt("wait interrupted")
+        return orig_wait(fs, timeout=timeout, return_when=return_when)
+
+    monkeypatch.setattr(concurrent.futures, "wait", interrupting_wait)
+
+    if interrupt_on_retry:
+        # First call times out on a dead pool and fails release_exit_joins; RPC client closes.
+        with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+            proxy.shutdown()
+        assert proxy.mpi_session is session
+        assert proxy._worker_futures_wait_pending is True
+        assert proxy._mpi_session_abandon_pending is True
+        proxy.rpc_client.close.assert_called_once()
+
+        # Retry is interrupted inside worker wait; retry flags and session must remain intact.
+        with pytest.raises(KeyboardInterrupt, match="wait interrupted"):
+            proxy.shutdown()
+        assert proxy.mpi_session is session
+        assert proxy._worker_futures_wait_pending is True
+        assert not proxy._mpi_session_abandon_pending
+        assert release_attempts == 2
+    else:
+        # First call is interrupted inside worker wait; release_exit_joins and RPC close still run.
+        with pytest.raises(KeyboardInterrupt, match="wait interrupted"):
+            proxy.shutdown()
+        assert proxy.mpi_session is session
+        assert proxy._worker_futures_wait_pending is True
+        assert proxy._mpi_session_abandon_pending is True
+        assert release_attempts == 1
+        proxy.rpc_client.close.assert_called_once()
+
+    # Once the worker future finishes, a subsequent shutdown() converges cleanly.
+    stuck_future.set_result(None)
+    proxy.shutdown()
+    assert proxy.mpi_session is None
+    assert not proxy._worker_futures_wait_pending
+    assert not proxy._mpi_session_abandon_pending
+    assert release_attempts == 2
+    proxy.rpc_client.close.assert_called_once()
 
 
 def test_rpc_server_completes_commit_only_after_response_send():
@@ -852,6 +1835,415 @@ def test_finalizer_does_not_retry_a_failed_collective_shutdown():
     worker.__del__()
     assert calls == ["shutdown"]
     worker.shutdown = lambda: None
+
+
+def test_ray_shutdown_placement_group_failure_still_closes_rpc_client() -> None:
+    """If remove_placement_group() raises, RayExecutor.shutdown() still closes rpc_client."""
+    pg_error = RuntimeError("placement group removal failed")
+    ray = _FakeRay()
+    ray.is_initialized = lambda: True
+    ray.util.remove_placement_group = Mock(side_effect=pg_error)
+    worker = _RayWorker([_Ref([None])])
+    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor.workers = [worker]
+    executor.placement_group = object()
+    executor.rpc_client.close = Mock()
+
+    with pytest.raises(RuntimeError) as raised:
+        executor.shutdown()
+
+    assert raised.value is pg_error
+    executor.rpc_client.close.assert_called_once()
+
+
+def test_concurrent_rpc_proxy_shutdown_executes_remote_teardown_once() -> None:
+    """Two threads calling GenerationExecutorRpcProxy.shutdown() concurrently run remote shutdown once."""
+    import concurrent.futures
+
+    barrier = threading.Barrier(2)
+    remote_calls = 0
+    remote_lock = threading.Lock()
+    proxy = _rpc_proxy(per_layer_dynamic=True)
+    proxy.rpc_client = SimpleNamespace(close=lambda: None)
+
+    def _remote_shutdown():
+        nonlocal remote_calls
+        with remote_lock:
+            remote_calls += 1
+
+    proxy.shutdown_remote = _remote_shutdown
+
+    def _run():
+        barrier.wait(timeout=2.0)
+        proxy.shutdown()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_run) for _ in range(2)]
+        for fut in futs:
+            fut.result(timeout=5.0)
+
+    assert remote_calls == 1
+
+
+def test_concurrent_ray_executor_shutdown_executes_worker_teardown_once() -> None:
+    """Two threads calling RayExecutor.shutdown() concurrently run worker shutdown once."""
+    import concurrent.futures
+
+    barrier = threading.Barrier(2)
+    ray = _FakeRay()
+    worker = _RayWorker([_Ref([None])])
+    executor = _ray_executor(ray, per_layer_dynamic=True)
+    executor.workers = [worker]
+
+    def _run():
+        barrier.wait(timeout=2.0)
+        executor.shutdown()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_run) for _ in range(2)]
+        for fut in futs:
+            fut.result(timeout=5.0)
+
+    assert worker.shutdown.calls == 1
+    assert ray.killed == [worker]
+
+
+def test_ray_collective_partial_submission_failure_reopens_retry_and_preserves_refs() -> None:
+    """Synchronous .remote() failure clears _shutdown_event and preserves already-submitted refs."""
+    ray = _FakeRay()
+    submit_err = RuntimeError("rank 1 remote submission failed")
+    rank0 = _RayWorker([_Ref([None])])
+
+    class _FlakySubmitWorker:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.ref = _Ref([None])
+            self.shutdown = SimpleNamespace(remote=self._remote)
+
+        def _remote(self):
+            self.calls += 1
+            if self.calls == 1:
+                raise submit_err
+            return self.ref
+
+    rank1 = _FlakySubmitWorker()
+    executor = _ray_executor(ray, per_layer_dynamic=True)
+    executor.workers = [rank0, rank1]
+
+    with pytest.raises(RuntimeError) as raised:
+        executor.shutdown()
+    assert raised.value is submit_err
+    assert not executor._shutdown_event.is_set()
+    assert rank0.shutdown.calls == 1
+    assert rank1.calls == 1
+    assert executor._pending_shutdown_refs[0] is not None
+    assert executor._pending_shutdown_refs[1] is None
+    assert ray.killed == []
+
+    # Retry submits only rank 1 and reuses rank 0's pending ref.
+    executor.shutdown()
+    assert rank0.shutdown.calls == 1
+    assert rank1.calls == 2
+    assert ray.killed == [rank0, rank1]
+
+
+def test_rpc_rank_local_client_close_failure_publishes_retry_once() -> None:
+    """Client close failure in rank-local shutdown does not double-publish retry permission."""
+    close_calls = 0
+    second_entered = threading.Event()
+    release_second = threading.Event()
+    close_err = ConnectionError("first close failed")
+
+    def flaky_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls == 1:
+            raise close_err
+        if close_calls == 2:
+            second_entered.set()
+            assert release_second.wait(timeout=5)
+
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = flaky_close
+    proxy.mpi_session = SimpleNamespace(shutdown=Mock())
+
+    with pytest.raises(ConnectionError) as raised:
+        proxy.shutdown()
+    assert raised.value is close_err
+    assert proxy._rpc_client_close_pending is True
+
+    t2 = threading.Thread(target=proxy.shutdown)
+    t2.start()
+    try:
+        assert second_entered.wait(timeout=5)
+        # While T2 is running the single claimed retry, T3 must NOT start a third close.
+        proxy.shutdown()
+        assert close_calls == 2
+    finally:
+        release_second.set()
+        t2.join(timeout=5)
+    assert close_calls == 2
+    assert not proxy._rpc_client_close_pending
+
+
+def test_ray_placement_group_cleanup_failure_retries_only_ray_resources_without_rerunning_workers():
+    """Placement-group cleanup failure closes rpc_client and lets retry finish Ray cleanup only."""
+    ray = _FakeRay()
+    ray.is_initialized = lambda: True
+    pg_calls = 0
+    ray_shutdown_calls = 0
+    wait_calls = 0
+
+    def flaky_remove_pg(pg):
+        nonlocal pg_calls
+        pg_calls += 1
+        if pg_calls == 1:
+            raise RuntimeError("pg remove failed")
+
+    def count_ray_shutdown():
+        nonlocal ray_shutdown_calls
+        ray_shutdown_calls += 1
+
+    def count_wait(timeout):
+        nonlocal wait_calls
+        del timeout
+        wait_calls += 1
+
+    ray.util = SimpleNamespace(remove_placement_group=flaky_remove_pg)
+    ray.shutdown = count_ray_shutdown
+
+    worker = _RayWorker([_Ref([None])])
+    executor = _ray_executor(ray)
+    executor.workers = [worker]
+    executor.placement_group = object()
+    executor.has_start_local_cluser = True
+    executor._wait_for_cluster_resource_release = count_wait
+    rpc_close = Mock()
+    executor.rpc_client = SimpleNamespace(close=rpc_close)
+
+    with pytest.raises(RuntimeError, match="pg remove failed"):
+        executor.shutdown()
+
+    assert worker.shutdown.calls == 1
+    assert ray.killed == [worker]
+    assert executor.workers is None
+    assert rpc_close.call_count == 1
+    assert executor.placement_group is not None
+    assert executor._ray_resources_cleanup_pending is True
+    assert wait_calls == 0
+    assert ray_shutdown_calls == 0
+
+    # Retry skips worker shutdown and rpc_client.close(), finishing Ray resource cleanup.
+    executor.shutdown()
+    assert worker.shutdown.calls == 1
+    assert rpc_close.call_count == 1
+    assert pg_calls == 2
+    assert wait_calls == 1
+    assert ray_shutdown_calls == 1
+    assert executor.placement_group is None
+    assert executor.has_start_local_cluser is False
+    assert executor._ray_resources_cleanup_pending is False
+
+
+def test_rpc_mixin_shutdown_closes_admission_and_terminates_pending_results():
+    """Shutdown stops admitting new requests and wakes both sync and async pending results."""
+    sync_q = []
+
+    class _PlainQueue:
+        def put(self, item):
+            sync_q.append(item)
+
+    async_q = _FakeSyncQueue(loop=object())
+
+    mixin_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py",
+        "RpcExecutorMixin",
+        {"_get_admission_lock", "_close_request_admission", "submit"},
+        {
+            "threading": threading,
+            "Any": object,
+            "_SyncQueue": _FakeSyncQueue,
+            "ErrorResponse": _FakeErrorResponse,
+            "RequestError": RuntimeError,
+            "GenerationRequest": object,
+            "GenerationResult": lambda req, **kwargs: SimpleNamespace(
+                request=req, queue=_PlainQueue()
+            ),
+            "nvtx_range_debug": lambda *a, **k: __import__("contextlib").nullcontext(),
+            "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
+        },
+    )
+    inst = mixin_cls()
+    inst._accepting_requests = True
+    inst._shutdown_event = threading.Event()
+    inst._results = {
+        1: SimpleNamespace(queue=_PlainQueue()),
+        2: SimpleNamespace(queue=async_q),
+    }
+    inst._get_next_client_id = lambda: 3
+    inst._get_logprob_params = lambda req: None
+    inst._handle_background_error = lambda: None
+    inst.rpc_client = SimpleNamespace(submit=lambda req: SimpleNamespace(remote=lambda **kw: None))
+
+    inst._close_request_admission()
+
+    assert inst._results == {}
+    assert len(sync_q) == 1 and sync_q[0].client_id == 1
+    assert len(async_q.items) == 1 and async_q.items[0].client_id == 2
+    assert async_q.notified is True
+
+    # Even if collective shutdown retry clears _shutdown_event, admission stays closed.
+    inst._shutdown_event.clear()
+    req = SimpleNamespace(
+        id=None,
+        prompt_adapter_request=None,
+        disaggregated_params=None,
+        set_id=lambda v: None,
+    )
+    with pytest.raises(RuntimeError, match="Executor is shutting down"):
+        inst.submit(req)
+
+
+def test_rpc_mixin_handle_responses_concurrent_with_shutdown_notifies_all_enqueued_results():
+    """Interleaving handle_responses with _close_request_admission neither raises KeyError nor drops notifies."""
+    released: list[object] = []
+    entered_r1 = threading.Event()
+    resume_r1 = threading.Event()
+
+    def pause_before_r2(r):
+        if r.client_id == 2:
+            entered_r1.set()
+            assert resume_r1.wait(timeout=5)
+        return False
+
+    mixin_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py",
+        "RpcExecutorMixin",
+        {"_get_admission_lock", "_close_request_admission", "handle_responses"},
+        {
+            "threading": threading,
+            "_SyncQueue": _FakeSyncQueue,
+            "AsyncQueue": SimpleNamespace(EventLoopShutdownError=RuntimeError),
+            "ErrorResponse": _FakeErrorResponse,
+            "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+            "GenerationResult": object,
+            "is_llm_response": pause_before_r2,
+            "release_undelivered_response": released.append,
+            "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a: None),
+            "logger": SimpleNamespace(
+                warning=lambda *args, **kwargs: None, debug=lambda *args, **kwargs: None
+            ),
+        },
+    )
+    inst = mixin_cls()
+    loop = object()
+    q1 = _FakeSyncQueue(loop=loop)
+    q2 = _FakeSyncQueue(loop=loop)
+    inst._results = {1: SimpleNamespace(queue=q1), 2: SimpleNamespace(queue=q2)}
+
+    errors: list[BaseException] = []
+
+    def deliver():
+        try:
+            inst.handle_responses(
+                [_FakeErrorResponse(1, "done1", 1), _FakeErrorResponse(2, "done2", 2)]
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=deliver)
+    t.start()
+    try:
+        assert entered_r1.wait(timeout=5)
+        # While dispatcher is mid-batch after removing req 1, shutdown drains remaining _results (req 2).
+        inst._close_request_admission()
+        resume_r1.set()
+        t.join(timeout=5)
+    finally:
+        resume_r1.set()
+        t.join(timeout=5)
+
+    assert errors == []
+    assert len(q1.items) == 1 and q1.notified is True
+    assert (
+        len(q2.items) == 1 and q2.items[0].error_msg == "Executor shut down" and q2.notified is True
+    )
+    assert len(released) == 1 and released[0].client_id == 2
+
+
+@pytest.mark.parametrize("executor_kind", ["rpc", "ray"])
+def test_submit_accepts_unconfigured_magicmock_and_rejects_explicit_shutdown(executor_kind):
+    """submit() treats only boolean True from _shutdown_event.is_set() as shutdown (MagicMock-safe)."""
+    from unittest.mock import MagicMock
+
+    if executor_kind == "rpc":
+        executor_cls = _extract_class(
+            _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py",
+            "RpcExecutorMixin",
+            {"submit"},
+            {
+                "RequestError": RuntimeError,
+                "GenerationRequest": object,
+                "GenerationResult": lambda req, **kwargs: SimpleNamespace(request=req),
+                "nvtx_range_debug": lambda *a, **k: __import__("contextlib").nullcontext(),
+            },
+        )
+    else:
+        executor_cls = _extract_class(
+            _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+            "RayExecutor",
+            {"submit"},
+            {
+                "RequestError": RuntimeError,
+                "GenerationResult": lambda req, **kwargs: SimpleNamespace(request=req),
+                "nvtx_range_debug": lambda *a, **k: __import__("contextlib").nullcontext(),
+            },
+        )
+
+    def _make_req():
+        req = SimpleNamespace(
+            id=None,
+            prompt_adapter_request=None,
+            disaggregated_params=None,
+        )
+        req.set_id = lambda v: setattr(req, "id", v)
+        return req
+
+    peer_result = object()
+    proxy = MagicMock(_results={8: peer_result}, _handle_background_error=None)
+    proxy._get_next_client_id.return_value = 7
+    proxy._get_logprob_params.return_value = None
+
+    req = _make_req()
+    result = executor_cls.submit(proxy, req)
+    proxy.rpc_client.submit.assert_called_once_with(req)
+    proxy.rpc_client.submit.return_value.remote.assert_called_once_with(need_response=False)
+    assert req.id == 7
+    assert proxy._results == {7: result, 8: peer_result}
+
+    # Explicit boolean True from mocked _shutdown_event.is_set() still blocks admission.
+    shutting_mock = MagicMock(_results={8: peer_result}, _handle_background_error=None)
+    shutting_mock._get_next_client_id.return_value = 9
+    shutting_mock._get_logprob_params.return_value = None
+    shutting_mock._shutdown_event.is_set.return_value = True
+    with pytest.raises(RuntimeError, match="Executor is shutting down"):
+        executor_cls.submit(shutting_mock, _make_req())
+    shutting_mock.rpc_client.submit.assert_not_called()
+    assert shutting_mock._results == {8: peer_result}
+
+    # Real set threading.Event also blocks admission.
+    ev = threading.Event()
+    ev.set()
+    shutting_real = MagicMock(
+        _results={8: peer_result}, _handle_background_error=None, _shutdown_event=ev
+    )
+    shutting_real._get_next_client_id.return_value = 10
+    shutting_real._get_logprob_params.return_value = None
+    with pytest.raises(RuntimeError, match="Executor is shutting down"):
+        executor_cls.submit(shutting_real, _make_req())
+    shutting_real.rpc_client.submit.assert_not_called()
+    assert shutting_real._results == {8: peer_result}
 
 
 def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_group(

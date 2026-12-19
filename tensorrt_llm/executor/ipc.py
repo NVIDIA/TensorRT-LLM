@@ -42,6 +42,13 @@ CLOSE_LINGER_MS = 1000
 _MAX_ZERO_TIMEOUT_DROPS = 64
 # Protocol 5 writes large buffers (PickleBuffer) into the payload without an extra copy.
 _PICKLE_PROTOCOL = pickle.HIGHEST_PROTOCOL
+# Poll interval (ms) for interruptible synchronous sends while waiting for zmq.POLLOUT.
+_INTERRUPTIBLE_SEND_POLL_MS = 50
+
+
+class RequestSendCancelled(RuntimeError):
+    """A synchronous IPC send stopped because its caller cancelled it."""
+
 
 # serve_engine.v1 frames (tensorrt_llm/executor/zmq_wire/transport.py) start with this
 # magic byte and one of these channel tags; pickled messages start with 0x80.
@@ -377,6 +384,57 @@ class ZeroMqQueue:
                 # Standard socket without encryption - use pyobj directly
                 self.socket.send_pyobj(obj, protocol=_PICKLE_PROTOCOL)
 
+    def _send_interruptible_loop(
+        self,
+        send_once: Callable[[], None],
+        should_stop: Callable[[], bool],
+    ) -> None:
+        """Send with ``zmq.NOBLOCK``, polling for ``zmq.POLLOUT`` until sent or stopped.
+
+        Avoids mutating ``zmq.SNDTIMEO`` on the underlying socket.
+        """
+        while True:
+            if should_stop():
+                raise RequestSendCancelled(
+                    f"IPC send on [{self.name}] cancelled before delivery.")
+            try:
+                send_once()
+                return
+            except zmq.Again:
+                if should_stop():
+                    raise RequestSendCancelled(
+                        f"IPC send on [{self.name}] cancelled before delivery."
+                    ) from None
+                sock = self.socket
+                if sock is None:
+                    raise zmq.ZMQError(zmq.ENOTSOCK,
+                                       "Socket is closed") from None
+                if isinstance(sock, zmq.asyncio.Socket):
+                    raise RuntimeError(
+                        f"Interruptible sync send on [{self.name}] requires a synchronous queue."
+                    )
+                sock.poll(_INTERRUPTIBLE_SEND_POLL_MS, zmq.POLLOUT)
+
+    def put_interruptible(
+        self,
+        obj: Any,
+        should_stop: Callable[[], bool],
+        routing_id: Optional[bytes] = None,
+    ) -> None:
+        """Send an object, checking ``should_stop`` periodically while blocked."""
+        if should_stop():
+            raise RequestSendCancelled(
+                f"IPC send on [{self.name}] cancelled before delivery.")
+        self.setup_lazily()
+        self._check_thread_safety()
+        with nvtx_range_debug("send", color="blue", category="IPC"):
+            data = self._prepare_data(obj)
+            self._send_interruptible_loop(
+                lambda: self._send_data(
+                    data, flags=zmq.NOBLOCK, routing_id=routing_id),
+                should_stop,
+            )
+
     def put_nowait(self, obj: Any, routing_id: Optional[bytes] = None):
         """Send an object without waiting for a writable peer.
 
@@ -425,14 +483,40 @@ class ZeroMqQueue:
                 else:
                     logger.error(f"Failed to send object: {obj}")
 
-    async def put_async(self, obj: Any, routing_id: Optional[bytes] = None):
+    async def put_async(
+        self,
+        obj: Any,
+        routing_id: Optional[bytes] = None,
+        *,
+        before_send: Optional[Callable[[], None]] = None,
+    ):
         self.setup_lazily()
         self._check_thread_safety()
+        use_manual_wire = (self.use_hmac_encryption
+                           or self.socket_type == zmq.ROUTER)
+        data: Optional[bytes] = None
+        if use_manual_wire or before_send is not None:
+            try:
+                if use_manual_wire:
+                    # Need manual serialization for encryption or ROUTER multipart
+                    data = self._prepare_data(obj)
+                else:
+                    data = pickle.dumps(obj, protocol=_PICKLE_PROTOCOL)
+            except TypeError as e:
+                logger.error(f"Cannot pickle {obj}")
+                raise e
+            except Exception as e:
+                logger.error(f"Error sending object: {e}")
+                logger.error(traceback.format_exc())
+                raise e
+            if before_send is not None:
+                before_send()
         try:
-            if self.use_hmac_encryption or self.socket_type == zmq.ROUTER:
-                # Need manual serialization for encryption or ROUTER multipart
-                data = self._prepare_data(obj)
+            if use_manual_wire:
+                assert data is not None
                 await self._send_data_async(data, routing_id=routing_id)
+            elif data is not None:
+                await self.socket.send(data)
             else:
                 # Standard socket without encryption
                 await self.socket.send_pyobj(obj, protocol=_PICKLE_PROTOCOL)
@@ -710,12 +794,29 @@ class ZeroMqQueue:
         self._check_thread_safety()
         self._send_data(data)
 
+    def send_raw_interruptible(
+        self,
+        data: bytes,
+        should_stop: Callable[[], bool],
+    ) -> None:
+        """Send pre-serialized bytes, checking ``should_stop`` while blocked."""
+        if should_stop():
+            raise RequestSendCancelled(
+                f"IPC send on [{self.name}] cancelled before delivery.")
+        self.setup_lazily()
+        self._check_thread_safety()
+        self._send_interruptible_loop(
+            lambda: self._send_data(data, flags=zmq.NOBLOCK),
+            should_stop,
+        )
+
     def send_raw_noblock(self,
                          data: bytes,
                          *,
                          retry: int = 1,
                          wait_time: float = 0.001,
-                         timeout_ms: Optional[int] = None) -> bool:
+                         timeout_ms: Optional[int] = None,
+                         raise_on_transport_error: bool = False) -> bool:
         """Send pre-serialized bytes without blocking, retrying like ``put_noblock``.
 
         When ``timeout_ms`` is provided, polls for ``zmq.POLLOUT`` up to that
@@ -723,9 +824,15 @@ class ZeroMqQueue:
         succeed without blocking indefinitely.
 
         Returns whether the bytes were sent; like ``put_noblock`` it logs
-        instead of raising when the peer does not take them.
+        instead of raising when the peer does not take them unless
+        ``raise_on_transport_error`` is set, in which case permanent socket /
+        context transport errors propagate to the caller while transient
+        ``zmq.Again`` backpressure still returns ``False``.
         """
         if self.socket is None:
+            if raise_on_transport_error:
+                raise zmq.ZMQError(zmq.ENOTSOCK,
+                                   f"Socket is closed on {self.name}")
             logger.warning(
                 f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
             )
@@ -733,6 +840,11 @@ class ZeroMqQueue:
         try:
             self.setup_lazily()
         except (AttributeError, zmq.ZMQError) as exc:
+            if raise_on_transport_error:
+                if isinstance(exc, zmq.ZMQError):
+                    raise
+                raise zmq.ZMQError(zmq.ENOTSOCK,
+                                   f"Socket is closed on {self.name}") from exc
             if isinstance(exc, zmq.ZMQError) and exc.errno not in (zmq.ENOTSOCK,
                                                                    zmq.ETERM):
                 raise
@@ -747,6 +859,9 @@ class ZeroMqQueue:
             while True:
                 sock: Optional[zmq.Socket] = self.socket
                 if sock is None:
+                    if raise_on_transport_error:
+                        raise zmq.ZMQError(zmq.ENOTSOCK,
+                                           f"Socket is closed on {self.name}")
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                     )
@@ -761,13 +876,18 @@ class ZeroMqQueue:
                             break
                         remaining_ms = max(1, math.ceil(remaining_s * 1000))
                         events = sock.poll(remaining_ms, zmq.POLLOUT)
-                except AttributeError:
+                except AttributeError as exc:
+                    if raise_on_transport_error:
+                        raise zmq.ZMQError(
+                            zmq.ENOTSOCK,
+                            f"Socket is closed on {self.name}") from exc
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                     )
                     return False
                 except zmq.ZMQError as exc:
-                    if exc.errno in (zmq.ENOTSOCK, zmq.ETERM):
+                    if (not raise_on_transport_error
+                            and exc.errno in (zmq.ENOTSOCK, zmq.ETERM)):
                         logger.warning(
                             f"Failed to send {len(data)} raw bytes on {self.name}: {exc}"
                         )
@@ -783,6 +903,9 @@ class ZeroMqQueue:
         assert 0 <= retry <= 10, "Retry must be between 0 and 10, adjust the wait_time if needed"
         for attempt in range(retry + 1):
             if self.socket is None:
+                if raise_on_transport_error:
+                    raise zmq.ZMQError(zmq.ENOTSOCK,
+                                       f"Socket is closed on {self.name}")
                 logger.warning(
                     f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                 )
@@ -793,13 +916,18 @@ class ZeroMqQueue:
             except zmq.Again:
                 if attempt < retry:
                     time.sleep(wait_time)
-            except AttributeError:
+            except AttributeError as exc:
+                if raise_on_transport_error:
+                    raise zmq.ZMQError(
+                        zmq.ENOTSOCK,
+                        f"Socket is closed on {self.name}") from exc
                 logger.warning(
                     f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
                 )
                 return False
             except zmq.ZMQError as exc:
-                if exc.errno in (zmq.ENOTSOCK, zmq.ETERM):
+                if (not raise_on_transport_error
+                        and exc.errno in (zmq.ENOTSOCK, zmq.ETERM)):
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: {exc}"
                     )

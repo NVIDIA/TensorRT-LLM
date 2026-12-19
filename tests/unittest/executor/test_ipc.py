@@ -17,6 +17,7 @@ import gc
 import hashlib
 import hmac
 import pickle
+import threading
 import time
 import weakref
 from collections import UserDict
@@ -25,12 +26,18 @@ from queue import Empty
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import pytest
 import zmq
 
 from tensorrt_llm.executor import ipc as ipc_module
-from tensorrt_llm.executor.ipc import SERVE_ENGINE_FRAME_MAGIC, RawServeEngineFrame, ZeroMqQueue
+from tensorrt_llm.executor.ipc import (
+    SERVE_ENGINE_FRAME_MAGIC,
+    RawServeEngineFrame,
+    RequestSendCancelled,
+    ZeroMqQueue,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -361,6 +368,134 @@ class TestIpcBasics:
             assert time.monotonic() - start_time < 1.0
         finally:
             server.close()
+
+    @pytest.mark.parametrize("closed", [False, True])
+    def test_put_interruptible_cancelled_before_setup(self, closed: bool) -> None:
+        """Cancellation must precede lazy setup, socket access, and pickling."""
+        sender = ZeroMqQueue(address=("tcp://127.0.0.1:1", b"test-key"), is_server=False)
+        should_stop = Mock(return_value=True)
+        try:
+            if closed:
+                sender.close()
+            with pytest.raises(RequestSendCancelled, match="cancelled before delivery"):
+                sender.put_interruptible(lambda: None, should_stop)
+            should_stop.assert_called_once_with()
+            assert not sender._setup_done
+            if not closed:
+                assert sender.socket.getsockopt(zmq.SNDTIMEO) == -1
+        finally:
+            sender.close()
+
+    def test_put_interruptible_cancelled_during_serialization(self, monkeypatch) -> None:
+        sender = ZeroMqQueue(is_server=True)
+        prepare = Mock(wraps=sender._prepare_data)
+        send = Mock(side_effect=AssertionError("cancelled message sent"))
+        monkeypatch.setattr(sender, "_prepare_data", prepare)
+        monkeypatch.setattr(sender, "_send_data", send)
+        try:
+            with pytest.raises(RequestSendCancelled, match="cancelled before delivery"):
+                sender.put_interruptible("message", lambda: prepare.called)
+            prepare.assert_called_once_with("message")
+            send.assert_not_called()
+        finally:
+            sender.close()
+
+    def test_put_interruptible_no_peer_observes_stop_without_mutating_sndtimeo(self) -> None:
+        """A real no-peer PUSH send enters POLLOUT, cancels promptly, and keeps SNDTIMEO=-1."""
+        sender = ZeroMqQueue(socket_type=zmq.PUSH, is_server=True)
+        sender.setup_lazily()
+        stop = threading.Event()
+        polled = threading.Event()
+        poll_events: list[int] = []
+        orig_poll = sender.socket.poll
+
+        def tracked_poll(timeout: int | None = None, flags: int = zmq.POLLIN) -> int:
+            poll_events.append(flags)
+            res = orig_poll(timeout=timeout, flags=flags)
+            if flags == zmq.POLLOUT:
+                polled.set()
+            return res
+
+        sender.socket.poll = tracked_poll  # type: ignore[method-assign]
+
+        def cancel_after_poll() -> None:
+            try:
+                polled.wait(timeout=1.5)
+            finally:
+                stop.set()
+
+        canceller = threading.Thread(target=cancel_after_poll, daemon=True)
+        canceller.start()
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(RequestSendCancelled, match="cancelled before delivery"):
+                sender.put_interruptible({"message": "no peer"}, stop.is_set)
+            assert time.monotonic() - t0 < 2.0
+            assert polled.is_set()
+            assert zmq.POLLOUT in poll_events
+            assert sender.socket.getsockopt(zmq.SNDTIMEO) == -1
+        finally:
+            stop.set()
+            canceller.join(timeout=2.0)
+            sender.close()
+
+    def test_send_raw_interruptible_delivers_and_cancels_without_peer(self) -> None:
+        """send_raw_interruptible delivers to a peer and cancels promptly without one."""
+        server = ZeroMqQueue(socket_type=zmq.PUSH, is_server=True, use_hmac_encryption=True)
+        client = ZeroMqQueue(
+            address=server.address,
+            socket_type=zmq.PULL,
+            is_server=False,
+            use_hmac_encryption=True,
+            serve_engine_wire_enabled=True,
+        )
+        raw = server._sign_data(bytes([SERVE_ENGINE_FRAME_MAGIC, 1, 0, 0, 0, 0]) + b"hello")
+        try:
+            client.setup_lazily()
+            server.send_raw_interruptible(raw, lambda: False)
+            frame = client.get(timeout=2.0)
+            assert isinstance(frame, RawServeEngineFrame)
+            assert frame.data == raw
+        finally:
+            client.close()
+            server.close()
+
+        orphan = ZeroMqQueue(socket_type=zmq.PUSH, is_server=True, use_hmac_encryption=True)
+        orphan.setup_lazily()
+        stop = threading.Event()
+        polled = threading.Event()
+        poll_events: list[int] = []
+        orig_poll = orphan.socket.poll
+
+        def tracked_poll(timeout: int | None = None, flags: int = zmq.POLLIN) -> int:
+            poll_events.append(flags)
+            res = orig_poll(timeout=timeout, flags=flags)
+            if flags == zmq.POLLOUT:
+                polled.set()
+            return res
+
+        orphan.socket.poll = tracked_poll  # type: ignore[method-assign]
+
+        def cancel_after_poll() -> None:
+            try:
+                polled.wait(timeout=1.5)
+            finally:
+                stop.set()
+
+        canceller = threading.Thread(target=cancel_after_poll, daemon=True)
+        canceller.start()
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(RequestSendCancelled, match="cancelled before delivery"):
+                orphan.send_raw_interruptible(raw, stop.is_set)
+            assert time.monotonic() - t0 < 2.0
+            assert polled.is_set()
+            assert zmq.POLLOUT in poll_events
+            assert orphan.socket.getsockopt(zmq.SNDTIMEO) == -1
+        finally:
+            stop.set()
+            canceller.join(timeout=2.0)
+            orphan.close()
 
     @pytest.mark.parametrize(
         ("recv_timeout", "timeout_ms"), [(None, -1), (0, 0), (0.0001, 1), (0.0011, 2)]

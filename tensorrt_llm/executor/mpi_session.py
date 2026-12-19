@@ -996,6 +996,12 @@ class RemoteMpiCommSessionClient(MpiSession):
             self._worker_death = death
             self._worker_death_unreported = True
 
+    def _transfer_queue_ownership_locked(self) -> None:
+        """Migrate ZeroMqQueue debug thread-ownership across callers serialized by ``_io_lock``."""
+        transfer = getattr(self.queue, "transfer_thread_ownership", None)
+        if callable(transfer):
+            transfer()
+
     def submit(self,
                task: Callable[..., T],
                *args,
@@ -1035,6 +1041,7 @@ class RemoteMpiCommSessionClient(MpiSession):
         with self._io_lock:
             if self._worker_death is not None:
                 raise self._worker_death.to_exception()
+            self._transfer_queue_ownership_locked()
             self.queue.send_raw(frame)
         return []
 
@@ -1073,6 +1080,7 @@ class RemoteMpiCommSessionClient(MpiSession):
                 return self._pending_responses.pop(0)
             if self._worker_death is not None:
                 raise self._worker_death.to_exception()
+            self._transfer_queue_ownership_locked()
             if not self.queue.poll(0.1):
                 return False
             msg = self.queue.get()
@@ -1081,26 +1089,68 @@ class RemoteMpiCommSessionClient(MpiSession):
                 raise self._worker_death.to_exception()
             return msg
 
-    def check_worker_error(self) -> Optional[BaseException]:
+    def _scan_worker_death_locked(self) -> None:
+        """Non-blockingly scan the control socket for RemoteWorkerDeath while holding ``_io_lock``."""
+        if self._worker_death is None:
+            self._transfer_queue_ownership_locked()
+            while self.queue.poll(0):
+                msg = self.queue.get()
+                if isinstance(msg, RemoteWorkerDeath):
+                    self._record_worker_death_locked(msg)
+                    break
+                self._pending_responses.append(msg)
+
+    def has_worker_death(self) -> bool:
+        """Non-consumingly report whether a worker death has been observed on this session.
+
+        Unlike ``check_worker_error()``, this leaves ``_worker_death_unreported``
+        intact so an active proxy sharing this singleton client still receives the
+        worker-death notification.
+        """
+        if getattr(self, "_worker_death", None) is not None:
+            return True
+        if getattr(self, "_is_shutdown", False):
+            return False
+        io_lock = getattr(self, "_io_lock", None)
+        if io_lock is None or getattr(self, "queue", None) is None:
+            return False
+        if not io_lock.acquire(blocking=False):
+            return getattr(self, "_worker_death", None) is not None
+        try:
+            self._scan_worker_death_locked()
+            return self._worker_death is not None
+        except Exception as e:
+            logger_debug(f"has_worker_death poll failed: {e}\n", "grey")
+            return getattr(self, "_worker_death", None) is not None
+        finally:
+            io_lock.release()
+
+    def check_worker_error(self,
+                           *,
+                           lock_timeout: float = 0.0
+                           ) -> Optional[BaseException]:
         """Non-blockingly fetch a worker-death notification, if any.
 
         RemoteMpiCommSessionServer forwards a RemoteWorkerDeath when an async
         (fire-and-forget) worker future fails -- the only error channel in
         this mode, since submit() returns no futures for the client to watch.
         Non-error messages encountered while scanning are buffered for poll().
+
+        Parameters:
+            lock_timeout: Optional bounded wait (in seconds) for ``_io_lock``.
+                Defaults to ``0.0`` (non-blocking) for background monitors; pass
+                a small positive timeout during final shutdown checks so brief
+                lock contention with a background reaper does not miss a recorded
+                worker death.
         """
         if self._is_shutdown:
             return None
-        if not self._io_lock.acquire(blocking=False):
+        acquired = (self._io_lock.acquire(timeout=lock_timeout) if lock_timeout
+                    > 0 else self._io_lock.acquire(blocking=False))
+        if not acquired:
             return None
         try:
-            if self._worker_death is None:
-                while self.queue.poll(0):
-                    msg = self.queue.get()
-                    if isinstance(msg, RemoteWorkerDeath):
-                        self._record_worker_death_locked(msg)
-                        break
-                    self._pending_responses.append(msg)
+            self._scan_worker_death_locked()
             if self._worker_death_unreported:
                 self._worker_death_unreported = False
                 return self._worker_death.to_exception()

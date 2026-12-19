@@ -421,6 +421,8 @@ def send_raw_proto(
     strict: bool | None = None,
     request_sender: object = None,
     on_drop: Callable[[], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    deadline: float | None = None,
 ) -> int:
     """Sign ``msg`` into a serve_engine.v1 frame and send it on a ZeroMqQueue / FusedIpcQueue.
 
@@ -449,23 +451,36 @@ def send_raw_proto(
     raw = pack_raw_frame(channel_tag, sub_tag, payload, hmac_key)
     if request_sender is not None:
         frame = RawServeEngineFrame(raw)
+        send_kwargs: dict[str, object] = {}
         if on_drop is not None:
+            send_kwargs["on_drop"] = on_drop
+        if deadline is not None:
+            send_kwargs["deadline"] = deadline
+        if send_kwargs:
             try:
-                accepted = request_sender.send(frame, on_drop=on_drop)
+                accepted = request_sender.send(frame, **send_kwargs)
             except TypeError as exc:
-                if "on_drop" not in str(exc):
+                err_text = str(exc)
+                if "on_drop" not in err_text and "deadline" not in err_text:
                     raise
-                logger.warning(
-                    "request_sender.send does not accept on_drop; dropped queued frames will not "
-                    "invoke the cleanup callback."
-                )
-                accepted = request_sender.send(frame)
+                if "deadline" in send_kwargs and "deadline" in err_text:
+                    send_kwargs.pop("deadline")
+                if "on_drop" in send_kwargs and "on_drop" in err_text:
+                    logger.warning(
+                        "request_sender.send does not accept on_drop; dropped queued frames will not "
+                        "invoke the cleanup callback."
+                    )
+                    send_kwargs.pop("on_drop")
+                accepted = request_sender.send(frame, **send_kwargs)
         else:
             accepted = request_sender.send(frame)
         if accepted is False:
             return 0
     else:
-        zmq_q.send_raw(raw)
+        if should_stop is not None and hasattr(zmq_q, "send_raw_interruptible"):
+            zmq_q.send_raw_interruptible(raw, should_stop)
+        else:
+            zmq_q.send_raw(raw)
     delivered_flag = getattr(_SEND_DELIVERED, "flag", None)
     if delivered_flag is not None:
         delivered_flag[0] = True
@@ -480,7 +495,12 @@ def send_raw_proto(
 
 
 def send_shutdown_sentinel(
-    queue_obj: object, sub_tag: int = 0, *, strict: bool | None = None
+    queue_obj: object,
+    sub_tag: int = 0,
+    *,
+    strict: bool | None = None,
+    raise_on_transport_error: bool = False,
+    timeout_ms: int = 500,
 ) -> bool:
     """Send a SHUTDOWN_SENTINEL frame, or a pickled None in auto mode without an HMAC key.
 
@@ -501,8 +521,13 @@ def send_shutdown_sentinel(
         return True if res is None else bool(res)
     raw = pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, sub_tag, b"", hmac_key)
     # Like the pickled sentinel, never block indefinitely on a peer that has already gone away,
-    # while allowing a bounded 500ms budget for lazy connect handshakes and transient HWM pressure.
-    if zmq_q.send_raw_noblock(raw, timeout_ms=500):
+    # while allowing a bounded timeout budget for lazy connect handshakes and transient HWM pressure.
+    eff_timeout_ms = max(1, int(timeout_ms))
+    if raise_on_transport_error:
+        sent = zmq_q.send_raw_noblock(raw, timeout_ms=eff_timeout_ms, raise_on_transport_error=True)
+    else:
+        sent = zmq_q.send_raw_noblock(raw, timeout_ms=eff_timeout_ms)
+    if sent:
         _bump_stat("proto_frames_sent")
         return True
     return False

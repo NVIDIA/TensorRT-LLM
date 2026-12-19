@@ -4,12 +4,13 @@
 import asyncio
 import concurrent.futures
 import os
+import sys
 import threading
 import time
 import traceback
 import uuid
 from datetime import datetime
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Coroutine, Dict, Optional
 
 import zmq
 
@@ -88,6 +89,14 @@ class RPCClient:
     An RPC Client that connects to the RPCServer.
     """
 
+    _CLOSE_TIMEOUT_SECONDS = 2.0
+    _closing: bool = False
+    _closed: bool = False
+    _close_future: Optional[concurrent.futures.Future] = None
+    _loop: Optional[asyncio.AbstractEventLoop] = None
+    _loop_thread: Optional[threading.Thread] = None
+    _is_finalizing = staticmethod(sys.is_finalizing)
+
     def __init__(self,
                  address: str,
                  hmac_key: bytes,
@@ -124,28 +133,38 @@ class RPCClient:
         self._streaming_queues_lock = threading.RLock(
         )  # Protect cross-thread access
         self._reader_task = None
+        self._worker_context = threading.local()
         self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=num_workers, thread_name_prefix="rpc_client_worker")
+            max_workers=num_workers,
+            thread_name_prefix="rpc_client_worker",
+            initializer=self._initialize_worker)
 
         self._server_stopped = False
+        self._closing = False
         self._closed = False
+        self._close_future = None
         self._call_lock = threading.Lock()
         self._loop = None
         self._loop_thread = None
         self._reader_asyncio_task = None  # Track the asyncio task for proper cancellation
-        # Eagerly create the background event loop so that all subsequent
-        # RPC calls (sync or streaming) can assume it exists.  This removes a
-        # race between the first streaming call (which previously created the
-        # loop lazily) and immediate fire-and-forget calls like `submit()`.
-        self._ensure_event_loop()
-
-        # Force ZeroMqQueue client connection during initialization
-        # This ensures the socket is connected before any RPC operations
-        self._client_socket.setup_lazily()
-
-        # Start the response reader eagerly to avoid race conditions with streaming
-        # This ensures the reader is processing responses before any RPC calls
-        self._start_response_reader_eagerly()
+        try:
+            # Eagerly create the background event loop so that all subsequent
+            # RPC calls (sync or streaming) can assume it exists.  This removes a
+            # race between the first streaming call (which previously created the
+            # loop lazily) and immediate fire-and-forget calls like `submit()`.
+            self._ensure_event_loop()
+            # Connect before starting the response reader or accepting calls.
+            self._client_socket.setup_lazily()
+            self._start_response_reader_eagerly()
+        except Exception:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                # Preserve the initialization failure even if cleanup also fails.
+                logger.warning(
+                    f"RPC client initialization cleanup failed: {cleanup_error}"
+                )
+            raise
 
         logger_debug(
             f"[client] RPC Client initialized. Connected to {self._address}")
@@ -159,78 +178,122 @@ class RPCClient:
 
         self._server_stopped = True
 
-    def close(self):
-        """Gracefully close the client, cleaning up background tasks."""
+    def _initialize_worker(self) -> None:
+        self._worker_context.owned = True
 
+    def _is_closing(self) -> bool:
+        return self._closing or self._closed
+
+    def _schedule_on_loop(
+            self, coro: Coroutine[Any, Any, Any]) -> concurrent.futures.Future:
+        """Reject if closing; otherwise schedule ``coro`` on the owned loop."""
+        with self._call_lock:
+            if self._is_closing():
+                coro.close()
+                raise RPCCancelled("RPC client closed")
+            if self._loop is None or not self._loop.is_running():
+                coro.close()
+                raise RPCCancelled("RPC client closed")
+            return asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    def close(self) -> None:
+        """Close owned I/O, event loop, and pool workers with a bounded wait.
+
+        Follows the warn-and-continue teardown contract: if cleanup overruns
+        ``_CLOSE_TIMEOUT_SECONDS`` or runs during interpreter finalization,
+        ``close()`` logs a warning, marks the socket ``abandon_on_del()`` while
+        the loop thread still owns it, and leaves ``_closed`` as ``False`` so a
+        later ``close()`` call can wait for completion. Calling ``close()`` from
+        an owned loop or worker pool thread initiates shutdown and raises
+        ``RuntimeError`` so an external caller can retry to finish waiting. New
+        RPC calls remain rejected once closing starts.
+        """
+        if self._closed:
+            return
+        if self._is_finalizing():
+            logger.warning(
+                "RPC client cleanup skipped during interpreter finalization")
+            return
+        deadline = time.monotonic() + self._CLOSE_TIMEOUT_SECONDS
         with self._call_lock:
             if self._closed:
                 return
-            self._closed = True
+            self._closing = True
+            if ((self._close_future is None or
+                 (self._close_future.done()
+                  and self._close_future.exception() is not None))
+                    and self._loop is not None and self._loop.is_running()):
+                self._close_future = asyncio.run_coroutine_threadsafe(
+                    self._close_on_loop(), self._loop)
+            close_future = self._close_future
 
-        logger_debug("[client] RPC Client closing")
+        if (threading.current_thread() is self._loop_thread
+                or getattr(self._worker_context, "owned", False)):
+            raise RuntimeError(
+                "RPCClient.close() must be called from an external thread; "
+                "retry close() outside owned loop or worker callbacks.")
 
-        # Notify any active streaming consumers so they don't hang waiting for
-        # further data. This must be done *before* shutting down the event
-        # loop/executor because they may depend on the loop to complete.
-        self._broadcast_streaming_error(RPCCancelled("RPC client closed"))
-
-        # 1. Settle regular calls before stopping the loop they depend on.
-        if self._loop and self._loop.is_running():
+        if close_future is not None:
             try:
-
-                async def cancel_reader_task() -> None:
-                    with self._call_lock:
-                        sending = [
-                            task for task in self._sending_tasks
-                            if task.get_loop() is asyncio.get_running_loop()
-                        ]
-                    for task in sending:
-                        task.cancel()
-                    await asyncio.gather(*sending, return_exceptions=True)
-                    pending = [
-                        future for future, loop in tuple(
-                            self._pending_futures.values())
-                        if loop is asyncio.get_running_loop()
-                    ]
-                    self._fail_pending_futures(
-                        RPCCancelled("RPC client closed"))
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    if self._reader_asyncio_task and not self._reader_asyncio_task.done(
-                    ):
-                        self._reader_asyncio_task.cancel()
-                        try:
-                            await self._reader_asyncio_task
-                        except asyncio.CancelledError:
-                            pass
-
-                cancel_future = asyncio.run_coroutine_threadsafe(
-                    cancel_reader_task(), self._loop)
-                cancel_future.result(timeout=2.0)
-                logger_debug("[client] Reader task cancelled successfully")
+                close_future.result(timeout=max(0.0, deadline -
+                                                time.monotonic()))
             except concurrent.futures.TimeoutError:
-                logger.warning("Reader task did not exit gracefully")
-            except Exception as e:
-                logger_debug(f"[client] Reader task cleanup: {e}")
+                if not close_future.done():
+                    if self._client_socket is not None:
+                        self._client_socket.abandon_on_del()
+                    logger.warning(
+                        "RPC client is still closing; retry close() to wait for completion"
+                    )
+                    return
+                close_future.result(timeout=0)
 
-        # 2. Stop the event loop
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
-
-        # 3. Join the event loop thread
-        if self._loop_thread:
-            self._loop_thread.join(timeout=2.0)
+        if self._loop_thread is not None:
+            self._loop_thread.join(timeout=max(0.0, deadline -
+                                               time.monotonic()))
             if self._loop_thread.is_alive():
-                logger.warning("Event loop thread did not exit gracefully")
+                if self._client_socket is not None:
+                    self._client_socket.abandon_on_del()
+                logger.warning(
+                    "RPC client event loop thread did not exit within timeout; "
+                    "retry close() to wait for completion")
+                return
+            with self._call_lock:
+                close_future = self._close_future
+            if close_future is None and self._client_socket is not None:
+                self._client_socket.close()
+        else:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+            if self._client_socket is not None:
+                self._client_socket.close()
 
-        # 4. Shutdown the executor
-        if self._executor:
-            self._executor.shutdown(wait=True)
-
-        # 5. Close the socket
-        if self._client_socket:
-            self._client_socket.close()
-
+        with self._call_lock:
+            self._closed = True
         logger_debug("[client] RPC Client closed")
+
+    async def _close_on_loop(self) -> None:
+        """Drain socket users on their owner loop before releasing the socket."""
+        self._broadcast_streaming_error(RPCCancelled("RPC client closed"))
+        with self._call_lock:
+            sending = tuple(self._sending_tasks)
+        for task in sending:
+            task.cancel()
+        await asyncio.gather(*sending, return_exceptions=True)
+
+        pending = [
+            future for future, _ in tuple(self._pending_futures.values())
+        ]
+        self._fail_pending_futures(RPCCancelled("RPC client closed"))
+        await asyncio.gather(*pending, return_exceptions=True)
+        if self._reader_asyncio_task is not None:
+            self._reader_asyncio_task.cancel()
+        # All remaining tasks belong to this private loop. Regular calls finish
+        # with their close error rather than losing their completion callbacks.
+        tasks = asyncio.all_tasks() - {asyncio.current_task()}
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self._client_socket is not None:
+            self._client_socket.close()
+        self._loop.call_soon(self._loop.stop)
 
     def _handle_streaming_response(self, response: RPCResponse):
         """Handle a streaming response by putting it in the appropriate queue.
@@ -349,8 +412,8 @@ class RPCClient:
                 return await self._client_socket.get_async_noblock(timeout=2)
             except asyncio.TimeoutError:
                 # Check if we should exit due to cancellation
-                if self._closed or (self._reader_asyncio_task
-                                    and self._reader_asyncio_task.cancelled()):
+                if self._closing or (self._reader_asyncio_task
+                                     and self._reader_asyncio_task.cancelled()):
                     raise asyncio.CancelledError("Reader task cancelled")
                 # Otherwise continue polling
                 continue
@@ -368,7 +431,7 @@ class RPCClient:
 
             with customized_gc_thresholds(10000):
                 last_alive_log = time.time()
-                while not self._closed:
+                while not self._closing:
                     # Periodic alive logging for debugging
                     if time.time() - last_alive_log > 5.0:
                         logger_debug(
@@ -460,6 +523,105 @@ class RPCClient:
             self._reader_task = None
             raise
 
+    async def _send_tracked(
+        self,
+        request: RPCRequest,
+        *,
+        pending_entry: Optional[tuple[asyncio.Future[Any],
+                                      asyncio.AbstractEventLoop]] = None,
+        deadline: Optional[float] = None,
+        timeout_message: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        """Send ``request`` on the owner loop while tracked for ``close()`` cancellation."""
+        task = asyncio.current_task()
+        assert task is not None
+
+        def _check_send_allowed_locked() -> None:
+            if self._is_closing() or self._server_stopped:
+                raise RPCCancelled("RPC client closed")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RPCTimeout(
+                    timeout_message
+                    or f"Request '{request.method_name}' timed out")
+            if cancel_event is not None and cancel_event.is_set():
+                raise RPCCancelled("RPC request cancelled")
+            if (request.is_streaming
+                    and request.request_id not in self._streaming_queues):
+                raise RPCCancelled("Streaming request cancelled")
+
+        def _recheck_before_send() -> None:
+            with self._call_lock:
+                _check_send_allowed_locked()
+
+        with self._call_lock:
+            _check_send_allowed_locked()
+            # Sending can yield to the response reader. Publish the receiver
+            # before the request can reach the server.
+            if pending_entry is not None:
+                self._pending_futures[request.request_id] = pending_entry
+            self._sending_tasks.add(task)
+        try:
+            try:
+                put_async = self._client_socket.put_async
+                if getattr(put_async, "__func__",
+                           None) is ZeroMqQueue.put_async:
+                    await put_async(request, before_send=_recheck_before_send)
+                else:
+                    await put_async(request)
+            except asyncio.CancelledError:
+                if self._is_closing():
+                    raise RPCCancelled("RPC client closed") from None
+                raise
+        finally:
+            with self._call_lock:
+                self._sending_tasks.discard(task)
+
+    async def _await_loop_future(
+        self,
+        future: concurrent.futures.Future,
+        *,
+        deadline: Optional[float],
+        timeout_message: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Any:
+        """Await a private-loop future while bounding waits against close/timeout."""
+        wrapped = asyncio.wrap_future(future)
+        try:
+            while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if cancel_event is not None:
+                            cancel_event.set()
+                        future.cancel()
+                        wrapped.cancel()
+                        if future.done() and not future.cancelled():
+                            return future.result()
+                        if self._is_closing():
+                            raise RPCCancelled("RPC client closed")
+                        raise RPCTimeout(timeout_message)
+                    wait_timeout = min(_CLOSE_CHECK_INTERVAL_SECONDS, remaining)
+                else:
+                    wait_timeout = _CLOSE_CHECK_INTERVAL_SECONDS
+                done, _ = await asyncio.wait({wrapped}, timeout=wait_timeout)
+                if done:
+                    return await wrapped
+                if self._is_closing():
+                    if cancel_event is not None:
+                        cancel_event.set()
+                    future.cancel()
+                    wrapped.cancel()
+                    if future.done() and not future.cancelled():
+                        return future.result()
+                    raise RPCCancelled("RPC client closed")
+        except asyncio.CancelledError:
+            if cancel_event is not None:
+                cancel_event.set()
+            future.cancel()
+            wrapped.cancel()
+            raise
+
     async def _call_async(self, method_name, *args, **kwargs):
         """Async version of RPC call.
         Args:
@@ -471,6 +633,28 @@ class RPCClient:
         Returns:
             The result of the remote method call
         """
+        if self._loop is not None and asyncio.get_running_loop(
+        ) is not self._loop:
+            rpc_params = kwargs.get("__rpc_params")
+            timeout = (rpc_params.timeout if rpc_params is not None
+                       and rpc_params.timeout is not None else self._timeout)
+            deadline = (time.monotonic() +
+                        timeout) if timeout is not None else None
+            cancel_event = threading.Event()
+            kwargs = dict(kwargs)
+            kwargs["_rpc_cancel_event"] = cancel_event
+            if deadline is not None:
+                kwargs["_rpc_deadline"] = deadline
+            result = self._schedule_on_loop(
+                self._call_async(method_name, *args, **kwargs))
+            return await self._await_loop_future(
+                result,
+                deadline=deadline,
+                timeout_message=(
+                    f"Request '{method_name}' timed out after {timeout}s"),
+                cancel_event=cancel_event,
+            )
+
         if enable_llmapi_debug() or logger.level == 'debug':
             logger_debug(
                 f"[client] [{datetime.now().isoformat()}] RPC client calling method: {method_name}"
@@ -478,10 +662,12 @@ class RPCClient:
         nvtx_mark_debug(f"RPC.async.{method_name}",
                         color="yellow",
                         category="RPC")
-        if self._closed or self._server_stopped:
+        if self._is_closing() or self._server_stopped:
             raise RPCCancelled("Server is shutting down, request cancelled")
 
         rpc_params = kwargs.pop("__rpc_params", RPCParams())
+        monotonic_deadline = kwargs.pop("_rpc_deadline", None)
+        cancel_event = kwargs.pop("_rpc_cancel_event", None)
         need_response = rpc_params.need_response
         timeout = rpc_params.timeout if rpc_params.timeout is not None else self._timeout
 
@@ -491,42 +677,81 @@ class RPCClient:
                              args=args,
                              kwargs=kwargs,
                              need_response=need_response,
-                             timeout=timeout)
+                             timeout=timeout if need_response else None)
         loop = asyncio.get_running_loop()
-        task = asyncio.current_task()
-        assert task is not None
-        future = None
-        with self._call_lock:
-            if self._closed:
-                raise RPCCancelled("RPC client closed")
-            # Sending can yield to the response reader. Publish the receiver
-            # before the request can reach the server.
-            if need_response:
-                future = loop.create_future()
-                self._pending_futures[request_id] = (future, loop)
-            self._sending_tasks.add(task)
+        future = loop.create_future() if need_response else None
+        pending_entry = (future, loop) if future is not None else None
 
         try:
-            try:
-                await self._client_socket.put_async(request)
-            except asyncio.CancelledError:
-                if self._closed:
-                    raise RPCCancelled("RPC client closed") from None
-                raise
-            finally:
-                with self._call_lock:
-                    self._sending_tasks.discard(task)
+            if monotonic_deadline is not None:
+                send_timeout = max(0.0, monotonic_deadline - time.monotonic())
+                deadline = loop.time() + send_timeout
+            elif timeout is not None:
+                send_timeout = timeout
+                deadline = loop.time() + timeout
+            else:
+                send_timeout = None
+                deadline = None
+            if send_timeout is None:
+                await self._send_tracked(
+                    request,
+                    pending_entry=pending_entry,
+                    cancel_event=cancel_event,
+                )
+            else:
+                if send_timeout <= 0.0:
+                    if self._is_closing():
+                        raise RPCCancelled("RPC client closed")
+                    raise RPCTimeout(
+                        f"Request '{method_name}' timed out after {timeout}s")
+                send_monotonic_deadline = (monotonic_deadline
+                                           if monotonic_deadline is not None
+                                           else time.monotonic() + send_timeout)
+                send_task = asyncio.create_task(
+                    self._send_tracked(
+                        request,
+                        pending_entry=pending_entry,
+                        deadline=send_monotonic_deadline,
+                        timeout_message=(
+                            f"Request '{method_name}' timed out after {timeout}s"
+                        ),
+                        cancel_event=cancel_event,
+                    ))
+                try:
+                    done, _ = await asyncio.wait({send_task},
+                                                 timeout=send_timeout)
+                    if not done:
+                        send_task.cancel()
+                        try:
+                            await send_task
+                        except (asyncio.CancelledError, RPCCancelled):
+                            pass
+                        if self._is_closing():
+                            raise RPCCancelled("RPC client closed")
+                        raise RPCTimeout(
+                            f"Request '{method_name}' timed out after {timeout}s"
+                        )
+                    await send_task
+                except BaseException:
+                    if not send_task.done():
+                        send_task.cancel()
+                    try:
+                        await send_task
+                    except BaseException:
+                        pass
+                    raise
             logger_debug(f"[client] RPC Client sent request: {request}")
             with self._call_lock:
-                if self._closed:
+                if self._is_closing():
                     raise RPCCancelled("RPC client closed")
             if not need_response:
                 return None
             assert future is not None
             try:
-                if timeout is None:
+                if deadline is None:
                     return await future
-                return await asyncio.wait_for(future, timeout)
+                remaining = max(0.0, deadline - loop.time())
+                return await asyncio.wait_for(future, remaining)
             except RPCCancelled:
                 self._server_stopped = True
                 raise
@@ -551,18 +776,43 @@ class RPCClient:
             return  # Already created
 
         self._loop = asyncio.new_event_loop()
+        loop_ready = threading.Event()
 
-        def run_loop():
+        def run_loop() -> None:
             asyncio.set_event_loop(self._loop)
-            self._loop.run_forever()
+
+            def _on_loop_start() -> None:
+                loop_ready.set()
+                with self._call_lock:
+                    if (self._closing and not self._closed
+                            and self._close_future is None):
+                        self._close_future = asyncio.run_coroutine_threadsafe(
+                            self._close_on_loop(), self._loop)
+
+            self._loop.call_soon(_on_loop_start)
+            try:
+                self._loop.run_forever()
+            finally:
+                loop_ready.set()
+                try:
+                    self._loop.run_until_complete(
+                        self._loop.shutdown_asyncgens())
+                    self._loop.run_until_complete(
+                        self._loop.shutdown_default_executor())
+                finally:
+                    self._loop.close()
+                    # Only this owner thread waits for pool callbacks. External
+                    # close callers bound their wait by joining this thread.
+                    self._executor.shutdown(wait=True)
 
         self._loop_thread = threading.Thread(target=run_loop,
                                              daemon=True,
                                              name="rpc_client_loop")
         self._loop_thread.start()
 
-        # Wait briefly to ensure the loop is running before returning
-        time.sleep(0.2)
+        if not loop_ready.wait(timeout=5.0):
+            raise RuntimeError(
+                "RPC client event loop failed to start within 5.0s")
 
     def _call_sync(self, method_name, *args, **kwargs):
         """Synchronous version of RPC call."""
@@ -571,19 +821,51 @@ class RPCClient:
         nvtx_mark_debug(f"RPC.sync.{method_name}",
                         color="green",
                         category="RPC")
-        with self._call_lock:
-            if self._closed:
-                raise RPCCancelled("RPC client closed")
-            future = asyncio.run_coroutine_threadsafe(
-                self._call_async(method_name, *args, **kwargs), self._loop)
+        rpc_params = kwargs.get("__rpc_params")
+        timeout = (rpc_params.timeout if rpc_params is not None
+                   and rpc_params.timeout is not None else self._timeout)
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        cancel_event = threading.Event()
+        kwargs = dict(kwargs)
+        kwargs["_rpc_cancel_event"] = cancel_event
+        if deadline is not None:
+            kwargs["_rpc_deadline"] = deadline
+        future = self._schedule_on_loop(
+            self._call_async(method_name, *args, **kwargs))
         while True:
-            try:
-                return future.result(timeout=_CLOSE_CHECK_INTERVAL_SECONDS)
-            except concurrent.futures.TimeoutError:
-                if future.done():
-                    return future.result()
-                if self._closed and not self._loop.is_running():
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    cancel_event.set()
                     future.cancel()
+                    if future.done() and not future.cancelled():
+                        return future.result()
+                    if self._is_closing():
+                        raise RPCCancelled("RPC client closed")
+                    raise RPCTimeout(
+                        f"Request '{method_name}' timed out after {timeout}s")
+                wait_timeout = min(_CLOSE_CHECK_INTERVAL_SECONDS, remaining)
+            else:
+                wait_timeout = _CLOSE_CHECK_INTERVAL_SECONDS
+            try:
+                return future.result(timeout=wait_timeout)
+            except concurrent.futures.TimeoutError:
+                if future.done() and not future.cancelled():
+                    return future.result()
+                if deadline is not None and time.monotonic() >= deadline:
+                    cancel_event.set()
+                    future.cancel()
+                    if future.done() and not future.cancelled():
+                        return future.result()
+                    if self._is_closing():
+                        raise RPCCancelled("RPC client closed")
+                    raise RPCTimeout(
+                        f"Request '{method_name}' timed out after {timeout}s")
+                if self._is_closing():
+                    cancel_event.set()
+                    future.cancel()
+                    if future.done() and not future.cancelled():
+                        return future.result()
                     raise RPCCancelled("RPC client closed")
 
     def _call_future(self, name: str, *args,
@@ -601,7 +883,10 @@ class RPCClient:
         """
         nvtx_mark_debug(f"RPC.future.{name}", color="blue", category="RPC")
 
-        return self._executor.submit(self._call_sync, name, *args, **kwargs)
+        with self._call_lock:
+            if self._is_closing():
+                raise RPCCancelled("RPC client closed")
+            return self._executor.submit(self._call_sync, name, *args, **kwargs)
 
     async def _call_streaming(self, name: str, *args,
                               **kwargs) -> AsyncIterator[Any]:
@@ -614,7 +899,7 @@ class RPCClient:
         """
         nvtx_mark_debug(f"RPC.streaming.{name}", color="red", category="RPC")
 
-        if self._closed or self._server_stopped:
+        if self._is_closing() or self._server_stopped:
             raise RPCCancelled("Server is shutting down, request cancelled")
         rpc_params = kwargs.pop("__rpc_params", RPCParams())
         timeout = rpc_params.timeout if rpc_params.timeout is not None else self._timeout
@@ -627,10 +912,9 @@ class RPCClient:
 
         # Register queue with lock to ensure thread-safe access
         with self._streaming_queues_lock:
-            if self._closed:
+            if self._is_closing():
                 raise RPCCancelled("RPC client closed")
             self._streaming_queues[request_id] = queue
-            #logger_debug(f"[{datetime.now().isoformat()}] Registered streaming queue for request_id={request_id}")
 
         # Build the RPCRequest object here – it's pickle-able and small – but
         # *do not* touch the ZeroMQ socket from this (caller) event-loop.
@@ -642,33 +926,76 @@ class RPCClient:
                              timeout=timeout,
                              is_streaming=True)
 
+        send_cancel_event = threading.Event()
+
         # Send the request on the RPCClient's dedicated loop to guarantee that
         # **all** socket I/O happens from exactly one thread / loop.
-        async def _send_streaming_request(req: RPCRequest):
+        async def _send_streaming_request(req: RPCRequest,
+                                          deadline: Optional[float]):
             """Private helper executed in the client loop to put the request."""
+            if self._is_closing() or self._server_stopped:
+                raise RPCCancelled("RPC client closed")
             logger_debug(
                 f"[client] [{datetime.now().isoformat()}] Sending streaming request: {req.method_name}, request_id={req.request_id}"
             )
-            await self._client_socket.put_async(req)
+            if deadline is None:
+                await self._send_tracked(req, cancel_event=send_cancel_event)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise RPCTimeout(
+                        f"Streaming request '{req.method_name}' timed out after {timeout}s"
+                    )
+                send_task = asyncio.create_task(
+                    self._send_tracked(
+                        req,
+                        deadline=deadline,
+                        timeout_message=
+                        (f"Streaming request '{req.method_name}' timed out after {timeout}s"
+                         ),
+                        cancel_event=send_cancel_event,
+                    ))
+                try:
+                    done, _ = await asyncio.wait({send_task}, timeout=remaining)
+                    if not done:
+                        send_task.cancel()
+                        try:
+                            await send_task
+                        except (asyncio.CancelledError, RPCCancelled):
+                            pass
+                        if self._is_closing() or self._server_stopped:
+                            raise RPCCancelled("RPC client closed")
+                        raise RPCTimeout(
+                            f"Streaming request '{req.method_name}' timed out after {timeout}s"
+                        )
+                    await send_task
+                except BaseException:
+                    if not send_task.done():
+                        send_task.cancel()
+                    try:
+                        await send_task
+                    except BaseException:
+                        pass
+                    raise
             logger_debug(
                 f"[client][{datetime.now().isoformat()}] Streaming request sent successfully: {req.method_name}, request_id={req.request_id}"
             )
 
         send_future = None
+        send_deadline = (time.monotonic() +
+                         timeout) if timeout is not None else None
         try:
-            with self._call_lock:
-                if self._closed:
-                    raise RPCCancelled("RPC client closed")
-                send_future = asyncio.run_coroutine_threadsafe(
-                    _send_streaming_request(request), self._loop)
-            sent = asyncio.wrap_future(send_future)
-            # Closing can stop the RPC loop while the transport send is pending.
-            while not sent.done():
-                await asyncio.wait((sent, ),
-                                   timeout=_CLOSE_CHECK_INTERVAL_SECONDS)
-                if self._closed:
-                    raise RPCCancelled("RPC client closed")
-            await sent
+            send_future = self._schedule_on_loop(
+                _send_streaming_request(request, send_deadline))
+            await self._await_loop_future(
+                send_future,
+                deadline=send_deadline,
+                timeout_message=(
+                    f"Streaming request '{name}' timed out after {timeout}s"),
+                cancel_event=send_cancel_event,
+            )
+            if self._is_closing():
+                raise RPCCancelled("RPC client closed")
             logger_debug(
                 f"[client] [{datetime.now().isoformat()}] Starting to read streaming responses for request_id={request_id}"
             )

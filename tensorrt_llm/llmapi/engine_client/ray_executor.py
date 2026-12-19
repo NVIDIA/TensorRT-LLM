@@ -135,7 +135,12 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                                     thread_name="ray_executor_main_loop")
 
         except Exception as e:
-            self.shutdown()
+            try:
+                self.shutdown()
+            except Exception as cleanup_error:
+                logger.warning(
+                    f"RayExecutor initialization cleanup failed: {cleanup_error}"
+                )
             logger.error(f"Failed to initialize RayExecutor: {e}")
             raise e
 
@@ -711,11 +716,18 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                     logprob_params=logprob_params)
                 # Publish the result before the RPC can return a rejection or
                 # the memory controller can terminate the worker group.
-                self._results[request.id] = result
+                with self._get_admission_lock():
+                    shutdown_event = getattr(self, "_shutdown_event", None)
+                    if not getattr(self, "_accepting_requests", True) or (
+                            shutdown_event is not None
+                            and shutdown_event.is_set() is True):
+                        raise RuntimeError("Executor is shutting down")
+                    self._results[request.id] = result
                 try:
                     self.rpc_client.submit(request).remote(need_response=False)
                 except Exception:
-                    self._results.pop(request.id, None)
+                    with self._get_admission_lock():
+                        self._results.pop(request.id, None)
                     raise
 
         return result
@@ -763,11 +775,60 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         for result in list(self._results.values()):
             result.abort()
 
+    def _cleanup_ray_resources(self) -> None:
+        if hasattr(self,
+                   "placement_group") and self.placement_group is not None:
+            # Only remove placement group if Ray is still initialized
+            # to avoid triggering auto_init_ray() during program exit
+            if ray.is_initialized():
+                ray.util.remove_placement_group(self.placement_group)
+            self.placement_group = None
+        self.bundle_indices = None
+
+        # ray.kill() and remove_placement_group() above are asynchronous.
+        # Block until Ray has reclaimed the workers' resources so their GPU
+        # cleanup has completed before shutdown() returns.
+        self._wait_for_cluster_resource_release(timeout=30.0)
+
+        if self.has_start_local_cluser and ray.is_initialized():
+            logger.debug("Shutting down Ray cluster")
+            ray.shutdown()
+        self.has_start_local_cluser = False
+
     def shutdown(self):
-        if hasattr(self, '_shutdown_event') and self._shutdown_event.is_set():
-            return
+        self._close_request_admission()
         if hasattr(self, '_shutdown_event'):
-            self._shutdown_event.set()
+            with self._get_shutdown_lock():
+                if self._shutdown_event.is_set():
+                    retry_ray = getattr(self, "_ray_resources_cleanup_pending",
+                                        False)
+                    if retry_ray:
+                        self._ray_resources_cleanup_pending = False
+                    retry_client = self._rpc_client_close_pending
+                    if retry_client:
+                        self._rpc_client_close_pending = False
+                else:
+                    self._shutdown_event.set()
+                    retry_ray = None
+                    retry_client = None
+            if retry_client is not None:
+                retry_err: Optional[BaseException] = None
+                if retry_ray:
+                    try:
+                        self._cleanup_ray_resources()
+                    except BaseException as exc:
+                        with self._get_shutdown_lock():
+                            self._ray_resources_cleanup_pending = True
+                        retry_err = exc
+                if retry_client:
+                    try:
+                        self._close_rpc_client()
+                    except BaseException as exc:
+                        if retry_err is None:
+                            retry_err = exc
+                if retry_err is not None:
+                    raise retry_err
+                return
 
         logger_debug(f"Shutting down RayExecutor", color="yellow")
 
@@ -781,8 +842,11 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 logger_debug(f"Error cancelling main loop task: {e}",
                              color="yellow")
 
-            if hasattr(self, 'main_loop_thread'):
-                self.main_loop_thread.join()
+            if (hasattr(self, 'main_loop_thread') and self.main_loop_thread
+                    and threading.current_thread() != self.main_loop_thread):
+                self.main_loop_thread.join(timeout=2.0)
+                if self.main_loop_thread.is_alive():
+                    logger.warning("Main loop thread did not exit gracefully")
 
         # Then, shutdown the workers
         if hasattr(self, 'workers') and self.workers is not None:
@@ -814,30 +878,24 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 except Exception as e:
                     logger.warning(f"Error killing worker: {e}")
 
+        self.workers = None
+        cleanup_error: Optional[BaseException] = None
+        try:
+            self._cleanup_ray_resources()
+        except BaseException as exc:
+            with self._get_shutdown_lock():
+                self._ray_resources_cleanup_pending = True
+            cleanup_error = exc
+
         if hasattr(self, 'rpc_client') and self.rpc_client is not None:
             try:
-                self.rpc_client.close()
-            except Exception as e:
-                logger_debug(f"Suppressed error during RPC client close: {e}")
+                self._close_rpc_client()
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
 
-        self.workers = None
-        if hasattr(self,
-                   "placement_group") and self.placement_group is not None:
-            # Only remove placement group if Ray is still initialized
-            # to avoid triggering auto_init_ray() during program exit
-            if ray.is_initialized():
-                ray.util.remove_placement_group(self.placement_group)
-            self.placement_group = None
-        self.bundle_indices = None
-
-        # ray.kill() and remove_placement_group() above are asynchronous.
-        # Block until Ray has reclaimed the workers' resources so their GPU
-        # cleanup has completed before shutdown() returns.
-        self._wait_for_cluster_resource_release(timeout=30.0)
-
-        if self.has_start_local_cluser and ray.is_initialized():
-            logger.debug("Shutting down Ray cluster")
-            ray.shutdown()
+        if cleanup_error is not None:
+            raise cleanup_error
 
     def _shutdown_workers_collectively(self):
         """Shut down workers that must release EP resources collectively.
@@ -847,11 +905,18 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         release, so it falls through to forced teardown instead.
         """
         shutdown_refs = getattr(self, "_pending_shutdown_refs", None)
-        if shutdown_refs is None:
-            shutdown_refs = [
-                worker.shutdown.remote() for worker in self.workers
-            ]
+        if shutdown_refs is None or len(shutdown_refs) != len(self.workers):
+            shutdown_refs = [None] * len(self.workers)
             self._pending_shutdown_refs = shutdown_refs
+
+        try:
+            for rank, worker in enumerate(self.workers):
+                if shutdown_refs[rank] is None:
+                    shutdown_refs[rank] = worker.shutdown.remote()
+        except BaseException:
+            with self._get_shutdown_lock():
+                self._shutdown_event.clear()
+            raise
 
         # Converge every rank before deciding whether actor teardown is safe.
         # Keep timed-out refs for the next explicit shutdown() call: issuing a
@@ -861,18 +926,23 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         timed_out = False
         actor_died = False
         deadline = time.monotonic() + 30.0
-        for rank, shutdown_ref in enumerate(shutdown_refs):
-            try:
-                ray.get(shutdown_ref,
-                        timeout=max(0.0, deadline - time.monotonic()))
-            except ray.exceptions.GetTimeoutError as error:
-                timed_out = True
-                shutdown_errors.append((rank, error))
-            except ray.exceptions.RayActorError as error:
-                actor_died = True
-                shutdown_errors.append((rank, error))
-            except Exception as error:
-                shutdown_errors.append((rank, error))
+        try:
+            for rank, shutdown_ref in enumerate(shutdown_refs):
+                try:
+                    ray.get(shutdown_ref,
+                            timeout=max(0.0, deadline - time.monotonic()))
+                except ray.exceptions.GetTimeoutError as error:
+                    timed_out = True
+                    shutdown_errors.append((rank, error))
+                except ray.exceptions.RayActorError as error:
+                    actor_died = True
+                    shutdown_errors.append((rank, error))
+                except Exception as error:
+                    shutdown_errors.append((rank, error))
+        except BaseException:
+            with self._get_shutdown_lock():
+                self._shutdown_event.clear()
+            raise
 
         if not timed_out or actor_died:
             self._pending_shutdown_refs = None
@@ -882,7 +952,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             # Preserve the actors and placement group. RayGPUWorker resets its
             # own shutdown guard on failure, so a later explicit call can retry
             # after all pending refs have converged.
-            self._shutdown_event.clear()
+            with self._get_shutdown_lock():
+                self._shutdown_event.clear()
             raise shutdown_errors[0][1]
 
     def _wait_for_cluster_resource_release(self, timeout: float = 30.0) -> None:

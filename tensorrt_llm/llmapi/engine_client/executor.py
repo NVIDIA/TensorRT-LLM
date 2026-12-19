@@ -14,8 +14,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from queue import Empty, Queue
-from typing import (TYPE_CHECKING, AsyncIterable, Dict, Generator, List,
-                    Optional, Union)
+from typing import (TYPE_CHECKING, AsyncIterable, Callable, Dict, Generator,
+                    List, Optional, Union)
 
 import numpy as np
 import torch
@@ -77,6 +77,20 @@ class CppExecutorError(RuntimeError):
         return f"{self.message}\nStack trace:\n{self.stack_trace}"
 
 
+_EXECUTOR_ATEXIT_RUNNING: bool = False
+
+
+def _atexit_shutdown_executor(
+    ref: weakref.ReferenceType["GenerationExecutor"],
+    finalizer: Callable[["GenerationExecutor"], None],
+) -> None:
+    global _EXECUTOR_ATEXIT_RUNNING
+    _EXECUTOR_ATEXIT_RUNNING = True
+    obj = ref()
+    if obj is not None:
+        finalizer(obj)
+
+
 class GenerationExecutor(ABC):
     is_external_grpc_engine: bool = False
 
@@ -88,10 +102,8 @@ class GenerationExecutor(ABC):
             num_postprocess_workers=num_postprocess_workers,
             postprocess_tokenizer_dir=postprocess_tokenizer_dir)
 
-        atexit.register(
-            lambda ref, finalizer=type(self).shutdown: finalizer(obj)
-            if (obj := ref()) is not None else None,
-            weakref.ref(self))
+        atexit.register(_atexit_shutdown_executor, weakref.ref(self),
+                        type(self).shutdown)
 
         # This is used to capture the exceptions from the threads.
         self._error_queue = Queue()
@@ -311,7 +323,8 @@ class GenerationExecutor(ABC):
         # Called once per streamed response: skip the get_nowait() raise/catch
         # of Empty in the common no-error case. An error enqueued concurrently
         # is picked up on the next call.
-        if self._error_queue.empty():
+        error_queue = getattr(self, "_error_queue", None)
+        if error_queue is None or error_queue.empty():
             return
 
         # Drain the first error from the queue using get_nowait() to
@@ -401,7 +414,17 @@ class GenerationExecutor(ABC):
 
     @abstractmethod
     def shutdown(self):
-        pass
+        """Release worker, thread, and transport resources for this executor.
+
+        Local helper threads and transports are torn down with bounded waits:
+        if a helper thread overruns its join bound, ``shutdown()`` logs a
+        warning, keeps any still-owned ZMQ socket open (marking it with
+        ``abandon_on_del()`` so GC does not touch it across threads), and
+        continues with the remaining cleanup steps. Calling ``shutdown()``
+        again retries unfinished local teardown. Distributed worker-shutdown
+        failures (such as Ray or RPC collective errors) may still be raised
+        so callers can observe or retry them.
+        """
 
     def start_profile(self,
                       output_dir: Optional[str] = None,
