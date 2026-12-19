@@ -1,0 +1,468 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Objects whose PyTorch-allocated tensors belong to a named label.
+
+:func:`claim_module_memory` records a weak reference to a module; when a
+report is built, the module's current parameters and buffers are mapped onto
+the allocator's live blocks. :func:`claim_buffer_pool` and
+:func:`claim_attention_metadata` apply weak-reference attribution to
+``memory_buffer_utils.Buffers`` pools and attention metadata workspace tensors
+with O(1) amortized registration. None of them require history recording or
+keep the claimed object alive.
+"""
+
+from __future__ import annotations
+
+import itertools
+import sys
+import threading
+import weakref
+from typing import TYPE_CHECKING, Callable, Iterable
+
+import torch
+
+from tensorrt_llm.logger import logger
+
+from .names import ATTENTION_WORKSPACE, MEMORY_BUFFERS
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.memory_buffer_utils import Buffers
+
+__all__ = [
+    "claim_attention_metadata",
+    "claim_buffer_pool",
+    "claim_module_memory",
+    "claimed_modules",
+    "claimed_runtime_storage_spans",
+    "claimed_runtime_storages",
+    "claimed_storages",
+    "clear_claims",
+    "forget_claims_of",
+]
+
+#: Modules whose parameters and buffers belong to a label, held weakly.
+#: Resolved to storages each time a report is built rather than once at
+#: load: an address recorded once keeps its label after the block is freed
+#: and reused by an unrelated allocation, while walking the module sees only
+#: the storage it holds now -- including after sleep/wake or a weight
+#: update has replaced it.
+_claimed_modules: list[tuple[weakref.ref[torch.nn.Module], str]] = []
+
+#: Non-module tensor owners (e.g. ``Buffers`` pools, ``AttentionMetadata``) held
+#: weakly in an O(1) dict keyed by ``(id(owner), extractor, label)`` alongside an
+#: extractor returning their current CUDA ``(storage_ptr, storage_nbytes, label)``
+#: spans and the executor token that owned the registration.
+_StorageSpan = tuple[int, int, str]
+_OwnerExtractor = Callable[[object, list[_StorageSpan], str, int | None], None]
+_OwnerKey = tuple[int, _OwnerExtractor, str]
+_claimed_owners: dict[_OwnerKey, tuple[object | None, weakref.ref[object]]] = {}
+_MIN_PRUNE_THRESHOLD = 32
+_claimed_owners_prune_at: int = _MIN_PRUNE_THRESHOLD
+_claims_lock = threading.Lock()
+
+
+def _append_storage_span(
+    found: list[_StorageSpan],
+    tensor: object,
+    label: str,
+    device_index: int | None = None,
+) -> None:
+    if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+        if device_index is not None and tensor.device.index != device_index:
+            return
+        storage = tensor.untyped_storage()
+        ptr = storage.data_ptr()
+        if ptr:
+            nbytes_fn = getattr(storage, "nbytes", None)
+            nbytes = int(nbytes_fn()) if callable(nbytes_fn) else 0
+            found.append((ptr, nbytes, label))
+
+
+def _append_storage_pointer(
+    found: list[tuple[int, str]],
+    tensor: object,
+    label: str,
+    device_index: int | None = None,
+) -> None:
+    if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+        if device_index is not None and tensor.device.index != device_index:
+            return
+        ptr = tensor.untyped_storage().data_ptr()
+        if ptr:
+            found.append((ptr, label))
+
+
+def _collect_buffer_pool_pointers(
+    pool: object,
+    found: list[_StorageSpan],
+    label: str,
+    device_index: int | None,
+) -> None:
+    buffers = getattr(pool, "buffers", None)
+    if not isinstance(buffers, dict):
+        return
+    for blocks in list(buffers.values()):
+        for block in list(blocks):
+            buf = getattr(block, "buffer", None)
+            if isinstance(buf, torch.Tensor):
+                _append_storage_span(found, buf, label, device_index=device_index)
+
+
+_ATTENTION_WORKSPACE_ATTRS = (
+    "workspace",
+    "cuda_graph_workspace",
+    "workspace_buffer",
+)
+_ATTENTION_WORKSPACE_LIST_ATTRS = (
+    "locality_domain_workspaces",
+    "locality_domain_cuda_graph_workspaces",
+)
+
+
+def _collect_attention_workspace_pointers(
+    metadata: object,
+    found: list[_StorageSpan],
+    label: str,
+    device_index: int | None,
+) -> None:
+    for attr in _ATTENTION_WORKSPACE_ATTRS:
+        val = getattr(metadata, attr, None)
+        if isinstance(val, torch.Tensor):
+            _append_storage_span(found, val, label, device_index=device_index)
+    for attr in _ATTENTION_WORKSPACE_LIST_ATTRS:
+        items = getattr(metadata, attr, None)
+        if items is not None:
+            for item in list(items):
+                if isinstance(item, torch.Tensor):
+                    _append_storage_span(found, item, label, device_index=device_index)
+    # CSA2 retains per-tile and per-family native scratch workspaces on metadata.
+    tiles = getattr(metadata, "_csa2_query_tiles", None)
+    if isinstance(tiles, dict):
+        for tile in list(tiles.values()):
+            for attr in ("workspace", "cuda_graph_workspace"):
+                val = getattr(tile, attr, None)
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, label, device_index=device_index)
+    family_workspaces = getattr(metadata, "_csa2_family_workspaces", None)
+    if isinstance(family_workspaces, dict):
+        for val in list(family_workspaces.values()):
+            if isinstance(val, torch.Tensor):
+                _append_storage_span(found, val, label, device_index=device_index)
+
+
+def _collect_attention_cross_buffer_pointers(
+    metadata: object,
+    found: list[_StorageSpan],
+    label: str,
+    device_index: int | None,
+) -> None:
+    cross = getattr(metadata, "cross", None)
+    if cross is None:
+        return
+    pool = getattr(cross, "cuda_graph_buffers", None)
+    if pool is None:
+        return
+    _collect_buffer_pool_pointers(pool, found, label, device_index)
+
+
+def _collect_process_backend_workspaces(
+    found: list[_StorageSpan],
+    device_index: int | None,
+) -> None:
+    """Collect process-wide backend workspace caches when already imported."""
+    fi_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.flashinfer")
+    xqa_workspaces = getattr(fi_mod, "_xqa_workspaces", None) if fi_mod is not None else None
+    if isinstance(xqa_workspaces, dict):
+        for val in list(xqa_workspaces.values()):
+            if isinstance(val, torch.Tensor):
+                _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
+
+    csa2_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.sparse.csa2.module")
+    oa_workspaces = (
+        getattr(csa2_mod, "_O_A_INPUT_WORKSPACES", None) if csa2_mod is not None else None
+    )
+    if isinstance(oa_workspaces, dict):
+        for pair in list(oa_workspaces.values()):
+            if isinstance(pair, tuple):
+                for val in pair:
+                    if isinstance(val, torch.Tensor):
+                        _append_storage_span(
+                            found, val, ATTENTION_WORKSPACE, device_index=device_index
+                        )
+
+    fa4_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation")
+    fa4_workspaces = getattr(fa4_mod, "_split_workspaces", None) if fa4_mod is not None else None
+    if fa4_workspaces is not None:
+        for mgr_cache in list(fa4_workspaces.values()):
+            if not isinstance(mgr_cache, dict):
+                continue
+            for entry in list(mgr_cache.values()):
+                backing = entry[0] if isinstance(entry, tuple) and entry else None
+                if isinstance(backing, tuple):
+                    for val in backing:
+                        if isinstance(val, torch.Tensor):
+                            _append_storage_span(
+                                found, val, ATTENTION_WORKSPACE, device_index=device_index
+                            )
+
+
+def _prune_dead_owners_locked() -> None:
+    """Drop dead weak references from ``_claimed_owners`` and reset the prune watermark."""
+    global _claimed_owners_prune_at
+    dead = [key for key, (_, ref) in _claimed_owners.items() if ref() is None]
+    for key in dead:
+        del _claimed_owners[key]
+    _claimed_owners_prune_at = max(_MIN_PRUNE_THRESHOLD, len(_claimed_owners) * 2)
+
+
+def _claim_owner(owner: object, extractor: _OwnerExtractor, label: str) -> bool:
+    from . import providers
+
+    if providers.unmonitored_executor_current():
+        return False
+    executor_token = providers.current_executor()
+    try:
+        reference = weakref.ref(owner)
+    except TypeError:
+        logger.debug(f"memory monitor: cannot weakly reference {type(owner).__name__}")
+        return False
+    key: _OwnerKey = (id(owner), extractor, label)
+    with _claims_lock:
+        _claimed_owners[key] = (executor_token, reference)
+        if len(_claimed_owners) >= _claimed_owners_prune_at:
+            _prune_dead_owners_locked()
+    return True
+
+
+def forget_claims_of(token: object) -> None:
+    """Drop private buffer/workspace claims registered under ``token``'s executor."""
+    if token is None:
+        return
+    with _claims_lock:
+        stale = [key for key, (owner_token, _) in _claimed_owners.items() if owner_token is token]
+        for key in stale:
+            del _claimed_owners[key]
+
+
+def claim_buffer_pool(pool: Buffers) -> bool:
+    """Attribute CUDA tensors cached in a ``memory_buffer_utils.Buffers`` pool.
+
+    Args:
+        pool: ``Buffers`` instance whose cached blocks should be attributed to
+            ``MEMORY_BUFFERS`` when a memory report is built.
+
+    Returns:
+        ``True`` if ``pool`` was weakly registered, ``False`` if it cannot be
+        weakly referenced.
+    """
+    return _claim_owner(pool, _collect_buffer_pool_pointers, MEMORY_BUFFERS)
+
+
+def claim_attention_metadata(metadata: AttentionMetadata) -> bool:
+    """Attribute attention-backend workspace tensors on ``metadata``.
+
+    For CUDA-graph metadata (``getattr(metadata, "is_cuda_graph", False)``),
+    also registers a ``MEMORY_BUFFERS`` walk for any ``cross.cuda_graph_buffers``
+    pool attached later on encoder-decoder graph metadata.
+
+    Args:
+        metadata: Attention metadata object whose workspace tensors should be
+            attributed to ``ATTENTION_WORKSPACE`` when a memory report is built.
+
+    Returns:
+        ``True`` if ``metadata`` was weakly registered, ``False`` if it cannot
+        be weakly referenced.
+    """
+    claimed = _claim_owner(metadata, _collect_attention_workspace_pointers, ATTENTION_WORKSPACE)
+    if claimed and getattr(metadata, "is_cuda_graph", False):
+        _claim_owner(metadata, _collect_attention_cross_buffer_pointers, MEMORY_BUFFERS)
+    return claimed
+
+
+def claim_module_memory(module: torch.nn.Module, label: str) -> bool:
+    """Attribute ``module``'s parameters and buffers to ``label``.
+
+    Needs no history recording and does no work beyond taking a weak
+    reference; the storages are resolved when a report is built. Recorded
+    whether or not the monitor is on, so a report asked for later
+    (``LLM.get_memory_report``) still names the weights; holding a weak
+    reference costs nothing. Returns whether the claim was recorded.
+    """
+    try:
+        reference = weakref.ref(module)
+    except TypeError:
+        logger.debug(f"memory monitor: cannot weakly reference {type(module).__name__}")
+        return False
+    with _claims_lock:
+        _claimed_modules[:] = [
+            (ref, name)
+            for ref, name in _claimed_modules
+            if ref() is not None and ref() is not module
+        ]
+        _claimed_modules.append((reference, label))
+    return True
+
+
+def claimed_modules() -> list[torch.nn.Module]:
+    """Claimed modules that are still alive."""
+    with _claims_lock:
+        snapshot = list(_claimed_modules)
+    return [module for module in (ref() for ref, _ in snapshot) if module is not None]
+
+
+def clear_claims() -> None:
+    """Forget every claimed module and buffer/workspace owner."""
+    global _claimed_owners_prune_at
+    with _claims_lock:
+        _claimed_modules.clear()
+        _claimed_owners.clear()
+        _claimed_owners_prune_at = _MIN_PRUNE_THRESHOLD
+
+
+def claimed_storages(device_index: int | None = None) -> list[tuple[int, str]]:
+    """``(storage pointer, label)`` for every CUDA tensor a claimed module holds now.
+
+    Args:
+        device_index: Optional CUDA device ordinal; when given, only tensors on
+            that device are returned.
+
+    Returns:
+        List of ``(storage_data_ptr, label)`` pairs for live module tensors.
+    """
+    with _claims_lock:
+        snapshot = list(_claimed_modules)
+    found: list[tuple[int, str]] = []
+    for reference, label in snapshot:
+        module = reference()
+        if module is None:
+            continue
+        try:
+            tensors: Iterable[torch.Tensor] = itertools.chain(module.parameters(), module.buffers())
+            for tensor in tensors:
+                _append_storage_pointer(found, tensor, label, device_index=device_index)
+        except (RuntimeError, NotImplementedError) as exc:
+            # A tensor subclass without plain storage; skip the module, not the report.
+            logger.debug(f"memory monitor: could not walk the {label!r} module ({exc})")
+    return found
+
+
+def _walk_runtime_storages_locked(
+    snapshot: list[tuple[weakref.ref[object], _OwnerExtractor, str]],
+    get_global_buffers: Callable[[], object] | None,
+    device_index: int | None,
+) -> tuple[list[_StorageSpan], list[str]]:
+    """Collect ``(storage_ptr, storage_nbytes, label)`` spans under ``release_guard()``.
+
+    Returns only integer pointers/sizes and formatted error strings so no tensor
+    or exception traceback survives after ``release_guard()`` is released.
+    """
+    specific: list[_StorageSpan] = []
+    generic: list[_StorageSpan] = []
+    errors: list[str] = []
+    for reference, extractor, label in snapshot:
+        owner = reference()
+        if owner is None:
+            continue
+        target = generic if label == MEMORY_BUFFERS else specific
+        try:
+            extractor(owner, target, label, device_index)
+        except (RuntimeError, NotImplementedError) as exc:
+            errors.append(
+                f"memory monitor: could not walk {label!r} owner ({type(exc).__name__}: {exc})"
+            )
+    try:
+        _collect_process_backend_workspaces(specific, device_index)
+    except (RuntimeError, NotImplementedError) as exc:
+        errors.append(
+            f"memory monitor: could not walk backend workspace caches ({type(exc).__name__}: {exc})"
+        )
+    if get_global_buffers is not None:
+        try:
+            pool = get_global_buffers()
+            _collect_buffer_pool_pointers(pool, generic, MEMORY_BUFFERS, device_index)
+        except (RuntimeError, NotImplementedError) as exc:
+            errors.append(
+                f"memory monitor: could not walk global memory buffers ({type(exc).__name__}: {exc})"
+            )
+    return specific + generic, errors
+
+
+def claimed_runtime_storage_spans(device_index: int | None = None) -> list[_StorageSpan]:
+    """``(storage pointer, storage nbytes, label)`` for claimed runtime pools and workspaces.
+
+    Private buffer pools and attention metadata are scoped to the monitored
+    executor when one is active (so a second unmonitored executor on the same
+    GPU cannot register private claims into the monitored executor's reports),
+    while the process-wide ``Buffers`` singleton and backend workspace caches
+    remain process-wide.
+
+    Args:
+        device_index: Optional CUDA device ordinal; when given, only tensors on
+            that device are returned.
+
+    Returns:
+        List of ``(storage_data_ptr, storage_nbytes, label)`` tuples for live
+        runtime buffers and attention workspaces.
+    """
+    from . import providers
+
+    monitored_token = providers.current_executor() if providers.monitor_held() else None
+    with _claims_lock:
+        _prune_dead_owners_locked()
+        snapshot = [
+            (ref, extractor, label)
+            for (_, extractor, label), (owner_token, ref) in _claimed_owners.items()
+            if monitored_token is None or owner_token is None or owner_token is monitored_token
+        ]
+
+    mod = sys.modules.get("tensorrt_llm._torch.memory_buffer_utils")
+    release_guard = getattr(mod, "release_guard", None) if mod is not None else None
+    get_global_buffers = getattr(mod, "get_memory_buffers", None) if mod is not None else None
+    if not callable(get_global_buffers):
+        get_global_buffers = None
+
+    if callable(release_guard):
+        with release_guard():
+            found, errors = _walk_runtime_storages_locked(
+                snapshot, get_global_buffers, device_index
+            )
+    else:
+        found, errors = _walk_runtime_storages_locked(snapshot, get_global_buffers, device_index)
+
+    for message in errors:
+        logger.debug(message)
+    return found
+
+
+def claimed_runtime_storages(device_index: int | None = None) -> list[tuple[int, str]]:
+    """``(storage pointer, label)`` for claimed runtime buffer pools and attention workspaces.
+
+    Resolved after CUDA graph pool ownership so blocks physically inside a
+    private graph pool stay attributed to ``CUDA_GRAPHS`` while default-pool
+    workspaces and reusable ``Buffers`` entries are named explicitly.
+    Attention workspace claims precede generic ``Buffers`` pool claims so a
+    backend workspace allocated through a ``Buffers`` pool keeps its more
+    specific label regardless of registration order.
+
+    Args:
+        device_index: Optional CUDA device ordinal; when given, only tensors on
+            that device are returned.
+
+    Returns:
+        List of ``(storage_data_ptr, label)`` pairs for live runtime buffers
+        and attention workspaces.
+    """
+    return [(ptr, label) for ptr, _nbytes, label in claimed_runtime_storage_spans(device_index)]

@@ -18,30 +18,40 @@ Free functions taking the implementation, so a leaf binds or calls them
 without inheriting from another kernel's root.
 """
 
-from dataclasses import dataclass
-
 import torch
 
 from tensorrt_llm.math_utils import ceil_div
 
 from ....kernels.nvfp4_quant import can_use_nvfp4_quant, nvfp4_quant
 from ....utils import Fp4QuantizedTensor
+from ...core.cutedsl.weights import NvFp4WeightView
 from ..impl_base import MoEImplBase
 from ..impl_contract import MoERunContext
 
 
-@dataclass
-class NvFp4WeightView:
-    """One layer's NVFP4 expert weights and scales, passed to the runner as one object."""
+def build_local_nvfp4_weight_view(backend: MoEImplBase) -> NvFp4WeightView:
+    """Bind the current parameters, scales and expert range after any reload or DWDP rebind."""
+    return NvFp4WeightView(
+        w3_w1_weight=backend.w3_w1_weight,
+        fc1_weight_scale=backend.quant_scales.fc1_weight_block,
+        fc1_global_scale=backend.quant_scales.fc1_global,
+        w2_weight=backend.w2_weight,
+        fc2_weight_scale=backend.quant_scales.fc2_weight_block,
+        fc2_global_scale=backend.quant_scales.fc2_global,
+        expert_size_per_partition=backend.expert_size_per_partition,
+        slot_start=backend.slot_start,
+    )
 
-    w3_w1_weight: torch.Tensor
-    fc1_weight_scale: torch.Tensor
-    fc1_global_scale: torch.Tensor
-    w2_weight: torch.Tensor
-    fc2_weight_scale: torch.Tensor
-    fc2_global_scale: torch.Tensor
-    expert_size_per_partition: int
-    slot_start: int
+
+def prequantized_nvfp4_input_scale(backend: MoEImplBase) -> torch.Tensor | None:
+    """``quantize_input_nvfp4`` passes an unswizzled ``Fp4QuantizedTensor`` through, except on
+    a layer with a pre-quant activation scale (NVFP4_AWQ / NVFP4_ARC).
+
+    Shared by the CuteDSL NVFP4 leaves through a direct binding, so the passthrough
+    rule has one owner next to :func:`quantize_input_nvfp4`."""
+    if getattr(backend, "fc31_act_scale", None) is not None:
+        return None
+    return backend.fc31_input_scale
 
 
 def finalize_routing_scales(backend: MoEImplBase, ctx: MoERunContext) -> torch.Tensor:

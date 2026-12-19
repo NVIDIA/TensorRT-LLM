@@ -30,7 +30,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.bench.dataclasses.general import InferenceRequest
 from tensorrt_llm.bench.dataclasses.reporting import PerfItemTuple, StatsKeeper
-from tensorrt_llm.executor.postproc_worker import PostprocParams
+from tensorrt_llm.executor.request import PostprocParams
 from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.logger import logger
 
@@ -60,6 +60,9 @@ class LlmManager:
         self._outbox = outbox
 
         self._stop = asyncio.Event()
+        # Set whenever the idle worker has something to act on: a request was
+        # enqueued, a request failed, or a stop was requested.
+        self._worker_wakeup = asyncio.Event()
         self._running = asyncio.Event()
         self._tasks: Set[asyncio.Task] = set()
         self._task_errors: List[BaseException] = []
@@ -81,6 +84,27 @@ class LlmManager:
         """Return whether the duration limit has elapsed since the first request."""
         return (self.duration is not None and self.start_time is not None
                 and time.perf_counter() - self.start_time >= self.duration)
+
+    async def _wait_for_worker_wakeup(self) -> None:
+        """Wait until the worker has something to act on.
+
+        Returns once a request is enqueued, a request fails, a stop is
+        requested or the duration limit elapses. Polling instead would keep
+        the event loop busy for the whole benchmark, competing for the GIL
+        with the LLM API thread that delivers the responses.
+        """
+        self._worker_wakeup.clear()
+        timeout = None
+        if self.duration is not None:
+            # Before the first request starts, the deadline is at least one
+            # full duration away.
+            start_time = (self.start_time if self.start_time is not None else
+                          time.perf_counter())
+            timeout = max(0.0, start_time + self.duration - time.perf_counter())
+        try:
+            await asyncio.wait_for(self._worker_wakeup.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
 
     async def process_request(self, request: InferenceRequest,
                               sampling_params: SamplingParams,
@@ -116,13 +140,14 @@ class LlmManager:
                 _postproc_params=post_proc_params,
                 streaming=self.streaming,
                 lora_request=request.lora_request)
+            response = None
             if self.streaming:
                 async for stream_output in output:
                     if time_on_first_token is None:
                         time_on_first_token = time.perf_counter_ns()
                         response = stream_output
-            else:
-                response: RequestOutput = await output.aresult()
+            if response is None:
+                response = await output.aresult()
 
         response_end_timestamp = time.perf_counter_ns()
 
@@ -252,6 +277,7 @@ class LlmManager:
         error = task.exception()
         if error is not None:
             self._task_errors.append(error)
+            self._worker_wakeup.set()
 
     async def worker(self) -> None:
         """Worker task that pulls requests from inbox and processes them."""
@@ -280,7 +306,7 @@ class LlmManager:
                     request, sampling_params, post_proc_params = self._inbox.get_nowait(
                     )
                 except asyncio.QueueEmpty:
-                    await asyncio.sleep(0)  # yield to concurrent tasks
+                    await self._wait_for_worker_wakeup()
                     continue
                 task = asyncio.create_task(
                     self.process_request(request,
@@ -374,6 +400,7 @@ class LlmManager:
     async def stop(self) -> None:
         logger.info("Stopping LLM backend.")
         self._stop.set()
+        self._worker_wakeup.set()
         if self._iteration_log_task:
             try:
                 await asyncio.wait_for(self._iteration_log_task,
@@ -400,6 +427,7 @@ class LlmManager:
                       sampling_params: SamplingParams,
                       post_proc_params: PostprocParams) -> None:
         await self._inbox.put((request, sampling_params, post_proc_params))
+        self._worker_wakeup.set()
 
 
 @asynccontextmanager

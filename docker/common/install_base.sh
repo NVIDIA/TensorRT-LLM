@@ -1,6 +1,18 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 set -ex
 
@@ -75,6 +87,31 @@ cleanup() {
 
 init_ubuntu() {
   apt-get update
+  # Packages only needed by CI/dev images; NGC release images (IS_NGC_RELEASE=1, set by the
+  # NGC release build in jenkins/BuildDockerImage.groovy) skip them.
+  local ci_only_packages=()
+  if [ "${IS_NGC_RELEASE:-0}" != "1" ]; then
+    ci_only_packages+=(
+      git-lfs
+    )
+  fi
+  # Packages whose name carries a version that differs between Ubuntu releases.
+  local version_id
+  version_id=$(grep -oP '(?<=^VERSION_ID=).+' /etc/os-release | tr -d '"')
+  local libstdcxx_dev_package="libstdc++-14-dev"
+  local libapt_pkg_package="libapt-pkg6.0t64"
+  local openmpi_fortran_packages=()
+  local apt_owned_python_packages=()
+  if [ "${version_id}" = "26.04" ]; then
+    libstdcxx_dev_package="libstdc++-15-dev"
+    libapt_pkg_package="libapt-pkg7.0"
+    # libopenmpi-dev accepts one of several Fortran compilers and apt picks gfortran-16, which
+    # installs GCC 16 beside the default GCC 15. Naming gfortran-15 keeps a single GCC.
+    openmpi_fortran_packages+=(gfortran-15)
+    # python3-pip depends on python3-wheel, which depends on python3-packaging. pip cannot
+    # replace that copy, so a requirement that needs a newer packaging fails to install.
+    apt_owned_python_packages+=(packaging)
+  fi
   apt-get install -y --no-install-recommends \
     libtool \
     autoconf \
@@ -82,13 +119,13 @@ init_ubuntu() {
     pkg-config \
     ccache \
     gdb \
-    git-lfs \
+    "${ci_only_packages[@]}" \
     clang \
     graphviz \
     lld \
     llvm \
     libclang-rt-dev \
-    libstdc++-14-dev \
+    "${libstdcxx_dev_package}" \
     libnuma1 \
     libnuma-dev \
     python3-dev \
@@ -98,9 +135,16 @@ init_ubuntu() {
     pigz \
     libzmq3-dev \
     libssl3t64 \
-    openssl
+    openssl \
+    apt \
+    apt-utils \
+    libbrotli1 \
+    "${libapt_pkg_package}"
   if ! command -v mpirun &> /dev/null; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openmpi-bin libopenmpi-dev
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      "${openmpi_fortran_packages[@]}" \
+      openmpi-bin \
+      libopenmpi-dev
   fi
 
   # PEP 668: Allow break system packages for ubuntu24.04,
@@ -109,8 +153,10 @@ init_ubuntu() {
   pip3 install pip wheel
   # WAR: pin setuptools<80; setuptools>=80 breaks `python setup_library.py develop`
   # used by cutlass. Use --ignore-installed to avoid failing on system setuptools
-  # that lack a RECORD file (installed via apt without pip metadata).
-  pip3 install --ignore-installed "setuptools<80"
+  # that lack a RECORD file (installed via apt without pip metadata). The same holds for
+  # the packages in apt_owned_python_packages: pip installs its own copy, which it can
+  # replace later.
+  pip3 install --ignore-installed "setuptools<80" "${apt_owned_python_packages[@]}"
   # WAR: uninstall dependencies that has vulnerability or need upgrading.
   # pip and wheel are already installed to /usr/local/ above, so removing
   # the apt packages leaves pip3 functional.
@@ -124,6 +170,25 @@ init_ubuntu() {
     apt-get remove --purge -y tensorrt*
   fi
   pip3 uninstall -y tensorrt
+}
+
+disable_ubi_repos_rockylinux() {
+  # The CUDA Rocky Linux 8 base image also enables Red Hat UBI 8 repositories.
+  # Only some UBI repositories are enabled, so dnf can pick a newer UBI package
+  # whose dependencies exist in neither the enabled UBI repositories nor the Rocky
+  # ones, and the install fails. The Rocky repositories carry the same packages,
+  # so install from them only. The setting persists for later build steps.
+  local ubi_repos
+  ubi_repos=$(
+    set -o pipefail
+    dnf repolist --enabled | awk '$1 ~ /^ubi-8-/ {print $1}'
+  )
+  if [ -z "${ubi_repos}" ]; then
+    return
+  fi
+  dnf install -y --disablerepo='ubi-8-*' dnf-plugins-core
+  # shellcheck disable=SC2086 # one repository id per word
+  dnf config-manager --set-disabled ${ubi_repos}
 }
 
 install_python_rockylinux() {
@@ -199,6 +264,7 @@ case "$ID" in
     install_boost
     ;;
   rocky)
+    disable_ubi_repos_rockylinux
     install_python_rockylinux $1
     install_pyp_rockylinux
     install_gcctoolset_rockylinux

@@ -10,11 +10,12 @@ It deliberately does NOT come from ``request.py_decoding_iter``: under the
 overlap scheduler ``_forward_step`` (which populates this state) runs before
 the previous batch's ``_update_requests``, which is what increments that
 field, so a request in adjacent batches would be seen at the same iteration
-twice. ``_rng_window_counter`` counts the windows actually handed out instead.
+twice. ``_rng_state`` (the shared ``_SeedManager``) counts the offset windows
+actually handed out instead.
 
-These tests call ``_take_rng_window_offsets``, the part of
-``_populate_request_rng_state`` that owns the counter, without allocating the
-CUDA buffers the latter also fills.
+These tests exercise ``_rng_state.take_request_windows`` (using the window size
+derived from ``SpecMetadata.rng_accept_slot``) without allocating the CUDA
+buffers that ``_populate_request_rng_state`` also fills.
 """
 
 import types
@@ -24,6 +25,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import UNSEEDED_OFFSET_BASE
+from tensorrt_llm._torch.pyexecutor.sampler.seed_manager import _SeedManager
 from tensorrt_llm._torch.speculative.interface import (
     _RNG_SLOT_SPAN,
     DEFAULT_SAMPLING_SEED,
@@ -35,6 +37,8 @@ MAX_DRAFT_LEN = 3
 # One slot per target row, per draft step and for the acceptance kernel.
 WINDOW = ((MAX_DRAFT_LEN + 1) + MAX_DRAFT_LEN + 1) * _RNG_SLOT_SPAN
 BASE = UNSEEDED_OFFSET_BASE
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _meta(max_num_requests: int = 8) -> SpecMetadata:
@@ -56,14 +60,19 @@ def _request(
         py_decoding_iter=decoding_iter,
         seed=seed,
         py_request_id=request_id,
+        py_spec_sampling_params=None,
     )
 
 
 def _offsets(meta: SpecMetadata, requests: list[types.SimpleNamespace]) -> list[int]:
     """The offset base each request gets for one sampling pass."""
-    return meta._take_rng_window_offsets(
-        requests, [request.seed is not None for request in requests]
+    window = (meta.rng_accept_slot + 1) * _RNG_SLOT_SPAN
+    _, offsets = meta._rng_state.take_request_windows(
+        requests,
+        window_size=window,
+        user_seeds=[request.seed for request in requests],
     )
+    return offsets
 
 
 # --- seeded requests: one counter per slot -----------------------------------
@@ -101,17 +110,26 @@ def test_seeded_counter_is_keyed_by_slot_not_batch_position() -> None:
 
 def test_seeded_slot_reuse_resets_the_stream() -> None:
     # A seeded request must be reproducible regardless of what previously ran
-    # on its slot: when a recycled slot shows up under a new request id, the
-    # counter restarts at 0 instead of continuing the finished request's
-    # stream.
+    # on its slot: when a recycled slot shows up under a new request id (whether
+    # directly or after an unseeded occupant), the counter restarts at 0 instead
+    # of continuing the finished request's stream.
     meta = _meta()
     first = _request(0, seed=7, request_id=1)
     assert _offsets(meta, [first]) == [0]
     assert _offsets(meta, [first]) == [WINDOW]
-    # First request finishes; a new seeded request lands on the same slot.
-    second = _request(0, seed=7, request_id=2)
+    # An unseeded request occupies slot 0 in between, taking from the shared
+    # unseeded counter without corrupting slot reuse semantics.
+    mid_unseeded = _request(0, seed=None, request_id=99)
+    assert _offsets(meta, [mid_unseeded]) == [BASE]
+    # A new seeded request lands on the same slot (even reusing request_id=1
+    # after slot eviction) and starts cleanly at 0.
+    second = _request(0, seed=7, request_id=1)
     assert _offsets(meta, [second]) == [0]
     assert _offsets(meta, [second]) == [WINDOW]
+    # Direct seeded -> seeded reuse on the same slot also resets to 0.
+    third = _request(0, seed=7, request_id=2)
+    assert _offsets(meta, [third]) == [0]
+    assert _offsets(meta, [third]) == [WINDOW]
 
 
 def test_seeded_slot_reuse_reset_leaves_other_counters_alone() -> None:
@@ -188,11 +206,12 @@ def test_dummy_requests_do_not_perturb_seeded_slots() -> None:
 
 def test_graph_copy_shares_the_counters() -> None:
     # create_cuda_graph_metadata shallow-copies, and the copies are reseated as
-    # the live spec_metadata on replay. A per-copy counter would restart the
-    # stream on every graph replay.
+    # the live spec_metadata on replay. Both views must share one _SeedManager
+    # instance so graph replay continues the eager stream instead of restarting.
     meta = _meta()
     graph_meta = meta.create_cuda_graph_metadata(4)
     assert graph_meta is not meta
+    assert graph_meta._rng_state is meta._rng_state
 
     assert _offsets(meta, [_request(0, seed=7)]) == [0]
     # The replayed graph copy continues the same stream, not a fresh one.
@@ -257,7 +276,9 @@ ROWS = MAX_DRAFT_LEN + 1
 def _populated(meta: SpecMetadata, requests: list[types.SimpleNamespace]) -> list[int]:
     """Run _populate_request_rng_state on CPU buffers and return request_offsets."""
     for request in requests:
-        request.sampling_config = types.SimpleNamespace(seed=request.seed)
+        request.sampling_config = types.SimpleNamespace(
+            temperature=1.0, top_k=None, top_p=None, min_p=None, seed=request.seed
+        )
     normalized = [(0.0, 0, 1.0, 0.0, ROWS) for _ in requests]
     meta._populate_request_rng_state(requests, normalized)
     return meta.request_offsets[: len(requests)].tolist()
@@ -309,3 +330,34 @@ def test_temperature_only_batch_uploads_the_philox_state() -> None:
             base + row * _RNG_SLOT_SPAN for base in offsets for row in range(ROWS)
         ]
         previous = offsets
+
+
+@pytest.mark.parametrize("max_num_sequences", [None, 8], ids=["dynamic", "fixed"])
+def test_seed_manager_same_owner_seed_transitions(max_num_sequences: Optional[int]) -> None:
+    """Same (slot, request_id) transitioning unseeded<->seeded or changing seed re-initializes."""
+    mgr = _SeedManager(max_num_sequences=max_num_sequences, global_seed=DEFAULT_SAMPLING_SEED)
+    req = _request(0, request_id=42)
+
+    # 1. unseeded -> seeded on the same (slot, request_id) must initialize seeded slot cleanly.
+    seeds, offsets = mgr.take_request_windows([req], window_size=WINDOW, user_seeds=[None])
+    assert seeds == [DEFAULT_SAMPLING_SEED]
+    assert offsets == [BASE]
+
+    seeds, offsets = mgr.take_request_windows([req], window_size=WINDOW, user_seeds=[7])
+    assert seeds == [7]
+    assert offsets == [0]
+    seeds, offsets = mgr.take_request_windows([req], window_size=WINDOW, user_seeds=[7])
+    assert seeds == [7]
+    assert offsets == [WINDOW]
+
+    # 2. seeded(7) -> seeded(11) on the same (slot, request_id) re-initializes seed and offset.
+    seeds, offsets = mgr.take_request_windows([req], window_size=WINDOW, user_seeds=[11])
+    assert seeds == [11]
+    assert offsets == [0]
+
+    # 3. seeded(11) -> unseeded drops stale seeded slot state.
+    seeds, offsets = mgr.take_request_windows([req], window_size=WINDOW, user_seeds=[None])
+    assert seeds == [DEFAULT_SAMPLING_SEED]
+    assert offsets == [BASE + WINDOW]
+    _, per_slot = mgr.snapshot_state()
+    assert 0 not in per_slot

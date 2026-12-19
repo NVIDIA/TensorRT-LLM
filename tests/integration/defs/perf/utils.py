@@ -580,9 +580,9 @@ class AbstractPerfScriptTestClass(abc.ABC):
         raise NotImplementedError()
 
     @abc.abstractmethod
-    def get_perf_result(self, outputs: List[str]) -> float:
+    def get_perf_result(self, outputs: List[str]) -> float | None:
         """
-        Get the perf result (latency) from the output logs of each command.
+        Get the measured value, or None when the metric is unavailable.
         """
         raise NotImplementedError()
 
@@ -780,6 +780,14 @@ class AbstractPerfScriptTestClass(abc.ABC):
                         commands.print_server_log_tail()
                     raise
 
+                # An unavailable metric is not a failed command. Keep cached
+                # logs so the remaining metrics can still be recorded.
+                if self._perf_result is None:
+                    print_info(
+                        f"Skip writing unavailable perf metric {full_test_name}."
+                    )
+                    return outputs
+
                 # Stop the timer
                 self._end_timestamp = datetime.utcnow()
 
@@ -880,8 +888,9 @@ class AbstractPerfScriptTestClass(abc.ABC):
             csv_name = "perf_script_test_results.csv"
             cvs_result_dict = {**test_description_dict, **test_result_dict}
             if "raw_result" in cvs_result_dict:
-                cvs_result_dict["raw_result"] = cvs_result_dict[
-                    "raw_result"].replace("\n", "\\n")
+                raw_text = cvs_result_dict["raw_result"]
+                assert isinstance(raw_text, str)
+                cvs_result_dict["raw_result"] = raw_text.replace("\n", "\\n")
             write_csv(output_dir,
                       csv_name, [cvs_result_dict],
                       list(cvs_result_dict.keys()),
@@ -972,6 +981,8 @@ def generate_one_test_node(session,
     # before the dynamic generation): mirror the legacy session-attached behavior.
     # TODO: TRT-23565
     class TrtexecItem(pytest.Item):
+
+        obj: None
 
         def runtest(self):
             return test_func()

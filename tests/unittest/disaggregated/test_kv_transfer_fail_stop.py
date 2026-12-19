@@ -31,8 +31,8 @@ from tensorrt_llm._torch.disaggregation.transceiver import (
 from tensorrt_llm._torch.pyexecutor import hang_detector
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor import EngineDeadError
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
 from tensorrt_llm.executor.worker_process_monitor import _read_process_state
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -355,7 +355,7 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
     task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=12))
     task.bind_logical_outcomes(transfer_mod._LogicalOutcomes(owner))
     assert task.begin_physical_operation(7)
-    request = object()
+    request = Mock(op=transfer_mod.TransferOp.WRITE, remote_name="peer")
     status = Mock(wait=Mock(return_value=False), is_completed=Mock(return_value=False))
     status.last_status_str.return_value = "ERROR"
     sender = object.__new__(transfer_mod.Sender)
@@ -364,7 +364,10 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = watchdog.lock
-    sender._agent = Mock(submit_transfer_requests=Mock(return_value=status))
+    sender._agent = Mock(
+        submit_transfer_requests=Mock(return_value=status),
+        check_remote_descs=Mock(return_value=True),
+    )
 
     assert sender._submit_transfer(task, 7, request) == (False, "ERROR")
     operation = task._physical_operations[7]
@@ -377,7 +380,9 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
     later = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=13))
     assert later.begin_physical_operation(8)
     with pytest.raises(transfer_mod._TransferNotSubmittedError, match="before backend submission"):
-        sender._submit_transfer(later, 8, object())
+        sender._submit_transfer(
+            later, 8, Mock(op=transfer_mod.TransferOp.WRITE, remote_name="peer")
+        )
     sender._agent.submit_transfer_requests.assert_called_once_with(request)
     assert later._physical_operations[8].state is transfer_mod._PhysicalOperationState.NOT_SUBMITTED
     assert later.resources_drained
@@ -480,12 +485,28 @@ def cannot_terminate(**_kwargs):
 hang_detector.propagate_hard_kill = cannot_terminate
 now = [1.0]
 watchdog = RetirementWatchdog(transceiver._fail_unproven_transfer, clock=lambda: now[0])
-owner = watchdog.create_owner(12, "send", 1.0)
-assert owner.expose(object())
-owner.request_drain("test cancellation")
-now[0] = 2.0
-watchdog.start()
+owner = None
+if sys.argv[2] == "deadline":
+    owner = watchdog.create_owner(12, "send", 1.0)
+    assert owner.expose(object())
+    owner.request_drain("test cancellation")
+    now[0] = 2.0
+    watchdog.start()
+else:
+    if sys.argv[2] == "stopped-handoff":
+        watchdog.start()
+        watchdog.stop()
+    else:
+        watchdog.request_shutdown()
+    watchdog.fail_closed(12, "receive", "test ownership handoff refused")
 assert notified.wait(5), "fatal callback never ran"
+assert watchdog.fatal is not None
+try:
+    watchdog.create_owner(13, "receive", 1.0)
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("fatal root retention reopened admission")
 # If the fatal thread exits, the old implementation becomes collectable. The
 # live thread must own its callback/root graph after the caller drops everything.
 watchdog._thread.join(timeout=1)
@@ -508,11 +529,12 @@ def _standalone_process_env() -> dict[str, str]:
 
 
 @pytest.mark.parametrize("kill_result", ["return", "raise"])
+@pytest.mark.parametrize("failure", ["deadline", "handoff", "stopped-handoff"])
 @pytest.mark.timeout(360)
-def test_fatal_watchdog_retains_complete_transceiver_roots(kill_result: str) -> None:
+def test_fatal_watchdog_retains_complete_transceiver_roots(kill_result: str, failure: str) -> None:
     """Fatal root retention survives GC without leaking fatal threads into pytest."""
     result = subprocess.run(
-        [sys.executable, "-c", _FATAL_ROOTS_SCRIPT, kill_result],
+        [sys.executable, "-c", _FATAL_ROOTS_SCRIPT, kill_result, failure],
         env={**_standalone_process_env(), "TLLM_DISABLE_MPI": "1"},
         capture_output=True,
         text=True,
@@ -539,6 +561,7 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
     receiver._dealers = {}
+    receiver._registrations = {}
     receiver._messenger = Mock()
     receiver.send_cancel_to_senders = Mock(return_value=None)
     aux = Mock()
@@ -552,12 +575,14 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     worker = transfer_mod.TransferWorker.__new__(transfer_mod.TransferWorker)
     worker._retirement_watchdog = watchdog
     worker._receiver = receiver
     worker._registered_mem = []
     instance = KvCacheTransceiverV2.__new__(KvCacheTransceiverV2)
+    instance._init_receive_cancellation_state()
     instance._transfer_worker = worker
     instance._send_sessions = {}
     instance._send_reqs = {}

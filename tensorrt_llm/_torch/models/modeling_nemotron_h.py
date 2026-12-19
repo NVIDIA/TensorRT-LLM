@@ -14,12 +14,13 @@
 # limitations under the License.
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import torch
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from torch import nn
 from transformers import AutoConfig, NemotronHConfig, PretrainedConfig
@@ -40,11 +41,14 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mamba.mamba2_mixer import Mamba2Mixer
+from ..modules.mamba.replay_metadata import ReplayMamba2Metadata
 from ..modules.mlp import MLP
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import MoEWeightLoadingMode, SimpleActivation, create_moe
 from ..peft.lora.layer import LoraLayer, LoraModuleType
+from ..recurrent_state_spec import (RecurrentStateSpec,
+                                    recurrent_state_spec_from_mamba_params)
 from ..speculative import SpecMetadata
 from ..utils import AuxStreamType, EventType, Fp4QuantizedTensor
 from .modeling_deepseekv3 import DeepseekV3MTPHead
@@ -790,6 +794,11 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
                                                        NemotronHConfig
                                                        | NemotronHPuzzleConfig]
                            ):
+    # The Mamba2 layers' metadata, with the replay slots and work items their
+    # replay kernel reads, whichever cache manager serves the model.
+    supports_prompt_embeds = True
+
+    mamba_metadata_cls = ReplayMamba2Metadata
 
     def __init__(
         self,
@@ -943,6 +952,41 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
                                           | None = None) -> Literal["PYTHON"]:
         """Use the Python transceiver for hybrid-state transfers."""
         return "PYTHON"
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional["QuantConfig"] = None,
+    ) -> RecurrentStateSpec:
+        """Declare the Mamba2 state of the ``M`` layers of the hybrid pattern."""
+        from ..modules.mamba.cache_manager import get_nemotron_cache_params
+
+        params = get_nemotron_cache_params(pretrained_config,
+                                           quant_config=quant_config)
+        return recurrent_state_spec_from_mamba_params(params,
+                                                      conv_sections="x_b_c")
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the cache manager that holds the Mamba2 state."""
+        from ..modules.mamba.cache_manager import NemotronHybridCacheManager
+
+        return NemotronHybridCacheManager
+
+    @staticmethod
+    def get_mamba_lora_projection_dims(
+            pretrained_config: Any) -> Optional[tuple[int, int]]:
+        """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules."""
+        mamba_head_dim = getattr(pretrained_config, "mamba_head_dim", 0) or 0
+        mamba_num_heads = getattr(pretrained_config, "mamba_num_heads", 0) or 0
+        if mamba_head_dim <= 0 or mamba_num_heads <= 0:
+            return None
+        d_inner = mamba_head_dim * mamba_num_heads
+        n_groups = getattr(pretrained_config, "n_groups", 1)
+        d_state = getattr(pretrained_config, "ssm_state_size", 128)
+        d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
+        return (d_in_proj, d_inner)
 
     @staticmethod
     def lora_config(model_dir: str):

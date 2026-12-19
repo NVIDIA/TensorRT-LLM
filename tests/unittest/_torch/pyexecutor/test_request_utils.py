@@ -5,7 +5,8 @@
 
 This module tests:
 - Request merging functions (merge_requests, merge_helix_requests)
-- Waiting queue functions (get_from_waiting_queue, can_process_attention_dp_request)
+- Waiting queue functions (get_from_waiting_queue, can_process_attention_dp_request,
+  drain_queued_items)
 - Rank-0 clock piggyback in RequestBroadcaster
 
 """
@@ -13,21 +14,28 @@ This module tests:
 import datetime
 import gc
 import pickle
+import sys
 import weakref
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import cloudpickle
 import numpy as np
 import pytest
 import torch
+from mpi4py import MPI
 
-from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    ExecutorRequestQueue,
+    RequestQueueItem,
+)
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, LlmRequestType
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.request_utils import (
     RequestBroadcaster,
-    attach_py_objects_to_requests,
     can_process_attention_dp_request,
     derive_attention_dp_per_rank_request_cap,
+    drain_queued_items,
     executor_request_to_llm_request,
     get_from_waiting_queue,
     merge_helix_requests,
@@ -36,19 +44,24 @@ from tensorrt_llm._torch.pyexecutor.request_utils import (
 )
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import SlotSamplingParams
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
+from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import QueuedLoadTracker
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest as CppLlmRequest
 from tensorrt_llm.conversation_params import ConversationParams
-from tensorrt_llm.executor.result import Logprob
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalItemPartition,
 )
-from tensorrt_llm.mapping import CpType
+from tensorrt_llm.llmapi.engine_client.result import Logprob
+from tensorrt_llm.llmapi.llm_args import CpConfig
+from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.sampling_params import LogprobMode
 
 pytestmark = pytest.mark.cpu_only
+
+cloudpickle.register_pickle_by_value(sys.modules[__name__])
+MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 
 
 def test_multimodal_payload_broadcast_and_children_keep_the_same_contract():
@@ -69,19 +82,9 @@ def test_multimodal_payload_broadcast_and_children_keep_the_same_contract():
         max_tokens=2,
         sampling_config=trtllm.SamplingConfig(num_return_sequences=2),
     )
-    source.py_multimodal_data = payload
-    source.py_conversation_params = None
-    objects = RequestBroadcaster._collect_py_objects(None, [RequestQueueItem(42, source)])
-    # Reproduce the existing Python-object rank handoff, without adding the
-    # request aggregate, CUDA event, or cache state to its wire format.
-    restored_objects = pickle.loads(pickle.dumps(objects))
-    restored = trtllm.Request(
-        input_token_ids=[1, 2, 3],
-        max_tokens=2,
-        sampling_config=trtllm.SamplingConfig(num_return_sequences=2),
-    )
-    queue_items = [RequestQueueItem(42, restored)]
-    attach_py_objects_to_requests(queue_items, restored_objects)
+    source.py_multimodal_data = payload  # pyrefly: ignore [missing-attribute]
+    source.py_conversation_params = None  # pyrefly: ignore [missing-attribute]
+    restored = pickle.loads(pickle.dumps(RequestQueueItem(42, source))).request
     request = executor_request_to_llm_request(
         42, restored, child_req_ids=[43], exclude_last_generation_logits=False
     )
@@ -92,6 +95,7 @@ def test_multimodal_payload_broadcast_and_children_keep_the_same_contract():
     assert child.item_metadata is not params.item_metadata
     assert params.encoder_state is child.encoder_state is None
     assert params.multimodal_runtime is child.multimodal_runtime is None
+    assert isinstance(params.item_metadata, MultimodalItemMetadata)
     assert params.item_metadata.item_refs == (("audio", 0), ("image", 0))
     torch.testing.assert_close(
         child.multimodal_data["audio"]["features"], payload["audio"]["features"]
@@ -133,46 +137,29 @@ def create_mock_request_with_py_schedule_params(attention_dp_rank=None, attentio
     return mock_request
 
 
-def test_request_broadcaster_collects_conversation_params_with_none():
-    conversation_params = ConversationParams(conversation_id="conv")
-    source_items = [
-        RequestQueueItem(1, SimpleNamespace(py_conversation_params=conversation_params)),
-        RequestQueueItem(2, SimpleNamespace(py_conversation_params=None)),
-    ]
-
-    py_request_objects = RequestBroadcaster._collect_py_objects(None, source_items)
-
-    py_objects = dict(py_request_objects)
-    assert py_objects["py_conversation_params"] == {
-        1: conversation_params,
-        2: None,
-    }
-
-    target_items = [
-        RequestQueueItem(1, SimpleNamespace()),
-        RequestQueueItem(2, SimpleNamespace()),
-    ]
-    attach_py_objects_to_requests(target_items, py_request_objects)
-
-    assert target_items[0].request.py_conversation_params is conversation_params
-    assert hasattr(target_items[1].request, "py_conversation_params")
-    assert target_items[1].request.py_conversation_params is None
+@pytest.mark.parametrize("conversation_params", [None, ConversationParams(conversation_id="conv")])
+def test_request_envelope_preserves_conversation_params(
+    conversation_params: ConversationParams | None,
+) -> None:
+    request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10)
+    request.py_conversation_params = conversation_params  # pyrefly: ignore [missing-attribute]
+    restored = _broadcast_round_trip(request)
+    assert restored.inputs.conversation_params == conversation_params
 
 
-def test_request_broadcaster_requires_conversation_params_attr():
-    source_items = [RequestQueueItem(1, SimpleNamespace())]
-
-    with pytest.raises(AttributeError):
-        RequestBroadcaster._collect_py_objects(None, source_items)
-
-
-def _broadcast_round_trip(request: trtllm.Request) -> trtllm.Request:
-    request.py_conversation_params = None
+def _broadcast_round_trip(request: trtllm.Request | ExecutorRequest) -> ExecutorRequest:
     items = [RequestQueueItem(42, request)]
-    sidecar = RequestBroadcaster._collect_py_objects(None, items)
-    restored_items, restored_sidecar = pickle.loads(pickle.dumps((items, sidecar)))
-    attach_py_objects_to_requests(restored_items, restored_sidecar)
-    return restored_items[0].request
+    return pickle.loads(pickle.dumps(items))[0].request
+
+
+@pytest.mark.parametrize("watermarking", [None, False])
+def test_request_envelope_preserves_watermark_opt_out(watermarking) -> None:
+    request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10)
+    request.py_watermarking = watermarking  # pyrefly: ignore [missing-attribute]
+    restored = _broadcast_round_trip(request)
+    # A non-root rank must see the opt-out, or it samples a different token than the leader.
+    assert restored.inputs.watermarking is watermarking
+    assert executor_request_to_llm_request(42, restored, [], False).py_watermarking is watermarking
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -184,23 +171,37 @@ def test_request_broadcast_preserves_python_inputs(enabled, original_end_id) -> 
         end_id=-1,
         output_config=trtllm.OutputConfig(return_perf_metrics=True),
     )
+    # pyrefly: ignore [missing-attribute]
     request.py_logprobs_mode = LogprobMode.PROCESSED if enabled else LogprobMode.RAW
-    request.py_logprobs_simple_format = enabled
-    request.py_return_routed_experts = enabled
-    request.py_original_end_id = original_end_id
-    request.py_arrival_time = 123.0
+    request.py_logprobs_simple_format = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_return_routed_experts = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_original_end_id = original_end_id  # pyrefly: ignore [missing-attribute]
+    request.py_context_logits_explicit = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_prompt_logprobs = 3 if enabled else 0  # pyrefly: ignore [missing-attribute]
+    request.py_prompt_logprobs_simple_format = enabled  # pyrefly: ignore [missing-attribute]
+    request.py_arrival_time = 123.0  # pyrefly: ignore [missing-attribute]
 
     restored = _broadcast_round_trip(request)
     for attribute in (
+        "py_context_logits_explicit",
+        "py_prompt_logprobs",
+        "py_prompt_logprobs_simple_format",
         "py_logprobs_mode",
         "py_logprobs_simple_format",
         "py_return_routed_experts",
         "py_original_end_id",
         "py_arrival_time",
     ):
-        assert getattr(restored, attribute) == getattr(request, attribute)
+        assert getattr(restored.inputs, attribute.removeprefix("py_")) == getattr(
+            request, attribute
+        )
 
     translated = executor_request_to_llm_request(42, restored, [], False)
+    assert translated.py_context_logits_explicit is enabled
+    # pyrefly: ignore [missing-attribute]
+    assert translated.py_prompt_logprobs == request.py_prompt_logprobs
+    assert translated.py_prompt_logprobs_simple_format is enabled
+    # pyrefly: ignore [missing-attribute]
     assert translated.py_logprobs_mode == request.py_logprobs_mode
     assert translated.py_logprobs_simple_format is enabled
     assert translated.py_return_routed_experts is enabled
@@ -216,7 +217,7 @@ def test_request_broadcast_preserves_absent_python_input_defaults() -> None:
     restored = _broadcast_round_trip(
         trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10, end_id=7)
     )
-    assert not hasattr(restored, "py_original_end_id")
+    assert restored.inputs.original_end_id == 7
     translated = executor_request_to_llm_request(42, restored, [], False)
     assert translated.py_logprobs_mode == LogprobMode.RAW
     assert translated.py_logprobs_simple_format is False
@@ -284,7 +285,7 @@ def test_request_translation_resolves_encoder_input_routes(
         encoder_input_features=features if direct_features else None,
         encoder_output_length=direct_output_length,
     )
-    request.py_multimodal_data = {
+    request.py_multimodal_data = {  # pyrefly: ignore [missing-attribute]
         "audio": {"encoder_input_features": features, "encoder_output_len": 6}
     }
     restored = _broadcast_round_trip(request)
@@ -303,6 +304,7 @@ def test_request_translation_resolves_encoder_input_routes(
 
 def test_request_translation_requires_multimodal_encoder_output_length() -> None:
     request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=10)
+    # pyrefly: ignore [missing-attribute]
     request.py_multimodal_data = {"audio": {"encoder_input_features": torch.ones(12, 8)}}
     with pytest.raises(ValueError, match="without encoder_output_len"):
         executor_request_to_llm_request(42, _broadcast_round_trip(request), [], False)
@@ -344,14 +346,14 @@ def test_child_factory_owns_inputs_and_resets_execution_state(seed) -> None:
     parent.py_perf_timing = object()
     parent.py_kv_transfer_timed_out = True
     parent.py_connector_allocation_reported = True
-    parent.py_unclassified_state = object()
+    vars(parent)["py_unclassified_state"] = object()
     parent.py_result.diff.context_logits_list.append(torch.ones(3, 8))
 
     for child_id in (43, 44):
         parent.create_child_request(child_id)
     child, sibling = parent.child_requests
-    assert parent._native_child_requests[0] is child
-    assert parent._native_child_requests[1] is sibling
+    assert parent._native_child_requests[0] is child  # pyrefly: ignore [missing-attribute]
+    assert parent._native_child_requests[1] is sibling  # pyrefly: ignore [missing-attribute]
     assert parent.sampling_config.seed == (seed or 0)
     assert child.sampling_config.seed == (seed or 0) + 1
     assert sibling.sampling_config.seed == (seed or 0) + 2
@@ -400,7 +402,7 @@ def test_child_factory_owns_inputs_and_resets_execution_state(seed) -> None:
     assert parent.py_stop_words_list == [[4, 5]]
     assert parent.py_bad_words == [[6, 7]]
     child.seq_slot = 9
-    assert parent._native_child_requests[0].seq_slot == 9
+    assert parent._native_child_requests[0].seq_slot == 9  # pyrefly: ignore [missing-attribute]
 
 
 @pytest.mark.parametrize("processor_count", [None, 0, 2])
@@ -429,6 +431,8 @@ def test_child_factory_copies_processor_list_and_preserves_callables(processor_c
     parent.create_child_request(43)
     parent.create_child_request(44)
     child, sibling = parent.child_requests
+    assert parent.py_sequence_group is not None
+    assert child.py_sequence_group is sibling.py_sequence_group is parent.py_sequence_group
     if processors is None:
         assert child.py_logits_post_processors is None
         assert sibling.py_logits_post_processors is None
@@ -467,7 +471,7 @@ def test_child_factory_rejects_multimodal_encoder_ownership(runtime_field) -> No
     with pytest.raises(RuntimeError, match="before MM encoder admission"):
         parent.create_child_request(43)
     assert parent.child_requests == []
-    assert parent._native_child_requests == []
+    assert parent._native_child_requests == []  # pyrefly: ignore [missing-attribute]
     assert parent.sampling_config.seed is None
     assert getattr(parent, runtime_field) is runtime_value
 
@@ -488,6 +492,9 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
     parent.create_child_request(43)
     parent.create_child_request(44)
     child, sibling = parent.child_requests
+    group = parent.py_sequence_group
+    assert child.py_sequence_group is group and sibling.py_sequence_group is group
+    assert group.size == 3
     assert not parent.is_finished
     for request, expected_final in ((child, False), (parent, False), (sibling, True)):
         request.finish_by_reason(trtllm.FinishReason.CANCELLED)
@@ -498,6 +505,47 @@ def test_child_factory_shares_only_sequence_group_completion(streaming) -> None:
         assert response.result.is_final is expected_final
     assert child.is_finished
     assert sibling.is_finished
+    # Only the third distinct sequence completes the group; a repeat does not count.
+    assert [group.retire(i) for i in (43, 43, 42, 44)] == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("request_type", "decoding_iter", "finished", "expected"),
+    [
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 1, True, True),
+        # Cancelled before its last context chunk was sampled.
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 0, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, False, False),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 2, True, False),
+        # Ended by the first token it received: it ran no context pass here.
+        (LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, 1, True, False),
+    ],
+)
+@pytest.mark.parametrize("return_perf_metrics", [False, True])
+def test_response_says_whether_its_request_ended_after_the_context_pass(
+    request_type, decoding_iter, finished, expected, return_perf_metrics
+) -> None:
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=10,
+        sampling_config=trtllm.SamplingConfig(),
+        is_streaming=True,
+        return_perf_metrics=return_perf_metrics,
+    )
+    request.py_llm_request_type = request_type
+    request.py_decoding_iter = decoding_iter
+    if finished:
+        request.finish_by_reason(trtllm.FinishReason.CANCELLED)
+    else:
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_tokens([4])
+    response = request.create_response()
+    assert response is not None
+    assert response.result.is_final is finished
+    assert response.result.ends_after_context is expected
+    assert response.result.return_perf_metrics is return_perf_metrics
 
 
 @pytest.mark.parametrize("input_field", ["py_multimodal_data", "py_disaggregated_params"])
@@ -517,7 +565,7 @@ def test_child_factory_failure_does_not_register_a_partial_child(input_field) ->
     with pytest.raises(ValueError, match="input copy failed"):
         parent.create_child_request(43)
     assert parent.child_requests == []
-    assert parent._native_child_requests == []
+    assert parent._native_child_requests == []  # pyrefly: ignore [missing-attribute]
     assert parent.sampling_config.seed is None
     setattr(parent, input_field, None)
     parent.create_child_request(43)
@@ -582,6 +630,39 @@ def test_executor_request_to_llm_request_adopts_context_phase_draft_tokens() -> 
     assert llm_request.draft_tokens == draft_tokens
     assert llm_request.py_draft_tokens == draft_tokens
     assert llm_request.context_phase_params.draft_tokens == draft_tokens
+
+
+def test_long_prompt_admitted_through_int32_array_equals_list_path() -> None:
+    """A 128K-token generation-only prompt reaches the LlmRequest through the
+    owned int32 array exactly as through a token list."""
+    prompt = [(i * 7919) % 129280 for i in range(128 * 1024)]
+    executor_request = trtllm.Request(
+        input_token_ids=prompt,
+        max_tokens=16,
+        type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+        context_phase_params=trtllm.ContextPhaseParams([100], 1, None, None, None, None),
+    )
+
+    tokens = executor_request.get_input_token_ids_array()
+    assert tokens.dtype == np.int32 and tokens.flags["C_CONTIGUOUS"]
+    tokens[0] += 1  # The array owns a copy; the request keeps its prompt.
+    assert executor_request.input_token_ids[0] == prompt[0]
+
+    from_array = executor_request_to_llm_request(
+        1, executor_request, child_req_ids=[], exclude_last_generation_logits=False
+    )
+    from_list = executor_request_to_llm_request(
+        2,
+        executor_request,
+        child_req_ids=[],
+        exclude_last_generation_logits=False,
+        input_token_ids=executor_request.input_token_ids,
+    )
+
+    assert from_array.get_tokens(0) == prompt
+    assert from_list.get_tokens(0) == prompt
+    assert from_array.prompt_len == from_list.prompt_len == len(prompt)
+    assert from_array.is_disagg_generation_init_state
 
 
 _I32_PROMPT = [7, 0, 2**31 - 1, 3, 151_643]
@@ -668,7 +749,7 @@ def test_executor_request_to_llm_request_owns_encoder_features_in_python() -> No
         max_tokens=10,
         sampling_config=trtllm.SamplingConfig(num_return_sequences=3),
     )
-    executor_request.py_multimodal_data = {
+    executor_request.py_multimodal_data = {  # pyrefly: ignore [missing-attribute]
         "audio": {"encoder_input_features": features, "encoder_output_len": 6}
     }
     llm_request = executor_request_to_llm_request(
@@ -845,7 +926,7 @@ def test_executor_request_to_llm_request_copies_uncached_prefill_estimate(estima
         sampling_config=trtllm.SamplingConfig(num_return_sequences=3),
     )
     if estimate is not None:
-        request.py_uncached_prefill_tokens = estimate
+        request.py_uncached_prefill_tokens = estimate  # pyrefly: ignore [missing-attribute]
     parent = executor_request_to_llm_request(
         42, request, child_req_ids=[43, 44], exclude_last_generation_logits=False
     )
@@ -913,6 +994,7 @@ def test_executor_request_to_llm_request_owns_mrope_data_in_python() -> None:
         sampling_config=trtllm.SamplingConfig(num_return_sequences=2),
         mrope_config=trtllm.MropeConfig(rotary_cos_sin, position_deltas),
     )
+    # pyrefly: ignore [missing-attribute]
     executor_request.py_multimodal_data = {"mrope_config": {"mrope_position_ids": position_ids}}
 
     llm_request = executor_request_to_llm_request(
@@ -957,7 +1039,18 @@ class _SingleRoundDist:
     back on the root, ``received`` stands for what a non-root rank gets.
     """
 
-    def __init__(self, rank, *, world_size=2, has_pp=False, supports=True, received=None):
+    mapping: Mapping
+
+    def __init__(
+        self,
+        rank,
+        *,
+        world_size=2,
+        has_pp=False,
+        supports=True,
+        received=None,
+        received_header=None,
+    ):
         self.rank = rank
         self.world_size = world_size
         self.tp_size = world_size
@@ -970,7 +1063,10 @@ class _SingleRoundDist:
         self.is_last_pp_rank = True
         self.supports_single_round_broadcast = supports
         self._received = received
+        self._received_header = received_header
         self.calls = []
+        # Collectives the single-round transport spends: the size word, plus the payload when there is one.
+        self.collectives = 0
 
     def tp_cp_broadcast(self, obj, root=0, **kwargs):
         self.calls.append(("tp_cp_broadcast", obj))
@@ -984,7 +1080,15 @@ class _SingleRoundDist:
 
     def broadcast_or_none(self, obj, root=0):
         self.calls.append(("broadcast_or_none", obj))
-        return obj if self.rank == root else self._received
+        received = obj if self.rank == root else self._received
+        self.collectives += 1 + (received is not None)
+        return received
+
+    def broadcast_or_none_with_header(self, obj, header, root=0):
+        self.calls.append(("broadcast_or_none_with_header", obj, list(header)))
+        received = obj if self.rank == root else self._received
+        self.collectives += 1 + (received is not None)
+        return (list(header) if self.rank == root else self._received_header), received
 
     def broadcast(self, obj, root=0, prefer_cpu=False):
         self.calls.append(("broadcast", obj, prefer_cpu))
@@ -1008,9 +1112,9 @@ def test_single_round_empty_iteration_is_one_collective():
     hang_detector = MagicMock()
     broadcaster = RequestBroadcaster(dist, hang_detector)
 
-    new_requests, py_request_objects = broadcaster.broadcast([])
+    new_requests = broadcaster.broadcast([])
 
-    assert (new_requests, py_request_objects) == ([], None)
+    assert new_requests == []
     assert dist.calls == [("broadcast_or_none", None)]
     hang_detector.pause.assert_called_once()
 
@@ -1020,28 +1124,63 @@ def test_single_round_busy_iteration_sends_requests_and_py_objects_once():
     broadcaster = RequestBroadcaster(dist, MagicMock())
     items = [_make_broadcast_item(1), _make_broadcast_item(2)]
 
-    new_requests, py_request_objects = broadcaster.broadcast(items)
+    new_requests = broadcaster.broadcast(items)
 
     assert new_requests == items
-    assert py_request_objects == broadcaster._collect_py_objects(items)
     assert len(dist.calls) == 1
     kind, payload = dist.calls[0]
     assert kind == "broadcast_or_none"
-    assert payload == (items, py_request_objects)
+    assert payload == items
 
 
 def test_single_round_non_root_receives_payload_or_nothing():
     items = [_make_broadcast_item(7)]
-    py_objects = RequestBroadcaster(_SingleRoundDist(rank=0), MagicMock())._collect_py_objects(
-        items
-    )
-
-    dist = _SingleRoundDist(rank=1, received=(items, py_objects))
-    assert RequestBroadcaster(dist, MagicMock()).broadcast([]) == (items, py_objects)
+    dist = _SingleRoundDist(rank=1, received=items)
+    assert RequestBroadcaster(dist, MagicMock()).broadcast([]) == items
     assert dist.calls == [("broadcast_or_none", None)]
 
     dist = _SingleRoundDist(rank=1, received=None)
-    assert RequestBroadcaster(dist, MagicMock()).broadcast([]) == ([], None)
+    assert RequestBroadcaster(dist, MagicMock()).broadcast([]) == []
+
+
+def test_single_round_with_a_synchronized_clock_keeps_one_collective_per_empty_iteration():
+    """waiting_queue_max_wait_s (sync_clock) on a single-round transport: rank 0's clock and aux ride in the size
+    word's header, so an empty iteration still costs one collective and one with requests two."""
+    dist = _SingleRoundDist(rank=0)
+    broadcaster = RequestBroadcaster(dist, MagicMock(), sync_clock=True)
+    broadcaster.aux = 0.25
+    with patch("tensorrt_llm._torch.pyexecutor.request_utils.time.monotonic", return_value=12.5):
+        assert broadcaster.broadcast([]) == []
+    assert dist.collectives == 1
+    assert dist.calls == [("broadcast_or_none_with_header", None, [12_500_000, 250_000])]
+    assert (broadcaster.rank0_now, broadcaster.rank0_aux) == (12.5, 0.25)
+
+    items = [_make_broadcast_item(3)]
+    assert broadcaster.broadcast(items) == items
+    assert dist.collectives == 3
+
+    # A non-root rank reads the clock from the header, with or without requests.
+    peer = _SingleRoundDist(rank=1, received=None, received_header=[7_000_000, -1])
+    broadcaster = RequestBroadcaster(peer, MagicMock(), sync_clock=True)
+    assert broadcaster.broadcast([]) == []
+    assert (broadcaster.rank0_now, broadcaster.rank0_aux, peer.collectives) == (7.0, None, 1)
+
+
+def test_the_generic_header_broadcast_rides_with_the_payload_flag():
+    """Transports without a single round send the header with the "anything?" flag: no extra round."""
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    calls = []
+    fake = SimpleNamespace(
+        broadcast_int64=lambda values, root=0: calls.append(("int64", list(values)))
+        or np.asarray(values),
+        broadcast=lambda obj, root=0: calls.append(("object", obj)) or obj,
+    )
+    assert Distributed.broadcast_or_none_with_header(fake, None, [5, -1]) == ([5, -1], None)
+    assert calls == [("int64", [0, 5, -1])]
+    calls.clear()
+    assert Distributed.broadcast_or_none_with_header(fake, ["r"], [6, 2]) == ([6, 2], ["r"])
+    assert calls == [("int64", [1, 6, 2]), ("object", ["r"])]
 
 
 @pytest.mark.parametrize(
@@ -1057,7 +1196,7 @@ def test_single_round_falls_back_to_probe_when_not_applicable(kwargs, reason):
     broadcaster = RequestBroadcaster(dist, MagicMock())
     items = [_make_broadcast_item(1)]
 
-    new_requests, _ = broadcaster.broadcast(items)
+    new_requests = broadcaster.broadcast(items)
 
     assert new_requests == items, reason
     assert all(kind != "broadcast_or_none" for kind, *_ in dist.calls), reason
@@ -1070,9 +1209,9 @@ def test_single_round_idle_path_keeps_cpu_probe():
     dist = _SingleRoundDist(rank=0)
     broadcaster = RequestBroadcaster(dist, MagicMock())
 
-    new_requests, py_request_objects = broadcaster.broadcast([], prefer_cpu=True)
+    new_requests = broadcaster.broadcast([], prefer_cpu=True)
 
-    assert (new_requests, py_request_objects) == ([], None)
+    assert new_requests == []
     assert dist.calls == [("broadcast_int64", [0], True)]
 
 
@@ -1225,6 +1364,40 @@ def test_merge_helix_requests_empty_ranks():
         # total_input_len_cp is always the full prompt length.
         assert llm_request.total_input_len_cp == len(input_tokens)
         assert llm_request.seqlen_this_rank_cp == len(expected_tokens[rank])
+
+
+@pytest.mark.parametrize(
+    ("stop_words", "prompt_tail"),
+    [
+        pytest.param([[11, 12, 99], [7]], [11, 12], id="multi_token_stop_word"),
+        pytest.param([[99], [7]], [], id="single_token_stop_words"),
+        pytest.param(None, [], id="no_stop_words"),
+    ],
+)
+def test_merge_helix_requests_keeps_the_prompt_tail_on_every_rank(stop_words, prompt_tail) -> None:
+    """A multi-token stop word that the first generated token completes can
+    span prompt tokens a rank's slice does not hold, so every rank, including
+    an empty one, keeps the tail it can span."""
+    input_tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    request_item = RequestQueueItem(
+        id=1,
+        request=trtllm.Request(
+            input_token_ids=input_tokens,
+            max_tokens=4,
+            stop_words=stop_words,
+        ),
+    )
+
+    for rank in range(4):
+        (llm_request,) = merge_helix_requests(
+            [request_item],
+            cp_rank=rank,
+            cp_size=4,
+            tokens_per_block=4,
+            exclude_last_generation_logits=False,
+        )
+
+        assert llm_request.py_helix_prompt_tail == prompt_tail
 
 
 def test_merge_helix_requests_empty_ranks_with_padding():
@@ -1431,12 +1604,66 @@ def test_merge_requests_agg_helix_keeps_full_prompt():
         assert llm_request.total_input_len_cp == len(input_tokens)
 
 
+@pytest.mark.parametrize("is_disagg", [False, True], ids=["agg", "disagg"])
+@pytest.mark.parametrize(
+    "cp_config,cp_size,cp_rank",
+    [
+        (CpConfig().model_dump(exclude_none=True), 1, 0),
+        ({"cp_type": CpType.ULYSSES}, 1, 0),
+        ({"cp_type": CpType.RING}, 1, 0),
+        ({"cp_type": CpType.ULYSSES}, 2, 0),
+        ({"cp_type": CpType.ULYSSES}, 2, 1),
+    ],
+    ids=["default", "ulysses", "ring", "ulysses_rank0", "ulysses_rank1"],
+)
+def test_merge_requests_preserves_full_prompt(cp_config, cp_size, cp_rank, is_disagg):
+    """Single-rank layouts and every Ulysses rank receive the complete prompt."""
+    input_tokens = [1, 2, 3, 4, 5, 6, 7]
+
+    def merged(config):
+        executor_request = trtllm.Request(
+            input_token_ids=input_tokens,
+            max_tokens=5,
+            streaming=False,
+            sampling_config=trtllm.SamplingConfig(),
+            output_config=trtllm.OutputConfig(),
+        )
+        return merge_requests(
+            [RequestQueueItem(id=1, request=executor_request)],
+            cp_config=config,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            exclude_last_generation_logits=False,
+            is_disagg=is_disagg,
+        )
+
+    result = merged(cp_config)
+    expected = merged({})
+
+    assert len(result) == len(expected) == 1
+    assert result[0].request_id == expected[0].request_id == 1
+    assert result[0].get_tokens(0) == expected[0].get_tokens(0) == input_tokens
+    assert result[0].prompt_len == expected[0].prompt_len == len(input_tokens)
+
+
+def test_merge_requests_rejects_unsupported_cp_type_with_context_parallelism():
+    with pytest.raises(NotImplementedError, match="Unsupported cp type RING"):
+        merge_requests(
+            [RequestQueueItem(1, Mock())],
+            cp_config={"cp_type": CpType.RING},
+            cp_rank=0,
+            cp_size=2,
+            exclude_last_generation_logits=False,
+            is_disagg=False,
+        )
+
+
 def test_get_from_waiting_queue():
     """Test getting items from waiting queue."""
     # Add items to waiting queue
     waiting_queue = FCFSWaitingQueue()
     items = [RequestQueueItem(i, Mock()) for i in range(5)]
-    waiting_queue.extend(items)
+    waiting_queue.add_requests(items)
 
     # Get 3 items
     result = get_from_waiting_queue(
@@ -1465,7 +1692,7 @@ def test_get_from_waiting_queue_edge_cases(
     waiting_queue = FCFSWaitingQueue()
     if queue_size > 0:
         items = [RequestQueueItem(i, Mock()) for i in range(queue_size)]
-        waiting_queue.extend(items)
+        waiting_queue.add_requests(items)
 
     result = get_from_waiting_queue(
         waiting_queue, request_count, enable_attention_dp=False, max_num_active_requests=16
@@ -1480,7 +1707,7 @@ def test_get_from_waiting_queue_with_attention_dp(
 ):
     waiting_queue = FCFSWaitingQueue()
     items = [RequestQueueItem(i, Mock()) for i in range(5)]
-    waiting_queue.extend(items)
+    waiting_queue.add_requests(items)
 
     result = get_from_waiting_queue(
         waiting_queue,
@@ -1510,7 +1737,7 @@ def test_get_from_waiting_queue_with_attention_dp_filtering(
     )  # No scheduling params
 
     waiting_queue = FCFSWaitingQueue()
-    waiting_queue.extend([req1, req2, req3])
+    waiting_queue.add_requests([req1, req2, req3])
 
     # Set rank 0 to full capacity to test filtering
     all_ranks_num_active_requests[0] = 8
@@ -1527,6 +1754,31 @@ def test_get_from_waiting_queue_with_attention_dp_filtering(
     assert req2 in result
     assert req3 in result
     assert req1 not in result
+
+
+def test_drain_takes_waiting_then_incoming_items_and_skips_shutdown():
+    dist = Mock(rank=0)
+    request_queue = ExecutorRequestQueue(
+        dist, max_batch_size=4, enable_iter_perf_stats=False, batch_wait_timeout_ms=0
+    )
+    waiting_queue = FCFSWaitingQueue()
+    waiting_queue.add_requests([RequestQueueItem(1), RequestQueueItem(2)])
+    request_queue.request_queue.put(RequestQueueItem(3))
+    request_queue.enqueue_cancel_request(1)
+    request_queue.enqueue_shutdown_request()
+    request_queue.request_queue.put(RequestQueueItem(4))
+
+    drained = list(drain_queued_items(waiting_queue, request_queue))
+
+    assert [(item.id, item.is_canceled_request) for item in drained] == [
+        (1, False),
+        (2, False),
+        (3, False),
+        (1, True),
+        (4, False),
+    ]
+    assert not waiting_queue
+    assert request_queue.get_request_queue().empty()
 
 
 def test_can_process_attention_dp_request(attention_dp_config):
@@ -1643,7 +1895,7 @@ def test_executor_request_to_llm_request_adopts_return_routed_experts() -> None:
         executor_request = trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=4)
         if flag is not None:
             # Set by BaseWorker._enqueue_request from SamplingParams (py_* side channel).
-            executor_request.py_return_routed_experts = flag
+            executor_request.py_return_routed_experts = flag  # pyrefly: ignore [missing-attribute]
         return executor_request_to_llm_request(
             7, executor_request, child_req_ids=[], exclude_last_generation_logits=False
         )
@@ -1654,7 +1906,7 @@ def test_executor_request_to_llm_request_adopts_return_routed_experts() -> None:
 
 class TestBroadcasterClock:
     """RequestBroadcaster(sync_clock=True): rank 0's clock and aux ride along
-    with the request count."""
+    with the request count, or in the single-round envelope."""
 
     def _dist(self, rank, world_size=2):
         dist = Mock()
@@ -1674,22 +1926,44 @@ class TestBroadcasterClock:
         dist = self._dist(rank=1)
         dist.broadcast_int64 = Mock(return_value=[0])
         b = RequestBroadcaster(dist, self._hang_detector())
-        assert b.broadcast([]) == ([], None)
+        assert b.broadcast([]) == []
         (values,), _ = dist.broadcast_int64.call_args
         assert list(values) == [0]
         assert b.rank0_now is None
 
-    def test_sync_clock_keeps_the_count_probe(self):
-        """The single-round broadcast has no room for the clock."""
-        for sync_clock, probes in ((False, 0), (True, 1)):
+    def test_sync_clock_rides_the_single_round(self):
+        """With the single-round transport, the clock and aux travel in the size word's header: one call, no count
+        probe, and no payload on an empty iteration."""
+        items = [_make_broadcast_item(3)]
+        for received, want in (
+            (([1_000_000, 170_000], None), []),
+            (([2_000_000, -1], items), items),
+        ):
             dist = self._dist(rank=1)
             dist.supports_single_round_broadcast = True
-            dist.broadcast_or_none = Mock(return_value=None)
-            dist.broadcast_int64 = Mock(return_value=[0, 1_000_000, -1])
-            b = RequestBroadcaster(dist, self._hang_detector(), sync_clock=sync_clock)
-            assert b.broadcast([]) == ([], None)
-            assert dist.broadcast_int64.call_count == probes
-            assert dist.broadcast_or_none.call_count == 1 - probes
+            dist.broadcast_or_none_with_header = Mock(return_value=received)
+            dist.broadcast_int64 = Mock()
+            b = RequestBroadcaster(dist, self._hang_detector(), sync_clock=True)
+            b.aux = 9.0  # ignored off rank 0
+            assert b.broadcast([]) == want
+            dist.broadcast_int64.assert_not_called()
+            assert dist.broadcast_or_none_with_header.call_count == 1
+            assert dist.broadcast_or_none_with_header.call_args.args[0] is None
+            header = received[0]
+            assert b.rank0_now == pytest.approx(header[0] / 1e6)
+            assert b.rank0_aux == (None if header[1] < 0 else pytest.approx(0.17))
+
+    def test_sync_clock_single_round_root_sends_clock_every_iteration(self):
+        items = [_make_broadcast_item(1)]
+        for new_requests, payload in (([], None), (items, items)):
+            dist = _SingleRoundDist(rank=0)
+            b = RequestBroadcaster(dist, MagicMock(), sync_clock=True)
+            b.aux = 0.25
+            assert b.broadcast(new_requests) == new_requests
+            assert len(dist.calls) == 1
+            kind, sent, (now_us, aux_us) = dist.calls[0]
+            assert kind == "broadcast_or_none_with_header" and aux_us == 250_000 and sent == payload
+            assert b.rank0_now == pytest.approx(now_us / 1e6) and b.rank0_aux == pytest.approx(0.25)
 
     def test_default_probe_pp_forwards_count(self):
         dist = self._dist(rank=4, world_size=8)
@@ -1701,14 +1975,14 @@ class TestBroadcasterClock:
         dist.recv_object = Mock(return_value=[0])
         dist.send_object = Mock()
         b = RequestBroadcaster(dist, self._hang_detector())
-        assert b.broadcast([]) == ([], None)
+        assert b.broadcast([]) == []
         dist.send_object.assert_called_once_with([0], 1, 3)
         assert b.rank0_now is None
 
     def test_sync_clock_single_rank(self):
         dist = self._dist(rank=0, world_size=1)
         b = RequestBroadcaster(dist, self._hang_detector(), sync_clock=True)
-        assert b.broadcast([]) == ([], None)
+        assert b.broadcast([]) == []
         assert b.rank0_now is not None and b.rank0_now > 0
 
     def test_sync_clock_pp_forwards_header(self):
@@ -1721,7 +1995,7 @@ class TestBroadcasterClock:
         dist.recv_object = Mock(return_value=[0, 5_000_000, -1])
         dist.send_object = Mock()
         b = RequestBroadcaster(dist, self._hang_detector(), sync_clock=True)
-        assert b.broadcast([]) == ([], None)
+        assert b.broadcast([]) == []
         dist.send_object.assert_called_once_with([0, 5_000_000, -1], 1, 3)
         assert b.rank0_now == pytest.approx(5.0)
 
@@ -1746,3 +2020,877 @@ class TestBroadcasterClock:
         (values,), _ = other.broadcast_int64.call_args
         assert list(values) == [0, 0, -1]
         assert b.rank0_aux == pytest.approx(0.17) and b.rank0_now == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("route", ["local", "pickle", "cloudpickle", "ipc"])
+def test_typed_request_inputs_transport_and_child_policy(route: str) -> None:
+    from tensorrt_llm.executor.ipc import IpcQueue
+
+    features = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    envelope = ExecutorRequest(
+        trtllm.Request(
+            input_token_ids=[1, 2, 3],
+            max_tokens=2,
+            position_ids=[4, 5, 6],
+            encoder_input_features=features,
+            encoder_output_length=2,
+            sampling_config=trtllm.SamplingConfig(num_return_sequences=3, seed=17),
+        ),
+        PythonRequestInputs(
+            multimodal_data={"embedding": torch.ones(2, 4)},
+            conversation_params=ConversationParams(conversation_id="conv"),
+            logprobs_mode=LogprobMode.PROCESSED,
+            logprobs_simple_format=True,
+            return_routed_experts=True,
+            original_end_id=None,
+            num_logprobs=3,
+            arrival_time=123.0,
+            uncached_prefill_tokens=2,
+        ),
+    )
+    # pyrefly: ignore [missing-attribute]
+    envelope.request.py_conversation_params = ConversationParams(conversation_id="stale")
+    if route == "pickle":
+        envelope = pickle.loads(pickle.dumps(envelope))
+    elif route == "cloudpickle":
+        import cloudpickle
+
+        envelope = cloudpickle.loads(cloudpickle.dumps(envelope))
+    elif route == "ipc":
+        sender = IpcQueue(is_server=True)
+        receiver = IpcQueue(address=sender.address, is_server=False)
+        try:
+            receiver.setup_lazily()
+            sender.put(envelope)
+            envelope = receiver.get(timeout=5)
+        finally:
+            sender.close()
+            receiver.close()
+    assert envelope.py_conversation_params is envelope.inputs.conversation_params
+    assert envelope.py_conversation_params.conversation_id == "conv"
+    parent = executor_request_to_llm_request(42, envelope, [43, 44], False)
+    for request in (parent, *parent.child_requests):
+        assert request.py_logprobs_mode == LogprobMode.PROCESSED
+        assert request.py_logprobs_simple_format
+        assert request.py_return_routed_experts
+        assert request.py_original_end_id is None
+        assert request.py_num_logprobs == 3
+        assert request.py_uncached_prefill_tokens == 2
+        assert request.py_position_ids == [4, 5, 6]
+        assert request.encoder_output_len == 2
+        assert request.py_encoder_input_features is parent.py_encoder_input_features
+        assert request.py_conversation_params.conversation_id == "conv"
+    parent.child_requests[0].py_multimodal_data["embedding"].zero_()
+    assert parent.py_multimodal_data["embedding"].sum() == 8
+    assert parent.child_requests[1].py_multimodal_data["embedding"].sum() == 8
+
+
+@pytest.mark.parametrize("route", ["tp", "tp_single_round", "pp", "pp_async"])
+def test_broadcaster_transports_complete_envelopes(
+    route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire = {}
+    monkeypatch.setenv("TRTLLM_PP_REQ_SEND_ASYNC", "1" if route == "pp_async" else "0")
+
+    class PickleDist:
+        world_size = 2
+        pp_size = 2 if route.startswith("pp") else 1
+        has_pp = pp_size > 1
+        supports_single_round_broadcast = route == "tp_single_round"
+        prev_pp_rank = 0
+        next_pp_rank = 1
+
+        def __init__(self, rank: int) -> None:
+            self.rank = rank
+            self.is_first_pp_rank = rank == 0
+            self.is_last_pp_rank = rank == 1
+
+        def broadcast(self, value: object, root: int = 0) -> object:
+            if self.rank == root:
+                wire["broadcast"] = pickle.dumps(value)
+                return value
+            return pickle.loads(wire["broadcast"])
+
+        broadcast_or_none = tp_cp_broadcast = broadcast
+
+        def broadcast_int64(
+            self, value: list[int], root: int = 0, prefer_cpu: bool = False
+        ) -> list[int]:
+            if self.rank == root:
+                wire["header"] = pickle.dumps(value)
+                return value
+            return pickle.loads(wire["header"])
+
+        tp_cp_broadcast_int64 = broadcast_int64
+
+        def send_object(self, value: object, dest: int, tag: int) -> SimpleNamespace:
+            wire[tag] = pickle.dumps(value)
+            return SimpleNamespace(wait=lambda: None)
+
+        isend_object = send_object
+
+        def recv_object(self, source: int, tag: int) -> object:
+            return pickle.loads(wire[tag])
+
+    request = trtllm.Request(input_token_ids=[1, 2], max_tokens=2)
+    request.py_logprobs_mode = LogprobMode.PROCESSED  # pyrefly: ignore [missing-attribute]
+    request.py_original_end_id = None  # pyrefly: ignore [missing-attribute]
+    items = [RequestQueueItem(42, request)]
+    root = RequestBroadcaster(PickleDist(0), MagicMock())
+    peer = RequestBroadcaster(PickleDist(1), MagicMock())
+    assert root.broadcast(items) is items
+    restored = peer.broadcast([])
+    translated = executor_request_to_llm_request(42, restored[0].request, [], False)
+    assert translated.py_logprobs_mode == LogprobMode.PROCESSED
+    assert translated.py_original_end_id is None
+
+
+def _owner_prompt_fetch_rank(prompts_to_owners: bool) -> list:
+    """One rank of the attention-DP fetch: broadcast, wait/route, deliver prompts, merge."""
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.distributed import MPIDist
+    from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter, RankState
+    from tensorrt_llm.scheduling_params import SchedulingParams
+
+    num_ranks = MPI.COMM_WORLD.Get_size()
+    mapping = Mapping(
+        world_size=num_ranks,
+        rank=MPI.COMM_WORLD.Get_rank(),
+        tp_size=num_ranks,
+        enable_attention_dp=True,
+    )
+    dist = MPIDist(mapping)
+    router = DefaultADPRouter(dist)
+    assert not router.reads_prompt_tokens
+    broadcaster = RequestBroadcaster(
+        dist, SimpleNamespace(pause=nullcontext), prompts_to_owners=prompts_to_owners
+    )
+    items = []
+    if dist.rank == 0:
+        for request_id, prompt in _owner_prompts().items():
+            request = trtllm.Request(
+                input_token_ids=np.asarray(prompt, dtype=np.int32),
+                max_tokens=8,
+                type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+                context_phase_params=trtllm.ContextPhaseParams(
+                    [7], request_id, None, None, None, None
+                ),
+            )
+            request.py_conversation_params = None  # pyrefly: ignore [missing-attribute]
+            # The last request may only run on rank 1, which is full in the first pass.
+            request.py_scheduling_params = (  # pyrefly: ignore [missing-attribute]
+                SchedulingParams(attention_dp_rank=1, attention_dp_relax=False)
+                if request_id == max(_owner_prompts())
+                else None
+            )
+            items.append(RequestQueueItem(request_id, request))
+    received = broadcaster.broadcast(items)
+    if dist.rank != 0 and prompts_to_owners:
+        assert all(item.request.num_input_tokens == 1 for item in received)
+    waiting = FCFSWaitingQueue()
+    waiting.add_requests(received)
+
+    max_active = 4
+    active = [0, max_active, 0, 0]
+    owned = []
+    for _ in range(2):
+        new = get_from_waiting_queue(waiting, len(waiting), True, max_active, list(active), router)
+        states = [
+            RankState(rank=r, num_active_requests=active[r], num_active_tokens=0)
+            for r in range(num_ranks)
+        ]
+        assignments, _ = router.route_requests(states, new, max_active)
+        broadcaster.deliver_prompts(assignments)
+        if prompts_to_owners and dist.rank != 0:
+            for rank, assigned in assignments.items():
+                assert all(
+                    (item.prompt_token_ids is not None) == (rank == dist.rank) for item in assigned
+                )
+            assert all(item.prompt_token_ids is None for item in waiting)
+        for rank, assigned in assignments.items():
+            active[rank] += len(assigned)
+        owned += merge_requests(
+            assignments[dist.rank],
+            cp_config={},
+            cp_rank=0,
+            cp_size=1,
+            exclude_last_generation_logits=False,
+            is_disagg=True,
+        )
+        active[1] -= 1  # Rank 1 frees a slot for the waiting request.
+    assert not waiting
+    return dist.rank, sorted(
+        (req.py_request_id, req.get_tokens(0), req.prompt_len) for req in owned
+    )
+
+
+def _owner_prompts() -> dict:
+    return {
+        100 + i: [(i * 7919 + j * 104729) % 129280 for j in range(5000 + 3000 * i)]
+        for i in range(6)
+    }
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+def test_owner_prompt_delivery_matches_full_broadcast(mpi_pool_executor) -> None:
+    """Under attention DP each owner gets exactly the prompts the full broadcast gives it,
+    also for a request that waits a pass for its rank, and no other rank gets them."""
+    full = dict(mpi_pool_executor.starmap(_owner_prompt_fetch_rank, [(False,)] * 4))
+    delivered = dict(mpi_pool_executor.starmap(_owner_prompt_fetch_rank, [(True,)] * 4))
+    assert delivered == full
+    full = [full[rank] for rank in range(4)]
+    prompts = _owner_prompts()
+    assert sorted(request_id for rank in full for request_id, _, _ in rank) == sorted(prompts)
+    assert all(full), "every rank owns a request"
+    assert [request_id for request_id, _, _ in full[1]] == [max(prompts)]
+    for rank in full:
+        for request_id, tokens, prompt_len in rank:
+            assert tokens == prompts[request_id] and prompt_len == len(tokens)
+
+
+@pytest.mark.parametrize(
+    "prompt_lengths, payload_lengths",
+    [
+        ((7, 11, 13), (31,)),
+        ((524_288,) * 2, (1_048_576,)),
+        (
+            (524_289,) * 2,
+            (524_289,) * 2,
+        ),
+        (
+            (1_048_577, 3, 5),
+            (1_048_577, 8),
+        ),
+        ((), ()),
+    ],
+    ids=["packed", "exact-capacity", "capacity-boundary", "oversized-prompt", "empty-owner"],
+)
+def test_owner_prompt_delivery_batches_payloads(
+    prompt_lengths: tuple[int, ...], payload_lengths: tuple[int, ...]
+) -> None:
+    wire = {}
+    payloads = []
+    sent_lengths = []
+
+    class PromptDist:
+        world_size = 2
+        pp_size = 1
+        has_pp = False
+        supports_single_round_broadcast = False
+
+        def __init__(self, rank: int) -> None:
+            self.rank = rank
+
+        def broadcast_int64(
+            self, value: list[int], root: int = 0, prefer_cpu: bool = False
+        ) -> list[int]:
+            if self.rank == root:
+                wire["header"] = list(value)
+            return wire["header"]
+
+        def broadcast(self, value: object, root: int = 0) -> object:
+            if self.rank == root:
+                wire["requests"] = pickle.dumps(value)
+                return value
+            return pickle.loads(wire["requests"])
+
+        def isend(self, value: np.ndarray, dest: int, tag: int) -> SimpleNamespace:
+            assert dest == 1
+            payloads.append(value.copy())
+            sent_lengths.append(value.size)
+            return SimpleNamespace(Wait=lambda: None)
+
+        def recv(self, value: np.ndarray, source: int, tag: int) -> None:
+            assert source == 0
+            payload = payloads.pop(0)
+            assert value.shape == payload.shape
+            np.copyto(value, payload)
+
+    prompts = [
+        (np.arange(length, dtype=np.int32) + index) % 129280
+        for index, length in enumerate(prompt_lengths)
+    ]
+    queued = [
+        RequestQueueItem(index, trtllm.Request(input_token_ids=prompt, max_tokens=8))
+        for index, prompt in enumerate(prompts)
+    ]
+    root = RequestBroadcaster(PromptDist(0), MagicMock(), prompts_to_owners=True)
+    peer = RequestBroadcaster(PromptDist(1), MagicMock(), prompts_to_owners=True)
+    root_items = root.broadcast(queued)
+    peer_items = peer.broadcast([])
+    root.deliver_prompts({0: [], 1: root_items})
+    peer.deliver_prompts({0: [], 1: peer_items})
+    assert sent_lengths == list(payload_lengths)
+    assert not payloads
+    assert len(peer_items) == len(prompts)
+    for item, expected in zip(peer_items, prompts):
+        np.testing.assert_array_equal(item.prompt_token_ids, expected)
+    admitted = merge_requests(
+        peer_items,
+        cp_config={},
+        cp_rank=0,
+        cp_size=1,
+        exclude_last_generation_logits=False,
+        is_disagg=False,
+    )
+    assert len(admitted) == len(prompts)
+    for request, expected in zip(admitted, prompts):
+        np.testing.assert_array_equal(request.get_tokens(0), expected)
+
+
+@pytest.mark.parametrize("beam_width", [1, 2])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_prepared_response_keeps_outputs_and_metadata_stable(
+    beam_width: int, overlap: bool
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
+
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=4,
+        sampling_config=trtllm.SamplingConfig(beam_width=beam_width),
+        is_streaming=True,
+        return_log_probs=True,
+        return_generation_logits=True,
+        return_context_logits=True,
+        return_logits_device_memory=False,
+        exclude_last_generation_logits=overlap,
+        additional_outputs=["hidden"],
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.py_decoding_iter = 1
+    request.py_draft_tokens = [7, 8]
+    request.py_per_pos_drafted[0] = 2
+    request.py_per_pos_accepted[0] = 1
+    request.py_total_draft_tokens = 2
+    request.py_total_accepted_draft_tokens = 1
+    request.py_disaggregated_params = SimpleNamespace(ctx_usage={"prompt_tokens": 3})
+    setattr(request, "py_ctx_computed_tokens", 3)
+    setattr(request, "py_ctx_first_begin", 0)
+    setattr(request, "py_ctx_num_chunks", 2)
+    request.add_new_tokens([4] * beam_width)
+    first_probs = [[{4: Logprob(-0.5)}] for _ in range(beam_width)]
+    request.py_result.set_log_probs(first_probs, [-0.5] * beam_width)
+    first_logits = torch.arange(beam_width * 4, dtype=torch.float32).reshape(1, beam_width, 4)
+    request.py_result.append_generation_logits(first_logits)
+    request.py_result.append_context_logits(torch.ones(3, 1, 4))
+    first_prompt_rows = torch.arange(6, dtype=torch.float64).reshape(2, 3)
+    request.py_result.append_prompt_logprobs(first_prompt_rows)
+    request.py_result.append_additional_context_outputs("hidden", torch.ones(3, 2))
+    request.py_result.append_additional_generation_outputs("hidden", torch.ones(1, 2))
+    response = prepare_response(request, publish_metadata=True, include_latest_logits=overlap)
+    assert response is not None
+    assert request.decoding_iter == 1
+    assert request.draft_tokens == [7, 8]
+    assert response.result.per_pos_drafted[0] == 2
+    assert response.result.spec_dec_totals == (1, 2)
+    assert response.result.ctx_computed_tokens == 3
+    assert response.result.ctx_first_begin == 0
+    assert response.result.ctx_num_chunks == 2
+
+    second_probs = [[{5: Logprob(-1.0)}] for _ in range(beam_width)]
+    request.py_result.append_log_probs(second_probs)
+    expected_history = (
+        [first + second for first, second in zip(first_probs, second_probs)]
+        if beam_width > 1
+        else second_probs
+    )
+    assert request.py_result.log_probs == expected_history
+    assert request.py_result.cum_log_probs == [-1.5] * beam_width
+    request.py_result.append_generation_logits(first_logits + 10)
+    request.py_result.append_prompt_logprobs(torch.ones(1, 3, dtype=torch.float64))
+    request.py_result.append_additional_context_outputs("hidden", torch.zeros(1, 2))
+    request.py_result.append_additional_generation_outputs("hidden", torch.zeros(1, 2))
+    request.py_per_pos_drafted[0] = 9
+    request.py_per_pos_accepted[0] = 7
+    request.py_total_draft_tokens = 9
+    request.py_disaggregated_params.ctx_usage["prompt_tokens"] = 99
+    request.py_result.set_exclude_last_generation_logits(False)
+
+    assert response.result.log_probs == first_probs
+    assert response.result.cum_log_probs == [-0.5] * beam_width
+    assert len(request.py_result.context_prompt_logprob_rows) == 2
+    assert len(response.result.context_prompt_logprob_rows) == 1
+    assert response.result.context_prompt_logprob_rows[0] is first_prompt_rows
+    torch.testing.assert_close(response.result.generation_logits, first_logits.transpose(0, 1))
+    torch.testing.assert_close(response.result.context_logits, torch.ones(3, 4))
+    torch.testing.assert_close(
+        response.result.additional_context_outputs["hidden"], torch.ones(3, 2)
+    )
+    torch.testing.assert_close(
+        response.result.additional_generation_outputs["hidden"], torch.ones(1, 2)
+    )
+    assert response.result.per_pos_drafted[0] == 2
+    assert response.result.per_pos_accepted[0] == 1
+    assert response.result.spec_dec_totals == (1, 2)
+    assert response.result.ctx_usage == {"prompt_tokens": 3}
+
+
+def test_prepared_response_preserves_excluded_generation_logits() -> None:
+    from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
+
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=4,
+        sampling_config=trtllm.SamplingConfig(),
+        is_streaming=True,
+        return_generation_logits=True,
+        return_logits_device_memory=False,
+        exclude_last_generation_logits=True,
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_tokens([4])
+    chunk_a = torch.arange(4, dtype=torch.float32).reshape(1, 1, 4)
+    chunk_b = torch.full((1, 1, 4), 10.0)
+    chunk_c = torch.full((1, 1, 4), 20.0)
+    request.py_result.append_generation_logits(chunk_a)
+    request.py_result.append_generation_logits(chunk_b)
+    response = prepare_response(request)
+    assert response is not None
+
+    request.py_result.append_generation_logits(chunk_c)
+    request.py_result.set_exclude_last_generation_logits(False)
+    torch.testing.assert_close(request.py_result.generation_logits, chunk_c.transpose(0, 1))
+    torch.testing.assert_close(response.result.generation_logits, chunk_a.transpose(0, 1))
+
+
+@pytest.mark.parametrize("output_kind", ["context", "generation"])
+@pytest.mark.parametrize("serializer", [pickle, cloudpickle])
+def test_response_bounds_additional_outputs(output_kind: str, serializer: ModuleType) -> None:
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=4,
+        sampling_config=trtllm.SamplingConfig(),
+        is_streaming=True,
+        additional_outputs=["hidden", "single", "empty"],
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_tokens([4])
+    if output_kind == "context":
+        append = request.py_result.append_additional_context_outputs
+    else:
+        append = request.py_result.append_additional_generation_outputs
+    first = torch.ones(1, 2)
+    append("hidden", first)
+    append("hidden", first * 2)
+    append("single", first)
+    response = request.create_response()
+    assert response is not None
+    snapshot = response.result._py_result
+    assert not hasattr(snapshot, "diff")
+    assert request.py_result.diff is not None
+    if output_kind == "context":
+        assert snapshot._additional_context_outputs is request.py_result._additional_context_outputs
+    else:
+        assert (
+            snapshot._additional_generation_outputs
+            is request.py_result._additional_generation_outputs
+        )
+
+    # Each name has its own boundary, including outputs first populated later.
+    append("hidden", first * 3)
+    append("single", first * 4)
+    append("empty", first * 5)
+    if output_kind == "context":
+        live_outputs = request.py_result._additional_context_outputs
+    else:
+        live_outputs = request.py_result._additional_generation_outputs
+    live_outputs.setdefault("routed_experts", [])
+    append("routed_experts", first * 6)
+    restored = serializer.loads(serializer.dumps(response))
+    assert restored.result._py_result._additional_context_output_lengths is None
+    assert restored.result._py_result._additional_generation_output_lengths is None
+    assert snapshot._additional_context_output_lengths is not None
+    assert snapshot._additional_generation_output_lengths is not None
+    diff = request.py_result.get_diff()
+    chunks = (
+        diff.additional_context_outputs_list
+        if output_kind == "context"
+        else diff.additional_generation_outputs_list
+    )
+    assert len(chunks) == 7
+    for result in (response.result, restored.result):
+        if output_kind == "context":
+            outputs = result.additional_context_outputs
+        else:
+            outputs = result.additional_generation_outputs
+        assert set(outputs) == {"hidden", "single"}
+        torch.testing.assert_close(outputs["hidden"], torch.cat([first, first * 2]))
+        torch.testing.assert_close(outputs["single"], first)
+    if output_kind == "context":
+        stored = restored.result._py_result._additional_context_outputs
+    else:
+        stored = restored.result._py_result._additional_generation_outputs
+    assert {name: len(chunks) for name, chunks in stored.items()} == {
+        "hidden": 2,
+        "single": 1,
+        "empty": 0,
+    }
+    assert not hasattr(restored.result._py_result, "diff")
+
+
+def test_suppressed_response_preserves_pending_logprobs() -> None:
+    from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
+
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=4,
+        sampling_config=trtllm.SamplingConfig(),
+        is_streaming=True,
+        return_log_probs=True,
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_tokens([4])
+    first = [{4: Logprob(-0.5)}]
+    request.py_result.append_log_probs([first])
+    assert prepare_response(request) is not None
+    pending = [{5: Logprob(-0.25)}]
+    request.py_result.append_log_probs([pending])
+    assert prepare_response(request) is None
+    assert request.py_result.log_probs == [pending]
+    request.add_new_tokens([5])
+    response = prepare_response(request)
+    assert response.result.log_probs == [pending]
+    assert response.result.cum_log_probs == [-0.75]
+
+
+@pytest.mark.parametrize("broadcast_kind", ["single_round", "tensor_parallel", "pipeline_parallel"])
+def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: str) -> None:
+    # Other ranks get the identity; first-stage TP ranks receive each chunk's
+    # rows from TP rank 0 when it runs.
+    from contextlib import nullcontext
+
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, prompt_embeds = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = ExecutorRequest.adapt(trtllm.Request(input_token_ids=[1, 2, 3], max_tokens=4))
+    request.inputs.prompt_embeds = prompt_embeds
+    rows = prompt_embeds.embeds.clone()
+    generation_only = ExecutorRequest.adapt(trtllm.Request(input_token_ids=[1, 2], max_tokens=4))
+    generation_only.inputs.prompt_embeds = prompt_embeds.identity_only()
+    # A cancellation carries no request.
+    items = [
+        RequestQueueItem(1, request),
+        RequestQueueItem(2, generation_only),
+        RequestQueueItem(3, is_canceled_request=True),
+    ]
+    transport = MagicMock(world_size=2, rank=0, has_pp=broadcast_kind == "pipeline_parallel")
+    transport.supports_single_round_broadcast = broadcast_kind == "single_round"
+    transport.is_first_pp_rank, transport.is_last_pp_rank = True, False
+    transport.pp_size = 2
+    transport.tp_cp_broadcast.side_effect = lambda value, root: value
+    broadcaster = RequestBroadcaster(transport, SimpleNamespace(pause=nullcontext))
+    with patch.dict("os.environ", {"TRTLLM_PP_REQ_SEND_ASYNC": "0"}):
+        assert broadcaster.broadcast(items, known_nonempty=True) is items
+        if broadcast_kind == "single_round":
+            assert broadcaster.broadcast(items) is items
+    sent_calls = {
+        "single_round": transport.broadcast_or_none,
+        "tensor_parallel": transport.broadcast,
+        "pipeline_parallel": transport.tp_cp_broadcast,
+    }[broadcast_kind].call_args_list
+    if broadcast_kind == "pipeline_parallel":
+        assert transport.send_object.call_args_list
+        sent_calls += transport.send_object.call_args_list
+    assert sent_calls
+    for call in sent_calls:
+        sent, sent_generation_only, cancel = pickle.loads(pickle.dumps(call.args[0]))
+        peer = sent.request.inputs.prompt_embeds
+        assert peer.embeds is None and peer.prefillable
+        assert peer.digest == prompt_embeds.digest
+        assert not sent_generation_only.request.inputs.prompt_embeds.prefillable
+        assert cancel.request is None and cancel.is_canceled_request
+    assert request.inputs.prompt_embeds is prompt_embeds
+    assert torch.equal(prompt_embeds.embeds, rows)
+
+
+class TestDisaggGenSkipPromptTokens:
+    """Check the prompt IDs and lengths that Helix generation workers receive."""
+
+    @staticmethod
+    def _make_gen_item(
+        req_id: int, prompt_len: int, *, with_context: bool = True
+    ) -> RequestQueueItem:
+        output = trtllm.OutputConfig()
+        output.exclude_input_from_output = True
+        request = trtllm.Request(
+            input_token_ids=list(range(10, 10 + prompt_len)),
+            max_tokens=16,
+            output_config=output,
+            type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+            context_phase_params=trtllm.ContextPhaseParams(
+                first_gen_tokens=[42],
+                req_id=req_id,
+                opaque_state=None,
+                draft_tokens=None,
+                ctx_dp_rank=None,
+                disagg_info_endpoint=None,
+            )
+            if with_context
+            else None,
+        )
+        return RequestQueueItem(req_id, request)
+
+    @staticmethod
+    def _broadcaster(dist: _SingleRoundDist, reader: str = "") -> RequestBroadcaster:
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+        from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+        from tensorrt_llm.llmapi.llm_args import SADecodingConfig
+
+        executor = object.__new__(PyExecutor)
+        executor.global_rank = dist.rank
+        executor.dist = dist
+        dist.mapping = (
+            Mapping()
+            if reader == "non_helix"
+            else Mapping(world_size=4, cp_size=4, cp_config={"cp_type": CpType.HELIX})
+        )
+        executor.hang_detector = MagicMock()
+        executor._gen_admission = SimpleNamespace(needs_clock=False)
+        executor._waiting_queue_needs_clock = False
+        executor.llm_args = SimpleNamespace(
+            speculative_config=SADecodingConfig.model_construct() if reader == "sa" else None,
+            cache_transceiver_config=None,
+            kv_cache_config=SimpleNamespace(
+                enable_block_reuse=False, event_buffer_max_size=0, use_kv_cache_manager_v2=True
+            ),
+            kv_connector_config=None,
+            enable_return_routed_experts=reader == "routed_experts",
+            watermark_config=object() if reader == "watermark" else None,
+        )
+        executor.kv_cache_transceiver = None if reader == "no_transceiver" else object()
+        executor.track_unique_tokens = reader == "unique_tokens"
+        executor.enable_kv_cache_events = reader == "events"
+        executor.kv_connector_manager = object() if reader == "connector" else None
+        executor.kv_cache_manager = SimpleNamespace(
+            enable_block_reuse=reader == "reuse",
+            kv_connector_manager=object() if reader == "cache_connector" else None,
+        )
+        executor.draft_kv_cache_manager = SimpleNamespace(
+            enable_block_reuse=reader == "draft_reuse"
+        )
+        executor.adp_router = SimpleNamespace(reads_prompt_tokens=reader == "router")
+        target = SimpleNamespace(
+            runtime_hooks=RuntimeHooks(supports_disagg_gen_skip_prompt_tokens=reader != "target"),
+            model=SimpleNamespace(disagg_remote_tail_replay=reader == "remote_tail"),
+            prepare_disagg_generation_request=lambda request: None,
+        )
+        executor.model_engine = SimpleNamespace(model=target)
+        draft = SimpleNamespace(
+            runtime_hooks=RuntimeHooks(supports_disagg_gen_skip_prompt_tokens=reader != "draft"),
+            prepare_disagg_generation_request=lambda request: None,
+        )
+        executor.draft_model_engine = SimpleNamespace(model=draft)
+        executor.drafter = SimpleNamespace(
+            runtime_hooks=RuntimeHooks(supports_disagg_gen_skip_prompt_tokens=reader != "drafter"),
+            draft_model_engine=executor.draft_model_engine,
+        )
+        return executor._create_request_broadcaster()
+
+    @pytest.mark.parametrize("single_round", [True, False])
+    def test_skipped_prompt_preserves_queued_load_and_helix_positions(
+        self, monkeypatch: pytest.MonkeyPatch, single_round: bool
+    ) -> None:
+        # One page per CP rank and a partial last page on rank 0.
+        prompt_len = 4 * 64 + 1
+        item = self._make_gen_item(101, prompt_len)
+        threshold = prompt_len * 4
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", str(threshold))
+        dist = _SingleRoundDist(rank=0, supports=single_round)
+        broadcaster = self._broadcaster(dist)
+        short = self._make_gen_item(102, prompt_len - 1)
+        assert broadcaster.broadcast([short])[0].request.num_input_tokens == prompt_len - 1
+        root = broadcaster.broadcast([item])
+        assert root[0].gen_skip_prompt and root[0].num_input_tokens == prompt_len
+        assert item.request.num_input_tokens == prompt_len
+        wire = pickle.dumps(dist.calls[-1][1], protocol=pickle.HIGHEST_PROTOCOL)
+        assert len(wire) < len(pickle.dumps([item], protocol=pickle.HIGHEST_PROTOCOL))
+        received = pickle.loads(wire)
+        assert received[0].gen_skip_prompt
+        assert received[0].num_input_tokens == prompt_len
+        assert received[0].request.num_input_tokens == 1
+        queued = QueuedLoadTracker()
+        queued.add(received[0])
+        assert queued.totals() == (0, 0, 1, prompt_len)
+
+        for cp_rank in range(4):
+            ref_req = merge_helix_requests([item], cp_rank, 4, 64, True)[0]
+            skip_req = merge_helix_requests(received, cp_rank, 4, 64, True)[0]
+            assert skip_req.total_input_len_cp == ref_req.total_input_len_cp == prompt_len
+            assert skip_req.seqlen_this_rank_cp == ref_req.seqlen_this_rank_cp
+            assert skip_req.prompt_len == ref_req.prompt_len
+            assert skip_req.orig_prompt_len == ref_req.orig_prompt_len
+            assert skip_req.py_helix_prompt_tail == []
+            np.testing.assert_array_equal(skip_req.py_position_ids, ref_req.py_position_ids)
+            for req in (ref_req, skip_req):
+                req.add_new_token(42, 0)
+                req.add_new_token(99, 0)
+                assert req.get_tokens(0)[req.prompt_len :] == [42, 99]
+
+    @pytest.mark.parametrize("threshold", [0, 4])
+    def test_rebroadcast_preserves_original_length(
+        self, monkeypatch: pytest.MonkeyPatch, threshold: int
+    ) -> None:
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", str(threshold))
+        dist = _SingleRoundDist(rank=0)
+        broadcaster = self._broadcaster(dist)
+        deferred = broadcaster.broadcast([self._make_gen_item(1, 257)])
+        assert deferred[0].request.num_input_tokens == 1
+        broadcaster.broadcast(deferred)
+        received = pickle.loads(pickle.dumps(dist.calls[-1][1]))
+        assert received[0].num_input_tokens == 257
+        request = merge_helix_requests(received, 0, 4, 64, True)[0]
+        assert request.total_input_len_cp == 257
+        assert request.py_position_ids[-1] == 256
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            "default",
+            "target",
+            "draft",
+            "drafter",
+            "sa",
+            "no_transceiver",
+            "non_helix",
+            "reuse",
+            "draft_reuse",
+            "connector",
+            "cache_connector",
+            "router",
+            "remote_tail",
+            "watermark",
+            "unique_tokens",
+            "events",
+            "routed_experts",
+        ],
+    )
+    def test_worker_keeps_full_prompt(self, monkeypatch: pytest.MonkeyPatch, reader: str) -> None:
+        if reader == "default":
+            monkeypatch.delenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", raising=False)
+        else:
+            monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "16")
+        dist = _SingleRoundDist(rank=0)
+        broadcaster = self._broadcaster(dist, reader)
+        broadcaster.broadcast([self._make_gen_item(1, 4)])
+        received = pickle.loads(pickle.dumps(dist.calls[-1][1]))[0]
+        np.testing.assert_array_equal(
+            received.request.get_input_token_ids_array(), [10, 11, 12, 13]
+        )
+
+    @pytest.mark.parametrize(
+        "name,value",
+        [
+            ("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "2"),
+            ("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "64k"),
+            ("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "-1"),
+        ],
+    )
+    def test_invalid_configuration(
+        self, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+    ) -> None:
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match=name):
+            self._broadcaster(_SingleRoundDist(rank=0))
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            "context_only",
+            "missing_context",
+            "children",
+            "include_prompt",
+            "context_logits",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "beam_width",
+            "num_return_sequences",
+            "no_repeat_ngram_size",
+            "prompt_ignore_length",
+            "stop_words",
+            "bad_words",
+            "prompt_logprobs",
+            "prompt_embeds",
+            "trimmed_prefix",
+            "logits_processor",
+            "guided_decoding",
+            "multimodal",
+            "multimodal_data",
+            "mrope",
+            "encoder_ids",
+            "encoder_features",
+            "generation_first",
+            "remote_tail",
+        ],
+    )
+    def test_requests_that_read_the_prompt_keep_all_tokens(
+        self, monkeypatch: pytest.MonkeyPatch, reader: str
+    ) -> None:
+        from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+        from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "16")
+        item = self._make_gen_item(1, 4, with_context=reader != "missing_context")
+        raw, inputs = item.request.request, item.request.inputs
+        if reader == "context_only":
+            raw.request_type = trtllm.RequestType.REQUEST_TYPE_CONTEXT_ONLY
+        elif reader == "children":
+            item.child_req_ids = [2]
+        elif reader in ("include_prompt", "context_logits"):
+            output = raw.output_config
+            output.exclude_input_from_output = reader != "include_prompt"
+            output.return_context_logits = reader == "context_logits"
+            raw.output_config = output
+        elif reader in ("stop_words", "bad_words"):
+            setattr(raw, reader, [[11, 12, 99]])
+        elif reader == "prompt_logprobs":
+            inputs.prompt_logprobs = 1
+        elif reader == "prompt_embeds":
+            _, embeds = build_prompt_embeds([10, 11, 12, 13], torch.ones(4, 2))
+            inputs.prompt_embeds = embeds.identity_only()
+        elif reader == "trimmed_prefix":
+            inputs.prompt_trimmed_prefix = 3
+        elif reader == "logits_processor":
+            inputs.logits_post_processors = []
+        elif reader == "guided_decoding":
+            raw.guided_decoding_params = trtllm.GuidedDecodingParams(
+                trtllm.GuidedDecodingParams.GuideType.REGEX, guide="[0-9]+"
+            )
+        elif reader == "multimodal":
+            raw.multimodal_input = trtllm.MultimodalInput([[1, 2]], [1], [2])
+        elif reader == "multimodal_data":
+            inputs.multimodal_data = {}
+        elif reader == "mrope":
+            raw.mrope_config = trtllm.MropeConfig(
+                torch.ones(2, 4), torch.zeros(1, dtype=torch.int32)
+            )
+        elif reader == "encoder_ids":
+            raw.encoder_input_token_ids = [1, 2]
+        elif reader == "encoder_features":
+            raw.encoder_input_features = torch.ones(2, 2)
+        elif reader == "generation_first":
+            inputs.disaggregated_params = DisaggregatedParams(
+                schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+            )
+        elif reader == "remote_tail":
+            inputs.disaggregated_params = DisaggregatedParams(remote_tail_start=2)
+        elif reader != "missing_context":
+            raw.sampling_config = trtllm.SamplingConfig(**{reader: 2})
+
+        dist = _SingleRoundDist(rank=0)
+        self._broadcaster(dist).broadcast([item])
+        received = dist.calls[-1][1][0]
+        np.testing.assert_array_equal(
+            received.request.get_input_token_ids_array(), [10, 11, 12, 13]
+        )

@@ -4,7 +4,7 @@
 
 This article provides a general overview of the components used for device-to-device transmission of KV cache, which is relied upon by disaggregated serving. It is intended as a reference for users who wish to understand the internal implementation or develop extended functionalities. For configuring a deployment, see [Disaggregated Serving](../features/disagg-serving.md) instead.
 
-The implementation described here is the Python transceiver, which lives under [`tensorrt_llm/_torch/disaggregation/`](source:tensorrt_llm/_torch/disaggregation). `cache_transceiver_config.transceiver_runtime` defaults to `auto`, which selects it on the supported NIXL path and otherwise falls back to the older C++ transceiver (`cpp/tensorrt_llm/batch_manager/cacheTransceiver.cpp` and friends). That C++ implementation is deprecated and will be removed in a future release; new work should target the Python path.
+The implementation described here is the Python transceiver, which lives under [`tensorrt_llm/_torch/disaggregation/`](source:tensorrt_llm/_torch/disaggregation). `cache_transceiver_config.transceiver_runtime` defaults to `PYTHON`, which selects it. `CPP` or `None`, or `auto` when it falls back, selects the older C++ transceiver (`cpp/tensorrt_llm/batch_manager/cacheTransceiver.cpp` and friends). That C++ implementation is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period; new work should target the Python path.
 
 ## Table of Contents
 
@@ -52,6 +52,8 @@ The control plane â€” discovery, per-request metadata, and completion notices â€
 ### Transfer Agent
 
 Unidirectional read/write protocol facility, defined by the `BaseTransferAgent` ABC in `base/agent.py`. It provides memory registration, remote agent loading, and transfer request submission. NIXL accesses the system through this facility, either through the `tensorrt_llm_transfer_agent_binding` nanobind module (preferred, releases the GIL while waiting) or through the Python `nixl` package when `TRTLLM_USE_PY_NIXL_KVCACHE=1`.
+
+On the C++ NIXL bindings path (`BindingsNixlTransferAgent` / `NixlTransferAgent`), per-agent tuning fields from `CacheTransceiverConfig` (`nixl_progress_thread_delay_us`, `nixl_num_workers`, and `enable_nixl_numa_affinity`) flow through `TransferWorkerConfig` into `BaseAgentConfig` without affecting unrelated NIXL agents in the same process (such as KVCM2 remote-KV or OpenEngine encoder agents, which keep `progressThreadDelayUs=0` and `enableNumaAffinity=false`). `nixl_progress_thread_delay_us=None` resolves to `2000` us on UCX and `0` us on LIBFABRIC; an explicit `nixl_num_workers` specifies shared UCX workers (added on top of `TRTLLM_NIXL_NUM_THREADS`) and overrides `TRTLLM_NIXL_NUM_WORKERS`; `enable_nixl_numa_affinity` defaults to `false` and only applies when `TLLM_NUMA_AWARE_WORKER_AFFINITY` is opted out (e.g. `=0`). In addition, `NixlTransferAgent` advertises registered `kDRAM` regions in an optional tagged `AgentDesc` tail (parsed leniently so unknown or malformed tails degrade gracefully to uncoalesced DRAM transfers) so `VmmDescSplitter::splitAndCoalesceTransferDescs` can safely coalesce contiguous host-DRAM descriptor pairs strictly within single local and remote registrations (disabled when `TRTLLM_NIXL_DISABLE_COALESCE=1`).
 
 ## Customization
 

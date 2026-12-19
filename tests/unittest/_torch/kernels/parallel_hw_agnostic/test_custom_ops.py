@@ -16,15 +16,14 @@
 import pytest
 import torch
 import torch._library.utils as library_utils
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import tensorrt_llm  # noqa: F401
 
-# The MiniMax-M3 ops' fake impls are registered by their modeling_v2 package.
-import tensorrt_llm._torch._experimental.modeling_v2.models.minimax_m3.fake_ops  # noqa: F401
+# The MiniMax-M3 trtllm:: ops' fake impls are registered by the family's kernels package. The family's own native
+# ops (namespace mv2_minimax_m3) register their fakes when its library loads, so they are not imported here.
+import tensorrt_llm._torch.modeling_v2.models.minimax_m3.kernels.fake_ops  # noqa: F401
 import tensorrt_llm._torch.pyexecutor.step_inputs  # noqa: F401
-from tensorrt_llm._torch._experimental.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__tp16.ops import (
-    _cpp_fakes,  # noqa: F401
-)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -136,3 +135,15 @@ def test_register_fake(custom_ops):
 
     names = ", ".join(op._name for op in ops_missing_fake_impl)
     assert len(ops_missing_fake_impl) == 0, f"Custom ops missing fake impl: {names}"
+
+
+def test_sm103_fast_shared_fc2_ab_fake():
+    with FakeTensorMode():
+        hidden = torch.empty((9, 576), dtype=torch.bfloat16, device="cuda:0")
+        w2 = torch.empty((5120, 576), dtype=torch.float8_e4m3fn, device=hidden.device)
+        s2 = torch.empty((5120, 18), dtype=torch.uint8, device=hidden.device)
+        out = torch.ops.trtllm.sm103_fast_shared_fc2_ab(hidden, w2, s2, 80)
+        assert out.shape == (9, 5120)
+        assert out.dtype == hidden.dtype
+        assert out.device == hidden.device
+        assert out.is_contiguous()

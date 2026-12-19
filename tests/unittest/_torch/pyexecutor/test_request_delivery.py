@@ -1,0 +1,253 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from tensorrt_llm._torch.pyexecutor import request_delivery
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    ExecutorRequestQueue,
+    RequestQueueItem,
+)
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
+from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import ScheduledEncoderExecutor
+from tensorrt_llm.bindings.executor import Request
+
+pytestmark = pytest.mark.cpu_only
+
+
+def _response(request_id: int, client_id: int | None = None) -> LlmResponse:
+    return LlmResponse(request_id=request_id, error_msg="done", client_id=client_id)
+
+
+class _WaitQueue:
+    def __init__(self):
+        self.received = []
+        self.put_response = SimpleNamespace(
+            remote=lambda client_id, response: self.received.append((client_id, response))
+        )
+
+
+def _await_single(channel, request_id, timeout, *, shutdown=False, error=None, delivered=None):
+    return channel.await_single(
+        request_id,
+        timeout,
+        is_shutdown=lambda: shutdown,
+        read_error=lambda: error,
+        mark_error_delivered=lambda raised: (delivered or threading.Event()).set(),
+    )
+
+
+def test_await_any_takes_every_response_once():
+    channel = ResponseChannel()
+    first, second, third = _response(1), _response(1), _response(2)
+    channel.publish([(1, first), (2, third)])
+    channel.publish([(1, second)])
+
+    assert channel.await_any(0.01, is_shutdown=lambda: False) == [first, second, third]
+    assert channel.await_any(0.01, is_shutdown=lambda: False) == []
+
+
+def test_await_any_returns_empty_on_shutdown_without_waiting_for_timeout():
+    channel = ResponseChannel()
+    assert channel.await_any(None, is_shutdown=lambda: True) == []
+
+
+def test_await_single_takes_only_its_own_responses():
+    channel = ResponseChannel()
+    mine, other = _response(1), _response(2)
+    channel.publish([(1, mine), (2, other)])
+
+    assert _await_single(channel, 1, 0.01) == [mine]
+    assert _await_single(channel, 1, 0.01) == []
+    assert channel.await_any(0.01, is_shutdown=lambda: False) == [other]
+
+
+def test_await_single_wakes_when_a_response_is_published():
+    channel = ResponseChannel()
+    response = _response(5)
+    publisher = threading.Timer(0.05, channel.publish, args=([(5, response)],))
+    publisher.start()
+    try:
+        assert _await_single(channel, 5, 5.0) == [response]
+    finally:
+        publisher.join()
+
+
+def test_await_single_returns_pending_response_after_shutdown():
+    channel = ResponseChannel()
+    response = _response(3)
+    channel.publish([(3, response)])
+    delivered = threading.Event()
+
+    assert _await_single(
+        channel, 3, 0.01, shutdown=True, error=ValueError("x"), delivered=delivered
+    ) == [response]
+    assert not delivered.is_set()
+
+
+def test_await_single_raises_original_error_on_shutdown_and_marks_it_delivered():
+    channel = ResponseChannel()
+    error = ValueError("loop crashed")
+    delivered = threading.Event()
+
+    with pytest.raises(RuntimeError, match="Event loop terminated") as raised:
+        _await_single(channel, 3, None, shutdown=True, error=error, delivered=delivered)
+
+    assert raised.value.__cause__ is error
+    assert delivered.is_set()
+
+
+def test_await_single_raises_on_clean_shutdown_without_marking_delivery():
+    channel = ResponseChannel()
+    delivered = threading.Event()
+
+    with pytest.raises(RuntimeError, match="shut down before a response"):
+        _await_single(channel, 3, None, shutdown=True, delivered=delivered)
+
+    assert not delivered.is_set()
+
+
+def _request(client_id: int) -> ExecutorRequest:
+    return ExecutorRequest.adapt(Request(input_token_ids=[1], max_tokens=1, client_id=client_id))
+
+
+@pytest.mark.parametrize("executor_type", [ScheduledEncoderExecutor, PyExecutor])
+def test_forwards_rejection_before_enqueue_returns(
+    monkeypatch: pytest.MonkeyPatch,
+    executor_type: type[ScheduledEncoderExecutor] | type[PyExecutor],
+) -> None:
+    executor = object.__new__(executor_type)
+    channel = executor._response_channel = ResponseChannel()
+    requests = ExecutorRequestQueue(Mock(), 1, False, 0)
+    if isinstance(executor, ScheduledEncoderExecutor):
+        executor._request_queue = requests
+    else:
+        executor.executor_request_queue = requests
+    wait_queue = _WaitQueue()
+    put = requests.request_queue.put
+
+    def reject_immediately(item: RequestQueueItem) -> None:
+        put(item)
+        queued = requests.request_queue.get_nowait()
+        if isinstance(executor, ScheduledEncoderExecutor):
+            executor._respond_with_errors([(queued, "rejected")])
+        else:
+            assert queued.request is not None
+            response = LlmResponse(
+                request_id=queued.id, error_msg="rejected", client_id=queued.request.client_id
+            )
+            channel.publish([(queued.id, response)])
+            channel.release(queued.id)
+
+    monkeypatch.setattr(requests.request_queue, "put", reject_immediately)
+    request_id = executor.enqueue_request(_request(70), result_wait_queue=wait_queue)
+
+    (response,) = _await_single(channel, request_id, timeout=0)
+    assert response.error_msg == "rejected"
+    assert wait_queue.received == [(70, response)]
+    assert not channel.result_wait_queues
+
+
+def test_enqueue_does_not_wait_for_response_delivery() -> None:
+    executor = object.__new__(PyExecutor)
+    channel = executor._response_channel = ResponseChannel()
+    requests = executor.executor_request_queue = ExecutorRequestQueue(Mock(), 1, False, 0)
+    wait_queue = _WaitQueue()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with channel.response_cv:
+            future = pool.submit(
+                executor.enqueue_request, _request(70), result_wait_queue=wait_queue
+            )
+            request_id = future.result(timeout=5)
+
+    assert requests.request_queue.get_nowait().id == request_id
+    assert channel.result_wait_queues == {request_id: wait_queue}
+
+
+def test_partial_batch_keeps_only_the_queued_waiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    executor = object.__new__(PyExecutor)
+    channel = executor._response_channel = ResponseChannel()
+    requests = executor.executor_request_queue = ExecutorRequestQueue(Mock(), 2, False, 0)
+    wait_queue = _WaitQueue()
+    pending = requests.request_queue = queue.Queue(maxsize=1)
+    monkeypatch.setattr(pending, "put", partial(pending.put, block=False))
+    with pytest.raises(queue.Full):
+        executor.enqueue_requests([_request(70), _request(80)], result_wait_queue=wait_queue)
+
+    first = pending.get_nowait()
+    assert channel.result_wait_queues == {first.id: wait_queue}
+    response = _response(first.id, client_id=70)
+    channel.publish([(first.id, response)])
+    assert wait_queue.received == [(70, response)]
+
+
+def test_registered_wait_queue_receives_responses_until_released():
+    channel = ResponseChannel()
+    wait_queue = _WaitQueue()
+    channel.register([7, 8], wait_queue)
+
+    first = _response(7, client_id=70)
+    channel.publish([(7, first)])
+    channel.release(7)
+    channel.publish([(7, _response(7, client_id=70)), (9, _response(9, client_id=90))])
+
+    assert wait_queue.received == [(70, first)]
+
+
+def test_a_routed_response_reaches_its_queue_after_the_request_is_released():
+    channel = ResponseChannel()
+    wait_queue = _WaitQueue()
+    channel.register([7], wait_queue)
+    staged = _response(7, client_id=70)
+
+    routed = channel.route([(7, staged)])
+    channel.release(7)
+    channel.deliver(routed)
+
+    assert wait_queue.received == [(70, staged)]
+    assert _await_single(channel, 7, timeout=0) == [staged]
+
+
+def test_a_registered_queue_gets_no_token_after_its_groups_error():
+    channel = ResponseChannel()
+    wait_queue = _WaitQueue()
+    channel.register([1], wait_queue)
+    error = LlmResponse(request_id=1, error_msg="x", client_id=10, ends_sequence_group=True)
+    channel.publish([(1, error)])
+    channel.await_any(0, is_shutdown=lambda: False)
+
+    channel.publish([(1, LlmResponse(request_id=1, client_id=10))])
+
+    assert wait_queue.received == [(10, error)]
+
+
+def test_a_repeated_error_keeps_its_ended_key_past_eviction(monkeypatch):
+    monkeypatch.setattr(request_delivery, "_MAX_ENDED_KEYS", 2)
+    channel = ResponseChannel()
+    ends = [
+        LlmResponse(request_id=k, error_msg="x", ends_sequence_group=True) for k in (1, 2, 1, 3)
+    ]
+    channel.publish([(r.request_id, r) for r in ends])
+    channel.await_any(0, is_shutdown=lambda: False)
+
+    channel.publish([(key, LlmResponse(request_id=key)) for key in (1, 2)])
+
+    assert [r.request_id for r in channel.await_any(0, is_shutdown=lambda: False)] == [2]
+
+
+def test_a_single_sequence_error_does_not_end_its_key():
+    """A retry reusing the request id, with the default client id, still delivers."""
+    channel = ResponseChannel()
+    channel.publish([(1, _response(1, client_id=1)), (1, LlmResponse(request_id=1, client_id=1))])
+    assert len(channel.await_any(0, is_shutdown=lambda: False)) == 2

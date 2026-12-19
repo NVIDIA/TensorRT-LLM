@@ -5,13 +5,35 @@ from typing import Generic, Optional, Type
 
 from tensorrt_llm.logger import logger
 
-from .._experimental.modeling_v2._router_index import (ModelingV2Mode, NoTarget,
-                                                       resolved_mode)
-from ..model_config import ModelConfig
+from ..._errors import UnsupportedError
+from ...mapping import Mapping
+from ..model_config import (ModelConfig,
+                            _validate_encoder_attention_backend_enabled,
+                            _validate_encoder_attention_backend_support)
+from ..modeling_v2._router_index import ModelingV2Mode, NoTarget, resolved_mode
 from ..utils import model_extra_attrs
 from .modeling_utils import (DecoderModelForCausalLM, TConfig, TModel,
                              get_registered_model_class,
                              get_registered_vision_encoder)
+
+
+def check_cp_ulysses_support(model_cls: type, mapping: Mapping | None) -> None:
+    """Refuse a Ulysses CP mapping for a model class that does not implement it.
+
+    Args:
+        model_cls: Model class. Only classes that split the sequence across
+            CP ranks can set ``supports_cp_ulysses = True``.
+        mapping: Parallel layout of this model or encoder.
+    """
+    if mapping is None or not mapping.has_cp_ulysses():
+        return
+    name = getattr(model_cls, "__name__", str(model_cls))
+    if not getattr(model_cls, "supports_cp_ulysses", False):
+        raise ValueError(
+            f"{name} does not support Ulysses context parallelism "
+            f"(context_parallel_size={mapping.cp_size}, cp_config cp_type ULYSSES): "
+            "use context_parallel_size=1, or cp_type HELIX where the model supports it."
+        )
 
 
 class AutoModelForCausalLM(Generic[TModel, TConfig]):
@@ -57,6 +79,36 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
         return get_registered_model_class(model_arch)
 
     @staticmethod
+    def _validate_encoder_attention_backend(config: ModelConfig) -> None:
+        """Validate the worker's effective encoder before allocating its weights."""
+        mm_config = config.multimodal_config
+        if mm_config is None or not mm_config.encoder_attention_backend:
+            return
+        # Encoder-only deployments and V2 construction fallbacks use the
+        # built-in architecture. Validate the class that will own the tower.
+        target = config.modeling_v2_target
+        specs = None if config.mm_encoder_only else getattr(
+            target, "mm_encoder_specs", None)
+        if target is not None and specs is not None:
+            for encoder in mm_config.encoder_attention_backend:
+                if encoder not in specs:
+                    raise ValueError(
+                        f"Unknown encoder {encoder!r} for {target.__name__}; "
+                        f"available encoders: {sorted(specs)}")
+        _validate_encoder_attention_backend_enabled(
+            mm_config,
+            config.pretrained_config,
+            disable_mm_encoder=config.disable_mm_encoder,
+            declared_encoders=specs or ())
+        if specs is None:
+            assert config.pretrained_config is not None
+            arch = config.pretrained_config.architectures[0]
+            _validate_encoder_attention_backend_support(
+                get_registered_model_class(arch), mm_config)
+        elif not config.disable_mm_encoder:
+            _validate_encoder_attention_backend_support(target, mm_config)
+
+    @staticmethod
     def from_config(
         config: ModelConfig[TConfig],
     ) -> DecoderModelForCausalLM[TModel, TConfig]:
@@ -64,16 +116,24 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
             model_arch = config.pretrained_config.architectures[0]
             vision_encoder_info = get_registered_vision_encoder(model_arch)
             if vision_encoder_info is None:
-                raise ValueError(
+                raise UnsupportedError(
                     f"Unknown architecture for AutoModelForMultimodalEncoder: {model_arch}"
                 )
             vision_encoder_cls, vlm_base_model = vision_encoder_info
+            mm_config = config.multimodal_config
+            if mm_config is not None and mm_config.encoder_data_parallel_size is not None:
+                from .modeling_multimodal_mixin import \
+                    make_multimodal_encoder_model_config
+
+                config = make_multimodal_encoder_model_config(config)
+            check_cp_ulysses_support(vision_encoder_cls, config.mapping)
             return vision_encoder_cls(config, vlm_base_model)
         cls = AutoModelForCausalLM._resolve_class(config)
         if cls is None:
-            raise ValueError(
+            raise UnsupportedError(
                 f"Unknown architecture for AutoModelForCausalLM: {config.pretrained_config.architectures[0]}"
             )
+        check_cp_ulysses_support(cls, config.mapping)
         if issubclass(cls, DecoderModelForCausalLM):
             config._frozen = False
             config.skip_create_weights_in_init = True
@@ -102,6 +162,8 @@ class AutoModelForCausalLM(Generic[TModel, TConfig]):
                 # reads the loader's settings (GEMM backends, allreduce sizes)
                 # from extra_attrs.
                 fallback.extra_attrs.update(loader_attrs)
+                AutoModelForCausalLM._validate_encoder_attention_backend(
+                    fallback)
                 return AutoModelForCausalLM.from_config(fallback)
         model.extra_attrs = extra_attrs
         return model

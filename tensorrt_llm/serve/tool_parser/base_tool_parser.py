@@ -6,7 +6,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
-from partial_json_parser.core.exceptions import MalformedJSON
+from partial_json_parser.core.exceptions import MalformedJSON, PartialJSON
 from partial_json_parser.core.options import Allow
 from xgrammar.structural_tag import StructuralTag
 
@@ -14,7 +14,8 @@ from tensorrt_llm.logger import logger
 
 from ..openai_protocol import ChatCompletionToolsParam as Tool
 from .core_types import StreamingParseResult, ToolCallItem, _GetInfoFunc
-from .utils import find_common_prefix, is_complete_json, partial_json_loads
+from .utils import (_NON_STRICT_JSON_DECODER, find_common_prefix,
+                    is_complete_json, partial_json_loads)
 
 # A tool name, optionally qualified by the groups it was declared under:
 # `apply_patch`, `functions.apply_patch`, `functions.collaboration.send_message`.
@@ -24,6 +25,10 @@ _QUALIFIED_NAME = re.compile(
 # An opening or closing tag of the XML-ish tool-call markup, e.g. `<tool_call>`
 # or `</arg_value>`, which models sometimes emit unbalanced into a tool name.
 _MARKUP_TAG = re.compile(r"</?[A-Za-z_][A-Za-z0-9_-]*>")
+# A bound on the empty increments ``finish`` feeds. Each pass that changes the
+# state reports or consumes part of the buffer, so a reply ends far below it;
+# a parser that reaches it never converges, and ``finish`` warns about it.
+_MAX_FINISH_PASSES = 1024
 
 
 def warn_if_tool_call_unparsed(parser_name: str, tool_parser: "BaseToolParser",
@@ -77,6 +82,7 @@ class BaseToolParser(ABC):
     # serving path may then take the streamed calls as final instead of
     # re-parsing the whole text at the end of the stream.
     streaming_matches_whole_parse: bool = False
+    _strict_json: bool = True
 
     def __init__(self):
         self.grammar_constrained: bool = False
@@ -93,6 +99,7 @@ class BaseToolParser(ABC):
         # Flag for whether current tool's name has been sent to client.
         # Tool names sent first with empty parameters, then arguments stream incrementally.
         self.current_tool_name_sent: bool = False
+        self._current_tool_name: Optional[str] = None
         # Tracks raw JSON string content streamed to client for each tool's arguments.
         # Critical for serving layer to calculate remaining content when streaming ends.
         # Each index corresponds to a tool_id. Example: ['{"location": "San Francisco"', '{"temp": 72']
@@ -171,7 +178,7 @@ class BaseToolParser(ABC):
             if not isinstance(act, dict):
                 continue
             name = act.get("name")
-            if name:
+            if isinstance(name, str) and name:
                 if name not in tool_indices:
                     logger.warning(
                         f"Model attempted to call undefined function: {name}")
@@ -217,15 +224,59 @@ class BaseToolParser(ABC):
         return self.detect_and_parse(text, tools)
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        """Finalize a stream that ended before the format's closing markers.
+        """Report what the stream left in the buffer when generation ends.
 
         Called once by the serving layer when generation finishes, after the
-        last ``parse_streaming_increment`` call, so parsers that buffer whole
-        sections can emit whatever the truncated stream still holds. The
-        default is a no-op to preserve the existing behavior of parsers that
-        manage ``self._buffer`` incrementally.
+        last ``parse_streaming_increment`` call. A streaming pass reports one
+        step of one call (its name, then its arguments) and keeps the rest of
+        the buffer for the next increment. When the last increment brings
+        whole calls, no increment follows to report them, so this feeds empty
+        increments until one changes nothing. Parsers that buffer whole
+        sections override it.
         """
-        return StreamingParseResult()
+        normal_text = ""
+        calls: List[ToolCallItem] = []
+        for _ in range(_MAX_FINISH_PASSES):
+            before = self._streaming_state()
+            result = self.parse_streaming_increment("", tools)
+            normal_text += result.normal_text
+            calls.extend(result.calls)
+            if self._streaming_state() == before:
+                break
+        else:
+            parser_name = type(self).__name__
+            logger.warning_once(
+                f"Tool parser {parser_name} still changed its streaming state "
+                f"after {_MAX_FINISH_PASSES} empty increments at the end of "
+                "the stream; the calls it reported may be incomplete. This is "
+                "a bug in the parser's parse_streaming_increment.",
+                key=f"{parser_name}.finish_did_not_converge")
+        return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def _streaming_state(self) -> tuple:
+        """What a streaming pass changes when it makes progress."""
+        return (self._buffer, self.current_tool_id, self.current_tool_name_sent,
+                tuple(self.streamed_args_for_tool))
+
+    def _consume_closed_frame(self, current_text: str, after_end: int) -> None:
+        if not self.eot_token:
+            return
+        eot_pos = current_text.find(self.eot_token, after_end)
+        if eot_pos == -1 or current_text[after_end:eot_pos].strip() != "":
+            return
+        if self.current_tool_id > 0:
+            self._buffer = current_text[eot_pos:]
+        else:
+            self._buffer = current_text[eot_pos + len(self.eot_token):]
+
+    def _finish_current_tool(self, remaining_buffer: str) -> None:
+        self._buffer = remaining_buffer
+        if self.current_tool_id < len(self.prev_tool_call_arr):
+            self.prev_tool_call_arr[self.current_tool_id].clear()
+        self.current_tool_name_sent = False
+        self._current_tool_name = None
+        self.streamed_args_for_tool[self.current_tool_id] = ""
+        self.current_tool_id += 1
 
     def parse_streaming_increment(self, new_text: str,
                                   tools: List[Tool]) -> StreamingParseResult:
@@ -264,11 +315,23 @@ class BaseToolParser(ABC):
                 # Might be partial bot_token, keep buffering
                 return StreamingParseResult()
 
+        # Text before the first tool call is content, as in detect_and_parse.
+        # A delta can carry it together with bot_token, so it is released here
+        # and the call is parsed from a buffer that starts at bot_token.
+        first_call_pos = current_text.find(self.bot_token)
+        if first_call_pos > 0 and self.current_tool_id == -1:
+            self._buffer = current_text[first_call_pos:]
+            result = BaseToolParser.parse_streaming_increment(self, "", tools)
+            result.normal_text = current_text[:first_call_pos] + result.normal_text
+            return result
+
         # Build tool indices if not already built
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
 
         flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
+        if not self._strict_json:
+            flags &= ~Allow.NUM
 
         try:
             try:
@@ -281,14 +344,56 @@ class BaseToolParser(ABC):
                 else:
                     start_idx = 0
 
+                while start_idx < len(
+                        current_text) and current_text[start_idx].isspace():
+                    start_idx += 1
+
                 if start_idx >= len(current_text):
                     return StreamingParseResult()
 
-                (obj, end_idx) = partial_json_loads(current_text[start_idx:],
-                                                    flags)
+                used_raw_decode = False
+                try:
+                    (obj,
+                     end_idx) = partial_json_loads(current_text[start_idx:],
+                                                   flags)
+                    is_current_complete = is_complete_json(
+                        current_text[start_idx:start_idx + end_idx])
+                except json.JSONDecodeError:
+                    if self._strict_json:
+                        raise
+                    if (self.eot_token and current_text.find(
+                            self.eot_token, start_idx) == -1):
+                        return StreamingParseResult()
+                    try:
+                        obj, abs_end = _NON_STRICT_JSON_DECODER.raw_decode(
+                            current_text, start_idx)
+                    except json.JSONDecodeError:
+                        return StreamingParseResult()
+                    end_idx = abs_end - start_idx
+                    if self.eot_token:
+                        eot_pos = current_text.find(self.eot_token, abs_end)
+                        if (eot_pos == -1
+                                or current_text[abs_end:eot_pos].strip() != ""):
+                            return StreamingParseResult()
+                    is_current_complete = True
+                    used_raw_decode = True
 
-                is_current_complete = is_complete_json(
-                    current_text[start_idx:start_idx + end_idx])
+                if not isinstance(obj, dict):
+                    if not self._strict_json and self.eot_token:
+                        if used_raw_decode or is_current_complete:
+                            self._consume_closed_frame(current_text,
+                                                       start_idx + end_idx)
+                        elif current_text.find(self.eot_token, start_idx) != -1:
+                            try:
+                                _, abs_end = (
+                                    _NON_STRICT_JSON_DECODER.raw_decode(
+                                        current_text, start_idx))
+                            except json.JSONDecodeError:
+                                pass
+                            else:
+                                self._consume_closed_frame(
+                                    current_text, abs_end)
+                    return StreamingParseResult()
 
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
@@ -299,10 +404,13 @@ class BaseToolParser(ABC):
 
                 current_tool_call = obj
 
-            except MalformedJSON:
+            except (MalformedJSON, PartialJSON):
                 return StreamingParseResult()
 
             if not current_tool_call:
+                if is_current_complete and not self._strict_json:
+                    self._consume_closed_frame(current_text,
+                                               start_idx + end_idx)
                 return StreamingParseResult()
 
             # Case 1: Handle tool name streaming
@@ -310,7 +418,7 @@ class BaseToolParser(ABC):
             if not self.current_tool_name_sent:
                 function_name = current_tool_call.get("name")
 
-                if function_name:
+                if isinstance(function_name, str) and function_name:
                     # If this is a new tool (current_tool_id was -1), initialize it
                     if self.current_tool_id == -1:
                         self.current_tool_id = 0
@@ -331,12 +439,26 @@ class BaseToolParser(ABC):
                         )
                     ], )
                     self.current_tool_name_sent = True
+                    self._current_tool_name = function_name
                 else:
+                    if is_current_complete and not self._strict_json:
+                        self._consume_closed_frame(current_text,
+                                                   start_idx + end_idx)
+                        return StreamingParseResult()
                     res = StreamingParseResult()
 
             # Case 2: Handle streaming arguments
             # This happens when we've already sent the tool name and now need to stream arguments incrementally
             else:
+                if (not self._strict_json
+                        and self._current_tool_name is not None
+                        and current_tool_call.get("name")
+                        != self._current_tool_name):
+                    if is_current_complete:
+                        self._finish_current_tool(current_text[start_idx +
+                                                               end_idx:])
+                    return StreamingParseResult()
+
                 cur_arguments = current_tool_call.get("arguments")
                 res = StreamingParseResult()
 
@@ -354,8 +476,9 @@ class BaseToolParser(ABC):
                 # text stays in the buffer forever.
                 if cur_arguments is not None:
                     # Calculate how much of the arguments we've already streamed
-                    sent = len(
-                        self.streamed_args_for_tool[self.current_tool_id])
+                    sent_args = self.streamed_args_for_tool[
+                        self.current_tool_id]
+                    sent = len(sent_args)
                     cur_args_json = json.dumps(cur_arguments)
                     prev_arguments = None
                     if self.current_tool_id < len(self.prev_tool_call_arr):
@@ -365,21 +488,14 @@ class BaseToolParser(ABC):
                     argument_diff = None
 
                     # If the current tool's JSON is complete, send all remaining arguments
+                    tool_index_to_use = self.current_tool_id
                     if is_current_complete:
-                        argument_diff = cur_args_json[sent:]
-                        completing_tool_id = (
-                            self.current_tool_id
-                        )  # Save the ID of the tool that's completing
-
+                        if self._strict_json or cur_args_json.startswith(
+                                sent_args):
+                            argument_diff = cur_args_json[sent:]
                         # Only remove the processed portion, keep unprocessed content
-                        self._buffer = current_text[start_idx + end_idx:]
-
-                        if self.current_tool_id < len(self.prev_tool_call_arr):
-                            self.prev_tool_call_arr[
-                                self.current_tool_id].clear()
-                        self.current_tool_name_sent = False
-                        self.streamed_args_for_tool[self.current_tool_id] = ""
-                        self.current_tool_id += 1
+                        self._finish_current_tool(current_text[start_idx +
+                                                               end_idx:])
 
                     # If the tool is still being parsed, send incremental changes
                     elif prev_arguments:
@@ -387,14 +503,12 @@ class BaseToolParser(ABC):
                         if cur_args_json != prev_args_json:
                             prefix = find_common_prefix(prev_args_json,
                                                         cur_args_json)
-                            argument_diff = prefix[sent:]
+                            if self._strict_json or prefix.startswith(
+                                    sent_args):
+                                argument_diff = prefix[sent:]
 
                     # Send the argument diff if there's something new
                     if argument_diff is not None:
-                        # Use the correct tool_index: completing_tool_id for completed tools, current_tool_id for ongoing
-                        tool_index_to_use = (completing_tool_id
-                                             if is_current_complete else
-                                             self.current_tool_id)
                         res = StreamingParseResult(calls=[
                             ToolCallItem(
                                 tool_index=tool_index_to_use,
@@ -426,18 +540,42 @@ class BaseToolParser(ABC):
         """
         raise NotImplementedError()
 
+    @property
+    def single_call_stops(self) -> tuple[str, ...]:
+        """Texts that end one complete tool call, to stop generation on.
+
+        A request for at most one tool call per turn
+        (``parallel_tool_calls=false``) stops generating on the first of these
+        texts and keeps it in the output, so the parser reads that call as
+        complete and the output stays a prefix of what the model generated.
+        Stops match on token ids, so a text is listed in each form the model
+        tokenizes it in. Empty when the format has no such text; requests
+        then get every call the model writes.
+        """
+        return ()
+
     def supports_structural_tag(self) -> bool:
         """Return True if this detector supports structural tag format."""
         return True
 
+    @classmethod
+    def applies_strict_tool_default(cls) -> bool:
+        """Whether this parser applies a server-side strict default when tools omit ``strict``."""
+        return False
+
     def build_strict_structural_tag_format(
-            self, tools: List[Tool]) -> Optional[Dict[str, Any]]:
+            self,
+            tools: List[Tool],
+            *,
+            allow_strict_default: bool = True) -> Optional[Dict[str, Any]]:
         """Build a complete structural-tag format for strict-tool decoding.
 
         Override on parsers whose wire format cannot be expressed through
         the `structure_info` begin/end/trigger triples (e.g. kimi_k3's
         XTML call tags). Returns the xgrammar structural-tag format dict,
-        or None to fall back to the `structure_info` path.
+        or None to fall back to the `structure_info` path (when at least one
+        tool has explicit ``strict=True``) or to skip constrained decoding
+        (when called solely for ``applies_strict_tool_default()`` on xgrammar).
         """
         return None
 
@@ -446,6 +584,18 @@ class BaseToolParser(ABC):
             thinking: bool) -> Optional[StructuralTag]:
         """Build a mandatory native tool-call format, or return None if unsupported."""
         return None
+
+    def forced_call_prefix(self, name: str) -> str:
+        """Text that comes before `structure_info()(name).begin` in a call.
+
+        A named `tool_choice` writes the opening of the call into the prompt
+        (see `_build_forced_tool_call_decoding`), so it writes this text there
+        too. A format whose calls open with more than the trigger, such as a
+        routing header, returns that part here. The triggered strict-tools
+        path does not use it: there the model writes that part itself, before
+        the trigger. Empty by default.
+        """
+        return ""
 
     @abstractmethod
     def structure_info(self) -> _GetInfoFunc:

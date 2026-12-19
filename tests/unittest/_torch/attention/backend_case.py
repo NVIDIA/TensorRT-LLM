@@ -30,7 +30,11 @@ from tensorrt_llm._torch.attention.backends.interface import (
     RopeParams,
 )
 from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
-from tensorrt_llm._torch.attention.backends.sparse.dsa import DSABackendForwardArgs
+from tensorrt_llm._torch.attention.backends.sparse.dsa import (
+    DSABackendForwardArgs,
+    DSATrtllmAttention,
+    DSAVanillaAttention,
+)
 from tensorrt_llm._torch.attention.backends.utils import create_attention, get_attention_backend
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._torch.metadata import KVCacheParams
@@ -780,6 +784,7 @@ def _run_sparse_mla_backend(
     # update_quant_config initializes the quant/FMHA state needed before forward;
     # _create_indexer then materializes the indexer weights it skipped.
     attn.update_quant_config(None)
+    assert isinstance(attn, (DSATrtllmAttention, DSAVanillaAttention))
     _create_indexer(attn, inputs)
     mgr = _build_mla_kv_cache_manager(case, backend, sparse_config)
 
@@ -1651,6 +1656,13 @@ def run_backend(
 
         def create_metadata(AttentionCls, case, mgr, *, num_contexts: int = 0):
             seq_lens_kv = torch.tensor(case.seq_lens_kv, dtype=torch.int) if case.is_cross else None
+            # Context preprocessing needs this chunk's Q length; the cached
+            # prefix is already included separately in kv_lens by prepare().
+            prompt_lens = (
+                case.seq_lens
+                if case.is_cross
+                else case.seq_lens[:num_contexts] + case.token_nums[num_contexts:]
+            )
             return AttentionCls.Metadata(
                 num_contexts=num_contexts,
                 kv_cache_params=KVCacheParams(
@@ -1662,7 +1674,7 @@ def run_backend(
                 max_num_tokens=case.max_num_tokens,
                 kv_cache_manager=mgr,
                 request_ids=request_ids,
-                prompt_lens=case.seq_lens if case.is_cross else case.token_nums,
+                prompt_lens=prompt_lens,
                 kv_layout=kv_layout,
             )
 

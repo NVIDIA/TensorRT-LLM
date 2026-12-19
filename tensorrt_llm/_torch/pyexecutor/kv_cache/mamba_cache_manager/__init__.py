@@ -13,21 +13,31 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .common import BaseMambaCacheManager, MambaHybridCacheManager, MambaLayerCache, MambaRole
+    from .common import (
+        BaseMambaCacheManager,
+        MambaBaseGeometry,
+        MambaHybridCacheManager,
+        MambaLayerCache,
+        MambaRole,
+        MambaStateLayout,
+        resolve_mamba_base_geometry,
+        resolve_mamba_layer_masks,
+        resolve_mamba_state_layout,
+    )
     from .legacy import (
         CppMambaHybridCacheManager,
         MambaCacheManager,
         MixedMambaHybridCacheManager,
         PythonMambaCacheManager,
     )
-    from .mamba_cache_manager_v2 import InforwardSnapshotEntry, MambaHybridCacheManagerV2
+    from .mamba_cache_manager_v2 import MambaHybridCacheManagerV2
 
 _EXPORTS = {
     "get_tensor_size_bytes": ("common", "get_tensor_size_bytes"),
     "_estimate_mamba_hybrid_cache_cost": ("common", "_estimate_mamba_hybrid_cache_cost"),
     "BaseMambaCacheManager": ("common", "BaseMambaCacheManager"),
     "CppMambaHybridCacheManager": ("legacy", "CppMambaHybridCacheManager"),
-    "InforwardSnapshotEntry": ("mamba_cache_manager_v2", "InforwardSnapshotEntry"),
+    "MambaBaseGeometry": ("common", "MambaBaseGeometry"),
     "MambaCacheManager": ("legacy", "MambaCacheManager"),
     "MambaHybridCacheManager": ("common", "MambaHybridCacheManager"),
     "MambaHybridCacheManagerV2": (
@@ -36,8 +46,12 @@ _EXPORTS = {
     ),
     "MambaLayerCache": ("common", "MambaLayerCache"),
     "MambaRole": ("common", "MambaRole"),
+    "MambaStateLayout": ("common", "MambaStateLayout"),
     "MixedMambaHybridCacheManager": ("legacy", "MixedMambaHybridCacheManager"),
     "PythonMambaCacheManager": ("legacy", "PythonMambaCacheManager"),
+    "resolve_mamba_base_geometry": ("common", "resolve_mamba_base_geometry"),
+    "resolve_mamba_layer_masks": ("common", "resolve_mamba_layer_masks"),
+    "resolve_mamba_state_layout": ("common", "resolve_mamba_state_layout"),
     "_get_local_mamba_cache_layout": ("common", "_get_local_mamba_cache_layout"),
     "_get_mamba_hybrid_pool_size": ("common", "_get_mamba_hybrid_pool_size"),
     "_get_num_cuda_graph_padding_dummy_slots": (
@@ -68,13 +82,17 @@ def __dir__() -> list[str]:
 __all__ = [
     "BaseMambaCacheManager",
     "CppMambaHybridCacheManager",
-    "InforwardSnapshotEntry",
+    "MambaBaseGeometry",
     "MambaCacheManager",
     "MambaHybridCacheManager",
     "MambaHybridCacheManagerV2",
     "MambaLayerCache",
     "MambaRole",
+    "MambaStateLayout",
     "MixedMambaHybridCacheManager",
     "PythonMambaCacheManager",
+    "resolve_mamba_base_geometry",
+    "resolve_mamba_layer_masks",
+    "resolve_mamba_state_layout",
     "use_py_mamba_cache_manager",
 ]

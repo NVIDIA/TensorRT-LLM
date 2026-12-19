@@ -173,6 +173,7 @@ def _make_deepseek_v4_manager(spec_config=None, fp8_ds_mla=False):
 
 def _make_hybrid_manager():
     """Nemotron-H shaped, few layers: Mamba2 state at layers 0, 2 and 4, attention at layer 3."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
@@ -185,22 +186,25 @@ def _make_hybrid_manager():
     mamba_mask = [c == "M" for c in pattern]
     attn_mask = [c == "*" for c in pattern]
     return MambaHybridCacheManagerV2(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=128,
-        mamba_n_groups=8,
-        mamba_head_dim=80,
-        mamba_num_layers=sum(mamba_mask),
-        mamba_layer_mask=mamba_mask,
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=128,
+            n_groups=8,
+            head_dim=80,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=sum(mamba_mask),
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=2048,
             enable_block_reuse=True,
             mamba_state_config=MambaStateConfig(periodic_snapshot_interval=256),
         ),
         kv_cache_type=CacheType.SELF,
-        num_layers=sum(attn_mask),
         num_kv_heads=8,
         head_dim=128,
         tokens_per_block=32,
@@ -938,8 +942,27 @@ def pytest_runtest_makereport(
     return report
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_imported_gc_objects() -> Iterator[None]:
+    """Exclude pre-test imported module graphs from per-test cyclic GC scans.
+
+    Every object created during a test remains tracked and collected by
+    ``gc.collect()``; unfreezing on module exit restores the process GC state.
+    """
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
 @pytest.fixture(autouse=True)
 def _let_go_of_what_the_test_kept(request: pytest.FixtureRequest) -> Iterator[None]:
+    yield from _release_retained(request.node.stash)
+
+
+def _release_retained(stash: pytest.Stash) -> Iterator[None]:
     """Free and drop the test's additions to the lender's keep list. A test that never imported
     the lender kept nothing, and one that added nothing needs no collection: no finalizer adds
     to it or drops from it."""
@@ -947,7 +970,7 @@ def _let_go_of_what_the_test_kept(request: pytest.FixtureRequest) -> Iterator[No
     before = lender._retained() if lender is not None else ()
     yield
     # Failure tracebacks can still hold native caches that write into these retained buffers.
-    if request.node.stash.get(_FAILED_TEST, False):
+    if stash.get(_FAILED_TEST, False):
         return
     lender = sys.modules.get(f"{_SHARING}._lender")
     if lender is None:
@@ -972,7 +995,8 @@ def retained_cleanup() -> Callable[[bool], Iterator[None]]:
     """A fresh teardown generator for tests of the autouse cleanup itself."""
 
     def start(failed: bool = False) -> Iterator[None]:
-        request = SimpleNamespace(node=SimpleNamespace(stash={_FAILED_TEST: failed}))
-        return _let_go_of_what_the_test_kept.__wrapped__(request)
+        stash = pytest.Stash()
+        stash[_FAILED_TEST] = failed
+        return _release_retained(stash)
 
     return start

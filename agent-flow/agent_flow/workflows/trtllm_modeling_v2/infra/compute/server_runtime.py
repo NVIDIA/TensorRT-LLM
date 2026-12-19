@@ -40,6 +40,23 @@ def tail(path: Path, lines: int = 40) -> str:
         return ""
 
 
+#: What the import hooks print in every process: ``[mv2flow-resolve] ... module=<m> origin=<file>``.
+RESOLVE_TAG = "[mv2flow-resolve]"
+
+
+def resolved(path: Path) -> str:
+    """The import hooks' lines in a server's log, for the gate that reads the driver's output.
+
+    The server's processes print them to the log the server writes, which the gate never
+    reads; a driver repeats them so the gate can tell which tree the server imported.
+    """
+    try:
+        with path.open(errors="replace") as log:
+            return "".join(line for line in log if RESOLVE_TAG in line)
+    except OSError:
+        return ""
+
+
 def wait_healthy(port: int, server: subprocess.Popen, log_path: Path, timeout_s: int) -> float:
     start = time.monotonic()
     deadline = start + timeout_s
@@ -67,20 +84,6 @@ def server_devices(count: int) -> str:
     """
     visible = os.environ.get("CUDA_VISIBLE_DEVICES") or ",".join(str(i) for i in range(count))
     return ",".join(visible.split(",")[: max(count, 1)])
-
-
-def device_memory_used_mib(count: int = 1) -> int | None:
-    """The most memory in use on any of the first ``count`` visible devices (a server's)."""
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "-i", server_devices(count), "--query-gpu=memory.used",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=30,
-        ).stdout  # fmt: skip
-    except subprocess.TimeoutExpired:
-        return None
-    used = [int(line) for line in out.split() if line.isdigit()]
-    return max(used) if used else None
 
 
 def device_holders(count: int = 1) -> set[int]:
@@ -186,7 +189,7 @@ def stop_server(
         server.wait()
     stray = holders(world) - before - {os.getpid()}
     if stray and log is not None:
-        log(f"[perf] server left device holders {sorted(stray)}; reaping")
+        log(f"[server] server left device holders {sorted(stray)}; reaping")
     reaped = sorted(set(reap(stray))) if stray else []
     deadline = time.monotonic() + DEVICE_RELEASE_TIMEOUT_S
     while stray and holders(world) & stray and time.monotonic() < deadline:

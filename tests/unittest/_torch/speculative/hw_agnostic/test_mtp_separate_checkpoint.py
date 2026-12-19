@@ -11,6 +11,7 @@ from safetensors.torch import save_file
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_speculative
 from tensorrt_llm._torch.models.checkpoints.hf.nemotron_h_weight_mapper import (
@@ -157,6 +158,7 @@ def test_homogeneous_replacement_head_uses_its_checkpoint(
     assert draft.owns_lm_head == owns_head
     assert (draft.lm_head is target_head) == (not owns_head)
     if owns_head:
+        assert isinstance(draft.lm_head.quant_config, QuantConfig)
         assert draft.lm_head.quant_config.quant_algo == head_algo
         packed = head_algo == QuantAlgo.W4A16_NVFP4
         assert draft.lm_head.weight.shape == (32, 8 if packed else 16)
@@ -401,14 +403,22 @@ def test_replacement_without_head_count_uses_shared_head(tmp_path, architecture)
 
 
 @pytest.mark.cpu_only
-def test_nemotron_embedded_multimodal_mtp_uses_language_config() -> None:
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "NemotronH_Nano_VL_V2",
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "NemotronH_Omni_Reasoning_V3",
+    ],
+)
+def test_nemotron_embedded_multimodal_mtp_uses_language_config(architecture: str) -> None:
     language_config = SimpleNamespace(
         architectures=["NemotronHForCausalLM"],
         num_nextn_predict_layers=2,
         hybrid_override_pattern="*E",
         mtp_layers_block_type=["attention", "moe"],
     )
-    config = SimpleNamespace(llm_config=language_config)
+    config = SimpleNamespace(architectures=[architecture], llm_config=language_config)
     spec_config = MTPDecodingConfig(max_draft_len=3)
 
     update_spec_config_from_model_config(spec_config, config)
@@ -417,6 +427,103 @@ def test_nemotron_embedded_multimodal_mtp_uses_language_config() -> None:
     assert spec_config.spec_dec_mode.is_mtp_vanilla()
     assert spec_config.max_draft_len == 2
     assert not spec_config.uses_replacement_heads
+
+
+@pytest.mark.cpu_only
+def test_update_spec_config_from_loaded_model_unwraps_compiled_model() -> None:
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_loaded_model
+
+    config = PretrainedConfig(architectures=["TargetModel"], num_nextn_predict_layers=1)
+    spec_config = MTPDecodingConfig(max_draft_len=3, speculative_model="/path/to/assistant")
+    update_spec_config_from_model_config(spec_config, config, _ExternalDraftModelTarget)
+    assert spec_config.uses_external_draft_model
+
+    compiled_stub = SimpleNamespace(_orig_mod=_ExternalDraftModelTarget(), config=config)
+    update_spec_config_from_loaded_model(spec_config, compiled_stub)
+
+    assert spec_config.uses_external_draft_model
+    assert not spec_config.uses_replacement_heads
+
+
+@pytest.mark.cpu_only
+def test_mtp_two_draft_tokens_share_one_checkpoint_layer() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+
+    # This checkpoint records draft depth even though it stores a single set of weights.
+    text = NemotronShortcutTextConfig(num_nextn_predict_layers=2, mtp_use_repeated_layer=True)
+    spec = MTPDecodingConfig(max_draft_len=2)
+    update_spec_config_from_model_config(spec, text, ShortcutForCausalLM)
+    assert spec.spec_dec_mode.is_mtp_eagle_one_model()
+    assert spec.num_nextn_predict_layers == 1
+    assert spec.max_draft_len == spec.max_total_draft_tokens == text.num_nextn_predict_layers == 2
+
+
+@pytest.mark.cpu_only
+def test_model_loader_passes_v2_target_cls_for_replacement_mtp_heads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor import model_loader
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text("{}")
+
+    class _RepeatedMtpTarget:
+        @staticmethod
+        def get_num_mtp_layers(pretrained_config: object) -> int:
+            return 1
+
+    pretrained = PretrainedConfig(
+        architectures=["UnregisteredV2Arch"],
+        num_nextn_predict_layers=2,
+    )
+    spec = MTPDecodingConfig(max_draft_len=2, speculative_model=str(draft_dir))
+    update_spec_config_from_model_config(spec, pretrained, _RepeatedMtpTarget)
+    assert spec.uses_replacement_heads
+    assert spec.num_nextn_predict_layers == 1
+
+    config = ModelConfig(pretrained_config=pretrained, mapping=Mapping(), spec_config=spec)
+    llm_args = TorchLlmArgs(model="/tmp/dummy_model", speculative_config=spec)
+    monkeypatch.setattr(
+        model_loader, "modeling_v2_resolve_on_all_ranks", lambda *_args: _RepeatedMtpTarget
+    )
+    checkpoint_loader = Mock(load_config=Mock(return_value=config))
+    loader = model_loader.ModelLoader(llm_args, config.mapping, spec, None, 128, 128)
+    loader._load_and_validate_config("/tmp/dummy_model", checkpoint_loader)
+
+    assert spec.num_nextn_predict_layers == 1
+    assert spec.spec_dec_mode.is_mtp_eagle_one_model()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "moe_selection",
+    [{"moe_backend": "CUTLASS"}, {"moe_tactic": "cutlass"}],
+    ids=["moe_backend", "moe_tactic"],
+)
+def test_mtp_moe_selection_allowed_for_shared_kv_replacement_heads(tmp_path, moe_selection) -> None:
+    """Replacement heads load through their own weight mapper, so they select for themselves."""
+    spec_config = MTPDecodingConfig(
+        max_draft_len=1,
+        speculative_model=str(tmp_path),
+        **moe_selection,
+    )
+    model_config = SimpleNamespace(
+        architectures=["Gemma4ForCausalLM"],
+        num_nextn_predict_layers=1,
+    )
+
+    update_spec_config_from_model_config(
+        spec_config, model_config, _EmbeddedOrHeadReplacementTarget
+    )
+
+    assert spec_config.uses_replacement_heads
+    assert spec_config._use_shared_kv_cache
+    for field, value in moe_selection.items():
+        assert getattr(spec_config, field) == value
 
 
 def test_remap_preprocessed_mtp_weights_for_draft_model():
@@ -511,6 +618,47 @@ def _capture_parent_load_weights(monkeypatch) -> dict:
     return captured
 
 
+def _load_separate_draft_checkpoint(
+    model, weights: dict, *, load_format: str, target_config: ModelConfig
+) -> object:
+    """Load ``weights`` as the separate draft checkpoint of ``model``.
+
+    ``load_format`` "auto" reads like `load_model_from_auto_load_format`;
+    "gms" reads like the GMS writer. Returns the target weight mapper.
+    """
+    from tensorrt_llm._torch.models.checkpoints.gms import model_loading as gms_loading
+    from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    checkpoint_loader = HfCheckpointLoader()
+    checkpoint_loader.load_weights = lambda *args, **kwargs: weights
+    target_weight_mapper = object()
+    speculative_model = model.spec_config.speculative_model
+    if load_format == "auto":
+        model_loader._load_checkpoint_into_model(
+            checkpoint_loader,
+            speculative_model,
+            model=model,
+            is_draft_model=True,
+            mapping=target_config.mapping,
+            weight_mapper=checkpoint_loader.get_initialized_draft_weight_mapper(
+                model, target_weight_mapper
+            ),
+            extra_load_weights_kwargs=None,
+            metrics={},
+        )
+    else:
+        gms_loading._load_gms_writer_draft_weights(
+            model,
+            checkpoint_loader,
+            speculative_model=speculative_model,
+            mapping=target_config.mapping,
+            target_weight_mapper=target_weight_mapper,
+            metrics={},
+        )
+    return target_weight_mapper
+
+
 def test_mtp_head_module_names_covers_both_aliases():
     model = _make_one_engine_stub(
         MTPDecodingConfig(max_draft_len=3, speculative_model="/path/to/mtp")
@@ -552,12 +700,12 @@ def test_separate_mtp_target_load_skips_heads_without_partial_loading(monkeypatc
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("materialize", [False, True])
+@pytest.mark.parametrize("load_format", ["gms", "auto"])
 @pytest.mark.parametrize("pp_size,owns_layer", [(1, True), (2, True), (2, False)])
 def test_qwen4_replacement_loads_mtp_and_hyper_connection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    materialize: bool,
+    load_format: str,
     pp_size: int,
     owns_layer: bool,
 ) -> None:
@@ -565,7 +713,6 @@ def test_qwen4_replacement_loads_mtp_and_hyper_connection(
     from tensorrt_llm._torch.models.checkpoints.hf.qwen4_exp_weight_mapper import (
         Qwen4ExpHfWeightMapper,
     )
-    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
 
     captured = {}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -617,19 +764,10 @@ def test_qwen4_replacement_loads_mtp_and_hyper_connection(
         "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": inject,
         "mtp.hyper_connection_mixer.input_mix_weight_down.weight": final_down,
     }
-    loader = ModelLoader.__new__(ModelLoader)
-    loader._metrics = {}
-    loader.spec_config = model.spec_config
-    loader.mapping = config.mapping
-    loader.weight_mapper = object()
-    checkpoint_loader = SimpleNamespace(
-        checkpoint_format="HF", load_weights=lambda *args, **kwargs: weights
-    )
 
-    if materialize:
-        loader._materialize_draft_checkpoint_weights(checkpoint_loader, model)
-    else:
-        loader._load_separate_draft_weights(model, checkpoint_loader)
+    _load_separate_draft_checkpoint(
+        model, weights, load_format=load_format, target_config=target_config
+    )
 
     assert isinstance(captured["mapper"], Qwen4ExpHfWeightMapper)
     assert captured["mapper"].config is config
@@ -937,10 +1075,9 @@ def test_replacement_post_init_isolates_quantization_across_module_aliases(monke
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("materialize", [False, True])
-def test_replacement_loader_initializes_independent_architecture_mapper(monkeypatch, materialize):
+@pytest.mark.parametrize("load_format", ["gms", "auto"])
+def test_replacement_loader_initializes_independent_architecture_mapper(monkeypatch, load_format):
     from tensorrt_llm._torch.models import modeling_utils
-    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
 
     captured = {}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -966,25 +1103,20 @@ def test_replacement_loader_initializes_independent_architecture_mapper(monkeypa
     model.draft_model.model_config = config
     model.draft_model.config = config.pretrained_config
     model.draft_model.owns_lm_head = False
-    loader = ModelLoader.__new__(ModelLoader)
-    loader._metrics = {}
-    loader.spec_config = model.spec_config
-    loader.mapping = config.mapping
-    loader.weight_mapper = object()
-    checkpoint_loader = SimpleNamespace(
-        checkpoint_format="HF",
-        load_weights=lambda *args, **kwargs: _nemotron_style_mtp_weights(include_shared_head=False),
-    )
 
-    if materialize:
-        loader._materialize_draft_checkpoint_weights(checkpoint_loader, model)
-    else:
-        loader._load_separate_draft_weights(model, checkpoint_loader)
+    # A replacement head uses the target architecture, so this config also
+    # serves as the target config.
+    target_weight_mapper = _load_separate_draft_checkpoint(
+        model,
+        _nemotron_style_mtp_weights(include_shared_head=False),
+        load_format=load_format,
+        target_config=config,
+    )
 
     assert isinstance(captured["mapper"], NemotronHHfWeightMapper)
     assert captured["mapper"].config is config
     assert captured["mapper"].model is model.draft_model
-    assert captured["mapper"] is not loader.weight_mapper
+    assert captured["mapper"] is not target_weight_mapper
     assert captured["model"] is model.draft_model
     assert "mtp_layers.0.layers.0.enorm.weight" in captured["weights"]
     assert captured["allow_partial_loading"] is False

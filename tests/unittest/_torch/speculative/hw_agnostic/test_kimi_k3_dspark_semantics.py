@@ -15,8 +15,9 @@ resolves to the exact pre-dspark behavior (slots 1..K, no window, no
 Markov bias). CPU-only where possible; the tiny end-to-end block-decode
 parity test needs CUDA + flash_attn and is skip-guarded.
 
-Confidence-scheduled verification is MR B: here we only check that
-confidence_proj weights load without being used.
+Confidence-scheduled verification is covered elsewhere: here we check how
+the confidence head is built from the confidence_proj weights and which
+previous token each of its positions reads.
 """
 
 import math
@@ -31,7 +32,10 @@ from _torch.helpers import dspark_markov_chain_logits_reference
 
 from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM, dspark_layer_window_size
 from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
-from tensorrt_llm._torch.models.modeling_speculative import dspark_markov_step_bias
+from tensorrt_llm._torch.models.modeling_speculative import (
+    DSparkConfidenceHead,
+    dspark_markov_step_bias,
+)
 from tensorrt_llm._torch.speculative.dflash import dflash_draft_slot_ids
 
 needs_cuda = pytest.mark.skipif(
@@ -58,6 +62,13 @@ def _has_absorbed_mla_kernel() -> bool:
 needs_absorbed_mla = pytest.mark.skipif(
     not _has_absorbed_mla_kernel(),
     reason="paged absorbed-MLA decode needs an SM100-family GPU",
+)
+
+# The TRTLLM-Gen paged attention the DFlash drafter uses ships for the same
+# SM100 family.
+needs_trtllm_gen = pytest.mark.skipif(
+    not _has_absorbed_mla_kernel(),
+    reason="TRTLLM-Gen paged block decode needs an SM100-family GPU",
 )
 
 # ---------------------------------------------------------------------------
@@ -198,6 +209,35 @@ def test_swa_window_conventions():
     assert dspark_layer_window_size(False, 1024, sliding, 0) == (-1, -1)
     # No layer_types declared + use_swa -> window on every layer.
     assert dspark_layer_window_size(True, 8, None, 0) == (7, 7)
+
+
+def test_swa_window_all_full_attention_layer_types():
+    """use_swa with no sliding layer declared windows every layer.
+
+    Some windowed DFlash 2 drafters list every layer as `full_attention` and
+    carry the window in `dflash_config`; reading those layer types literally
+    would serve them with full attention and lose acceptance silently.
+    """
+    full = ["full_attention"] * 5
+    for layer_idx in range(len(full)):
+        assert dspark_layer_window_size(True, 2048, full, layer_idx) == (2047, 2047)
+
+    # Without use_swa the same layer types keep flash-attn's default.
+    for layer_idx in range(len(full)):
+        assert dspark_layer_window_size(False, 2048, full, layer_idx) == (-1, -1)
+    assert dspark_layer_window_size(False, 0, None, 0) == (-1, -1)
+
+    # A checkpoint that tells sliding layers from full ones keeps the per-layer windows.
+    mixed = ["sliding_attention", "full_attention", "sliding_attention"]
+    assert dspark_layer_window_size(True, 512, mixed, 0) == (511, 511)
+    assert dspark_layer_window_size(True, 512, mixed, 1) == (-1, -1)
+    assert dspark_layer_window_size(True, 512, mixed, 2) == (511, 511)
+
+    # Layer types built in Python can be named objects; they are classified the
+    # way the attention mask classifies them.
+    named = [SimpleNamespace(name="SLIDING_ATTENTION"), "full_attention"]
+    assert dspark_layer_window_size(True, 512, named, 0) == (511, 511)
+    assert dspark_layer_window_size(True, 512, named, 1) == (-1, -1)
 
 
 # ---------------------------------------------------------------------------
@@ -447,17 +487,20 @@ needs_gpu = pytest.mark.skipif(
 def test_dspark_drafter_loads_head_weights_and_parses_config():
     weights = _tiny_weights()
     drafter = _build_drafter(True, weights)
-    assert drafter._dspark_shift_label and drafter._use_swa
+    assert drafter.shift_label and drafter._use_swa
     assert drafter._swa_window == SWA_WINDOW
     assert drafter._layer_windows == [(SWA_WINDOW - 1, SWA_WINDOW - 1)] * 2
     assert drafter.has_markov_head
     torch.testing.assert_close(drafter.markov_w1.cpu(), weights["markov_w1.weight"])
     torch.testing.assert_close(drafter.markov_w2.cpu(), weights["markov_w2.weight"])
-    # Confidence weights loaded for MR B, but never consumed here.
+    head = drafter.confidence_head
+    assert head.with_markov
     torch.testing.assert_close(
-        drafter.confidence_proj_weight.cpu(), weights["confidence_proj.weight"]
+        head.proj.weight.cpu(), weights["confidence_proj.weight"].float(), rtol=0, atol=0
     )
-    assert drafter.confidence_proj_bias is not None
+    torch.testing.assert_close(
+        head.proj.bias.cpu(), weights["confidence_proj.bias"].float(), rtol=0, atol=0
+    )
 
 
 @needs_gpu
@@ -586,7 +629,11 @@ def test_gqa_dspark_keeps_the_trained_row_of_the_speculative_configs_mask_id():
     pretrained = _tiny_config(True, mask_token_id=None)
     pretrained.dspark_noise_token_id = mask_id
     spec = SimpleNamespace(
-        mask_token_id=mask_id, attention_backend="VANILLA", draft_is_embedded_in_target=False
+        mask_token_id=mask_id,
+        attention_backend="VANILLA",
+        draft_is_embedded_in_target=False,
+        max_draft_len=TINY["block_size"],
+        enable_confidence_scheduling=False,
     )
     drafter = _build_dspark_draft(
         SimpleNamespace(spec_config=spec),
@@ -622,9 +669,63 @@ def test_published_drafter_spelling_activates_the_heads():
     # Declared nowhere in the published config, so it rides on the DSpark
     # default. False would run slots 1..K on a block_size-K drafter and read
     # the next request's anchor slot.
-    assert drafter._dspark_shift_label
+    assert drafter.shift_label
     torch.testing.assert_close(drafter.markov_w1.cpu(), weights["markov_head.markov_w1.weight"])
-    assert drafter.confidence_proj_bias is not None
+    torch.testing.assert_close(
+        drafter.confidence_head.proj.weight.cpu(),
+        weights["confidence_head.proj.weight"].float(),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        drafter.confidence_head.proj.bias.cpu(),
+        weights["confidence_head.proj.bias"].float(),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("confidence_scheduling", [False, True])
+def test_confidence_head_of_an_unknown_width_fails_only_under_confidence_scheduling(
+    confidence_scheduling,
+):
+    """Drafting never reads the head, so a width the runtime does not know matters only to the
+    verification scheduler."""
+    drafter = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=TINY["hidden_size"]),
+        has_markov_head=True,
+        _dspark_markov_rank=RANK,
+        _dspark_confidence_scheduling=confidence_scheduling,
+    )
+    weight = torch.zeros(1, TINY["hidden_size"] + RANK + 1)
+    build = GQADSparkForCausalLM._build_confidence_head
+    if confidence_scheduling:
+        with pytest.raises(ValueError, match="Confidence scheduling cannot score drafts with it"):
+            build(drafter, weight, None)
+    else:
+        assert build(drafter, weight, None) is None
+
+
+def test_confidence_logits_pair_each_position_with_its_previous_token():
+    """A head trained with the Markov feature reads the anchor's row for the first drafted
+    position and the previous draft's row for every later one."""
+    hidden_size = TINY["hidden_size"]
+    generator = torch.Generator().manual_seed(11)
+    head = DSparkConfidenceHead(
+        hidden_size=hidden_size, markov_rank=RANK, with_markov=True, bias=True
+    )
+    markov_w1 = torch.randn(VOCAB, RANK, generator=generator)
+    drafter = SimpleNamespace(confidence_head=head, markov_w1=markov_w1)
+    block_hidden = torch.randn(2, 3, hidden_size, generator=generator)
+    anchors = torch.tensor([3, 5])
+    drafts = torch.tensor([[1, 2, 4], [6, 7, 8]])
+
+    logits = GQADSparkForCausalLM.draft_confidence_logits(drafter, block_hidden, anchors, drafts)
+
+    previous_tokens = torch.tensor([[3, 1, 2], [5, 6, 7]])
+    features = torch.cat([block_hidden, markov_w1[previous_tokens]], dim=-1)
+    expected = F.linear(features, head.proj.weight, head.proj.bias).squeeze(-1)
+    torch.testing.assert_close(logits, expected)
 
 
 @needs_gpu
@@ -707,11 +808,11 @@ def test_plain_dflash_drafter_keeps_old_gates():
     drafter = _build_drafter(False, _tiny_weights())
     assert not drafter._use_swa
     assert drafter._layer_windows == [(-1, -1)] * 2
+    assert drafter.shift_label is False
     for absent in (
-        "_dspark_shift_label",
         "has_markov_head",
         "markov_w1",
-        "confidence_proj_weight",
+        "confidence_head",
         "apply_markov_chain_logits",
     ):
         assert not hasattr(drafter, absent), f"DFlash base still carries {absent}"
@@ -825,6 +926,122 @@ def test_plain_dflash_block_decode_matches_full_attention_reference():
     )
     diff = (out - expected).abs().max().item()
     assert diff < 0.02, f"plain DFlash parity failed: max abs diff {diff}"
+
+
+def _paged_block_decode_inputs(
+    drafter: DFlashForCausalLM,
+    captured: list[torch.Tensor],
+    noise_embed: list[torch.Tensor],
+    cache_dtype: torch.dtype,
+    page_size: int = 32,
+) -> dict[str, torch.Tensor | list[torch.Tensor] | None]:
+    """Block decode through the TRTLLM paged cache, one request per history.
+
+    Pages are shuffled across requests, so only the block tables decide which
+    history each request reads.
+    """
+    dev = "cuda"
+    blk = TINY["block_size"]
+    lengths = [ctx.shape[0] for ctx in captured]
+    history = []
+    for ctx in captured:
+        proj = drafter.project_target_hidden(ctx.to(dev, torch.bfloat16))
+        history.append(drafter.precompute_context_kv(proj, torch.arange(ctx.shape[0], device=dev)))
+    # [N, layers, kv heads, head dim]; the drafter sizes its fused K/V lazily.
+    num_layers, nkv, hd = history[0][0].shape[1:]
+    pages_per_req = max((n + blk + page_size - 1) // page_size for n in lengths)
+    num_pages = len(lengths) * pages_per_req
+    order = torch.randperm(num_pages, generator=torch.Generator().manual_seed(3))
+    page_table = order.view(len(lengths), pages_per_req).to(dev, torch.int32)
+    caches = [
+        torch.zeros(num_pages, 2, nkv, page_size, hd, dtype=torch.bfloat16, device=dev)
+        for _ in range(num_layers)
+    ]
+    for row, (k, v) in enumerate(history):
+        positions = torch.arange(lengths[row], device=dev)
+        pages = page_table[row, positions // page_size].long()
+        offsets = positions % page_size
+        for layer, cache in enumerate(caches):
+            cache[pages, 0, :, offsets] = k[:, layer]
+            cache[pages, 1, :, offsets] = v[:, layer]
+    caches = [cache.to(cache_dtype) for cache in caches]
+    return dict(
+        noise_embedding=torch.stack(noise_embed).to(dev, torch.bfloat16),
+        query_positions=torch.stack([torch.arange(n, n + blk) for n in lengths]).to(dev),
+        num_ctx_per_req=torch.tensor(lengths, device=dev),
+        ctx_k_cache=None,
+        ctx_v_cache=None,
+        ctx_cache_batch_idx=torch.arange(len(lengths), device=dev),
+        ctx_kv_cache=caches,
+        ctx_page_table=page_table,
+    )
+
+
+def _run_paged_block_decode(
+    drafter: DFlashForCausalLM,
+    captured: list[torch.Tensor],
+    noise_embed: list[torch.Tensor],
+    cache_dtype: torch.dtype,
+    page_size: int = 32,
+) -> torch.Tensor:
+    inputs = _paged_block_decode_inputs(drafter, captured, noise_embed, cache_dtype, page_size)
+    out = drafter.dflash_forward(**inputs)
+    return out.float().cpu().view(len(captured), TINY["block_size"], -1)
+
+
+@needs_trtllm_gen
+def test_trtllm_paged_block_decode_matches_full_attention_reference() -> None:
+    """Folded BF16 block decode matches full attention over each request's pages."""
+    weights = _tiny_weights()
+    drafter = _build_drafter(False, weights, dflash_attention_backend="TRTLLM")
+    g = torch.Generator().manual_seed(44)
+    lengths = (CTX_LEN, 70)
+    captured = [
+        torch.randn(n, TINY["hidden_size"] * NUM_CAPTURE, generator=g) * 0.5 for n in lengths
+    ]
+    noise_embed = [
+        torch.randn(TINY["block_size"], TINY["hidden_size"], generator=g) * 0.5 for _ in lengths
+    ]
+
+    out = _run_paged_block_decode(drafter, captured, noise_embed, torch.bfloat16)
+
+    for row in range(len(lengths)):
+        expected = _reference_block_decode(
+            weights, captured[row].to(torch.bfloat16), noise_embed[row].to(torch.bfloat16), False
+        )
+        expected = expected.float()
+        rel_err = ((out[row] - expected).norm() / expected.norm()).item()
+        assert rel_err < 0.02, f"request {row}: relative error {rel_err}"
+
+
+@needs_trtllm_gen
+def test_trtllm_paged_fp8_cache_is_rejected_before_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    weights = _tiny_weights()
+    drafter = _build_drafter(False, weights, dflash_attention_backend="TRTLLM")
+    generator = torch.Generator().manual_seed(45)
+    captured = [torch.randn(CTX_LEN, TINY["hidden_size"] * NUM_CAPTURE, generator=generator)]
+    noise_embed = [torch.randn(TINY["block_size"], TINY["hidden_size"], generator=generator)]
+    inputs = _paged_block_decode_inputs(drafter, captured, noise_embed, torch.float8_e4m3fn)
+    caches = inputs["ctx_kv_cache"]
+    before = [cache.view(torch.uint8).clone() for cache in caches]
+
+    def unexpected_mutation(*args: object, **kwargs: object) -> None:
+        pytest.fail("FP8 cache rejection must precede buffer preparation and paged append")
+
+    monkeypatch.setattr(drafter, "_prepare_dflash_trtllm_gen_buffers", unexpected_mutation)
+    monkeypatch.setattr(
+        drafter,
+        "_dflash_trtllm_gen_ops",
+        replace(drafter._dflash_trtllm_gen_ops, append_paged_kv_cache=unexpected_mutation),
+    )
+    with pytest.raises(ValueError, match="draft activation dtype"):
+        drafter.dflash_forward(**inputs)
+    for cache, original in zip(caches, before):
+        assert torch.equal(cache.view(torch.uint8), original)
 
 
 # ---------------------------------------------------------------------------
@@ -1296,7 +1513,7 @@ def test_mla_dspark_loads_the_torchspec_spelling_and_keeps_its_embedding():
     weights = _tiny_mla_weights()
     drafter = _build_mla_drafter(weights)
 
-    assert drafter._dspark_shift_label
+    assert drafter.shift_label
     assert drafter.has_markov_head
     assert drafter._kv_factor == 1, "the MLA cache stores one latent, not K and V"
     assert (drafter._num_kv_heads, drafter._head_dim) == (1, MLA_LATENT)

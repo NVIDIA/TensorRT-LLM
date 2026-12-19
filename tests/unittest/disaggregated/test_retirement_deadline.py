@@ -25,6 +25,59 @@ from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggSchedul
 pytestmark = pytest.mark.cpu_only
 
 
+_KV_RESULT_REPORT_TOKEN = b"report-token-123"
+
+
+@pytest.mark.parametrize("preexisting", [False, True], ids=["handoff-first", "deadline-first"])
+@pytest.mark.parametrize("callback_raises", [False, True])
+def test_ownership_handoff_failure_preserves_first_fatal_once(
+    preexisting: bool, callback_raises: bool
+) -> None:
+    """Immediate containment uses the same sticky outcome and once-only callback."""
+    clock = Mock(return_value=0.0)
+    callback = Mock(side_effect=RuntimeError("containment returned") if callback_raises else None)
+    watchdog = RetirementWatchdog(callback, clock=clock)
+
+    def clean_up_test_thread() -> None:
+        """Release only the controlled test's intentionally parked fatal thread."""
+        watchdog._stopped.set()
+        watchdog.wake.set()
+        if watchdog._thread is not None:
+            watchdog._thread.join(timeout=1)
+            assert not watchdog._thread.is_alive()
+
+    try:
+        if preexisting:
+            owner = watchdog.create_owner(4, "receive", 1.0)
+            owner.retain_unproven(object(), "original cancellation")
+            clock.return_value = 1.0
+            watchdog.progress()
+        previous = watchdog.fatal
+        watchdog.fail_closed(7, "receive", "unpublished CUDA ownership handoff refused")
+        first = watchdog.fatal
+        assert first is not None
+        if previous is not None:
+            assert first is previous
+            assert first.failure_kind == "deadline"
+        else:
+            assert first.failure_kind == "ownership_handoff"
+        clock.return_value = 100.0
+        watchdog.fail_closed(8, "send", "duplicate failure")
+        watchdog.progress()
+        assert watchdog.fatal is first
+        callback.assert_called_once_with(first)
+        with pytest.raises(RuntimeError, match="admission is closed"):
+            watchdog.create_owner(9, "receive", 1.0)
+    finally:
+        clean_up_test_thread()
+
+
+def _publish_report_tokens(session, ranks=range(16)):
+    """Publish the per-writer report tokens that Receiver.dispatch_task mints."""
+    for task in getattr(session, "_kv_tasks", []):
+        task._kv_result_report_tokens = {int(r): _KV_RESULT_REPORT_TOKEN for r in ranks}
+
+
 @pytest.mark.parametrize("reason", ["cancelled", "failed", "shutdown", "peer lost"])
 @pytest.mark.parametrize("grace_s", [None, 2.0, 8.0])
 def test_first_drain_trigger_cannot_be_extended(reason: str, grace_s: float | None) -> None:
@@ -433,7 +486,7 @@ def test_blocked_backend_cannot_delay_fatal_deadline(blocked_call: str) -> None:
     task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=4))
     task.bind_logical_outcomes(transfer_mod._LogicalOutcomes(retirement))
     assert task.begin_physical_operation(7)
-    request = object()
+    request = _write_request()
     status = Mock(wait=Mock(return_value=True), is_completed=Mock(return_value=True))
 
     def block() -> object:
@@ -448,7 +501,10 @@ def test_blocked_backend_cannot_delay_fatal_deadline(blocked_call: str) -> None:
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = watchdog.lock
-    sender._agent = Mock(submit_transfer_requests=Mock(return_value=status))
+    sender._agent = Mock(
+        submit_transfer_requests=Mock(return_value=status),
+        check_remote_descs=Mock(return_value=True),
+    )
     if blocked_call == "query":
         task.begin_backend_submission(7, request)
         task.record_backend_submission(7, status)
@@ -608,7 +664,13 @@ def _rx_session(receiver: transfer_mod.Receiver) -> transfer_mod.RxSession:
         receiver=receiver,
         timeout_s=5.0,
         retirement_watchdog=receiver._retirement_watchdog,
+        prompt_embeds_digest=None,
     )
+
+
+def _write_request() -> Mock:
+    """A NIXL WRITE request whose remote descriptors pass the sender preflight."""
+    return Mock(op=transfer_mod.TransferOp.WRITE, remote_name="peer")
 
 
 def _tx_session(watchdog: RetirementWatchdog, *, need_aux: bool = True) -> transfer_mod.TxSession:
@@ -621,6 +683,7 @@ def _tx_session(watchdog: RetirementWatchdog, *, need_aux: bool = True) -> trans
     sender._sessions_lock = threading.Lock()
     sender._sessions = {}
     sender._pre_cancelled_rids = {}
+    sender._retired_rids = {}
     sender._shutdown = True
     sender._shutdown_requested = False
     sender._peer_requests_lock = threading.Lock()
@@ -628,19 +691,25 @@ def _tx_session(watchdog: RetirementWatchdog, *, need_aux: bool = True) -> trans
     sender._peer_requests_timestamps = {}
     sender.dispatch_task = Mock()
     sender._agent = Mock()
+    sender._agent.check_remote_descs.return_value = True
     sender._agent.submit_transfer_requests.return_value.wait.return_value = True
     params = DisaggregatedParams(disagg_request_id=4)
     if need_aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     return transfer_mod.TxSession(
-        4, params, sender, overall_timeout_s=5.0, retirement_watchdog=watchdog
+        4,
+        params,
+        sender,
+        overall_timeout_s=5.0,
+        retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
 
 
 def _submit_piece(session: transfer_mod.TxSession, task: transfer_mod.SendTaskBase) -> None:
     """Drive the real sender's submission, backend-DONE and delivery transitions."""
     assert session._sender._begin_task_operation(task, 7)
-    assert session._sender._submit_transfer(task, 7, object()) == (True, None)
+    assert session._sender._submit_transfer(task, 7, _write_request()) == (True, None)
     task.complete()
 
 
@@ -795,7 +864,9 @@ def test_timeout_progress_keeps_legacy_resource_evidence_unavailable(side: str) 
         _enforce_physical_ownership=False, setup_session=Mock(), clear_session=Mock()
     )
     session_type = transfer_mod.TxSession if side == "tx" else transfer_mod.RxSession
-    session = session_type(4, DisaggregatedParams(disagg_request_id=4), peer)
+    session = session_type(
+        4, DisaggregatedParams(disagg_request_id=4), peer, prompt_embeds_digest=None
+    )
     description = session._timeout_progress_description()
     assert "unavailable(ownership_disabled)" in description
     assert "pre_submission=" not in description
@@ -826,12 +897,12 @@ def test_idle_session_keeps_original_deadline_for_later_piece(piece: str, submit
     assert session._sender._begin_task_operation(later, 7)
     clock.return_value = submit_at
     if submit_at < 15.0:
-        assert session._sender._submit_transfer(later, 7, object()) == (True, None)
+        assert session._sender._submit_transfer(later, 7, _write_request()) == (True, None)
         later.complete()
         assert session.is_completed()
     else:
         with pytest.raises(transfer_mod._TransferNotSubmittedError):
-            session._sender._submit_transfer(later, 7, object())
+            session._sender._submit_transfer(later, 7, _write_request())
         assert (
             later._physical_operations[7].state
             is transfer_mod._PhysicalOperationState.NOT_SUBMITTED
@@ -915,8 +986,14 @@ def test_final_completion_precedes_delayed_perf_logging(final_piece: str, monkey
             0, {"sender"}, {7}, publish=lambda: published.add(7), published_writers=published
         )
         session.process_aux_agent_result(7, transfer_mod.AgentResult.SUCCESS)
+        _publish_report_tokens(session)
         finish = partial(
-            session.process_kv_agent_result, 7, 0, True, transfer_mod.AgentResult.SUCCESS
+            session.process_kv_agent_result,
+            7,
+            0,
+            True,
+            transfer_mod.AgentResult.SUCCESS,
+            _KV_RESULT_REPORT_TOKEN,
         )
     else:
         need_aux = final_piece == "send_aux"
@@ -953,6 +1030,7 @@ def test_final_completion_precedes_delayed_perf_logging(final_piece: str, monkey
 
     def delayed_diagnostic(*args):
         if final_piece.startswith("send"):
+            assert isinstance(session, transfer_mod.TxSession)
             session._sender._get_result_dealer.return_value.send.assert_called_once()
         clock.return_value = 100.0
         watchdog.progress()
@@ -1022,11 +1100,19 @@ def test_finished_nonfinal_piece_does_not_complete_session(direction: str, block
             receiver,
             timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
         task = session.prepare_receive(chunk)
         task.expected_transfers = 1
         assert session.try_begin_transfer(0, {"sender"}, {7})
-        session.process_kv_agent_result(7, 0, True, transfer_mod.AgentResult.SUCCESS)
+        _publish_report_tokens(session)
+        session.process_kv_agent_result(
+            7,
+            0,
+            True,
+            transfer_mod.AgentResult.SUCCESS,
+            kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+        )
     assert not session._retirement._claims
     assert not session._retirement.is_complete
     assert not session.is_completed()
@@ -1048,7 +1134,7 @@ def test_completion_at_transfer_deadline_cannot_replace_timeout() -> None:
     _submit_piece(session, session.kv_tasks[0])
     task = session.send_aux()
     assert session._sender._begin_task_operation(task, 7)
-    assert session._sender._submit_transfer(task, 7, object()) == (True, None)
+    assert session._sender._submit_transfer(task, 7, _write_request()) == (True, None)
     clock.return_value = 15.0
     task.complete()
     assert task.logical_outcome.status is SessionStatus.ERROR
@@ -1071,7 +1157,7 @@ def test_expired_fanout_rejects_queued_peer_but_retains_submitted_sibling() -> N
     assert session._sender._begin_task_operation(task, 8)
     clock.return_value = 15.0
     with pytest.raises(transfer_mod._TransferNotSubmittedError):
-        session._sender._submit_transfer(task, 8, object())
+        session._sender._submit_transfer(task, 8, _write_request())
     session._sender._agent.submit_transfer_requests.assert_not_called()
     assert task._physical_operations[8].state is transfer_mod._PhysicalOperationState.NOT_SUBMITTED
     assert list(session._retirement._claims.values()) == [task._physical_operations[7]]
@@ -1094,12 +1180,15 @@ def test_expired_second_receive_preserves_existing_claims(need_aux: bool) -> Non
     if need_aux:
         params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
     session = transfer_mod.RxSession(
-        4, params, receiver, timeout_s=5.0, retirement_watchdog=watchdog
+        4, params, receiver, timeout_s=5.0, retirement_watchdog=watchdog, prompt_embeds_digest=None
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), False))
     task.expected_transfers = 1
     assert session.try_begin_transfer(0, {"sender"}, {7})
-    session.process_kv_agent_result(7, 0, True, transfer_mod.AgentResult.SUCCESS)
+    _publish_report_tokens(session)
+    session.process_kv_agent_result(
+        7, 0, True, transfer_mod.AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
     second = session.prepare_receive(Chunk([], [], TokenRange(16, 32), True))
     second.expected_transfers = 1
     publish = Mock()
@@ -1140,6 +1229,7 @@ def _settled_rx_session(
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None
@@ -1149,7 +1239,10 @@ def _settled_rx_session(
         0, {"sender"}, {7}, publish=lambda: published.add(7), published_writers=published
     )
     result = transfer_mod.AgentResult.SUCCESS if succeeded else transfer_mod.AgentResult.FAILED
-    session.process_kv_agent_result(7, 0, True, result)
+    _publish_report_tokens(session)
+    session.process_kv_agent_result(
+        7, 0, True, result, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+    )
     session.process_aux_agent_result(7, result)
     assert session.resources_drained()
     assert not session._retirement._claims
@@ -1172,7 +1265,13 @@ def test_late_receive_evidence_cannot_escape_retirement_deadline(
         assert session.close()
     clock.return_value = 11.0
     report = (
-        partial(session.process_kv_agent_result, 7, 0, True)
+        partial(
+            session.process_kv_agent_result,
+            7,
+            0,
+            True,
+            kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+        )
         if payload == "kv"
         else partial(session.process_aux_agent_result, 7)
     )
@@ -1224,10 +1323,24 @@ def test_restored_receive_claim_can_settle_safely_before_original_deadline() -> 
     session, task, aux = _settled_rx_session(watchdog)
     original = task.logical_outcome
     clock.return_value = 11.0
-    session.process_kv_agent_result(7, 0, True, transfer_mod.AgentResult.IN_DOUBT)
+    _publish_report_tokens(session)
+    session.process_kv_agent_result(
+        7,
+        0,
+        True,
+        transfer_mod.AgentResult.IN_DOUBT,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+    )
     assert not session.close()
     clock.return_value = 14.0
-    session.process_kv_agent_result(7, 0, True, transfer_mod.AgentResult.FAILED_QUIESCED)
+    _publish_report_tokens(session)
+    session.process_kv_agent_result(
+        7,
+        0,
+        True,
+        transfer_mod.AgentResult.FAILED_QUIESCED,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+    )
     assert task.logical_outcome is original
     assert session.close()
     assert session.close()
@@ -1246,7 +1359,14 @@ def test_new_ambiguity_after_success_does_not_inherit_expired_request_clock() ->
     original = task.logical_outcome
     assert original.status is SessionStatus.TRANSFERRED
     clock.return_value = 30.0
-    session.process_kv_agent_result(7, 0, True, transfer_mod.AgentResult.IN_DOUBT)
+    _publish_report_tokens(session)
+    session.process_kv_agent_result(
+        7,
+        0,
+        True,
+        transfer_mod.AgentResult.IN_DOUBT,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+    )
     assert task.logical_outcome is original
     assert not session.close()
     watchdog.progress()
@@ -1368,6 +1488,7 @@ def test_shutdown_retires_unpublished_generation_first_session(
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True)) if prepared else None
     if already_failed:
@@ -1502,7 +1623,7 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
     params = DisaggregatedParams(disagg_request_id=4)
     existing = object()
     if direction == "send":
-        sender = SimpleNamespace(
+        owner = SimpleNamespace(
             _retirement_watchdog=watchdog,
             _enforce_physical_ownership=True,
             _sessions_lock=threading.Lock(),
@@ -1514,27 +1635,29 @@ def test_unpublished_constructor_failure_removes_watchdog_owner(
             transfer_mod.TxSession,
             4,
             params,
-            sender,
+            owner,
             aux_buffer=aux,
             overall_timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
     else:
-        receiver = _receiver(watchdog)
-        receiver._shutdown = True
-        receiver._sessions[4] = existing
+        owner = _receiver(watchdog)
+        owner._shutdown = True
+        owner._sessions[4] = existing
         construct = partial(
             transfer_mod.RxSession,
             4,
             params,
-            receiver,
+            owner,
             aux_buffer=aux,
             timeout_s=5.0,
             retirement_watchdog=watchdog,
+            prompt_embeds_digest=None,
         )
     with pytest.raises(RuntimeError):
         construct()
-    assert (sender if direction == "send" else receiver)._sessions[4] is existing
+    assert owner._sessions[4] is existing
     assert not watchdog._owners
     if failure == "session registration":
         aux.free_slot.assert_called_once_with(1)
@@ -1555,6 +1678,7 @@ def test_receiver_timeout_during_blocking_wait_cannot_report_delivery() -> None:
         receiver,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None

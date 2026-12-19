@@ -164,8 +164,8 @@ These rows describe execution, not every test that depends on a shared fixture. 
 |------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible                                                     |
 | Other test bodies and helpers                  | Under `tests/`, the default include patterns select only `test_common/` and `conftest.py`                                                                  |
-| A Ray stage's GPU worker                       | `RayGPUWorker` lives in the opted-out `default_worker.py`                                                                                                  |
-| Multi-GPU / multi-node stages                  | phase 1 collects on single-GPU stages only; the channel design is single-producer, so a multi-node stage would need its address published somewhere shared |
+| Ray stages                                     | excluded from coverage collection                                                                                                                          |
+| Multi-node performance stages                  | excluded from coverage collection |
 | A channel failure inside an inner-pytest batch | `test_unittests_v2` has no `cbts_plugin` (§3's `inner_pytest` row), so nothing records a taint if a subscriber it spawns falls behind                      |
 
 ---
@@ -181,9 +181,18 @@ outcome IS NULL OR outcome != 'passed' OR tainted != 0
 The two terms cover two ways a record can fall short:
 
 - **`outcome`** — a test that did not pass may not have reached the code it normally covers.
+  For the same test and stage, at least one `passed` observation is required, and any
+  failure or error makes the result incomplete. `skipped` observations do not invalidate
+  a pass: a stage retry may skip a test whose passing result it reuses. Skipped-only
+  records remain incomplete, and missing outcomes remain unknown. This reduction is
+  independent of process identity and merge order.
 - **`tainted`** — the context channel could not vouch for the attribution of some rows, or for their
   completeness. `README.md` documents the kinds, the reasons and their scopes; `taint_rows` gives the
   detail per `(process, test)`.
+
+Existing schema-5 artifacts can contain the older view that treats every skip as incomplete.
+The selector reduces their raw `test_result` observations with the same policy, while retaining
+their taint flags; the artifact does not need to be rewritten.
 
 Together they are the only way to detect lost or misattributed data. None of it is visible in the
 rows themselves: the footprint stays large and the usual `py_executor` symbols are still there
@@ -196,11 +205,71 @@ whether or not the record is sound.
 `L0_MergeRequest.groovy` decides pipeline-level eligibility and `isCbtsStage()` decides each stage:
 
 - official post-merge pipeline only (`ENABLE_CBTS_COVERAGE && JOB_NAME ==~ /.*PostMerge.*/`)
-- not a perf stage or a TensorRT / CPP stage
-- single-GPU stages only (name carries no `-<N>_GPUs` / `-<N>_Nodes`)
+- not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
+- single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
+- functional multi-node stages use the configured Slurm GPU and node counts
 - not listed in `CBTS_EXCLUDE_STAGES`
 
-The per-process files ride back inside `results-<stage>.tar.gz`; architecture checkpoints first
-upload `cbts_pystart_report_x86_64.tar.gz` and `cbts_pystart_report_SBSA.tar.gz`, which the selector
-requires and hierarchically merges. The later `Test Coverage` stage merges all files and uploads
-`${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz` for the full report.
+The per-process files ride back inside `results-<stage>.tar.gz`. Post-merge architecture
+checkpoints first upload single-GPU `cbts_pystart_report_x86_64.tar.gz` and
+`cbts_pystart_report_SBSA.tar.gz`.
+Multi-GPU coverage remains in each stage's result archive, including partial data after test
+failures. The later `Test Coverage` stage merges all collected single-GPU and multi-GPU files and
+uploads `${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz` with the final SQLite DB and
+`cbts_report/index.html` summary. The selector reads this final archive; trt_jenkins and forest
+consume the summary. Per-file HTML is generated only when `--full-html` is requested.
+
+
+## Functional multi-node pilot
+
+The twelve measured functional multi-node shards include five
+GB200 2-node shards, three GB300 2-node and three GB300 4-node shards, plus the
+B300 EFA FUNCTIONAL-ONLY shard. Other PerfSanity stages stay excluded. The
+single-node channel, schema and CBTS selection policy are unchanged; the selector
+still preserves multi-node stages/cases at baseline. See README.md for EFA's
+role-local synchronization and global rank identity.
+
+The multi-node launcher creates one pytest coordinator and 8 or 16 persistent MGMN
+service ranks. The coordinator alone receives `CBTS_PROCESS_ROLE=outer_pytest`:
+the assignment is part of the MPI launcher's pytest task command. Aggregated
+runs read `SLURM_NTASKS` and `SLURM_JOB_NUM_NODES`. The EFA stage uses the
+launcher's full-job `totalGpus` and `totalNodes` values across all role-local
+steps. The context marker lives in the coverage data directory.
+
+`multi_node.py` exchanges requests over the existing shared Slurm workspace:
+
+1. Before setup, the coordinator atomically publishes the test context and a
+   unique request token. Each service rank switches context, re-arms PY_START and
+   acknowledges. No MPI calls are made from the collector or its polling thread.
+2. After teardown, each rank acknowledges only after its snapshot is atomically
+   published and contains source touches for that test. The snapshot also carries
+   that flush token in `process_diagnostic`. The coordinator records the requested
+   token in its own SQLite. A received older periodic snapshot lacks the matching
+   proof and is incomplete even if all rank IDs appear somewhere in the data.
+3. Requests have a bounded wait (`CBTS_RANK_TIMEOUT_SECONDS`, default 120 seconds
+   per request). Missing or failed acknowledgments record an `incomplete` taint
+   against the case; they never change its functional pytest result.
+4. The existing compact reducer preserves process identities and diagnostic
+   records through direct, hierarchical and repeated merges. The schema is
+   unchanged. Snapshots are copied inside the save lock so an older periodic save
+   cannot overwrite an already-acknowledged final flush.
+5. Existing Slurm result collection retrieves all `.cbtscov.<stage>*.sqlite` files
+   from the shared workspace before packaging the final stage archive. Proofs
+   are inside SQLite, so the existing archive and final-merge paths carry them.
+
+The final report prints `CBTS multi-node ranks` and writes
+`cbts_report/multi_node_ranks.json`, linked from the HTML index. A complete case
+requires coordinator source touches, a passed and untainted outcome, every configured rank
+with matching final-flush tokens, and the configured number of worker hosts. Extra helper processes,
+PID collisions between nodes and repeated intermediate inputs cannot fill in a
+missing rank proof. The diagnostics do not feed CBTS selection.
+
+### First post-merge verification
+
+On the first official post-merge run, check all twelve stage result archives and
+the final coverage report. For every executed, successful case, require
+`complete: true`, all expected ranks and worker hosts, and no missing flush proof. Verify that the
+pre-merge-labeled and post-merge-labeled cases both appear, allowing for waives,
+result reuse and failures. Compare stage runtime with the uninstrumented run.
+The earlier single-node architecture checkpoint is still uploaded before the
+multi-node job; these new rows belong to the final coverage report.

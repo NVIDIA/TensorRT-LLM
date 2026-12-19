@@ -27,6 +27,7 @@ import pytest
 import torch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from fastapi import HTTPException
 from openai.types.responses import ResponseErrorEvent, ResponseFailedEvent, ResponseStatus
 from starlette.requests import Request
 
@@ -36,7 +37,6 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
 )
 from tensorrt_llm._utils import get_global_steady_clock_now_in_seconds
 from tensorrt_llm.disaggregated_params import DisaggregatedParams as LlmDisaggregatedParams
-from tensorrt_llm.executor.result import Logprob
 from tensorrt_llm.llmapi.disagg_utils import (
     ConditionalDisaggConfig,
     DisaggClusterConfig,
@@ -44,6 +44,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     MinimalInstances,
     ServerRole,
 )
+from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.serve.conversation_id import get_request_routing_id
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterManager, WorkerInfo
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
@@ -102,6 +103,18 @@ def _make_service(schedule_style: str) -> OpenAIDisaggregatedService:
     service._ctx_router = ctx_router
     service._gen_router = gen_router
     return service
+
+
+@pytest.mark.asyncio
+async def test_completion_with_prompt_embeds_is_client_error() -> None:
+    service = _make_service("context_first")
+    service.is_ready = AsyncMock(return_value=True)
+    request = CompletionRequest(model="model", prompt_embeds="AAAA")
+    with pytest.raises(HTTPException) as exc:
+        await service.openai_completion(request)
+    assert exc.value.status_code == 400
+    assert "prompt_embeds" in exc.value.detail
+    service._ctx_router.get_next_server.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -191,6 +204,53 @@ async def test_remote_tail_cold_local_prefill_skips_context_worker(monkeypatch):
     service._ctx_client.send_request.assert_not_awaited()
     gen_request = service._gen_client.send_request.call_args.args[0]
     assert gen_request.disaggregated_params is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "cancel", "before_send"])
+async def test_conditional_disagg_bypass_releases_generation_load(monkeypatch, outcome):
+    """A short local prefill is selected and finished by the same in-process router."""
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = _make_service("context_first")
+    service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=32)
+    server = "gen:8000"
+    router = KvCacheAwareRouter(
+        server_role=ServerRole.GENERATION, servers=[server], tokens_per_block=16
+    )
+    service._gen_router = router
+    service._ctx_client = AsyncMock()
+    monkeypatch.setattr("tensorrt_llm.serve.openai_client.ClientMetricsCollector", mock.Mock())
+    service._gen_client = OpenAIHttpClient(router, ServerRole.GENERATION, session=mock.Mock())
+    monkeypatch.setattr(router, "_poll_server_on_finish", mock.Mock())
+    # A previous successful request has already populated the prefix on GEN.
+    first = CompletionRequest(model="model", prompt=[1] * 64)
+    await router.get_next_server(first)
+    await router.finish_request(first)
+
+    async def generate(server, url, req, *args):
+        assert req.disaggregated_params is None
+        assert router._get_server_load(server) == 1
+        if outcome == "cancel":
+            raise asyncio.CancelledError()
+        yield _make_completion_response("ok", finish_reason="stop", context_only=False).model_dump()
+
+    monkeypatch.setattr(service._gen_client, "_post_with_retry", generate)
+    request = CompletionRequest(model="model", prompt=[1] * 80)
+    if outcome == "before_send":
+        monkeypatch.setattr(
+            service, "_stamp_orig_elapsed", mock.Mock(side_effect=RuntimeError("stamp"))
+        )
+        with pytest.raises(RuntimeError, match="stamp"):
+            await service._send_disagg_request_ctx_first(request)
+    elif outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await service._send_disagg_request_ctx_first(request)
+    else:
+        await service._send_disagg_request_ctx_first(request)
+    service._ctx_client.send_request.assert_not_awaited()
+    assert router._get_server_load(server) == 0
+    assert not router._req_routing_table
+    assert not router._pending_routed_blocks
 
 
 @pytest.mark.asyncio
@@ -345,9 +405,42 @@ def test_get_gen_request_uses_ctx_response_prompt_token_ids_for_chat():
 
     gen_request = service._get_gen_request(request, ctx_response, 42)
 
+    assert isinstance(gen_request, ChatCompletionRequest)
     assert gen_request.prompt_token_ids == ctx_prompt_token_ids
     assert gen_request.disaggregated_params.request_type == "generation_only"
     assert gen_request.conversation_params.conversation_id == "conv-chat"
+
+
+_WEATHER_TOOL = {"type": "function", "function": {"name": "get_weather", "parameters": {}}}
+
+
+def test_stripped_gen_request_keeps_message_level_tools():
+    """gen_strip_message_history keeps the system messages that declare tools.
+
+    The generation worker checks tool_choice="required" against the message-level
+    tools; without the declaring message it rejects the relayed request.
+    """
+    service = _make_service("context_first")
+    service._strip_gen_message_history = True
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "system", "content": "", "tools": [_WEATHER_TOOL]},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "What is the weather in Paris?"},
+        ],
+        tool_choice="required",
+    )
+    ctx_response = _make_chat_response(finish_reason="length", prompt_token_ids=[101, 102, 103])
+
+    gen_request = service._get_gen_request(request, ctx_response, 42)
+
+    assert isinstance(gen_request, ChatCompletionRequest)
+    assert [message["role"] for message in gen_request.messages] == ["system", "user"]
+    assert gen_request.messages[0]["tools"] == [_WEATHER_TOOL]
+    relayed = ChatCompletionRequest.model_validate(gen_request.model_dump(exclude_unset=True))
+    assert relayed.tool_choice == "required"
 
 
 def test_get_ctx_request_preserves_conversation_params_on_wire():
@@ -557,17 +650,19 @@ async def test_subagent_affinity_http_worker_adp_placement(
             conversation = kwargs["conversation_params"]
             scheduling = kwargs["scheduling_params"]
             item = SimpleNamespace(
+                id=len(observed[role]),
+                num_input_tokens=3,
                 request=SimpleNamespace(
                     py_conversation_params=conversation,
                     py_scheduling_params=scheduling,
-                )
+                ),
             )
             assignments, _ = router.route_requests(states, [item], max_num_active_requests=32)
             rank = next(rank for rank, items in assignments.items() if items)
             observed[role].append(
                 (conversation.conversation_id, scheduling.subagent_affinity_id, rank)
             )
-            return SimpleNamespace(prompt_token_ids=[1, 2, 3])
+            return SimpleNamespace(request_id=1, prompt_token_ids=[1, 2, 3])
 
         server = object.__new__(OpenAIServer)
         server.server_role = role if configured_role else None
@@ -725,16 +820,18 @@ async def test_is_ready_waits_for_router_preparation():
     )
     # Readiness now lives on the DisaggCoordinatorService the service holds.
     local = service._coordinator
+    assert isinstance(local, DisaggCoordinatorService)
     local._disagg_cluster_manager = cluster_manager
 
     cluster_manager._current_ctx_workers["ctx"] = WorkerInfo(
         worker_id="ctx", role=ServerRole.CONTEXT
     )
-    local._ctx_router = SimpleNamespace(num_prepared_servers=0)
+    ctx_router = SimpleNamespace(num_prepared_servers=0)
+    local._ctx_router = ctx_router
     local._gen_router = SimpleNamespace(num_prepared_servers=1)
     assert await service.is_ready() is False
 
-    local._ctx_router.num_prepared_servers = 1
+    ctx_router.num_prepared_servers = 1
     assert await service.is_ready() is False
 
     cluster_manager._current_gen_workers["gen"] = WorkerInfo(
@@ -839,6 +936,7 @@ async def test_send_disagg_request(monkeypatch, stream, schedule_style):
             chunks = [chunk async for chunk in result]
             assert chunks == stream_chunks
         else:
+            assert isinstance(result, CompletionResponse)
             print(
                 f"[usage_check] disagg service result: "
                 f"prompt_tokens={result.usage.prompt_tokens}, "
@@ -1047,6 +1145,51 @@ async def test_gen_request_carries_orig_elapsed(monkeypatch, schedule_style):
     # The context request does not carry it.
     ctx_req = service._ctx_client.send_request.call_args.args[0]
     assert ctx_req.disaggregated_params.orig_elapsed_s is None
+
+
+@pytest.mark.asyncio
+async def test_gen_placement_sees_orig_elapsed_after_the_context_phase(monkeypatch):
+    """The GEN router sees the time since arrival; the GEN request is stamped again after placement.
+
+    A pooled router ages the request by it and bounds the wait by the KV transfer timeout.
+    """
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = _make_service("context_first")
+    service._ctx_client = AsyncMock()
+    service._gen_client = AsyncMock()
+    service._ctx_router.get_next_server = AsyncMock(return_value=("ctx:9000", {"server_info": {}}))
+    at_placement = []
+
+    async def _place(req, *_args, **_kwargs):
+        at_placement.append(req.disaggregated_params.orig_elapsed_s)
+        await asyncio.sleep(0.05)
+        return "gen:9001", {"server_info": {}}
+
+    service._gen_router.get_next_server = AsyncMock(side_effect=_place)
+    service._ctx_client.send_request = AsyncMock(
+        side_effect=lambda req, *a, **k: _make_completion_response(
+            "",
+            finish_reason="length",
+            disagg_request_id=req.disaggregated_params.disagg_request_id,
+            context_only=True,
+        )
+    )
+    service._gen_client.send_request = AsyncMock(
+        side_effect=lambda req, *a, **k: _make_completion_response(
+            "done",
+            finish_reason="stop",
+            disagg_request_id=req.disaggregated_params.disagg_request_id,
+            context_only=False,
+        )
+    )
+    hooks = mock.Mock()
+    hooks.request_arrival_time = get_global_steady_clock_now_in_seconds() - 5.0
+
+    await service._send_disagg_request(CompletionRequest(model="test-model", prompt="hello"), hooks)
+
+    assert len(at_placement) == 1 and 5.0 <= at_placement[0] < 60.0
+    sent = service._gen_client.send_request.call_args.args[0].disaggregated_params.orig_elapsed_s
+    assert sent > at_placement[0] + 0.04
 
 
 def test_orig_elapsed_arrival_fallback():
@@ -1363,6 +1506,66 @@ def generation_first_stream_service():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", [0, 60])
+@pytest.mark.parametrize("failure", [None, "prepare", "send"])
+async def test_gen_first_context_reservation(
+    generation_first_stream_service, ttl, failure, monkeypatch
+):
+    from tensorrt_llm.serve.router import ConversationRouter
+
+    service = generation_first_stream_service
+    router = ConversationRouter(server_role=None, servers=["ctx"], active_kv_ttl_s=ttl)
+    service._ctx_router = router
+    selected = []
+    select = router.get_next_server
+
+    async def tokenize(req, **kwargs):
+        selected.append(req)
+        req.prompt = [1, 2, 3]
+        return await select(req, **kwargs)
+
+    async def dispatch(req, **kwargs):
+        assert req is selected[-1]
+        assert req.stream is False
+        assert req.disaggregated_params.request_type == "context_only"
+        await router.finish_request(req)
+
+    monkeypatch.setattr(router, "get_next_server", tokenize)
+    service._ctx_client.send_request.side_effect = dispatch
+    if failure == "prepare":
+        monkeypatch.setattr(
+            service, "_get_gen_request", mock.Mock(side_effect=ValueError("prepare"))
+        )
+    elif failure == "send":
+        service._gen_client.send_request.side_effect = ValueError("send")
+    else:
+        service._gen_client.send_request.return_value = AsyncMock()
+    request = CompletionRequest(
+        model="m",
+        prompt="hello",
+        stream=True,
+        conversation_params=ConversationParams(conversation_id="c"),
+    )
+    if failure:
+        with pytest.raises(ValueError, match=failure):
+            await service._send_disagg_request(request)
+        service._ctx_client.send_request.assert_not_called()
+        assert not router._active_kv_convs
+    else:
+        response = await service._send_disagg_request(request)
+        await response.aclose()
+        gen = service._gen_client.send_request.call_args.args[0]
+        assert gen.prompt == [1, 2, 3]
+        assert gen.stream is True
+        assert gen.disaggregated_params.request_type == "generation_only"
+    assert selected[0] is not request
+    assert not router._req_routing_table
+    assert not router._req_content_entry
+    assert not router._active_kv_undo
+    assert router._server_inflight_reqs["ctx"] == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
 async def test_gen_first_context_failure_closes_stream(generation_first_stream_service, error_type):
     service = generation_first_stream_service
@@ -1454,6 +1657,7 @@ async def test_gen_first_sse_error_after_ctx_completion(
     response = await service._send_disagg_request(
         CompletionRequest(model="test-model", prompt="hello", stream=True)
     )
+    assert isinstance(response, AsyncGenerator)
     try:
         release.set()
         assert [chunk async for chunk in response] == expected
@@ -1573,6 +1777,7 @@ async def test_gen_first_completed_stream_waits_for_ctx(
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
         if response is not None:
+            assert isinstance(response, AsyncGenerator)
             await response.aclose()
 
 
@@ -1725,6 +1930,7 @@ async def test_gen_first_sse_error_cancels_ctx_before_done(
         service._send_disagg_request(request),
         timeout=2,
     )
+    assert isinstance(response, AsyncGenerator)
     try:
         assert ctx_closed.is_set()
         assert not gen_release.is_set()
@@ -1841,6 +2047,7 @@ async def test_gen_first_stream_failure_after_handoff(
     response = await service._send_disagg_request(
         CompletionRequest(model="test-model", prompt="hello", stream=True)
     )
+    assert isinstance(response, AsyncGenerator)
     try:
         assert await asyncio.wait_for(response.__anext__(), timeout=2) == b'data: "first"\n\n'
         fail.set()
@@ -1954,6 +2161,7 @@ async def test_gen_first_completed_response_survives_ctx_error(
             response = await asyncio.wait_for(pending, timeout=2)
             assert response is expected
             if protocol == "responses":
+                assert isinstance(response, ResponsesResponse)
                 assert response.status == finish_reason
             else:
                 assert response.choices[0].finish_reason == finish_reason

@@ -20,8 +20,11 @@ class ExecutorEffects(Protocol):
     """
 
     def terminate_request(self, request: LlmRequest) -> None:
-        """Release the request's resources and routing; the executor decides
-        whether PP termination consensus applies."""
+        """Request terminal teardown, retaining resources and routing until safe.
+
+        The executor may defer for response publication, transfer ownership or
+        PP consensus, and retries when those conditions clear.
+        """
         ...
 
     def stage_transfer_response(

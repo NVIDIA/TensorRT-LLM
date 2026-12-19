@@ -24,10 +24,13 @@ from .api_router import attach_render_routes, mount_render_endpoints, render_end
 from .chat import (
     PreparedChat,
     arender_chat,
+    prefer_native_ids_for_chat,
     prepare_chat_request,
+    prompt_tokens_excluded_from_usage,
     render_chat,
     render_chat_for_length,
     render_conversation,
+    render_conversation_with_media,
     tokenize_rendered,
 )
 from .fingerprint import (
@@ -37,6 +40,7 @@ from .fingerprint import (
     fingerprints_match,
     worker_resolves_thinking,
 )
+from .prompt_embeds import resource_continuation, resource_tokenizer, splice_chat_prompt_embeds
 from .prompt_types import (
     RENDERED_REQUEST_SCHEMA_VERSION,
     HarmonyConversionError,
@@ -69,11 +73,17 @@ __all__ = [
     "fingerprints_match",
     "harmony_enabled_for",
     "mount_render_endpoints",
+    "prefer_native_ids_for_chat",
     "prepare_chat_request",
+    "prompt_tokens_excluded_from_usage",
     "render_chat",
     "render_chat_for_length",
     "render_conversation",
+    "render_conversation_with_media",
     "render_endpoints_enabled",
+    "resource_continuation",
+    "resource_tokenizer",
+    "splice_chat_prompt_embeds",
     "tokenize_rendered",
     "worker_resolves_thinking",
 ]

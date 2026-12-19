@@ -24,7 +24,11 @@ from tensorrt_llm._torch.disaggregation.resource.kv_extractor import (
     KVRegionExtractorV1,
     build_page_table_from_manager,
 )
-from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    AttentionLayerGroup,
+    CacheKind,
+    MapperKind,
+)
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_global_layer_ids,
     get_layer_byte_ranges,
@@ -53,6 +57,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     Mapping,
 )
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig as KvCacheConfigV2
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, LayerId, SsmLayerConfig
 
 
 class DummyRankInfo:
@@ -197,7 +202,8 @@ def test_build_page_table():
     assert page_table.layer_groups is not None
     assert len(page_table.layer_groups) == get_num_layer_groups(page_table)
     assert len(get_global_layer_ids(page_table.layer_groups[0])) > 0
-    assert page_table.layer_groups[0].kv_head_num_per_rank == num_kv_heads
+    assert isinstance(lg, AttentionLayerGroup)
+    assert lg.kv_head_num_per_rank == num_kv_heads
 
     layer_to_lg = get_layer_to_layer_group(page_table)
     assert layer_to_lg is not None
@@ -251,7 +257,7 @@ def test_layer_group_meta_serialization():
     d = page_table.to_dict()
     restored = KVCachePageTable.from_dict(d)
     restored_lg = restored.layer_groups[0]
-    assert isinstance(restored.layer_groups[0], AttentionLayerGroup)
+    assert isinstance(restored_lg, AttentionLayerGroup)
     assert restored_lg.sliding_window_size == 512
     assert restored_lg.kv_head_num_per_rank == 4
     assert len(restored_lg.local_layers) == 2
@@ -262,7 +268,15 @@ def test_layer_group_meta_serialization():
     assert KVCachePageTable.from_dict(d).layer_groups[0].pool_views[0].num_kv_heads is None
 
 
-def _make_fake_v2_manager(attrs, role_mapper_kinds, *, num_pools=1, slot_bytes_list=(640,)):
+def _make_fake_v2_manager(
+    attrs,
+    role_mapper_kinds,
+    *,
+    num_pools=1,
+    slot_bytes_list=(640,),
+    num_locality_domains=1,
+    mapped_ranges=None,
+):
     """Build a minimal duck-typed KVCacheManagerV2 for _build_page_table_v2.
 
     ``attrs`` keeps the storage-layer shape ``{(layer_id, role):
@@ -300,7 +314,13 @@ def _make_fake_v2_manager(attrs, role_mapper_kinds, *, num_pools=1, slot_bytes_l
         pool_group_index=0,
         num_slots=4,
         pools=[
-            SimpleNamespace(pool_index=pi, base_address=base, slot_bytes=sb)
+            SimpleNamespace(
+                pool_index=pi,
+                base_address=base,
+                slot_bytes=sb,
+                storage_medium=CacheTier.GPU_MEM,
+                mapped_ranges=mapped_ranges,
+            )
             for pi, sb in enumerate(slot_bytes_list)
         ],
         slot_desc=SimpleNamespace(
@@ -309,7 +329,9 @@ def _make_fake_v2_manager(attrs, role_mapper_kinds, *, num_pools=1, slot_bytes_l
     )
 
     impl = SimpleNamespace(
-        layer_grouping=((0, 1),),
+        buffer_grouping=(
+            [buffer for coalesced in coalesced_buffers for buffer in coalesced.buffer_ids],
+        ),
         init_config=SimpleNamespace(
             tokens_per_block=16,
             layers=[SimpleNamespace(window_size=None), SimpleNamespace(window_size=None)],
@@ -318,15 +340,48 @@ def _make_fake_v2_manager(attrs, role_mapper_kinds, *, num_pools=1, slot_bytes_l
     )
     return Mock(
         spec=KVCacheManagerV2,
+        dkv=None,
+        independent_draft_layer_ids=frozenset(),
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,
         pp_layers=[0, 1],
         layer_offsets={0: 0, 1: 1},
         num_kv_heads_per_layer=[1, 1],
+        mixed_precision_high_layers={},
+        num_locality_domains=num_locality_domains,
         get_disagg_role_mapper_kinds=lambda: role_mapper_kinds,
         get_disagg_role_layouts=lambda: {},
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_locality_domains", [1, 2])
+def test_v2_builder_emits_mapped_ranges_only_for_localized_pools(num_locality_domains):
+    """A non-localized pool is fully backed: no ranges, and the wire format is unchanged."""
+    from types import SimpleNamespace
+
+    attrs = {
+        (0, Role.KEY): SimpleNamespace(life_cycle_id=0, pool_index=0, offset=0, size=128),
+        (0, Role.VALUE): SimpleNamespace(life_cycle_id=0, pool_index=0, offset=128, size=128),
+        (1, Role.KEY): SimpleNamespace(life_cycle_id=0, pool_index=0, offset=256, size=128),
+        (1, Role.VALUE): SimpleNamespace(life_cycle_id=0, pool_index=0, offset=384, size=128),
+    }
+    ranges = ((0, 1024), (2048, 3072))
+    manager = _make_fake_v2_manager(
+        attrs,
+        {Role.ALL: MapperKind.NHD},
+        slot_bytes_list=(512,),
+        num_locality_domains=num_locality_domains,
+        mapped_ranges=ranges,
+    )
+
+    pool = build_page_table_from_manager(manager).pool_groups[0].pools[0]
+    if num_locality_domains == 1:
+        assert pool.mapped_ranges is None
+        assert "mapped_ranges" not in pool.to_dict()
+    else:
+        assert pool.mapped_ranges == ranges
 
 
 @pytest.mark.cpu_only
@@ -484,39 +539,59 @@ def test_v2_builder_resolves_virtual_layer_heads(
 
 
 @pytest.mark.cpu_only
-def test_v2_builder_resolves_mixed_precision_twin_heads() -> None:
+@pytest.mark.parametrize("virtual_layers", [False, True])
+def test_v2_builder_resolves_mixed_precision_high_layer_heads(virtual_layers: bool) -> None:
+    """Each mixed-precision high layer takes the KV-head count of the layer it belongs to.
+
+    As a mixed-precision manager does, the fake appends both high layers as one layer group,
+    records them in ``mixed_precision_high_layers``, and names and partitions them with the
+    manager's own methods. With ``virtual_layers`` it also has the virtual layer mapping of its
+    own layers, as DeepSeek-V4 does.
+    """
     from enum import IntEnum
     from types import SimpleNamespace
 
     class AttentionKind(IntEnum):
         PRIMARY = 0
-        HIGH_PRECISION = 1
 
+    high_layers = (2, 3)
     attrs = {
-        (3, Role.KEY): SimpleNamespace(life_cycle_id=0, pool_index=0, offset=0, size=128),
-        (3, Role.VALUE): SimpleNamespace(life_cycle_id=0, pool_index=0, offset=128, size=128),
+        (layer, role): SimpleNamespace(
+            life_cycle_id=0, pool_index=0, offset=(2 * index + role_index) * 128, size=128
+        )
+        for index, layer in enumerate(high_layers)
+        for role_index, role in enumerate((Role.KEY, Role.VALUE))
     }
-    manager = _make_fake_v2_manager(attrs, {Role.ALL: MapperKind.INDEXED}, slot_bytes_list=(256,))
-    manager.impl.layer_grouping = ((3,),)
+    manager = _make_fake_v2_manager(attrs, {Role.ALL: MapperKind.INDEXED}, slot_bytes_list=(512,))
+    manager.layer_specs = None
+    manager._layer_ids_by_group = [list(high_layers)]
     manager.impl.init_config.layers.extend(
         [SimpleNamespace(window_size=128), SimpleNamespace(window_size=128)]
     )
     manager.pp_layers = [20, 22]
     manager.layer_offsets = {20: 0, 22: 1}
     manager.num_kv_heads_per_layer = [8, 2]
-    manager._layer_attn_to_layer_id = {
-        (20, AttentionKind.PRIMARY): 0,
-        (22, AttentionKind.PRIMARY): 1,
-        (20, AttentionKind.HIGH_PRECISION): 2,
-        (22, AttentionKind.HIGH_PRECISION): 3,
-    }
+    manager.mixed_precision_high_layers = {0: 2, 1: 3}
+    if virtual_layers:
+        manager._layer_attn_to_layer_id = {
+            (20, AttentionKind.PRIMARY): 0,
+            (22, AttentionKind.PRIMARY): 1,
+        }
+    manager.get_disagg_global_layer_ids = (
+        KVCacheManagerV2._mixed_precision_global_layer_ids.__get__(manager)
+    )
+    manager.get_disagg_pool_view_partition = (
+        KVCacheManagerV2.get_disagg_pool_view_partition.__get__(manager)
+    )
 
     layer_group = build_page_table_from_manager(manager).layer_groups[0]
 
-    assert layer_group.kv_head_num_per_rank == 2
+    # The high layer of model layer L is global layer 2L + 1.
+    assert [layer.global_layer_id for layer in layer_group.local_layers] == [41, 45]
+    assert [get_unique_layers(view) for view in layer_group.pool_views] == [{2}, {3}]
+    assert [view.num_kv_heads for view in layer_group.pool_views] == [8, 2]
+    assert isinstance(layer_group, AttentionLayerGroup)
     assert layer_group.sliding_window_size == 128
-    assert layer_group.local_layers[0].global_layer_id == 45
-    assert layer_group.pool_views[0].num_kv_heads == 2
 
 
 @pytest.mark.cpu_only
@@ -570,6 +645,7 @@ def test_v2_builder_accepts_replicated_only_layer_group_without_head_count() -> 
 
     layer_group = build_page_table_from_manager(manager).layer_groups[0]
 
+    assert isinstance(layer_group, AttentionLayerGroup)
     assert layer_group.kv_head_num_per_rank == 0
     assert len(layer_group.pool_views) == 1
     assert layer_group.pool_views[0].mapper_kind == MapperKind.REPLICATED
@@ -592,6 +668,48 @@ def test_v2_builder_splits_mixed_heads_without_view_partition() -> None:
     views = build_page_table_from_manager(manager).layer_groups[0].pool_views
     assert [view.num_kv_heads for view in views] == [2, 1]
     assert [get_unique_layers(view) for view in views] == [{0}, {1}]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("virtual_layers", [False, True])
+def test_v2_builder_resolves_mixed_precision_high_pool_heads(virtual_layers: bool) -> None:
+    from enum import IntEnum
+    from types import SimpleNamespace
+
+    class AttentionKind(IntEnum):
+        PRIMARY = 0
+        COMPRESSED = 1
+
+    high_layers = (3, 4) if virtual_layers else (2, 3)
+    attrs = {
+        (layer, role): SimpleNamespace(
+            life_cycle_id=0, pool_index=0, offset=(2 * index + role_index) * 128, size=128
+        )
+        for index, layer in enumerate(high_layers)
+        for role_index, role in enumerate((Role.KEY, Role.VALUE))
+    }
+    manager = _make_fake_v2_manager(attrs, {Role.ALL: MapperKind.INDEXED}, slot_bytes_list=(512,))
+    manager.impl.layer_grouping = (high_layers,)
+    manager.impl.init_config.layers = [
+        SimpleNamespace(window_size=None) for _ in range(high_layers[-1] + 1)
+    ]
+    manager.pp_layers = [20, 21]
+    manager.layer_offsets = {20: 0, 21: 1}
+    manager.num_kv_heads_per_layer = [2, 1]
+    manager.mixed_precision_high_layers = dict(enumerate(high_layers))
+    manager.get_disagg_global_layer_ids = lambda _: [41, 43]
+    if virtual_layers:
+        # Local model layer 1 owns the second high pool, while virtual storage layer 1
+        # belongs to model layer 20. Resolving the high owner through this map is wrong.
+        manager._layer_attn_to_layer_id = {
+            (20, AttentionKind.PRIMARY): 0,
+            (20, AttentionKind.COMPRESSED): 1,
+            (21, AttentionKind.PRIMARY): 2,
+        }
+
+    views = build_page_table_from_manager(manager).layer_groups[0].pool_views
+    assert [view.num_kv_heads for view in views] == [2, 1]
+    assert [get_unique_layers(view) for view in views] == [{layer} for layer in high_layers]
 
 
 @pytest.mark.cpu_only
@@ -839,8 +957,12 @@ def _make_fake_v2_mamba_manager(*, ple_on_layer=1):
         pool_group_index=0,
         num_slots=4,
         pools=[
-            SimpleNamespace(pool_index=0, base_address=0x10000, slot_bytes=256),
-            SimpleNamespace(pool_index=1, base_address=0x20000, slot_bytes=32),
+            SimpleNamespace(
+                pool_index=0, base_address=0x10000, slot_bytes=256, storage_medium=CacheTier.GPU_MEM
+            ),
+            SimpleNamespace(
+                pool_index=1, base_address=0x20000, slot_bytes=32, storage_medium=CacheTier.GPU_MEM
+            ),
         ],
         slot_desc=SimpleNamespace(
             variants=[
@@ -868,7 +990,11 @@ def _make_fake_v2_mamba_manager(*, ple_on_layer=1):
     attention_pg = SimpleNamespace(
         pool_group_index=1,
         num_slots=8,
-        pools=[SimpleNamespace(pool_index=0, base_address=0x30000, slot_bytes=128)],
+        pools=[
+            SimpleNamespace(
+                pool_index=0, base_address=0x30000, slot_bytes=128, storage_medium=CacheTier.GPU_MEM
+            )
+        ],
         slot_desc=SimpleNamespace(
             variants=[
                 SimpleNamespace(
@@ -886,10 +1012,22 @@ def _make_fake_v2_mamba_manager(*, ple_on_layer=1):
 
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager.impl = SimpleNamespace(
-        layer_grouping=((0, 1), (2,)),
+        buffer_grouping=tuple(
+            [
+                buffer
+                for variant in pg.slot_desc.variants
+                for coalesced in variant.coalesced_buffers
+                for buffer in coalesced.buffer_ids
+            ]
+            for pg in (recurrent_pg, attention_pg)
+        ),
         init_config=SimpleNamespace(
             tokens_per_block=16,
-            layers=[SimpleNamespace(window_size=None) for _ in range(3)],
+            layers=[
+                SsmLayerConfig(layer_id=LayerId(0), buffers=[]),
+                SsmLayerConfig(layer_id=LayerId(1), buffers=[]),
+                SimpleNamespace(window_size=None),
+            ],
         ),
         pool_group_descs=[recurrent_pg, attention_pg],
     )
@@ -971,11 +1109,15 @@ def test_v2_builder_describes_recurrent_life_cycle_from_descriptors():
     view_index = {pv.pool_role: idx for idx, pv in enumerate(recurrent.pool_views)}
     conv_idx = view_index[MAMBA_CONV_ROLE]
     ple_idx = view_index[frozenset({str(PLE_NGRAM_CONTEXT)})]
-    assert extractor.extract_slot(2, 0, conv_idx).memory.ptrs.tolist() == [
+    conv_memory = extractor.extract_slot(2, 0, conv_idx).memory
+    assert isinstance(conv_memory, MemRegionGroup)
+    assert conv_memory.ptrs.tolist() == [
         0x10000 + 2 * 256 + 64,
         0x10000 + 2 * 256 + 192,
     ]
-    assert extractor.extract_slot(3, 0, ple_idx).memory.ptrs.tolist() == [0x20000 + 3 * 32]
+    ple_memory = extractor.extract_slot(3, 0, ple_idx).memory
+    assert isinstance(ple_memory, MemRegionGroup)
+    assert ple_memory.ptrs.tolist() == [0x20000 + 3 * 32]
 
     # Attention life cycle is untouched by the recurrent one.
     assert attention.pool_group_idx == 1
@@ -1007,6 +1149,81 @@ def test_v2_builder_rejects_section_bytes_that_do_not_cover_the_layer():
     manager.conv_section_dims = [2, 2, 2]  # 48 bytes, but the conv buffer is 64
     with pytest.raises(ValueError, match="do not sum to bytes_per_layer"):
         build_page_table_from_manager(manager)
+
+
+def test_v2_builder_identifies_state_groups_from_ssm_layer_config() -> None:
+    """STATE classification follows SsmLayerConfig without checking manager class."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.disaggregation.resource.page import MambaLayerGroup
+
+    attrs = {
+        (0, MambaRole.SSM_STATE): SimpleNamespace(pool_index=0, offset=0, size=64),
+        (1, MambaRole.SSM_STATE): SimpleNamespace(pool_index=0, offset=64, size=64),
+    }
+    manager = _make_fake_v2_manager(
+        attrs,
+        {Role.ALL: MapperKind.INDEXED},
+        slot_bytes_list=(128,),
+    )
+    manager.impl.init_config.layers = [
+        SsmLayerConfig(layer_id=LayerId(0), buffers=[]),
+        SsmLayerConfig(layer_id=LayerId(1), buffers=[]),
+    ]
+    page_table = build_page_table_from_manager(manager)
+    assert isinstance(page_table.layer_groups[0], MambaLayerGroup)
+
+    manager.impl.init_config.layers = [
+        SsmLayerConfig(layer_id=LayerId(0), buffers=[]),
+        SimpleNamespace(window_size=None),
+    ]
+    with pytest.raises(ValueError, match="mixes recurrent and attention layers"):
+        build_page_table_from_manager(manager)
+
+
+def test_describe_local_reads_state_slot_through_manager_api() -> None:
+    """Transceiver queries get_request_state_slot with the group index and rejects missing slots."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable, MambaLayerGroup
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+    recorded: list[tuple[int, int]] = []
+
+    class _Manager:
+        def __init__(self, slot: int | None) -> None:
+            self._slot = slot
+
+        def get_request_state_slot(self, request_id: int, layer_group_id: int) -> int | None:
+            recorded.append((request_id, layer_group_id))
+            return self._slot if layer_group_id == 1 else None
+
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._kv_cache_manager = _Manager(7)
+    transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=16)
+    transceiver._page_table = KVCachePageTable(
+        tokens_per_block=16,
+        layer_groups=[
+            MambaLayerGroup(pool_group_idx=0, local_layers=[], pool_views=[]),
+            MambaLayerGroup(pool_group_idx=1, local_layers=[], pool_views=[SimpleNamespace()]),
+        ],
+        pool_groups=[],
+    )
+    req = SimpleNamespace(py_request_id=42, prompt_len=32, is_generation_only_request=False)
+
+    chunk = KvCacheTransceiverV2._describe_local(transceiver, req)
+
+    assert recorded == [(42, 1)]
+    assert chunk.block_ids_per_layer_groups[0].tolist() == []
+    assert chunk.block_ids_per_layer_groups[1].tolist() == [7]
+
+    # A viewed STATE group with no active slot must raise rather than silently skip transfer.
+    transceiver._kv_cache_manager = _Manager(None)
+    with pytest.raises(
+        RuntimeError,
+        match="request 42 has no active recurrent-state slot in layer group 1",
+    ):
+        KvCacheTransceiverV2._describe_local(transceiver, req)
 
 
 def test_v2_mamba_registration_uses_coalesced_physical_pool():

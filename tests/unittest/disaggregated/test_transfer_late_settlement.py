@@ -29,6 +29,14 @@ from tensorrt_llm._torch.disaggregation.native.extent import Cancelled, Chunk, F
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
+_KV_RESULT_REPORT_TOKEN = b"report-token-123"
+
+
+def _publish_report_tokens(session, ranks=range(16)):
+    """Publish the per-writer report tokens that Receiver.dispatch_task mints."""
+    for task in getattr(session, "_kv_tasks", []):
+        task._kv_result_report_tokens = {int(r): _KV_RESULT_REPORT_TOKEN for r in ranks}
+
 
 def _params() -> DisaggregatedParams:
     return DisaggregatedParams(
@@ -236,11 +244,16 @@ def test_sender_late_done_reports_physical_failure_only(
     )
     sender._sessions[401] = session
     if not auxiliary:
+        assert isinstance(task, transfer_mod.KVSendTask)
         task.expected_transfers = 1
     status = Mock(wait=Mock(return_value=False), is_completed=Mock(return_value=False))
     status.last_status_str.return_value = "ERROR"
-    sender._agent = SimpleNamespace(name="nixl", submit_transfer_requests=lambda request: status)
-    request = SimpleNamespace(op="WRITE", remote_name="gen")
+    sender._agent = SimpleNamespace(
+        name="nixl",
+        submit_transfer_requests=lambda request: status,
+        check_remote_descs=lambda _name, _descs: True,
+    )
+    request = SimpleNamespace(op="WRITE", remote_name="gen", dst_descs=None)
     monkeypatch.setattr(transfer_mod.Sender, "_make_agent_request", Mock(return_value=request))
     dealer = Mock()
     sender._get_result_dealer = Mock(return_value=dealer)
@@ -258,6 +271,7 @@ def test_sender_late_done_reports_physical_failure_only(
         receiver_slice_id=3,
         is_last_slice=False,
         meta_type=transfer_mod.WriteMetaType.AUX if auxiliary else transfer_mod.WriteMetaType.KV,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     assert task.begin_physical_operation(7)
     if auxiliary:
@@ -284,8 +298,11 @@ def test_sender_late_done_reports_physical_failure_only(
     assert not sender._pending_settlements[0]
     assert dealer.send.call_count == 2
     messages = [call.args[0] for call in dealer.send.call_args_list]
+    # Both reports echo the writer's token, or the receiver drops them.
+    assert [bytes(message[-1]) for message in messages] == [_KV_RESULT_REPORT_TOKEN] * 2
     if auxiliary:
-        assert [message[-1].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
+        assert [message[3].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
+        assert isinstance(task, transfer_mod.AuxSendTask)
         assert task._transfer_count == 1
         session._claim_aux_terminal_result.assert_called_once_with(7)
     else:
@@ -295,6 +312,7 @@ def test_sender_late_done_reports_physical_failure_only(
             transfer_mod.AgentResult.FAILED_QUIESCED,
         ]
         assert decoded[1][:3] == (7, 401, 3)
+        assert isinstance(task, transfer_mod.KVSendTask)
         assert task.transferred_count == 1
 
 
@@ -308,14 +326,19 @@ def test_receiver_late_settlement_retains_logical_failure_and_quarantine(auxilia
     receiver._shutdown = False
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
-    session = transfer_mod.RxSession(request_id=401, params=_params(), receiver=receiver)
+    session = transfer_mod.RxSession(
+        request_id=401, params=_params(), receiver=receiver, prompt_embeds_digest=None
+    )
     task = session.prepare_receive(_chunk())
     assert task is not None
     task.expected_transfers = 1
     assert session.try_begin_transfer(task.slice_id, set(), writer_cohort={7})
     result = transfer_mod.AgentResult
     if auxiliary:
-        session.process_kv_agent_result(7, 0, True, result.FAILED)
+        _publish_report_tokens(session)
+        session.process_kv_agent_result(
+            7, 0, True, result.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        )
     else:
         session.process_aux_agent_result(7, result.FAILED)
 
@@ -323,7 +346,10 @@ def test_receiver_late_settlement_retains_logical_failure_and_quarantine(auxilia
         if auxiliary:
             session.process_aux_agent_result(7, status)
         else:
-            session.process_kv_agent_result(7, 0, True, status)
+            _publish_report_tokens(session)
+            session.process_kv_agent_result(
+                7, 0, True, status, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+            )
 
     report(result.IN_DOUBT)
     error = session.exception
@@ -360,8 +386,16 @@ def test_settlement_retries_in_order() -> None:
         dst_ptrs=np.array([]),
         sizes=np.array([]),
         receiver_slice_id=3,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
-    initial = transfer_mod._make_kv_result_msg(7, 401, 3, False, transfer_mod.AgentResult.IN_DOUBT)
+    initial = transfer_mod._make_kv_result_msg(
+        7,
+        401,
+        3,
+        False,
+        transfer_mod.AgentResult.IN_DOUBT,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+    )
     dealer = Mock()
     dealer.send.side_effect = [RuntimeError("initial send"), None, RuntimeError("late send"), None]
     sender._get_result_dealer = Mock(return_value=dealer)
@@ -381,6 +415,8 @@ def test_settlement_retries_in_order() -> None:
         for call in dealer.send.call_args_list
     ]
     assert codes == [2, 2, 3, 3]
+    tokens = [call.args[0][2] for call in dealer.send.call_args_list]
+    assert tokens == [_KV_RESULT_REPORT_TOKEN] * 4
     sender._shutdown = True
 
 
@@ -397,7 +433,9 @@ def test_committed_session_outcome_survives_late_settlement(
         sender = Mock()
         sender._enforce_physical_ownership = True
         sender._get_req_info.return_value = {}
-        session = transfer_mod.TxSession(request_id=401, params=_params(), sender=sender)
+        session = transfer_mod.TxSession(
+            request_id=401, params=_params(), sender=sender, prompt_embeds_digest=None
+        )
         session.send(_chunk())
         task = session.kv_tasks[0]
         task.expected_transfers = 1
@@ -410,7 +448,9 @@ def test_committed_session_outcome_survives_late_settlement(
         receiver._enforce_physical_ownership = True
         receiver._ownership_poisoned = None
         receiver._get_ownership_admission_lock.return_value = threading.Lock()
-        session = transfer_mod.RxSession(request_id=401, params=_params(), receiver=receiver)
+        session = transfer_mod.RxSession(
+            request_id=401, params=_params(), receiver=receiver, prompt_embeds_digest=None
+        )
         task = session.prepare_receive(_chunk())
         assert task is not None
         task.expected_transfers = 1
@@ -419,27 +459,45 @@ def test_committed_session_outcome_survives_late_settlement(
     if cancelled:
         assert session.cancel_local(by_peer=terminal_kind == "peer_cancel")
     if direction == "send":
+        assert isinstance(task, transfer_mod.KVSendTask)
         task.mark_physical_operation_in_doubt(7)
         task.fail(RuntimeError("backend outcome ambiguous"))
     else:
-        session.process_kv_agent_result(7, 0, True, transfer_mod.AgentResult.IN_DOUBT)
+        assert isinstance(session, transfer_mod.RxSession)
+        _publish_report_tokens(session)
+        session.process_kv_agent_result(
+            7,
+            0,
+            True,
+            transfer_mod.AgentResult.IN_DOUBT,
+            kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+        )
     handle = TaskHandle(session, task, token_end=16)
     expected_type = Cancelled if cancelled else Failed
     if poll_early:
         early_outcome = handle.poll()
         assert isinstance(early_outcome, expected_type)
-        if cancelled:
+        if isinstance(early_outcome, Cancelled):
             assert early_outcome.by_peer is (terminal_kind == "peer_cancel")
     assert not task.resources_drained
     if direction == "send":
+        assert isinstance(task, transfer_mod.KVSendTask)
         assert task.poll_in_doubt_physical_operation(7)
     else:
-        session.process_kv_agent_result(7, 0, True, transfer_mod.AgentResult.FAILED_QUIESCED)
+        assert isinstance(session, transfer_mod.RxSession)
+        _publish_report_tokens(session)
+        session.process_kv_agent_result(
+            7,
+            0,
+            True,
+            transfer_mod.AgentResult.FAILED_QUIESCED,
+            kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+        )
         session.process_aux_agent_result(7, transfer_mod.AgentResult.FAILED)
     assert task.resources_drained
     for outcome in (handle.poll(), TaskHandle(session, task, token_end=16).poll()):
         assert isinstance(outcome, expected_type)
-        if cancelled:
+        if isinstance(outcome, Cancelled):
             assert outcome.by_peer is (terminal_kind == "peer_cancel")
     assert session.close()
 
@@ -481,6 +539,7 @@ def test_worker_polls_retained_status_when_queue_is_idle(
         src_ptrs=np.array([]),
         dst_ptrs=np.array([]),
         sizes=np.array([]),
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     work_queue = Mock(get=Mock(side_effect=[queue.Empty, None]))
     dealer = Mock()
@@ -499,7 +558,14 @@ def test_worker_polls_retained_status_when_queue_is_idle(
     sender._get_result_dealer = Mock(return_value=dealer)
     sender._retain_in_doubt_transfer(
         meta,
-        transfer_mod._make_kv_result_msg(7, 401, 0, False, transfer_mod.AgentResult.IN_DOUBT),
+        transfer_mod._make_kv_result_msg(
+            7,
+            401,
+            0,
+            False,
+            transfer_mod.AgentResult.IN_DOUBT,
+            kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+        ),
     )
     sender._send_task_queues = [work_queue]
     monkeypatch.setattr(transfer_mod.time, "sleep", Mock())
@@ -510,6 +576,8 @@ def test_worker_polls_retained_status_when_queue_is_idle(
     assert task.resources_drained
     assert not sender._pending_settlements[0]
     assert dealer.send.call_count == (4 if initial_send_fails else 2)
+    sent_tokens = {call.args[0][2] for call in dealer.send.call_args_list}
+    assert sent_tokens == {_KV_RESULT_REPORT_TOKEN}
     assert status.is_completed.call_count == 2
     assert task.status is transfer_mod.TaskStatus.ERROR
     sender._shutdown = True
@@ -536,9 +604,18 @@ def test_kv_result_frame_roundtrip() -> None:
 def test_make_kv_result_msg_uses_binary_frame(result_name: str) -> None:
     """Every KV result (success and failure) uses the binary frame so the receiver can decode it."""
     result = getattr(transfer_mod.AgentResult, result_name)
-    msg = transfer_mod._make_kv_result_msg(3, 12345, 7, True, result, transfer_size=8192)
+    msg = transfer_mod._make_kv_result_msg(
+        3,
+        12345,
+        7,
+        True,
+        result,
+        transfer_size=8192,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+    )
     assert msg[0] == transfer_mod.MessageType.KV_AGENT_RESULT
-    assert len(msg) == 2  # type + frame
+    assert len(msg) == 3  # type + frame + report token
+    assert msg[2] == _KV_RESULT_REPORT_TOKEN
     r, rid, sl, last, code, size = transfer_mod._KV_RESULT_FRAME.unpack(msg[1])
     assert (r, rid, sl, last, size) == (3, 12345, 7, True, 8192)
     assert transfer_mod._AGENT_RESULT_BY_CODE[code] is result

@@ -56,11 +56,8 @@ def test_sigterm_after_visual_gen_startup_shuts_down_model(
 ) -> None:
     original_handler = signal.getsignal(signal.SIGTERM)
     model = MagicMock()
-    model.args.parallel_config = SimpleNamespace(
-        n_workers=1,
-        cfg_size=1,
-        ulysses_size=1,
-    )
+    # The startup record reads the real settings model.
+    model.args = visual_gen.VisualGenArgs()
 
     def interrupt_server_setup(*args, **kwargs) -> None:
         del args, kwargs
@@ -108,3 +105,57 @@ def test_missing_previous_sigterm_handler_restores_default(
         (signal.SIGTERM, serve._terminate_visual_gen_startup),
         (signal.SIGTERM, signal.SIG_DFL),
     ]
+
+
+def test_a_retired_path_response_variable_is_refused_before_the_model_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def load_model(*args, **kwargs) -> None:
+        raise AssertionError("the model was loaded")
+
+    monkeypatch.setenv("TRTLLM_DISALLOW_LOCAL_MEDIA_PATH", "1")
+    monkeypatch.setattr(visual_gen, "VisualGen", load_model)
+
+    with pytest.raises(ValueError, match="renamed"):
+        serve.launch_visual_gen_server("127.0.0.1", 0, "test-model")
+
+
+def test_a_bad_x264_preset_variable_is_refused_before_the_model_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def load_model(*args, **kwargs) -> None:
+        raise AssertionError("the model was loaded")
+
+    monkeypatch.setenv("TRTLLM_VIDEO_ENCODING_X264_PRESET", "ultra-fast")
+    monkeypatch.setattr(visual_gen, "VisualGen", load_model)
+
+    with pytest.raises(ValueError, match="not a libx264 preset"):
+        serve.launch_visual_gen_server("127.0.0.1", 0, "test-model")
+
+
+def test_the_media_load_pool_size_reaches_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ServerBuilt(Exception):
+        pass
+
+    server_kwargs = {}
+
+    def build_server(*args, **kwargs) -> None:
+        server_kwargs.update(kwargs)
+        raise _ServerBuilt
+
+    model = MagicMock()
+    # The startup record reads the real settings model.
+    model.args = visual_gen.VisualGenArgs()
+    monkeypatch.setattr(visual_gen, "VisualGen", lambda **_: model)
+    monkeypatch.setattr(serve, "OpenAIServer", build_server)
+    info_lines = []
+    monkeypatch.setattr(serve.logger, "info", lambda msg, *a, **k: info_lines.append(str(msg)))
+
+    with pytest.raises(_ServerBuilt):
+        serve.launch_visual_gen_server("127.0.0.1", 0, "test-model", media_load_workers=3)
+
+    assert server_kwargs["media_load_workers"] == 3
+    # The startup writes one settings record.
+    assert sum(line.startswith("visual_gen_args: ") for line in info_lines) == 1

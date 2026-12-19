@@ -19,12 +19,12 @@ kernel's warp partition and barrier choreography with the following deltas:
     KV+SF pipe — UMMA owns it.
 
 Architecture:
-  - 384 threads: 256 math (2 WGs) + 128 specialized (2 TMA + 2 UMMA)
+  - 256 or 512 math threads (2 or 4 WGs) + 128 specialized (2 TMA + 2 UMMA)
   - 1 TMA per KV block [128, 128] (FP4 packed bytes = 64 / row)
-  - 2 warp groups process 2 KV blocks per iteration (kNumMathWarpGroups=2)
+  - Two KV tiles per iteration. Each tile uses one or two math warp groups.
   - Q reloaded via TMA pipeline when q_idx (batch) changes
   - Persistent kernel: CTAs iterate through assigned (q_idx, kv_idx) pairs
-  - Weights cached in registers: preloaded once per q_idx change
+  - Math warps read weights from shared memory or a register cache.
 
 Fused KV layout (same shape as FP8, half the data bytes):
   [num_phys_blocks, phys_block_kv, 1, head_dim/2 + 4] uint8
@@ -47,7 +47,7 @@ reference. Importing the module does not execute the driver.
 """
 
 import math
-from typing import Tuple
+from typing import Literal, NamedTuple, Tuple
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -55,6 +55,7 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
+import torch
 from cutlass import BFloat16, Float4E2M1FN, Float8E8M0FNU, Float16, Int32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
@@ -63,6 +64,12 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
+
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
 
 from .mqa_logits_util import (
     atom_token_offset,
@@ -75,6 +82,9 @@ from .mqa_logits_util import (
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
 # form is also accepted by older wrappers, so keep it version-independent.
 _RND_RN = "rn"
+
+# L2::evict_first cache policy for single-use streaming paged KV TMA loads.
+_TMA_L2_EVICT_FIRST = 0x12F0000000000000
 
 
 # Reduction identities for emit_block_meta; must match the GVR kernel's
@@ -168,6 +178,45 @@ def _red_global_add_f32(addr_i64, fval, *, loc=None, ip=None):
         [addr_i64.ir_value(loc=loc, ip=ip), fval.ir_value(loc=loc, ip=ip)],
         "red.global.add.f32 [$0], $1;",
         "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_cs_f32(addr_i64, fval, *, loc=None, ip=None):
+    """Streaming FP32 global store (st.global.cs.f32 -> STG.E.EF with 0 extra policy registers)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(addr_i64).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(fval).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_f32_if(addr_i64, fval, flag, *, loc=None, ip=None):
+    """Store ``fval`` at ``addr_i64`` when ``flag`` is nonzero (no branch)."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(addr_i64).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(fval).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(flag).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.global.f32 [$0], $1;\n\t}",
+        "l,f,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -501,6 +550,32 @@ def _max_n_tile() -> int:
     return 256 if _target_is_rubin() else 224
 
 
+class Fp4MqaTactic(NamedTuple):
+    """SM103 scheduling choices. All lanes use the same FP32 epilogue."""
+
+    mode: Literal["static", "2wg", "4wg"] = "static"
+    taper: bool = False
+    stream_store: bool = False
+    double_buffer: bool = False
+    evict_first: bool = True
+
+    def supports_batch(self, batch: int) -> bool:
+        return not self.taper or batch <= MAX_DWS_BATCH
+
+
+MAX_DWS_BATCH = 1024
+_RELU_FMA_HEADS = 24  # Match deepgemm_mqa_logits_relu24.patch for each logical row.
+_STATIC = Fp4MqaTactic()
+_K2 = (Fp4MqaTactic("2wg"), Fp4MqaTactic("4wg"))
+_PACKED = (_STATIC, _K2[1], Fp4MqaTactic("4wg", stream_store=True))
+FP4_MQA_TACTICS = {
+    (32, 3): (_STATIC, *_K2, *(t._replace(taper=True) for t in _K2)),
+    (64, 1): _PACKED,
+    (64, 2): (*_PACKED, _PACKED[2]._replace(evict_first=False)),
+    (64, 3): (*_PACKED, _PACKED[2]._replace(evict_first=False, double_buffer=True)),
+}
+
+
 class FP4MQALogitsKernel:
     """FP4 (MXFP4) paged MQA logits kernel for Blackwell (SM100).
 
@@ -541,6 +616,10 @@ class FP4MQALogitsKernel:
         use_flat_logits_view=None,
         use_two_level_task_loop=None,
         use_relu_trick: bool = True,
+        row_heads: int = 0,
+        emit_block_max: bool = False,
+        use_pdl: bool = TRTLLM_ENABLE_PDL,
+        tactic: Fp4MqaTactic | None = None,
     ):
         # The epilogue FMA works on head groups of 4. The N tile itself only
         # needs the tcgen05 rule (8 <= N <= N_max, N % 8 == 0); the SF layouts
@@ -706,6 +785,44 @@ class FP4MQALogitsKernel:
         # epilogue; x+|x| overflows to inf for finite x >= 2^127, which
         # unbounded scales and weights can reach.
         self.use_relu_trick = use_relu_trick
+        self.use_pdl = bool(use_pdl)
+        # ``row_heads`` < num_heads: each query row holds num_heads / row_heads
+        # rows of row_heads consecutive heads, each written as its own logits
+        # row (out_rows per sequence) and reduced in DeepGEMM's add order,
+        # (s0x + s1x) + (s0y + s1y), so the logits are DeepGEMM's bits.
+        self.split_rows = num_heads // row_heads if row_heads else 1
+        self.row_heads = num_heads // self.split_rows
+        if self.split_rows > 1 and (
+            row_heads * self.split_rows != num_heads
+            or row_heads % 4
+            or num_next_n_atoms != 1
+            or self.uneven
+            or num_epi_subtiles != 1
+            or epi_dtype != cutlass.Float32
+            or output_dtype != cutlass.Float32
+            or not use_batched_store
+            or emit_block_meta
+            or emit_seed_counts
+            or emit_cand
+            or emit_cand_bucketed
+        ):
+            raise ValueError(
+                "Split query rows need FP32, one atom, one epilogue sub-tile, "
+                "batched stores and no GVR emission"
+            )
+        self.out_rows = next_n * self.split_rows
+        # Maxima of every 32 consecutive visible positions of each logits row, the block
+        # selection's input; a warp's lanes hold consecutive positions of a tile.
+        if emit_block_max and (
+            num_next_n_atoms != 1
+            or self.uneven
+            or not use_batched_store
+            or output_dtype != cutlass.Float32
+        ):
+            raise ValueError("Block maxima need one atom, batched stores and FP32 logits")
+        self.emit_block_max = emit_block_max
+        # The emission keeps the epilogue fast with 4 fewer register-cached weights per token.
+        self.block_max_w_cut = 4 if emit_block_max else 0
         # epi_bytes covers fp16 and bf16 (FP8 only handled fp16).
         self.epi_bytes = 2 if epi_dtype in (cutlass.Float16, cutlass.BFloat16) else 4
         # sW stage stride padded to 128-byte SMEM alignment for TMA bulk copy.
@@ -722,12 +839,52 @@ class FP4MQALogitsKernel:
             )
         self.num_groups = 2
 
-        self.num_math_threads = 256
+        # CSA2 also uses DeepGEMM's pairwise sum for three unpacked rows.
+        # Other callers keep the ordinary left-to-right 32-head reduction.
+        self.relu24 = row_heads == 32
+        # The static path pre-scales register weights only. Cache through
+        # head 23 of the second query. On SM103, 56 cached weights also
+        # avoid the slowdown seen with 60 or 64 for two packed rows.
+        if self.relu24 and num_heads == 64 and next_n >= 2:
+            self.block_max_w_cut = _max_num_w_in_reg(epi_dtype, next_n, num_heads) - (
+                32 + _RELU_FMA_HEADS
+            )
+        self.paired_sum = self.split_rows > 1 or (self.relu24 and num_heads == 32)
+        tactic = tactic or _STATIC
+        self.scheduled_rows = tactic != _STATIC
+        if self.scheduled_rows and (
+            tactic not in FP4_MQA_TACTICS.get((num_heads, next_n), ())
+            or row_heads != 32
+            or num_next_n_atoms != 1
+            or self.uneven
+            or epi_dtype != cutlass.Float32
+            or output_dtype != cutlass.Float32
+            or block_kv != 128
+            or phys_block_kv != 64
+            or num_epi_subtiles != 1
+            or emit_block_meta
+            or not use_batched_store
+            or not use_relu_trick
+            or torch.cuda.get_device_capability() != (10, 3)
+        ):
+            raise ValueError(
+                f"Unsupported {tactic} for {num_heads=} {next_n=} {row_heads=} {epi_dtype=}"
+            )
+        self.four_wg = tactic.mode == "4wg"
+        self.taper = tactic.taper
+        self.prefix_size = MAX_DWS_BATCH + 1 if self.taper else 1
+        self.stream_store = tactic.stream_store
+        self.cache_weights = not self.four_wg or next_n == 1
+        self.double_buffer = tactic.double_buffer
+        self.kv_policy = _TMA_L2_EVICT_FIRST if tactic.evict_first else 0
+        self.math_regs = 112 if self.four_wg else (232 if self.scheduled_rows else 240)
+        self.spec_regs = 32 if self.scheduled_rows else 24
+        self.num_math_threads = 512 if self.four_wg else 256
         self.num_specialized_threads = 128
-        self.threads_per_cta = 384
-        self.num_math_warps = 8
-        self.tma_warp_base = 8
-        self.umma_warp_base = 10
+        self.threads_per_cta = self.num_math_threads + self.num_specialized_threads
+        self.num_math_warps = self.num_math_threads // 32
+        self.tma_warp_base = self.num_math_warps
+        self.umma_warp_base = self.tma_warp_base + 2
 
         self.num_q_stages = 3
         # Note, when next_n=1, num_umma_stages could be 2. But test on silicon shows,
@@ -770,6 +927,8 @@ class FP4MQALogitsKernel:
     def _atom_out_row_base(self, qa):
         """Output row base for a q_atom_idx: seq*next_n + atom*next_n_atom (the
         +t within the atom is added by the caller). num_atoms == 1 => qa*next_n."""
+        if cutlass.const_expr(self.split_rows > 1):
+            return qa * self.out_rows
         na = self.num_next_n_atoms
         if cutlass.const_expr(not self.uneven):
             return (qa // na) * self.next_n + (qa % na) * self.next_n_atom
@@ -777,6 +936,15 @@ class FP4MQALogitsKernel:
             return (qa // na) * self.next_n + atom_token_offset(
                 qa, na, self.atom_base, self.atom_rem
             )
+
+    @cute.jit
+    def _load_q_stage(self, query, stage, barrier, loads):
+        """Load Q, its scales and its weights under one producer barrier."""
+        (atom, src, dst, mask), (sf, scales, s_scales), (w, weights, s_weights) = loads
+        q = self._q_tma_coord(query)
+        cute.copy(atom, src[None, 0, q], dst[None, stage], tma_bar_ptr=barrier, mcast_mask=mask)
+        cute.copy(sf, scales[None, q], s_scales[None, stage], tma_bar_ptr=barrier)
+        cute.copy(w, weights[None, q], s_weights[None, stage], tma_bar_ptr=barrier)
 
     def _q_tma_coord(self, qa):
         """TMA L-coordinate of the Q / SF-Q / weights stage for q_atom_idx.
@@ -839,14 +1007,14 @@ class FP4MQALogitsKernel:
                 packed_zero,
             )
         if cutlass.const_expr(self.use_batched_store):
-            # Batched STG: all result_arr[t] -> mLogits in one pass.
-            for t in range(n_valid):
+            # Batched STG: all result_arr[r] -> mLogits in one pass.
+            for r in range(n_valid * self.split_rows):
                 if cutlass.const_expr(self.use_flat_logits_view):
-                    out_off_t = out_row_off + t * logits_stride0 + kv_pos
-                    mLogits_flat[out_off_t] = result_arr[t]
+                    out_off_r = out_row_off + r * logits_stride0 + kv_pos
+                    mLogits_flat[out_off_r] = result_arr[r]
                 else:
-                    out_row = self._atom_out_row_base(q_idx) + t
-                    mLogits_2d[(out_row, kv_pos)] = result_arr[t]
+                    out_row = self._atom_out_row_base(q_idx) + r
+                    mLogits_2d[(out_row, kv_pos)] = result_arr[r]
 
     def _epi_t_body(
         self,
@@ -921,6 +1089,16 @@ class FP4MQALogitsKernel:
             for h in range(0, reg_h_end, 4):
                 n0 = h
                 h_g = i * subtile_n + h
+                if cutlass.const_expr(
+                    self.split_rows > 1 and h_g > 0 and h_g % self.row_heads == 0
+                ):
+                    # This head starts the next row: close the previous one.
+                    row = t * self.split_rows + h_g // self.row_heads - 1
+                    result_arr[row] = self.output_dtype((s0x + s1x) + (s0y + s1y))
+                    s0x = cutlass.Float32(0.0)
+                    s0y = cutlass.Float32(0.0)
+                    s1x = cutlass.Float32(0.0)
+                    s1y = cutlass.Float32(0.0)
                 # packed path catches fp16 & bf16
                 if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
                     pa01 = _mx(edt, _pk(edt, edt(acc_vec[n0]), edt(acc_vec[n0 + 1])), pz)
@@ -933,7 +1111,9 @@ class FP4MQALogitsKernel:
                     x1 = acc_vec[n0 + 1]
                     x2 = acc_vec[n0 + 2]
                     x3 = acc_vec[n0 + 3]
-                    if cutlass.const_expr(self.use_relu_trick):
+                    if cutlass.const_expr(
+                        self.use_relu_trick and (not self.relu24 or h_g % 32 < _RELU_FMA_HEADS)
+                    ):
                         # 2*relu(x); w_cache is pre-halved at preload.
                         a0, a1 = cute.arch.add_packed_f32x2(
                             (x0, x1), (abs(x0), abs(x1)), rnd=_RND_RN
@@ -942,10 +1122,10 @@ class FP4MQALogitsKernel:
                             (x2, x3), (abs(x2), abs(x3)), rnd=_RND_RN
                         )
                     else:
-                        a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=True)
-                        a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=True)
-                        a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=True)
-                        a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=True)
+                        a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.relu24)
+                        a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.relu24)
+                        a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.relu24)
+                        a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.relu24)
                     r0 = t * NUM_W_IN_REG + h_g
                     w0 = w_cache[r0]
                     w1 = w_cache[r0 + 1]
@@ -962,6 +1142,16 @@ class FP4MQALogitsKernel:
             for h in range(smem_h_start, subtile_n, 4):
                 n0 = h
                 h_g = i * subtile_n + h
+                if cutlass.const_expr(
+                    self.split_rows > 1 and h_g > 0 and h_g % self.row_heads == 0
+                ):
+                    # This head starts the next row: close the previous one.
+                    row = t * self.split_rows + h_g // self.row_heads - 1
+                    result_arr[row] = self.output_dtype((s0x + s1x) + (s0y + s1y))
+                    s0x = cutlass.Float32(0.0)
+                    s0y = cutlass.Float32(0.0)
+                    s1x = cutlass.Float32(0.0)
+                    s1y = cutlass.Float32(0.0)
                 if cutlass.const_expr(self.epi_dtype != cutlass.Float32):
                     pa01 = _mx(edt, _pk(edt, edt(acc_vec[n0]), edt(acc_vec[n0 + 1])), pz)
                     pa23 = _mx(edt, _pk(edt, edt(acc_vec[n0 + 2]), edt(acc_vec[n0 + 3])), pz)
@@ -973,10 +1163,10 @@ class FP4MQALogitsKernel:
                     x1 = acc_vec[n0 + 1]
                     x2 = acc_vec[n0 + 2]
                     x3 = acc_vec[n0 + 3]
-                    a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=True)
-                    a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=True)
-                    a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=True)
-                    a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=True)
+                    a0 = cute.arch.fmax(x0, cutlass.Float32(0.0), nan=not self.relu24)
+                    a1 = cute.arch.fmax(x1, cutlass.Float32(0.0), nan=not self.relu24)
+                    a2 = cute.arch.fmax(x2, cutlass.Float32(0.0), nan=not self.relu24)
+                    a3 = cute.arch.fmax(x3, cutlass.Float32(0.0), nan=not self.relu24)
                     w_i = t * num_heads + h_g
                     w0 = sw_col[w_i]
                     w1 = sw_col[w_i + 1]
@@ -1006,16 +1196,218 @@ class FP4MQALogitsKernel:
             # 4-9% slower on B200 by adding a dependent op
             # to the reduce->convert->store chain that
             # bounds the fp32 epilogue there).
-            result_t = s0x + s0y + s1x + s1y
+            if cutlass.const_expr(self.paired_sum):
+                result_t = (s0x + s1x) + (s0y + s1y)
+            else:
+                result_t = s0x + s0y + s1x + s1y
         # drop * scale_val (FP4 SF baked into acc).
         if cutlass.const_expr(self.use_batched_store):
-            result_arr[t] = self.output_dtype(result_t)
+            result_arr[t * self.split_rows + self.split_rows - 1] = self.output_dtype(result_t)
         elif cutlass.const_expr(self.use_flat_logits_view):
             out_off_t = out_row_off + t * logits_stride0 + kv_pos
             mLogits_flat[out_off_t] = self.output_dtype(result_t)
         else:
             out_row = self._atom_out_row_base(q_idx) + t
             mLogits_2d[(out_row, kv_pos)] = self.output_dtype(result_t)
+
+    @cute.jit
+    def _split_prefix(self, prefix, lengths, batch):
+        """One warp scans live 256-key split counts into CTA-local storage."""
+        lane = cute.arch.lane_idx()
+        carry = Int32(0)
+        if lane == 0:
+            st_shared_b32(prefix, carry)
+        base = Int32(0)
+        while base < batch:
+            q = base + lane
+            count = Int32(0)
+            if q < batch:
+                count = (lengths[q] + 255) // 256
+            for i in cutlass.range_constexpr(5):
+                delta = 1 << i
+                up = cute.arch.shuffle_sync_up(count, delta, mask=0xFFFFFFFF, mask_and_clamp=0)
+                if lane >= delta:
+                    count += up
+            count += carry
+            if q < batch:
+                st_shared_b32(prefix + q + 1, count)
+            carry = cute.arch.shuffle_sync(count, 31)
+            base += 32
+
+    @cute.jit
+    def _split_coord(self, prefix, batch, split):
+        lo, hi = Int32(0), batch
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if ld_shared_b32(prefix + mid + 1) <= split:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo, split - ld_shared_b32(prefix + lo)
+
+    @cute.jit
+    def _packet(self, prefix, batch, packet):
+        # One bulk packet per SM, then up to four smaller packets per SM.
+        total = ld_shared_b32(prefix + batch)
+        bulk = max(min(total, self.num_sms), total - (total + 9) // 10)
+        start, size, slots, idx = Int32(0), bulk, Int32(self.num_sms), packet
+        if packet >= self.num_sms:
+            start, size, slots = bulk, total - bulk, Int32(4 * self.num_sms)
+            idx = min(packet - self.num_sms, slots)
+        width = size // slots
+        extra = size % slots
+        begin = start + width * idx + min(idx, extra)
+        end = begin + width + Int32(idx < extra)
+        if packet >= self.num_sms * 5:
+            end = begin
+        q, kv = self._split_coord(prefix, batch, begin)
+        end_q, end_kv = self._split_coord(prefix, batch, end)
+        return q, kv, end_q, end_kv
+
+    @cute.jit
+    def _claim_tail(self, tail):
+        prefix, ticket, counter, lengths, batch = tail
+        # All roles have drained the same packet. Publish one claim to the CTA
+        # and keep it live until every warp has read it, even for a one-tile tail.
+        barrier = pipeline.NamedBarrier(barrier_id=4, num_threads=self.threads_per_cta)
+        barrier.arrive_and_wait()
+        if cute.arch.thread_idx()[0] == self.tma_warp_base * 32:
+            old = _atom_global_add_s32(counter.iterator.toint(), Int32(1))
+            st_shared_b32(ticket, old + self.num_sms)
+        barrier.arrive_and_wait()
+        q, kv, end_q, end_kv = self._packet(prefix, batch, ld_shared_b32(ticket))
+        n = (lengths[min(batch - 1, q)] + 127) // 128
+        return q, kv * 2, end_q, end_kv * 2, n, (q != end_q) | (kv != end_kv)
+
+    @cute.jit
+    def _reduce_row(self, acc, weights, row, stage, cache, local):
+        """Match DeepGEMM's per-row ReLU and pairwise FP32 sums."""
+        x0, y0 = cutlass.Float32(0), cutlass.Float32(0)
+        x1, y1 = cutlass.Float32(0), cutlass.Float32(0)
+        for p in cutlass.range_constexpr(16):
+            h = p * 2
+            a, b = acc[h], acc[h + 1]
+            if cutlass.const_expr(h < _RELU_FMA_HEADS):
+                a, b = cute.arch.add_packed_f32x2((a, b), (abs(a), abs(b)), rnd=_RND_RN)
+                if cutlass.const_expr(self.cache_weights):
+                    idx = local * _RELU_FMA_HEADS + h
+                    w0, w1 = cache[idx], cache[idx + 1]
+                else:
+                    w0 = weights[row * 32 + h, stage] * 0.5
+                    w1 = weights[row * 32 + h + 1, stage] * 0.5
+            else:
+                a = cute.arch.fmax(a, cutlass.Float32(0), nan=False)
+                b = cute.arch.fmax(b, cutlass.Float32(0), nan=False)
+                w0, w1 = weights[row * 32 + h, stage], weights[row * 32 + h + 1, stage]
+            if cutlass.const_expr(p % 2 == 0):
+                x0, y0 = cute.arch.fma_packed_f32x2((a, b), (w0, w1), (x0, y0), rnd=_RND_RN)
+            else:
+                x1, y1 = cute.arch.fma_packed_f32x2((a, b), (w0, w1), (x1, y1), rnd=_RND_RN)
+        return (x0 + x1) + (y0 + y1)
+
+    @cute.jit
+    def _math_rows(self, first, count, mma, outputs, work, tail):
+        """Each math WG owns complete 32-head rows of one of the two KV tiles."""
+        group, barriers, acc_base, tile, copy_atom, q_pipe, weights = mma
+        logits, maxima, visible = outputs
+        lengths, batch, start_q, start_kv, end_q, end_kv = work
+        ref = acc_base[(None, None, None, 0)][((None, None), 0, 0)]
+        ref_epi = cute.flat_divide(ref, tile)
+        copy = tcgen05.make_tmem_copy(copy_atom, ref_epi[(None, None, 0, 0)])
+        thread = copy.get_slice(cute.arch.thread_idx()[0] % 128)
+        coords = thread.partition_D(cute.make_identity_tensor(tile))
+        acc = cute.make_fragment_like(coords, self.acc_dtype)
+        second = cute.make_fragment_like(coords, self.acc_dtype)
+        cache = cute.make_rmem_tensor((count * _RELU_FMA_HEADS,), cutlass.Float32)
+        result = cute.make_rmem_tensor((count,), cutlass.Float32)
+        vis = cute.make_rmem_tensor((count,), Int32)
+        qs = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_q_stages)
+        us = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_umma_stages)
+        q, kv, stop = start_q, start_kv * 2, end_kv * 2
+        previous = batch
+        active = (q != end_q) | (kv != stop)
+        while active:
+            if previous != q:
+                if previous < batch:
+                    q_pipe.consumer_release(qs)
+                    qs.advance()
+                q_pipe.consumer_wait(qs)
+                if cutlass.const_expr(self.cache_weights):
+                    for r in cutlass.range_constexpr(count):
+                        for h in cutlass.range_constexpr(_RELU_FMA_HEADS):
+                            cache[r * _RELU_FMA_HEADS + h] = (
+                                weights[(first + r) * 32 + h, qs.index] * 0.5
+                            )
+            previous = q
+            base = self._atom_out_row_base(q) + first
+            if cutlass.const_expr(self.emit_block_max):
+                for r in cutlass.range_constexpr(count):
+                    vis[r] = visible[base + r]
+            blocks = (lengths[q] + 127) // 128
+            more = cutlass.Boolean(True)
+            while more:
+                pos = (kv + group) * 128 + coords[0][0]
+                cute.arch.mbarrier_wait(barriers + us.index, us.phase)
+                src = acc_base[(None, None, None, us.index)][((None, None), 0, 0)]
+                fragments = thread.partition_S(cute.flat_divide(src, tile))
+                # With three packed rows, overlap the next load with the
+                # current reduction and release TMEM before reducing row two.
+                if cutlass.const_expr(self.double_buffer):
+                    cute.copy(copy, fragments[(None, None, None, 0, first)], acc)
+                for r in cutlass.range_constexpr(count):
+                    if cutlass.const_expr(self.double_buffer):
+                        if cutlass.const_expr(r < count - 1):
+                            dest = second if cutlass.const_expr(r == 0) else acc
+                            cute.copy(copy, fragments[(None, None, None, 0, first + r + 1)], dest)
+                    else:
+                        cute.copy(copy, fragments[(None, None, None, 0, first + r)], acc)
+                    cute.arch.fence_view_async_tmem_load()
+                    if cutlass.const_expr(r == count - 1 - int(self.double_buffer)):
+                        cute.arch.mbarrier_arrive(barriers + self.num_umma_stages + us.index)
+                    current = second if cutlass.const_expr(self.double_buffer and r == 1) else acc
+                    result[r] = self._reduce_row(
+                        current.load(), weights, first + r, qs.index, cache, r
+                    )
+                us.advance()
+                for r in cutlass.range_constexpr(count):
+                    row = cutlass.Int64(base + r)
+                    if cutlass.const_expr(self.stream_store):
+                        addr = logits.iterator.toint() + (row * logits.layout.stride[0] + pos) * 4
+                        _st_global_cs_f32(addr, result[r])
+                    else:
+                        logits[row, pos] = result[r]
+                if cutlass.const_expr(self.emit_block_max):
+                    self._emit_block_max(result, pos, q, maxima, vis, first, count)
+                kv += 2
+                more = (kv < blocks) & ((q != end_q) | (kv != stop))
+            if kv >= blocks:
+                q += 1
+                kv = Int32(0)
+            active = (q != end_q) | (kv != stop)
+            if cutlass.const_expr(self.taper):
+                if not active:
+                    q, kv, end_q, stop, _, active = self._claim_tail(tail)
+        if previous < batch:
+            q_pipe.consumer_release(qs)
+
+    @cute.jit
+    def _emit_block_max(
+        self, result_arr, kv_pos, q_idx, mBlockMax32, row_vis, first_row=0, rows=None
+    ):
+        """Store the maximum of every 32 consecutive visible positions of this tile's logits rows (a
+        warp's lanes hold 32 consecutive positions; lane 0 stores)."""
+        lane = cute.arch.lane_idx()
+        row0 = cutlass.Int64(self._atom_out_row_base(q_idx) + first_row)
+        base = cutlass.Int64(mBlockMax32.iterator.toint())
+        stride = cutlass.Int64(mBlockMax32.layout.stride[0])
+        column = cutlass.Int64(kv_pos // 32)
+        first = cutlass.Int32(lane == 0)
+        for r in cutlass.range_constexpr(self.out_rows if rows is None else rows):
+            value = cutlass.Float32(float("-inf"))
+            if kv_pos < row_vis[r]:
+                value = cutlass.Float32(result_arr[r])
+            value = cute.arch.warp_redux_sync(value, "fmax")
+            _st_global_f32_if(base + ((row0 + r) * stride + column) * 4, value, first)
 
     @cute.jit
     def _flush_hit_agg(
@@ -1366,6 +1758,8 @@ class FP4MQALogitsKernel:
         cand_ctl: cute.Tensor = None,  # [num_rows, 2] int32 {claimed, void}, zeroed
         cand_idx_t: cute.Tensor = None,  # bucketed: [num_rows, 2*segA+capC] int32 SoA
         cand_cur: cute.Tensor = None,  # bucketed: [num_rows, 4] int32 cursors, zeroed
+        block_max32: cute.Tensor = None,  # [num_rows, >= aligned ctx / 32] fp32
+        row_visible: cute.Tensor = None,  # [num_rows] int32 visible lengths (emit_block_max)
     ):
         # Derive KV data and SF views from the fused uint8 buffer.
         # Fused layout per phys block: [data half_head_dim*phys_block_kv bytes]
@@ -1576,6 +1970,8 @@ class FP4MQALogitsKernel:
             umma_mbar_1: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
             # SFB WAR-closure mbarrier pair (1 stage: full + unused empty).
             sfb_war_mbar: cute.struct.MemRange[cutlass.Int64, 2]
+            prefix: cute.struct.MemRange[cutlass.Int32, self.prefix_size]
+            ticket: cutlass.Int32
             tmem_holding_buf: cutlass.Int32
 
         self.kernel(
@@ -1604,6 +2000,8 @@ class FP4MQALogitsKernel:
             cand_ctl,
             cand_idx_t,
             cand_cur,
+            block_max32,
+            row_visible,
             self.cluster_layout_vmnk,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
@@ -1627,6 +2025,7 @@ class FP4MQALogitsKernel:
             # See the FP8 kernel: pins the entry register count so ptxas keeps
             # the setmaxnreg pair (C7508 otherwise).
             min_blocks_per_mp=1,
+            use_pdl=self.scheduled_rows and self.use_pdl,
         )
 
     @cute.kernel
@@ -1657,6 +2056,8 @@ class FP4MQALogitsKernel:
         mCandCtl: cute.Tensor,  # [num_rows, 2] int32 {claimed, void} (or None)
         mCandIdx: cute.Tensor,  # bucketed: [num_rows, 2*segA+capC] int32 SoA (or None)
         mCandCur: cute.Tensor,  # bucketed: [num_rows, 4] int32 cursors (or None)
+        mBlockMax32: cute.Tensor,  # [num_rows, >= aligned ctx / 32] fp32 (or None)
+        mRowVisible: cute.Tensor,  # [num_rows] int32 visible lengths (or None)
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
@@ -1686,23 +2087,36 @@ class FP4MQALogitsKernel:
 
         # Warp roles
         warpgroup_idx = warp_idx // 4
-        is_math_warp = warp_idx < 8
-        is_tma_warp_0 = warp_idx == 8
-        is_tma_warp_1 = warp_idx == 9
+        is_math_warp = warp_idx < self.num_math_warps
+        is_tma_warp_0 = warp_idx == self.tma_warp_base
+        is_tma_warp_1 = warp_idx == self.tma_warp_base + 1
         is_tma_warp = is_tma_warp_0 | is_tma_warp_1
-        is_umma_warp_0 = warp_idx == 10
-        is_umma_warp_1 = warp_idx == 11
+        is_umma_warp_0 = warp_idx == self.umma_warp_base
+        is_umma_warp_1 = warp_idx == self.umma_warp_base + 1
 
         # Early schedule metadata load: issue global loads ASAP so their
         # ~200-cycle L2 latency overlaps with subsequent prologue setup
         # (SMEM alloc, TMA partition, MMA fragment creation, etc.)
-        NUM_MATH_WG = 2  # kNumMathWarpGroups
+        NUM_MATH_WG = 2  # KV tiles per split, including when two math WGs share each tile.
         NUM_BLOCKS_PER_MMA = self.num_blocks_per_mma
-        sm_idx = bidz
-        start_q = mScheduleMeta[(sm_idx, 0)]
-        start_kv_half = mScheduleMeta[(sm_idx, 1)]
-        end_q_idx = mScheduleMeta[(sm_idx + 1, 0)]
-        end_kv_half = mScheduleMeta[(sm_idx + 1, 1)]
+        if cutlass.const_expr(self.scheduled_rows and self.use_pdl):
+            griddepcontrol_wait()
+        smem = cutlass.memory.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+        prefix = storage.prefix.data_ptr()
+        ticket = storage.ticket.ptr
+        tail = (prefix, ticket, mScheduleMeta, mContextLens, batch_size)
+        if cutlass.const_expr(self.taper):
+            if warp_idx == 0:
+                self._split_prefix(prefix, mContextLens, batch_size)
+            cute.arch.sync_threads()
+            start_q, start_kv_half, end_q_idx, end_kv_half = self._packet(prefix, batch_size, bidz)
+        else:
+            sm_idx = bidz
+            start_q = mScheduleMeta[(sm_idx, 0)]
+            start_kv_half = mScheduleMeta[(sm_idx, 1)]
+            end_q_idx = mScheduleMeta[(sm_idx + 1, 0)]
+            end_kv_half = mScheduleMeta[(sm_idx + 1, 1)]
         # Early mContextLens load: overlap ~200-cycle L2 latency with the
         # entire prologue setup (pipelines, SMEM alloc, TMA partition, etc.)
         # Clamp to avoid OOB when start_q == batch_size (zero-work CTA sentinel).
@@ -1720,9 +2134,6 @@ class FP4MQALogitsKernel:
             cpasync.prefetch_descriptor(tma_atom_sf_kv)
             cpasync.prefetch_descriptor(tma_atom_sf_q)
 
-        smem = cutlass.memory.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
-
         block_kv_val = self.block_kv
         num_heads = self.num_heads
         # Positions processed per kernel task = one atom (next_n_atom). The
@@ -1733,10 +2144,10 @@ class FP4MQALogitsKernel:
         # === Pipelines ===
         prod_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
 
-        # Q pipeline: TMA producer → Math consumer (8 math warps)
+        # Q pipeline: TMA producer → Math consumers
         # PipelineTmaAsync: consumer_release uses is_signalling_thread
-        # (lane 0 per warp). 8 math warps × 1 lane-0 = 8 arrives.
-        q_cons_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 8)
+        # (lane 0 per math warp).
+        q_cons_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.num_math_warps)
         q_pipeline = pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.q_mbar.data_ptr(),
             num_stages=self.num_q_stages,
@@ -1868,11 +2279,8 @@ class FP4MQALogitsKernel:
             pipeline.PipelineUserType.Consumer, self.num_umma_stages
         )
 
-        # TMEM — only Math warps (8×32=256) + UMMA warps (2×32=64) = 320 threads
-        # TMA warps do NOT participate, so they can start TMA loads earlier.
-        # Math warp 0 is the allocator (like fp16_gemm_3's epilogue warp 0),
-        # because math warps are the last TMEM consumers (epilogue reads).
-        tmem_alloc_num_threads = 320  # 10 warps: warp 0-7 (math) + warp 10-11 (umma)
+        # Only math and the two UMMA warps retrieve the TMEM allocation.
+        tmem_alloc_num_threads = self.num_math_threads + 64
         tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=tmem_alloc_num_threads)
         # SFB (Q SF) cross-warp TMEM-write visibility:
         # umma_warp_0 owns the SMEM transpose + s2t copy of SF Q into TMEM SFB
@@ -1884,6 +2292,12 @@ class FP4MQALogitsKernel:
         # 64 threads = 32 (umma_warp_0) + 32 (umma_warp_1). DeepGEMM avoids this
         # entirely by issuing both groups' UMMAs from a single UMMA warp.
         sfb_sync_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=64)
+        # All math warps rendezvous on this barrier before math
+        # warp 0 deallocates TMEM, so no math warp can still have a tcgen05.ld
+        # in flight on the freed columns.
+        tmem_dealloc_barrier = pipeline.NamedBarrier(
+            barrier_id=3, num_threads=self.num_math_threads
+        )
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -2069,7 +2483,7 @@ class FP4MQALogitsKernel:
 
         # Epilogue setup
         c_layout = cutlass.tensor_utils.LayoutEnum.ROW_MAJOR
-        epi_sub_mn = (epi_tile[0], num_heads // num_epi_subtiles)
+        epi_sub_mn = (epi_tile[0], 32 if self.scheduled_rows else num_heads // num_epi_subtiles)
         copy_atom_t2r = sm100_utils.get_tmem_load_op(
             self.cta_tile_shape_mnk,
             c_layout,
@@ -2097,7 +2511,7 @@ class FP4MQALogitsKernel:
 
         if is_tma_warp_0:
             # TMA warp 0: loads Q (prefetch) + KV for group 0
-            cute.arch.warpgroup_reg_dealloc(24)
+            cute.arch.warpgroup_reg_dealloc(self.spec_regs)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -2115,29 +2529,18 @@ class FP4MQALogitsKernel:
             cached_blks = [cutlass.Int32(0) for _ in range(NUM_BLOCKS_PER_MMA)]
             kv_blk_ptr = cutlass.Int32(32)  # force prefetch on first use
 
+            q_loads = (
+                (tma_atom_b, tBgB, tBsB, b_mcast_mask),
+                (tma_atom_sf_q, tSF_Q_gSF_Q, tSF_Q_sSF_Q),
+                (tma_atom_w, tWgW, tWsW),
+            )
             # Prefetch first Q before loop
             q_pipeline.producer_acquire(q_prod_state)
-            q_bar = q_pipeline.producer_get_barrier(q_prod_state)
-            q_l = self._q_tma_coord(next_q_idx)
-            cute.copy(
-                tma_atom_b,
-                tBgB[(None, 0, q_l)],
-                tBsB[(None, q_prod_state.index)],
-                tma_bar_ptr=q_bar,
-                mcast_mask=b_mcast_mask,
-            )
-            # SF_Q TMA load — under same q_bar as Q + W.
-            cute.copy(
-                tma_atom_sf_q,
-                tSF_Q_gSF_Q[(None, q_l)],
-                tSF_Q_sSF_Q[(None, q_prod_state.index)],
-                tma_bar_ptr=q_bar,
-            )
-            cute.copy(
-                tma_atom_w,
-                tWgW[(None, q_l)],
-                tWsW[(None, q_prod_state.index)],
-                tma_bar_ptr=q_bar,
+            self._load_q_stage(
+                next_q_idx,
+                q_prod_state.index,
+                q_pipeline.producer_get_barrier(q_prod_state),
+                q_loads,
             )
             q_prod_state.advance()
 
@@ -2152,55 +2555,25 @@ class FP4MQALogitsKernel:
                 if q_idx != q_idx_old:
                     kv_blk_ptr = cutlass.Int32(32)  # force re-prefetch
                     prefetch_next = q_idx + 1
+                    # Keep the partial final request separate for the faster long-context schedule.
                     if prefetch_next < end_q_idx:
                         q_pipeline.producer_acquire(q_prod_state)
-                        q_bar = q_pipeline.producer_get_barrier(q_prod_state)
-                        q_l = self._q_tma_coord(prefetch_next)
-                        cute.copy(
-                            tma_atom_b,
-                            tBgB[(None, 0, q_l)],
-                            tBsB[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
-                            mcast_mask=b_mcast_mask,
-                        )
-                        # SF_Q TMA load — under same q_bar.
-                        cute.copy(
-                            tma_atom_sf_q,
-                            tSF_Q_gSF_Q[(None, q_l)],
-                            tSF_Q_sSF_Q[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
-                        )
-                        cute.copy(
-                            tma_atom_w,
-                            tWgW[(None, q_l)],
-                            tWsW[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
+                        self._load_q_stage(
+                            prefetch_next,
+                            q_prod_state.index,
+                            q_pipeline.producer_get_barrier(q_prod_state),
+                            q_loads,
                         )
                         q_prod_state.advance()
+
                     elif prefetch_next == end_q_idx:
                         if end_kv_idx > 0:
                             q_pipeline.producer_acquire(q_prod_state)
-                            q_bar = q_pipeline.producer_get_barrier(q_prod_state)
-                            q_l = self._q_tma_coord(prefetch_next)
-                            cute.copy(
-                                tma_atom_b,
-                                tBgB[(None, 0, q_l)],
-                                tBsB[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
-                                mcast_mask=b_mcast_mask,
-                            )
-                            # SF_Q TMA load — under same q_bar.
-                            cute.copy(
-                                tma_atom_sf_q,
-                                tSF_Q_gSF_Q[(None, q_l)],
-                                tSF_Q_sSF_Q[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
-                            )
-                            cute.copy(
-                                tma_atom_w,
-                                tWgW[(None, q_l)],
-                                tWsW[(None, q_prod_state.index)],
-                                tma_bar_ptr=q_bar,
+                            self._load_q_stage(
+                                prefetch_next,
+                                q_prod_state.index,
+                                q_pipeline.producer_get_barrier(q_prod_state),
+                                q_loads,
                             )
                             q_prod_state.advance()
 
@@ -2213,7 +2586,11 @@ class FP4MQALogitsKernel:
                     if prefetch_kv < num_kv:
                         base_phys = prefetch_kv * NUM_BLOCKS_PER_MMA
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), base_phys + i)]
+                            page = base_phys + i
+                            if cutlass.const_expr(i > 0):
+                                # An odd final 64-token page only fills half the tile.
+                                page = min(page, mBlockTable.shape[1] - 1)
+                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), page)]
                     else:
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
                             cached_blks[i] = cutlass.Int32(0)
@@ -2235,6 +2612,7 @@ class FP4MQALogitsKernel:
                         tAsA_0[(None, i, stage)],
                         tma_bar_ptr=bar,
                         mcast_mask=a_mcast_mask,
+                        cache_policy=cutlass.Int64(self.kv_policy),
                     )
                     cute.copy(
                         tma_atom_sf_kv,
@@ -2255,10 +2633,28 @@ class FP4MQALogitsKernel:
                         ) // block_kv_val
                 # Update while-loop condition
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
+                if cutlass.const_expr(self.taper):
+                    if not has_work:
+                        next_q_idx, next_kv_idx, end_q_idx, end_kv_idx, next_num_kv, has_work = (
+                            self._claim_tail(tail)
+                        )
+                        kv_blk_ptr = Int32(32)
+                        if has_work and next_q_idx != q_idx:
+                            q_pipeline.producer_acquire(q_prod_state)
+                            self._load_q_stage(
+                                next_q_idx,
+                                q_prod_state.index,
+                                q_pipeline.producer_get_barrier(q_prod_state),
+                                q_loads,
+                            )
+                            q_prod_state.advance()
+                        # Re-arm the next-query prefetch even when the new
+                        # packet starts in the same request as the last one.
+                        q_idx = batch_size
 
         elif is_tma_warp_1:
             # TMA warp 1: loads KV + Scale for group 1 only
-            cute.arch.warpgroup_reg_dealloc(24)
+            cute.arch.warpgroup_reg_dealloc(self.spec_regs)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -2292,7 +2688,11 @@ class FP4MQALogitsKernel:
                     if prefetch_kv < num_kv:
                         base_phys = prefetch_kv * NUM_BLOCKS_PER_MMA
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), base_phys + i)]
+                            page = base_phys + i
+                            if cutlass.const_expr(i > 0):
+                                # An odd final 64-token page only fills half the tile.
+                                page = min(page, mBlockTable.shape[1] - 1)
+                            cached_blks[i] = mBlockTable[(self._atom_seq(q_idx), page)]
                     else:
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
                             cached_blks[i] = cutlass.Int32(0)
@@ -2314,6 +2714,7 @@ class FP4MQALogitsKernel:
                         tAsA_1[(None, i, stage)],
                         tma_bar_ptr=bar,
                         mcast_mask=a_mcast_mask,
+                        cache_policy=cutlass.Int64(self.kv_policy),
                     )
                     cute.copy(
                         tma_atom_sf_kv,
@@ -2334,6 +2735,12 @@ class FP4MQALogitsKernel:
                         ) // block_kv_val
                 # Update while-loop condition
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
+                if cutlass.const_expr(self.taper):
+                    if not has_work:
+                        next_q_idx, next_kv_idx, end_q_idx, end_kv_idx, next_num_kv, has_work = (
+                            self._claim_tail(tail)
+                        )
+                        kv_blk_ptr = Int32(32)
 
         elif is_umma_warp_0:
             # UMMA warp for group 0
@@ -2341,7 +2748,7 @@ class FP4MQALogitsKernel:
             # barriers are NOT visibility-ordered even within the same
             # warp. KV0 barrier arriving does not guarantee Q SMEM
             # writes are visible.
-            cute.arch.warpgroup_reg_dealloc(24)
+            cute.arch.warpgroup_reg_dealloc(self.spec_regs)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -2525,13 +2932,23 @@ class FP4MQALogitsKernel:
                             ) // block_kv_val
                     # Update while-loop condition
                     has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
+                    if cutlass.const_expr(self.taper):
+                        if not has_work:
+                            (
+                                next_q_idx,
+                                next_kv_idx,
+                                end_q_idx,
+                                end_kv_idx,
+                                next_num_kv,
+                                has_work,
+                            ) = self._claim_tail(tail)
 
         elif is_umma_warp_1:
             # UMMA warp for group 1
             # Explicitly waits on Q pipeline — critical because TMA warp 1
             # only loads KV1, not Q. Without this wait, UMMA warp 1 can
             # start GEMM before TMA warp 0 finishes loading Q into SMEM.
-            cute.arch.warpgroup_reg_dealloc(24)
+            cute.arch.warpgroup_reg_dealloc(self.spec_regs)
 
             # Per-role scheduler state (see comment above the branch chain)
             end_kv_idx = end_kv_half * NUM_MATH_WG
@@ -2673,13 +3090,22 @@ class FP4MQALogitsKernel:
                             ) // block_kv_val
                     # Update while-loop condition
                     has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
+                    if cutlass.const_expr(self.taper):
+                        if not has_work:
+                            (
+                                next_q_idx,
+                                next_kv_idx,
+                                end_q_idx,
+                                end_kv_idx,
+                                next_num_kv,
+                                has_work,
+                            ) = self._claim_tail(tail)
 
         elif is_math_warp:
-            cute.arch.warpgroup_reg_alloc(240)
+            cute.arch.warpgroup_reg_alloc(self.math_regs)
 
             # Per-role scheduler state (see comment above the branch chain).
-            # Derived AFTER warpgroup_reg_alloc(240) so the loop-carried
-            # scheduler words live under the 240-register math budget.
+            # Derive under the math warpgroup register budget.
             end_kv_idx = end_kv_half * NUM_MATH_WG
             next_q_idx = start_q
             next_kv_idx = start_kv_half * NUM_MATH_WG
@@ -2697,7 +3123,30 @@ class FP4MQALogitsKernel:
             local_tidx = tidx % 128
             cC = cute.make_identity_tensor(epi_sub_mn)
 
-            if warpgroup_idx == 0:
+            if cutlass.const_expr(self.scheduled_rows):
+                group = warpgroup_idx // 2 if cutlass.const_expr(self.four_wg) else warpgroup_idx
+                barriers = storage.umma_mbar_0.data_ptr()
+                if group == 1:
+                    barriers = storage.umma_mbar_1.data_ptr()
+                acc_base = cute.make_tensor(
+                    tmem_ptr + group * cols_per_group, tCtAcc_fake_staged.layout
+                )
+                args = (
+                    (group, barriers, acc_base, epi_sub_mn, copy_atom_t2r, q_pipeline, sW),
+                    (mLogits, mBlockMax32, mRowVisible),
+                    (mContextLens, batch_size, start_q, start_kv_half, end_q_idx, end_kv_half),
+                    tail,
+                )
+                if cutlass.const_expr(self.four_wg):
+                    # K2 splits three rows 2+1. Packed queries split evenly.
+                    half = (self.out_rows + 1) // 2
+                    if warpgroup_idx % 2 == 0:
+                        self._math_rows(0, half, *args)
+                    else:
+                        self._math_rows(half, self.out_rows - half, *args)
+                else:
+                    self._math_rows(0, self.out_rows, *args)
+            elif warpgroup_idx == 0:
                 # Math WG 0: process group 0
                 # Reference setup (stage 0) for m_coord
                 # flat_divide by sub-tile to get sub-tile partitions
@@ -2719,7 +3168,8 @@ class FP4MQALogitsKernel:
                 NUM_W_IN_REG = min(
                     _max_num_w_in_reg(self.epi_dtype, next_n, num_heads)
                     - (8 if self.emit_block_meta else 0)
-                    - (8 if self.emit_block_meta and self.emit_hit_stats else 0),
+                    - (8 if self.emit_block_meta and self.emit_hit_stats else 0)
+                    - self.block_max_w_cut,
                     num_heads,
                 )
                 w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n,), self.epi_dtype)
@@ -2727,10 +3177,15 @@ class FP4MQALogitsKernel:
                 # actual STG happens once after the for-t loop to land all
                 # STGs in one contiguous LSU phase.
                 if cutlass.const_expr(self.use_batched_store):
-                    result_arr = cute.make_rmem_tensor((next_n,), self.output_dtype)
+                    result_arr = cute.make_rmem_tensor(
+                        (next_n * self.split_rows,), self.output_dtype
+                    )
                 else:
                     result_arr = None
                 q_stage_local = cutlass.Int32(0)
+                row_vis = None
+                if cutlass.const_expr(self.emit_block_max):
+                    row_vis = cute.make_rmem_tensor((self.out_rows,), cutlass.Int32)
 
                 # Flat logits view + carried row offset: the store address
                 # is base + out_row*stride0 + kv_pos, but out_row only
@@ -2815,6 +3270,9 @@ class FP4MQALogitsKernel:
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
                         q_stage_local = q_cons_state.index
+                        if cutlass.const_expr(self.emit_block_max):
+                            for r_v in cutlass.range_constexpr(self.out_rows):
+                                row_vis[r_v] = mRowVisible[self._atom_out_row_base(q_idx) + r_v]
                         if cutlass.const_expr(self.use_flat_logits_view):
                             out_row_off = (
                                 cutlass.Int64(self._atom_out_row_base(q_idx)) * logits_stride0
@@ -2838,7 +3296,9 @@ class FP4MQALogitsKernel:
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
                                 if cutlass.const_expr(
-                                    self.epi_dtype == cutlass.Float32 and self.use_relu_trick
+                                    self.epi_dtype == cutlass.Float32
+                                    and self.use_relu_trick
+                                    and (not self.relu24 or w_j % 32 < _RELU_FMA_HEADS)
                                 ):
                                     w_val = w_val * 0.5
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
@@ -2998,6 +3458,10 @@ class FP4MQALogitsKernel:
                         )
                         if cutlass.const_expr(not self.uneven):
                             self._epi_tokens(next_n, *ops)
+                            if cutlass.const_expr(self.emit_block_max):
+                                self._emit_block_max(
+                                    result_arr, kv_pos, q_idx, mBlockMax32, row_vis
+                                )
                             if cutlass.const_expr(self.emit_block_meta):
                                 # Meta pass over the batched results: same post-conversion
                                 # value the logits store wrote.
@@ -3522,7 +3986,8 @@ class FP4MQALogitsKernel:
                 NUM_W_IN_REG = min(
                     _max_num_w_in_reg(self.epi_dtype, next_n, num_heads)
                     - (8 if self.emit_block_meta else 0)
-                    - (8 if self.emit_block_meta and self.emit_hit_stats else 0),
+                    - (8 if self.emit_block_meta and self.emit_hit_stats else 0)
+                    - self.block_max_w_cut,
                     num_heads,
                 )
                 w_cache = cute.make_rmem_tensor((NUM_W_IN_REG * next_n,), self.epi_dtype)
@@ -3530,10 +3995,15 @@ class FP4MQALogitsKernel:
                 # actual STG happens once after the for-t loop to land all
                 # STGs in one contiguous LSU phase.
                 if cutlass.const_expr(self.use_batched_store):
-                    result_arr = cute.make_rmem_tensor((next_n,), self.output_dtype)
+                    result_arr = cute.make_rmem_tensor(
+                        (next_n * self.split_rows,), self.output_dtype
+                    )
                 else:
                     result_arr = None
                 q_stage_local = cutlass.Int32(0)
+                row_vis = None
+                if cutlass.const_expr(self.emit_block_max):
+                    row_vis = cute.make_rmem_tensor((self.out_rows,), cutlass.Int32)
 
                 # Flat logits view + carried row offset: the store address
                 # is base + out_row*stride0 + kv_pos, but out_row only
@@ -3618,6 +4088,9 @@ class FP4MQALogitsKernel:
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
                         q_stage_local = q_cons_state.index
+                        if cutlass.const_expr(self.emit_block_max):
+                            for r_v in cutlass.range_constexpr(self.out_rows):
+                                row_vis[r_v] = mRowVisible[self._atom_out_row_base(q_idx) + r_v]
                         if cutlass.const_expr(self.use_flat_logits_view):
                             out_row_off = (
                                 cutlass.Int64(self._atom_out_row_base(q_idx)) * logits_stride0
@@ -3641,7 +4114,9 @@ class FP4MQALogitsKernel:
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_val = sW[(t_i * num_heads + w_j, q_stage_local)]
                                 if cutlass.const_expr(
-                                    self.epi_dtype == cutlass.Float32 and self.use_relu_trick
+                                    self.epi_dtype == cutlass.Float32
+                                    and self.use_relu_trick
+                                    and (not self.relu24 or w_j % 32 < _RELU_FMA_HEADS)
                                 ):
                                     w_val = w_val * 0.5
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = w_val
@@ -3793,6 +4268,10 @@ class FP4MQALogitsKernel:
                         )
                         if cutlass.const_expr(not self.uneven):
                             self._epi_tokens(next_n, *ops)
+                            if cutlass.const_expr(self.emit_block_max):
+                                self._emit_block_max(
+                                    result_arr, kv_pos, q_idx, mBlockMax32, row_vis
+                                )
                             if cutlass.const_expr(self.emit_block_meta):
                                 # Meta pass over the batched results: same post-conversion
                                 # value the logits store wrote.
@@ -4299,6 +4778,12 @@ class FP4MQALogitsKernel:
                     q_cons_state.advance()
 
             # TMEM dealloc: math warps are allocator + last consumer.
+            # Every math thread has already waited for its own loads
+            # (fence_view_async_tmem_load after each tcgen05.ld); the barrier
+            # orders the last loads of warps 1-7 before warp 0's
+            # tcgen05.dealloc.
+            cute.arch.fence_view_async_tmem_load()
+            tmem_dealloc_barrier.arrive_and_wait()
             # Pass the static column count: dealloc_tmem only marks the release
             # exclusive (required for >512-col allocations on Rubin) when
             # num_columns is a Python int. Without it free() uses the allocator's
@@ -4306,12 +4791,13 @@ class FP4MQALogitsKernel:
             # value inside this warp-specialized branch.
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr, num_tmem_alloc_cols_total)
+            if cutlass.const_expr(self.use_pdl):
+                griddepcontrol_launch_dependents()
 
         else:
-            cute.arch.warpgroup_reg_dealloc(24)
+            cute.arch.warpgroup_reg_dealloc(self.spec_regs)
 
 
-# ---- FP4 quantization helpers ----------------------------------------------
-
-# Preserve TMA alignment while exercising the production cache's non-compact
-# physical-block stride in the standalone correctness driver.
+FP4MQALogitsKernel.kernel.set_name_prefix(
+    FP4MQALogitsKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

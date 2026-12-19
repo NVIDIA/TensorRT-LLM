@@ -28,8 +28,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tensorrt_llm.executor.result import CompletionOutput
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
+from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve.openai_disagg_service import _ctx_usage_info
 from tensorrt_llm.serve.openai_protocol import (
     PromptTokensDetails,
@@ -263,7 +264,7 @@ def test_a_streamed_response_counts_reasoning_tokens():
         token_ids=[1, 2, 3],
         disaggregated_params=None,
     )
-    result = SimpleNamespace(outputs=[output], _done=True, prompt_token_ids=[1], cached_tokens=0)
+    result = SimpleNamespace(outputs=[output], finished=True, prompt_token_ids=[1], cached_tokens=0)
     processor.process_single_output(result)
     frame = processor.get_final_response_non_store(result, tokenizer=_WordTokenizer())
     usage = json.loads(frame.split("data: ", 1)[1])["response"]["usage"]
@@ -307,7 +308,7 @@ class _FinishedGeneration:
     """What the engine hands back for a request: finished, one output, one step."""
 
     def __init__(self, prompt_token_ids, disaggregated_params=None, cached_tokens=_CACHED_TOKENS):
-        self.id = 1
+        self.id = self.request_id = 1
         self.prompt_token_ids = prompt_token_ids
         self.cached_tokens = cached_tokens
         self.outputs = [
@@ -346,6 +347,7 @@ def _serve(
     chat_template=None,
     cached_tokens=_CACHED_TOKENS,
     allow_request_chat_template=False,
+    cache_transceiver_config: CacheTransceiverConfig | None = None,
 ):
     """Chat, Messages and Responses routes of one server.
 
@@ -361,9 +363,11 @@ def _serve(
 
     def generate_async(*, inputs, disaggregated_params=None, **kwargs):
         if isinstance(inputs, dict):
-            ids = inputs.get("prompt_token_ids") or tokenize_prompt(
-                tokenizer, inputs["prompt"], add_special_tokens=False
-            )
+            raw_ids = inputs.get("prompt_token_ids")
+            if raw_ids is not None:
+                ids = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+            else:
+                ids = tokenize_prompt(tokenizer, inputs["prompt"], add_special_tokens=False)
         else:
             ids = list(inputs)
         prompts.append(ids)
@@ -374,6 +378,8 @@ def _serve(
     server = make_stub_openai_server(
         tmp_path, "test-model", model_config, generate_async, tokenizer=tokenizer
     )
+    assert isinstance(server.generator, SimpleNamespace)
+    server.generator.args.cache_transceiver_config = cache_transceiver_config
     server.chat_template = chat_template
     server.allow_request_chat_template = allow_request_chat_template
     server.await_disconnected = AsyncMock()
@@ -484,7 +490,9 @@ def test_a_server_chat_template_is_counted_whole_on_both_routes(serve, stream):
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 def test_a_disaggregated_response_counts_the_prompt_as_chat_completions_does(serve, stream):
     """The context worker leaves the opener out; the generation worker reports its count as is."""
-    client, prompts = serve("kimi_k3")
+    client, prompts = serve(
+        "kimi_k3", cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
     context = client.post(
         "/v1/responses",
         json={
@@ -519,7 +527,7 @@ def test_a_disaggregated_response_counts_the_prompt_as_chat_completions_does(ser
 
 def test_a_relayed_prompt_without_context_usage_is_counted_as_chat_counts_it(serve):
     """A generation worker that renders nothing has no opener to leave out, on either route."""
-    client, _ = serve("kimi_k3")
+    client, _ = serve("kimi_k3", cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT"))
     relayed = {
         "prompt_token_ids": [5, 4, 3, 2, 1],
         "disaggregated_params": {"request_type": "generation_only"},
@@ -533,7 +541,9 @@ def test_a_relayed_prompt_without_context_usage_is_counted_as_chat_counts_it(ser
 
 def test_an_empty_relayed_prompt_is_rendered_and_leaves_out_the_opener(serve):
     """An empty ``prompt_token_ids_b64`` relays no prompt, so the input is rendered as usual."""
-    client, prompts = serve("kimi_k3")
+    client, prompts = serve(
+        "kimi_k3", cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
 
     plain = _responses_usage(client, False, store=False)
     empty_relay = _responses_usage(
@@ -580,7 +590,9 @@ def asked(monkeypatch):
 )
 def test_both_routes_ask_the_extension_the_same_question(serve, asked, relayed):
     """Both routes hand the extension how the prompt is rendered, and the same facts for it."""
-    client, _ = serve(_RECORDING)
+    client, _ = serve(
+        _RECORDING, cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")
+    )
     fields = {}
     if relayed:
         fields = {**relayed, "disaggregated_params": {"request_type": "generation_only"}}
@@ -676,8 +688,8 @@ def test_every_continuous_chat_usage_caps_the_cached_tokens(serve):
     assert response.status_code == 200, response.text
     usages = [chunk["usage"] for chunk in _sse_data(response.text) if chunk.get("usage")]
     prompt_tokens = len(prompts[0]) - 3
-    # The role chunk, the content chunk and the final usage chunk.
-    assert len(usages) == 3
+    # The role chunk, the content chunk, the finish chunk and the final usage chunk.
+    assert len(usages) == 4
     for usage in usages:
         assert usage["prompt_tokens"] == prompt_tokens
         assert usage["prompt_tokens_details"]["cached_tokens"] == prompt_tokens

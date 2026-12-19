@@ -96,9 +96,17 @@ def make_batch(
         has_initial_states=torch.tensor(has_init, dtype=torch.bool, device="cuda"),
         use_initial_states=any(has_init),
         state_indices=indices,
+        replay_state_indices=indices,
         query_start_loc=cu.to(torch.int32),
         query_start_loc_long=cu,
+        kda_cu_seqlens=None,
+        kda_cu_seqlens_cpu=None,
         kda_max_seqlen=max(lengths, default=0),
+        kda_seq_order=None,
+        kda_cu_chunks=None,
+        generation_state_indices=None,
+        generation_replay_state_indices=None,
+        generation_slot_pairs=None,
         _arange_buffer=torch.arange(n + 1, dtype=torch.int32, device="cuda"),
     )
     hidden = (

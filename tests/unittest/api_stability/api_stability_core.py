@@ -7,6 +7,7 @@ import inspect
 import os
 import pathlib
 from collections.abc import Mapping
+# pyrefly: ignore [missing-module-attribute]
 from dataclasses import _HAS_DEFAULT_FACTORY_CLASS, dataclass, fields
 from pprint import pprint
 from types import MethodType, NoneType
@@ -28,14 +29,17 @@ from tensorrt_llm import LLM, DisaggregatedParams
 from tensorrt_llm._torch.models.checkpoints.base_checkpoint_loader import \
     BaseCheckpointLoader
 from tensorrt_llm.executor import GenerationResult
-from tensorrt_llm.executor.result import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.llmapi import (CalibConfig, CompletionOutput,
                                  GuidedDecodingParams, QuantConfig,
                                  RequestOutput, SamplingParams)
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.engine_client.result import (SimpleTokenLogprobs,
+                                                      TokenLogprobs)
+from tensorrt_llm.llmapi.llm_args import (CheckpointIOPolicy,
+                                          PrefillCudaGraphBackend)
 from tensorrt_llm.llmapi.llm_utils import LlmArgs
 from tensorrt_llm.logger import Singleton
-from tensorrt_llm.sampling_params import LogprobMode
+from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode
+from tensorrt_llm.watermark import WatermarkConfig
 
 
 def repr_annotation(field_type: type) -> str:

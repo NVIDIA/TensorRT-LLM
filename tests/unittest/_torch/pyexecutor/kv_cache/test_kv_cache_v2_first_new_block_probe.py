@@ -31,6 +31,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 pytestmark = pytest.mark.cpu_only
@@ -100,6 +101,7 @@ class StubRequest:
         self.py_request_id = request_id
         self.is_first_context_chunk = True
         self.is_disagg_generation_init_state = False
+        self.is_context_only_request = False
         self.is_dummy = False
         self.lora_task_id = lora_task_id
         self.cache_salt = cache_salt
@@ -267,8 +269,16 @@ class TestTokenParity:
 
 
 class TestGuards:
-    def test_none_without_block_reuse(self):
-        mgr = make_stub_manager(enable_block_reuse=False)
+    @pytest.mark.parametrize(
+        "reuse_enabled, dkv",
+        [(False, None), (True, Dkv(2, 0, TOKENS_PER_BLOCK, lambda obj: [obj, obj]))],
+        ids=["reuse-disabled", "dkv-local-key"],
+    )
+    def test_no_key_when_a_local_match_cannot_defer_a_request(
+        self, reuse_enabled: bool, dkv: Dkv | None
+    ) -> None:
+        mgr = make_stub_manager(enable_block_reuse=reuse_enabled)
+        mgr.dkv = dkv
         assert mgr.probe_first_new_block_key(make_request(range(20))) is None
         mgr.impl.probe_first_new_block_key.assert_not_called()
         mgr.impl.probe_reuse.assert_not_called()

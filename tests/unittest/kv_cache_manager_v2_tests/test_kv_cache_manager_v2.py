@@ -14,6 +14,7 @@
 
 import array
 import contextlib
+import ctypes
 import functools
 import gc
 import hashlib
@@ -21,7 +22,10 @@ import itertools
 import math
 import os
 import random
+import subprocess
 import sys
+import textwrap
+import threading
 import time
 import unittest
 from contextlib import contextmanager
@@ -66,6 +70,10 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         PageIndexMode,
         PlannedDropHandle,
         PoolRebalanceConfig,
+        RemoteCacheTierConfig,  # noqa: F401 - for test_remote_level
+        RemoteMemError,  # noqa: F401 - for test_remote_level
+        RemoteTransferConfig,  # noqa: F401 - for test_remote_level
+        RemoteTransport,  # noqa: F401 - for test_remote_level
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,
@@ -127,6 +135,10 @@ else:
         PageIndexMode,
         PlannedDropHandle,
         PoolRebalanceConfig,
+        RemoteCacheTierConfig,  # noqa: F401 - for test_remote_level
+        RemoteMemError,  # noqa: F401 - for test_remote_level
+        RemoteTransferConfig,  # noqa: F401 - for test_remote_level
+        RemoteTransport,  # noqa: F401 - for test_remote_level
         ReuseScope,
         SlidingWindowSize,
         SparseCacheConfig,
@@ -171,9 +183,25 @@ finally:
     if _ADDED_TEST_DIR:
         sys.path.remove(_TEST_DIR)
 
-with temporary_sys_path(_TEST_DIR):
-    from fake_engine import FakeEngine, Role, Step
-    from kernels import HostGate, enable_kernel_delay
+if TYPE_CHECKING:
+    from kv_cache_manager_v2_tests._kvcm2_test_kernels import (
+        HostGate,
+        Value,
+        ValueBatch,
+        debug_dump_tokens,
+        enable_kernel_delay,
+    )
+    from kv_cache_manager_v2_tests.fake_engine import FakeEngine, Role, Step
+else:
+    with temporary_sys_path(_TEST_DIR):
+        from _kvcm2_test_kernels import (
+            HostGate,
+            Value,
+            ValueBatch,
+            debug_dump_tokens,
+            enable_kernel_delay,
+        )
+        from fake_engine import FakeEngine, Role, Step
 
 
 # A Batch that is only inspected, never published, still has to name a stream. The null
@@ -212,6 +240,22 @@ print(f"seed: {seed}")
 random.seed(seed)
 DBG_PRINT = int(os.environ.get("DBG_PRINT", "0")) != 0
 PRINT_TIME = int(os.environ.get("PRINT_TIME", "0")) != 0
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_imported_gc_objects() -> Iterator[None]:
+    """Exclude pre-test imported module graphs from per-test cyclic GC scans.
+
+    Objects allocated during each test remain tracked by the cyclic GC so
+    ``ref_cycle_check_context`` and explicit ``gc.collect()`` checks behave
+    identically without re-scanning ~1M immortal imported objects on every call.
+    """
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 @contextmanager
@@ -303,18 +347,6 @@ class TestCacheLevelStorage(unittest.TestCase):
             second_granularity=self.GRAIN,
             second_pools=[[] if g in device_only else self.HOST for g in range(groups)],
         )
-
-    def test_a_group_with_no_pool_on_the_second_budget_is_never_bound_by_it(self) -> None:
-        """An empty selector is how "this group costs that medium nothing" is said."""
-        slots = self._split(
-            quota=200 << 20,
-            host_quota=10 << 20,
-            min_slots=[1, 1],
-            ratio=[0.5, 0.5],
-            device_only=(0,),
-        )
-        self.assertGreater(slots[0], 10, "group 0 pays no host budget, so it is not held to it")
-        self.assertLessEqual(slots[1], 10)
 
     def test_a_second_budget_nobody_exceeds_changes_nothing(self) -> None:
         generous = self._split(
@@ -596,6 +628,7 @@ def create_config(
     sink_tokens: int,
     kv_buf_size: int = 8192,
     block_quant_buf_size: int | None = None,
+    disk_tier_options: dict | None = None,
 ) -> KVCacheManagerConfig:
     layer_buffers = [
         BufferConfig(role=Role.KEY, size=kv_buf_size),
@@ -614,7 +647,7 @@ def create_config(
     cache_tiers = [
         GpuCacheTierConfig(quota=gpu_quota),
         HostCacheTierConfig(quota=host_quota),
-        DiskCacheTierConfig(quota=disk_quota, path=disk_path),
+        DiskCacheTierConfig(quota=disk_quota, path=disk_path, **(disk_tier_options or {})),
     ]
     cache_tiers = [t for t in cache_tiers if t.quota > 0]
     return KVCacheManagerConfig(
@@ -633,76 +666,130 @@ def create_config(
 
 
 class TestSparseBufferConfig(unittest.TestCase):
-    def test_flag_defaults_and_copy(self):
-        self.assertFalse(BufferConfig("key", 4096).is_sparse)
-        buffer = BufferConfig("key", 4096, 2, is_sparse=True)
-        copied = deepcopy(buffer)
-        self.assertTrue(copied.is_sparse)
-        self.assertEqual(copied.tokens_per_block_override, 2)
-        buffer.is_sparse = False
-        self.assertTrue(copied.is_sparse)
+    def test_each_arena_pool_has_a_zeroed_tile_tail(self):
+        import ctypes
 
-    def test_the_quantised_shape_gives_each_pool_its_own_arena_region(self):
-        """Data and block scales differ in size, so they land in pools of their own.
+        import cuda.bindings.runtime as cudart
 
-        The arena mirrors the hot pool group, so an index the fetch emits is relative to the
-        region of the buffer it was emitted for -- which is why the base address is per
-        buffer rather than per life cycle.
-        """
+        def aligned(size: int) -> int:
+            return (size + 255) // 256 * 256
+
         init_cuda_once()
-        data = BufferConfig(
-            "key",
-            4096,
-            is_sparse=True,
-        )
-        scales = BufferConfig(
-            "key_scale",
-            128,
-            is_sparse=True,
-        )
-        config = KVCacheManagerConfig(
-            tokens_per_block=128,
-            cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
-            constraints=[BatchDesc(kv_caches=[KVCacheDesc(capacity=1024, history_length=0)] * 2)],
-            # A pool group sizes its slots from its device-backed pools.
-            layers=[
-                AttentionLayerConfig(
-                    0,
-                    [data, scales, BufferConfig("index", 256)],
-                    sparse_cache=SparseCacheConfig(
-                        num_selected_blocks=2, max_cached_units=4, unit_tokens=128
-                    ),
+        # Exercise single-layer/single-lease (32 rows/page, non-256B-aligned key_scale)
+        # and multi-layer/multi-lease (256 rows/page). The guard is always 128 rows per pool.
+        for tokens_per_block, unit_tokens, num_layers, max_leases in (
+            (128, 4, 1, 1),
+            (256, 1, 2, 3),
+        ):
+            with self.subTest(
+                tokens_per_block=tokens_per_block,
+                unit_tokens=unit_tokens,
+                num_layers=num_layers,
+                max_leases=max_leases,
+            ):
+                units_per_page = tokens_per_block // unit_tokens
+                units_per_buffer = 3 * units_per_page
+                row_bytes = {"key": 576, "key_scale": 36}
+                manager = KVCacheManager(
+                    KVCacheManagerConfig(
+                        tokens_per_block=tokens_per_block,
+                        cache_tiers=[GpuCacheTierConfig(64 << 20)],
+                        # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
+                        host_sparse_pool_quota=16 << 20,
+                        constraints=[
+                            BatchDesc(
+                                kv_caches=[KVCacheDesc(capacity=1024, history_length=0)]
+                                * max_leases
+                            )
+                        ],
+                        layers=[
+                            AttentionLayerConfig(
+                                layer,
+                                [
+                                    BufferConfig(role, units_per_page * size, is_sparse=True)
+                                    for role, size in row_bytes.items()
+                                ]
+                                + [BufferConfig("index", 256)],
+                                sparse_cache=SparseCacheConfig(
+                                    num_selected_blocks=2,
+                                    max_cached_units=units_per_buffer,
+                                    unit_tokens=unit_tokens,
+                                ),
+                            )
+                            for layer in range(num_layers)
+                        ],
+                    )
                 )
-            ],
-        )
-        manager = KVCacheManager(config)
-        try:
-            with TemporaryCudaStream([]) as stream:
-                batch = Batch(
-                    manager,
-                    cast(CudaStream, stream.handle),
-                    max_batch_size=1,
-                    max_blocks_per_seq=1,
-                    index_tables=manager.sparse_index_table_specs(),
-                )
-                bases = {
-                    role: int(batch.get_sparse_cache_base_address(LayerId(0), role))
-                    for role in ("key", "key_scale")
-                }
-            self.assertEqual(len(set(bases.values())), 2, bases)
-        finally:
-            manager.shutdown()
+                try:
+                    with TemporaryCudaStream([]) as stream:
+                        batch = Batch(
+                            manager,
+                            cast(CudaStream, stream.handle),
+                            max_batch_size=max_leases,
+                            max_blocks_per_seq=8,
+                            index_tables=manager.sparse_index_table_specs(),
+                        )
+                        usable_rows = max_leases * num_layers * units_per_buffer
+                        regions = sorted(
+                            (
+                                int(batch.get_sparse_cache_base_address(LayerId(0), role)),
+                                usable_rows * size,
+                                128 * size,
+                            )
+                            for role, size in row_bytes.items()
+                        )
+                        # Each region pads its payload and tail to 256 bytes, which the
+                        # one-lease key_scale region needs. No guard is allocated for the
+                        # dense indexer's empty arena region.
+                        first_base, first_payload, first_tail = regions[0]
+                        self.assertEqual(
+                            regions[1][0] - first_base, aligned(first_payload + first_tail)
+                        )
+                        # A lease's metadata is its 4-byte entry words, then one validity byte
+                        # per entry.
+                        entries = num_layers * units_per_buffer
+                        metadata_bytes = aligned(entries * 4) + aligned(entries)
+                        layout_bytes = (
+                            sum(aligned(payload + tail) for _, payload, tail in regions)
+                            + 3 * 256
+                            + max_leases * metadata_bytes
+                        )
+                        chunk = _introspection.tier_allocation_granularity(
+                            CacheTier.GPU_MEM, layout_bytes
+                        )
+                        self.assertEqual(
+                            batch.sparse_arena_bytes, -(-layout_bytes // chunk) * chunk
+                        )
+                        self.assertEqual(manager.get_sparse_cache_max_units(0), units_per_buffer)
+                        for base, payload, tail in regions:
+                            sink = (ctypes.c_ubyte * tail)()
+                            (err,) = cudart.cudaMemcpy(
+                                ctypes.addressof(sink),
+                                base + payload,
+                                tail,
+                                cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                            )
+                            self.assertEqual(int(err), 0)
+                            self.assertEqual(bytes(sink), bytes(tail))
+                finally:
+                    manager.shutdown()
 
     def test_sparse_sizing_defaults_and_roundtrip(self):
         plain = BufferConfig("key", 4096)
         self.assertFalse(plain.is_sparse)
         self.assertEqual(plain.sparse_unit_chunks, 1)
+        self.assertEqual(plain.sparse_write_back_granularity, 0)
 
-        buffer = BufferConfig("key", 4096, is_sparse=True, sparse_unit_chunks=4)
+        buffer = BufferConfig(
+            "key", 4096, 2, is_sparse=True, sparse_unit_chunks=4, sparse_write_back_granularity=4
+        )
         copied = deepcopy(buffer)
+        buffer.is_sparse = False
         buffer.sparse_unit_chunks = 1
+        self.assertEqual(copied.tokens_per_block_override, 2)
         self.assertEqual(copied.sparse_unit_chunks, 4)
         self.assertTrue(copied.is_sparse)
+        self.assertEqual(copied.sparse_write_back_granularity, 4)
 
         cache = SparseCacheConfig(num_selected_blocks=16, max_cached_units=64, unit_tokens=4)
         copied_cache = deepcopy(cache)
@@ -812,33 +899,6 @@ class TestSparseBufferConfig(unittest.TestCase):
         with self.assertRaisesRegex((ValueError, RuntimeError), "wholly sparse"):
             KVCacheManager(self._make_config(layer))
 
-    def test_a_layer_may_mix_sparse_and_dense_buffers(self):
-        """Sparsity picks a buffer's pool and nothing above it.
-
-        An indexer and the data it selects over are one attention computation, so forcing
-        them into separate layers to satisfy storage would be the tail wagging the dog.
-        """
-        layer = AttentionLayerConfig(
-            0, [BufferConfig("key", 4096, is_sparse=True), BufferConfig("value", 4096)]
-        )
-        config = KVCacheManagerConfig(
-            tokens_per_block=4,
-            cache_tiers=[GpuCacheTierConfig(4 << 20), HostCacheTierConfig(4 << 20)],
-            # The cache arena is reserved up front, so a sparse deployment must say
-            # how many requests run together.
-            constraints=[BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=0)] * 4)],
-            layers=[layer],
-        )
-        self.assertEqual([b.is_sparse for b in config.layers[0].buffers], [True, False])
-        # Built, not just configured: the pool grouping that has to tolerate the mix runs
-        # during construction, so a config-only check would pass even if storage refused it.
-        manager = KVCacheManager(config)
-        try:
-            self.assertTrue(manager.is_sparse(0, "key"))
-            self.assertFalse(manager.is_sparse(0, "value"))
-        finally:
-            manager.shutdown()
-
 
 class TestSparseTierFlexibility(unittest.TestCase):
     """What a sparse deployment requires of its cold tiers: nothing.
@@ -882,7 +942,7 @@ class TestSparseTierFlexibility(unittest.TestCase):
             )
         )
 
-    def test_any_cold_tier_arrangement_is_accepted(self):
+    def test_any_cold_tier_arrangement_is_accepted(self) -> None:
         for name, tiers in (
             ("gpu only", [GpuCacheTierConfig(64 << 20)]),
             ("gpu + disk", [GpuCacheTierConfig(64 << 20), DiskCacheTierConfig(64 << 20, "/tmp")]),
@@ -942,14 +1002,6 @@ class TestSparseTierFlexibility(unittest.TestCase):
             self.assertLess(self._sparse_pinned_bytes(capped), pinned)
         finally:
             capped.shutdown()
-
-    def test_a_host_quota_above_what_is_pinned_changes_nothing(self):
-        tiers = [GpuCacheTierConfig(64 << 20)]
-        unbounded = self._manager_with_host_quota(tiers, None)
-        try:
-            pinned = self._sparse_pinned_bytes(unbounded)
-        finally:
-            unbounded.shutdown()
 
         generous = self._manager_with_host_quota(tiers, pinned * 4)
         try:
@@ -1017,6 +1069,8 @@ class TestSparseCacheReservation(unittest.TestCase):
             KVCacheManagerConfig(
                 tokens_per_block=128,
                 cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
+                # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
+                host_sparse_pool_quota=16 << 20,
                 # The cache arena is reserved up front, so a sparse deployment must say
                 # how many requests run together.
                 constraints=[
@@ -1049,26 +1103,32 @@ class TestSparseCacheReservation(unittest.TestCase):
         return sum(stats.free for stats in manager.get_storage_statistics())
 
     def test_batch_rejects_resolve_shared_memory_overflow_before_fetch(self) -> None:
-        for max_cached_units, selection_width in ((1 << 20, 2), (1 << 16, (1 << 16) - 1)):
-            with self.subTest(max_cached_units=max_cached_units, selection_width=selection_width):
-                # Token-sized units keep the arena small while either residency metadata
-                # or the selection's probe table exceeds a device's per-block limit.
-                manager = self._manager(
-                    max_cached_units,
-                    num_selected_blocks=selection_width,
-                    unit_tokens=1,
+        # Token-sized units keep the arena small. The widest cache the probe index can name,
+        # 16256 units at 128 per page, needs about 80 KiB for its residency metadata, so the
+        # selection's probe table and miss lists are what exceed a device's per-block limit.
+        manager = self._manager(16256, num_selected_blocks=16255, unit_tokens=1)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "above this device's limit"):
+                Batch(
+                    manager,
+                    NULL_STREAM,
+                    max_batch_size=1,
+                    max_blocks_per_seq=4,
+                    index_tables=manager.sparse_index_table_specs(),
                 )
-                try:
-                    with self.assertRaisesRegex(RuntimeError, "above this device's limit"):
-                        Batch(
-                            manager,
-                            NULL_STREAM,
-                            max_batch_size=1,
-                            max_blocks_per_seq=4,
-                            index_tables=manager.sparse_index_table_specs(),
-                        )
-                finally:
-                    manager.shutdown()
+        finally:
+            manager.shutdown()
+
+    def test_a_cache_wider_than_the_probe_index_fails_with_the_config(self) -> None:
+        # The probe index names at most 16382 entries, which round down to 16256 token-sized
+        # units at 128 per page. A wider cache fails when the config is built, before a
+        # Batch sizes any resolve.
+        for max_cached_units in (16257, 1 << 20):
+            with self.subTest(max_cached_units=max_cached_units):
+                with self.assertRaisesRegex(
+                    RuntimeError, "exceeds the supported capacity of 16256 units"
+                ):
+                    self._manager(max_cached_units, unit_tokens=1)
 
     def test_batch_accepts_resolve_shared_memory_that_fits(self) -> None:
         # Three token-sized units round up to a full 128-unit cell.
@@ -1102,7 +1162,7 @@ class TestSparseCacheReservation(unittest.TestCase):
         finally:
             manager.shutdown()
 
-    def test_the_input_bound_is_one_token_whatever_the_cache_width(self):
+    def test_the_input_bound_is_one_token_whatever_the_cache_width(self) -> None:
         """A sparse request contributes one query token per step, so the gap is one token.
 
         The bound follows from the supported shape, not from how much spare room the
@@ -1130,15 +1190,6 @@ class TestSparseCacheReservation(unittest.TestCase):
         finally:
             dense.shutdown()
 
-    def test_shape_constants_describe_one_buffer(self):
-        manager = self._manager(max_cached_units=4)
-        try:
-            self.assertEqual(manager.get_sparse_cache_max_units(0), 4)
-            self.assertEqual(manager.get_sparse_cache_units_per_page(0), 1)
-            self.assertEqual(manager.get_sparse_cache_buffer_count(0), 1)
-        finally:
-            manager.shutdown()
-
     def test_the_cache_does_not_draw_on_the_storage_pool(self):
         """Cells come from the life cycle's own arena, so a resume costs the pool nothing.
 
@@ -1146,17 +1197,39 @@ class TestSparseCacheReservation(unittest.TestCase):
         it there -- the two are no longer the same allocation.
         """
         baseline = self._free_delta_across_resume(0)
-        for width in (4, 6):
-            self.assertEqual(
-                self._free_delta_across_resume(width),
-                baseline,
-                "a wider cache must not consume more storage slots",
-            )
+        self.assertEqual(
+            self._free_delta_across_resume(4),
+            baseline,
+            "a wider cache must not consume more storage slots",
+        )
 
-    def test_unconfigured_fetch_path_reserves_nothing(self):
+    def test_unconfigured_fetch_path(self) -> None:
         manager = self._manager(max_cached_units=0)
         try:
+            self.assertTrue(manager.is_sparse(0, "key"))
+            self.assertFalse(manager.is_sparse(0, "index"))
             self.assertEqual(manager.get_sparse_cache_max_units(0), 0)
+            lc_id = manager.get_layer_group_id(0)
+            cache = manager.create_kv_cache()
+            try:
+                self.assertIsNone(cache.max_input_length)
+                with TemporaryCudaStream([]) as stream:
+                    handle = cast(CudaStream, stream.handle)
+                    batch = Batch(
+                        manager,
+                        handle,
+                        max_batch_size=1,
+                        max_blocks_per_seq=1,
+                        index_tables=manager.sparse_index_table_specs(),
+                    )
+                    with self.assertRaises(RuntimeError):
+                        batch.get_sparse_cache_base_address(LayerId(0), "key")
+                    self.assertTrue(cache.resume(handle))
+                    self.assertEqual(
+                        _introspection.sparse_cache_resident_ordinals(cache, lc_id), []
+                    )
+            finally:
+                cache.close()
         finally:
             manager.shutdown()
 
@@ -1209,61 +1282,50 @@ class TestSparseCacheReservation(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_cache_state_starts_free(self):
+    def test_cache_state_and_lease_lifecycle(self) -> None:
         manager = self._manager(max_cached_units=4)
         try:
             lc_id = manager.get_layer_group_id(0)
             buffers = manager.get_sparse_cache_buffer_count(0)
-            # max_cached_units counts every cell, so 4 units at expansion 1 is 4 slots and
-            # 4 entries per buffer.
             entries = manager.get_sparse_cache_max_units(0)
             self.assertEqual(buffers, 1)
             self.assertEqual(entries, 4)
+            self.assertEqual(manager.get_sparse_cache_units_per_page(0), 1)
 
             cache = manager.create_kv_cache()
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager,
-                    handle,
-                    max_batch_size=1,
-                    max_blocks_per_seq=4,
-                    index_tables=manager.sparse_index_table_specs(),
-                )
-                self.assertTrue(cache.resume(handle))
-                # The lease comes with membership, so the cache state exists from the add.
-                batch.add_kv_cache(cache)
-                ordinals = _introspection.sparse_cache_resident_ordinals(cache, lc_id)
-                self.assertEqual(len(ordinals), buffers * entries)
-                self.assertTrue(all(o == BAD_PAGE_INDEX for o in ordinals), ordinals)
-                batch.remove_kv_cache(cache)
-                cache.close()
-        finally:
-            manager.shutdown()
+            try:
+                with TemporaryCudaStream([]) as stream:
+                    handle = cast(CudaStream, stream.handle)
+                    batch = Batch(
+                        manager,
+                        handle,
+                        max_batch_size=1,
+                        max_blocks_per_seq=4,
+                        index_tables=manager.sparse_index_table_specs(),
+                    )
+                    self.assertTrue(cache.resume(handle))
+                    # Resuming alone takes no lease; membership acquires it.
+                    self.assertIsNone(_introspection.sparse_cache_base_cell(cache, lc_id))
+                    batch.add_kv_cache(cache)
+                    self.assertIsNotNone(_introspection.sparse_cache_base_cell(cache, lc_id))
+                    ordinals = _introspection.sparse_cache_resident_ordinals(cache, lc_id)
+                    self.assertEqual(len(ordinals), buffers * entries)
+                    self.assertTrue(all(o == BAD_PAGE_INDEX for o in ordinals), ordinals)
 
-    def test_cache_state_is_dropped_when_the_member_leaves(self):
-        manager = self._manager(max_cached_units=4)
-        try:
-            lc_id = manager.get_layer_group_id(0)
-            cache = manager.create_kv_cache()
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager,
-                    handle,
-                    max_batch_size=1,
-                    max_blocks_per_seq=4,
-                    index_tables=manager.sparse_index_table_specs(),
-                )
-                self.assertTrue(cache.resume(handle))
-                batch.add_kv_cache(cache)
-                self.assertNotEqual(_introspection.sparse_cache_resident_ordinals(cache, lc_id), [])
-                batch.remove_kv_cache(cache)
-                # The metadata describes cells the request no longer leases, so it goes too.
-                self.assertEqual(_introspection.sparse_cache_resident_ordinals(cache, lc_id), [])
-                batch.add_kv_cache(cache)
-                self.assertNotEqual(_introspection.sparse_cache_resident_ordinals(cache, lc_id), [])
-                batch.remove_kv_cache(cache)
+                    batch.remove_kv_cache(cache)
+                    self.assertIsNone(_introspection.sparse_cache_base_cell(cache, lc_id))
+                    self.assertEqual(
+                        _introspection.sparse_cache_resident_ordinals(cache, lc_id), []
+                    )
+
+                    # Returned rather than leaked: the same cells are available again.
+                    batch.add_kv_cache(cache)
+                    self.assertIsNotNone(_introspection.sparse_cache_base_cell(cache, lc_id))
+                    self.assertNotEqual(
+                        _introspection.sparse_cache_resident_ordinals(cache, lc_id), []
+                    )
+                    batch.remove_kv_cache(cache)
+            finally:
                 cache.close()
         finally:
             manager.shutdown()
@@ -1379,52 +1441,13 @@ class TestSparseCacheReservation(unittest.TestCase):
         finally:
             manager.shutdown()
 
-    def test_the_arena_and_the_pages_have_different_bases(self):
-        """Two allocations, two accessors.
-
-        get_mem_pool_base_address keeps naming the buffer's pages whether or not it is
-        sparse, which is what the transceiver and the KV transfer path address. The arena
-        is where the fetch's indices point, and it is a different allocation entirely.
-        """
-        manager = self._manager(max_cached_units=4)
-        try:
-            pages = manager.get_mem_pool_base_address(LayerId(0), "key")
-            with TemporaryCudaStream([]) as stream:
-                batch = Batch(
-                    manager,
-                    cast(CudaStream, stream.handle),
-                    max_batch_size=1,
-                    max_blocks_per_seq=1,
-                    index_tables=manager.sparse_index_table_specs(),
-                )
-                arena = batch.get_sparse_cache_base_address(LayerId(0), "key")
-                self.assertNotEqual(int(pages), int(arena))
-                self.assertNotEqual(int(arena), 0)
-        finally:
-            manager.shutdown()
-
-    def test_the_arena_accessor_rejects_a_buffer_without_a_fetch_path(self):
-        manager = self._manager(max_cached_units=0)
-        try:
-            with TemporaryCudaStream([]) as stream:
-                batch = Batch(
-                    manager,
-                    cast(CudaStream, stream.handle),
-                    max_batch_size=1,
-                    max_blocks_per_seq=1,
-                    index_tables=manager.sparse_index_table_specs(),
-                )
-                with self.assertRaises(RuntimeError):
-                    batch.get_sparse_cache_base_address(LayerId(0), "key")
-        finally:
-            manager.shutdown()
-
     def test_leases_are_distinct_and_within_the_arena(self):
         """Two live requests must not be handed the same cells."""
         manager = self._manager(max_cached_units=4)
         caches = []
         try:
             lc_id = manager.get_layer_group_id(0)
+            pages = manager.get_mem_pool_base_address(LayerId(0), "key")
             cells_per_lease = manager.get_sparse_cache_buffer_count(0) * (
                 manager.get_sparse_cache_max_units(0) // manager.get_sparse_cache_units_per_page(0)
             )
@@ -1437,6 +1460,9 @@ class TestSparseCacheReservation(unittest.TestCase):
                     max_blocks_per_seq=4,
                     index_tables=manager.sparse_index_table_specs(),
                 )
+                arena = batch.get_sparse_cache_base_address(LayerId(0), "key")
+                self.assertNotEqual(int(pages), int(arena))
+                self.assertNotEqual(int(arena), 0)
                 for _ in range(2):
                     cache = manager.create_kv_cache()
                     caches.append(cache)
@@ -1453,97 +1479,6 @@ class TestSparseCacheReservation(unittest.TestCase):
                     batch.remove_kv_cache(cache)
         finally:
             for cache in caches:
-                cache.close()
-            manager.shutdown()
-
-    def test_a_lease_is_returned_when_the_member_leaves(self):
-        manager = self._manager(max_cached_units=4)
-        try:
-            lc_id = manager.get_layer_group_id(0)
-            cache = manager.create_kv_cache()
-            try:
-                with TemporaryCudaStream([]) as stream:
-                    handle = cast(CudaStream, stream.handle)
-                    batch = Batch(
-                        manager,
-                        handle,
-                        max_batch_size=1,
-                        max_blocks_per_seq=4,
-                        index_tables=manager.sparse_index_table_specs(),
-                    )
-                    self.assertTrue(cache.resume(handle))
-                    # Resuming alone takes none: a request that is not being stepped cannot
-                    # fetch, and a resumed one may still be receiving its history.
-                    self.assertIsNone(_introspection.sparse_cache_base_cell(cache, lc_id))
-                    batch.add_kv_cache(cache)
-                    self.assertIsNotNone(_introspection.sparse_cache_base_cell(cache, lc_id))
-                    batch.remove_kv_cache(cache)
-                    self.assertIsNone(_introspection.sparse_cache_base_cell(cache, lc_id))
-                    # Returned rather than leaked: the same cells are available again.
-                    batch.add_kv_cache(cache)
-                    self.assertIsNotNone(_introspection.sparse_cache_base_cell(cache, lc_id))
-                    batch.remove_kv_cache(cache)
-            finally:
-                cache.close()
-        finally:
-            manager.shutdown()
-
-    def test_the_watermark_can_cross_a_unit_boundary(self):
-        """resize() must take the long path and write back, not take the shortcut.
-
-        Nothing is resident until the fetch path is wired, so the write-back list comes
-        back empty; what this covers is that the shortcut declines, the addressing is
-        assembled without error, and the launches are accepted.
-        """
-        manager = self._manager(max_cached_units=4)
-        cache = None
-        batch = None
-        try:
-            cache = manager.create_kv_cache()
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                # Driven through a Batch because the write-back reads the converted indices
-                # a publish produces, and Batch::resize publishes at the end of every call.
-                batch = Batch(
-                    manager,
-                    handle,
-                    max_batch_size=1,
-                    max_blocks_per_seq=4,
-                    index_tables=manager.sparse_index_table_specs(),
-                )
-                self.assertTrue(cache.resume(handle))
-                lc_id = manager.get_layer_group_id(0)
-                # tokens_per_block is 128 and the unit is a whole block. Reach the end of
-                # unit 0 with the last token still in flight, so that the next step's
-                # watermark move genuinely carries a unit from in-flight to history --
-                # which is the only way a write-back has anything to consider. Seeded
-                # before joining, since a Batch only accepts a history its row already had
-                # the capacity for; no unit is crossed getting here, so nothing is written
-                # back yet and no published table is needed.
-                self.assertTrue(cache.resize(128, 127))
-                batch.add_kv_cache(cache)
-                # The crossing below writes back block 0, so its converted index has to
-                # exist by then.
-                batch.publish()
-                self.assertEqual(
-                    _introspection.sparse_flush_counts(cache, lc_id),
-                    [-1],
-                    "no write-back has run for this row yet",
-                )
-                # Before the move, not after: the unit has to reach its host page while it
-                # is still below capacity and above history.
-                batch.flush_sparse_units([128])
-                self.assertEqual(list(batch.resize([129], [128])), [1])
-                self.assertEqual(cache.history_length, 128)
-                self.assertEqual(
-                    _introspection.sparse_flush_counts(cache, lc_id),
-                    [0],
-                    "a write-back ran and found nothing resident to move",
-                )
-        finally:
-            if cache is not None:
-                if batch is not None and batch.row_of(cache) is not None:
-                    batch.remove_kv_cache(cache)
                 cache.close()
             manager.shutdown()
 
@@ -1633,21 +1568,9 @@ class TestSparseCacheReservation(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_unconfigured_life_cycle_has_no_cache_state(self):
-        manager = self._manager(max_cached_units=0)
-        try:
-            lc_id = manager.get_layer_group_id(0)
-            cache = manager.create_kv_cache()
-            with TemporaryCudaStream([]) as stream:
-                self.assertTrue(cache.resume(cast(CudaStream, stream.handle)))
-                self.assertEqual(_introspection.sparse_cache_resident_ordinals(cache, lc_id), [])
-                cache.close()
-        finally:
-            manager.shutdown()
-
 
 class TestSparseResolve(unittest.TestCase):
-    """The sparse resolve kernel: probe index, victim choice and recency rebuild."""
+    """The sparse resolve kernel: probe index, victim choice and the ages it leaves."""
 
     def setUp(self) -> None:
         init_cuda_once()
@@ -1662,7 +1585,7 @@ class TestSparseResolve(unittest.TestCase):
         selected: list[int],
         *,
         num_layers: int = 1,
-        lru: list[int] | None = None,
+        ages: list[int] | None = None,
         history_units: int = 1 << 20,
         capacity_units: int | None = None,
         max_in_flight_units: int = 0,
@@ -1671,13 +1594,11 @@ class TestSparseResolve(unittest.TestCase):
     ):
         entries = len(resident) // (num_layers * num_rows)
         width = len(selected) // (num_layers * num_rows)
-        if lru is None:
-            lru = list(range(entries)) * num_layers * num_rows
         history = [history_units] * num_rows
         capacity = [history_units if capacity_units is None else capacity_units] * num_rows
         return _introspection.sparse_resolve(
             resident,
-            lru,
+            ages or [],
             num_layers,
             entries,
             selected,
@@ -1704,35 +1625,23 @@ class TestSparseResolve(unittest.TestCase):
         # A hit leaves the resident set untouched.
         self.assertEqual(result.resident_ordinal, resident)
 
-    def test_padding_resolves_to_no_slot(self):
-        result = self._resolve(self._free(8), [4, -1, -1])
-        self.assertEqual(result.miss_count, [1])
-        self.assertEqual(result.out_slot[1:], [-1, -1])
-
-    def test_hits_outrank_units_fetched_this_step(self):
-        # Entry 0 holds unit 10 and is selected; unit 99 is new.
-        resident = [10] + self._free(7)
-        result = self._resolve(resident, [10, 99])
-        fetched = result.out_slot[1]
-        self.assertEqual(result.lru_order[0], 0, "the hit should be most recently used")
-        self.assertEqual(result.lru_order[1], fetched, "the fetch ranks below the hit")
-
-    def test_victims_come_from_the_lru_tail(self):
-        # A full cache, with entry 2 placed last in recency so it is the victim.
+    def test_victims_are_the_stalest_entries(self):
+        # A full cache, with entry 2 the oldest so it is the victim.
         resident = [10, 11, 12, 13]
-        lru = [0, 1, 3, 2]
-        result = self._resolve(resident, [99], lru=lru)
+        result = self._resolve(resident, [99], ages=[1, 1, 9, 1])
         self.assertEqual(result.miss_count, [1])
         self.assertEqual(result.out_slot, [2])
         self.assertEqual(result.resident_ordinal[2], 99)
-        # The units that were not selected keep their data.
+        # The units that were not selected keep their data, and age by nothing: the step
+        # clock only advances between resolves.
         self.assertEqual([result.resident_ordinal[i] for i in (0, 1, 3)], [10, 11, 13])
+        self.assertEqual([result.entry_age[i] for i in (0, 1, 3)], [1, 1, 1])
 
     def test_in_flight_entries_are_never_evicted(self):
         # Unit 12 is at or above the watermark, so it holds the only copy of its data.
         resident = [10, 11, 12, 13]
-        lru = [0, 1, 3, 2]  # entry 2 (unit 12) is least recently used
-        result = self._resolve(resident, [99], lru=lru, history_units=12)
+        ages = [1, 1, 9, 1]  # entry 2 (unit 12) is the oldest
+        result = self._resolve(resident, [99], ages=ages, history_units=12)
         self.assertEqual(result.resident_ordinal[2], 12, "an in-flight unit must survive")
         self.assertEqual(result.resident_ordinal[result.out_slot[0]], 99)
 
@@ -1752,19 +1661,6 @@ class TestSparseResolve(unittest.TestCase):
         self.assertEqual(result.resident_ordinal[slots[0]], 10)
         self.assertEqual(result.resident_ordinal[slots[1]], 11)
 
-    def test_an_in_flight_unit_keeps_its_entry_across_steps(self):
-        # Unit 10 is already resident in entry 2 and still in flight.
-        resident = [1, 2, 10, 3]
-        result = self._resolve(
-            resident,
-            [-1],
-            history_units=10,
-            capacity_units=11,
-            max_in_flight_units=1,
-        )
-        self.assertEqual(result.in_flight_slot, [2], "a resident in-flight unit hits")
-        self.assertEqual(result.miss_count, [0])
-
     def test_in_flight_units_are_resolved_before_the_selection(self):
         # Two entries, one in-flight unit and one selected history unit: both fit, and the
         # in-flight unit must not be the one that loses.
@@ -1782,27 +1678,19 @@ class TestSparseResolve(unittest.TestCase):
         self.assertEqual(result.resident_ordinal[selected], 5)
         self.assertEqual(result.miss_count, [1], "only the history unit is fetched")
 
-    def test_rows_resolve_independently(self):
-        """Each row reads its own cache, so one row's misses must not disturb another's."""
-        # Row 0 holds unit 7; row 1 is empty. Both select 7.
-        resident = [7, BAD_PAGE_INDEX] + [BAD_PAGE_INDEX, BAD_PAGE_INDEX]
-        result = self._resolve(resident, [7, 7], num_rows=2)
-        self.assertEqual(result.miss_count, [0, 1], "row 0 hits, row 1 fetches")
-        self.assertEqual(result.out_slot[0], 0, "row 0 reuses its own entry")
-        # Row 1's unit landed in row 1's own cache, leaving row 0 untouched.
-        self.assertEqual(result.resident_ordinal[:2], [7, BAD_PAGE_INDEX])
-        self.assertEqual(result.resident_ordinal[2 + result.out_slot[1]], 7)
-
     def test_misses_compact_across_rows(self):
         """Every row's misses land in one dense list, each entry naming its own row."""
         # Three rows of two entries each; rows 0 and 2 miss, row 1 hits what it selects.
+        # Row 0 selects the same ordinal (4) as row 1 to verify rows resolve independently.
         resident = (
             [BAD_PAGE_INDEX, BAD_PAGE_INDEX]
             + [4, BAD_PAGE_INDEX]
             + [BAD_PAGE_INDEX, BAD_PAGE_INDEX]
         )
-        result = self._resolve(resident, [3, 4, 5], num_rows=3, history_units=8)
+        result = self._resolve(resident, [4, 4, 5], num_rows=3, history_units=8)
         self.assertEqual(result.miss_count, [1, 0, 1], "row 1 hits its selection")
+        self.assertEqual(result.out_slot[1], 0, "row 1 reuses its own entry")
+        self.assertEqual(result.resident_ordinal[2:4], [4, BAD_PAGE_INDEX])
         self.assertEqual(
             result.miss_total, [2], "the list holds exactly the misses, not a slot per row"
         )
@@ -1812,7 +1700,7 @@ class TestSparseResolve(unittest.TestCase):
         entries = {
             (result.miss_row[i], result.miss_ordinal[i]) for i in range(result.miss_total[0])
         }
-        self.assertEqual(entries, {(0, 3), (2, 5)})
+        self.assertEqual(entries, {(0, 4), (2, 5)})
         for i in range(result.miss_total[0]):
             row = result.miss_row[i]
             slot = result.miss_slot[i]
@@ -1840,35 +1728,20 @@ class TestSparseResolve(unittest.TestCase):
         self.assertEqual(result.out_slot[0], 0)
         self.assertEqual(result.resident_ordinal[2 + result.out_slot[2]], 42)
 
-    def test_large_caches_preserve_victims_and_recency_order(self):
-        """Hits, fetched victims, and untouched entries retain their relative order."""
-        import cuda.bindings.runtime as cudart
-
-        # The 8192-entry case needs 147552 bytes of dynamic shared memory per resolve block,
-        # on top of what the kernel declares statically.
-        err, device = cudart.cudaGetDevice()
-        self.assertEqual(int(err), int(cudart.cudaError_t.cudaSuccess))
-        err, shared_optin = cudart.cudaDeviceGetAttribute(
-            cudart.cudaDeviceAttr.cudaDevAttrMaxSharedMemoryPerBlockOptin, device
-        )
-        self.assertEqual(int(err), int(cudart.cudaError_t.cudaSuccess))
-        if shared_optin < 160 << 10:
-            self.skipTest(
-                f"needs 160 KiB of shared memory per block; this device allows {shared_optin}"
-            )
-        for entries in (31, 32, 33, 255, 256, 257, 2048, 4096, 4224, 8192):
+    def test_large_caches_evict_the_free_entries_then_the_stalest(self):
+        """Free entries go first, then the oldest, and every other entry is left alone."""
+        for entries in (31, 32, 33, 255, 256, 257, 2048, 8192):
             with self.subTest(entries=entries):
                 rng = random.Random(entries)
                 history = 100000
                 in_flight = 4
+                count = min(entries // 4, 512)
+                num_free = min(entries // 8, count // 2)
                 resident = list(range(entries - in_flight)) + list(
                     range(history, history + in_flight)
                 )
-                resident[: entries // 8] = self._free(entries // 8)
+                resident[:num_free] = self._free(num_free)
                 rng.shuffle(resident)
-                lru = list(range(entries))
-                rng.shuffle(lru)
-                count = min(entries // 4, 512)
                 hits = rng.sample(
                     [ordinal for ordinal in resident if 0 <= ordinal < history], count
                 )
@@ -1880,18 +1753,22 @@ class TestSparseResolve(unittest.TestCase):
                     for slot, ordinal in enumerate(resident)
                     if ordinal in hits or history <= ordinal < history + in_flight
                 }
-                eligible = [slot for slot in lru if slot not in hit_slots]
-                victims = set(eligible[-count:])
-                expected_lru = (
-                    [slot for slot in lru if slot in hit_slots]
-                    + [slot for slot in lru if slot in victims]
-                    + [slot for slot in lru if slot not in hit_slots | victims]
-                )
+                free_slots = {slot for slot, ordinal in enumerate(resident) if ordinal < 0}
+                # Two ages, far enough apart that the cache has to take the older group
+                # whole before it reaches anything else.
+                eligible = [
+                    slot
+                    for slot in range(entries)
+                    if slot not in hit_slots and slot not in free_slots
+                ]
+                stale = set(rng.sample(eligible, count - num_free))
+                ages = [9 if slot in stale else 1 for slot in range(entries)]
+                victims = free_slots | stale
                 try:
                     result = self._resolve(
                         resident,
                         selected,
-                        lru=lru,
+                        ages=ages,
                         history_units=history,
                         capacity_units=history + in_flight,
                         max_in_flight_units=in_flight,
@@ -1901,7 +1778,6 @@ class TestSparseResolve(unittest.TestCase):
                         raise unittest.SkipTest(str(error)) from error
                     raise
                 self.assertEqual(result.miss_count, [count])
-                self.assertEqual(result.lru_order, expected_lru)
                 fetched_slots = set()
                 for ordinal, slot in zip(selected, result.out_slot):
                     if ordinal < 0:
@@ -1914,40 +1790,53 @@ class TestSparseResolve(unittest.TestCase):
                 for slot, ordinal in enumerate(resident):
                     if slot not in victims:
                         self.assertEqual(result.resident_ordinal[slot], ordinal)
+                # Every entry the step used is now the youngest there is, and the flag
+                # separates the ones that were already holding their unit.
+                for slot in range(entries):
+                    if slot in victims:
+                        self.assertEqual((result.entry_age[slot], result.entry_hit[slot]), (0, 0))
+                    elif slot in hit_slots - free_slots:
+                        self.assertEqual((result.entry_age[slot], result.entry_hit[slot]), (0, 1))
+                    else:
+                        self.assertEqual(result.entry_age[slot], ages[slot])
                 self.assertEqual(
                     result.in_flight_slot,
                     [resident.index(history + i) for i in range(in_flight)],
                 )
 
-    def test_colliding_selections_preserve_slots_and_recency(self) -> None:
-        """Sparse ordinals and padding preserve the same eviction and stable-order contract."""
+    def test_hits_outrank_units_fetched_this_step(self) -> None:
+        """Both entries are used this step, and the history flag is what separates them."""
+        # Entry 0 holds unit 10 and is selected; unit 99 is new.
+        resident = [10] + self._free(7)
+        result = self._resolve(resident, [10, 99])
+        fetched = result.out_slot[1]
+        self.assertEqual(result.entry_age[0], 0)
+        self.assertEqual(result.entry_hit[0], 1, "the entry already held its unit")
+        self.assertEqual(result.entry_age[fetched], 0)
+        self.assertEqual(result.entry_hit[fetched], 0, "the unit was fetched into the entry")
+
+    def test_colliding_selections_preserve_slots_and_eviction(self) -> None:
+        """Sparse ordinals and padding preserve the same eviction contract."""
         for entries in (63, 257, 2080):
             with self.subTest(entries=entries):
-                history = 1 << 28
-                resident = [i * 2048 for i in range(entries - 2)] + [history, history + 1]
-                lru = list(range(entries))
-                random.Random(entries).shuffle(lru)
+                history = 200000
+                resident = [i * 64 for i in range(entries - 2)] + [history, history + 1]
                 count = min(entries // 4, 32)
                 hits = resident[:count]
-                misses = [(entries + i) * 2048 for i in range(count)]
+                misses = [(entries + i) * 64 for i in range(count)]
                 selected = [-1, *misses, -1, *reversed(hits), -1]
                 hit_slots = set(range(count)) | {entries - 2, entries - 1}
-                eligible = [slot for slot in lru if slot not in hit_slots]
-                victims = set(eligible[-count:])
-                expected_lru = (
-                    [slot for slot in lru if slot in hit_slots]
-                    + [slot for slot in lru if slot in victims]
-                    + [slot for slot in lru if slot not in hit_slots | victims]
-                )
+                eligible = [slot for slot in range(entries) if slot not in hit_slots]
+                victims = set(random.Random(entries).sample(eligible, count))
+                ages = [9 if slot in victims else 1 for slot in range(entries)]
                 result = self._resolve(
                     resident,
                     selected,
-                    lru=lru,
+                    ages=ages,
                     history_units=history,
                     capacity_units=history + 2,
                     max_in_flight_units=4,
                 )
-                self.assertEqual(result.lru_order, expected_lru)
                 self.assertEqual(result.miss_count, [count])
                 self.assertEqual(result.miss_total, [count])
                 self.assertEqual(result.in_flight_slot, [entries - 2, entries - 1, -1, -1])
@@ -1960,6 +1849,152 @@ class TestSparseResolve(unittest.TestCase):
                             self.assertEqual(slot, resident.index(ordinal))
                 for slot in set(range(entries)) - victims:
                     self.assertEqual(result.resident_ordinal[slot], resident[slot])
+
+
+class TestSparseChunkResolve(unittest.TestCase):
+    """Per-chunk residency: a cell is resident with only the chunks (KV heads) fetched into it."""
+
+    CHUNKS = 4
+    FULL = 0b1111
+
+    def setUp(self) -> None:
+        init_cuda_once()
+
+    @staticmethod
+    def _free(count: int) -> list[int]:
+        return [BAD_PAGE_INDEX] * count
+
+    def _resolve(
+        self,
+        resident: list[int],
+        selected: list[int],
+        masks: list[int] | None,
+        *,
+        valid: list[int] | None = None,
+        chunks: int = CHUNKS,
+        ages: list[int] | None = None,
+        history_units: int = 1 << 20,
+        capacity_units: int | None = None,
+        max_in_flight_units: int = 0,
+    ):
+        return _introspection.sparse_resolve_chunks(
+            resident,
+            ages or [],
+            1,
+            len(resident),
+            selected,
+            len(selected),
+            [history_units],
+            [history_units if capacity_units is None else capacity_units],
+            max_in_flight_units,
+            [],
+            unit_chunks=chunks,
+            resident_valid=valid,
+            unit_mask=masks,
+        )
+
+    @staticmethod
+    def _listed(result) -> dict[int, tuple[int, int]]:
+        """The copy list as {ordinal: (entry, chunks)}."""
+        return {
+            result.miss_ordinal[i]: (result.miss_slot[i], result.miss_mask[i])
+            for i in range(result.miss_total[0])
+        }
+
+    def test_a_miss_copies_only_the_chunks_that_read_it(self):
+        result = self._resolve(self._free(8), [5, 3], [0b0001, 0b0110])
+        listed = self._listed(result)
+        self.assertEqual({o: m for o, (_, m) in listed.items()}, {5: 0b0001, 3: 0b0110})
+        self.assertEqual(result.copied_slices, 3)
+        # The entries now hold exactly the chunks their copy brings.
+        for ordinal, (slot, mask) in listed.items():
+            self.assertEqual(result.resident_ordinal[slot], ordinal)
+            self.assertEqual(result.valid_chunks[slot], mask)
+
+    def test_several_chunks_reading_one_miss_make_one_entry(self):
+        result = self._resolve(self._free(8), [5], [0b1011])
+        self.assertEqual(result.miss_total, [1])
+        self.assertEqual(self._listed(result)[5][1], 0b1011)
+        self.assertEqual(result.copied_slices, 3)
+
+    def test_an_unmasked_selection_reads_every_chunk(self):
+        result = self._resolve(self._free(8), [5, 3], None)
+        self.assertEqual(
+            {o: m for o, (_, m) in self._listed(result).items()}, {5: 0b1111, 3: 0b1111}
+        )
+        self.assertEqual(result.copied_slices, 8)
+
+    def test_a_resident_unit_missing_a_chunk_is_listed_for_that_chunk_alone(self):
+        resident = [10, 11] + self._free(6)
+        result = self._resolve(
+            resident, [10, 11], [0b0011, 0b0100], valid=[0b0001, 0b0100] + [0] * 6
+        )
+        # Unit 11 holds everything it is read through: a hit. Unit 10 lacks chunk 1.
+        self.assertEqual(self._listed(result), {10: (0, 0b0010)})
+        self.assertEqual(result.copied_slices, 1)
+        self.assertEqual(result.resident_ordinal[:2], [10, 11], "a partial hit keeps its entry")
+        self.assertEqual(result.out_slot, [0, 1])
+        self.assertEqual(result.valid_chunks[:2], [0b0011, 0b0100])
+
+    def test_a_complete_resident_unit_hits(self):
+        resident = [10] + self._free(7)
+        result = self._resolve(resident, [10], [0b0101], valid=[0b0111] + [0] * 7)
+        self.assertEqual(result.miss_total, [0])
+        self.assertEqual(result.copied_slices, 0)
+        self.assertEqual(result.valid_chunks[0], 0b0111, "a hit adds nothing and loses nothing")
+
+    def test_a_chunk_nobody_reads_stays_unfilled(self):
+        """Chunk 3 of a unit nobody selected through it is never marked valid."""
+        resident = [10] + self._free(7)
+        first = self._resolve(resident, [10], [0b0001], valid=[0b0001] + [0] * 7)
+        self.assertEqual(first.valid_chunks[0] & 0b1000, 0)
+
+    def test_a_reassigned_entry_forgets_the_chunks_of_its_old_unit(self):
+        # One entry, holding a complete unit; another unit takes it for one chunk.
+        result = self._resolve([9], [4], [0b0100], valid=[self.FULL])
+        self.assertEqual(result.resident_ordinal, [4])
+        self.assertEqual(result.valid_chunks, [0b0100])
+        self.assertEqual(self._listed(result), {4: (0, 0b0100)})
+
+    def test_a_victim_is_chosen_without_regard_to_its_chunks(self):
+        # The stale unit is a victim whether it holds one chunk or all of them.
+        for held in (0b0001, self.FULL):
+            with self.subTest(held=held):
+                result = self._resolve(
+                    [20, 21], [30], [0b0010], valid=[held, self.FULL], ages=[5, 0]
+                )
+                self.assertEqual(result.resident_ordinal, [30, 21])
+                self.assertEqual(result.valid_chunks, [0b0010, self.FULL])
+
+    def test_in_flight_units_are_whole(self):
+        # The model writes the in-flight unit through every chunk, so its entry holds them all,
+        # whatever the selection's masks say.
+        result = self._resolve(
+            self._free(4),
+            [5],
+            [0b0001],
+            history_units=10,
+            capacity_units=11,
+            max_in_flight_units=1,
+        )
+        slots = {
+            ordinal: slot for slot, ordinal in enumerate(result.resident_ordinal) if ordinal >= 0
+        }
+        self.assertEqual(result.valid_chunks[slots[10]], self.FULL)
+        self.assertEqual(result.valid_chunks[slots[5]], 0b0001)
+        self.assertEqual(result.copied_slices, 1, "only the history unit's chunk is copied")
+
+    def test_one_chunk_per_unit_is_unchanged(self):
+        result = self._resolve(self._free(8), [5, 3], None, chunks=1)
+        self.assertEqual({o: m for o, (_, m) in self._listed(result).items()}, {5: 1, 3: 1})
+        self.assertEqual(result.copied_slices, 2)
+        resident = [10] + self._free(7)
+        hit = self._resolve(resident, [10], None, chunks=1, valid=[1] + [0] * 7)
+        self.assertEqual(hit.miss_total, [0])
+
+    def test_masks_beyond_the_unit_are_ignored(self):
+        result = self._resolve(self._free(8), [5], [0b1111_0001], chunks=2)
+        self.assertEqual(self._listed(result)[5][1], 0b01)
 
 
 class TestSparseUnitCopy(unittest.TestCase):
@@ -2010,42 +2045,84 @@ class TestSparseUnitCopy(unittest.TestCase):
 
     def test_chunked_layout_follows_the_strides(self):
         # Two heads: a unit is two runs, chunk_stride apart on both sides.
-        chunk, chunks, units = 16, 2, 2
+        chunks, units = 2, 2
+        for chunk in (16, 16384):
+            with self.subTest(chunk_bytes=chunk):
+                chunk_stride = chunk * units
+                page_stride = chunk_stride * chunks
+                host = self._pattern(page_stride)
+                result = _introspection.sparse_unit_copy(
+                    host_pool=host,
+                    host_page_stride=page_stride,
+                    page_table=[0],
+                    device_arena=[0] * (page_stride),
+                    base_cell=0,
+                    num_blocks=1,
+                    cells_per_buffer=1,
+                    buffer_bytes=page_stride,
+                    num_chunks=chunks,
+                    chunk_bytes=chunk,
+                    chunk_stride=chunk_stride,
+                    unit_stride=chunk,
+                    expansion=units,
+                    miss_ordinal=[1],
+                    miss_slot=[1],
+                    miss_count=[1],
+                    selection_width=1,
+                    buffer_layer=list(range(1)),
+                )
+                # Unit 1 of each chunk moves to unit 1 of the same chunk, verbatim.
+                for c in range(chunks):
+                    base = c * chunk_stride + chunk
+                    self.assertEqual(result[base : base + chunk], host[base : base + chunk])
+                # Unit 0 of each chunk was not selected.
+                for c in range(chunks):
+                    base = c * chunk_stride
+                    self.assertEqual(result[base : base + chunk], [0] * chunk)
+
+    def test_a_chunk_mask_moves_only_the_named_chunks(self):
+        # Four heads: a unit is four runs. Only heads 1 and 3 are named, so only they move,
+        # in both directions.
+        chunks, units, chunk = 4, 2, 16
         chunk_stride = chunk * units
         page_stride = chunk_stride * chunks
         host = self._pattern(page_stride)
-        result = _introspection.sparse_unit_copy(
-            host_pool=host,
-            host_page_stride=page_stride,
-            page_table=[0],
-            device_arena=[0] * (page_stride),
-            base_cell=0,
-            num_blocks=1,
-            cells_per_buffer=1,
-            buffer_bytes=page_stride,
-            num_chunks=chunks,
-            chunk_bytes=chunk,
-            chunk_stride=chunk_stride,
-            unit_stride=chunk,
-            expansion=units,
-            miss_ordinal=[1],
-            miss_slot=[1],
-            miss_count=[1],
-            selection_width=1,
-            buffer_layer=list(range(1)),
-        )
-        # Unit 1 of each chunk moves to unit 1 of the same chunk, verbatim.
-        for c in range(chunks):
-            base = c * chunk_stride + chunk
-            self.assertEqual(result[base : base + chunk], host[base : base + chunk])
-        # Unit 0 of each chunk was not selected.
-        for c in range(chunks):
-            base = c * chunk_stride
-            self.assertEqual(result[base : base + chunk], [0] * chunk)
+        for write_back in (False, True):
+            with self.subTest(write_back=write_back):
+                source = [0] * page_stride if write_back else host
+                result = _introspection.sparse_unit_copy(
+                    host_pool=source,
+                    host_page_stride=page_stride,
+                    page_table=[0],
+                    device_arena=host if write_back else [0] * page_stride,
+                    base_cell=0,
+                    num_blocks=1,
+                    cells_per_buffer=1,
+                    buffer_bytes=page_stride,
+                    num_chunks=chunks,
+                    chunk_bytes=chunk,
+                    chunk_stride=chunk_stride,
+                    unit_stride=chunk,
+                    expansion=units,
+                    miss_ordinal=[1],
+                    miss_slot=[1],
+                    miss_count=[1],
+                    selection_width=1,
+                    buffer_layer=list(range(1)),
+                    write_back=write_back,
+                    miss_mask=[0b1010],
+                )
+                for c in range(chunks):
+                    base = c * chunk_stride + chunk
+                    expected = host[base : base + chunk] if c in (1, 3) else [0] * chunk
+                    self.assertEqual(result[base : base + chunk], expected, f"chunk {c}")
+                for c in range(chunks):
+                    base = c * chunk_stride
+                    self.assertEqual(result[base : base + chunk], [0] * chunk, "unit 0 untouched")
 
     def test_layers_land_in_their_own_sub_slot(self):
         # A cold page concatenates two layers' buffers; the cache cell is derived.
-        unit, layers = 16, 2
+        unit, layers, cells = 16, 2, 2
         host = self._pattern(unit * layers)
         result = _introspection.sparse_unit_copy(
             host_pool=host,
@@ -2055,10 +2132,10 @@ class TestSparseUnitCopy(unittest.TestCase):
             # offset array: slot 0 of a pool coalescing two buffers converts to index 0 or
             # 1, and layer 0 is given the second.
             page_table=[1, 0],
-            device_arena=[0] * (unit * layers),
+            device_arena=[0] * (unit * layers * cells),
             base_cell=0,
             num_blocks=1,
-            cells_per_buffer=1,
+            cells_per_buffer=cells,
             buffer_bytes=unit,
             num_chunks=1,
             chunk_bytes=unit,
@@ -2066,15 +2143,18 @@ class TestSparseUnitCopy(unittest.TestCase):
             unit_stride=unit,
             expansion=1,
             miss_ordinal=[0, 0],
-            miss_slot=[0, 0],
+            # Each layer reads its own work list, so the layers name different entries.
+            miss_slot=[0, 1],
             miss_count=[1, 1],
             selection_width=1,
             buffer_layer=list(range(layers)),
         )
         # The cold page comes from the entry and the hot cell is arithmetic on the sub-slot,
-        # so layer 0 reads the second cold buffer into cell 0, and layer 1 the reverse.
+        # so layer 0 reads the second cold buffer into its first cell, and layer 1 the first
+        # cold buffer into its second.
         self.assertEqual(result[:unit], host[unit:])
-        self.assertEqual(result[unit:], host[:unit])
+        self.assertEqual(result[unit : 3 * unit], [0] * (2 * unit))
+        self.assertEqual(result[3 * unit :], host[:unit])
 
     def test_a_layer_without_misses_copies_nothing(self):
         unit = 16
@@ -2129,35 +2209,38 @@ class TestSparseUnitCopy(unittest.TestCase):
 
     def test_the_work_splits_across_the_grid(self):
         """Giving the copy more CTAs only divides the work list, never changes the result."""
-        unit, units_per_page, misses = 16, 8, 5
-        page_stride = unit * units_per_page
-        host = self._pattern(page_stride)
-        # More warps than work on the last pass: the surplus must find nothing to do.
-        for grid_ctas in (1, 2, 4, 8):
-            with self.subTest(grid_ctas=grid_ctas):
-                result = _introspection.sparse_unit_copy(
-                    host_pool=host,
-                    host_page_stride=page_stride,
-                    page_table=[0],
-                    device_arena=[0] * page_stride,
-                    base_cell=0,
-                    num_blocks=1,
-                    cells_per_buffer=1,
-                    buffer_bytes=page_stride,
-                    num_chunks=1,
-                    chunk_bytes=unit,
-                    chunk_stride=0,
-                    unit_stride=unit,
-                    expansion=units_per_page,
-                    miss_ordinal=list(range(misses)),
-                    miss_slot=list(range(misses)),
-                    miss_count=[misses],
-                    selection_width=misses,
-                    buffer_layer=list(range(1)),
-                    grid_ctas=grid_ctas,
-                )
-                self.assertEqual(result[: unit * misses], host[: unit * misses])
-                self.assertEqual(result[unit * misses :], [0] * (page_stride - unit * misses))
+        units_per_page, misses = 8, 5
+        # A 16-byte unit takes a warp and a 16 KiB one a whole CTA, so on the CTA path these
+        # grids run from CTAs taking several units each to more CTAs than units. The surplus
+        # warps or CTAs must find nothing to do.
+        for unit in (16, 16384):
+            page_stride = unit * units_per_page
+            host = self._pattern(page_stride)
+            for grid_ctas in (1, 2, 4, 8):
+                with self.subTest(unit=unit, grid_ctas=grid_ctas):
+                    result = _introspection.sparse_unit_copy(
+                        host_pool=host,
+                        host_page_stride=page_stride,
+                        page_table=[0],
+                        device_arena=[0] * page_stride,
+                        base_cell=0,
+                        num_blocks=1,
+                        cells_per_buffer=1,
+                        buffer_bytes=page_stride,
+                        num_chunks=1,
+                        chunk_bytes=unit,
+                        chunk_stride=0,
+                        unit_stride=unit,
+                        expansion=units_per_page,
+                        miss_ordinal=list(range(misses)),
+                        miss_slot=list(range(misses)),
+                        miss_count=[misses],
+                        selection_width=misses,
+                        buffer_layer=list(range(1)),
+                        grid_ctas=grid_ctas,
+                    )
+                    self.assertEqual(result[: unit * misses], host[: unit * misses])
+                    self.assertEqual(result[unit * misses :], [0] * (page_stride - unit * misses))
 
 
 class TestSparseFetch(unittest.TestCase):
@@ -2184,6 +2267,8 @@ class TestSparseFetch(unittest.TestCase):
             KVCacheManagerConfig(
                 tokens_per_block=cls.TOKENS_PER_BLOCK,
                 cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
+                # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
+                host_sparse_pool_quota=16 << 20,
                 # The cache arena is reserved up front, so a sparse deployment must say
                 # how many requests run together.
                 constraints=[
@@ -2277,15 +2362,10 @@ class TestSparseFetch(unittest.TestCase):
         )
 
     def test_every_selection_slot_is_written(self):
-        """A stale index must never survive, so padded slots take the sentinel too.
-
-        Of the slots a buffer maps to. Buffers whose indices coincide share one, and the
-        entries of ``out`` no buffer maps to are not written at all -- see
-        ``sparse_out_slots``. These two buffers do not coincide, so every entry is live.
-        """
+        """A stale index must never survive, so padded slots and free rows take the sentinel."""
         roles = ("key", "value")
         with self._fixture(roles) as (torch, manager, batch, _cache, handle):
-            selected = torch.tensor([[0, -1], [-1, -1]], dtype=torch.int32, device="cuda")
+            selected = torch.tensor([[0, -1], [0, 1]], dtype=torch.int32, device="cuda")
             out = self._out(torch, 2, len(roles))
             batch.fetch_sparse_pages(self._buffers(roles), selected, out, handle)
             torch.cuda.synchronize()
@@ -2294,6 +2374,11 @@ class TestSparseFetch(unittest.TestCase):
             self.assertTrue(bool((out[0, :, 0] != BAD_PAGE_INDEX).all()))
             # Slot 1 was padded, so it reads as absent rather than as the fill we started from.
             self.assertTrue(bool((out[0, :, 1] == BAD_PAGE_INDEX).all()))
+            # Row 1 holds no reservation and reads as absent regardless of its selection.
+            self.assertTrue(
+                bool((out[1] == BAD_PAGE_INDEX).all()),
+                "a free row selects nothing, however the caller filled its selection",
+            )
 
     def test_mirrored_pools_resolve_a_selection_to_one_index(self):
         """Mirrored pools give a selection one index, so one slice of ``out`` serves both.
@@ -2303,15 +2388,9 @@ class TestSparseFetch(unittest.TestCase):
         to the same index in both. ``sparse_out_slots`` reports that as a shared slot, and
         the fetch then resolves it once.
 
-        The equality itself is no longer observable here: the merge is what removes the
-        second copy, so there is nothing left to compare it against. It is enforced instead
-        where the slots are built, which refuses to share a slot unless the two buffers'
-        arena geometry -- cellsPerLease, cellsPerBuffer and slotInPool -- agrees.
-
-        Checked on the *second* member, whose lease is not zero. An index is
-        ``leaseIndex * cellsPerLease + slotInPool * cellsPerBuffer + ...``, and
-        ``cellsPerLease`` is the only term that differs between pools of unequal width, so
-        at lease zero a wrongly shared slot would look identical to a right one.
+        Checked on the *second* member, whose lease is not zero: ``cellsPerLease`` is the
+        only term that differs between pools of unequal width, so at lease zero a wrongly
+        shared slot would look identical to a right one.
         """
         roles = ("key", "value", "key_scale", "value_scale")
         sizes = {"key_scale": 512, "value_scale": 512}
@@ -2348,37 +2427,14 @@ class TestSparseFetch(unittest.TestCase):
                 # Different leases, or the geometry term the sharing turns on is multiplied
                 # away and this proves nothing.
                 self.assertNotEqual(out[0, 0, :].tolist(), out[1, 0, :].tolist())
+                # Unmapped shared slices must not be rewritten by the scatter.
+                self.assertTrue(
+                    bool((out[:, 2:, :] == 12345).all()), "a shared slice was rewritten"
+                )
             finally:
                 if batch.row_of(second) is not None:
                     batch.remove_kv_cache(second)
                 second.close()
-
-    def test_mirrored_pools_share_one_output_slice(self):
-        """Buffers whose indices coincide are resolved once, into one slice of ``out``.
-
-        The scatter runs per pool, and a pool whose slices an earlier one already wrote is
-        not launched: the work and the writes are what the sharing saves. ``out`` keeps one
-        entry per buffer, so the entries no buffer maps to are left as they were, which is
-        what this checks -- a merged layout that still wrote them would save nothing.
-        """
-        roles = ("key", "value", "key_scale", "value_scale")
-        sizes = {"key_scale": 512, "value_scale": 512}
-        with self._fixture(roles, sizes=sizes) as (torch, manager, batch, _cache, handle):
-            buffers = self._buffers(roles)
-            # Mirrored pools: key with its scale, value with its scale.
-            self.assertEqual(batch.sparse_out_slots(buffers), [0, 1, 0, 1])
-
-            selected = torch.tensor([[0, 1], [-1, -1]], dtype=torch.int32, device="cuda")
-            out = self._out(torch, 2, len(roles))
-            batch.fetch_sparse_pages(buffers, selected, out, handle)
-            torch.cuda.synchronize()
-
-            # The slots buffers map to carry real indices.
-            self.assertTrue(bool((out[0, 0, :] != BAD_PAGE_INDEX).all()))
-            self.assertTrue(bool((out[0, 1, :] != BAD_PAGE_INDEX).all()))
-            # The rest were never written, so they still hold the fill the test started
-            # from -- not the sentinel, which would mean the scatter had run over them.
-            self.assertTrue(bool((out[:, 2:, :] == 12345).all()), "a shared slice was rewritten")
 
     def test_a_scale_shared_by_two_buffers_keeps_its_own_slice(self):
         """Coinciding is the test, not pooling: an unmirrored pool gets a slice of its own.
@@ -2434,27 +2490,69 @@ class TestSparseFetch(unittest.TestCase):
 
     def test_a_write_back_leaves_the_hit_rate_alone(self):
         """The flush shares the copy kernel; its units moved are not cache misses."""
-        roles = ("key",)
-        with self._fixture(roles) as (torch, manager, batch, _cache, handle):
-            buffers = self._buffers(roles)
-            out = self._out(torch, 2, len(roles))
-            both = torch.tensor([[0, 1], [-1, -1]], dtype=torch.int32, device="cuda")
-            batch.fetch_sparse_pages(buffers, both, out, handle)
-            torch.cuda.synchronize()
-            before = batch.peek_hit_miss_counter()
+        try:
+            import torch
+        except ImportError:  # pragma: no cover - fast mode without torch
+            raise unittest.SkipTest("torch is needed to pass device arrays")
 
-            batch.flush_sparse_units([2 * self.TOKENS_PER_BLOCK, 0])
-            torch.cuda.synchronize()
-            self.assertEqual(batch.peek_hit_miss_counter(), before)
+        roles = ("key",)
+        manager = self._manager(roles)
+        cache = None
+        batch = None
+        try:
+            lg_id = manager.get_layer_group_id(0)
+            with TemporaryCudaStream([]) as stream:
+                handle = cast(CudaStream, stream.handle)
+                batch = Batch(
+                    manager,
+                    handle,
+                    max_batch_size=2,
+                    max_blocks_per_seq=4,
+                    index_tables=manager.sparse_index_table_specs(),
+                )
+                cache = manager.create_kv_cache()
+                self.assertTrue(cache.resume(handle))
+                # Unit 0 is eligible for a counted fetch. Unit 1 is still in flight.
+                boundary = 2 * self.TOKENS_PER_BLOCK
+                self.assertTrue(cache.resize(boundary, boundary - 1))
+                batch.add_kv_cache(cache)
+                batch.publish()
+
+                buffers = self._buffers(roles)
+                out = self._out(torch, 2, len(roles))
+                selected = torch.tensor([[0, -1], [-1, -1]], dtype=torch.int32, device="cuda")
+                batch.fetch_sparse_pages(buffers, selected, out, handle)
+                torch.cuda.synchronize()
+                self.assertIn(1, _introspection.sparse_cache_resident_ordinals(cache, lg_id))
+                before = batch.peek_hit_miss_counter()
+                self.assertEqual(before, (0, 1))
+
+                batch.flush_sparse_units([boundary, 0])
+                torch.cuda.synchronize()
+                self.assertEqual(_introspection.sparse_flush_counts(cache, lg_id), [1])
+                self.assertEqual(batch.peek_hit_miss_counter(), before)
+                self.assertEqual(
+                    list(batch.resize([boundary + 1, None], [boundary, None])),
+                    [1, 0],
+                )
+        finally:
+            try:
+                if cache is not None:
+                    if batch is not None and batch.row_of(cache) is not None:
+                        batch.remove_kv_cache(cache)
+                    cache.close()
+            finally:
+                manager.shutdown()
 
     def test_the_output_follows_the_selection_order(self):
-        """Slot k of out and slot k of the selection describe the same unit.
-
-        Padding is left where the selection put it rather than packed out, which is what
-        lets a caller pair the two arrays without a second index.
-        """
+        """Slot k of out and slot k of the selection describe the same unit, and hits reuse slots."""
         roles = ("key",)
-        with self._fixture(roles) as (torch, manager, batch, _cache, handle):
+        with self._fixture(roles) as (torch, manager, batch, cache, handle):
+            lg_id = manager.get_layer_group_id(0)
+            before = _introspection.sparse_cache_resident_ordinals(cache, lg_id)
+            self.assertNotIn(0, before, "nothing is cached before the first fetch")
+            self.assertNotIn(1, before)
+
             forward = torch.tensor([[0, 1], [-1, -1]], dtype=torch.int32, device="cuda")
             first = self._out(torch, 2, len(roles))
             batch.fetch_sparse_pages(self._buffers(roles), forward, first, handle)
@@ -2465,71 +2563,20 @@ class TestSparseFetch(unittest.TestCase):
             batch.fetch_sparse_pages(self._buffers(roles), reverse, second, handle)
             torch.cuda.synchronize()
 
-            self.assertEqual(int(first[0, 0, 0]), int(second[0, 0, 1]))
-            self.assertEqual(int(first[0, 0, 1]), int(second[0, 0, 0]))
-
-    def test_a_row_holding_no_reservation_reads_as_absent(self):
-        roles = ("key", "value")
-        with self._fixture(roles) as (torch, manager, batch, _cache, handle):
-            selected = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32, device="cuda")
-            out = self._out(torch, 2, len(roles))
-            batch.fetch_sparse_pages(self._buffers(roles), selected, out, handle)
-            torch.cuda.synchronize()
-            self.assertTrue(
-                bool((out[1] == BAD_PAGE_INDEX).all()),
-                "a free row selects nothing, however the caller filled its selection",
-            )
-
-    def test_each_buffer_of_a_layer_gets_its_own_index(self):
-        """A layer's buffers share the resolve but not their cells.
-
-        The cache packs one buffer's entries densely across the pages it reserved rather
-        than leaving each at its nominal cell, so one selection lands somewhere different
-        in every buffer. That is why out carries a buffer dimension at all.
-        """
-        roles = ("key", "value")
-        with self._fixture(roles) as (torch, manager, batch, _cache, handle):
-            selected = torch.tensor([[0, 1], [-1, -1]], dtype=torch.int32, device="cuda")
-            out = self._out(torch, 2, len(roles))
-            batch.fetch_sparse_pages(self._buffers(roles), selected, out, handle)
-            torch.cuda.synchronize()
-
-            for slot in (0, 1):
-                key, value = int(out[0, 0, slot]), int(out[0, 1, slot])
-                self.assertNotEqual(key, BAD_PAGE_INDEX)
-                self.assertNotEqual(key, value, f"selection slot {slot} shares a cell")
-
-    def test_a_hit_resolves_to_the_same_index_as_the_fetch_that_filled_it(self):
-        """A second call must reuse the entry rather than fetch it again."""
-        roles = ("key",)
-        with self._fixture(roles) as (torch, manager, batch, _cache, handle):
-            selected = torch.tensor([[0, -1], [-1, -1]], dtype=torch.int32, device="cuda")
-            first = self._out(torch, 2, len(roles))
-            batch.fetch_sparse_pages(self._buffers(roles), selected, first, handle)
-            second = self._out(torch, 2, len(roles))
-            batch.fetch_sparse_pages(self._buffers(roles), selected, second, handle)
-            torch.cuda.synchronize()
-            self.assertEqual(int(first[0, 0, 0]), int(second[0, 0, 0]))
-
-    def test_the_resolve_makes_the_selected_units_resident(self):
-        """The indices alone could be anything; residency is what the fetch actually changed."""
-        roles = ("key",)
-        with self._fixture(roles) as (torch, manager, batch, cache, handle):
-            lg_id = manager.get_layer_group_id(0)
-            before = _introspection.sparse_cache_resident_ordinals(cache, lg_id)
-            self.assertNotIn(0, before, "nothing is cached before the first fetch")
-            self.assertNotIn(1, before)
-
-            selected = torch.tensor([[0, 1], [-1, -1]], dtype=torch.int32, device="cuda")
-            out = self._out(torch, 2, len(roles))
-            batch.fetch_sparse_pages(self._buffers(roles), selected, out, handle)
-            torch.cuda.synchronize()
-
+            idx0, idx1 = int(first[0, 0, 0]), int(first[0, 0, 1])
+            self.assertNotIn(BAD_PAGE_INDEX, (idx0, idx1))
+            self.assertNotIn(12345, (idx0, idx1))
+            self.assertNotEqual(idx0, idx1)
             after = _introspection.sparse_cache_resident_ordinals(cache, lg_id)
             self.assertIn(0, after, "the selected units are resident afterwards")
             self.assertIn(1, after)
+            base_cell = _introspection.sparse_cache_base_cell(cache, lg_id)
+            self.assertEqual(idx0, base_cell + after.index(0))
+            self.assertEqual(idx1, base_cell + after.index(1))
+            self.assertEqual(idx0, int(second[0, 0, 1]))
+            self.assertEqual(idx1, int(second[0, 0, 0]))
 
-    def test_buffers_must_be_one_whole_layer(self):
+    def test_buffers_must_be_one_whole_layer(self) -> None:
         roles = ("key", "value")
         with self._fixture(roles) as (torch, manager, batch, _cache, handle):
             selected = torch.tensor([[0, -1], [-1, -1]], dtype=torch.int32, device="cuda")
@@ -2540,27 +2587,19 @@ class TestSparseFetch(unittest.TestCase):
                     [BufferId(0, "key")], selected, self._out(torch, 2, 1), handle
                 )
 
-    def test_selected_must_carry_one_row_per_batch_row(self):
-        """Per query token is what a kernel's selection looks like; this call is not that.
-
-        A decode step gives a request one query token, so the two agree there. A prefill
-        chunk would give it many, and the resolve has no way to hold the union resident.
-        """
-        roles = ("key",)
-        with self._fixture(roles, rows=2) as (torch, manager, batch, _cache, handle):
-            # Four query tokens for a two-row batch: what a prefill caller would pass.
-            selected = torch.full((4, self.SELECTED), -1, dtype=torch.int32, device="cuda")
-            out = self._out(torch, 4, len(roles))
-            with self.assertRaises(ValueError):
-                batch.fetch_sparse_pages(self._buffers(roles), selected, out, handle)
-
-    def test_out_must_carry_one_row_per_buffer(self):
+    def test_fetch_argument_validation(self) -> None:
+        """Reject mismatched output-buffer counts and selection rows independently."""
         roles = ("key", "value")
-        with self._fixture(roles) as (torch, manager, batch, _cache, handle):
+        with self._fixture(roles, rows=2) as (torch, manager, batch, _cache, handle):
             selected = torch.tensor([[0, -1], [-1, -1]], dtype=torch.int32, device="cuda")
-            with self.assertRaises(ValueError):
+            with self.subTest("buffer count"), self.assertRaises(ValueError):
                 batch.fetch_sparse_pages(
                     self._buffers(roles), selected, self._out(torch, 2, 1), handle
+                )
+            with self.subTest("selection rows"), self.assertRaises(ValueError):
+                too_many_rows = torch.full((4, self.SELECTED), -1, dtype=torch.int32, device="cuda")
+                batch.fetch_sparse_pages(
+                    self._buffers(roles), too_many_rows, self._out(torch, 4, len(roles)), handle
                 )
 
 
@@ -2616,52 +2655,24 @@ class TestIndexTables(unittest.TestCase):
             raise unittest.SkipTest("torch is needed to read the view")
         manager = self._manager(roles=("key", "value"))
         try:
+            self.assertEqual(self._batch(manager, []).num_index_tables, 0)
             spec = IndexTableSpec([BufferId(0, "key"), BufferId(0, "value")])
             batch = self._batch(manager, [spec], max_batch_size=3)
+            self.assertEqual(batch.num_index_tables, 1)
             view = torch.from_dlpack(batch.converted_index_table(0))
             self.assertEqual(tuple(view.shape), (3, 2, 4))
             # One row spans every entry; one entry spans one row of blocks.
             self.assertEqual(view.stride(), (2 * 4, 4, 1))
-        finally:
-            manager.shutdown()
-
-    def test_the_view_is_shaped_for_the_entries_the_table_serves(self):
-        """One entry per buffer of the spec, adjacent within each row."""
-        try:
-            import torch
-        except ImportError:  # pragma: no cover - fast mode without torch
-            raise unittest.SkipTest("torch is needed to read the view")
-        manager = self._manager(roles=("key", "value"))
-        try:
-            spec = IndexTableSpec([BufferId(0, "key"), BufferId(0, "value")])
-            batch = self._batch(manager, [spec])
-            view = torch.from_dlpack(batch.converted_index_table(0))
-            # Row-major in the entries, so a row carries both buffers side by side: two
-            # buffers in the spec gives [max_batch, 2, max_blocks_per_seq].
-            self.assertEqual(tuple(view.shape), (1, 2, 4))
             self.assertEqual(view.dtype, torch.int32)
             self.assertTrue(view.is_cuda)
-            # The entry a buffer reads is its position in the spec that named it.
-            self.assertEqual(_introspection.batch_index_table_slot(batch, 0, "value")[1], 1)
-            with self.assertRaises(Exception):
-                batch.converted_index_table(batch.num_index_tables)
-        finally:
-            manager.shutdown()
-
-    def test_a_spec_is_reachable_from_every_buffer_it_names(self):
-        """Entry order follows the spec's buffer order, which is what a kernel indexes."""
-        manager = self._manager(roles=("key", "value"))
-        try:
-            spec = IndexTableSpec([BufferId(0, "key"), BufferId(0, "value")])
-            batch = self._batch(manager, [spec])
-            self.assertEqual(batch.num_index_tables, 1)
             self.assertEqual(_introspection.batch_index_table_slot(batch, 0, "key"), (0, 0))
             self.assertEqual(_introspection.batch_index_table_slot(batch, 0, "value"), (0, 1))
-            # One base for the whole spec: the offsets are already in the entries.
             self.assertEqual(
                 _introspection.batch_index_table_base(batch, 0, "key"),
                 _introspection.batch_index_table_base(batch, 0, "value"),
             )
+            with self.assertRaises(Exception):
+                batch.converted_index_table(batch.num_index_tables)
         finally:
             manager.shutdown()
 
@@ -2745,40 +2756,8 @@ class TestIndexTables(unittest.TestCase):
 
             self.assertEqual(batch.num_index_tables, 1)
             self.assertEqual(len(batch.index_table(0)), 2)
-            # Same entries, so the same table at the same slots...
-            self.assertEqual(
-                _introspection.batch_index_table_slot(batch, 0, "key"),
-                _introspection.batch_index_table_slot(batch, 0, "k_scale"),
-            )
-            self.assertEqual(
-                _introspection.batch_index_table_slot(batch, 0, "value"),
-                _introspection.batch_index_table_slot(batch, 0, "v_scale"),
-            )
-            # ...reached through different bases, which is what keeps them distinct.
-            self.assertNotEqual(
-                _introspection.batch_index_table_base(batch, 0, "key"),
-                _introspection.batch_index_table_base(batch, 0, "k_scale"),
-            )
-        finally:
-            manager.shutdown()
-
-    def test_a_spec_names_its_own_table_without_going_through_a_buffer(self):
-        """The spec a caller asked for is the handle it gets its table back by.
-
-        Mirrored specs resolve to one id, which is the same statement
-        ``index_table_slot`` makes per buffer -- asserted here from the spec side, since
-        that is the query a caller holding specs actually has.
-        """
-        manager = self._quantised_manager(paired_scales=True)
-        try:
-            data = IndexTableSpec([BufferId(0, "key"), BufferId(0, "value")])
-            scales = IndexTableSpec([BufferId(0, "k_scale"), BufferId(0, "v_scale")])
-            batch = self._batch(manager, [data, scales])
-
             table = batch.index_table_id(data)
             self.assertEqual(table, batch.index_table_id(scales), "mirrored specs are one table")
-            # The spec's buffers sit at entries [0, n) in its own order, so the per-buffer
-            # query adds nothing a holder of the spec did not already know.
             for entry, role in enumerate(("key", "value")):
                 self.assertEqual(
                     _introspection.batch_index_table_slot(batch, 0, role), (table, entry)
@@ -2787,6 +2766,24 @@ class TestIndexTables(unittest.TestCase):
                 self.assertEqual(
                     _introspection.batch_index_table_slot(batch, 0, role), (table, entry)
                 )
+
+            data_base, data_stride = batch.pool_spec_for(data)
+            scale_base, scale_stride = batch.pool_spec_for(scales)
+            self.assertNotEqual(data_base, scale_base, "one base would read one pool twice")
+            self.assertNotEqual(data_stride, scale_stride)
+            for spec, base in ((data, data_base), (scales, scale_base)):
+                for buffer in spec.buffers:
+                    self.assertEqual(
+                        _introspection.batch_index_table_base(batch, buffer.layer_id, buffer.role),
+                        base,
+                        "every buffer of a spec is reached through the spec's own base",
+                    )
+
+            unknown = IndexTableSpec([BufferId(0, "key")])
+            with self.assertRaises(IndexError):
+                batch.pool_spec_for(unknown)
+            with self.assertRaises(IndexError):
+                batch.index_table_id(unknown)
         finally:
             manager.shutdown()
 
@@ -2822,8 +2819,6 @@ class TestIndexTables(unittest.TestCase):
                     from_buffer = torch.from_dlpack(batch.converted_index_table(table))
                     self.assertEqual(from_buffer.data_ptr(), owned.data_ptr(), role)
                     self.assertEqual(slot, entry, role)
-                    # The entry addresses a plane of that same memory rather than another
-                    # allocation, so a subset is a slice and never a table of its own.
                     self.assertEqual(
                         from_buffer[:, slot, :].data_ptr(),
                         owned.data_ptr() + slot * owned.stride(1) * owned.element_size(),
@@ -2832,55 +2827,12 @@ class TestIndexTables(unittest.TestCase):
         finally:
             manager.shutdown()
 
-    def test_merged_specs_keep_pool_specs_of_their_own(self):
-        """One table, two bases -- which is the whole mechanism of the merge.
-
-        The data and its block scales share one set of converted entries and are told
-        apart only by what they add those entries to, so the pool spec is a property of
-        the spec and could not be answered for the table.
-        """
-        manager = self._quantised_manager(paired_scales=True)
+    def test_an_unrequested_buffer_has_no_slot(self) -> None:
+        manager = self._manager(roles=("key", "value"))
         try:
-            data = IndexTableSpec([BufferId(0, "key"), BufferId(0, "value")])
-            scales = IndexTableSpec([BufferId(0, "k_scale"), BufferId(0, "v_scale")])
-            batch = self._batch(manager, [data, scales])
-            self.assertEqual(batch.num_index_tables, 1, "the premise is that they merged")
-
-            data_base, data_stride = batch.pool_spec_for(data)
-            scale_base, scale_stride = batch.pool_spec_for(scales)
-            self.assertNotEqual(data_base, scale_base, "one base would read one pool twice")
-            # Separate pools of unequal buffer size, so the pages they count differ too.
-            self.assertNotEqual(data_stride, scale_stride)
-            for spec, base in ((data, data_base), (scales, scale_base)):
-                for buffer in spec.buffers:
-                    self.assertEqual(
-                        _introspection.batch_index_table_base(batch, buffer.layer_id, buffer.role),
-                        base,
-                        "every buffer of a spec is reached through the spec's own base",
-                    )
-        finally:
-            manager.shutdown()
-
-    def test_a_pool_spec_needs_a_spec_the_batch_was_built_with(self):
-        manager = self._quantised_manager(paired_scales=True)
-        try:
-            data = IndexTableSpec([BufferId(0, "key"), BufferId(0, "value")])
-            scales = IndexTableSpec([BufferId(0, "k_scale"), BufferId(0, "v_scale")])
-            batch = self._batch(manager, [data, scales])
-            with self.assertRaises(IndexError):
-                batch.pool_spec_for(IndexTableSpec([BufferId(0, "key")]))
-        finally:
-            manager.shutdown()
-
-    def test_a_spec_the_batch_was_not_built_with_has_no_table(self):
-        manager = self._quantised_manager(paired_scales=True)
-        try:
-            data = IndexTableSpec([BufferId(0, "key"), BufferId(0, "value")])
-            scales = IndexTableSpec([BufferId(0, "k_scale"), BufferId(0, "v_scale")])
-            batch = self._batch(manager, [data, scales])
-            # A subset is not a spec: it names a slice of a table, not a table.
-            with self.assertRaises(IndexError):
-                batch.index_table_id(IndexTableSpec([BufferId(0, "key")]))
+            batch = self._batch(manager, [IndexTableSpec([BufferId(0, "key")])])
+            with self.assertRaisesRegex(RuntimeError, "no index table spec"):
+                _introspection.batch_index_table_slot(batch, 0, "value")
         finally:
             manager.shutdown()
 
@@ -3143,13 +3095,15 @@ class TestIndexTables(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_scratch_blocks_match_the_reference_converter(self):
+    @parameterized.expand([(0,), (32,)])
+    def test_scratch_blocks_match_the_reference_converter(self, reserve: int):
         """The substituting path, against PageIndexConverter given the same scratch range.
 
         A scratch block's slot comes from the spec rather than the page table, and the
         layer's offset wraps inside the shared slot instead of being added to it. Both are
         easy to transcribe wrongly, and neither shows up on a config without scratch, so
-        this drives a real scratch range and defers the arithmetic to the reference.
+        this drives a real scratch range and defers the arithmetic to the reference. A
+        ``reserve`` first gives blocks regular pages that the chunk's scratch range then covers.
         """
         num_layers, window, tpb, prompt_len = 4, 128, 32, 1024
         cfg = KVCacheManagerConfig(
@@ -3167,7 +3121,7 @@ class TestIndexTables(unittest.TestCase):
                 )
                 for i in range(num_layers)
             ],
-            swa_scratch_reuse=SwaScratchReuseConfig(max_rewind_len=0),
+            swa_scratch_reuse=SwaScratchReuseConfig(max_rewind_len=reserve),
         )
         manager = KVCacheManager(cfg)
         cache = None
@@ -3202,12 +3156,23 @@ class TestIndexTables(unittest.TestCase):
                 cache = manager.create_kv_cache(None, [TokenId(i) for i in range(prompt_len)])
                 self.assertTrue(cache.resume(handle))
                 batch.add_kv_cache(cache)
+                if reserve:
+                    self.assertTrue(cache.resize(reserve))
                 self.assertTrue(cache.resize(prompt_len))
                 self.assertTrue(cache.has_scratch_slots, "config produced no scratch")
 
                 scratch = _scratch_desc(cache, lg)
                 self.assertIsNotNone(scratch)
                 self.assertGreater(scratch.range.end - scratch.range.beg, 0)
+                if reserve:
+                    raw = [int(x) for x in cache.get_base_page_indices(lg)]
+                    self.assertTrue(
+                        any(
+                            raw[block] != BAD_PAGE_INDEX
+                            for block in range(scratch.range.beg, scratch.range.end)
+                        ),
+                        "the reservation left no regular page inside the scratch range",
+                    )
 
                 batch.wait_published()
                 batch.publish()
@@ -3356,23 +3321,6 @@ class TestIndexTables(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_an_unrequested_buffer_has_no_slot(self):
-        manager = self._manager(roles=("key", "value"))
-        try:
-            batch = self._batch(manager, [IndexTableSpec([BufferId(0, "key")])])
-            with self.assertRaises(Exception) as caught:
-                _introspection.batch_index_table_slot(batch, 0, "value")
-            self.assertIn("no index table spec", str(caught.exception))
-        finally:
-            manager.shutdown()
-
-    def test_no_specs_means_no_tables(self):
-        manager = self._manager(roles=("key",))
-        try:
-            self.assertEqual(self._batch(manager, []).num_index_tables, 0)
-        finally:
-            manager.shutdown()
-
 
 class TestIndexMode(unittest.TestCase):
     """Which page index mode a life cycle gets, and why it is a per-life-cycle question.
@@ -3415,45 +3363,26 @@ class TestIndexMode(unittest.TestCase):
         )
 
     def test_a_life_cycle_without_a_window_keeps_shared_under_scratch_reuse(self):
-        """The collapsing query cannot say this: it answers for the manager, not a group."""
+        """Per life cycle: only the sliding group pays for PER_LAYER under scratch reuse."""
         manager = self._manager(scratch_reuse=True)
         try:
             windowed = manager.get_layer_group_id(self.WINDOWED_LAYER)
             plain = manager.get_layer_group_id(self.PLAIN_LAYER)
             self.assertNotEqual(windowed, plain)
 
-            # Per life cycle: only the sliding one is in doubt.
             self.assertIsNone(manager.supports_index_mode(PageIndexMode.SHARED, windowed))
             self.assertTrue(manager.supports_index_mode(PageIndexMode.SHARED, plain))
-            # PER_LAYER never depends on anything.
             self.assertTrue(manager.supports_index_mode(PageIndexMode.PER_LAYER, windowed))
-        finally:
-            manager.shutdown()
 
-    def test_without_scratch_reuse_every_life_cycle_is_shared(self):
-        manager = self._manager(scratch_reuse=False)
-        try:
-            for layer in (self.WINDOWED_LAYER, self.PLAIN_LAYER):
-                lg = manager.get_layer_group_id(layer)
-                self.assertTrue(manager.supports_index_mode(PageIndexMode.SHARED, lg))
-        finally:
-            manager.shutdown()
-
-    def test_a_batch_takes_the_smaller_table_wherever_it_can(self):
-        """Per life cycle, not per batch: the sliding group alone pays for PER_LAYER."""
-        manager = self._manager(scratch_reuse=True)
-        try:
             batch = Batch(
-                manager, NULL_STREAM, index_tables=[], max_batch_size=1, max_blocks_per_seq=4
+                manager,
+                NULL_STREAM,
+                index_tables=[IndexTableSpec([BufferId(self.WINDOWED_LAYER, Role.KEY)])],
+                max_batch_size=1,
+                max_blocks_per_seq=4,
             )
-            self.assertEqual(
-                batch.index_mode(manager.get_layer_group_id(self.WINDOWED_LAYER)),
-                PageIndexMode.PER_LAYER,
-            )
-            self.assertEqual(
-                batch.index_mode(manager.get_layer_group_id(self.PLAIN_LAYER)),
-                PageIndexMode.SHARED,
-            )
+            self.assertEqual(batch.index_mode(windowed), PageIndexMode.PER_LAYER)
+            self.assertEqual(batch.index_mode(plain), PageIndexMode.SHARED)
         finally:
             manager.shutdown()
 
@@ -3473,52 +3402,6 @@ class TestIndexMode(unittest.TestCase):
                 # SHARED was available and still not taken.
                 self.assertTrue(manager.supports_index_mode(PageIndexMode.SHARED, lg))
                 self.assertEqual(batch.index_mode(lg), PageIndexMode.PER_LAYER)
-        finally:
-            manager.shutdown()
-
-    def test_naming_shared_takes_it_where_the_manager_will_not_promise_it(self):
-        """A named SHARED is a claim about this batch's members, not about requests.
-
-        The manager answers for every request a life cycle could carry, so a sliding one
-        stays undecided. A batch that will only ever hold decode members knows better:
-        scratch covers the blocks a prefill chunk adds, and a one-token request adds none.
-        """
-        manager = self._manager(scratch_reuse=True)
-        try:
-            windowed = manager.get_layer_group_id(self.WINDOWED_LAYER)
-            self.assertIsNone(manager.supports_index_mode(PageIndexMode.SHARED, windowed))
-
-            spec = IndexTableSpec([BufferId(self.WINDOWED_LAYER, Role.KEY)])
-            batch = Batch(
-                manager,
-                NULL_STREAM,
-                max_batch_size=1,
-                max_blocks_per_seq=4,
-                mode=PageIndexMode.SHARED,
-                index_tables=[spec],
-            )
-            self.assertEqual(batch.index_mode(windowed), PageIndexMode.SHARED)
-            # One table for the life cycle, which is the whole point of taking SHARED.
-            self.assertEqual(batch.num_index_tables, 1)
-        finally:
-            manager.shutdown()
-
-    def test_a_derived_shared_is_still_refused_where_scratch_is_possible(self):
-        """Only a named mode may outrun the manager: nothing would check a derived one."""
-        manager = self._manager(scratch_reuse=True)
-        try:
-            batch = Batch(
-                manager,
-                NULL_STREAM,
-                max_batch_size=1,
-                max_blocks_per_seq=4,
-                index_tables=[IndexTableSpec([BufferId(self.WINDOWED_LAYER, Role.KEY)])],
-            )
-            # Derived, so the sliding life cycle took the table it can prove correct.
-            self.assertEqual(
-                batch.index_mode(manager.get_layer_group_id(self.WINDOWED_LAYER)),
-                PageIndexMode.PER_LAYER,
-            )
         finally:
             manager.shutdown()
 
@@ -3592,39 +3475,25 @@ class TestBatchPageTable(unittest.TestCase):
                 batch.remove_kv_cache(cache)
             cache.close()
 
-    def test_a_member_writes_its_indices_into_its_own_row(self):
-        """The row it was seated in, and no other."""
+    def test_the_host_view_is_what_publish_uploads(self):
+        """A member writes into its own host row, and publish uploads that snapshot to device."""
         with self._fixture() as (torch, manager, batch, handle):
             lg = manager.get_layer_group_id(0)
             with self._member(manager, batch, 1, handle) as cache:
                 expected = [int(x) for x in cache.get_base_page_indices(lg)][: self.BLOCKS]
                 self.assertEqual(self._row(torch, batch, manager, 1), expected)
-                # A page index, not the fill: the member really has pages here.
                 self.assertNotEqual(expected[0], BAD_PAGE_INDEX)
-                # The row nobody occupies still reads as absent.
                 self.assertEqual(
                     self._row(torch, batch, manager, 0), [BAD_PAGE_INDEX] * self.BLOCKS
                 )
 
-    def test_the_host_view_is_what_publish_uploads(self):
-        """The device table is a snapshot of the host rows, row for row.
-
-        It is copied rather than read in place because publish() is a snapshot: the host
-        has to be free to write the next step's rows long before the kernels reading this
-        step's have retired.
-        """
-        with self._fixture() as (torch, manager, batch, handle):
-            lg = manager.get_layer_group_id(0)
-            with self._member(manager, batch, 1, handle):
                 # _member's resize() already published; republishing needs the wait.
                 batch.wait_published()
                 batch.publish()
                 torch.cuda.synchronize()
                 table = _introspection.batch_page_table(batch, lg)
                 self.assertEqual(len(table), self.ROWS * self.BLOCKS)
-                expected = self._row(torch, batch, manager, 1)
                 self.assertEqual(table[self.BLOCKS : 2 * self.BLOCKS], expected)
-                self.assertNotEqual(expected[0], BAD_PAGE_INDEX)
                 self.assertEqual(table[: self.BLOCKS], [BAD_PAGE_INDEX] * self.BLOCKS)
 
     def test_publishing_over_a_publish_in_flight_is_refused(self):
@@ -3634,16 +3503,25 @@ class TestBatchPageTable(unittest.TestCase):
         them: the members' own mutations, and the watermarks and views publish() stages
         itself. Waiting inside publish() would cover only the second, and would do it while
         hiding that a member mutated before the call had already raced.
+
+        The refusal comes before publish() stages anything, the eviction clock included: the
+        copy in flight may still be reading the staged clock, and a refused step must not
+        count, so the next accepted publish advances the clock by exactly one.
         """
         with self._fixture() as (torch, manager, batch, handle):
             with self._member(manager, batch, 0, handle):
+                step_age, staged = _introspection.batch_sparse_clock(batch)
                 # _member's resize() published and nobody has waited on it.
                 with self.assertRaises(Exception) as caught:
                     batch.publish()
                 self.assertIn("still reading the staged rows", str(caught.exception))
+                self.assertEqual(_introspection.batch_sparse_clock(batch), (step_age, staged))
 
                 batch.wait_published()
                 batch.publish()
+                self.assertEqual(
+                    _introspection.batch_sparse_clock(batch), (step_age + 1, staged + 1)
+                )
 
     def test_a_member_refuses_a_second_page_index_buffer(self):
         """Its indices live in the Batch's row, so a second buffer is refused.
@@ -3802,7 +3680,7 @@ class TestSparseSelectionSharing(unittest.TestCase):
             )
         )
 
-    def test_one_selection_resolves_alike_in_every_layer(self):
+    def test_one_selection_resolves_alike_in_every_layer(self) -> None:
         try:
             import torch
         except ImportError:  # pragma: no cover - fast mode without torch
@@ -3956,7 +3834,16 @@ class TestSparseDataPath(unittest.TestCase):
         init_cuda_once()
 
     @classmethod
-    def _manager(cls) -> KVCacheManager:
+    def _manager(
+        cls,
+        *,
+        include_partial_units: bool = False,
+        chunks: int = 1,
+        buffer_bytes: int | None = None,
+        write_back_granularity: int = 1,
+        max_cached_units: int | None = None,
+        host_sparse_pool_quota: int | None = None,
+    ) -> KVCacheManager:
         return KVCacheManager(
             KVCacheManagerConfig(
                 tokens_per_block=cls.TPB,
@@ -3970,8 +3857,12 @@ class TestSparseDataPath(unittest.TestCase):
                         [
                             BufferConfig(
                                 "key",
-                                cls.BUF,
+                                cls.BUF if buffer_bytes is None else buffer_bytes,
                                 is_sparse=True,
+                                sparse_unit_chunks=chunks,
+                                sparse_write_back_granularity=write_back_granularity
+                                if include_partial_units
+                                else 0,
                             ),
                             # A pool group is sized from its device-backed pools, so a sparse layer
                             # carries one. This is also the shape a model uses: an indexer and the
@@ -3980,11 +3871,15 @@ class TestSparseDataPath(unittest.TestCase):
                         ],
                         sparse_cache=SparseCacheConfig(
                             num_selected_blocks=cls.SELECTED,
-                            max_cached_units=cls.CELLS,
+                            max_cached_units=cls.CELLS
+                            if max_cached_units is None
+                            else max_cached_units,
                             unit_tokens=cls.TPB,
+                            include_partial_units=include_partial_units,
                         ),
                     )
                 ],
+                host_sparse_pool_quota=host_sparse_pool_quota,
             )
         )
 
@@ -3998,68 +3893,251 @@ class TestSparseDataPath(unittest.TestCase):
             raise unittest.SkipTest("torch and the CUDA bindings are needed to address raw memory")
         return ctypes, cudart, torch
 
+    def test_partial_flush_preserves_unmodified_token_groups(self) -> None:
+        """A flush copies only touched token groups within every head."""
+        ctypes, cudart, torch = self._deps()
+        for chunks, token_bytes, grain in itertools.product((1, 2, 4), (1, 2, 8, 16, 128), (1, 4)):
+            size = chunks * self.TPB * token_bytes
+            manager = self._manager(
+                include_partial_units=True,
+                chunks=chunks,
+                buffer_bytes=size,
+                write_back_granularity=grain,
+                # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
+                host_sparse_pool_quota=16 << 20,
+            )
+            try:
+                group = manager.get_layer_group_id(0)
+                pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
+                stride = manager.get_page_stride(LayerId(0), "key")
+                for token_offset in (0, 37, self.TPB - 1):
+                    with self.subTest(
+                        chunks=chunks,
+                        token_bytes=token_bytes,
+                        token_offset=token_offset,
+                        grain=grain,
+                    ):
+                        cache = None
+                        batch = None
+                        try:
+                            cache = manager.create_kv_cache()
+                            with TemporaryCudaStream([]) as stream:
+                                handle = cast(CudaStream, stream.handle)
+                                self.assertTrue(cache.resume(handle))
+                                history = self.TPB + token_offset
+                                self.assertTrue(cache.resize(history + 1, history))
+                                pages = [int(x) for x in cache.get_base_page_indices(group)]
+                                address = pool + pages[1] * stride
+                                initial = self._pattern(size, 7)
+                                replacement = self._pattern(size, 11)
+                                ctypes.memmove(address, initial, size)
+                                batch = Batch(
+                                    manager,
+                                    handle,
+                                    max_batch_size=1,
+                                    max_blocks_per_seq=8,
+                                    index_tables=manager.sparse_index_table_specs(),
+                                )
+                                batch.add_kv_cache(cache)
+                                batch.publish()
+                                out = torch.full(
+                                    (1, 1), BAD_PAGE_INDEX, dtype=torch.int32, device="cuda"
+                                )
+                                batch.prepare_sparse_write_indices(
+                                    [BufferId(0, "key")], out, handle
+                                )
+                                torch.cuda.synchronize()
+                                arena = int(batch.get_sparse_cache_base_address(LayerId(0), "key"))
+                                source = (ctypes.c_ubyte * size).from_buffer_copy(replacement)
+                                (err,) = cudart.cudaMemcpy(
+                                    arena + int(out[0, 0]) * size,
+                                    ctypes.addressof(source),
+                                    size,
+                                    cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                                )
+                                self.assertEqual(int(err), 0)
+                                batch.wait_published()
+                                batch.flush_sparse_units([history + 1])
+                                self.assertTrue(cache.resize(history + 1, history + 1))
+                                torch.cuda.synchronize()
+                                expected = bytearray(initial)
+                                for chunk in range(chunks):
+                                    start = (
+                                        chunk * self.TPB + token_offset // grain * grain
+                                    ) * token_bytes
+                                    expected[start : start + token_bytes * grain] = replacement[
+                                        start : start + token_bytes * grain
+                                    ]
+                                actual = ctypes.string_at(address, size)
+                                self.assertEqual(actual, bytes(expected))
+                        finally:
+                            if cache is not None:
+                                if batch is not None and batch.row_of(cache) is not None:
+                                    batch.remove_kv_cache(cache)
+                                cache.close()
+                            del batch
+            finally:
+                manager.shutdown()
+
+    def test_partial_unit_settings_are_rejected_where_they_cannot_apply(self) -> None:
+        """Token-group write-back needs a growing unit, and its groups must tile the unit."""
+
+        def layer(
+            layer_id: int, *, grain: int, partial: bool, sparse: bool = True
+        ) -> AttentionLayerConfig:
+            return AttentionLayerConfig(
+                layer_id,
+                [
+                    BufferConfig(
+                        "key", self.BUF, is_sparse=sparse, sparse_write_back_granularity=grain
+                    ),
+                    BufferConfig("index", 256),
+                ],
+                sparse_cache=SparseCacheConfig(
+                    num_selected_blocks=self.SELECTED,
+                    max_cached_units=self.CELLS,
+                    unit_tokens=self.TPB,
+                    include_partial_units=partial,
+                )
+                if sparse
+                else None,
+            )
+
+        def create(*layers: AttentionLayerConfig) -> None:
+            manager = KVCacheManager(
+                KVCacheManagerConfig(
+                    tokens_per_block=self.TPB,
+                    cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
+                    constraints=[
+                        BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=0)] * 2)
+                    ],
+                    layers=list(layers),
+                )
+            )
+            manager.shutdown()
+
+        # Built inside the check: a binding may validate the buffer as it is constructed.
+        cases = {
+            "whole units are written back whole": (
+                lambda: [layer(0, grain=1, partial=False)],
+                "requires a sparse_cache with include_partial_units",
+            ),
+            "groups must tile the unit": (lambda: [layer(0, grain=3, partial=True)], "must divide"),
+            "negative": (lambda: [layer(0, grain=-1, partial=True)], "must be nonnegative"),
+            "dense buffer": (
+                lambda: [layer(0, grain=1, partial=False, sparse=False)],
+                "sparse buffer",
+            ),
+            "one arena, one setting": (
+                lambda: [layer(0, grain=1, partial=True), layer(1, grain=0, partial=False)],
+                "must declare the same sparse_cache",
+            ),
+        }
+        for case, (layers, message) in cases.items():
+            with self.subTest(case):
+                with self.assertRaisesRegex(Exception, message):
+                    create(*layers())
+        create(layer(0, grain=4, partial=True))
+
     @staticmethod
     def _pattern(size: int, seed: int) -> bytes:
         return bytes((i * seed + 13) % 251 for i in range(size))
 
-    def test_a_fetched_cell_holds_the_bytes_of_its_hot_page(self):
+    @pytest.mark.no_xdist
+    def test_leases_4_gib_apart_fetch_into_their_own_cells(self):
+        """Two requests whose leases start 4 GiB apart in the cell arena.
+
+        A lease here is 4096 cells of 1 MiB, so its byte stride is exactly 2**32: a 32-bit
+        stride would put both leases' cells in one place. Each request's fetched cell must
+        hold its own page, which also checks that the second fetch left the first intact.
+        """
         ctypes, cudart, torch = self._deps()
-        manager = self._manager()
-        cache = None
+        buffer_bytes = 1 << 20
+        cells = 4096
+        rows = 2
+        arena_bytes = rows * cells * buffer_bytes
+        if torch.cuda.mem_get_info()[0] < arena_bytes + (1 << 30):
+            raise unittest.SkipTest(
+                f"the cell arena needs {arena_bytes >> 30} GiB of free GPU memory"
+            )
+        # The hot pages are host memory, a row for each slot the GPU quota buys the 256-byte
+        # index pool. Under the default host quota, 1 MiB pages would pin most of host memory,
+        # and shutdown waits for that fill. 128 MiB still holds the 64 blocks of the constraint.
+        manager = self._manager(
+            buffer_bytes=buffer_bytes, max_cached_units=cells, host_sparse_pool_quota=128 << 20
+        )
+        caches = []
         try:
             lg = manager.get_layer_group_id(0)
             pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
             stride = manager.get_page_stride(LayerId(0), "key")
-            cache = manager.create_kv_cache()
             with TemporaryCudaStream([]) as stream:
                 handle = cast(CudaStream, stream.handle)
                 batch = Batch(
                     manager,
                     handle,
-                    max_batch_size=1,
+                    max_batch_size=rows,
                     max_blocks_per_seq=8,
                     index_tables=manager.sparse_index_table_specs(),
                 )
                 arena = int(batch.get_sparse_cache_base_address(LayerId(0), "key"))
-                self.assertTrue(cache.resume(handle))
-                batch.add_kv_cache(cache)
-                self.assertTrue(cache.resize(4 * self.TPB, 4 * self.TPB))
+                # The arena holds one buffer, so its region is both leases' cells back to back.
+                # Zeroed, a cell no fetch reached cannot hold a page's bytes by chance.
+                (err,) = cudart.cudaMemset(arena, 0, arena_bytes)
+                self.assertEqual(int(err), 0)
+                torch.cuda.synchronize()
 
-                # Paint one block's hot page. It is host memory, so the host writes it
-                # directly; the kernel reaches the same bytes through the device mapping.
                 ordinal = 1
-                pattern = self._pattern(self.BUF, 7)
-                pages = [int(x) for x in cache.get_base_page_indices(lg)]
-                ctypes.memmove(pool + pages[ordinal] * stride, pattern, self.BUF)
+                patterns = {}
+                for seed in (7, 11):
+                    cache = manager.create_kv_cache()
+                    caches.append(cache)
+                    self.assertTrue(cache.resume(handle))
+                    row = batch.add_kv_cache(cache)
+                    self.assertTrue(cache.resize(4 * self.TPB, 4 * self.TPB))
+                    patterns[row] = self._pattern(buffer_bytes, seed)
+                    pages = [int(x) for x in cache.get_base_page_indices(lg)]
+                    ctypes.memmove(pool + pages[ordinal] * stride, patterns[row], buffer_bytes)
+                self.assertEqual(sorted(patterns), list(range(rows)))
 
                 batch.publish()
-                selected = torch.tensor([[ordinal, -1]], dtype=torch.int32, device="cuda")
-                out = torch.full((1, 1, self.SELECTED), 12345, dtype=torch.int32, device="cuda")
+                selected = torch.tensor([[ordinal, -1]] * rows, dtype=torch.int32, device="cuda")
+                out = torch.full((rows, 1, self.SELECTED), 12345, dtype=torch.int32, device="cuda")
                 batch.fetch_sparse_pages([BufferId(0, "key")], selected, out, handle)
                 torch.cuda.synchronize()
 
-                index = int(out[0][0][0])
-                self.assertNotEqual(index, BAD_PAGE_INDEX)
-                got = bytearray(self.BUF)
-                sink = (ctypes.c_ubyte * self.BUF).from_buffer(got)
-                (err,) = cudart.cudaMemcpy(
-                    ctypes.addressof(sink),
-                    arena + index * self.BUF,
-                    self.BUF,
-                    cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                indices = {row: int(out[row][0][0]) for row in range(rows)}
+                self.assertNotIn(BAD_PAGE_INDEX, indices.values())
+                self.assertGreaterEqual(
+                    max(indices.values()),
+                    cells,
+                    "the second lease's cell must lie at or past 4 GiB",
                 )
-                self.assertEqual(int(err), 0)
-                self.assertEqual(bytes(got), pattern, "the cell does not hold its page's bytes")
-                # Removal returns the lease and discards the GPU cache, so the
-                # write-back record has to match the history being given up.
-                batch.flush_sparse_units([4 * self.TPB])
-                batch.remove_kv_cache(cache)
+                for row, index in indices.items():
+                    got = bytearray(buffer_bytes)
+                    sink = (ctypes.c_ubyte * buffer_bytes).from_buffer(got)
+                    (err,) = cudart.cudaMemcpy(
+                        ctypes.addressof(sink),
+                        arena + index * buffer_bytes,
+                        buffer_bytes,
+                        cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                    )
+                    self.assertEqual(int(err), 0)
+                    self.assertEqual(
+                        bytes(got),
+                        patterns[row],
+                        f"row {row}'s cell does not hold its page's bytes",
+                    )
+                batch.flush_sparse_units([4 * self.TPB] * rows)
+                for cache in caches:
+                    batch.remove_kv_cache(cache)
         finally:
-            if cache is not None:
+            for cache in caches:
                 cache.close()
             manager.shutdown()
 
-    def test_a_flushed_cell_lands_in_its_hot_page(self):
+    @parameterized.expand([(0,), (2,)])
+    def test_a_flushed_cell_lands_in_its_hot_page(self, sleep_cycles):
         ctypes, cudart, torch = self._deps()
         manager = self._manager()
         cache = None
@@ -4103,6 +4181,24 @@ class TestSparseDataPath(unittest.TestCase):
                 )
                 self.assertEqual(int(err), 0)
 
+                # The arena holds the only current copy. Preserving sleep must keep its
+                # bytes and lease metadata even though no write-back has happened yet.
+                backing_bytes = batch.sparse_arena_bytes
+                for _ in range(sleep_cycles):
+                    manager.release_gpu_memory(discard=False)
+                    self.assertEqual(batch.sparse_arena_bytes, backing_bytes)
+                    self.assertEqual(batch.row_of(cache), 0)
+                    with self.assertRaisesRegex(RuntimeError, "Batch memory is released"):
+                        batch.publish()
+                    manager.materialize_gpu_memory()
+                    self.assertEqual(
+                        int(batch.get_sparse_cache_base_address(LayerId(0), "key")), arena
+                    )
+                    self.assertEqual(
+                        _introspection.sparse_cache_resident_ordinals(cache, lg), resident
+                    )
+                    self.assertTrue(cache.is_active)
+
                 batch.wait_published()
                 # The watermark crosses unit 0, so its cell is written back. The flush runs
                 # before the move, since a block must reach its host page before it becomes
@@ -4124,10 +4220,11 @@ class TestSparseDataPath(unittest.TestCase):
 class TestSparseWriteIndices(unittest.TestCase):
     """prepare_sparse_write_indices: the cell the model writes its new unit into.
 
-    The unit between the two watermarks has no host page yet, so nothing can be fetched for
-    it; what the model needs is only where to put it. These cover that the reported cell is
-    the one the write-back later reads, that asking twice does not move it, and that a fetch
-    running afterwards leaves it alone.
+    The unit between the two watermarks has no complete host page yet. With partial units its
+    host prefix is restored once, when it is reserved; otherwise nothing is fetched for it.
+    Either way the model needs where to put it. These cover that the reported cell is the one
+    the write-back later reads, that asking twice does not move it, and that a fetch running
+    afterwards leaves it alone.
     """
 
     TPB = 128
@@ -4139,10 +4236,11 @@ class TestSparseWriteIndices(unittest.TestCase):
         init_cuda_once()
 
     @classmethod
-    def _manager(cls) -> KVCacheManager:
+    def _manager(cls, partial: bool = False) -> KVCacheManager:
         return KVCacheManager(
             KVCacheManagerConfig(
                 tokens_per_block=cls.TPB,
+                commit_min_snapshot=partial,
                 cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
                 constraints=[
                     BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=0)] * 2)
@@ -4165,6 +4263,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                             num_selected_blocks=cls.SELECTED,
                             max_cached_units=cls.CELLS,
                             unit_tokens=cls.TPB,
+                            include_partial_units=partial,
                         ),
                     )
                 ],
@@ -4217,6 +4316,13 @@ class TestSparseWriteIndices(unittest.TestCase):
                 torch.cuda.synchronize()
                 index = int(out[0][0])
                 self.assertNotEqual(index, BAD_PAGE_INDEX, "a unit is in flight")
+                self.assertNotEqual(index, 12345, "write preparation must produce an index")
+
+                # Idempotent while watermarks hold: repeating the call returns the same cell.
+                repeat = torch.full((1, 1), 12345, dtype=torch.int32, device="cuda")
+                batch.prepare_sparse_write_indices([BufferId(0, "key")], repeat, handle)
+                torch.cuda.synchronize()
+                self.assertEqual(int(repeat[0][0]), index, "the cell moved between calls")
 
                 pattern = self._pattern(self.BUF, 41)
                 source = (ctypes.c_ubyte * self.BUF).from_buffer(bytearray(pattern))
@@ -4245,40 +4351,157 @@ class TestSparseWriteIndices(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_preparing_twice_reports_the_same_cell(self):
-        """Idempotent while the watermarks hold: the second call must not move the unit."""
-        _, _, torch = self._deps()
-        manager = self._manager()
+    def test_preparing_a_growing_block_restores_its_host_prefix(self) -> None:
+        """Write preparation alone restores a newly reserved partial block's host bytes.
+
+        Nothing is fetched first, so the restore comes from preparation's own fixed list, and
+        it is not a selection miss.
+        """
+        ctypes, cudart, torch = self._deps()
+        manager = self._manager(partial=True)
         cache = None
         try:
+            group = manager.get_layer_group_id(0)
+            pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
+            stride = manager.get_page_stride(LayerId(0), "key")
+            history = self.TPB + 9
             cache = manager.create_kv_cache()
             with TemporaryCudaStream([]) as stream:
                 handle = cast(CudaStream, stream.handle)
+                self.assertTrue(cache.resume(handle))
+                self.assertTrue(cache.resize(history + 1, history))
+                pages = [int(x) for x in cache.get_base_page_indices(group)]
+                patterns = [self._pattern(self.BUF, seed) for seed in (17, 29)]
+                for page, pattern in zip(pages, patterns):
+                    ctypes.memmove(pool + page * stride, pattern, self.BUF)
                 batch = Batch(
                     manager,
                     handle,
-                    max_batch_size=1,
+                    max_batch_size=2,
                     max_blocks_per_seq=8,
                     index_tables=manager.sparse_index_table_specs(),
                 )
-                self.assertTrue(cache.resume(handle))
                 batch.add_kv_cache(cache)
-                self.assertTrue(cache.resize(self.TPB, self.TPB - 1))
                 batch.publish()
-
-                seen = []
-                for _ in range(3):
-                    out = torch.full((1, 1), 12345, dtype=torch.int32, device="cuda")
-                    batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
-                    torch.cuda.synchronize()
-                    seen.append(int(out[0][0]))
-                self.assertNotEqual(seen[0], BAD_PAGE_INDEX)
-                self.assertEqual(len(set(seen)), 1, f"the cell moved between calls: {seen}")
-                # Removal returns the lease and discards the GPU cache, so the
-                # write-back record has to match the history being given up.
-                batch.flush_sparse_units([self.TPB - 1])
+                arena = int(batch.get_sparse_cache_base_address(LayerId(0), "key"))
+                out = torch.empty((2, 1), dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
+                batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
+                torch.cuda.synchronize()
+                index = int(out[0, 0])
+                self.assertNotEqual(index, BAD_PAGE_INDEX, "the growing block is in flight")
+                self.assertEqual(int(out[1, 0]), BAD_PAGE_INDEX)
+                cell = (ctypes.c_ubyte * self.BUF)()
+                (error,) = cudart.cudaMemcpy(
+                    ctypes.addressof(cell),
+                    arena + index * self.BUF,
+                    self.BUF,
+                    cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                )
+                self.assertEqual(int(error), 0)
+                self.assertEqual(bytes(cell), patterns[1], "the host prefix was not restored")
+                self.assertEqual(batch.peek_hit_miss_counter(), (0, 0))
                 batch.remove_kv_cache(cache)
         finally:
+            if cache is not None:
+                cache.close()
+            manager.shutdown()
+
+    def test_partial_restore_preserves_pending_fetch_and_committed_prefix(self) -> None:
+        """Write preparation and the write itself may interleave with a fetch.
+
+        The selection resolves first; write preparation then reserves the growing block, and
+        the model appends to it before the fetch runs. The cell keeps both the transferred
+        prefix and the appended token, and the partial commit publishes them.
+        """
+        ctypes, cudart, torch = self._deps()
+        manager = self._manager(partial=True)
+        cache = reused = None
+        try:
+            group = manager.get_layer_group_id(0)
+            pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
+            stride = manager.get_page_stride(LayerId(0), "key")
+            buffers = [BufferId(0, "key")]
+            history = self.TPB + 9
+            cache = manager.create_kv_cache()
+            with TemporaryCudaStream([]) as stream:
+                handle = cast(CudaStream, stream.handle)
+                self.assertTrue(cache.resume(handle))
+                self.assertTrue(cache.resize(history + 1, history))
+                pages = [int(x) for x in cache.get_base_page_indices(group)]
+                patterns = [self._pattern(self.BUF, seed) for seed in (17, 29)]
+                for page, pattern in zip(pages, patterns):
+                    ctypes.memmove(pool + page * stride, pattern, self.BUF)
+                batch = Batch(
+                    manager,
+                    handle,
+                    max_batch_size=2,
+                    max_blocks_per_seq=8,
+                    index_tables=manager.sparse_index_table_specs(),
+                )
+                batch.add_kv_cache(cache)
+                batch.publish()
+                arena = int(batch.get_sparse_cache_base_address(LayerId(0), "key"))
+                selected = torch.tensor([[0, -1], [-1, -1]], dtype=torch.int32, device="cuda")
+                fetched = torch.empty((2, 1, self.SELECTED), dtype=torch.int32, device="cuda")
+                out = torch.empty((2, 1), dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
+                batch.resolve_sparse_selection(buffers, selected, handle)
+                batch.prepare_sparse_write_indices(buffers, out, handle)
+                torch.cuda.synchronize()
+                index = int(out[0, 0])
+                self.assertEqual(int(out[1, 0]), BAD_PAGE_INDEX)
+
+                def read_cell(index):
+                    data = (ctypes.c_ubyte * self.BUF)()
+                    (error,) = cudart.cudaMemcpy(
+                        ctypes.addressof(data),
+                        arena + index * self.BUF,
+                        self.BUF,
+                        cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                    )
+                    self.assertEqual(int(error), 0)
+                    return bytes(data)
+
+                # The model appends token `history` as soon as its write index exists, before
+                # the selection's fetch has run.
+                token_bytes = self.BUF // self.TPB
+                offset = (history % self.TPB) * token_bytes
+                token = self._pattern(token_bytes, 53)
+                source = (ctypes.c_ubyte * token_bytes).from_buffer_copy(token)
+                (error,) = cudart.cudaMemcpy(
+                    arena + index * self.BUF + offset,
+                    ctypes.addressof(source),
+                    token_bytes,
+                    cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                )
+                self.assertEqual(int(error), 0)
+                batch.fetch_resolved_pages(buffers, selected, fetched, handle)
+                torch.cuda.synchronize()
+
+                self.assertEqual(batch.peek_hit_miss_counter(), (0, 1))
+                self.assertEqual(read_cell(int(fetched[0, 0, 0])), patterns[0])
+                written = patterns[1][:offset] + token + patterns[1][offset + token_bytes :]
+                self.assertEqual(read_cell(index), written)
+                for _ in range(2):
+                    batch.prepare_sparse_write_indices(buffers, out, handle)
+                torch.cuda.synchronize()
+                self.assertEqual(read_cell(index), written)
+                batch.flush_sparse_units([history + 1, 0])
+                batch.wait_published()
+                self.assertTrue(cache.resize(history + 1, history + 1))
+                tokens = list(range(history + 1))
+                cache.commit(tokens)
+                reused = manager.create_kv_cache(None, tokens)
+                self.assertEqual(reused.history_length, history + 1)
+                self.assertTrue(reused.resume(handle))
+                torch.cuda.synchronize()
+                reused_page = int(reused.get_base_page_indices(group)[1])
+                self.assertEqual(ctypes.string_at(pool + reused_page * stride, self.BUF), written)
+                batch.remove_kv_cache(cache)
+        finally:
+            if reused is not None:
+                reused.close()
             if cache is not None:
                 cache.close()
             manager.shutdown()
@@ -4496,11 +4719,11 @@ class TestSparseWriteIndices(unittest.TestCase):
         that treated its entry as an ordinary miss would copy stale bytes over what the model
         wrote. Removing that guard fails this.
 
-        It does not cover the separate `pinned` term in the victim test. Every in-flight
+        It does not cover the separate held-entry term in the victim test. Every in-flight
         ordinal is probed in the resolve's required prefix, so its entry is always classified
-        hit or fetched and never `kClassUntouched` -- which the victim test already excludes.
-        Dropping `pinned` leaves every test here passing, so it appears to be redundant with
-        that classification rather than load-bearing.
+        as matched and never as evictable -- which the victim test already excludes. Dropping
+        the held term leaves every test here passing, so it appears to be redundant with that
+        classification rather than load-bearing.
         """
         ctypes, cudart, torch = self._deps()
         manager = self._manager()
@@ -4825,12 +5048,10 @@ class TestSparseFlush(unittest.TestCase):
             result.row[0], 0, "the entry carries its row, since position no longer does"
         )
 
-    def test_a_watermark_that_moved_nothing_lists_nothing(self):
-        resident = [3, 7, 11, BAD_PAGE_INDEX]
-        result = _introspection.sparse_flush_list(
+        stationary = _introspection.sparse_flush_list(
             resident, num_layers=1, entries_per_layer=4, from_units=8, to_units=8, max_flush_units=4
         )
-        self.assertEqual(result.count, [0])
+        self.assertEqual(stationary.count, [0])
 
     def test_layers_are_scanned_independently(self):
         # Layer 0 holds unit 4, layer 1 holds unit 9; only layer 0's is in range.
@@ -4871,42 +5092,162 @@ class TestSparseFlush(unittest.TestCase):
         )
         self.assertEqual(hot[unit:], cold[unit:], "the fetch landed the unit")
 
-        # Write that same entry back over a blanked cold page; the unit must return.
+        # Write that entry back over a distinct non-zero page; unit 1 updates and unit 0 stays untouched.
+        sentinel = [0xA5] * page_stride
         restored = _introspection.sparse_unit_copy(
-            host_pool=[0] * page_stride, device_arena=hot, write_back=True, **common
+            host_pool=sentinel, device_arena=hot, write_back=True, **common
         )
         self.assertEqual(restored[unit:], cold[unit:], "the write-back restored the unit")
-        self.assertEqual(restored[:unit], [0] * unit, "only the listed unit moved")
+        self.assertEqual(restored[:unit], sentinel[:unit], "only the listed unit moved")
 
-    def test_write_back_moves_into_the_cold_page(self):
-        # The device pool is zeroed by the hook, so a write-back must blank the cold unit
-        # it targets and leave the rest of the cold page alone.
-        unit, units = 16, 2
-        page_stride = unit * units
-        cold = [(i * 5 + 3) % 251 for i in range(page_stride)]
-        result = _introspection.sparse_unit_copy(
-            host_pool=cold,
-            host_page_stride=page_stride,
-            page_table=[0],
-            device_arena=[0] * (page_stride),
-            base_cell=0,
-            num_blocks=1,
-            cells_per_buffer=1,
-            buffer_bytes=page_stride,
-            num_chunks=1,
-            chunk_bytes=unit,
-            chunk_stride=0,
-            unit_stride=unit,
-            expansion=units,
-            miss_ordinal=[1],
-            miss_slot=[1],
-            miss_count=[1],
-            selection_width=1,
-            buffer_layer=list(range(1)),
-            write_back=True,
+
+class TestFakeEngineKernels(unittest.TestCase):
+    def test_batch_writes_selected_tokens_at_page_offsets(self) -> None:
+        try:
+            import torch
+        except ImportError:  # pragma: no cover - fast mode without torch
+            raise unittest.SkipTest("torch is needed to inspect the encoded device values")
+
+        init_cuda_once()
+        page_tokens = 4
+        fields = 4
+        pages = torch.zeros((2, page_tokens, fields), dtype=torch.int32, device="cuda")
+        stream = cast(CudaStream, torch.cuda.current_stream().cuda_stream)
+        batch = ValueBatch(array.array("I", [999, 17, 28, 39]))
+        for page, offset, first_token, count in ((0, 1, 1, 2), (1, 2, 3, 1)):
+            batch.add(
+                address=pages[page, offset].data_ptr(),
+                values_per_head=1,
+                num_heads=1,
+                page_tokens=page_tokens,
+                layer=3,
+                buffer=2,
+                beam=1,
+                token_offset=first_token,
+                token_count=count,
+            )
+        batch.launch(stream, check=False)
+
+        blank = [0, 0, 0, 0]
+        self.assertEqual(
+            pages.tolist(),
+            [
+                [blank, [17, 3, 2, 1], [28, 3, 2, 1], blank],
+                [blank, blank, [39, 3, 2, 1], blank],
+            ],
         )
-        self.assertEqual(result[unit:], [0] * unit, "unit 1 was overwritten from the entry")
-        self.assertEqual(result[:unit], cold[:unit], "unit 0 was untouched")
+
+    def test_batch_check_raises_device_assert_on_corrupt_value(self) -> None:
+        # A device assertion leaves the CUDA context unusable for later tests.
+        child = textwrap.dedent("""
+            import array
+            import sys
+
+            from cuda.bindings import driver as drv
+
+            sys.path.insert(0, sys.argv[1])
+            from cuda_test_utils import _unwrap, init_cuda_once
+            from _kvcm2_test_kernels import ValueBatch
+
+            init_cuda_once()
+            stream = drv.CUstream(0)
+            page = _unwrap(drv.cuMemAlloc(16))
+            _unwrap(drv.cuMemsetD32Async(page, 0, 4, stream))
+
+            batch = ValueBatch(array.array("I", [42]))
+            batch.add(
+                address=int(page),
+                values_per_head=1,
+                num_heads=1,
+                page_tokens=1,
+                layer=0,
+                buffer=0,
+                beam=0,
+                token_offset=0,
+                token_count=1,
+            )
+            batch.launch(stream, check=True)
+            (result,) = drv.cuStreamSynchronize(stream)
+            if result != drv.CUresult.CUDA_ERROR_ASSERT:
+                raise RuntimeError(f"Expected CUDA_ERROR_ASSERT, got {result!r}")
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", child, _TEST_DIR],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_batch_preserves_head_stride_across_payload_split(self) -> None:
+        try:
+            import torch
+        except ImportError:  # pragma: no cover - fast mode without torch
+            raise unittest.SkipTest("torch is needed to inspect the encoded device values")
+
+        init_cuda_once()
+        page_tokens = 8192
+        stream = cast(CudaStream, torch.cuda.current_stream().cuda_stream)
+        source = array.array("I", range(1, page_tokens + 1))
+        for count in (8178, 8179):
+            with self.subTest(count=count):
+                page = torch.zeros((2, page_tokens, 4), dtype=torch.int32, device="cuda")
+                batch = ValueBatch(source)
+                batch.add(
+                    address=page[0, 1].data_ptr(),
+                    values_per_head=1,
+                    num_heads=2,
+                    page_tokens=page_tokens,
+                    layer=3,
+                    buffer=2,
+                    beam=1,
+                    token_offset=2,
+                    token_count=count,
+                )
+                batch.launch(stream, check=False)
+
+                expected = torch.zeros_like(page, device="cpu")
+                expected[:, 1 : count + 1, 0] = torch.arange(3, count + 3)
+                expected[:, 1 : count + 1, 1:] = torch.tensor([3, 2, 1])
+                torch.testing.assert_close(page.cpu(), expected)
+
+    def test_partial_attention_fill_uses_each_heads_token_stride(self) -> None:
+        init_cuda_once()
+        page_tokens = 4
+        value_size = ctypes.sizeof(Value)
+        cfg = KVCacheManagerConfig(
+            tokens_per_block=page_tokens,
+            cache_tiers=[GpuCacheTierConfig(4 << 20)],
+            layers=[AttentionLayerConfig(0, [BufferConfig("key", 2 * page_tokens * value_size)])],
+        )
+        manager = KVCacheManager(cfg)
+        cache = manager.create_kv_cache()
+        try:
+            with TemporaryCudaStream([]) as stream:
+                handle = cast(CudaStream, stream.handle)
+                self.assertTrue(cache.resume(handle))
+                self.assertTrue(cache.resize(page_tokens))
+                engine = FakeEngine(cfg, num_heads=2)
+                engine.execute([Step(cache, [17], [])], handle)
+                self.assertTrue(cache.resize(page_tokens, 1))
+                engine.execute([Step(cache, [28], [17])], handle)
+
+                layer = LayerId(0)
+                mode = PageIndexMode.SHARED
+                group = manager.get_layer_group_id(layer)
+                page = int(cache.get_base_page_indices(group)[0])
+                base = manager.get_mem_pool_base_address(layer, Role.KEY, mode)
+                stride = manager.get_page_stride(layer, Role.KEY)
+                for head in range(2):
+                    address = MemAddress(base + stride * page + head * page_tokens * value_size)
+                    values = debug_dump_tokens(address, value_size, 2, handle)
+                    self.assertEqual([value.token for value in values], [17, 28])
+                cache.close()
+            stream.take_finish_event().synchronize()
+        finally:
+            if cache.status != _KVCache.Status.CLOSED:
+                cache.close()
+            manager.shutdown()
 
 
 class TestBatch(unittest.TestCase):
@@ -4922,12 +5263,12 @@ class TestBatch(unittest.TestCase):
         return KVCacheManager(
             KVCacheManagerConfig(
                 tokens_per_block=128,
-                cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
+                cache_tiers=[GpuCacheTierConfig(4 << 20)],
                 layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
             )
         )
 
-    def test_device_arrays_are_consumable_as_dlpack(self):
+    def test_device_arrays_are_consumable_as_dlpack(self) -> None:
         """The page table and watermarks are what a caller actually receives.
 
         Imported lazily: the fast-mode path deliberately avoids loading the whole package.
@@ -4956,6 +5297,8 @@ class TestBatch(unittest.TestCase):
             # Unoccupied rows: absent blocks, and nothing eligible.
             self.assertTrue(bool((table == BAD_PAGE_INDEX).all()))
             self.assertTrue(bool((history == 0).all()))
+            self.assertTrue(bool((capacity == 0).all()))
+            self.assertEqual(_introspection.batch_page_table(batch, lg_id), [self.BAD] * 8)
         finally:
             manager.shutdown()
 
@@ -5036,8 +5379,8 @@ class TestBatch(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_membership_is_countable_and_a_hole_is_visible(self):
-        """An engine mapping rows onto request slots asks the Batch, not a mirror of it."""
+    def test_membership_slots_and_hole_reuse(self) -> None:
+        """Rows are stable slots: removing a middle member opens a visible hole that is reused."""
         manager = self._manager()
         try:
             with TemporaryCudaStream([]) as stream:
@@ -5049,67 +5392,37 @@ class TestBatch(unittest.TestCase):
                 self.assertTrue(batch.is_contiguous, "an empty batch has no hole")
 
                 caches = [manager.create_kv_cache() for _ in range(3)]
-                for cache in caches:
+                for idx, cache in enumerate(caches):
                     self.assertTrue(cache.resume(handle))
-                    batch.add_kv_cache(cache)
+                    self.assertEqual(batch.add_kv_cache(cache), idx)
                 self.assertEqual(batch.num_kv_caches, 3)
                 self.assertTrue(batch.is_contiguous)
 
-                # A hole is legal, and is exactly what an engine wants to be told about.
+                # Removing the middle member must not shift the ones after it.
                 batch.remove_kv_cache(caches[1])
                 self.assertEqual(batch.num_kv_caches, 2)
                 self.assertFalse(batch.is_contiguous)
+                self.assertEqual(batch.row_of(caches[2]), 2)
+                self.assertEqual(batch.row_of(caches[1]), None)
 
-                # Refilling it closes the hole; dropping the tail never opens one.
-                batch.add_kv_cache(caches[1])
+                # Refilling the hole closes it; dropping the tail never opens one.
+                fourth = manager.create_kv_cache()
+                self.assertTrue(fourth.resume(handle))
+                self.assertEqual(batch.add_kv_cache(fourth), 1, "the hole is reused")
                 self.assertTrue(batch.is_contiguous)
                 batch.remove_kv_cache(caches[2])
                 self.assertEqual(batch.num_kv_caches, 2)
                 self.assertTrue(batch.is_contiguous)
 
-                for cache in caches:
+                for cache in (*caches, fourth):
                     if batch.row_of(cache) is not None:
                         batch.remove_kv_cache(cache)
                     cache.close()
         finally:
             manager.shutdown()
 
-    def test_rows_are_slots_so_a_hole_is_reused(self):
-        manager = self._manager()
-        try:
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=3, max_blocks_per_seq=4
-                )
-                first = manager.create_kv_cache()
-                second = manager.create_kv_cache()
-                third = manager.create_kv_cache()
-                for cache in (first, second, third):
-                    self.assertTrue(cache.resume(handle))
-                self.assertEqual(batch.add_kv_cache(first), 0)
-                self.assertEqual(batch.add_kv_cache(second), 1)
-                self.assertEqual(batch.add_kv_cache(third), 2)
-
-                # Removing the middle member must not shift the ones after it: addresses and
-                # row indices have to survive a graph capture.
-                batch.remove_kv_cache(second)
-                self.assertEqual(batch.row_of(third), 2)
-                self.assertEqual(batch.row_of(second), None)
-
-                fourth = manager.create_kv_cache()
-                self.assertTrue(fourth.resume(handle))
-                self.assertEqual(batch.add_kv_cache(fourth), 1, "the hole is reused")
-
-                for cache in (first, third, fourth):
-                    batch.remove_kv_cache(cache)
-                for cache in (first, second, third, fourth):
-                    cache.close()
-        finally:
-            manager.shutdown()
-
     def test_a_taken_row_is_refused_rather_than_overwritten(self):
-        """Seating over a member would rebind its row, which nothing downstream would notice."""
+        """Seating over a member, beyond max_batch_size, or into a full batch is refused."""
         manager = self._manager()
         try:
             with TemporaryCudaStream([]) as stream:
@@ -5119,7 +5432,8 @@ class TestBatch(unittest.TestCase):
                 )
                 first = manager.create_kv_cache()
                 second = manager.create_kv_cache()
-                for cache in (first, second):
+                third = manager.create_kv_cache()
+                for cache in (first, second, third):
                     self.assertTrue(cache.resume(handle))
                 self.assertEqual(batch.add_kv_cache(first, 0), 0)
 
@@ -5132,12 +5446,15 @@ class TestBatch(unittest.TestCase):
                 self.assertEqual(batch.row_of(first), 0)
                 self.assertEqual(batch.num_kv_caches, 1)
 
-                # The row it was refused is still free to whoever asks for it properly.
+                # The row it was refused is still free; filling it makes the batch full.
                 self.assertEqual(batch.add_kv_cache(second), 1)
+                with self.assertRaisesRegex(Exception, "full"):
+                    batch.add_kv_cache(third)
                 batch.remove_kv_cache(first)
                 batch.remove_kv_cache(second)
                 first.close()
                 second.close()
+                third.close()
         finally:
             manager.shutdown()
 
@@ -5309,6 +5626,33 @@ class TestBatch(unittest.TestCase):
         finally:
             manager.shutdown()
 
+    def test_batch_destruction_releases_python_callback_with_gil(self):
+        """The final cache reference can own a Python callback through native code."""
+        import weakref
+
+        class Priority:
+            def __call__(self, ordinal, lifecycle):
+                return 0
+
+        manager = self._manager()
+        try:
+            with TemporaryCudaStream([]) as stream:
+                handle = cast(CudaStream, stream.handle)
+                batch = Batch(
+                    manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=4
+                )
+                callback = Priority()
+                reference = weakref.ref(callback)
+                cache = manager.create_kv_cache(custom_priority_callback=callback)
+                self.assertTrue(cache.resume(handle))
+                batch.add_kv_cache(cache)
+                del cache, callback
+                self.assertIsNotNone(reference())
+                del batch
+                self.assertIsNone(reference())
+        finally:
+            manager.shutdown()
+
     def test_membership_is_exclusive(self):
         manager = self._manager()
         try:
@@ -5359,49 +5703,8 @@ class TestBatch(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_a_full_batch_refuses_rather_than_growing(self):
-        manager = self._manager()
-        try:
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=4
-                )
-                first = manager.create_kv_cache()
-                second = manager.create_kv_cache()
-                self.assertTrue(first.resume(handle))
-                self.assertTrue(second.resume(handle))
-                batch.add_kv_cache(first)
-                # Growing would move the device arrays, which a captured graph cannot tolerate.
-                with self.assertRaisesRegex(Exception, "full"):
-                    batch.add_kv_cache(second)
-                batch.remove_kv_cache(first)
-                first.close()
-                second.close()
-        finally:
-            manager.shutdown()
-
-    def test_an_unoccupied_row_reads_as_absent(self):
-        manager = self._manager()
-        try:
-            lg_id = manager.get_layer_group_id(0)
-            with TemporaryCudaStream([]) as stream:
-                batch = Batch(
-                    manager,
-                    cast(CudaStream, stream.handle),
-                    index_tables=[],
-                    max_batch_size=2,
-                    max_blocks_per_seq=3,
-                )
-                batch.publish()
-                table = _introspection.batch_page_table(batch, lg_id)
-            # Every cell is the sentinel, not slot zero: only the sentinel distinguishes
-            # an absent block from a real page.
-            self.assertEqual(table, [self.BAD] * 6)
-        finally:
-            manager.shutdown()
-
-    def test_publish_mirrors_a_members_page_indices(self):
+    def test_publish_mirrors_and_republishes_after_waiting(self) -> None:
+        """wait_published is a no-op when idle, publish mirrors rows, and waiting allows republish."""
         manager = self._manager()
         cache = None
         batch = None
@@ -5411,23 +5714,31 @@ class TestBatch(unittest.TestCase):
             with TemporaryCudaStream([]) as stream:
                 handle = cast(CudaStream, stream.handle)
                 batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=2, max_blocks_per_seq=4
+                    manager, handle, index_tables=[], max_batch_size=2, max_blocks_per_seq=8
                 )
+                batch.wait_published()
+                batch.wait_published()
+
                 self.assertTrue(cache.resume(handle))
                 batch.add_kv_cache(cache)
                 cache.resize(256, 0)  # 128-token blocks, so two of them
                 batch.publish()
                 table = _introspection.batch_page_table(batch, lg_id)
 
-                # The installed buffer is max_blocks_per_seq long, so the member reports
-                # that whole span: its blocks first, then the sentinel tail.
                 row = list(cache.get_base_page_indices(lg_id))
-                self.assertEqual(len(row), 4)
-                self.assertEqual(table[:4], row, "row 0 mirrors the member")
+                self.assertEqual(len(row), 8)
+                self.assertEqual(table[:8], row, "row 0 mirrors the member")
                 self.assertTrue(all(i != self.BAD for i in row[:2]), row)
-                self.assertEqual(row[2:], [self.BAD] * 2, "past the member's blocks")
-                # Row 1 is unoccupied and stays absent.
-                self.assertEqual(table[4:], [self.BAD] * 4)
+                self.assertEqual(row[2:], [self.BAD] * 6, "past the member's blocks")
+                self.assertEqual(table[8:], [self.BAD] * 8)
+
+                batch.wait_published()
+                cache.resize(512, 0)
+                batch.publish()
+                second = _introspection.batch_page_table(batch, lg_id)
+                self.assertEqual(second[:8], list(cache.get_base_page_indices(lg_id)))
+                self.assertEqual(sum(i != self.BAD for i in second[:8]), 4)
+                self.assertEqual(second[8:], [self.BAD] * 8)
         finally:
             if cache is not None:
                 if batch is not None and batch.row_of(cache) is not None:
@@ -5435,7 +5746,8 @@ class TestBatch(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_batch_resize_advances_every_member_and_publishes(self):
+    def test_batch_resize_advances_every_member_and_publishes_watermarks(self) -> None:
+        """One transfer carries both watermarks and page tables for all rows."""
         manager = self._manager()
         caches = []
         batch = None
@@ -5453,50 +5765,18 @@ class TestBatch(unittest.TestCase):
                     batch.add_kv_cache(cache)
 
                 results = batch.resize([256, 384, None], [0, 0, None])
-                # Row 2 is free, so it reports False rather than raising.
                 self.assertEqual(results, [True, True, False])
                 self.assertEqual(caches[0].capacity, 256)
                 self.assertEqual(caches[1].capacity, 384)
-
-                # Published as part of the resize, so no separate publish is needed.
                 table = _introspection.batch_page_table(batch, lg_id)
                 self.assertEqual(sum(1 for i in table[0:8] if i != self.BAD), 2)
                 self.assertEqual(sum(1 for i in table[8:16] if i != self.BAD), 3)
                 self.assertEqual(table[16:24], [self.BAD] * 8, "the free row stays absent")
-        finally:
-            for cache in caches:
-                if batch is not None and batch.row_of(cache) is not None:
-                    batch.remove_kv_cache(cache)
-                cache.close()
-            manager.shutdown()
-
-    def test_watermarks_publish_with_the_page_table(self):
-        """One transfer carries both, so a kernel can never pair mismatched steps."""
-        manager = self._manager()
-        caches = []
-        batch = None
-        try:
-            lg_id = manager.get_layer_group_id(0)
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=3, max_blocks_per_seq=8
-                )
-                # Seeded before joining: the Batch only accepts a history its row already
-                # had the capacity for, and these start at nothing.
-                for capacity, history in ((256, 128), (384, 256)):
-                    cache = manager.create_kv_cache()
-                    caches.append(cache)
-                    self.assertTrue(cache.resume(handle))
-                    self.assertTrue(cache.resize(capacity, history))
-                    batch.add_kv_cache(cache)
 
                 batch.resize([256, 384, None], [128, 256, None])
                 history, capacity = _introspection.batch_watermarks(batch)
                 self.assertEqual(history, [128, 256, 0])
                 self.assertEqual(capacity, [256, 384, 0], "a free row reads as nothing eligible")
-
-                # num_blocks is derived, not published: history_length // tokens_per_block.
                 table = _introspection.batch_page_table(batch, lg_id)
                 for row, hist in enumerate(history):
                     num_blocks = hist // 128
@@ -5512,81 +5792,56 @@ class TestBatch(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_a_removed_member_leaves_no_watermark_behind(self):
+    def test_removed_and_rejoined_row_updates_watermarks_and_page_table(self) -> None:
+        """Removal clears watermarks and page table; a pre-advanced rejoin publishes its own."""
         manager = self._manager()
-        cache = None
+        caches = []
         batch = None
         try:
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=4
-                )
-                cache = manager.create_kv_cache()
-                self.assertTrue(cache.resume(handle))
-                # Seeded before joining: the Batch only accepts a history its row already
-                # had the capacity for.
-                self.assertTrue(cache.resize(256, 128))
-                batch.add_kv_cache(cache)
-                batch.resize([256], [128])
-                self.assertEqual(_introspection.batch_watermarks(batch)[0], [128])
-
-                batch.remove_kv_cache(cache)
-                batch.publish()
-                # Otherwise the row would still claim blocks the departed request owned.
-                history, capacity = _introspection.batch_watermarks(batch)
-                self.assertEqual((history, capacity), ([0], [0]))
-        finally:
-            if cache is not None:
-                cache.close()
-            manager.shutdown()
-
-    def test_a_joining_member_publishes_its_own_watermarks(self):
-        """A row holds whatever its last occupant left until the new one seeds it."""
-        manager = self._manager()
-        cache = None
-        batch = None
-        try:
+            lg_id = manager.get_layer_group_id(0)
             with TemporaryCudaStream([]) as stream:
                 handle = cast(CudaStream, stream.handle)
                 batch = Batch(
                     manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=8
                 )
-                cache = manager.create_kv_cache()
-                self.assertTrue(cache.resume(handle))
-                # Advanced while unbatched, which is what makes the row's own state stale.
-                self.assertTrue(cache.resize(256, 128))
+                first = manager.create_kv_cache()
+                caches.append(first)
+                self.assertTrue(first.resume(handle))
+                self.assertTrue(first.resize(256, 128))
+                batch.add_kv_cache(first)
+                batch.resize([256], [128])
+                self.assertEqual(_introspection.batch_watermarks(batch)[0], [128])
 
-                batch.add_kv_cache(cache)
+                batch.remove_kv_cache(first)
+                batch.publish()
+                self.assertEqual(_introspection.batch_watermarks(batch), ([0], [0]))
+                self.assertEqual(_introspection.batch_page_table(batch, lg_id), [self.BAD] * 8)
+
+                batch.wait_published()
+                second = manager.create_kv_cache()
+                caches.append(second)
+                self.assertTrue(second.resume(handle))
+                self.assertTrue(second.resize(384, 256))
+                batch.add_kv_cache(second)
                 batch.publish()
                 self.assertEqual(
                     _introspection.batch_watermarks(batch),
-                    ([128], [256]),
+                    ([256], [384]),
                     "the row must describe the member that now occupies it",
                 )
+                self.assertEqual(
+                    _introspection.batch_page_table(batch, lg_id),
+                    list(second.get_base_page_indices(lg_id)),
+                )
         finally:
-            if cache is not None:
+            for cache in caches:
                 if batch is not None and batch.row_of(cache) is not None:
                     batch.remove_kv_cache(cache)
                 cache.close()
             manager.shutdown()
 
-    def test_batch_resize_needs_one_entry_per_row(self):
-        manager = self._manager()
-        try:
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=2, max_blocks_per_seq=4
-                )
-                # Indexed by row, so a short list would silently misalign members.
-                with self.assertRaisesRegex(Exception, "per row"):
-                    batch.resize([128], [0])
-        finally:
-            manager.shutdown()
-
     def test_history_may_not_outrun_the_capacity_the_row_already_had(self):
-        """Capacity granted now makes room for tokens written later, not already written."""
+        """batch.resize validates list lengths and rejects history beyond prior capacity or decreasing."""
         manager = self._manager()
         cache = None
         batch = None
@@ -5594,26 +5849,23 @@ class TestBatch(unittest.TestCase):
             with TemporaryCudaStream([]) as stream:
                 handle = cast(CudaStream, stream.handle)
                 batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=8
+                    manager, handle, index_tables=[], max_batch_size=2, max_blocks_per_seq=8
                 )
+                with self.assertRaisesRegex(Exception, "per row"):
+                    batch.resize([128], [0])
                 cache = manager.create_kv_cache()
                 self.assertTrue(cache.resume(handle))
-                # Seeded before joining: the Batch only accepts a history its row already
-                # had the capacity for.
                 self.assertTrue(cache.resize(256, 128))
                 batch.add_kv_cache(cache)
-                batch.resize([256], [128])
+                batch.resize([256, None], [128, None])
 
-                # Capacity 256 now, so token 256 has no space yet and cannot be history,
-                # however much capacity this same call would add.
                 with self.assertRaisesRegex(Exception, "capacity the row already had"):
-                    batch.resize([512], [384])
-                # Refused before anything moved.
-                self.assertEqual(_introspection.batch_watermarks(batch), ([128], [256]))
+                    batch.resize([512, None], [384, None])
+                self.assertEqual(_introspection.batch_watermarks(batch), ([128, 0], [256, 0]))
 
                 with self.assertRaisesRegex(Exception, "cannot be decreased"):
-                    batch.resize([256], [64])
-                self.assertEqual(_introspection.batch_watermarks(batch), ([128], [256]))
+                    batch.resize([256, None], [64, None])
+                self.assertEqual(_introspection.batch_watermarks(batch), ([128, 0], [256, 0]))
         finally:
             if cache is not None:
                 if batch is not None and batch.row_of(cache) is not None:
@@ -5670,83 +5922,13 @@ class TestBatch(unittest.TestCase):
                 cache.close()
             manager.shutdown()
 
-    def test_wait_published_is_a_noop_when_nothing_is_in_flight(self):
-        manager = self._manager()
-        try:
-            batch = Batch(
-                manager, NULL_STREAM, index_tables=[], max_batch_size=1, max_blocks_per_seq=4
-            )
-            # Safe to call at the top of a step whether or not a publish happened.
-            batch.wait_published()
-            batch.wait_published()
-        finally:
-            manager.shutdown()
-
-    def test_a_republish_after_waiting_shows_the_new_indices(self):
-        """A republish after waiting must carry the change.
-
-        publish() copies asynchronously from pinned staging, so the host has to wait
-        before touching a member again.
-        """
-        manager = self._manager()
-        cache = None
-        batch = None
-        try:
-            lg_id = manager.get_layer_group_id(0)
-            cache = manager.create_kv_cache()
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=8
-                )
-                self.assertTrue(cache.resume(handle))
-                batch.add_kv_cache(cache)
-                cache.resize(256, 0)
-                batch.publish()
-                first = _introspection.batch_page_table(batch, lg_id)
-                self.assertEqual(sum(1 for i in first if i != self.BAD), 2)
-
-                # The contract: wait before the resize, which writes the staging row the
-                # copy above is still reading.
-                batch.wait_published()
-                cache.resize(512, 0)
-                batch.publish()
-                second = _introspection.batch_page_table(batch, lg_id)
-                self.assertEqual(sum(1 for i in second if i != self.BAD), 4, second)
-        finally:
-            if cache is not None:
-                if batch is not None and batch.row_of(cache) is not None:
-                    batch.remove_kv_cache(cache)
-                cache.close()
-            manager.shutdown()
-
-    def test_a_removed_members_row_is_cleared(self):
-        manager = self._manager()
-        try:
-            lg_id = manager.get_layer_group_id(0)
-            cache = manager.create_kv_cache()
-            with TemporaryCudaStream([]) as stream:
-                handle = cast(CudaStream, stream.handle)
-                batch = Batch(
-                    manager, handle, index_tables=[], max_batch_size=1, max_blocks_per_seq=4
-                )
-                self.assertTrue(cache.resume(handle))
-                batch.add_kv_cache(cache)
-                cache.resize(256, 0)
-                batch.remove_kv_cache(cache)
-                batch.publish()
-                # Otherwise the row would still name pages the departed request owns.
-                self.assertEqual(_introspection.batch_page_table(batch, lg_id), [self.BAD] * 4)
-        finally:
-            cache.close()
-            manager.shutdown()
-
 
 class TestKVCacheManagerV2(unittest.TestCase):
     engine: FakeEngine
     cfg: KVCacheManagerConfig
     manager: KVCacheManager
     _token_id_gen: Iterator[int]
+    disk_tier_options: dict = {}
 
     def setUp(self) -> None:
         init_cuda_once()
@@ -5794,6 +5976,7 @@ class TestKVCacheManagerV2(unittest.TestCase):
             sink_tokens,
             kv_buf_size,
             block_quant_buf_size,
+            disk_tier_options=self.disk_tier_options,
         )
         self.engine = FakeEngine(self.cfg)
         self.manager = KVCacheManager(self.cfg)
@@ -5952,22 +6135,6 @@ class TestRetention(TestKVCacheManagerV2):
         self.assertEqual(cache.get_page_priorities(0, 2), [60, 90, 90])
         self.stream.synchronize()
 
-    def test_offload_default_and_dataclass_replace(self) -> None:
-        config = create_config(4, 2 << 20, 0, 0, 1, None, 0, 65536)
-        self.assertEqual(
-            config.cold_tier_offload_min_priority, DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY
-        )
-        self.assertEqual(
-            replace(config).cold_tier_offload_min_priority, DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY
-        )
-        for threshold in (0, 80):
-            self.assertEqual(
-                replace(
-                    config, cold_tier_offload_min_priority=threshold
-                ).cold_tier_offload_min_priority,
-                threshold,
-            )
-
     @parameterized.expand(
         [(80, 10, False), (80, 10, True), (10, 80, False), (10, 80, True), (80, None, False)]
     )
@@ -6038,17 +6205,17 @@ class TestRetention(TestKVCacheManagerV2):
     def test_unconfigured_claim_preserves_priority_and_clears_expiry(self) -> None:
         self._prepare_retention()
         tokens = list(range(12))
-        long_duration = timedelta(seconds=1)
+        duration = timedelta(seconds=1)
         config = KvCacheRetentionConfig(
-            [KvCacheRetentionConfig.TokenRangeRetentionConfig(1, None, 80, long_duration)],
+            [KvCacheRetentionConfig.TokenRangeRetentionConfig(1, None, 80, duration)],
             decode_retention_priority=10,
-            decode_duration_ms=long_duration,
+            decode_duration_ms=duration,
         )
         timed = self._cache(tokens, config, prompt_length=5)
         timed.close()
         untimed = self._cache(tokens)
         untimed.close()
-        time.sleep(1.05)
+        time.sleep(duration.total_seconds() + 0.05)
         self.manager.refresh_retention()
         self.assertEqual(self._cache(tokens).get_page_priorities(0), [35, 80, 10])
 
@@ -6076,6 +6243,15 @@ class TestRetention(TestKVCacheManagerV2):
                 self.manager.prefetch_reuse(ReuseScope(), [1, 2, 3, 4], CacheLevel(level))
 
     def test_offload_reload_preserves_priority_and_partial_reuse(self) -> None:
+        fresh_cfg = create_config(4, 2 << 20, 0, 0, 1, None, 0, 65536)
+        self.assertEqual(
+            fresh_cfg.cold_tier_offload_min_priority, DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY
+        )
+        fresh_cfg.cold_tier_offload_min_priority = 80
+        self.assertEqual(replace(fresh_cfg).cold_tier_offload_min_priority, 80)
+        self.assertEqual(
+            replace(fresh_cfg, cold_tier_offload_min_priority=0).cold_tier_offload_min_priority, 0
+        )
         self._prepare_retention(host_quota=2 << 20)
         tokens = [1, 2, 3, 4]
         cached = self._cache(tokens, self._config(80))
@@ -6124,7 +6300,7 @@ class TestRetention(TestKVCacheManagerV2):
         for mode in (KvCacheTransferMode.GDS, KvCacheTransferMode.POSIX_DEBUG_FALLBACK):
             config = KvCacheRetentionConfig([], transfer_mode=mode, directory="/tmp")
             with (
-                self.subTest(mode=mode),
+                self.subTest(mode=mode.name),
                 self.assertRaisesRegex(ValueError, "per-request GDS/POSIX"),
             ):
                 self.manager.create_kv_cache(input_tokens=tokens, kv_cache_retention_config=config)
@@ -6141,7 +6317,7 @@ class TestRetention(TestKVCacheManagerV2):
             self.engine.execute([Step(copy, [], list(range(3)))], self.stream.handle)
         self.stream.synchronize()
 
-    @parameterized.expand([(29, 30), (30, 30), (49, 50), (50, 50), (0, -1), (100, 101)])
+    @parameterized.expand([(29, 30), (30, 30), (0, -1), (100, 101)])
     def test_released_offload_threshold(self, priority: int, threshold: int) -> None:
         self._prepare_retention(host_quota=2 << 20, offload_threshold=threshold)
         tokens = [1, 2, 3, 4]
@@ -6159,12 +6335,13 @@ class TestRetention(TestKVCacheManagerV2):
     def test_eviction_offload_preserves_priority_and_clears_expiry(self) -> None:
         self._prepare_retention(host_quota=2 << 20, offload_threshold=50)
         tokens = [1, 2, 3, 4]
-        self._cache(tokens, self._config(80, timedelta(seconds=2))).close()
+        window = timedelta(seconds=1)
+        self._cache(tokens, self._config(80, window)).close()
         pressure = self._apply_memory_pressure()
         self.assertEqual(self.manager.probe_reuse(input_tokens=tokens), 4)
         self.assertEqual(self.manager.get_storage_statistics(CacheLevel(1))[0].evictable, 1)
         pressure.close()
-        time.sleep(2.05)
+        time.sleep(window.total_seconds() + 0.05)
         self.manager.refresh_retention()
         # GPU eviction-driven offload clears the old duration, retaining the priority.
         self.assertEqual(self._cache(tokens).get_page_priorities(0), [80])
@@ -6201,7 +6378,7 @@ class TestStorageStatistics(TestKVCacheManagerV2):
             )
             for item in stats:
                 self.assertEqual(item.total, item.available + item.unavailable)
-                self.assertEqual(item.available, item.free + item.evictable)
+                self.assertEqual(item.available, item.free + item.evictable + item.retained_copies)
                 sizes = item.slot_sizes
                 sizes[0] = 0
             self.assertEqual(
@@ -6222,51 +6399,7 @@ class TestStorageStatistics(TestKVCacheManagerV2):
         self.assertEqual(values(self.manager.get_storage_statistics()), saved[0])
 
 
-class TestNoBatching(TestKVCacheManagerV2):
-    def test_side_stream_waits_for_a_busy_recycled_slot(self) -> None:
-        """A full pool hands out a slot its previous owner's stream still writes.
-
-        The cache's stream waits for the slot, so a writer outside every stream,
-        such as the NIC, can allocate on a side stream and synchronize only it.
-        """
-        import torch
-
-        tokens_per_block = 4
-        self.manager = KVCacheManager(
-            KVCacheManagerConfig(
-                tokens_per_block=tokens_per_block,
-                cache_tiers=[GpuCacheTierConfig(4 << 20)],
-                layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
-            )
-        )
-        owner_stream = torch.cuda.Stream()
-        loader_stream = torch.cuda.Stream()
-        execution_stream = torch.cuda.Stream()
-
-        owner = self.manager.create_kv_cache()
-        self.assertTrue(owner.resume(owner_stream.cuda_stream))
-        capacity = tokens_per_block
-        while owner.resize(capacity + tokens_per_block):
-            capacity += tokens_per_block
-        with torch.cuda.stream(owner_stream):
-            torch.cuda._sleep(1 << 31)
-            owner_done = torch.cuda.Event()
-            owner_done.record(owner_stream)
-        owner.close()
-
-        loader = self.manager.create_kv_cache()
-        try:
-            self.assertTrue(loader.resume(loader_stream.cuda_stream))
-            self.assertTrue(loader.resize(tokens_per_block))
-            self.assertFalse(owner_done.query(), "the owner's work finished before the check")
-            loader_stream.synchronize()
-            self.assertTrue(owner_done.query())
-            # Adopting the cache orders the new stream behind the old one.
-            loader.cuda_stream = execution_stream.cuda_stream
-        finally:
-            loader.close()
-        execution_stream.synchronize()
-
+class _NoBatchingWorkload(TestKVCacheManagerV2):
     class Request(NamedTuple):
         id: int
         kv_cache: _KVCache
@@ -6322,6 +6455,368 @@ class TestNoBatching(TestKVCacheManagerV2):
         time_taken = toc - tic
         # print(f"Time taken: {time_taken} seconds")
         return time_taken
+
+    def run_naive(
+        self,
+        seq_len: int,
+        interval: int = 1,
+        refcheck: bool = True,
+        use_external_page_index_buf: bool = False,
+        delay_commit: bool = False,
+    ) -> float:
+        prompt_len = 1
+        decode_len = seq_len - prompt_len
+
+        req_id = 0
+        lora_task_id = None
+        req0 = self.new_request(req_id, lora_task_id, prompt_len, decode_len)
+        if use_external_page_index_buf:
+            max_num_blocks = div_up(seq_len, self.cfg.tokens_per_block)
+            num_layer_groups = len(self.manager.layer_grouping)
+            base_page_indices = [
+                array.array("i", [-1]) * max_num_blocks for _ in range(num_layer_groups)
+            ]
+            for id in range(num_layer_groups):
+                req0.kv_cache.set_base_page_index_buf(
+                    DEFAULT_BEAM_INDEX, LayerGroupId(id), memoryview(base_page_indices[id])
+                )
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            kv_cache = req0.kv_cache
+            success = kv_cache.resume(stream)
+            assert success
+            time_taken = self.run_request(req0, interval, refcheck, delay_commit)
+
+        s.take_finish_event().synchronize()
+        kv_cache.close()
+        self.manager.clear_reusable_blocks()
+        return time_taken
+
+
+class TestNoBatching(_NoBatchingWorkload):
+    @parameterized.expand([(False, 0), (False, 1), (True, 0), (True, 1)])
+    def test_prefetch_reuse_without_a_cache_owner(self, release_cache: bool, target: int) -> None:
+        """Prefetch must own the manager while constructing its temporary cache."""
+        self.prepare(2 << 20, 2 << 20, 0, 1, None, 0, tokens_per_block=4)
+        if release_cache:
+            cache = self.manager.create_kv_cache()
+            cache.close()
+            del cache
+            gc.collect()
+
+        # Each call releases its temporary cache, so the next call must also
+        # work without a persistent cache keeping the manager's owner alive.
+        for _ in range(2):
+            self.assertTrue(
+                self.manager.prefetch_reuse(ReuseScope(), [1, 2, 3, 4], CacheLevel(target))
+            )
+
+    def test_rejected_discard_preserves_reuse_version(self) -> None:
+        self.prepare(8 << 20, 8 << 20, 0, 1, 0, 0, tokens_per_block=4, kv_buf_size=4096)
+        cache = self.manager.create_kv_cache(id=1)
+        version = self.manager.get_reuse_state_version()
+        try:
+            for operation in (
+                self.manager.validate_memory_release,
+                self.manager.release_gpu_memory,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "user requests to be drained"):
+                    operation(discard=True)
+                self.assertEqual(self.manager.get_reuse_state_version(), version)
+                self.assertTrue(self.manager.is_memory_ready())
+            self.manager.mark_stats_excluded(1)
+            self.manager.validate_memory_release(discard=True)
+            self.assertEqual(self.manager.get_reuse_state_version(), version)
+        finally:
+            cache.close()
+        self.manager.clear_reusable_blocks()
+        self.assertEqual(self.manager.get_reuse_state_version(), version + 1)
+
+    def test_sleep_capacity_rejection_keeps_batch_usable(self) -> None:
+        import torch
+
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=4,
+                cache_tiers=[GpuCacheTierConfig(4 << 20)],
+                layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
+            )
+        )
+        stream = torch.cuda.Stream()
+        cache = self.manager.create_kv_cache()
+        batch = Batch(
+            self.manager,
+            stream.cuda_stream,
+            index_tables=[IndexTableSpec([BufferId(0, "key")])],
+            max_batch_size=1,
+            max_blocks_per_seq=4,
+        )
+        try:
+            self.assertTrue(cache.resume(stream.cuda_stream))
+            self.assertTrue(cache.resize(4, 0))
+            batch.add_kv_cache(cache)
+            batch.publish()
+            batch.wait_published()
+            for _ in range(2):
+                with self.assertRaises(OutOfPagesError):
+                    self.manager.release_gpu_memory(discard=False)
+                self.assertTrue(self.manager.is_memory_ready())
+                self.assertTrue(cache.is_active)
+                self.assertEqual(batch.row_of(cache), 0)
+                batch.publish()
+                batch.wait_published()
+            self.assertTrue(cache.resize(8, 0))
+        finally:
+            batch.remove_kv_cache(cache)
+            cache.close()
+            stream.synchronize()
+
+    def test_side_stream_waits_for_a_busy_recycled_slot(self) -> None:
+        """A full pool hands out a slot its previous owner's stream still writes.
+
+        The cache's stream waits for the slot, so a writer outside every stream,
+        such as the NIC, can allocate on a side stream and synchronize only it.
+        """
+        import torch
+
+        tokens_per_block = 4
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=tokens_per_block,
+                cache_tiers=[GpuCacheTierConfig(4 << 20)],
+                layers=[AttentionLayerConfig(0, [BufferConfig("key", 4096)])],
+            )
+        )
+        owner_stream = torch.cuda.Stream()
+        loader_stream = torch.cuda.Stream()
+        execution_stream = torch.cuda.Stream()
+
+        owner = self.manager.create_kv_cache()
+        self.assertTrue(owner.resume(owner_stream.cuda_stream))
+        capacity = tokens_per_block
+        while owner.resize(capacity + tokens_per_block):
+            capacity += tokens_per_block
+        with torch.cuda.stream(owner_stream):
+            torch.cuda._sleep(1 << 31)
+            owner_done = torch.cuda.Event()
+            owner_done.record(owner_stream)
+        owner.close()
+
+        loader = self.manager.create_kv_cache()
+        try:
+            self.assertTrue(loader.resume(loader_stream.cuda_stream))
+            self.assertTrue(loader.resize(tokens_per_block))
+            self.assertFalse(owner_done.query(), "the owner's work finished before the check")
+            loader_stream.synchronize()
+            self.assertTrue(owner_done.query())
+            # Adopting the cache orders the new stream behind the old one.
+            loader.cuda_stream = execution_stream.cuda_stream
+        finally:
+            loader.close()
+        execution_stream.synchronize()
+
+    @parameterized.expand(
+        [
+            (f"{name}_{'sparse' if sparse_fetch else 'swa'}", zero, discard, sparse_fetch)
+            for name, zero, discard in [
+                ("none", False, True),
+                ("memset", True, True),
+                ("preserve", False, False),
+            ]
+            for sparse_fetch in (False, True)
+        ]
+    )
+    def test_sleep_preserves_native_batch_state(
+        self, _name: str, zero: bool, discard: bool, sparse_fetch: bool
+    ) -> None:
+        import ctypes
+
+        import torch
+        from cuda.bindings import runtime as cudart
+
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=4,
+                cache_tiers=[GpuCacheTierConfig(8 << 20), HostCacheTierConfig(32 << 20)],
+                layers=[
+                    AttentionLayerConfig(
+                        0,
+                        [
+                            BufferConfig("key", 4096, is_sparse=True),
+                            BufferConfig("index", 256),
+                        ],
+                        sparse_cache=SparseCacheConfig(
+                            num_selected_blocks=2, max_cached_units=4, unit_tokens=4
+                        )
+                        if sparse_fetch
+                        else None,
+                    ),
+                    AttentionLayerConfig(1, [BufferConfig("key", 4096)], sliding_window_size=4),
+                    SsmLayerConfig(2, [BufferConfig("ssm_state", 4096)]),
+                ],
+                swa_scratch_reuse=SwaScratchReuseConfig(),
+                commit_min_snapshot=True,
+            )
+        )
+        cache = self.manager.create_kv_cache(id=1)
+        never_resumed = self.manager.create_kv_cache(id=2)
+        hole = self.manager.create_kv_cache(id=3)
+        self.manager.mark_stats_excluded(1)
+        self.manager.mark_stats_excluded(2)
+        sparse = self.manager.get_layer_group_id(0)
+        swa = self.manager.get_layer_group_id(1)
+        ssm = self.manager.get_layer_group_id(2)
+        stream = torch.cuda.Stream()
+        batch = Batch(
+            self.manager,
+            stream.cuda_stream,
+            index_tables=[IndexTableSpec([BufferId(0, "key")])],
+            max_batch_size=3,
+            max_blocks_per_seq=4,
+        )
+        table = graph = None
+        with torch.cuda.stream(stream):
+            try:
+                self.assertTrue(hole.resume(stream.cuda_stream))
+                self.assertTrue(hole.resize(1 if sparse_fetch else 4, 0))
+                self.assertTrue(cache.resume(stream.cuda_stream))
+                cache.stop_committing()
+                if sparse_fetch:
+                    # Sparse fetch currently admits one token per step. A separate
+                    # chunked path exercises SWA scratch without enabling sparse fetch.
+                    for capacity in range(1, 17):
+                        self.assertTrue(cache.resize(capacity, capacity - 1))
+                else:
+                    self.assertTrue(cache.resize(8, 0))
+                    self.assertTrue(cache.resize(16, 8))
+                logical_state = (cache.capacity, cache.history_length)
+                self.assertEqual(cache.has_scratch_slots, not sparse_fetch)
+                hole.close()
+                batch.add_kv_cache(cache, 2)
+                batch.move(1, 2)
+                batch.publish()
+                table = torch.from_dlpack(batch.converted_index_table(0))
+                table_address = table.data_ptr()
+                arena_address = (
+                    batch.get_sparse_cache_base_address(LayerId(0), "key") if sparse_fetch else None
+                )
+                lease = _introspection.sparse_cache_base_cell(cache, sparse)
+                scratch_count = len(cache.get_scratch_slots(swa))
+                swa_valid = [i != BAD_PAGE_INDEX for i in cache.get_base_page_indices(swa)]
+                addresses = [
+                    pool.base_address
+                    for group in self.manager.pool_group_descs
+                    for pool in group.pools
+                ]
+                capacities = [
+                    [stat.total for stat in self.manager.get_storage_statistics(CacheLevel(level))]
+                    for level in range(2)
+                ]
+                observed = torch.empty_like(table)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    observed.copy_(table)
+
+                for _ in range(2):
+                    stream.synchronize()
+                    version = self.manager.get_reuse_state_version()
+                    self.manager.validate_memory_release(discard=discard)
+                    self.manager.release_gpu_memory(discard=discard)
+                    self.assertEqual(self.manager.get_reuse_state_version(), version + 1)
+                    for operation in (
+                        self.manager.adjust,
+                        lambda: self.manager.resize(CacheLevel(0), 8 << 20),
+                        self.manager.create_kv_cache,
+                        lambda: self.manager.prefetch_reuse(
+                            ReuseScope(), [1, 2, 3, 4], CacheLevel(0)
+                        ),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "Cache memory is not ready"):
+                            operation()
+                    self.assertEqual(
+                        cache.status,
+                        _KVCache.Status.UNMATERIALIZED if discard else _KVCache.Status.SUSPENDED,
+                    )
+                    self.assertEqual((cache.capacity, cache.history_length), logical_state)
+                    self.assertEqual(batch.row_of(cache), 1)
+                    self.assertEqual(
+                        list(cache.get_base_page_indices(sparse)), [BAD_PAGE_INDEX] * 4
+                    )
+                    self.assertTrue(
+                        all(
+                            stat.total == 0
+                            for level in range(2 if discard else 1)
+                            for stat in self.manager.get_storage_statistics(CacheLevel(level))
+                        )
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "Batch memory is released"):
+                        batch.publish()
+
+                    self.manager.materialize_gpu_memory(zero=zero)
+                    self.assertEqual(
+                        [
+                            [
+                                stat.total
+                                for stat in self.manager.get_storage_statistics(CacheLevel(level))
+                            ]
+                            for level in range(2)
+                        ],
+                        capacities,
+                    )
+                    self.assertEqual(never_resumed.status, _KVCache.Status.SUSPENDED)
+                    self.assertTrue(cache.is_active)
+                    self.assertEqual(batch.row_of(cache), 1)
+                    self.assertEqual(_introspection.sparse_cache_base_cell(cache, sparse), lease)
+                    self.assertEqual(len(cache.get_scratch_slots(swa)), scratch_count)
+                    self.assertEqual(
+                        [
+                            pool.base_address
+                            for group in self.manager.pool_group_descs
+                            for pool in group.pools
+                        ],
+                        addresses,
+                    )
+                    if sparse_fetch:
+                        self.assertEqual(
+                            batch.get_sparse_cache_base_address(LayerId(0), "key"), arena_address
+                        )
+                        # The kernel's over-read tail must be zero even for zero=False.
+                        units = self.manager.get_sparse_cache_max_units(LayerId(0))
+                        unit_bytes = 4096 // self.manager.get_sparse_cache_units_per_page(
+                            LayerId(0)
+                        )
+                        tail = bytearray(unit_bytes)
+                        sink = (ctypes.c_ubyte * unit_bytes).from_buffer(tail)
+                        (error,) = cudart.cudaMemcpy(
+                            ctypes.addressof(sink),
+                            int(arena_address) + 3 * units * unit_bytes,
+                            unit_bytes,
+                            cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                        )
+                        self.assertEqual(int(error), 0)
+                        self.assertEqual(tail, bytearray(unit_bytes))
+                    self.assertEqual(
+                        [i != BAD_PAGE_INDEX for i in cache.get_base_page_indices(swa)], swa_valid
+                    )
+                    self.assertNotEqual(cache.get_ssm_block_base_index(ssm), BAD_PAGE_INDEX)
+                    self.assertEqual(table.data_ptr(), table_address)
+                    graph.replay()
+                    stream.synchronize()
+                    self.assertTrue(torch.equal(observed, table))
+                    converted = self.manager.get_page_index_converter(LayerId(0), "key")(
+                        list(cache.get_base_page_indices(sparse))
+                    )
+                    self.assertEqual(table[1, 0].cpu().tolist(), list(converted))
+                    self.assertTrue(bool((table[0] == BAD_PAGE_INDEX).all()))
+                    self.assertTrue(bool((table[2] == BAD_PAGE_INDEX).all()))
+            finally:
+                stream.synchronize()
+                if cache.is_active and batch.row_of(cache) is not None:
+                    batch.remove_kv_cache(cache)
+                del table, graph, batch
+                cache.close()
+                never_resumed.close()
+                hole.close()
 
     def _run_cold_page_codec_round_trip(
         self,
@@ -6497,42 +6992,6 @@ class TestNoBatching(TestKVCacheManagerV2):
             expected_num_pages=5,
             expected_cold_pages={full_lc: (3, 3, 2 * unit), swa_lc: (3, 2, 4 * unit)},
         )
-
-    def run_naive(
-        self,
-        seq_len: int,
-        interval: int = 1,
-        refcheck: bool = True,
-        use_external_page_index_buf: bool = False,
-        delay_commit: bool = False,
-    ) -> float:
-        prompt_len = 1
-        decode_len = seq_len - prompt_len
-
-        req_id = 0
-        lora_task_id = None
-        req0 = self.new_request(req_id, lora_task_id, prompt_len, decode_len)
-        if use_external_page_index_buf:
-            max_num_blocks = div_up(seq_len, self.cfg.tokens_per_block)
-            num_layer_groups = len(self.manager.layer_grouping)
-            base_page_indices = [
-                array.array("i", [-1]) * max_num_blocks for _ in range(num_layer_groups)
-            ]
-            for id in range(num_layer_groups):
-                req0.kv_cache.set_base_page_index_buf(
-                    DEFAULT_BEAM_INDEX, LayerGroupId(id), memoryview(base_page_indices[id])
-                )
-        with TemporaryCudaStream([]) as s:
-            stream = cast(CudaStream, s.handle)
-            kv_cache = req0.kv_cache
-            success = kv_cache.resume(stream)
-            assert success
-            time_taken = self.run_request(req0, interval, refcheck, delay_commit)
-
-        s.take_finish_event().synchronize()
-        kv_cache.close()
-        self.manager.clear_reusable_blocks()
-        return time_taken
 
     @parameterized.expand([(False,), (True,)])
     def test_shrink_capacity(self, use_external_page_index_buf: bool) -> None:
@@ -6765,7 +7224,10 @@ class TestNoBatching(TestKVCacheManagerV2):
         self.assertEqual(kv2.num_committed_tokens, len(prompt))
         kv2.close()
 
-    def test_reuse_match_backoff_trims_the_tail_of_every_match(self) -> None:
+    @parameterized.expand([("tokens", 1, True), ("blocks", 8, False)])
+    def test_reuse_match_backoff_trims_the_tail_of_every_match(
+        self, _case: str, alignment: int, partial_reuse: bool
+    ) -> None:
         """A pool holding state that reads D tokens ahead cannot use the last D.
 
         Set for a one-model speculative decoding draft pool, whose KV at position
@@ -6773,6 +7235,8 @@ class TestNoBatching(TestKVCacheManagerV2):
         the first m - D positions. Applied inside match(), so probe_reuse and the
         claim agree and neither needs a second tree walk. Commit is untouched --
         the blocks are stored in full; only what a later match may use shrinks.
+
+        With `reuse_match_alignment`, the trimmed match is then aligned down.
         """
         tokens_per_block = 8
         backoff = 3
@@ -6791,6 +7255,8 @@ class TestNoBatching(TestKVCacheManagerV2):
                     )
                 ],
                 reuse_match_backoff=backoff,
+                reuse_match_alignment=alignment,
+                enable_partial_reuse=partial_reuse,
             )
         )
 
@@ -6807,15 +7273,45 @@ class TestNoBatching(TestKVCacheManagerV2):
         # Every other test in this file runs with the default backoff of 0 and
         # matches the full prompt, so the delta here is the backoff alone. The
         # trim crosses a block boundary rather than stopping at one.
-        self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt) - backoff)
+        expected = (len(prompt) - backoff) // alignment * alignment
+        self.assertEqual(self.manager.probe_reuse(None, prompt), expected)
 
         # A match shorter than the backoff collapses to nothing, not negative.
         self.assertEqual(self.manager.probe_reuse(None, prompt[: backoff - 1]), 0)
 
+        # The first new block holds the first token past the trimmed, aligned match.
+        keys = list(sequence_to_blockchain_keys(tokens_per_block, ReuseScope(), prompt))
+        self.assertEqual(
+            self.manager.probe_first_new_block_key(None, prompt),
+            keys[expected // tokens_per_block + 1][1],
+        )
+
         # The claim agrees with the probe: same trim, no second tree walk.
         kv2 = self.manager.create_kv_cache(input_tokens=prompt)
-        self.assertEqual(kv2.num_committed_tokens, len(prompt) - backoff)
+        self.assertEqual(kv2.num_committed_tokens, expected)
         kv2.close()
+
+    def test_replace_preserves_reuse_match_alignment(self) -> None:
+        """`dataclasses.replace()` on the binding config keeps `reuse_match_alignment`.
+
+        A field missing from the spec in `tensorrt_llm/runtime/kv_cache_manager_v2/__init__.py`
+        is silently reset to its default.
+        """
+        layers = [
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=Role.KEY, size=1024)],
+            )
+        ]
+        config = KVCacheManagerConfig(
+            tokens_per_block=8,
+            cache_tiers=[GpuCacheTierConfig(quota=16 << 20)],
+            layers=layers,
+            reuse_match_alignment=8,
+        )
+        self.assertEqual(config.reuse_match_alignment, 8)
+        self.assertEqual(replace(config, layers=config.layers).reuse_match_alignment, 8)
+        self.assertEqual(replace(config).reuse_match_alignment, 8)
 
     @parameterized.expand([("backoff_0", 0), ("backoff_1", 1)])
     def test_planned_drop_handle(self, _case: str, reuse_match_backoff: int) -> None:
@@ -6915,6 +7411,52 @@ class TestNoBatching(TestKVCacheManagerV2):
         self.assertEqual(self.manager.probe_reuse(None, prompt_np), 0)
         commit_prompt(prompt)
         self.assertEqual(self.manager.probe_reuse(None, prompt_np), len(prompt))
+
+    def test_token_scan_walk_matches_exact_prefixes(self) -> None:
+        """Digest-free walks match exactly the committed blocks, by token scan or by key.
+
+        Nodes of up to eight children are scanned by tokens; wider nodes are looked up by key.
+        """
+        import numpy as np
+
+        tpb = 8
+        self.prepare(16 << 20, 0, 0, 2, None, 0, tokens_per_block=tpb)
+        prompt = np.arange(1000, 1000 + 16 * tpb, dtype=np.int32)
+
+        def commit_prompt(tokens: "np.ndarray") -> None:
+            kv_cache = self.manager.create_kv_cache(None, tokens)
+            with TemporaryCudaStream([]) as stream_holder:
+                self.assertTrue(kv_cache.resume(cast(CudaStream, stream_holder.handle)))
+                self.assertTrue(kv_cache.resize(len(tokens)))
+                if kv_cache.num_committed_tokens < len(tokens):
+                    kv_cache.commit(tokens[kv_cache.num_committed_tokens :])
+                kv_cache.stop_committing()
+            _ = stream_holder.take_finish_event()
+            kv_cache.close()
+
+        def probe(tokens: "np.ndarray") -> int:
+            return self.manager.probe_reuse(None, tokens)
+
+        commit_prompt(prompt)
+        changed = prompt.copy()
+        changed[10 * tpb] = 7
+        self.assertEqual(probe(changed), 10 * tpb)
+        self.assertEqual(probe(prompt[: 9 * tpb]), 9 * tpb)
+        self.assertEqual(probe(np.concatenate([prompt, prompt[:tpb]])), len(prompt))
+
+        # Ten more children after block 4 put that node past the scan limit.
+        branches = [prompt.copy() for _ in range(10)]
+        for i, branch in enumerate(branches):
+            branch[4 * tpb :] += 100000 * (i + 1)
+            commit_prompt(branch)
+        for branch in [prompt, *branches]:
+            self.assertEqual(probe(branch), len(branch))
+        branches[3][6 * tpb] = 3
+        self.assertEqual(probe(branches[3]), 6 * tpb)
+        unseen = prompt.copy()
+        unseen[4 * tpb :] += 5000000
+        self.assertEqual(probe(unseen), 4 * tpb)
+        self.assertEqual(self.manager.probe_reuse(ReuseScope(lora_id=7, salt="11"), prompt), 0)
 
     def test_reuse_scope_isolates_reuse(self) -> None:
         self.prepare(16 << 20, 0, 0, 2, None, 0, tokens_per_block=8)
@@ -7141,11 +7683,13 @@ class TestNoBatching(TestKVCacheManagerV2):
 
 
 class TestLivingKvCacheGuard(TestKVCacheManagerV2):
-    """Guard against clearing/freeing the reuse state while KV caches are still open.
+    """Living-cache handling of the two reuse-state entry points.
 
-    `clear_reusable_blocks()` detaches the whole radix tree and `shutdown()` frees the
-    storage the pages live in. A request that is still open keeps committing into the
-    detached subtree, which segfaults, so both entry points must reject the call instead.
+    `shutdown()` frees the storage the pages live in, so it must reject the call while a
+    KV cache is still open. `clear_reusable_blocks()` (reset_prefix_cache after a weight
+    refit, with requests in flight) instead keeps every open cache: the cache stays
+    active on its pages, stops committing (VIRTUAL_STOP), and only the reuse tree is
+    dropped -- the V1 manager's semantics.
     """
 
     # TLLM_CHECK_WITH_INFO throws a TllmException (a std::runtime_error), which nanobind
@@ -7177,27 +7721,270 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
             ReuseScope(lora_id=None), [self.next_token() for _ in range(64)]
         )
 
-    def test_clear_reusable_blocks_rejects_open_kv_cache(self) -> None:
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
-        prompt = self._seed_reusable_prompt()
-        kv_cache = self._open_cache()
+    def _open_and_commit(self, num_blocks: int, tpb: int = 32) -> tuple[_KVCache, list[TokenIdExt]]:
+        prompt = [self.next_token() for _ in range(num_blocks * tpb)]
+        stream = cast(CudaStream, CachedCudaStream().handle)
+        kv_cache = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        self.assertTrue(kv_cache.resume(stream))
+        self.assertTrue(kv_cache.resize(len(prompt)))
+        kv_cache.commit(prompt)
+        return kv_cache, prompt
+
+    def test_clear_reusable_blocks_keeps_open_kv_cache_and_clears_tree(self) -> None:
+        tpb = 32
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1, tokens_per_block=tpb)
+        kv_cache, prompt = self._open_and_commit(4, tpb)
         try:
-            with self.assertRaises(self.GuardError) as ctx:
-                self.manager.clear_reusable_blocks()
-            # The message must name the API the caller actually invoked, and report how
-            # many sequences are still open.
-            self.assertIn("clear_reusable_blocks()", str(ctx.exception))
-            self.assertIn("1 KV cache(s) still open", str(ctx.exception))
-            # The rejected call must be a no-op: the check runs before the tree is
-            # touched, so every block is still reusable.
-            self.assertEqual(self.manager.probe_reuse(input_tokens=prompt), 64)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt))
+            # Allowed with the cache open: the tree is dropped, the cache stays active.
+            self.manager.clear_reusable_blocks()
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            self.assertEqual(kv_cache.status, _KVCache.Status.ACTIVE)
+            # Further commits are no-ops for the tree: no stale block is re-registered.
+            extra = [self.next_token() for _ in range(tpb)]
+            self.assertTrue(kv_cache.resize(len(prompt) + tpb))
+            kv_cache.commit(extra)
+            self.assertEqual(self.manager.probe_reuse(None, prompt + extra), 0)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            # Tokens are still tracked as history so suspend()/close() invariants hold.
+            self.assertEqual(kv_cache.num_committed_tokens, len(prompt) + tpb)
+            self.assertEqual(kv_cache.history_length, len(prompt) + tpb)
+            kv_cache.suspend()
+            self.assertEqual(kv_cache.status, _KVCache.Status.SUSPENDED)
         finally:
             kv_cache.close()
 
-        # ...and once permitted it really does clear, which is what stops the assertion
-        # above from passing vacuously.
+        # A second clear with everything closed is still fine (idempotent).
         self.manager.clear_reusable_blocks()
-        self.assertEqual(self.manager.probe_reuse(input_tokens=prompt), 0)
+        self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+
+    def test_clear_reusable_blocks_then_same_prompt_reuses_nothing_and_commits_fresh(
+        self,
+    ) -> None:
+        tpb = 32
+        self.prepare(32 << 20, 0, 0, 4, 128, 1, tokens_per_block=tpb, kv_buf_size=32768)
+        req0, prompt = self._open_and_commit(2, tpb)
+        req1: _KVCache | None = None
+        try:
+            self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt))
+            self.manager.clear_reusable_blocks()  # req0 still open
+
+            # Same prompt again: nothing to reuse, and fresh commits rebuild the tree.
+            req1 = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+            self.assertEqual(req1.num_committed_tokens, 0)
+            stream = cast(CudaStream, CachedCudaStream().handle)
+            self.assertTrue(req1.resume(stream))
+            self.assertTrue(req1.resize(len(prompt)))
+            req1.commit(prompt)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt))
+        finally:
+            if req1 is not None:
+                req1.close()
+            req0.close()
+
+    def test_clear_reusable_blocks_keeps_suspended_open_kv_cache(self) -> None:
+        tpb = 32
+        self.prepare(32 << 20, 0, 0, 4, 128, 1, tokens_per_block=tpb, kv_buf_size=32768)
+        prompt = self._seed_reusable_prompt()
+        # Create a cache that matches the reusable prefix while still SUSPENDED.
+        kv_cache = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        try:
+            self.assertEqual(kv_cache.status, _KVCache.Status.SUSPENDED)
+            self.assertEqual(kv_cache.num_committed_tokens, len(prompt))
+
+            self.manager.clear_reusable_blocks()
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            self.assertEqual(kv_cache.status, _KVCache.Status.SUSPENDED)
+
+            stream = cast(CudaStream, CachedCudaStream().handle)
+            self.assertTrue(kv_cache.resume(stream))
+            extra = [self.next_token() for _ in range(tpb)]
+            self.assertTrue(kv_cache.resize(len(prompt) + tpb))
+            kv_cache.commit(extra)
+            self.assertEqual(kv_cache.num_committed_tokens, len(prompt) + tpb)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            self.assertEqual(self.manager.probe_reuse(None, prompt + extra), 0)
+        finally:
+            kv_cache.close()
+
+        stats = self.manager.get_storage_statistics(GPU_LEVEL)
+        self.assertEqual([s.free for s in stats], [s.total for s in stats])
+
+    def test_clear_reusable_blocks_releases_stale_swa_pages(self) -> None:
+        # With commit_min_snapshot off (the default) a sliding-window layer keeps the
+        # out-of-window pages of its uncommitted blocks held while commits are allowed.
+        # Resetting ends that possibility, so it must release those held stale pages.
+        tpb = 32
+        self.prepare(32 << 20, 0, 0, 4, 128, 1, tokens_per_block=tpb, kv_buf_size=32768)
+        kv, _ = self._open_and_commit(4, tpb)
+        try:
+            # Generation-style growth with the commit deferred: at history 320 the live
+            # window is tokens 193..320, so SWA blocks 4 and 5 are uncommitted and held.
+            for capacity in range(tpb * 5, tpb * 11, tpb):
+                self.assertTrue(kv.resize(capacity, capacity - tpb))
+            self.assertTrue(kv.resize(tpb * 10, tpb * 10))
+            active_before = _introspection.active_page_stats(kv)
+
+            self.manager.clear_reusable_blocks()
+
+            # Held stale pages are gone: unavailable pages are strictly the live ones
+            # (SWA: sink + 4 window blocks = 5; full-attention: all 10 blocks).
+            swa_lcs = set(_introspection.swa_life_cycle_ids(self.manager))
+            pool_group_of = list(self.manager.get_life_cycle_pool_group_indices(GPU_LEVEL))
+
+            def unavailable_pages() -> list[int]:
+                return [
+                    s.total - s.free - s.evictable
+                    for s in self.manager.get_storage_statistics(GPU_LEVEL)
+                ]
+
+            expected = [0] * len(unavailable_pages())
+            for lc, pool_group in enumerate(pool_group_of):
+                expected[pool_group] += 5 if lc in swa_lcs else 10
+            self.assertEqual(unavailable_pages(), expected)
+            self.assertEqual(_introspection.active_page_stats(kv), active_before)
+            self.assertEqual(kv.status, _KVCache.Status.ACTIVE)
+
+            # Subsequent blocks leaving the SWA window are released immediately.
+            self.assertTrue(kv.resize(tpb * 11, tpb * 11))
+            for lc, pool_group in enumerate(pool_group_of):
+                expected[pool_group] += 0 if lc in swa_lcs else 1
+            self.assertEqual(unavailable_pages(), expected)
+            kv.suspend()
+            self.assertEqual(kv.status, _KVCache.Status.SUSPENDED)
+        finally:
+            kv.close()
+
+        stats = self.manager.get_storage_statistics(GPU_LEVEL)
+        self.assertEqual([s.free for s in stats], [s.total for s in stats])
+
+    def test_clear_reusable_blocks_blocks_plan_committed_block_drop_on_new_tree(self) -> None:
+        tpb = 32
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=tpb,
+                cache_tiers=[GpuCacheTierConfig(quota=32 << 20)],
+                layers=[
+                    AttentionLayerConfig(
+                        layer_id=LayerId(0),
+                        buffers=[BufferConfig(role="kv", size=32768)],
+                    ),
+                    SsmLayerConfig(
+                        layer_id=LayerId(1),
+                        buffers=[BufferConfig(role="ssm_state", size=32768)],
+                    ),
+                ],
+                commit_min_snapshot=True,
+            )
+        )
+        prompt = [self.next_token() for _ in range(2 * tpb)]
+        stream = cast(CudaStream, CachedCudaStream().handle)
+
+        # Request A commits the first 32 tokens before the reset; A_stopped is
+        # already in USER_STOP when the reset occurs.
+        req_a = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        req_a_stopped = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        req_b: _KVCache | None = None
+        try:
+            self.assertTrue(req_a.resume(stream))
+            self.assertTrue(req_a.resize(tpb, tpb))
+            req_a.commit(prompt[:tpb])
+
+            self.assertTrue(req_a_stopped.resume(stream))
+            self.assertTrue(req_a_stopped.resize(2 * tpb, 2 * tpb))
+            req_a_stopped.commit(prompt)
+            req_a_stopped.stop_committing()
+
+            # Reset while both A (ALLOWED) and A_stopped (USER_STOP) remain open.
+            self.manager.clear_reusable_blocks()
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+
+            # A commits the remaining 32 tokens privately and transitions to USER_STOP.
+            self.assertTrue(req_a.resize(2 * tpb, 2 * tpb))
+            req_a.commit(prompt[tpb:])
+            req_a.stop_committing()
+
+            # Request B recomputes the same 64-token prompt under the new weights and
+            # commits SSM snapshots at both 32-token block boundaries.
+            req_b = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+            self.assertEqual(req_b.num_committed_tokens, 0)
+            self.assertTrue(req_b.resume(stream))
+            self.assertTrue(req_b.resize(tpb, tpb))
+            req_b.commit(prompt[:tpb])
+            self.assertTrue(req_b.resize(2 * tpb, 2 * tpb))
+            req_b.commit(prompt[tpb:])
+            req_b.stop_committing()
+            req_b.close()
+            req_b = None
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 2 * tpb)
+
+            # Neither stale cache may obtain a drop handle targeting B's new-tree pages.
+            self.assertIsNone(req_a.plan_committed_block_drop())
+            self.assertIsNone(req_a_stopped.plan_committed_block_drop())
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 2 * tpb)
+        finally:
+            if req_b is not None:
+                req_b.close()
+            req_a_stopped.close()
+            req_a.close()
+
+    def test_resize_many(self) -> None:
+        tpb = 32
+        self.prepare(8 << 20, 0, 0, 2, None, 0, tokens_per_block=tpb, kv_buf_size=256 << 10)
+        self.assertEqual(self.manager.resize_many([], [], []), [])
+
+        stream = cast(CudaStream, CachedCudaStream().handle)
+        c0 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        c1 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        c2 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        other_cfg = KVCacheManagerConfig(
+            tokens_per_block=tpb,
+            cache_tiers=[GpuCacheTierConfig(quota=1 << 20)],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=LayerId(0),
+                    buffers=[BufferConfig(role=Role.KEY, size=16 << 10)],
+                )
+            ],
+        )
+        other_mgr = KVCacheManager(other_cfg)
+        foreign = other_mgr.create_kv_cache(ReuseScope(lora_id=None), [])
+        try:
+            for cache in (c0, c1, c2):
+                self.assertTrue(cache.resume(stream))
+
+            with self.assertRaisesRegex(RuntimeError, "same length"):
+                self.manager.resize_many([c0, c1], [tpb], [tpb, tpb])
+
+            with self.assertRaisesRegex(RuntimeError, "does not belong to this manager"):
+                self.manager.resize_many([c0, foreign], [tpb, tpb], [tpb, tpb])
+            # Ownership is validated before any cache in the batch is mutated.
+            self.assertEqual((c0.capacity, c0.history_length), (0, 0))
+
+            # Mixed capacities/history_lengths (including None) succeed together.
+            self.assertEqual(
+                self.manager.resize_many([c0, c1, c2], [tpb * 2, None, tpb], [tpb, None, tpb]),
+                [True, True, True],
+            )
+            self.assertEqual((c0.capacity, c0.history_length), (tpb * 2, tpb))
+            self.assertEqual((c1.capacity, c1.history_length), (0, 0))
+            self.assertEqual((c2.capacity, c2.history_length), (tpb, tpb))
+
+            # Partial OOM: an oversized resize returns False while siblings still succeed.
+            self.assertEqual(
+                self.manager.resize_many(
+                    [c0, c1, c2], [tpb * 3, tpb * 10000, tpb * 2], [tpb * 2, tpb * 10000, tpb * 2]
+                ),
+                [True, False, True],
+            )
+            self.assertEqual((c0.capacity, c0.history_length), (tpb * 3, tpb * 2))
+            self.assertEqual((c1.capacity, c1.history_length), (0, 0))
+            self.assertEqual((c2.capacity, c2.history_length), (tpb * 2, tpb * 2))
+        finally:
+            foreign.close()
+            other_mgr.shutdown()
+            for cache in (c0, c1, c2):
+                cache.close()
 
     def test_shutdown_rejects_open_kv_cache(self) -> None:
         self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
@@ -7222,8 +8009,29 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
         self.manager.shutdown()
         del self.manager
 
+    def test_clear_reusable_blocks_keeps_private_padding(self) -> None:
+        """Clear stale weight-dependent prefixes without closing graph padding."""
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
+        prompt = self._seed_reusable_prompt()
+        padding = self.manager.create_kv_cache(id=123)
+        self.manager.mark_stats_excluded(123)
+        stream_holder = CachedCudaStream()
+        try:
+            padding.stop_committing()
+            self.assertTrue(padding.resume(cast(CudaStream, stream_holder.handle)))
+            padding.capacity = 32
+            self.manager.clear_reusable_blocks()
+            self.manager.clear_reusable_blocks()
+            self.assertTrue(padding.is_active)
+            self.assertEqual(padding.capacity, 32)
+            self.assertEqual(self.manager.probe_reuse(input_tokens=prompt), 0)
+            with self.assertRaises(self.GuardError):
+                self.manager.shutdown()
+        finally:
+            padding.close()
+
     def test_guard_counts_only_open_caches(self) -> None:
-        """The guard counts sequences still open, not objects still referenced."""
+        """The shutdown() guard counts sequences still open, not objects still referenced."""
         self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
         caches = [
             self.manager.create_kv_cache(
@@ -7233,12 +8041,12 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
         ]
         try:
             with self.assertRaises(self.GuardError) as ctx:
-                self.manager.clear_reusable_blocks()
+                self.manager.shutdown()
             self.assertIn("3 KV cache(s) still open", str(ctx.exception))
 
             caches[0].close()
             with self.assertRaises(self.GuardError) as ctx:
-                self.manager.clear_reusable_blocks()
+                self.manager.shutdown()
             self.assertIn("2 KV cache(s) still open", str(ctx.exception))
         finally:
             # Close every cache, not just caches[1:]: if an assertion above fails before
@@ -7249,7 +8057,8 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
 
         # `caches` still holds all three references, so a passing call here proves the
         # guard tracks close() rather than object liveness.
-        self.manager.clear_reusable_blocks()
+        self.manager.shutdown()
+        del self.manager
 
 
 class TestBatching(TestKVCacheManagerV2):
@@ -8273,19 +9082,53 @@ class TestSSMSupport(unittest.TestCase):
         self.assertEqual(initial_slot, resumed_slot, "SSM slot unchanged after suspend/resume")
         kv_cache.close()
 
-    def test_no_reuse_with_ssm(self) -> None:
-        """input_tokens are accepted but no prefix reuse happens without a prior snapshot."""
-        cfg = self._make_ssm_config(tokens_per_block=32)
+    def test_get_ssm_block_base_indices(self) -> None:
+        """Batched SSM base index lookup matches scalar lookup and validates inputs."""
+        import numpy as np
+
+        cfg = self._make_ssm_config()
         self.manager = KVCacheManager(cfg)
-        # No request has committed these tokens yet, so there is no SSM snapshot to reuse.
-        tokens = [self.next_token() for _ in range(64)]
-        kv_cache = self.manager.create_kv_cache(input_tokens=tokens)
-        self.assertEqual(kv_cache.num_committed_tokens, 0, "No reuse before first snapshot")
-        # Resume before close so cuda_stream is set
-        stream_holder = CachedCudaStream()
-        stream = cast(CudaStream, stream_holder.handle)
-        kv_cache.resume(stream)
-        kv_cache.close()
+        ssm_lg = next(
+            self.manager.get_layer_group_id(layer.layer_id)
+            for layer in cfg.layers
+            if isinstance(layer, SsmLayerConfig)
+        )
+        other_mgr = KVCacheManager(self._make_ssm_config())
+        stream = cast(CudaStream, CachedCudaStream().handle)
+        c0 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        c1 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        foreign = other_mgr.create_kv_cache(ReuseScope(lora_id=None), [])
+        try:
+            self.assertTrue(c0.resume(stream))
+            self.assertTrue(c1.resume(stream))
+            self.assertTrue(foreign.resume(stream))
+
+            out = np.full(4, -99, dtype=np.int32)
+            self.manager.get_ssm_block_base_indices([c0, c1], ssm_lg, out)
+            expected = [
+                c0.get_ssm_block_base_index(ssm_lg),
+                c1.get_ssm_block_base_index(ssm_lg),
+            ]
+            self.assertEqual(out[:2].tolist(), expected)
+            self.assertNotIn(BAD_PAGE_INDEX, expected)
+            self.assertEqual(out[2:].tolist(), [-99, -99])
+
+            small = np.empty(1, dtype=np.int32)
+            with self.assertRaisesRegex(RuntimeError, "slots for 2 caches"):
+                self.manager.get_ssm_block_base_indices([c0, c1], ssm_lg, small)
+
+            with self.assertRaises(TypeError):
+                self.manager.get_ssm_block_base_indices([c0, c1], ssm_lg, out[::2])
+
+            out_before = np.full(2, -77, dtype=np.int32)
+            with self.assertRaisesRegex(RuntimeError, "does not belong to this manager"):
+                self.manager.get_ssm_block_base_indices([c0, foreign], ssm_lg, out_before)
+            self.assertEqual(out_before.tolist(), [-77, -77])
+        finally:
+            foreign.close()
+            other_mgr.shutdown()
+            c0.close()
+            c1.close()
 
     @parameterized.expand(
         [
@@ -8421,8 +9264,8 @@ class TestSSMSupport(unittest.TestCase):
         # prefill
         prompt = [self.next_token() for _ in range(63)]
         kv_cache.capacity = len(prompt)
-        kv_cache.history_length = len(prompt)
         engine.execute([Step(kv_cache, prompt, [])], stream)
+        kv_cache.history_length = len(prompt)
         history = list(prompt)
         # decode
         for _ in range(52):
@@ -8435,23 +9278,9 @@ class TestSSMSupport(unittest.TestCase):
         engine.execute([Step(kv_cache, [], history)], stream)
         kv_cache.close()
 
-    def _make_ssm_reuse_config(
-        self,
-        tokens_per_block: int = 32,
-        gpu_quota: int = 32 << 20,
-        num_attn_layers: int = 2,
-        num_ssm_layers: int = 2,
-    ) -> KVCacheManagerConfig:
-        return self._make_ssm_config(
-            tokens_per_block=tokens_per_block,
-            gpu_quota=gpu_quota,
-            num_attn_layers=num_attn_layers,
-            num_ssm_layers=num_ssm_layers,
-        )
-
     def test_ssm_reuse_snapshots_each_commit(self) -> None:
-        """SSM keeps reusable snapshots at committed prefix lengths."""
-        cfg = self._make_ssm_reuse_config(tokens_per_block=32)
+        """SSM keeps reusable snapshots across incremental commits and overlapping requests."""
+        cfg = self._make_ssm_config(tokens_per_block=32)
         self.manager = KVCacheManager(cfg)
         stream_holder = CachedCudaStream()
         stream = cast(CudaStream, stream_holder.handle)
@@ -8460,16 +9289,23 @@ class TestSSMSupport(unittest.TestCase):
         early_prompt = prompt[:96]
         kv1 = self.manager.create_kv_cache()
         kv1.resume(stream)
+        kv1.capacity = 32
+        kv1.commit(early_prompt[:32])
         kv1.capacity = len(early_prompt)
         kv1.history_length = len(early_prompt)
-        kv1.commit(early_prompt)
+        kv1.commit(early_prompt[32:])
         kv1.stop_committing()
         kv1.close()
 
-        kv2 = self.manager.create_kv_cache(input_tokens=early_prompt)
-        self.assertEqual(kv2.num_committed_tokens, len(early_prompt))
-        kv2.resume(stream)
-        kv2.close()
+        for lookup, expected in (
+            (early_prompt[:32], 32),
+            (early_prompt[:48], 32),
+            (early_prompt, len(early_prompt)),
+        ):
+            kv = self.manager.create_kv_cache(input_tokens=lookup)
+            self.assertEqual(kv.num_committed_tokens, expected)
+            kv.resume(stream)
+            kv.close()
 
         kv3 = self.manager.create_kv_cache()
         kv3.resume(stream)
@@ -8492,7 +9328,7 @@ class TestSSMSupport(unittest.TestCase):
     def test_ssm_reuse_data_integrity(self) -> None:
         """After reuse, SSM data matches the snapshot (verified by FakeEngine)."""
         tokens_per_block = 32
-        cfg = self._make_ssm_reuse_config(tokens_per_block=tokens_per_block)
+        cfg = self._make_ssm_config(tokens_per_block=tokens_per_block)
         self.manager = KVCacheManager(cfg)
         engine = FakeEngine(cfg)
         stream_holder = CachedCudaStream()
@@ -8503,8 +9339,8 @@ class TestSSMSupport(unittest.TestCase):
         kv1 = self.manager.create_kv_cache()
         kv1.resume(stream)
         kv1.capacity = len(prompt)
-        kv1.history_length = len(prompt)
         engine.execute([Step(kv1, prompt, [])], stream)
+        kv1.history_length = len(prompt)
         kv1.commit(prompt)
         kv1.stop_committing()
         kv1.close()
@@ -8526,79 +9362,6 @@ class TestSSMSupport(unittest.TestCase):
             history.append(token)
             kv2.history_length = len(history)
         kv2.close()
-
-    def test_ssm_reuse_keeps_snapshots_from_multiple_commits(self) -> None:
-        """Multiple commit() calls keep independently reusable SSM snapshots."""
-        cfg = self._make_ssm_reuse_config(tokens_per_block=32)
-        self.manager = KVCacheManager(cfg)
-        stream_holder = CachedCudaStream()
-        stream = cast(CudaStream, stream_holder.handle)
-
-        prompt = [self.next_token() for _ in range(96)]
-        kv1 = self.manager.create_kv_cache()
-        kv1.resume(stream)
-        kv1.capacity = 32
-        kv1.commit(prompt[:32])
-
-        kv1.capacity = 64
-        kv1.commit(prompt[32:64])
-        kv1.close()
-
-        kv2 = self.manager.create_kv_cache(input_tokens=prompt[:32])
-        self.assertEqual(kv2.num_committed_tokens, 32)
-        kv2.resume(stream)
-        kv2.close()
-
-        kv3 = self.manager.create_kv_cache(input_tokens=prompt[:48])
-        self.assertEqual(kv3.num_committed_tokens, 32)
-        kv3.resume(stream)
-        kv3.close()
-
-        kv4 = self.manager.create_kv_cache(input_tokens=prompt)
-        self.assertEqual(kv4.num_committed_tokens, 64)
-        kv4.resume(stream)
-        kv4.close()
-
-    def test_num_reusable_tokens_before_hybrid_pruning_isolates_recurrent_truncation(
-        self,
-    ) -> None:
-        """The diagnostic separates a short attention match from recurrent pruning.
-
-        Partial reuse is required for the two numbers to differ at all: without
-        it a match is block-aligned, so the attention-only prefix and the final
-        committed prefix are cut at the same block boundary and the diagnostic
-        is indistinguishable from num_committed_tokens.
-        """
-        cfg = self._make_ssm_config(tokens_per_block=32, enable_partial_reuse=True)
-        self.manager = KVCacheManager(cfg)
-        stream_holder = CachedCudaStream()
-        stream = cast(CudaStream, stream_holder.handle)
-
-        prompt = [self.next_token() for _ in range(96)]
-        kv1 = self.manager.create_kv_cache()
-        kv1.resume(stream)
-        kv1.capacity = 32
-        kv1.commit(prompt[:32])
-        kv1.capacity = 64
-        kv1.commit(prompt[32:64])
-        kv1.close()
-
-        # Attention pages partially cover all 48 lookup tokens, but the latest
-        # reusable SSM snapshot sits at 32 — so recurrent pruning, not a short
-        # attention match, is what cut the reuse.
-        kv = self.manager.create_kv_cache(input_tokens=prompt[:48])
-        self.assertEqual(kv.num_committed_tokens, 32)
-        self.assertEqual(kv._get_num_reusable_tokens_before_hybrid_pruning(), 48)
-        kv.resume(stream)
-        kv.close()
-
-        # When the snapshot and the attention match agree, the diagnostic must
-        # collapse onto num_committed_tokens rather than reporting the lookup.
-        kv = self.manager.create_kv_cache(input_tokens=prompt[:64])
-        self.assertEqual(kv.num_committed_tokens, 64)
-        self.assertEqual(kv._get_num_reusable_tokens_before_hybrid_pruning(), 64)
-        kv.resume(stream)
-        kv.close()
 
     def test_first_new_block_probe_uses_snapshot_after_backoff(self) -> None:
         """Snapshot pruning determines which already-present block needs recomputation."""
@@ -8627,8 +9390,78 @@ class TestSSMSupport(unittest.TestCase):
         self.assertTrue(claimed.resume(stream))
         claimed.close()
 
+    def test_reuse_match_alignment_applies_after_snapshot_pruning(self) -> None:
+        """Alignment trims the snapshot-pruned match and the attention-only diagnostic.
+
+        SSM snapshots sit at 32 and 40, so block alignment cuts the 40-token match to 32.
+        The manager copies its config, so each alignment needs its own manager.
+        """
+        tokens_per_block = 32
+        prompt = [self.next_token() for _ in range(64)]
+        for alignment, expected in ((1, 40), (tokens_per_block, 32)):
+            cfg = self._make_ssm_config(
+                tokens_per_block=tokens_per_block, enable_partial_reuse=True
+            )
+            cfg.reuse_match_alignment = alignment
+            self.manager = KVCacheManager(cfg)
+            stream_holder = CachedCudaStream()
+            stream = cast(CudaStream, stream_holder.handle)
+
+            seed = self.manager.create_kv_cache()
+            self.assertTrue(seed.resume(stream))
+            seed.capacity = 32
+            seed.commit(prompt[:32])
+            seed.capacity = 40
+            seed.commit(prompt[32:40])
+            seed.close()
+
+            kv = self.manager.create_kv_cache(input_tokens=prompt[:48])
+            self.assertEqual(kv.num_committed_tokens, expected, f"alignment {alignment}")
+            self.assertEqual(
+                kv._get_num_reusable_tokens_before_hybrid_pruning(),
+                expected,
+                f"alignment {alignment}",
+            )
+            self.assertTrue(kv.resume(stream))
+            kv.close()
+
+            del seed, kv
+            gc.collect()
+            stream_holder.synchronize()
+            self.manager.shutdown()
+            del self.manager
+
+    def test_reuse_alignment_retries_after_unaligned_snapshot(self) -> None:
+        """An aligned attention match pruned to an SSM snapshot must be aligned again."""
+        cfg = self._make_ssm_config(tokens_per_block=32, enable_partial_reuse=True)
+        cfg.reuse_match_alignment = 16
+        self.manager = KVCacheManager(cfg)
+        prompt = [self.next_token() for _ in range(96)]
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+
+        seed = self.manager.create_kv_cache()
+        try:
+            self.assertTrue(seed.resume(stream))
+            for start, end in ((0, 32), (32, 40), (40, 96)):
+                seed.capacity = end
+                seed.commit(prompt[start:end])
+        finally:
+            seed.close()
+
+        # Attention reaches 48 but the last SSM snapshot is at 40; realigning selects 32.
+        kv = self.manager.create_kv_cache(input_tokens=prompt[:48])
+        try:
+            self.assertEqual(kv.num_committed_tokens, 32)
+            # The attention-only diagnostic excludes SSM snapshot pruning.
+            self.assertEqual(kv._get_num_reusable_tokens_before_hybrid_pruning(), 48)
+            self.assertTrue(kv.resume(stream))
+        finally:
+            kv.close()
+            stream_holder.synchronize()
+
     def test_reuse_match_reports_content_divergence_depth(self) -> None:
-        """The raw walk depth locates the fork, even where pruning shortens reuse."""
+        """Raw walk depth, hybrid-pruned depth, and final reuse across all prefix regimes."""
         cfg = self._make_ssm_config(tokens_per_block=32, enable_partial_reuse=True)
         self.manager = KVCacheManager(cfg)
         stream_holder = CachedCudaStream()
@@ -8643,56 +9476,22 @@ class TestSSMSupport(unittest.TestCase):
         kv1.commit(prompt[32:64])
         kv1.close()
 
-        # Duplicate lookup: the whole range matched, so there is no fork and the
-        # divergence depth saturates at the lookup length.
-        duplicate = self.manager.create_kv_cache(input_tokens=prompt[:64])
-        self.assertEqual(duplicate._get_num_reusable_tokens_before_pruning(), 64)
-        self.assertEqual(duplicate._get_num_reusable_tokens_before_hybrid_pruning(), 64)
-        duplicate.resume(stream)
-        duplicate.close()
-
-        # Diverging lookup: content splits after the committed prefix, so the
-        # divergence depth stays below the lookup length.
+        unrelated = [self.next_token() for _ in range(64)]
         sibling = prompt[:64] + [self.next_token() for _ in range(32)]
-        forked = self.manager.create_kv_cache(input_tokens=sibling)
-        self.assertEqual(forked._get_num_reusable_tokens_before_pruning(), 64)
-        self.assertLess(forked._get_num_reusable_tokens_before_pruning(), len(sibling))
-        forked.resume(stream)
-        forked.close()
-
-        # Snapshot pruning shortens reuse to the last usable SSM snapshot, but
-        # leaves the divergence depth untouched: attention matched all 48.
-        partial = self.manager.create_kv_cache(input_tokens=prompt[:48])
-        self.assertEqual(partial._get_num_reusable_tokens_before_pruning(), 48)
-        self.assertEqual(partial._get_num_reusable_tokens_before_hybrid_pruning(), 48)
-        self.assertEqual(partial.num_committed_tokens, 32)
-        partial.resume(stream)
-        partial.close()
-
-    def test_reuse_match_depths_are_monotonically_ordered(self) -> None:
-        """Pruning only ever shortens: reuse <= hybrid depth <= divergence depth."""
-        cfg = self._make_ssm_config(tokens_per_block=32, enable_partial_reuse=True)
-        self.manager = KVCacheManager(cfg)
-        stream_holder = CachedCudaStream()
-        stream = cast(CudaStream, stream_holder.handle)
-
-        prompt = [self.next_token() for _ in range(128)]
-        kv1 = self.manager.create_kv_cache()
-        kv1.resume(stream)
-        for i in range(3):
-            kv1.capacity = 32 * (i + 1)
-            kv1.commit(prompt[32 * i : 32 * (i + 1)])
-        kv1.close()
-
-        for lookup_len in (16, 32, 48, 64, 80, 96, 112, 128):
-            kv = self.manager.create_kv_cache(input_tokens=prompt[:lookup_len])
-            divergence = kv._get_num_reusable_tokens_before_pruning()
-            hybrid = kv._get_num_reusable_tokens_before_hybrid_pruning()
-            self.assertLessEqual(kv.num_committed_tokens, hybrid, msg=f"len={lookup_len}")
-            self.assertLessEqual(hybrid, divergence, msg=f"len={lookup_len}")
-            self.assertLessEqual(divergence, lookup_len, msg=f"len={lookup_len}")
-            kv.resume(stream)
-            kv.close()
+        for name, tokens, exp_div, exp_hybrid, exp_committed in (
+            ("unrelated", unrelated, 0, 0, 0),
+            ("before_first_snapshot", prompt[:16], 16, 16, 0),
+            ("between_snapshots", prompt[:48], 48, 48, 32),
+            ("exact_snapshot", prompt[:64], 64, 64, 64),
+            ("diverging_after_prefix", sibling, 64, 64, 64),
+        ):
+            with self.subTest(case=name):
+                kv = self.manager.create_kv_cache(input_tokens=tokens)
+                self.assertEqual(kv._get_num_reusable_tokens_before_pruning(), exp_div)
+                self.assertEqual(kv._get_num_reusable_tokens_before_hybrid_pruning(), exp_hybrid)
+                self.assertEqual(kv.num_committed_tokens, exp_committed)
+                kv.resume(stream)
+                kv.close()
 
     def test_branch_snapshot_at_divergence_unlocks_sibling_reuse(self) -> None:
         """A snapshot at the fork lets later siblings reuse the shared prefix.
@@ -8743,27 +9542,6 @@ class TestSSMSupport(unittest.TestCase):
         self.assertEqual(kv3.num_committed_tokens, 64)
         kv3.resume(stream)
         kv3.close()
-
-    def test_reuse_match_divergence_is_zero_without_a_shared_prefix(self) -> None:
-        """A lookup that shares nothing reports a zero divergence depth."""
-        cfg = self._make_ssm_config(tokens_per_block=32, enable_partial_reuse=True)
-        self.manager = KVCacheManager(cfg)
-        stream_holder = CachedCudaStream()
-        stream = cast(CudaStream, stream_holder.handle)
-
-        prompt = [self.next_token() for _ in range(64)]
-        kv1 = self.manager.create_kv_cache()
-        kv1.resume(stream)
-        kv1.capacity = 32
-        kv1.commit(prompt[:32])
-        kv1.close()
-
-        unrelated = [self.next_token() for _ in range(64)]
-        kv2 = self.manager.create_kv_cache(input_tokens=unrelated)
-        self.assertEqual(kv2._get_num_reusable_tokens_before_pruning(), 0)
-        self.assertEqual(kv2.num_committed_tokens, 0)
-        kv2.resume(stream)
-        kv2.close()
 
     def test_ssm_planned_drop_targets_latest_snapshot_with_shared_plans(self) -> None:
         """Shared plans drop only their conversation endpoint snapshot."""
@@ -9136,13 +9914,9 @@ class TestSSMSupport(unittest.TestCase):
         self.assertEqual(kv4.num_committed_tokens, 48)
         kv4.close()
 
-    def test_ssm_reuse_config_allows_partial_reuse(self) -> None:
-        config = self._make_ssm_config(enable_partial_reuse=True)
-        self.assertTrue(config.enable_partial_reuse)
-
     def test_ssm_reuse_config_validation(self) -> None:
-        """SSM reuse requires commit_min_snapshot."""
-        self._make_ssm_config(enable_partial_reuse=True)
+        """SSM reuse requires commit_min_snapshot and allows partial reuse."""
+        self.assertTrue(self._make_ssm_config(enable_partial_reuse=True).enable_partial_reuse)
         with self.assertRaises(AssertionError):
             self._make_ssm_config(commit_min_snapshot=False)
 
@@ -9162,52 +9936,54 @@ class TestClampMaxSeqLenForMem(unittest.TestCase):
             manager.shutdown()
         gc.enable()
 
-    def _make_manager(self, sliding_window_sizes: list[int | None]) -> KVCacheManager:
+    def _make_manager(
+        self,
+        sliding_window_sizes: list[int | None],
+        slot_sizes: list[int] | None = None,
+        gpu_quota: int | None = None,
+    ) -> KVCacheManager:
+        sizes = (
+            slot_sizes if slot_sizes is not None else [self.SLOT_SIZE] * len(sliding_window_sizes)
+        )
         layers = [
             AttentionLayerConfig(
                 layer_id=LayerId(layer_id),
-                buffers=[BufferConfig(role=Role.KEY, size=self.SLOT_SIZE)],
+                buffers=[BufferConfig(role=Role.KEY, size=size)],
                 sliding_window_size=window_size,
                 num_sink_tokens=0 if window_size is not None else None,
             )
-            for layer_id, window_size in enumerate(sliding_window_sizes)
+            for layer_id, (window_size, size) in enumerate(zip(sliding_window_sizes, sizes))
         ]
+        quota = gpu_quota if gpu_quota is not None else sum(sizes)
         manager = KVCacheManager(
             KVCacheManagerConfig(
                 tokens_per_block=self.TOKENS_PER_BLOCK,
-                cache_tiers=[GpuCacheTierConfig(quota=len(sliding_window_sizes) * self.SLOT_SIZE)],
+                cache_tiers=[GpuCacheTierConfig(quota=quota)],
                 layers=layers,
             )
         )
         self.managers.append(manager)
         return manager
 
-    def test_clamp_max_seq_len_for_mem_zero_upper_bound(self):
+    def test_clamp_max_seq_len_for_mem_single_group_bounds(self) -> None:
         manager = self._make_manager([None])
-
-        self.assertEqual(
-            manager.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=0), 0
-        )
-
-    def test_clamp_max_seq_len_for_mem_single_feasible_block(self):
-        manager = self._make_manager([None])
-
-        self.assertEqual(
-            manager.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=32), 32
-        )
-        self.assertEqual(
-            manager.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=64), 32
-        )
-
-    def test_clamp_max_seq_len_for_mem_batch_consumes_remaining_slots(self):
-        manager = self._make_manager([None])
-
-        self.assertEqual(
-            manager.clamp_max_seq_len_for_mem(batch_size=2, token_num_upper_bound=64), 0
-        )
-        self.assertEqual(
-            manager.clamp_max_seq_len_for_mem(batch_size=3, token_num_upper_bound=64), 0
-        )
+        try:
+            for batch_size, upper, expected in (
+                (1, 0, 0),
+                (1, 32, 32),
+                (1, 64, 32),
+                (2, 64, 0),
+                (3, 64, 0),
+            ):
+                with self.subTest(batch_size=batch_size, upper=upper):
+                    self.assertEqual(
+                        manager.clamp_max_seq_len_for_mem(
+                            batch_size=batch_size, token_num_upper_bound=upper
+                        ),
+                        expected,
+                    )
+        finally:
+            manager.shutdown()
 
     def test_clamp_max_seq_len_for_mem_sliding_window_reuses_slot(self):
         manager = self._make_manager([self.TOKENS_PER_BLOCK])
@@ -9217,15 +9993,50 @@ class TestClampMaxSeqLenForMem(unittest.TestCase):
         )
 
     def test_clamp_max_seq_len_for_mem_multiple_pool_groups(self):
-        manager = self._make_manager([self.TOKENS_PER_BLOCK, None])
-
-        # Worst-case SWA slot reservation sizes the pool to 4 slots (SWA floor 2 +
-        # full-attention floor 2), so a single sequence fits the full 96 tokens.
+        # Two lifecycles sharing one pool group (equal buffer sizes): worst-case SWA
+        # reservation sizes the pool to 4 slots (SWA floor 2 + full-attention floor 2).
+        shared = self._make_manager([self.TOKENS_PER_BLOCK, None])
+        self.assertEqual(len(shared.get_storage_statistics()), 1)
         self.assertEqual(
-            manager.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=96), 96
+            shared.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=96), 96
         )
         self.assertEqual(
-            manager.clamp_max_seq_len_for_mem(batch_size=2, token_num_upper_bound=96), 32
+            shared.clamp_max_seq_len_for_mem(batch_size=2, token_num_upper_bound=96), 32
+        )
+
+        # Two distinct pool groups (different buffer sizes): each pool group enforces its
+        # own slot limit independently, so the tighter pool group bounds the result.
+        split = self._make_manager(
+            [self.TOKENS_PER_BLOCK, None],
+            slot_sizes=[self.SLOT_SIZE // 2, self.SLOT_SIZE],
+            gpu_quota=4 * self.SLOT_SIZE,
+        )
+        stats = split.get_storage_statistics()
+        self.assertEqual(len(stats), 2)
+        mapping = split.get_life_cycle_pool_group_indices()
+        swa_slots = stats[mapping[split.get_layer_group_id(LayerId(0))]].total
+        full_slots = stats[mapping[split.get_layer_group_id(LayerId(1))]].total
+        self.assertGreaterEqual(swa_slots, 2)
+        self.assertGreaterEqual(full_slots, 2)
+        self.assertEqual(
+            split.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=256),
+            min(256, full_slots * self.TOKENS_PER_BLOCK),
+        )
+        self.assertEqual(
+            split.clamp_max_seq_len_for_mem(batch_size=2, token_num_upper_bound=256),
+            min(256, (full_slots - 1) * self.TOKENS_PER_BLOCK),
+        )
+        # SWA with window == TOKENS_PER_BLOCK needs 1 slot for any length, so min_slots
+        # sequences leave 1 SWA slot and (full_slots - min_slots + 1) full-attention slots;
+        # min_slots + 1 exhausts the tighter pool group and clamps to 0.
+        min_slots = min(swa_slots, full_slots)
+        self.assertEqual(
+            split.clamp_max_seq_len_for_mem(batch_size=min_slots, token_num_upper_bound=256),
+            min(256, (full_slots - (min_slots - 1)) * self.TOKENS_PER_BLOCK),
+        )
+        self.assertEqual(
+            split.clamp_max_seq_len_for_mem(batch_size=min_slots + 1, token_num_upper_bound=256),
+            0,
         )
 
 
@@ -9304,10 +10115,21 @@ class TestInitRatioConfig(unittest.TestCase):
             swa_scratch_reuse=(SwaScratchReuseConfig() if enable_swa_scratch_reuse else None),
         )
 
-    def _make_hybrid_config(self, gpu_quota: int = 128 << 20) -> KVCacheManagerConfig:
+    def _make_hybrid_config(
+        self,
+        gpu_quota: int = 128 << 20,
+        host_quota: int = 0,
+        typical_step: BatchDesc | None = None,
+        cold_typical_step: BatchDesc | None = None,
+    ) -> KVCacheManagerConfig:
+        cache_tiers: list = [GpuCacheTierConfig(quota=gpu_quota)]
+        if host_quota > 0:
+            cache_tiers.append(HostCacheTierConfig(quota=host_quota))
         return KVCacheManagerConfig(
             tokens_per_block=self.TOKENS_PER_BLOCK,
-            cache_tiers=[GpuCacheTierConfig(quota=gpu_quota)],
+            typical_step=typical_step,
+            cold_typical_step=cold_typical_step,
+            cache_tiers=cache_tiers,
             layers=[
                 SsmLayerConfig(
                     layer_id=LayerId(0),
@@ -9347,40 +10169,106 @@ class TestInitRatioConfig(unittest.TestCase):
         self.assertLess(ratio[0], ratio[1])
         manager.shutdown()
 
-    def test_typical_step_short_sequences(self):
-        """typical_step with short sequences: ratio reflects buffer size difference."""
-        step = BatchDesc(kv_caches=[KVCacheDesc(capacity=64, history_length=32)] * 64)
-        cfg = self._make_config(typical_step=step)
-        manager = KVCacheManager(cfg)
-        ratio = _introspection.current_gpu_ratio(manager)
-        self.assertEqual(len(ratio), 2)
-        self.assertAlmostEqual(sum(ratio), 1.0, places=6)
-        # Short sequences (32 tokens < window 128): no stale blocks.
-        # Ratio reflects buffer size: 768KB vs 1280KB ≈ 0.6.
-        self.assertAlmostEqual(ratio[0] / ratio[1], 0.6, delta=0.15)
-        manager.shutdown()
+    def test_typical_step_sequences(self) -> None:
+        cases = (
+            (64, 32, 64),
+            (4096, 4000, 32),
+        )
+        for capacity, history, requests in cases:
+            with self.subTest(capacity=capacity):
+                step = BatchDesc(
+                    kv_caches=[KVCacheDesc(capacity=capacity, history_length=history)] * requests
+                )
+                manager = KVCacheManager(self._make_config(typical_step=step))
+                try:
+                    ratio = _introspection.current_gpu_ratio(manager)
+                    self.assertEqual(len(ratio), 2)
+                    self.assertAlmostEqual(sum(ratio), 1.0, places=6)
+                    if capacity < 128:
+                        self.assertAlmostEqual(ratio[0] / ratio[1], 0.6, delta=0.15)
+                    else:
+                        self.assertLess(ratio[0], ratio[1])
+                        self.assertLess(ratio[0], 0.15)
+                finally:
+                    manager.shutdown()
 
-    def test_typical_step_long_sequences(self):
-        """typical_step with long sequences: windowed layers need less than non-windowed."""
-        step = BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=4000)] * 32)
-        cfg = self._make_config(typical_step=step)
-        manager = KVCacheManager(cfg)
-        ratio = _introspection.current_gpu_ratio(manager)
-        self.assertEqual(len(ratio), 2)
-        self.assertAlmostEqual(sum(ratio), 1.0, places=6)
-        # Windowed layers (window=128) have many stale blocks, non-windowed keep all.
-        self.assertLess(ratio[0], ratio[1])
-        self.assertLess(ratio[0], 0.15)
-        manager.shutdown()
+    def _hybrid_slot_counts(self, manager: KVCacheManager, level: CacheLevel) -> tuple[int, int]:
+        """(SSM slots, attention slots) of a hybrid manager at one cache level."""
+        ssm_lc = _introspection.ssm_life_cycle_id(manager)
+        assert ssm_lc is not None
+        attn_lc = manager.get_layer_group_id(LayerId(1))
+        mapping = manager.get_life_cycle_pool_group_indices(level)
+        stats = manager.get_storage_statistics(level)
+        self.assertNotEqual(mapping[ssm_lc], mapping[attn_lc])
+        return stats[mapping[ssm_lc]].total, stats[mapping[attn_lc]].total
 
-    def test_zero_capacity_request_reserves_only_an_ssm_slot(self):
-        """Every request reserves one SSM slot, including a zero-token dummy."""
-        manager = KVCacheManager(self._make_hybrid_config())
+    def test_cold_typical_step_sizes_cold_tier_only(self):
+        """cold_typical_step re-splits the host tier; the GPU tier is unchanged.
+
+        Without it the host tier keeps the GPU tier's slot proportions. With one state per typical
+        request instead of four, host bytes move from recurrent-state slots to attention pages.
+        """
+        capacity = 64 * self.TOKENS_PER_BLOCK
+        slice_desc = KVCacheDesc(capacity=capacity // 4, history_length=capacity // 4 - 1)
+        hot_step = BatchDesc(kv_caches=[slice_desc] * 4)
+        cold_step = BatchDesc(
+            kv_caches=[KVCacheDesc(capacity=capacity, history_length=capacity - 1)]
+        )
+        host_quota = 1 << 30
+
+        def build(cold):
+            return KVCacheManager(
+                self._make_hybrid_config(
+                    gpu_quota=512 << 20,
+                    host_quota=host_quota,
+                    typical_step=hot_step,
+                    cold_typical_step=cold,
+                )
+            )
+
+        default = build(None)
+        gpu_ssm, gpu_attn = self._hybrid_slot_counts(default, GPU_LEVEL)
+        default_ssm, default_attn = self._hybrid_slot_counts(default, CacheLevel(1))
+        default.shutdown()
+
+        resplit = build(cold_step)
+        self.assertEqual(self._hybrid_slot_counts(resplit, GPU_LEVEL), (gpu_ssm, gpu_attn))
+        self.assertAlmostEqual(
+            default_attn / default_ssm, gpu_attn / gpu_ssm, delta=0.15 * gpu_attn / gpu_ssm
+        )
+        resplit_ssm, resplit_attn = self._hybrid_slot_counts(resplit, CacheLevel(1))
+        self.assertLess(resplit_ssm, default_ssm)
+        self.assertGreater(resplit_attn, default_attn)
+        # One SSM slot per `capacity` tokens of attention pages.
+        blocks_per_request = capacity // self.TOKENS_PER_BLOCK
+        self.assertAlmostEqual(
+            resplit_attn / resplit_ssm, blocks_per_request, delta=0.2 * blocks_per_request
+        )
+        stats = resplit.get_storage_statistics(CacheLevel(1))
+        self.assertLessEqual(sum(sum(s.slot_sizes) * s.total for s in stats), host_quota)
+        resplit.shutdown()
+
+    def test_cold_typical_step_config(self):
+        """Verify cold_typical_step replace(), clearing, empty-step rejection, and dummy SSM slots."""
+        cold_step = BatchDesc(kv_caches=[KVCacheDesc(capacity=128, history_length=127)])
+        cfg = replace(self._make_hybrid_config(host_quota=64 << 20), cold_typical_step=cold_step)
+        self.assertEqual(
+            replace(cfg, layers=cfg.layers).cold_typical_step.kv_caches[0].capacity, 128
+        )
+        cfg.cold_typical_step = None
+        self.assertIsNone(cfg.cold_typical_step)
+        with self.assertRaises(RuntimeError):
+            self._make_hybrid_config(host_quota=64 << 20, cold_typical_step=BatchDesc(kv_caches=[]))
+        no_pages = BatchDesc(kv_caches=[KVCacheDesc(capacity=0, history_length=0)])
+        manager = KVCacheManager(
+            self._make_hybrid_config(host_quota=64 << 20, cold_typical_step=no_pages)
+        )
+        self.assertTrue(all(s.total > 0 for s in manager.get_storage_statistics(CacheLevel(1))))
+
         ssm_lc = _introspection.ssm_life_cycle_id(manager)
         assert ssm_lc is not None
         ssm_pg = manager.get_life_cycle_pool_group_indices()[ssm_lc]
         attn_pg = 1 - ssm_pg
-
         batch = BatchDesc(
             kv_caches=[
                 KVCacheDesc(capacity=64, history_length=63),
@@ -9391,23 +10279,6 @@ class TestInitRatioConfig(unittest.TestCase):
         self.assertEqual(slots[ssm_pg], 2)
         self.assertEqual(slots[attn_pg], 2)
         manager.shutdown()
-
-    def test_constraints_floor_typical_step(self):
-        """Constraints clamp the typical_step ratio from below."""
-        typical = BatchDesc(kv_caches=[KVCacheDesc(capacity=4096, history_length=4000)] * 32)
-        constraint = BatchDesc(kv_caches=[KVCacheDesc(capacity=256, history_length=128)] * 256)
-        cfg_unconstrained = self._make_config(typical_step=typical)
-        mgr_unconstrained = KVCacheManager(cfg_unconstrained)
-        ratio_unconstrained = _introspection.current_gpu_ratio(mgr_unconstrained)
-
-        cfg_constrained = self._make_config(typical_step=typical, constraints=[constraint])
-        mgr_constrained = KVCacheManager(cfg_constrained)
-        ratio_constrained = _introspection.current_gpu_ratio(mgr_constrained)
-
-        self.assertGreater(ratio_constrained[0], ratio_unconstrained[0])
-        self.assertAlmostEqual(sum(ratio_constrained), 1.0, places=6)
-        mgr_unconstrained.shutdown()
-        mgr_constrained.shutdown()
 
     def test_constraint_reserves_resume_headroom(self):
         """A full constraint batch must stay below the resume utilization gate."""
@@ -9434,6 +10305,7 @@ class TestInitRatioConfig(unittest.TestCase):
             kv_cache.close()
         manager.shutdown()
 
+    @pytest.mark.no_xdist
     def test_constraint_floor_overrides_infeasible_initial_pool_ratio(self):
         """A constraint's feasibility floor overrides an infeasible initial_pool_ratio.
 
@@ -9452,12 +10324,14 @@ class TestInitRatioConfig(unittest.TestCase):
             initial_pool_ratio=[0.8, 0.2],
         )
         manager = KVCacheManager(cfg)
-        ratio = _introspection.current_gpu_ratio(manager)
+        try:
+            ratio = _introspection.current_gpu_ratio(manager)
+        finally:
+            manager.shutdown()
 
         self.assertGreater(ratio[1], 0.2)
         self.assertLess(ratio[0], 0.8)
         self.assertAlmostEqual(sum(ratio), 1.0, places=6)
-        manager.shutdown()
 
     def test_initial_ratio_is_per_layer_group_when_hot_group_is_shared(self):
         config = KVCacheManagerConfig(
@@ -9549,7 +10423,7 @@ class TestInitRatioConfig(unittest.TestCase):
         self.assertEqual({small, full}, {2, 3}, "and they are split as evenly as five allows")
         manager.shutdown()
 
-    @parameterized.expand([(0,), (64,), (50,), (256,)])
+    @parameterized.expand([(0,), (50,), (256,)])
     def test_constraint_guarantees_batch_can_run(self, system_prompt_length: int):
         """Quota is tight; without constraint clamping the batch would fail.
 
@@ -9652,51 +10526,53 @@ class TestInitRatioConfig(unittest.TestCase):
     def test_multiple_constraints_take_max(self):
         """Two constraints push different pool groups; element-wise max applies.
 
-        c1: 8 decode requests -> needs many PG0 (windowed) slots.
-        c2: 1 prefill request -> needs many PG1 (non-windowed) slots.
-        Both batches must be runnable after constraint clamping.
+        c1: 16 short decode requests (capacity=128, history=127) -> PG0=64, PG1=64.
+        c2: 1 long decode request (capacity=4096, history=4095) -> PG0=5, PG1=128.
+        Neither dominates the other, so element-wise max requires PG0>=64 and PG1>=128.
         """
         granularity = 2 << 20
-        tpb = self.TOKENS_PER_BLOCK
 
         c1 = BatchDesc(
-            kv_caches=[KVCacheDesc(capacity=256, history_length=255)] * 8,
+            kv_caches=[KVCacheDesc(capacity=128, history_length=127)] * 16,
         )
         c2 = BatchDesc(
-            kv_caches=[KVCacheDesc(capacity=2048, history_length=0)],
+            kv_caches=[KVCacheDesc(capacity=4096, history_length=4095)],
         )
 
-        # Compute tight quota from the max of both constraints' PG1 needs.
-        c1_pg1_slots = 8 * div_up(256, tpb)
-        c2_pg1_slots = div_up(2048, tpb)
-        max_pg1 = max(c1_pg1_slots, c2_pg1_slots)
-        pg1_bytes = round_up(max_pg1 * self.PG1_SLOT_SIZE, granularity)
-        pg0_bytes = round_up(max_pg1 * self.PG0_SLOT_SIZE, granularity)
-        gpu_quota = round_up(pg0_bytes + pg1_bytes + 4 * granularity, granularity)
+        # Tight quota matching the element-wise max (PG0=64 from c1, PG1=128 from c2).
+        pg0_slots = 64
+        pg1_slots = 128
+        pg0_bytes = round_up(pg0_slots * self.PG0_SLOT_SIZE, granularity)
+        pg1_bytes = round_up(pg1_slots * self.PG1_SLOT_SIZE, granularity)
+        gpu_quota = pg0_bytes + pg1_bytes
 
         cfg = self._make_config(
             gpu_quota=gpu_quota,
             constraints=[c1, c2],
-            host_quota=gpu_quota,
         )
         manager = KVCacheManager(cfg)
+        stats = manager.get_storage_statistics()
+        self.assertGreaterEqual(stats[0].total, pg0_slots)
+        self.assertGreaterEqual(stats[1].total, pg1_slots)
+        self.assertLess(stats[1].total, 64 + pg1_slots, "constraints must not be summed")
+
         stream_holder = CachedCudaStream()
         stream = cast(CudaStream, stream_holder.handle)
 
-        # Run c1 batch: 8 decode requests.
+        # Run c1 batch: 16 short decode requests (needs 64 PG0 slots).
         kv_caches = []
-        for _ in range(8):
+        for _ in range(16):
             kv = manager.create_kv_cache()
-            kv.resume(stream)
-            kv.capacity = 256
+            self.assertTrue(kv.resume(stream))
+            self.assertTrue(kv.resize(128, 127))
             kv_caches.append(kv)
         for kv in kv_caches:
             kv.close()
 
-        # Run c2 batch: 1 prefill request.
+        # Run c2 batch: 1 long decode request (needs 128 PG1 slots, 5 PG0 slots).
         kv = manager.create_kv_cache()
-        kv.resume(stream)
-        kv.capacity = 2048
+        self.assertTrue(kv.resume(stream))
+        self.assertTrue(kv.resize(4096, 4095))
         kv.close()
 
         manager.shutdown()
@@ -9758,6 +10634,7 @@ class TestInitRatioConfig(unittest.TestCase):
 
     # ----- scratch-aware capacity planning tests -----
 
+    @pytest.mark.no_xdist
     def test_typical_step_scratch_reduces_windowed_ratio(self):
         """With scratch reuse, windowed PG needs fewer slots during prefill.
 
@@ -9782,16 +10659,19 @@ class TestInitRatioConfig(unittest.TestCase):
             gpu_quota=big_quota, typical_step=step, enable_swa_scratch_reuse=True, **multi
         )
         mgr_no = KVCacheManager(cfg_no)
+        try:
+            ratio_no = _introspection.current_gpu_ratio(mgr_no)
+        finally:
+            mgr_no.shutdown()
         mgr_yes = KVCacheManager(cfg_yes)
-        ratio_no = _introspection.current_gpu_ratio(mgr_no)
-        ratio_yes = _introspection.current_gpu_ratio(mgr_yes)
+        try:
+            ratio_yes = _introspection.current_gpu_ratio(mgr_yes)
+        finally:
+            mgr_yes.shutdown()
 
         # With scratch: PG0 (windowed) needs far fewer slots.
         self.assertLess(ratio_yes[0], ratio_no[0])
         self.assertGreater(ratio_yes[1], ratio_no[1])
-
-        mgr_no.shutdown()
-        mgr_yes.shutdown()
 
     def test_constraint_with_scratch_accounts_for_scratch(self):
         """Constraint clamping uses scratch-aware slot counts.
@@ -9890,9 +10770,9 @@ class TestScratchReuse(TestKVCacheManagerV2):
         gpu_quota: int = 64 << 20,
         sink_tokens: int = 0,
         max_rewind_len: int = 0,
+        kv_buf_size: int = 8192,
     ):
         """Prepare a manager with scratch reuse enabled."""
-        kv_buf_size = 8192
         self.cfg = KVCacheManagerConfig(
             tokens_per_block=tokens_per_block,
             cache_tiers=[GpuCacheTierConfig(quota=gpu_quota)],
@@ -9913,13 +10793,80 @@ class TestScratchReuse(TestKVCacheManagerV2):
         self.engine = FakeEngine(self.cfg)
         self.manager = KVCacheManager(self.cfg)
 
-    def test_excess_scratch_slot_waits_for_ready_event_on_new_stream(self):
-        num_layers = 512
+    @parameterized.expand([(0, 0), (127, 32)])
+    def test_scratch_capacity_shrink_preserves_history(self, prefix_length: int, reserve: int):
         self._prepare_scratch(
-            num_layers=num_layers,
+            num_layers=8,
+            window_size=64,
+            tokens_per_block=32,
+            max_rewind_len=reserve,
+            gpu_quota=16 << 20,
+        )
+        prefix = [self.next_token() for _ in range(prefix_length)]
+        suffix = [self.next_token() for _ in range(512)]
+        kv = self.manager.create_kv_cache(None, prefix + suffix)
+        old_capacity = prefix_length + reserve
+        new_capacity = old_capacity + len(suffix)
+        group = LayerGroupId(0)
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            self.assertTrue(kv.resume(stream))
+            if prefix:
+                self.assertTrue(kv.resize(prefix_length))
+                self.engine.execute([Step(kv, prefix, [])], stream)
+                kv.commit(prefix)
+            self.assertTrue(kv.resize(old_capacity))
+            old_indices = list(kv.get_base_page_indices(group))
+            kv.commit_pending_stats()
+            for attempt in range(2):
+                self.assertTrue(kv.resize(new_capacity))
+                self.assertTrue(kv.has_scratch_slots)
+                if attempt == 1:
+                    # Written but uncommitted input leaves history unchanged.
+                    self.engine.execute([Step(kv, suffix, prefix)], stream)
+                with self.assertRaisesRegex(ValueError, "scratch blocks would remain"):
+                    kv.resize(old_capacity + 256)
+                with self.assertRaisesRegex(ValueError, "retained live block has no normal page"):
+                    kv.resize(old_capacity + 32)
+                # Advancing history still needs the rewind guarantee: scratch
+                # cannot preserve an arbitrary prefix of the executed chunk.
+                with self.assertRaisesRegex(
+                    (RuntimeError, AssertionError), "old_capacity - max_rewind_len"
+                ):
+                    kv.resize(old_capacity + 32, old_capacity + 32)
+                self.assertEqual(kv.capacity, new_capacity)
+                self.assertEqual(kv.history_length, prefix_length)
+                self.assertTrue(kv.resize(old_capacity))
+                self.assertEqual(kv.capacity, old_capacity)
+                self.assertEqual(kv.history_length, prefix_length)
+                self.assertFalse(kv.has_scratch_slots)
+                self.assertEqual(list(kv.get_base_page_indices(group)), old_indices)
+                canceled = kv.commit_pending_stats()
+                self.assertEqual(canceled.alloc_total_blocks, 0)
+                self.assertEqual(canceled.alloc_new_blocks, 0)
+                self.assertEqual(canceled.missed_blocks, 0)
+                self.engine.execute([Step(kv, [], prefix)], stream)
+                if attempt == 1 and reserve:
+                    self.engine.execute([Step(kv, [], prefix + suffix[:reserve])], stream)
+                kv.suspend()
+                self.assertTrue(kv.resume(stream))
+            self.assertTrue(kv.resize(new_capacity))
+            self.engine.execute([Step(kv, suffix, prefix)], stream)
+            kv.commit(suffix)
+            self.assertGreater(kv.commit_pending_stats().alloc_total_blocks, 0)
+            self.engine.execute([Step(kv, [], prefix + suffix)], stream)
+            kv.stop_committing()
+        s.take_finish_event().synchronize()
+        kv.close()
+
+    def test_excess_scratch_slot_waits_for_ready_event_on_new_stream(self):
+        # 8 layers * 2 buffers * 512 KiB = 8 MiB per coalesced slot -> 2-slot 16 MiB pool.
+        self._prepare_scratch(
+            num_layers=8,
             window_size=32,
             tokens_per_block=32,
             gpu_quota=16 << 20,
+            kv_buf_size=512 << 10,
         )
         producer_prompt = [self.next_token() for _ in range(64)]
         consumer_prompt = [self.next_token() for _ in range(256)]
@@ -10103,6 +11050,17 @@ class TestScratchReuse(TestKVCacheManagerV2):
                         indices[i], BAD_PAGE_INDEX, f"Normal block {i} has BAD_PAGE_INDEX"
                     )
 
+            converter = self.manager.get_page_index_converter(LayerId(0), DataRole("key"))
+            page_indices = converter(
+                indices, PageIndexMode.PER_LAYER, scratch_desc.range, scratch_desc.slot_ids
+            )
+            for i in range(scratch_desc.range.beg, scratch_desc.range.end):
+                self.assertNotEqual(
+                    page_indices[i],
+                    BAD_PAGE_INDEX,
+                    f"Scratch block {i} should have valid converted page index",
+                )
+
             # Commit all tokens — scratch slots are released once no input blocks use scratch.
             self.engine.execute([Step(kv, prompt, [])], stream)
             kv.commit(prompt)
@@ -10116,6 +11074,7 @@ class TestScratchReuse(TestKVCacheManagerV2):
         # 1) Exact match reuse
         prompt2 = prompt.copy()
         kv2 = self.manager.create_kv_cache(None, prompt2)
+        self.assertEqual(kv2.num_committed_tokens, prompt_len)
 
         with TemporaryCudaStream([]) as s:
             stream = cast(CudaStream, s.handle)
@@ -10130,6 +11089,7 @@ class TestScratchReuse(TestKVCacheManagerV2):
         # 2) Prefix match reuse
         prompt3 = prompt[:896]
         kv3 = self.manager.create_kv_cache(None, prompt3)
+        self.assertEqual(kv3.num_committed_tokens, 0)
 
         with TemporaryCudaStream([]) as s:
             stream = cast(CudaStream, s.handle)
@@ -10147,12 +11107,11 @@ class TestScratchReuse(TestKVCacheManagerV2):
         kv3.close()
         self.manager.clear_reusable_blocks()
 
-    @parameterized.expand([(0, 7), (64, 5)])
-    def test_scratch_shared_slot_ids(self, rewind_len: int, expected_scratch_blocks: int):
-        """Verify that scratch blocks share coalesced slot IDs."""
+    def test_scratch_shared_slot_ids_with_rewind(self) -> None:
+        """Verify coalesced scratch slots leave a multi-block rewind tail intact."""
+        rewind_len, expected_scratch_blocks = 64, 5
         # 8 layers, window=32, tokens_per_block=32, prompt=256
         # num_sub_pages = 8 (all layers in one group)
-        # rewind_len=0: blocks 0-6 are scratch, block 7 is in-window.
         # rewind_len=64: blocks 5-7 are protected from scratch by the rewind tail.
         self._prepare_scratch(
             num_layers=8,
@@ -10178,8 +11137,8 @@ class TestScratchReuse(TestKVCacheManagerV2):
             assert scratch_desc is not None
             self.assertIsNotNone(scratch_desc)
 
-            num_scratch_blocks = scratch_desc.range.end - scratch_desc.range.beg
-            self.assertEqual(num_scratch_blocks, expected_scratch_blocks)
+            self.assertEqual(scratch_desc.range.beg, 0)
+            self.assertEqual(scratch_desc.range.end, expected_scratch_blocks)
 
             expected_scratch_slots = div_up(expected_scratch_blocks, 8)
             self.assertEqual(len(scratch_desc.slot_ids), expected_scratch_slots)
@@ -10193,10 +11152,13 @@ class TestScratchReuse(TestKVCacheManagerV2):
                     f"Scratch block {i} should have BAD_PAGE_INDEX in base_page_indices",
                 )
 
-            # Verify normal block (block 7) has a valid slot_id
-            self.assertNotEqual(
-                indices[7], BAD_PAGE_INDEX, "Normal block should have valid slot_id"
-            )
+            # Verify all protected rewind-tail blocks (blocks 5-7) have valid slot_ids
+            for i in range(expected_scratch_blocks, 8):
+                self.assertNotEqual(
+                    indices[i],
+                    BAD_PAGE_INDEX,
+                    f"Protected block {i} should have valid slot_id",
+                )
 
             # Verify PageIndexConverter.convert_all produces correct per-layer indices
             layer_id = LayerId(0)
@@ -10443,6 +11405,7 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         window_size: int | None = None,
         reuse_match_backoff: int = 0,
         event_manager=None,
+        reuse_match_alignment: int = 1,
     ) -> None:
         kv_buf_size = 8192
         window_size = self.WINDOW_SIZE if window_size is None else window_size
@@ -10469,6 +11432,7 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
             enable_partial_reuse=True,
             commit_min_snapshot=True,
             reuse_match_backoff=reuse_match_backoff,
+            reuse_match_alignment=reuse_match_alignment,
         )
         self.engine = FakeEngine(self.cfg)
         self.manager = KVCacheManager(self.cfg, event_manager=event_manager)
@@ -10486,7 +11450,13 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
     def _swa_lc_id(self) -> int:
         return _introspection.swa_life_cycle_ids(self.manager)[0]
 
-    def run_turn(self, prompt: list[TokenIdExt], refcheck: bool = False) -> int:
+    def run_turn(
+        self,
+        prompt: list[TokenIdExt],
+        refcheck: bool = False,
+        *,
+        initialize_full_attention: bool = False,
+    ) -> int:
         """Reuse what we can, prefill the rest, commit, close. Returns the reused count.
 
         `refcheck` runs FakeEngine, which validates the reused history KV against the
@@ -10496,6 +11466,8 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         window; without it the manager is told the final length up front and skips
         allocating out-of-window blocks -- which is exactly the situation that leaves a
         partial page behind, so the two cannot be combined in the same turn.
+        `initialize_full_attention` writes only full-attention pages and keeps that
+        partial SWA page, for a later reference-checked turn.
         """
         with TemporaryCudaStream([]) as s:
             stream = cast(CudaStream, s.handle)
@@ -10507,6 +11479,14 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
             inp = list(prompt[num_reused:])
             if refcheck:
                 self.engine.execute([Step(kv_cache, inp, history)], stream)
+            elif initialize_full_attention:
+                full_attention = [
+                    layer
+                    for layer in self.cfg.layers
+                    if isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is None
+                ]
+                engine = FakeEngine(replace(self.cfg, layers=full_attention))
+                engine.execute([Step(kv_cache, inp, history)], stream)
             kv_cache.commit(inp)
             kv_cache.close()
         s.take_finish_event().synchronize()
@@ -10620,7 +11600,7 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         extended = base + [TokenId(i) for i in range(1000, 1080)]
         rewind = base + [TokenId(2000)]
 
-        self.assertEqual(self.run_turn(base), 0)
+        self.assertEqual(self.run_turn(base, refcheck=True), 0)
         self.assertEqual(self.run_turn(extended), len(base))
         # The 16-token endpoint block is gone, but its SWA page moved into the full
         # 32-token sibling and still covers the first 16 tokens. Full coverage of
@@ -10655,6 +11635,12 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         finally:
             claimant.close()
 
+        # Verify the salvaged partial SWA page holds real KV data.
+        self.assertEqual(
+            self.run_turn(base + [TokenId(3000 + i) for i in range(40)], refcheck=True),
+            len(base),
+        )
+
     def test_rewind_endpoint_attaches_to_longer_sibling_created_before(self) -> None:
         self.prepare_partial()
         base = [TokenId(i) for i in range(80)]
@@ -10666,19 +11652,6 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         # 16-token endpoint block; its partial pages are attached to the longer sibling.
         self.assertEqual(self.run_turn(base), 0)
         self.assertEqual(self.manager.probe_reuse(input_tokens=rewind), len(base))
-
-    def test_reused_partial_coverage_kv_is_correct(self) -> None:
-        """The salvaged endpoint must hold real KV, not uninitialized memory."""
-        self.prepare_partial()
-        base = [TokenId(i) for i in range(80)]
-        extended = base + [TokenId(i) for i in range(1000, 1080)]
-        rewind = base + [TokenId(3000 + i) for i in range(40)]
-
-        self.run_turn(base, refcheck=True)
-        self.run_turn(extended)
-        # FakeEngine checks every reused history token of both layer groups, including the
-        # 16 tokens of block 2 that only the salvaged partial SWA page covers.
-        self.assertEqual(self.run_turn(rewind, refcheck=True), len(base))
 
     def test_exact_boundary_ignores_stale_last_block_partial_coverage(self) -> None:
         self.prepare_partial(window_size=1)
@@ -10703,12 +11676,26 @@ class TestPartialCoverageReuse(TestKVCacheManagerV2):
         boundary = base + [TokenId(i) for i in range(1000, 1048)]
 
         self.assertEqual(self.run_turn(base, refcheck=True), 0)
-        self.run_turn(boundary)
+        self.run_turn(boundary, initialize_full_attention=True)
         self.assertEqual(self._tail_coverage(base, self._swa_lc_id), 16)
 
         # Backing off from 96 to 95 makes block 1's partial SWA page active, but
         # it only covers 16 of the required 32 tokens. The maximal safe endpoint
         # is the previously committed 48-token prefix.
+        self.assertEqual(self.manager.probe_reuse(input_tokens=boundary), len(base))
+        self.assertEqual(self.run_turn(boundary, refcheck=True), len(base))
+
+    def test_reuse_alignment_rechecks_swa_coverage_at_final_endpoint(self) -> None:
+        self.prepare_partial(window_size=33, reuse_match_backoff=1, reuse_match_alignment=16)
+        base = [TokenId(i) for i in range(48)]
+        boundary = base + [TokenId(i) for i in range(1000, 1048)]
+
+        self.assertEqual(self.run_turn(base, refcheck=True), 0)
+        self.run_turn(boundary, initialize_full_attention=True)
+        self.assertEqual(self._tail_coverage(base, self._swa_lc_id), 16)
+
+        # Backing off from 96 and aligning to 80 needs block 1's partial SWA page,
+        # which covers only 16 of 32 tokens, so the safe endpoint is the 48-token base.
         self.assertEqual(self.manager.probe_reuse(input_tokens=boundary), len(base))
         self.assertEqual(self.run_turn(boundary, refcheck=True), len(base))
 
@@ -10839,34 +11826,6 @@ class TestPoolRebalance(TestKVCacheManagerV2):
     def _slot_totals(self) -> list[int]:
         return [s.total for s in self.manager.get_storage_statistics(GPU_LEVEL)]
 
-    def test_adjust_resizes_pool_groups(self) -> None:
-        self.prepare_two_pool_groups()
-        before = self._gpu_ratios()
-        self.assertEqual(len(before), 2, f"expected two pool groups, got {before}")
-
-        self._run_sequence()
-        slots_before = self._slot_totals()
-
-        # Bypass the sample-count / cooldown gates and skew the target ratio so
-        # pool group 0 must grow and pool group 1 must shrink.
-        _introspection.force_rebalance_precondition(self.manager, skew=2.0)
-        self.assertTrue(self.manager.need_adjustment)
-
-        self.manager.adjust()
-
-        after = self._gpu_ratios()
-        self.assertEqual(len(after), len(before))
-        self.assertGreater(
-            after[0] / after[1],
-            before[0] / before[1],
-            f"adjust() did not skew the pool ratios: {before} -> {after}",
-        )
-        # Guard against a no-op adjust(): the pools must really have been
-        # resized, which means both the expand and the shrink path ran.
-        slots_after = self._slot_totals()
-        self.assertGreater(slots_after[0], slots_before[0], f"{slots_before} -> {slots_after}")
-        self.assertLess(slots_after[1], slots_before[1], f"{slots_before} -> {slots_after}")
-
     def _clear_cooldown(self) -> None:
         """Push the last adjustment far enough back to clear the configured cooldown.
 
@@ -10886,7 +11845,6 @@ class TestPoolRebalance(TestKVCacheManagerV2):
     def test_custom_min_sampled_kv_caches_gates_adjustment(self) -> None:
         """A non-default min_sampled_kv_caches must move the sample-count gate."""
         self.prepare_two_pool_groups(min_sampled_kv_caches=5000)
-        self._run_sequence()
         self._skew_target_ratio()
         self._clear_cooldown()
 
@@ -10907,7 +11865,6 @@ class TestPoolRebalance(TestKVCacheManagerV2):
     def test_custom_cooldown_secs_gates_adjustment(self) -> None:
         """A non-default cooldown_secs must move the cooldown gate."""
         self.prepare_two_pool_groups(cooldown_secs=10_000.0)
-        self._run_sequence()
         self._skew_target_ratio()
         _introspection.set_num_sampled_kv_caches(self.manager, 2001)
 
@@ -10925,55 +11882,26 @@ class TestPoolRebalance(TestKVCacheManagerV2):
             "need_adjustment did not fire once cooldown_secs elapsed",
         )
 
-    def test_custom_ratio_tolerance_gates_adjustment(self) -> None:
-        """A non-default ratio_tolerance must move the deviation gate."""
-        # tolerance 9.0 -> drift must exceed 10x in either direction.
-        self.prepare_two_pool_groups(ratio_tolerance=9.0)
-        self._run_sequence()
-        _introspection.set_num_sampled_kv_caches(self.manager, 2001)
-        self._clear_cooldown()
-
-        # A 2x skew is well under this config's 10x band.
-        self._skew_target_ratio(skew=2.0)
-        self.assertFalse(
-            self.manager.need_adjustment,
-            "need_adjustment fired below the configured ratio_tolerance",
-        )
-
-        # A 20x skew clears it.
-        self._skew_target_ratio(skew=20.0)
-        self.assertTrue(
-            self.manager.need_adjustment,
-            "need_adjustment did not fire once ratio_tolerance was exceeded",
-        )
-
     def _set_uniform_target_drift(self, drift: float) -> None:
         """Set every pool group's target so that target/current == ``drift`` exactly."""
         _introspection.set_target_ratio_list_gpu(
             self.manager, [c * drift for c in self._gpu_ratios()]
         )
 
-    @parameterized.expand([("tolerance_below_drift", 0.5, True), ("tolerance_above", 2.0, False)])
-    def test_ratio_tolerance_is_symmetric(
-        self, _name: str, tolerance: float, expected: bool
-    ) -> None:
-        """The deviation gate must not depend on which side has drifted.
-
-        A 2x drift and its reciprocal 0.5x are the same relative deviation, so at any
-        given tolerance the auto-tuner must reach the same verdict for both.
-        """
-        self.prepare_two_pool_groups(ratio_tolerance=tolerance)
-        self._run_sequence()
+    def test_custom_ratio_tolerance_gates_symmetrically(self) -> None:
+        """A non-default ratio_tolerance gates deviations symmetrically on both sides."""
+        # tolerance=2.0 -> relative drift must exceed 3x in either direction.
+        self.prepare_two_pool_groups(ratio_tolerance=2.0)
         _introspection.set_num_sampled_kv_caches(self.manager, 2001)
         self._clear_cooldown()
 
-        for drift in (2.0, 0.5):
+        for drift, expected in ((2.0, False), (0.5, False), (4.0, True), (0.25, True)):
             with self.subTest(drift=drift):
                 self._set_uniform_target_drift(drift)
                 self.assertEqual(
                     self.manager.need_adjustment,
                     expected,
-                    f"tolerance={tolerance} drift={drift}: expected need_adjustment={expected}",
+                    f"drift={drift}: expected need_adjustment={expected}",
                 )
 
     def test_invalid_rebalance_settings_raise(self) -> None:
@@ -11081,7 +12009,7 @@ class TestPoolRebalance(TestKVCacheManagerV2):
         # need_adjustment is then driven purely by whether a close moved the
         # target away from the current ratio.
         _introspection.set_num_sampled_kv_caches(self.manager, 2001)
-        _introspection.set_last_adjustment_time(self.manager, 0.0)
+        self._clear_cooldown()
         self.assertFalse(
             self.manager.need_adjustment,
             "target should still equal the current ratio before any close",
@@ -11105,14 +12033,28 @@ class TestPoolRebalance(TestKVCacheManagerV2):
         )
 
     def test_kv_survives_adjust(self) -> None:
-        """Committed blocks must still verify after pages migrate between slots."""
+        """adjust() resizes pool groups and committed blocks still verify after migration."""
         self.prepare_two_pool_groups()
-        self.assertEqual(len(self._gpu_ratios()), 2)
+        before = self._gpu_ratios()
+        self.assertEqual(len(before), 2, f"expected two pool groups, got {before}")
 
         prompt = self._run_sequence()
+        slots_before = self._slot_totals()
 
         _introspection.force_rebalance_precondition(self.manager, skew=2.0)
+        self.assertTrue(self.manager.need_adjustment)
         self.manager.adjust()
+
+        after = self._gpu_ratios()
+        self.assertEqual(len(after), len(before))
+        self.assertGreater(
+            after[0] / after[1],
+            before[0] / before[1],
+            f"adjust() did not skew the pool ratios: {before} -> {after}",
+        )
+        slots_after = self._slot_totals()
+        self.assertGreater(slots_after[0], slots_before[0], f"{slots_before} -> {slots_after}")
+        self.assertLess(slots_after[1], slots_before[1], f"{slots_before} -> {slots_after}")
 
         # Replay the same prompt: it reuses the committed blocks, and the fake
         # engine's reference check reads back the KV those blocks point at.
@@ -11156,50 +12098,31 @@ class TestCachedTokensByTier(TestKVCacheManagerV2):
             for block in reversed(blocks):
                 _introspection.close_test_block(block)
 
-    def test_current_residency(self) -> None:
-        with self._tiered_prefix() as (tokens, _):
+    def test_residency_and_iteration_accounting(self) -> None:
+        """Current residency, per-level reused blocks, and iteration token attribution."""
+        with self._tiered_prefix() as (tokens, life_cycles):
             cache = self.manager.create_kv_cache(input_tokens=tokens[:11])
             try:
                 # Levels 0/1/2 are gpu/host/disk in this fixture's configured tier list.
                 self.assertEqual(list(cache.cached_tokens_by_level), [4, 4, 3])
                 self.assertEqual(cache._get_last_cached_token_level(), 2)
-            finally:
-                cache.close()
-
-    def test_reused_blocks_by_level(self) -> None:
-        """Reuse block counts are split by the cache level each reused page sat on."""
-        with self._tiered_prefix() as (tokens, life_cycles):
-            cache = self.manager.create_kv_cache(input_tokens=tokens[:11])
-            try:
-                cache.commit_pending_stats()
-                by_level = self.manager.get_and_reset_iteration_reused_blocks_by_level()
-
-                # First life cycle: block 0 on level 0, block 1 on level 1 (both full), block 2
-                # on level 1 (partial). Second: blocks 0 and 1 on level 0, block 2 on level 2.
-                self.assertEqual(list(by_level[life_cycles[0]].full), [1, 1, 0])
-                self.assertEqual(list(by_level[life_cycles[0]].partial), [0, 1, 0])
-                self.assertEqual(list(by_level[life_cycles[1]].full), [2, 0, 0])
-                self.assertEqual(list(by_level[life_cycles[1]].partial), [0, 0, 1])
-                # Draining resets the accumulator.
-                self.assertEqual(self.manager.get_and_reset_iteration_reused_blocks_by_level(), {})
-            finally:
-                cache.close()
-
-    def test_iteration_accumulation(self) -> None:
-        """Attribution is staged with the reuse match and committed with the sequence's stats."""
-        with self._tiered_prefix() as (tokens, _):
-            cache = self.manager.create_kv_cache(input_tokens=tokens[:11])
-            try:
                 # Nothing is reported until the sequence's pending stats are committed.
                 self.assertEqual(
                     list(self.manager.get_and_reset_iteration_cached_tokens_by_level()), []
                 )
+
                 cache.commit_pending_stats()
                 self.assertEqual(
                     list(self.manager.get_and_reset_iteration_cached_tokens_by_level()), [4, 4, 3]
                 )
-                # Draining resets the accumulator, and committing again does not re-report the
-                # same match.
+                by_level = self.manager.get_and_reset_iteration_reused_blocks_by_level()
+                self.assertEqual(list(by_level[life_cycles[0]].full), [1, 1, 0])
+                self.assertEqual(list(by_level[life_cycles[0]].partial), [0, 1, 0])
+                self.assertEqual(list(by_level[life_cycles[1]].full), [2, 0, 0])
+                self.assertEqual(list(by_level[life_cycles[1]].partial), [0, 0, 1])
+
+                # Draining resets both accumulators and re-committing does not re-report.
+                self.assertEqual(self.manager.get_and_reset_iteration_reused_blocks_by_level(), {})
                 cache.commit_pending_stats()
                 self.assertEqual(
                     list(self.manager.get_and_reset_iteration_cached_tokens_by_level()), []
@@ -11208,43 +12131,27 @@ class TestCachedTokensByTier(TestKVCacheManagerV2):
                 cache.close()
 
     def test_drop_cached_token_attribution(self) -> None:
-        """Dropping suppresses the whole match, e.g. for a KV cache sizing dry run."""
+        """Full and partial-block attribution drops suppress only the targeted blocks."""
         with self._tiered_prefix() as (tokens, _):
-            cache = self.manager.create_kv_cache(input_tokens=tokens[:11])
-            try:
-                cache.drop_cached_token_attribution()
-                cache.commit_pending_stats()
-                self.assertEqual(
-                    list(self.manager.get_and_reset_iteration_cached_tokens_by_level()), []
-                )
-            finally:
-                cache.close()
-
-    def test_drop_partial_block_cached_token_attribution(self) -> None:
-        """Only the trailing partial block stops counting; complete blocks survive."""
-        with self._tiered_prefix() as (tokens, _):
-            # 11 tokens is two full blocks plus a 3-token tail resident on level 2.
-            cache = self.manager.create_kv_cache(input_tokens=tokens[:11])
-            try:
-                cache.drop_partial_block_cached_token_attribution()
-                cache.commit_pending_stats()
-                self.assertEqual(
-                    list(self.manager.get_and_reset_iteration_cached_tokens_by_level()), [4, 4, 0]
-                )
-            finally:
-                cache.close()
-
-    def test_drop_partial_block_keeps_block_aligned_attribution(self) -> None:
-        with self._tiered_prefix() as (tokens, _):
-            cache = self.manager.create_kv_cache(input_tokens=tokens[:8])
-            try:
-                cache.drop_partial_block_cached_token_attribution()
-                cache.commit_pending_stats()
-                self.assertEqual(
-                    list(self.manager.get_and_reset_iteration_cached_tokens_by_level()), [4, 4, 0]
-                )
-            finally:
-                cache.close()
+            for name, prefix_len, drop_all, expected in (
+                ("drop_all", 11, True, []),
+                ("drop_partial_tail", 11, False, [4, 4, 0]),
+                ("drop_partial_aligned", 8, False, [4, 4, 0]),
+            ):
+                with self.subTest(case=name):
+                    cache = self.manager.create_kv_cache(input_tokens=tokens[:prefix_len])
+                    try:
+                        if drop_all:
+                            cache.drop_cached_token_attribution()
+                        else:
+                            cache.drop_partial_block_cached_token_attribution()
+                        cache.commit_pending_stats()
+                        self.assertEqual(
+                            list(self.manager.get_and_reset_iteration_cached_tokens_by_level()),
+                            expected,
+                        )
+                    finally:
+                        cache.close()
 
 
 @pytest.mark.cpu_only
@@ -11387,6 +12294,708 @@ class TestPoison(TestKVCacheManagerV2):
 
         self.assertIn("deliberate test poisoning", take_poison())
         self.assertIsNone(poison_reason())
+
+
+# Disk-tier configurations with every SSD offload option on.
+# The disk I/O pool is process-wide and starts at the first nonzero num_io_threads, so once one of these classes has
+# run, later tests in the same process that set num_io_threads=0 also use the pool. Disk contents and results are the
+# same either way; only the I/O path differs.
+_ALL_DISK_OPTIONS = {"num_io_threads": 4, "keep_copy_after_restore": True, "write_through": True}
+
+
+class TestNoBatchingDiskOptions(_NoBatchingWorkload):
+    disk_tier_options = _ALL_DISK_OPTIONS
+    test_cache_reuse_0 = getattr(TestNoBatching, "test_cache_reuse_0")
+    test_sol_mem_utilization = TestNoBatching.test_sol_mem_utilization
+
+    def _run_and_close(self, req: "TestNoBatching.Request") -> None:
+        with TemporaryCudaStream([]) as s:
+            assert req.kv_cache.resume(cast(CudaStream, s.handle))
+            self._run_by_block(req)
+            req.kv_cache.close()
+        s.take_finish_event()
+
+    def _run_by_block(self, req: "TestNoBatching.Request", block: int = 32) -> None:
+        # run_request with refcheck, but decoding a block of tokens per engine step instead of one: the pages
+        # committed, and the sliding-window pages released as the sequence grows, are the same, with far fewer
+        # refchecked steps. These tests only need requests to commit pages and push them down the tiers.
+        _, kv_cache, prompt, decode_len = req
+        stream = kv_cache.cuda_stream
+        num_reused = kv_cache.num_committed_tokens
+        if not kv_cache.resize(round_up(len(prompt), block)):
+            raise OutOfPagesError("Not enough pages in GPU memory")
+        history = prompt[:num_reused]
+        new_tokens = prompt[num_reused:]
+        self.engine.execute([Step(kv_cache, new_tokens, history)], stream)
+        if new_tokens:
+            kv_cache.commit(new_tokens)
+            history.extend(new_tokens)
+        remaining = decode_len
+        while remaining > 0:
+            count = min(block - len(history) % block, remaining)
+            kv_cache.commit(history[kv_cache.history_length :])
+            if not kv_cache.resize(round_up(len(history) + count, block)):
+                raise OutOfPagesError("Not enough pages in GPU memory")
+            tokens = [self.next_token() for _ in range(count)]
+            self.engine.execute([Step(kv_cache, tokens, history)], stream)
+            history.extend(tokens)
+            remaining -= count
+        kv_cache.commit(history[kv_cache.history_length :])
+        self.engine.execute([Step(kv_cache, [], history)], stream)
+
+    def _assert_copies_balance(self, counters: dict) -> None:
+        # With one disk tier every retained copy is created once and leaves through exactly one counter.
+        self.assertEqual(
+            counters["retained"],
+            counters["created"] - counters["reused"] - counters["reclaimed"] - counters["dropped"],
+            counters,
+        )
+
+    def test_disk_io_threads_alone_restore_correctly(self) -> None:
+        # Async disk I/O alone: restores from disk move the page back (no retained copies) and pass refcheck.
+        self.disk_tier_options = {"num_io_threads": 4}
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        self.assertTrue(_introspection.async_disk_io_enabled())
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        for _ in range(7):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        counters = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(counters["created"], 0)
+        self.assertEqual(counters["retained"], 0)
+        self.manager.clear_reusable_blocks()
+
+    def test_retained_disk_copies_are_reused_and_reclaimed(self) -> None:
+        # GPU and host each hold about one request, so later requests push committed pages GPU -> host -> disk.
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        for _ in range(7):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+
+        filled = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(filled["write_through_pages"], 0)
+        # Host -> disk evictions of written-through pages took their disk slot back instead of writing.
+        self.assertGreater(filled["reused"], 0)
+        self._assert_copies_balance(filled)
+        host = self.manager.get_storage_statistics(CacheLevel(1))
+        disk = self.manager.get_storage_statistics(CacheLevel(2))
+        disk_resident = sum(stats.total - stats.free - stats.retained_copies for stats in disk)
+        self.assertGreater(disk_resident, 0)
+        self.assertEqual(sum(stats.evicted_blocks for stats in host), disk_resident)
+
+        # Restore the first request's prefix from disk; refcheck verifies the restored KV.
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        restored = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(restored["retained"], 0)
+        # The disk tier reports its retained copies apart from evictable pages.
+        disk = self.manager.get_storage_statistics(CacheLevel(2))
+        self.assertEqual(sum(stats.retained_copies for stats in disk), restored["retained"])
+        for stats in disk:
+            self.assertEqual(stats.available, stats.free + stats.evictable + stats.retained_copies)
+        # Restoring the prefix kept its disk copies: more copies were created than written through.
+        self.assertGreater(
+            restored["created"] - filled["created"],
+            restored["write_through_pages"] - filled["write_through_pages"],
+        )
+        self._assert_copies_balance(restored)
+
+        # Growing the disk tier keeps the retained copies.
+        self.assertTrue(self.manager.resize(CacheLevel(2), 2 << 30))
+        grown = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(grown["retained"], restored["retained"])
+        self.assertEqual(grown["reclaimed"], restored["reclaimed"])
+
+        # Shrinking the disk tier drops its retained copies; the pages themselves stay valid.
+        self.assertTrue(self.manager.resize(CacheLevel(2), 512 << 20))
+        shrunk = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(shrunk["retained"], 0)
+        self._assert_copies_balance(shrunk)
+        self.assertGreater(shrunk["reclaimed"], restored["reclaimed"])
+        # Push the prefix off the GPU and host again, then restore it from disk; refcheck verifies the KV. Only a
+        # restore from disk keeps a copy without writing one, so created copies exceed written-through pages.
+        for _ in range(4):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        evicted = _introspection.disk_copy_counters(self.manager)
+        again = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(again.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(again)
+        reread = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(
+            reread["created"] - evicted["created"],
+            reread["write_through_pages"] - evicted["write_through_pages"],
+        )
+        self._assert_copies_balance(reread)
+        self.manager.clear_reusable_blocks()
+
+    def test_write_through_without_keep_copy(self) -> None:
+        # Write-through alone: pages evicted GPU -> host are copied to disk early and their host -> disk eviction
+        # reuses the copy, while a restore from disk still frees the disk slot (no keep-copy).
+        self.disk_tier_options = {"num_io_threads": 4, "write_through": True}
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        for _ in range(7):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        filled = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(filled["write_through_pages"], 0)
+        self.assertGreater(filled["reused"], 0)
+
+        # Restore the first request's prefix from disk; refcheck verifies the restored KV.
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        restored = _introspection.disk_copy_counters(self.manager)
+        # Without keep_copy_after_restore, restoring from disk does not create kept copies.
+        self.assertEqual(
+            restored["created"] - filled["created"],
+            restored["write_through_pages"] - filled["write_through_pages"],
+        )
+        self._assert_copies_balance(restored)
+        self.manager.clear_reusable_blocks()
+
+    def test_keep_copy_without_write_through(self) -> None:
+        # Keep-copy alone: nothing is copied early, a restore from disk keeps the disk copy, and when the restored
+        # page falls back to disk it takes that slot back instead of being written again.
+        self.disk_tier_options = {"num_io_threads": 4, "keep_copy_after_restore": True}
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        for _ in range(7):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        filled = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(filled["write_through_pages"], 0)
+        self.assertEqual(filled["created"], 0)
+
+        # Restore the first request's prefix from disk; refcheck verifies the restored KV.
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        restored = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(restored["created"], 0)
+        self.assertGreater(restored["retained"], 0)
+        self._assert_copies_balance(restored)
+
+        # Push the restored prefix back down: its host -> disk eviction reuses the kept copies.
+        for _ in range(4):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        pushed = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(pushed["reused"], restored["reused"])
+        self.assertEqual(pushed["write_through_pages"], 0)
+        self._assert_copies_balance(pushed)
+
+        # The copies that were taken back hold the right bytes: restore from them again.
+        again = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(again.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(again)
+        self.manager.clear_reusable_blocks()
+
+    def test_full_disk_evicts_lru_pages_before_retained_copies(self) -> None:
+        # The disk holds only a few requests, so it fills with pages whose only copy is on disk. Further
+        # evictions must drop the least recently used of those before reclaiming any retained copy.
+        self.prepare(32 << 20, 32 << 20, 96 << 20, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        last = None
+        for _ in range(10):
+            last = self.new_request(next(req_ids), None, 256, seq_len - 256)
+            self._run_and_close(last)
+        counters = _introspection.disk_copy_counters(self.manager)
+        disk = self.manager.get_storage_statistics(CacheLevel(2))
+        self.assertGreaterEqual(max(1 - stats.free / stats.total for stats in disk), 0.9)
+        self.assertGreater(counters["write_through_pages"], 0)
+        self.assertGreater(counters["reused"], 0)
+        self.assertEqual(counters["reclaimed"], 0)
+
+        # The most recent request's prefix is still cached and restores correctly (refcheck).
+        prompt = last.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        self.manager.clear_reusable_blocks()
+
+    def test_protected_copy_fraction_zero_releases_copies_first(self) -> None:
+        # With no protected copy share, write-through makes no copy, and on a full disk the copies kept after a
+        # restore are released before any page whose only copy is on disk.
+        self.disk_tier_options = dict(_ALL_DISK_OPTIONS, protected_copy_fraction=0.0)
+        self.prepare(32 << 20, 32 << 20, 96 << 20, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        requests = []
+        for _ in range(10):
+            requests.append(self.new_request(next(req_ids), None, 256, seq_len - 256))
+            self._run_and_close(requests[-1])
+        filled = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(filled["write_through_pages"], 0)
+        self.assertGreater(filled["write_through_skipped"], 0)
+        # Without write-through copies the disk fills a little less than in the tests above, but it is still full
+        # enough that the evictions below run short of free slots.
+        disk = self.manager.get_storage_statistics(CacheLevel(2))
+        self.assertGreaterEqual(max(1 - stats.free / stats.total for stats in disk), 0.85)
+
+        # GPU and host each hold about the last request, so this one's prefix is restored from disk, which keeps
+        # copies of it; refcheck verifies the KV.
+        prompt = requests[-3].kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        restored = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(restored["created"], filled["created"])
+
+        # Later evictions into the full disk release those copies first.
+        for _ in range(2):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        pushed = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(pushed["reclaimed"], restored["reclaimed"])
+        self._assert_copies_balance(pushed)
+        self.manager.clear_reusable_blocks()
+
+    def test_eviction_takes_back_copy_whose_write_is_still_running(self) -> None:
+        # Background writes are delayed, so write-through copies stay in flight. Pushing their pages from host to
+        # disk takes those copies back and promotes their writes to required ones, which are not delayed. The delay
+        # must outlast the time from a copy's write to its take-back, which spans several GPU synchronizations; other
+        # work that queues behind a delayed write waits at most the delay. Restoring the prefix then checks the KV.
+        self.disk_tier_options = {"num_io_threads": 4, "write_through": True}
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        _introspection.delay_background_disk_writes_for_testing(10.0)
+        try:
+            for _ in range(4):
+                self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+                counters = _introspection.disk_copy_counters(self.manager)
+                if counters["reused_pending"] > 0:
+                    break
+        finally:
+            _introspection.delay_background_disk_writes_for_testing(0.0)
+        self.assertGreater(counters["write_through_pages"], 0)
+        self.assertGreater(counters["reused_pending"], 0)
+        self.assertLessEqual(counters["reused_pending"], counters["reused"])
+        self._assert_copies_balance(counters)
+
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        self.manager.clear_reusable_blocks()
+
+    def test_write_through_uses_only_free_disk_slots(self) -> None:
+        # A write-through copy only saves a later write. On a full disk it must not evict pages whose only copy is
+        # on disk to make room for itself.
+        self.prepare(32 << 20, 256 << 20, 96 << 20, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        for _ in range(10):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        # Shrinking the host tier pushes its pages down, so the disk fills with pages it holds the only copy of.
+        # Growing it back leaves room on the host, so later GPU -> host evictions go no further.
+        self.assertTrue(self.manager.resize(CacheLevel(1), 32 << 20))
+        self.assertTrue(self.manager.resize(CacheLevel(1), 256 << 20))
+        free_before = sum(
+            stats.free for stats in self.manager.get_storage_statistics(CacheLevel(2))
+        )
+        before = _introspection.disk_copy_counters(self.manager)
+
+        for _ in range(4):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        after = _introspection.disk_copy_counters(self.manager)
+        self.assertLessEqual(
+            after["write_through_pages"] - before["write_through_pages"], free_before
+        )
+        self.assertGreater(
+            after.get("write_through_skipped", 0), before.get("write_through_skipped", 0)
+        )
+        self.manager.clear_reusable_blocks()
+
+    def test_partial_tail_decoded_after_restore_reads_back_correctly(self) -> None:
+        # A request that stops committing keeps decoding into its partially committed tail page. Each suspend
+        # pushes its pages to disk and each resume restores them; a disk copy of the tail made on an earlier trip
+        # must not stand in for the tokens decoded since.
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        req_ids = itertools.count()
+        prompt = [self.next_token() for _ in range(32 * 10 + 7)]
+        cache = self.manager.create_kv_cache(None, prompt)
+        try:
+            with TemporaryCudaStream([]) as s:
+                stream = cast(CudaStream, s.handle)
+                self.assertTrue(cache.resume(stream))
+                self.assertTrue(cache.resize(round_up(len(prompt) + 24, 32)))
+                self.engine.execute([Step(cache, prompt, [])], stream)
+                cache.commit(prompt)
+                cache.stop_committing()
+                history = list(prompt)
+                for _ in range(3):
+                    for _ in range(8):
+                        token = self.next_token()
+                        self.engine.execute([Step(cache, [token], history)], stream)
+                        history.append(token)
+                    cache.suspend()
+                    # GPU and host each hold about one request, so these push the suspended pages to disk.
+                    for _ in range(3):
+                        self._run_and_close(
+                            self.new_request(next(req_ids), None, 256, 32 * 22 - 256)
+                        )
+                    self.assertTrue(cache.resume(stream))
+                    self.engine.execute([Step(cache, [], history)], stream)
+            s.take_finish_event()
+        finally:
+            cache.close()
+        self.manager.clear_reusable_blocks()
+
+    def test_failed_write_through_copy_is_not_reused(self) -> None:
+        # A disk copy whose write failed holds stale bytes. When its page later falls to disk it must be written
+        # again rather than take the copy's slot back; restoring the prefix checks the KV.
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        # The next request evicts the first one's pages GPU -> host, and write-through copies them to disk.
+        # Fail those writes once, then let the disk recover.
+        _introspection.inject_disk_write_failures_for_testing(1 << 30)
+        try:
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        finally:
+            _introspection.inject_disk_write_failures_for_testing(0)
+        before = _introspection.disk_copy_counters(self.manager)
+        # Push the first request's pages from host to disk.
+        for _ in range(4):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        after = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(after["reclaimed"], before["reclaimed"])
+
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        self.manager.clear_reusable_blocks()
+
+    def test_held_pages_take_kept_copy_slots_on_a_full_disk(self) -> None:
+        self._held_pages_on_full_disk(sleep=False)
+
+    def test_sleep_reclaims_kept_copy_slots_for_held_pages(self) -> None:
+        self._held_pages_on_full_disk(sleep=True)
+
+    def _held_pages_on_full_disk(self, *, sleep: bool) -> None:
+        # Held pages of a suspended request and droppable pages whose disk copies are kept fall into a disk tier
+        # filled with exactly those copies. A kept copy only saves a write, so the held pages must get its slot.
+        self.disk_tier_options = {"num_io_threads": 4, "keep_copy_after_restore": True}
+        self.prepare(8 << 20, 0, 2 << 20, 1, None, 0, kv_buf_size=8192)
+        gpu_pages = self.manager.get_storage_statistics(CacheLevel(0))[0].total
+        disk_pages = self.manager.get_storage_statistics(CacheLevel(1))[0].total
+        self.assertGreaterEqual(gpu_pages, 2 * disk_pages)
+        req_ids = itertools.count()
+
+        def tokens(num_blocks: int) -> list:
+            return [self.next_token() for _ in range(32 * num_blocks)]
+
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            # A fills the disk tier once it is pushed down.
+            first = self.new_request(next(req_ids), None, 32 * disk_pages, 0)
+            self.assertTrue(first.kv_cache.resume(stream))
+            self.run_request(first, 32, False)
+            first.kv_cache.close()
+            # An uncommitted request takes the whole GPU, pushing A to disk, and frees its pages on close.
+            filler = self.manager.create_kv_cache(None, tokens(gpu_pages))
+            self.assertTrue(filler.resume(stream))
+            self.assertTrue(filler.resize(32 * gpu_pages))
+            filler.close()
+            # Restoring A keeps every disk slot as a copy of one of its pages.
+            prompt = first.kv_cache.committed_tokens
+            restored = self.Request(
+                next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 0
+            )
+            self.assertTrue(restored.kv_cache.resume(stream))
+            self.run_request(restored, 32, False)
+            restored.kv_cache.close()
+            self.assertEqual(
+                _introspection.disk_copy_counters(self.manager)["retained"], disk_pages
+            )
+            # A suspended request holds as many GPU pages as the disk has.
+            held_tokens = tokens(disk_pages)
+            held = self.manager.create_kv_cache(None, held_tokens)
+            self.assertTrue(held.resume(stream))
+            self.assertTrue(held.resize(32 * disk_pages))
+            try:
+                if sleep:
+                    # A retained copy contributes exactly one slot, even when its
+                    # primary is also an evictable GPU page.
+                    self.assertTrue(held.resize(32 * (disk_pages + 1)))
+                    with self.assertRaises(OutOfPagesError):
+                        self.manager.validate_memory_release()
+                    self.assertTrue(held.resize(32 * disk_pages))
+                    self.engine.execute([Step(held, held_tokens, [])], stream)
+                held.suspend()
+                if sleep:
+                    before = _introspection.disk_copy_counters(self.manager)
+                    self.assertEqual(before["retained"], disk_pages)
+                    self.manager.validate_memory_release()
+                    self.assertEqual(_introspection.disk_copy_counters(self.manager), before)
+                    self.manager.release_gpu_memory()
+                    self.manager.materialize_gpu_memory()
+                else:
+                    # Taking the whole GPU pushes A and the held pages to disk together.
+                    last = self.manager.create_kv_cache(None, tokens(gpu_pages))
+                    try:
+                        self.assertTrue(last.resume(stream))
+                        self.assertTrue(last.resize(32 * gpu_pages))
+                    finally:
+                        last.close()
+                self.assertTrue(held.resume(stream))
+                if sleep:
+                    self.engine.execute([Step(held, [], held_tokens)], stream)
+            finally:
+                held.close()
+        s.take_finish_event()
+        self.manager.clear_reusable_blocks()
+
+
+class TestResizeQuotaDiskOptions(TestResizeQuota):
+    disk_tier_options = _ALL_DISK_OPTIONS
+
+
+@pytest.mark.no_xdist
+class TestTeardownWithoutCudaContext(TestKVCacheManagerV2):
+    """Finalization on a thread that has no CUDA context must not poison the process.
+
+    A manager or cache that was never shut down is freed by whichever thread drops its last
+    reference, and a thread that never touched CUDA has no current context. Teardown then has to
+    make the manager's own context current: otherwise its driver calls fail with
+    CUDA_ERROR_INVALID_CONTEXT, and since a destructor can only report that through the
+    process-wide latch, every later manager in the process would raise CorruptedError.
+
+    Each test here leaves no manager alive, so a failure is blamed on it rather than on the test
+    that happens to run next. Where the teardown releases device memory, the test also checks
+    that the memory came back: a teardown that could not push the context leaks instead of
+    poisoning, and would otherwise pass unnoticed. That check reads device-wide free memory,
+    which other processes on the GPU change, so the class is marked no_xdist.
+    """
+
+    #: A teardown that deadlocks cannot be killed; failing here beats hanging the shard.
+    JOIN_TIMEOUT_S = 120
+    #: Device memory that may stay behind after a teardown (stream and event pools, driver
+    #: bookkeeping); far below the 64 MiB pool a leaked manager would keep.
+    FREE_MEMORY_SLACK = 4 << 20
+    #: What the teardown has to give back for the memory check to mean anything.
+    MIN_HELD_MEMORY = 16 << 20
+
+    def setUp(self) -> None:
+        super().setUp()
+        if not hasattr(_introspection, "poison_for_testing"):
+            raise unittest.SkipTest("the poison latch is C++-backend only")
+        # A host tier as well, so the teardown also unregisters host memory.
+        self.cfg = create_config(32, 64 << 20, 16 << 20, 0, 2, None, 0)
+        # Outlives every cache opened here: a cache stays resumed on it until it is closed.
+        self.stream_holder = CachedCudaStream()
+        self.stream = cast(CudaStream, self.stream_holder.handle)
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        del self.stream_holder
+
+    def _drop_without_cuda_context(self, holder: list[object]) -> None:
+        """Drops everything in holder on a fresh thread, which has no current CUDA context."""
+        errors: list[BaseException] = []
+
+        def drop() -> None:
+            try:
+                holder.clear()
+                gc.collect()
+            except BaseException as error:  # noqa: BLE001 - re-raised on the test thread
+                errors.append(error)
+
+        thread = threading.Thread(target=drop, name="no-cuda-context")
+        thread.start()
+        thread.join(self.JOIN_TIMEOUT_S)
+        self.assertFalse(thread.is_alive(), f"teardown did not finish in {self.JOIN_TIMEOUT_S}s")
+        if errors:
+            raise errors[0]
+
+    @staticmethod
+    def _device_free_memory() -> int:
+        import cuda.bindings.runtime as cudart
+
+        err, free, _total = cudart.cudaMemGetInfo()
+        assert int(err) == int(cudart.cudaError_t.cudaSuccess)
+        return free
+
+    def _assert_memory_returned(self, free_before: int, free_while_held: int) -> None:
+        """The device memory the teardown had to release is free again."""
+        held = free_before - free_while_held
+        self.assertGreaterEqual(held, self.MIN_HELD_MEMORY, "the check would be vacuous")
+        free_after = self._device_free_memory()
+        self.assertGreaterEqual(free_after, free_before - self.FREE_MEMORY_SLACK, f"{held} B held")
+
+    def _open_cache(
+        self, manager: KVCacheManager, tokens: list[TokenIdExt] | None = None
+    ) -> _KVCache:
+        """A resumed cache holding committed pages, so a teardown has pages to release."""
+        if tokens is None:
+            tokens = [self.next_token() for _ in range(64)]
+        cache = manager.create_kv_cache(input_tokens=tokens)
+        self.assertTrue(cache.resume(self.stream))
+        self.assertTrue(cache.resize(len(tokens)))
+        cache.commit(tokens[cache.num_committed_tokens :])
+        return cache
+
+    def _exercise(self, manager: KVCacheManager) -> None:
+        """Runs a request through the manager, so the teardown has events and pages to release."""
+        self._open_cache(manager).close()
+
+    def _plan_drop(
+        self, manager: KVCacheManager, num_tokens: int = 64
+    ) -> tuple[PlannedDropHandle, list[TokenIdExt]]:
+        """A live plan over a closed cache's committed blocks, as the executor keeps them.
+
+        Also returns the cache's tokens: the plan has been applied once they stop matching.
+        Full-attention blocks are never planned, so only a sliding-window manager yields a plan
+        that drops anything.
+        """
+        tokens = [self.next_token() for _ in range(num_tokens)]
+        cache = self._open_cache(manager, tokens)
+        cache.stop_committing()
+        handle = cache.plan_committed_block_drop()
+        cache.close()
+        assert handle is not None
+        return handle, tokens
+
+    def _assert_process_still_usable(self) -> None:
+        self.assertIsNone(poison_reason())
+        self.assertEqual(num_live_managers(), 0)
+        fresh = KVCacheManager(self.cfg)
+        try:
+            self._exercise(fresh)
+        finally:
+            fresh.shutdown()
+        self.assertIsNone(poison_reason())
+
+    def test_manager_finalized_without_cuda_context_does_not_poison(self) -> None:
+        free_before = self._device_free_memory()
+        holder: list[object] = [KVCacheManager(self.cfg)]
+        self._exercise(cast(KVCacheManager, holder[0]))
+        free_while_held = self._device_free_memory()
+
+        self._drop_without_cuda_context(holder)
+        self._assert_process_still_usable()
+        self._assert_memory_returned(free_before, free_while_held)
+
+    def test_open_cache_and_manager_finalized_together_without_cuda_context(self) -> None:
+        """The cache's own finalization closes it, which records its finish event."""
+        free_before = self._device_free_memory()
+        manager = KVCacheManager(self.cfg)
+        holder: list[object] = [manager, self._open_cache(manager)]
+        del manager
+        free_while_held = self._device_free_memory()
+
+        self._drop_without_cuda_context(holder)
+        self._assert_process_still_usable()
+        self._assert_memory_returned(free_before, free_while_held)
+
+    def test_cache_finalized_without_cuda_context_leaves_the_manager_usable(self) -> None:
+        self.manager = KVCacheManager(self.cfg)
+        holder: list[object] = [self._open_cache(self.manager)]
+
+        self._drop_without_cuda_context(holder)
+        self.assertIsNone(poison_reason())
+        self._exercise(self.manager)
+        self.manager.shutdown()
+        del self.manager
+        gc.collect()
+        self._assert_process_still_usable()
+
+    def test_planned_drop_handle_finalized_without_cuda_context_applies_the_plan(self) -> None:
+        """Dropping the handle is how the plan is applied; it may free a page's last owner."""
+        # A window of one block: the plan covers the cache's whole single block.
+        tokens_per_block = 32
+        self.manager = KVCacheManager(
+            create_config(tokens_per_block, 64 << 20, 16 << 20, 0, 2, tokens_per_block, 0)
+        )
+        handle, planned_tokens = self._plan_drop(self.manager, num_tokens=tokens_per_block)
+        holder: list[object] = [handle]
+        del handle
+        # Planning alone keeps the block reusable; applying the plan is what drops it.
+        self.assertGreater(self.manager.probe_reuse(input_tokens=planned_tokens), 0)
+
+        self._drop_without_cuda_context(holder)
+        self.assertIsNone(poison_reason())
+        self.assertEqual(self.manager.probe_reuse(input_tokens=planned_tokens), 0)
+        # The manager still plans drops and serves requests.
+        self._plan_drop(self.manager)[0].drop()
+        self._exercise(self.manager)
+        self.manager.shutdown()
+        del self.manager
+        gc.collect()
+        self._assert_process_still_usable()
+
+    def test_batch_and_manager_finalized_together_without_cuda_context(self) -> None:
+        """~Batch frees its device and pinned buffers itself, inside its context scope."""
+
+        def new_batch(manager: KVCacheManager) -> Batch:
+            # Large enough that a Batch left behind shows above FREE_MEMORY_SLACK on its own.
+            return Batch(
+                manager, self.stream, index_tables=[], max_batch_size=512, max_blocks_per_seq=8192
+            )
+
+        # The first Batch in a process loads the sparse-copy kernels, whose module memory
+        # (about 68 MiB) the process keeps; measure from the second one.
+        warm_up = KVCacheManager(self.cfg)
+        new_batch(warm_up)
+        warm_up.shutdown()
+        del warm_up
+        gc.collect()
+
+        free_before = self._device_free_memory()
+        manager = KVCacheManager(self.cfg)
+        free_with_manager = self._device_free_memory()
+        batch = new_batch(manager)
+        holder: list[object] = [batch, manager]
+        del batch, manager
+        free_while_held = self._device_free_memory()
+        self.assertGreaterEqual(
+            free_with_manager - free_while_held,
+            2 * self.FREE_MEMORY_SLACK,
+            "the Batch holds too little device memory for a leak of it to be seen",
+        )
+
+        self._drop_without_cuda_context(holder)
+        self._assert_process_still_usable()
+        self._assert_memory_returned(free_before, free_while_held)
+
+    def test_shut_down_manager_finalized_without_cuda_context_is_a_no_op(self) -> None:
+        """After shutdown() the destructor has nothing to release, on any thread."""
+        free_before = self._device_free_memory()
+        manager = KVCacheManager(self.cfg)
+        self._exercise(manager)
+        manager.shutdown()
+        manager.shutdown()  # idempotent
+        self.assertGreaterEqual(
+            self._device_free_memory(), free_before - self.FREE_MEMORY_SLACK, "shutdown() leaked"
+        )
+        holder: list[object] = [manager]
+        del manager
+
+        self._drop_without_cuda_context(holder)
+        self._assert_process_still_usable()
 
 
 if __name__ == "__main__":

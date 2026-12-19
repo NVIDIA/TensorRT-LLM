@@ -294,7 +294,7 @@ def test_capabilities_fields_defaults_and_validation():
     assert list(fields) == ["fetch", "publish", "cancel"]
     assert fields["fetch"] is fields["publish"] is dataclasses.MISSING
     assert fields["cancel"] is False
-    assert capabilities.__dataclass_params__.frozen
+    assert vars(capabilities)["__dataclass_params__"].frozen
     caps = capabilities(fetch=True, publish=False)
     assert [name for name in dir(caps) if not name.startswith("_")] == sorted(fields)
     assert caps.cancel is False
@@ -308,7 +308,8 @@ def test_capabilities_fields_defaults_and_validation():
 def test_outcome_fields_and_identity():
     """Equal masks do not make two outcomes one, and an outcome hashes as itself."""
     assert [f.name for f in dataclasses.fields(Outcome)] == ["delivered_masks", "fault"]
-    assert Outcome.__dataclass_params__.frozen and not Outcome.__dataclass_params__.eq
+    params = vars(Outcome)["__dataclass_params__"]
+    assert params.frozen and not params.eq
     view = _keyed_view(2)
     first, second = Outcome.for_view(view), Outcome.for_view(view)
     public = [name for name in dir(first) if not name.startswith("_")]
@@ -550,6 +551,7 @@ def test_the_import_scan_sees_every_kind_of_import(tmp_path):
 def test_is_last_has_no_default():
     """Getting it wrong ends a transfer early and in silence, so it cannot be left out."""
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         Chunk(
             block_ids_per_layer_groups=[],
             kind_per_layer_group=[],
@@ -611,6 +613,7 @@ def test_cancelled_is_pending_until_told_otherwise():
 def test_failed_states_what_is_owed():
     """A failure has no default for ``reports_pending``: nobody can guess it for the caller."""
     with pytest.raises(TypeError):
+        # pyrefly: ignore [missing-argument]
         Failed(reason="x")
 
 
