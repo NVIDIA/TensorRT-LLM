@@ -360,3 +360,194 @@ def test_tep4_w4c2_fast_parity_1000x_aba_and_48l_interleaved():
     import torch.multiprocessing as mp
 
     mp.spawn(_tep4_w4c2_worker, args=(_free_port(),), nprocs=4, join=True)
+
+
+@pytest.mark.cpu_only
+def test_m8_max_rows_env_and_epilogue_geometry(monkeypatch):
+    assert t5.TEP_GEMV_AR_MAX_ROWS_ENV == "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_MAX_ROWS"
+    monkeypatch.delenv(t5.TEP_GEMV_AR_MAX_ROWS_ENV, raising=False)
+    assert t5.resolve_gemv_ar_max_rows() == 4
+    monkeypatch.setenv(t5.TEP_GEMV_AR_MAX_ROWS_ENV, "8")
+    assert t5.resolve_gemv_ar_max_rows() == 8
+    assert t5._peer_stride_bytes(20, 4) == 256
+    assert t5._peer_stride_bytes(20, 8) == 384
+    assert t5._peer_stride_bytes(32, 8) == 512
+
+    for k, world in ((768, 8), (1536, 4)):
+        k_c20_m8 = t5._GemvLamportArKernel(
+            rank=0, world=world, rows=8, k=k, cols_per_cta=20, cols_per_group=5,
+            smem_cols=0, use_pdl=True, early=False, min_blocks=1, max_rows=8,
+        )
+        assert k_c20_m8.n_scatter == 40
+        assert k_c20_m8.epilogue_threads == 64
+        assert k_c20_m8.peer_stride_bytes == 384
+
+        k_c32_m8 = t5._GemvLamportArKernel(
+            rank=0, world=world, rows=8, k=k, cols_per_cta=32, cols_per_group=2,
+            smem_cols=0, use_pdl=True, early=False, min_blocks=1, max_rows=8,
+        )
+        assert k_c32_m8.n_scatter == 32
+        assert k_c32_m8.epilogue_threads == 32
+        assert k_c32_m8.peer_stride_bytes == 512
+
+
+def _tep4_m8_worker(rank: int, port: int):
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["TRTLLM_ENABLE_PDL"] = "1"
+    os.environ[t5.TEP_GEMV_AR_FAST_ENV] = "1"
+    os.environ[t5.TEP_GEMV_AR_MAX_ROWS_ENV] = "8"
+    dist.init_process_group("nccl", rank=rank, world_size=4)
+    try:
+        for cols_opt in (None, 32):
+            op = t5.build(rank, 1536, use_pdl=True, world=4, cols_per_cta=cols_opt, max_rows=8)
+            assert op.max_rows == 8
+            gen = torch.Generator(device=dev).manual_seed(9900 + rank + (cols_opt or 20))
+            w_t = torch.randn(t5.HIDDEN, 1536, generator=gen, device=dev).to(torch.bfloat16).t()
+            # Bitwise 0-diff parity for every M=1..8 incl. -0.0 and cancellation
+            for m in (1, 2, 4, 5, 6, 7, 8):
+                x = torch.randn(m, 1536, generator=gen, device=dev).to(torch.bfloat16)
+                if m == 8:
+                    x[0].zero_()
+                got = op(x, w_t)
+                part = t5._bf16_gemv_pdl_chunked(x, w_t)
+                gathered = [torch.empty_like(part) for _ in range(4)]
+                dist.all_gather(gathered, part)
+                want = finar.tp_sum_reference(gathered)
+                diff = int((got.view(torch.int16) != want.view(torch.int16)).sum())
+                assert diff == 0, f"cols={cols_opt} M={m} rank={rank} diff={diff}"
+            # 1,000x mixed-M CUDA-graph ABA stress (non-multiple-of-3 seam + rotating skew)
+            seq = (8, 4, 1, 8, 5, 7, 2, 8)
+            xs = [torch.randn(m, 1536, generator=gen, device=dev).to(torch.bfloat16) for m in seq]
+            wants = []
+            for x in xs:
+                part = t5._bf16_gemv_pdl_chunked(x, w_t)
+                g_l = [torch.empty_like(part) for _ in range(4)]
+                dist.all_gather(g_l, part)
+                wants.append(finar.tp_sum_reference(g_l))
+            stream = torch.cuda.Stream(device=dev)
+            outs = []
+            with torch.cuda.stream(stream):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=stream):
+                    for idx, x in enumerate(xs):
+                        if (idx + rank) % 4 == 0:
+                            torch.cuda._sleep(4000)
+                        outs.append(op(x, w_t))
+            torch.cuda.synchronize(dev)
+            dist.barrier()
+            for _ in range(125):  # 125 * 8 = 1,000 launches across 3-slot ring
+                with torch.cuda.stream(stream):
+                    g.replay()
+            stream.synchronize()
+            for idx, (got, want) in enumerate(zip(outs, wants)):
+                diff = int((got.view(torch.int16) != want.view(torch.int16)).sum())
+                assert diff == 0, f"ABA cols={cols_opt} idx={idx} M={seq[idx]} diff={diff}"
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@_GPUS_4
+def test_tep4_m8_bitwise_parity_and_1000x_mixed_aba():
+    import torch.multiprocessing as mp
+
+    mp.spawn(_tep4_m8_worker, args=(_free_port(),), nprocs=4, join=True)
+
+
+@pytest.mark.cpu_only
+def test_tc_mode_resolution_and_geometry(monkeypatch):
+    monkeypatch.delenv(t5.TEP_GEMV_AR_TC_ENV, raising=False)
+    monkeypatch.delenv(t5.TEP_GEMV_AR_MAX_ROWS_ENV, raising=False)
+    assert t5.resolve_gemv_ar_tc_mode() == "off"
+    assert t5.resolve_gemv_ar_max_rows() == 4
+    monkeypatch.setenv(t5.TEP_GEMV_AR_TC_ENV, "1")
+    assert t5.resolve_gemv_ar_tc_mode() == "m8"
+    assert t5.resolve_gemv_ar_max_rows() == 8
+    monkeypatch.setenv(t5.TEP_GEMV_AR_TC_ENV, "all")
+    assert t5.resolve_gemv_ar_tc_mode() == "all"
+    for k, world, sk in ((768, 8, 4), (1536, 4, 8)):
+        kn = t5._GemvTcLamportArKernel(
+            rank=0, world=world, rows=8, k=k, split_k=sk, preload_chunks=2, use_pdl=True, early=False
+        )
+        assert kn.grid_ctas == 80
+        assert kn.peer_stride_bytes == 512
+        assert kn.threads == sk * 32
+
+
+def _tep4_tc_m8_worker(rank: int, port: int):
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["TRTLLM_ENABLE_PDL"] = "1"
+    os.environ[t5.TEP_GEMV_AR_FAST_ENV] = "1"
+    dist.init_process_group("nccl", rank=rank, world_size=4)
+    try:
+        for mode in ("m8", "all"):
+            op = t5.build(rank, 1536, use_pdl=True, world=4, tc_mode=mode)
+            assert op.max_rows == 8 and op.tc_mode == mode
+            gen = torch.Generator(device=dev).manual_seed(7100 + rank)
+            w_t = torch.randn(t5.HIDDEN, 1536, generator=gen, device=dev).to(torch.bfloat16).t()
+            for m in (1, 2, 4, 5, 6, 7, 8):
+                x = torch.randn(m, 1536, generator=gen, device=dev).to(torch.bfloat16)
+                if m == 8:
+                    x[0].zero_()
+                got = op(x, w_t)
+                got_all = [torch.empty_like(got) for _ in range(4)]
+                dist.all_gather(got_all, got)
+                for p_rk in range(1, 4):
+                    assert int((got_all[p_rk].view(torch.int16) != got_all[0].view(torch.int16)).sum()) == 0
+                part = t5._bf16_gemv_pdl_chunked(x, w_t)
+                g_p = [torch.empty_like(part) for _ in range(4)]
+                dist.all_gather(g_p, part)
+                want = finar.tp_sum_reference(g_p)
+                if op.uses_tc(m):
+                    max_abs = float((got.float() - want.float()).abs().max().item())
+                    scale = float(want.float().abs().max().item()) + 1e-6
+                    assert max_abs <= max(0.5, 0.02 * scale), f"mode={mode} M={m} max_abs={max_abs} scale={scale}"
+                else:
+                    assert int((got.view(torch.int16) != want.view(torch.int16)).sum()) == 0
+
+            # 1,000x mixed-M CUDA-graph ABA stress across both scalar + TC rings
+            seq = (8, 4, 1, 8, 5, 7, 2, 8)
+            xs = [torch.randn(m, 1536, generator=gen, device=dev).to(torch.bfloat16) for m in seq]
+            stream = torch.cuda.Stream(device=dev)
+            outs = []
+            with torch.cuda.stream(stream):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, stream=stream):
+                    for idx, x in enumerate(xs):
+                        if (idx + rank) % 4 == 0:
+                            torch.cuda._sleep(4000)
+                        outs.append(op(x, w_t))
+            torch.cuda.synchronize(dev)
+            dist.barrier()
+            for _ in range(125):
+                with torch.cuda.stream(stream):
+                    g.replay()
+            stream.synchronize()
+            for idx, got in enumerate(outs):
+                got_all = [torch.empty_like(got) for _ in range(4)]
+                dist.all_gather(got_all, got)
+                for p_rk in range(1, 4):
+                    assert int((got_all[p_rk].view(torch.int16) != got_all[0].view(torch.int16)).sum()) == 0
+                assert bool(torch.isfinite(got).all())
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@_GPUS_4
+def test_tep4_tc_m8_parity_and_1000x_mixed_aba():
+    import torch.multiprocessing as mp
+
+    mp.spawn(_tep4_tc_m8_worker, args=(_free_port(),), nprocs=4, join=True)
+
+
