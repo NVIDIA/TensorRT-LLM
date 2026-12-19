@@ -6800,10 +6800,11 @@ def _topology(*cards, choice=None, why="no-card"):
     )
 
 
-def _described(monkeypatch, addresses: dict) -> list:
-    """NIQL's description of each card's port as ``remote_wake.card_address`` asks for it, with no
+def _described(monkeypatch, addresses: dict, vrfs: dict | None = None) -> list:
+    """NIQL's description of each card's port as ``remote_wake.card_socket`` asks for it, with no
     ``local_ip``: ``addresses`` maps ``(device, port)`` to the address NIQL describes that port
-    with, none where absent. A channel's own descriptor, asked with its ``local_ip``, is left to the
+    with, none where absent, and ``vrfs`` an address to the VRF of the network device that holds
+    it, none where absent. A channel's own descriptor, asked with its ``local_ip``, is left to the
     ``remote_wake.describe`` in place before. Returns the ``(device, port)`` asked, in order."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
@@ -6813,7 +6814,9 @@ def _described(monkeypatch, addresses: dict) -> list:
         if local_ip is not None:
             return before(gpu_pci, device, port=port, local_ip=local_ip, **kwargs)
         asked.append((device, port))
-        return _endpoint("host", device, "", addresses.get((device, port), ""), port=port or 1)
+        address = addresses.get((device, port), "")
+        vrf = (vrfs or {}).get(address, "")
+        return _endpoint("host", device, "", address, port=port or 1, vrf=vrf)
 
     monkeypatch.setattr(remote_wake, "describe", describe)
     return asked
@@ -6828,6 +6831,8 @@ def _fabric(shape: str):
 
     - "ib": InfiniBand rails with IPoIB interfaces: mlx5_0 and mlx5_1 on node 0 (both fabric cards
       there; the rule chooses mlx5_0), mlx5_11 on node 1, and the front end mlx5_3.
+    - "ib-vrf": as "ib", with each rail's IPoIB interface in a VRF of its own, which holds its
+      address; the cards' GIDs, which are no IP addresses, name no VRF.
     - "roce-vrf": RoCE rail functions in per-plane VRFs, whose addresses only their VRFs hold:
       roce_vf0_r1 on node 0, roce_vf0_r3 on node 1, and the front end.
     - "plain-roce": a RoCE port with no fabric evidence, and the front end: no card.
@@ -6836,8 +6841,14 @@ def _fabric(shape: str):
     front = _card("mlx5_3", netdevs=("front0",), **_FRONT_END)
     interfaces = {"front0": "198.51.100.5"}
     vrfs = {}
-    if shape == "ib":
+    if shape in ("ib", "ib-vrf"):
         interfaces.update(ibp3s0="172.16.1.5", ibp4s0="172.16.2.5", ibp131s0="172.16.12.5")
+        if shape == "ib-vrf":
+            vrfs = {
+                "172.16.1.5": "vrf_ib_r1",
+                "172.16.2.5": "vrf_ib_r2",
+                "172.16.12.5": "vrf_ib_r12",
+            }
 
         def cards(node):
             here, there = ((2, "ok"), (0, "other-socket"))[:: 1 if node == 0 else -1]
@@ -6911,7 +6922,7 @@ def _on_host(monkeypatch, shape: str, gpu: str = _GPU_NODE0) -> None:
     """
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    topologies, interfaces, _ = _fabric(shape)
+    topologies, interfaces, vrfs = _fabric(shape)
     calls = []
 
     def topology(gpu_pci=None, **options):
@@ -6921,7 +6932,8 @@ def _on_host(monkeypatch, shape: str, gpu: str = _GPU_NODE0) -> None:
     monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value=gpu))
     monkeypatch.setattr(runtime.remote_wake, "topology", topology)
     monkeypatch.setattr(runtime.remote_wake, "topology_calls", calls, raising=False)
-    # NIQL describes each card's port with the address of the card's one interface.
+    # NIQL describes each card's port with the address of the card's one interface, and the VRF
+    # that holds that address.
     _described(
         monkeypatch,
         {
@@ -6931,6 +6943,7 @@ def _on_host(monkeypatch, shape: str, gpu: str = _GPU_NODE0) -> None:
             for found in topologies.values()
             for card in found.cards
         },
+        vrfs,
     )
     monkeypatch.setattr(runtime.socket, "socket", Mock(side_effect=AssertionError("a socket")))
     monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
@@ -7011,8 +7024,8 @@ def test_the_card_holding_an_address_is_found_by_gid_or_niqls_description(monkey
     port2 = _card("mlx5_0", port=2, netdevs=("ib0", "ib1"))
     roce = _card("mlx5_4", link="roce", address="10.40.1.2", netdevs=("eth4",))
     found = _topology(port2, roce)
-    assert remote_wake.card_holding(found, "10.40.1.2") is roce
-    assert remote_wake.card_holding(found, "172.16.1.5") is port2
+    assert remote_wake.card_holding(found, "10.40.1.2") == (roce, "")
+    assert remote_wake.card_holding(found, "172.16.1.5") == (port2, "")
     # Port 1's address: port 2 does not hold it, and port 1 is not in this view.
     assert remote_wake.card_holding(found, "172.16.2.5") is None
     assert remote_wake.card_holding(found, "203.0.113.9") is None
@@ -7032,6 +7045,31 @@ def test_a_port_description_that_cannot_be_read_leaves_no_socket_address(monkeyp
     ib = _card("mlx5_0", netdevs=("ib0",))
     assert remote_wake.card_address(ib) is None
     assert remote_wake.card_holding(_topology(ib), "172.16.1.5") is None
+
+
+def test_a_cards_socket_address_comes_with_the_vrf_that_holds_it(monkeypatch) -> None:
+    """The VRF that holds a card's socket address comes from the lookup that gives the address: a
+    RoCE card's from its GID, and any other card's from NIQL's description of its port, the VRF of
+    its network device (an InfiniBand card's IPoIB interface), which its GID, no IP address, does
+    not name. An address outside a VRF has none, and a card with no address none either. The card
+    that holds an address comes with that VRF too. Fail-before: the address came alone, and the
+    callers took the VRF from the GID, which on InfiniBand names none."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    _described(
+        monkeypatch,
+        {("mlx5_0", 1): "172.16.1.5", ("mlx5_1", 1): "172.16.2.5"},
+        {"172.16.1.5": "vrf_ib_r1"},
+    )
+    roce = _card("roce_vf0_r1", link="roce", vrf="vrf_r1", address="10.40.1.2")
+    assert remote_wake.card_socket(roce) == ("10.40.1.2", "vrf_r1")
+    ib0, ib1 = _card("mlx5_0", netdevs=("ib0",)), _card("mlx5_1", netdevs=("ib1",))
+    assert remote_wake.card_socket(ib0) == ("172.16.1.5", "vrf_ib_r1")
+    assert remote_wake.card_socket(ib1) == ("172.16.2.5", "")
+    assert remote_wake.card_socket(_card("mlx5_2", netdevs=("ib2",))) == (None, "")
+    found = _topology(ib1, ib0, roce)
+    assert remote_wake.card_holding(found, "172.16.1.5") == (ib0, "vrf_ib_r1")
+    assert remote_wake.card_holding(found, "10.40.1.2") == (roce, "vrf_r1")
 
 
 def test_each_port_of_a_two_port_function_has_its_own_socket_address(monkeypatch) -> None:
@@ -7141,16 +7179,25 @@ def test_the_probe_prints_each_gpus_view_or_only_why_it_cannot(monkeypatch, fail
     ]
 
 
-@pytest.mark.parametrize("shape", ["ib", "roce-vrf"])
+@pytest.mark.parametrize("shape", ["ib", "ib-vrf", "roce-vrf"])
 def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape) -> None:
     """With no address map, each rank's socket address is its own GPU's card's: ranks whose GPUs
-    sit on the two sockets of one host get their own cards' addresses, as for RDMA."""
+    sit on the two sockets of one host get their own cards' addresses, as for RDMA. The VRF that
+    holds the address comes with it: its RoCE GID's, or ("ib-vrf") its IPoIB interface's, which
+    NIQL's description of the card's port gives, since an InfiniBand GID names none. Fail-before
+    ("ib-vrf"): the VRF came from the GID, so a follower whose address only a VRF holds counted as
+    one that ZeroMqQueue could carry."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     expected = {
         "ib": [
             (_GPU_NODE0, ("mlx5_0", "ib", "", 1), "172.16.1.5", None),
             (_GPU_NODE1, ("mlx5_11", "ib", "", 1), "172.16.12.5", None),
+        ],
+        # Its card's VRF is its GID's, none: the rail the leader matches its own card to.
+        "ib-vrf": [
+            (_GPU_NODE0, ("mlx5_0", "ib", "", 1), "172.16.1.5", "vrf_ib_r1"),
+            (_GPU_NODE1, ("mlx5_11", "ib", "", 1), "172.16.12.5", "vrf_ib_r12"),
         ],
         "roce-vrf": [
             (_GPU_NODE0, ("roce_vf0_r1", "roce", "vrf_r1", 1), "10.40.1.2", "vrf_r1"),
@@ -9576,6 +9623,7 @@ def _run_pin_pair(
     pins=None,
     egress=None,
     no_ports=(),
+    ipoib=False,
 ):
     """A leader and remote followers on TCP channels (the fake NIQL); by default one follower, both
     on ``mlx5_0``.
@@ -9589,7 +9637,9 @@ def _run_pin_pair(
     (``choice``: a PairChoice, or a function of the two endpoints) are stubbed and recorded.
     ``pins``: each rank's pin outcome as NIQL reports it (``_FakeNiql``'s). ``egress`` stands in
     for the leader's route screen (``remote_wake.refused_egress``; by default it refuses nothing).
-    ``no_ports``: ranks whose listeners report no port.
+    ``no_ports``: ranks whose listeners report no port. With ``ipoib``, the leader's cards'
+    GIDs name no IPv4 address and no VRF, as an InfiniBand card's: its socket address and the VRF
+    that holds it come from NIQL's description of the card's port.
     Returns a namespace with the transports, the first notice's result (``None`` where the group
     keeps the existing wait), every TCP channel's ``(rank, bind device, domain address)`` in the
     order they opened, every TCP domain's ``(rank, card, address)`` (the card it names: device and
@@ -9613,8 +9663,8 @@ def _run_pin_pair(
         _card(
             device,
             link="ib",
-            vrf=rail_vrf[k],
-            address=address,
+            vrf="" if ipoib else rail_vrf[k],
+            address="fe80::1" if ipoib else address,
             netdevs=(netdev,),
             tier=1 if k == 0 else 0,
         )
@@ -10257,6 +10307,49 @@ def test_a_pair_with_a_vrf_at_one_end_tells_niql_at_both(monkeypatch) -> None:
         ("debug", f"MPI idle notification TCP pin for rank 1: pinned; {choice.line}"),
     ]
     assert [(call.args, call.kwargs) for call in egress.call_args_list] == _port_screens("vrf_r1")
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["vrf_route_passes", "vrf_route_refused"])
+def test_a_leader_whose_ipoib_address_only_a_vrf_holds_screens_that_vrfs_route(
+    monkeypatch, refused
+) -> None:
+    """The leader's card is an InfiniBand one whose IPoIB interface sits in vrf_r1: NIQL's
+    description of the card's port gives its address and that VRF, while its GID, no IP address,
+    names neither. NIQL binds the leader's connection inside vrf_r1, so the leader screens each
+    route there, from its card's address, as for a RoCE card in a VRF: it connects where vrf_r1's
+    route passes, and not where that route is a never path, though the main table's passes.
+    Fail-before: the leader took the VRF from the GID, so it screened the main table's route,
+    from no source, and connected over vrf_r1's refused route."""
+
+    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        return "default-route on front0" if refused and oif == "vrf_r1" else None
+
+    egress = Mock(side_effect=screen)
+    choice = _pin_choice(**_LEADER_VRF_PINNED)
+    run = _run_pin_pair(monkeypatch, choice, leader_vrf="vrf_r1", egress=egress, ipoib=True)
+    # The early screen, then each listener by its port, each inside vrf_r1 from the card's address.
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == _port_screens("vrf_r1")
+    if not refused:
+        assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+        assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "", "127.0.0.1")]
+        assert run.inactive == []
+        return
+    assert run.results == [(None, None), (None, None)]
+    # The follower opened its listening channel; the leader opened none.
+    assert [bind[0] for bind in run.binds] == [1]
+    assert run.routes == [
+        (
+            "info",
+            "MPI idle notification TCP route for rank 1: the route without a port is a never path "
+            "(default-route on front0); the leader screens its listeners by their ports",
+        )
+    ]
+    line = (
+        "MPI idle notification inactive (auto): remote follower 1 has neither RDMA nor a socket "
+        "(tcp: the leader's path to it is a never path by the port it listens on "
+        "(default-route on front0)); keeping existing wait"
+    )
+    assert run.inactive == [("info", line)] * 2
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="NIQL binds into a VRF on Linux only")

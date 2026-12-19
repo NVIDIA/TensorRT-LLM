@@ -792,25 +792,27 @@ def _leader_socket_source(
 
     From the leader's own card on that rail (:func:`_leader_rail_card`, for the
     follower's card's ``port``), at that card's IPv4 address
-    (``remote_wake.card_address``).
+    (``remote_wake.card_socket``).
 
     Returns:
-        ``(address, vrf, card, None)``, with the card's VRF (``None`` without
-        one) and the card, its device and port, which a domain bound to the
-        address names (``remote_wake.TcpDomain``); ``(None, None, None, None)``
-        without the leader's topology (it could not be read), which connects
-        by the main routing table; or ``(None, None, None, why)`` when no card
-        of the leader's has an address on that rail.
+        ``(address, vrf, card, None)``, with the VRF that holds the address on
+        the card (``None`` without one; an InfiniBand card's is its IPoIB
+        interface's, which its GID does not name) and the card, its device and
+        port, which a domain bound to the address names
+        (``remote_wake.TcpDomain``); ``(None, None, None, None)`` without the
+        leader's topology (it could not be read), which connects by the main
+        routing table; or ``(None, None, None, why)`` when no card of the
+        leader's has an address on that rail.
     """
     if topology is None:
         return None, None, None, None
     card = _leader_rail_card(topology, device, link, vrf, port)
     if card is None:
         return None, None, None, _no_rail_card(device, link, vrf)
-    address = remote_wake.card_address(card)
+    address, vrf = remote_wake.card_socket(card)
     if address is None:
         return None, None, None, f"the leader's {card.device} has no IPv4 address"
-    return address, card.vrf or None, (card.device, card.port), None
+    return address, vrf or None, (card.device, card.port), None
 
 
 def _checked_address(address: str, allow_frontend: bool) -> str | None:
@@ -1101,9 +1103,11 @@ class _SocketAddress(NamedTuple):
 
     ``address`` is ``None`` when it has none, and ``note`` says why. ``card``
     holds the address (``None`` for the front-end opt-in's), and ``vrf`` is
-    that card's VRF, which its TCP channel binds in when only the VRF holds
-    the address. ``choice`` is the card NIQL's rule gives the rank for RDMA,
-    whatever its socket address.
+    the VRF that holds the address on that card (``remote_wake.card_socket``:
+    its RoCE GID's, or its IPoIB interface's, which an InfiniBand GID does not
+    name), which its TCP channel binds in when only the VRF holds the address.
+    ``choice`` is the card NIQL's rule gives the rank for RDMA, whatever its
+    socket address.
     """
 
     address: str | None
@@ -1133,7 +1137,7 @@ def _follower_address(
        operator's override: only if a card the rule admits for this rank
        holds it (the chosen card, or another fabric card on its GPU's socket).
        Otherwise the entry is refused, and the rank's line says why.
-    2. Its card's IPv4 address (``remote_wake.card_address``): its RoCE GID's,
+    2. Its card's IPv4 address (``remote_wake.card_socket``): its RoCE GID's,
        or the one NIQL describes its port with (its IPoIB interface's).
     3. Only with ``allow_frontend`` (``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``),
        the address its host routes to the leader's host from, which may be
@@ -1178,7 +1182,8 @@ def _follower_address(
         return _SocketAddress(address, None, card, vrf, choice)
 
     if entry is not None:
-        card = None if found is None else remote_wake.card_holding(found, entry)
+        held = None if found is None else remote_wake.card_holding(found, entry)
+        card, vrf = (None, "") if held is None else held
         if found is None:
             why = "no card verdict"
         elif card is None:
@@ -1192,13 +1197,13 @@ def _follower_address(
                 entry,
                 f"its address-map entry, on its card {card.device} (tier {card.tier})",
                 card,
-                card.vrf or None,
+                vrf or None,
             )
         misses.append(f"its address-map entry {entry} is refused ({why})")
     if choice is None:
         misses.append(no_card)
     else:
-        address = remote_wake.card_address(choice)
+        address, vrf = remote_wake.card_socket(choice)
         if address is None:
             misses.append(f"its card {choice.device} has no IPv4 address")
         else:
@@ -1208,7 +1213,7 @@ def _follower_address(
                     address,
                     f"its card {choice.device} (tier {choice.tier})",
                     choice,
-                    choice.vrf or None,
+                    vrf or None,
                 )
             misses.append(f"its card {choice.device}'s address {address} is {why}")
     if allow_frontend:

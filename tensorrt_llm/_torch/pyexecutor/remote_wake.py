@@ -938,44 +938,67 @@ def topology(
     )
 
 
-def card_address(card: Card) -> str | None:
-    """The IPv4 address a socket on ``card`` uses, or ``None`` if it has none.
+def card_socket(card: Card) -> tuple[str | None, str]:
+    """The IPv4 address a socket on ``card`` uses, and the VRF that holds it there.
 
     On RoCE, the address of the GID the card's endpoint uses (``card.address``:
     :func:`topology`'s ``local_ip`` when the card holds it, else its first IPv4
-    GID). Otherwise (InfiniBand, whose GIDs are not IP addresses, or a RoCE
-    card with IPv6 GIDs only), the address NIQL describes the card's port with
-    (:func:`describe`), the one its pin verdict reads: that port's own network
-    device's, never another port's of the same function or an IPoIB child's,
-    or its bond's. NIQL takes none where two of them hold one, and a
-    description that cannot be read gives none either.
+    GID), in that GID's VRF (``card.vrf``). Otherwise (InfiniBand, whose GIDs
+    are not IP addresses, or a RoCE card with IPv6 GIDs only), the address NIQL
+    describes the card's port with (:func:`describe`), the one its pin verdict
+    reads: that port's own network device's, never another port's of the same
+    function or an IPoIB child's, or its bond's, in that network device's VRF,
+    which such a GID does not name. NIQL takes none where two of them hold
+    one, and a description that cannot be read gives none either.
+
+    Args:
+        card: A card from :func:`topology`.
+
+    Returns:
+        ``(address, vrf)``, ``vrf`` being ``""`` outside a VRF; ``(None, "")``
+        without an address.
+    """
+    if card.address is not None:
+        try:
+            return str(ipaddress.IPv4Address(card.address)), card.vrf
+        except ValueError:
+            pass  # an InfiniBand GID, or a RoCE card with IPv6 GIDs only
+    try:
+        endpoint = describe(None, card.device, port=card.port)
+    except (OSError, ValueError):
+        # A helper without the pair verdict, or a read that failed (EMFILE, ENFILE): no address,
+        # as for a card without one, and the caller's setup reaches the group's vote.
+        return None, ""
+    return (endpoint.address, endpoint.vrf) if endpoint.address else (None, "")
+
+
+def card_address(card: Card) -> str | None:
+    """The IPv4 address a socket on ``card`` uses, or ``None`` if it has none (:func:`card_socket`).
 
     Args:
         card: A card from :func:`topology`.
     """
-    if card.address is not None:
-        try:
-            return str(ipaddress.IPv4Address(card.address))
-        except ValueError:
-            pass  # an InfiniBand GID, or a RoCE card with IPv6 GIDs only
-    try:
-        return describe(None, card.device, port=card.port).address or None
-    except (OSError, ValueError):
-        # A helper without the pair verdict, or a read that failed (EMFILE, ENFILE): no address,
-        # as for a card without one, and the caller's setup reaches the group's vote.
-        return None
+    return card_socket(card)[0]
 
 
-def card_holding(found: Topology, address: str) -> Card | None:
-    """The card of ``found`` (a :func:`topology`) that holds the IPv4 ``address``, or ``None``.
+def card_holding(found: Topology, address: str) -> tuple[Card, str] | None:
+    """The card of ``found`` (a :func:`topology`) that holds the IPv4 ``address``, and its VRF there.
 
-    A card holds the address its sockets use (:func:`card_address`). A RoCE
-    card holds it when it has the address's GID: a topology read with
-    ``local_ip=address`` gives every such card that address. Any other card
-    holds the address NIQL describes its port with: two ports of one function
-    are two cards, each with its own address.
+    A card holds the address its sockets use (:func:`card_socket`, whose
+    lookup gives the VRF too). A RoCE card holds it when it has the address's
+    GID: a topology read with ``local_ip=address`` gives every such card that
+    address. Any other card holds the address NIQL describes its port with:
+    two ports of one function are two cards, each with its own address.
+
+    Returns:
+        ``(card, vrf)``, ``vrf`` being ``""`` outside a VRF, or ``None`` when no
+        card holds the address.
     """
-    return next((card for card in found.cards if card_address(card) == address), None)
+    for card in found.cards:
+        held, vrf = card_socket(card)
+        if held == address:
+            return card, vrf
+    return None
 
 
 def gpu_pci_address(device: int) -> str | None:
