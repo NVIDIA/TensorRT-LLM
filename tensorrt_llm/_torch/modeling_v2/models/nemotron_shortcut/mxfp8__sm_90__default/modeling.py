@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from .. import archs
 from ..decoder import ShortcutSm90ForCausalLM, Sm90ShortcutDecoder, bind_projection
 from .ops import Mxfp8W8A16Projection, grouped_mxfp8_w8a16_experts
 from .weights import load, plan_weights
@@ -56,7 +57,9 @@ class ShortcutMxfp8Sm90ForCausalLM(ShortcutSm90ForCausalLM):
         if (
             getattr(llm_args, "enable_attention_dp", False)
             and getattr(llm_args, "tensor_parallel_size", 1) >= 8
+            and (mem_gib := archs.device_memory_gib()) is not None
+            and mem_gib < archs.MIN_SM90_FULL_LAYOUT_GIB
         ):
-            # Replicated non-routed weights leave narrow HBM headroom on 8x80 GiB H100 DP8.
+            # Replicated non-routed weights leave narrow HBM headroom on SM90 DP8 GPUs under 100 GiB.
             defaults["cuda_graph_config"] = None
         return defaults

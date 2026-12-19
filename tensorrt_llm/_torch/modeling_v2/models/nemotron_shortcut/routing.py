@@ -74,14 +74,13 @@ _ONLINE_EPLB_LAYOUTS: dict[
 }
 
 
-def _device_memory_gib() -> float:
-    return torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30
-
-
 def _fits_full_layouts(capability: tuple[int, int]) -> bool:
-    return capability != archs.SM_100 and (
-        capability != archs.SM_107 or _device_memory_gib() >= archs.MIN_FULL_LAYOUT_GIB
-    )
+    if capability == archs.SM_100:
+        return False
+    if capability != archs.SM_107:
+        return True
+    mem_gib = archs.device_memory_gib()
+    return mem_gib is None or mem_gib >= archs.MIN_FULL_LAYOUT_GIB
 
 
 def _allreduce_strategy_name(raw: Any) -> str:
@@ -142,7 +141,25 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
     if compute_capability == archs.SM_90:
-        # With H200 HBM the checkpoint weights need at least eight ranks for BF16 and four for MXFP8/NVFP4.
+        min_sm90_gib = archs.MIN_SM90_FULL_LAYOUT_GIB
+        mem_gib = archs.device_memory_gib()
+        if mem_gib is not None and mem_gib < min_sm90_gib:
+            if quant is None and mapping.world_size < 16:
+                raise NoTarget(
+                    f"The BF16 Nemotron Shortcut checkpoint requires 16 GPUs (PP2 x TP8) on SM90 "
+                    f"GPUs with less than {min_sm90_gib} GiB (H100, H100 NVL, H20)."
+                )
+            if quant == QuantAlgo.MXFP8 and mapping.world_size < 8:
+                raise NoTarget(
+                    f"The MXFP8 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90 "
+                    f"GPUs with less than {min_sm90_gib} GiB (H100, H100 NVL, H20)."
+                )
+            if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 8:
+                raise NoTarget(
+                    f"The NVFP4 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90 "
+                    f"GPUs with less than {min_sm90_gib} GiB (H100, H100 NVL, H20)."
+                )
+        # H200 GPUs (>= 100 GiB) require at least eight ranks for BF16 and four for MXFP8/NVFP4.
         if quant is None and mapping.world_size < 8:
             raise NoTarget(
                 "The BF16 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90."
