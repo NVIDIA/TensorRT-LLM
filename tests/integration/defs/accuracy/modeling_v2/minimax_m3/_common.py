@@ -102,6 +102,7 @@ def check_chat_gsm8k_acceptance(llm, label: str, min_rate: float, min_length: fl
     assert length > min_length, f"acceptance length {length:.3f} <= {min_length}"
 
 
+@pytest.mark.usefixtures("require_multicast")
 class _MiniMaxM3Target(LlmapiAccuracyTestHarness):
     MODEL_NAME = "nvidia/MiniMax-M3-NVFP4"
     MODEL_PATH = f"{llm_models_root()}/MiniMax-M3-NVFP4"

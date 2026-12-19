@@ -22,6 +22,7 @@ import pytest
 from .._m3_1_common import _MiniMaxM31Target, skip_not_sm107
 
 
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(_MiniMaxM31Target):
     """MiniMax-M3.1-Flash NVFP4 / sm_107 / tp8: eight Rubin GPUs, tensor-parallel attention and experts."""
 

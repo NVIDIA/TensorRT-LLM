@@ -29,6 +29,7 @@ from .._common import NVFP4_MODEL_NAME, NVFP4_PATH, nvfp4_aggregated
 
 
 @skip_no_rubin
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2KimiK31ProNvfp4Sm107Tep8(LlmapiAccuracyTestHarness):
     """``kimi_k31_pro_nvfp4__sm_107__tep8``: TP and MoE EP over 8 ranks."""
 
