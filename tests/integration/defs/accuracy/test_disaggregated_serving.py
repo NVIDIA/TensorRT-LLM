@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Union
 import openai
 import pytest
 import requests
+import torch
 import yaml
 from datasets import load_dataset
 from defs.common import single_host_ucx_env, wait_for_reported_addr
@@ -1307,6 +1308,13 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     MODEL_NAME = "deepseek-ai/DeepSeek-V3-Lite"
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/bf16"
 
+    @staticmethod
+    def _configure_mtp_kv_cache(ctx_server_config, gen_server_config):
+        # Leave room for cuBLAS, KV transfers and full-batch MTP logits on H100.
+        if "H100" in torch.cuda.get_device_name(0):
+            for config in (ctx_server_config, gen_server_config):
+                config["kv_cache_config"] = {"free_gpu_memory_fraction": 0.8}
+
     @pytest.mark.skip_less_device(2)
     @pytest.mark.skip_less_device_memory(60000)
     @skip_no_hopper
@@ -1444,6 +1452,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         speculative_config = {"decoding_type": "MTP", "max_draft_len": 2}
         ctx_server_config["speculative_config"] = speculative_config
         gen_server_config["speculative_config"] = speculative_config
+        self._configure_mtp_kv_cache(ctx_server_config, gen_server_config)
         disaggregated_server_config = {
             "hostname": "localhost",
             "backend": "pytorch",
@@ -1577,6 +1586,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             "transceiver_runtime": "PYTHON",
         }
         if mtp_nextn > 0:
+            self._configure_mtp_kv_cache(ctx_server_config, gen_server_config)
             ctx_server_config["speculative_config"] = {
                 "decoding_type": "MTP",
                 "max_draft_len": mtp_nextn
