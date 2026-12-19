@@ -220,6 +220,7 @@ def test_an_exclusive_pool_keeps_the_pool_copies_of_multimodal_loads():
     worker._load_stats = None
     worker._recover_failed_loads = False
     worker._failed_load_requests = set()
+    worker._egm_direct = False
     worker._store = SimpleNamespace(
         batch_get_into_multi_buffers=lambda keys, addresses, sizes: [1] * len(keys)
     )

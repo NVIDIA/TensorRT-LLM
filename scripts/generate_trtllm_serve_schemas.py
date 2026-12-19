@@ -350,6 +350,7 @@ def _cross_field_rules(definitions: dict) -> None:
             "startup_size_per_node": 0,
             "late_size_per_node": 0,
             "local_buffer_size": 1,
+            "hbm_lend_size_per_gpu": 0,
         },
         "StoreHostDonorLateAutoConfig": {
             "host_budget_per_gpu": 1,

@@ -72,22 +72,32 @@ the pool is this deployment's cold tier and holds pages in that codec's
 encoding, as the manager's own host and disk tiers would. A page is then encoded
 from its GPU slot into registered pinned staging before a put and decoded back
 after a get, so the store never touches the KV pools themselves.
+
+Under ``TLLM_MOONCAKE_STORE_EGM=1`` the store runs over NVLink with EGM
+segments that the store host donor provides (see
+`MooncakeStoreConnectorConfig.with_store_transport`). Pages then move between
+EGM and the KV pool by NVLink copy, with no registration and no staging: each
+call is grouped by segment, an asynchronous load is spread over
+`EGM_LOAD_STREAMS` copy threads, and the executor loop is asked to leave the
+legacy default stream.
 """
 
+import dataclasses
 import threading
 import time
 import traceback
 from collections import defaultdict
 from contextlib import contextmanager
 from queue import Queue
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import torch
 
-from tensorrt_llm._utils import mpi_rank, mpi_world_size
+from tensorrt_llm._utils import mpi_allgather, mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
+from ...store_host_donor import EGM_PROTOCOL, adopt_store_segment, egm_wheel_check
 from ..kv_cache_connector import (
     AllocationFence,
     KvCacheConnectorShutdownIncomplete,
@@ -199,6 +209,9 @@ def _open_store(config: MooncakeStoreConnectorConfig):
             "and does not provide MooncakeDistributedStore."
         ) from exc
 
+    if config.protocol == EGM_PROTOCOL:
+        # Fail before connecting rather than run a store without EGM.
+        egm_wheel_check(MooncakeDistributedStore)
     store = MooncakeDistributedStore()
     hostname = config.local_hostname or local_address(config.master_server_address)
     setup_kwargs = {}
@@ -231,6 +244,27 @@ def _open_store(config: MooncakeStoreConnectorConfig):
 def _batched(items: Sequence, size: int):
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+#: Copy threads one asynchronous EGM load is spread over: Mooncake issues a
+#: caller's NVLink copies on that thread's own stream, and one stream does not
+#: reach the link's bandwidth.
+EGM_LOAD_STREAMS = 2
+#: Fewest pages a load range gets when one load is split over several streams.
+#: Smaller loads stay on one stream, where the extra handoffs cost more than
+#: the parallel reads save.
+FANOUT_MIN_PAGES = 32
+
+
+def _fanout_ranges(count: int, ways: int):
+    """Split `count` pages into at most `ways` contiguous ranges of near-equal size."""
+    parts = max(1, min(ways, count // max(1, FANOUT_MIN_PAGES)))
+    base, extra = divmod(count, parts)
+    start = 0
+    for index in range(parts):
+        stop = start + base + (1 if index < extra else 0)
+        yield start, stop
+        start = stop
 
 
 def _stream_handle(stream: Optional[torch.cuda.Stream]) -> int:
@@ -289,21 +323,103 @@ def _wait_event(event: Optional[torch.cuda.Event]) -> None:
         wait_event(event)
 
 
-def _replicate_config(soft_pin_ttl_ms: Optional[int], group_ids: Optional[Sequence[str]] = None):
+def _store_statuses(count: int, call, *args) -> List[Optional[int]]:
+    """Per-key integer statuses of a batched store call, None where unknown.
+
+    A call that raises or answers in the wrong shape leaves every status unknown.
+    """
+    try:
+        result = call(*args)
+    except Exception:  # noqa: BLE001 - the store boundary; an unknown status is retried
+        return [None] * count
+    if not isinstance(result, (list, tuple)) or len(result) != count:
+        return [None] * count
+    return [
+        value if isinstance(value, int) and not isinstance(value, bool) else None
+        for value in result
+    ]
+
+
+def _exchange_startup_outcome(
+    world_size: int, value: Any, error: Optional[BaseException], step: str
+) -> List[Any]:
+    """Exchange one startup step's outcome with every rank, then raise any failure.
+
+    A rank that fails a step alone would leave its peers in the next startup
+    collective, so every rank joins this exchange before any of them raises.
+
+    Returns:
+        Every rank's value, in rank order.
+    """
+    if world_size <= 1:
+        if error is not None:
+            raise error
+        return [value]
+    answer = (value, None if error is None else f"{type(error).__name__}: {error}")
+    answers = mpi_allgather(answer)
+    if not isinstance(answers, list):
+        # A build without multi-device support gathers nothing.
+        answers = [answer]
+    if error is not None:
+        raise error
+    failed = [f"rank {peer}: {message}" for peer, (_, message) in enumerate(answers) if message]
+    if failed:
+        raise RuntimeError(f"Mooncake store {step} failed on other ranks: " + "; ".join(failed))
+    return [peer_value for peer_value, _ in answers]
+
+
+def _agreed_store_transport(
+    prepare: Callable[[], Tuple[MooncakeStoreConnectorConfig, int]], world_size: int
+) -> Tuple[MooncakeStoreConnectorConfig, int]:
+    """Run this rank's config preparation, then agree on the transport with every rank.
+
+    `prepare` reads the manifest, validates it and selects the transport
+    (`MooncakeStoreConnectorConfig.with_store_transport`). It runs as one local
+    step whose outcome every rank exchanges, so a rank that fails anywhere in
+    it, say on an unreadable manifest, fails its peers instead of leaving them
+    in the exchange. Ranks that speak different protocols to one pool place
+    pages where their peers cannot read them.
+    """
+    resolved, error = None, None
+    try:
+        resolved = prepare()
+    except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
+        error = exc
+    protocols = _exchange_startup_outcome(
+        world_size, None if resolved is None else resolved[0].protocol, error, "transport"
+    )
+    if len(set(protocols)) > 1:
+        raise ValueError(
+            f"Mooncake store ranks disagree on the store protocol "
+            f"({', '.join(sorted(set(protocols)))}); "
+            "set TLLM_MOONCAKE_STORE_EGM the same on every rank"
+        )
+    return resolved
+
+
+def _replicate_config(
+    soft_pin_ttl_ms: Optional[int],
+    group_ids: Optional[Sequence[str]] = None,
+    same_node: bool = False,
+):
     """The Mooncake `ReplicateConfig` for one put call, or None for the store's defaults.
 
     Args:
         soft_pin_ttl_ms: Soft-pin every page of the call for this long, if set.
         group_ids: One eviction group per key of the call, if set.
+        same_node: Set ``prefer_alloc_in_same_node``, the only put option that
+            makes Mooncake submit one transfer per target segment instead of
+            one per page; it also places new pages on the writer's own node
+            first. Used for EGM saves.
 
     Returns:
-        A `mooncake.store.ReplicateConfig`, or None when neither option is set,
-        in which case the put keeps its three-argument form.
+        A `mooncake.store.ReplicateConfig`, or None when no option is set, in
+        which case the put keeps its three-argument form.
 
     Raises:
         ImportError: When the installed bindings predate either option.
     """
-    if soft_pin_ttl_ms is None and group_ids is None:
+    if soft_pin_ttl_ms is None and group_ids is None and not same_node:
         return None
     try:
         import mooncake.store as mooncake_store
@@ -314,6 +430,8 @@ def _replicate_config(soft_pin_ttl_ms: Optional[int], group_ids: Optional[Sequen
             config.soft_pin_ttl_ms = soft_pin_ttl_ms
         if group_ids is not None:
             config.group_ids = list(group_ids)
+        if same_node:
+            config.prefer_alloc_in_same_node = True
     except (ImportError, AttributeError) as exc:
         raise ImportError(
             "mooncake_store.soft_pin_ttl_ms and group_blocks need "
@@ -569,16 +687,29 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: chosen only after the final batch, so on a disaggregated server the
     #: pages each admitted request needs to finish have to stay free.
     requires_completion_reservation = True
+    #: Read by the executor when its loop starts: True keeps the loop off the
+    #: legacy default stream (EGM copies; see `_open_egm_direct`).
+    wants_private_loop_stream = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
 
         validate_llm_args(llm_args)
-        self._config = MooncakeStoreConnectorConfig.resolve(llm_args)
-        validate_attention_dp_config(llm_args, self._config)
-        # Before the store is opened, so a drafter this connector cannot key
-        # fails before a segment is mounted.
-        validate_speculative_config(llm_args, self._config)
+        self._rank = mpi_rank()
+        self._world_size = mpi_world_size()
+
+        def prepare() -> Tuple[MooncakeStoreConnectorConfig, int]:
+            config = MooncakeStoreConnectorConfig.resolve(llm_args)
+            validate_attention_dp_config(llm_args, config)
+            # Before the store is opened, so a drafter this connector cannot key
+            # fails before a segment is mounted.
+            validate_speculative_config(llm_args, config)
+            self._model_key = config.resolve_model_key(llm_args.model)
+            return config.with_store_transport(self._rank)
+
+        # Over EGM the store host donor provides this rank's segment; the
+        # store bytes it stands for are unchanged.
+        self._config, store_bytes = _agreed_store_transport(prepare, self._world_size)
         loads = self._config.role.loads
         #: Read by `KVCacheManagerV2`, which is built after the connector. An
         #: offer starts at the local match and covers whole blocks, so a role
@@ -598,8 +729,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pool behind the host tier (see chain.py), and how it treats a pool hit and a full ring.
         self._host_tier_chain = pool is not None and pool.host_tier_chain
         self._exclusive_pool = pool is not None and pool.exclusive_pool
-        self._rank = mpi_rank()
-        self._world_size = mpi_world_size()
         enable_attention_dp = getattr(llm_args, "enable_attention_dp", False) is True
         # A stored page is one attention shard's KV. Every attention-DP owner
         # holds all heads, so all owners key shard 0 of 1 on the shared pool;
@@ -609,7 +738,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._attention_rank, self._attention_world_size = 0, 1
         else:
             self._attention_rank, self._attention_world_size = self._rank, self._world_size
-        self._model_key = self._config.resolve_model_key(llm_args.model)
         attn_backend = str(getattr(llm_args, "attn_backend", "") or "").upper()
         sparse_algo = getattr(getattr(llm_args, "sparse_attention_config", None), "algorithm", None)
         # VanillaAttention (and sparse variants inheriting it) stores NHD while
@@ -739,6 +867,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._batch_size = self._config.transfer_batch_size
         # Pages per store call on a load thread; its own staging narrows it.
         self._async_batch_size = self._batch_size
+        # Whether store calls go straight between EGM and the KV pool, grouped
+        # by segment (set by `_open_egm_direct`).
+        self._egm_direct = False
         # Save submissions still in flight, per request.
         self._outstanding_saves: Dict[int, int] = defaultdict(int)
         # Requests the runtime has told us are done producing KV. Their pages
@@ -770,39 +901,57 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         host_tier_bytes = (
             llm_args.kv_cache_config.host_cache_size if self.accepts_cache_tiers_below_gpu else None
         )
-        self._node_available_bytes = validate_node_budget(
-            self._config,
-            may_encode_pages=may_encode_pages,
-            chain_bytes_per_rank=self._chain_ring_bytes,
-            host_tier_bytes_per_rank=host_tier_bytes or 0,
-        )
-
-        # Every role selects, since the first client in the process fixes the
-        # path for all of them.
-        if select_registration_path(
-            self._config.protocol,
-            registers_device_memory=not (
-                self._config.capacity_only or self._config.stage_through_host or may_encode_pages
-            ),
-        ):
-            logger.warning(
-                "mooncake-store: no peer-memory module is loaded and every visible "
-                f"device supports dma-buf, so {PEERMEM_ENV}=0 is set to register the "
-                "KV pools through dma-buf. Set it explicitly to choose otherwise."
+        # Every rank joins one exchange after this setup (under EGM, after its
+        # segment adoption), so a rank that fails anywhere in it fails every
+        # rank instead of leaving the others in a later startup collective.
+        egm = self._config.protocol == EGM_PROTOCOL
+        setup_error: Optional[BaseException] = None
+        try:
+            self._node_available_bytes = validate_node_budget(
+                dataclasses.replace(self._config, global_segment_size=store_bytes),
+                may_encode_pages=may_encode_pages,
+                chain_bytes_per_rank=self._chain_ring_bytes,
+                host_tier_bytes_per_rank=host_tier_bytes or 0,
             )
 
-        # Write options exist only for a role that writes, so consumer and
-        # capacity roles build nothing and need no particular binding.
-        saves = self._config.role.saves
-        self._soft_pin_ttl_ms = self._config.soft_pin_ttl_ms if saves else None
-        self._group_blocks = self._config.group_blocks and saves
-        # Shared by every put; None keeps the store's defaults. Grouped puts
-        # need one group per key and build their own per call, and building a
-        # probe here proves the binding supports them before a segment is
-        # mounted.
-        self._put_config = _replicate_config(
-            self._soft_pin_ttl_ms, ["probe"] if self._group_blocks else None
-        )
+            # Every role selects, since the first client in the process fixes the
+            # path for all of them.
+            if select_registration_path(
+                self._config.protocol,
+                registers_device_memory=not (
+                    self._config.capacity_only
+                    or self._config.stage_through_host
+                    or may_encode_pages
+                ),
+            ):
+                logger.warning(
+                    "mooncake-store: no peer-memory module is loaded and every visible "
+                    f"device supports dma-buf, so {PEERMEM_ENV}=0 is set to register the "
+                    "KV pools through dma-buf. Set it explicitly to choose otherwise."
+                )
+
+            # Write options exist only for a role that writes, so consumer and
+            # capacity roles build nothing and need no particular binding.
+            saves = self._config.role.saves
+            self._soft_pin_ttl_ms = self._config.soft_pin_ttl_ms if saves else None
+            self._group_blocks = self._config.group_blocks and saves
+            # Shared by every put; None keeps the store's defaults. Grouped puts
+            # need one group per key and build their own per call, and building a
+            # probe here proves the binding supports them before a segment is
+            # mounted.
+            self._put_config = _replicate_config(
+                self._soft_pin_ttl_ms, ["probe"] if self._group_blocks else None
+            )
+
+            if egm and store_bytes > 0:
+                store_bytes = adopt_store_segment(
+                    store_bytes,
+                    self._config.master_server_address,
+                    self._config.metadata_server,
+                )
+        except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
+            setup_error = exc
+        _exchange_startup_outcome(self._world_size, None, setup_error, "setup")
 
         self._store, self._segment_host = _open_store(self._config)
         try:
@@ -810,7 +959,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._run_dir,
                 host=self._segment_host,
                 rank=self._rank,
-                segment_size=self._config.global_segment_size,
+                segment_size=store_bytes,
                 role=self._config.role.value,
                 model_key=self._model_key,
             )
@@ -1000,6 +1149,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._device_index = torch.cuda.current_device()
         codec = layout.page_codec
         if codec is not None:
+            if self._config.protocol == EGM_PROTOCOL:
+                raise NotImplementedError(
+                    "mooncake-store over EGM copies pages between the store and the KV "
+                    "pools directly, so it does not support a cold-page codec "
+                    "(kv_cache_compression_config)."
+                )
             if self._async_load:
                 # A load thread fills pages zero copy or through raw staging,
                 # never through the codec, so it would scatter encoded bytes
@@ -1022,6 +1177,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         elif self._config.stage_through_host:
             addressing = PageAddressing(layout)
             self._open_staging(addressing)
+        elif self._config.protocol == EGM_PROTOCOL:
+            # NVLink copies take the KV pages as raw local pointers, so there
+            # is nothing to register: exporting pool memory that was not
+            # allocated as fabric memory would fail, and is never needed.
+            addressing = PageAddressing(layout)
+            self._open_egm_direct()
         else:
             addressing = PageAddressing(layout, allocation_lookup=allocation_range)
             self._register_pools(addressing)
@@ -1272,6 +1433,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"pages within staging_buffer_bytes={budget} does not fit more. Raise "
                 "staging_buffer_bytes or lower transfer_batch_size."
             )
+
+    def _open_egm_direct(self) -> None:
+        """Arm the EGM path: copies go straight into the KV pages, grouped by
+        segment, with nothing registered and nothing staged."""
+        self._egm_direct = True
+        # Every NVLink copy submit host-waits on the calling thread's
+        # per-thread default stream, which is ordered behind the legacy
+        # default stream; ask the executor to keep its loop off the latter.
+        self.wants_private_loop_stream = True
+        if self._config.role.saves and not self._group_blocks:
+            # The shared put config; with block groups `_put` builds one per call.
+            self._put_config = _replicate_config(self._soft_pin_ttl_ms, same_node=True)
 
     def _warn_raised_to_one_page(
         self, labels: List[str], budget: int, page_bytes: int, *, split: bool = False
@@ -1905,11 +2078,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     target_addresses, target_sizes = batch_addresses, batch_sizes
                 else:
                     target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
+            get_args = (batch_keys, target_addresses, target_sizes)
+            if self._egm_direct:
+                # Mooncake's flag for "group the transfers by segment"; a get
+                # places nothing, so it changes only how copies are submitted.
+                get_args += (True,)
             with _timed_phase(phases, "get"):
                 try:
-                    results = self._store.batch_get_into_multi_buffers(
-                        batch_keys, target_addresses, target_sizes
-                    )
+                    results = self._store.batch_get_into_multi_buffers(*get_args)
                 except BaseException:
                     # A raise gives no result that rules out an in-flight write.
                     self._mark_unsettled_write()
@@ -1975,6 +2151,70 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     # write the device pages, so neither may be reused or freed.
                     self._mark_unsettled_write()
                     raise
+        return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
+
+    def _fanout_load_pages(
+        self,
+        keys: List[str],
+        addresses: List[List[int]],
+        sizes: List[List[int]],
+        owners: List[int],
+        batch_size: int,
+    ) -> Tuple[Set[int], int, Optional[str], int, int]:
+        """`_load_pages` without staging, spread over copy threads.
+
+        The first range runs on this thread, every other range on a daemon
+        thread of its own (so on its own copy stream, and a stalled copy never
+        holds process exit). Every started range is joined, failed or not,
+        before this reports or raises: a range that raised must not hide
+        another one still writing KV pages.
+        """
+        ranges = list(_fanout_ranges(len(keys), EGM_LOAD_STREAMS))
+        results: List[Any] = [None] * len(ranges)
+
+        def run(slot: int) -> None:
+            start, stop = ranges[slot]
+            try:
+                if self._device_index is not None:
+                    torch.cuda.set_device(self._device_index)
+                args = (keys[start:stop], addresses[start:stop], sizes[start:stop])
+                results[slot] = self._load_pages(
+                    *args, owners[start:stop], None, 0, batch_size, recover=True
+                )
+            except BaseException as exc:  # noqa: BLE001 - re-raised below once all ranges retired
+                results[slot] = exc
+
+        started = []
+        try:
+            for slot in range(1, len(ranges)):
+                thread = threading.Thread(
+                    target=run,
+                    args=(slot,),
+                    name=f"mooncake-store-fanout-{self._rank}",
+                    daemon=True,
+                )
+                thread.start()
+                started.append(thread)
+            run(0)
+        finally:
+            for thread in started:
+                thread.join()
+        failed_requests: Set[int] = set()
+        num_failed_pages = loaded_bytes = store_calls = 0
+        first_failure: Optional[str] = None
+        error: Optional[BaseException] = None
+        for result in results:
+            if isinstance(result, BaseException):
+                error = error or result
+                continue
+            failed, count, first, loaded, calls = result
+            failed_requests |= failed
+            num_failed_pages += count
+            first_failure = first_failure or first
+            loaded_bytes += loaded
+            store_calls += calls
+        if error is not None:
+            raise error
         return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
 
     # ---- asynchronous load path ----
@@ -2157,23 +2397,39 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 keys, addresses, sizes, total_pages = self._resolve([transfers])
             # Recovered here whatever the rank: `get_finished` decides whether
             # a failed request is fatal.
-            (
-                failed_requests,
-                num_failed_pages,
-                first_failure,
-                loaded_bytes,
-                batches,
-            ) = self._load_pages(
-                keys,
-                addresses,
-                sizes,
-                [request_id] * len(keys),
-                staging,
-                handle,
-                self._async_batch_size,
-                recover=True,
-                phases=phases,
-            )
+            if staging is None and self._egm_direct:
+                with _timed_phase(phases, "get"):
+                    (
+                        failed_requests,
+                        num_failed_pages,
+                        first_failure,
+                        loaded_bytes,
+                        batches,
+                    ) = self._fanout_load_pages(
+                        keys,
+                        addresses,
+                        sizes,
+                        [request_id] * len(keys),
+                        self._async_batch_size,
+                    )
+            else:
+                (
+                    failed_requests,
+                    num_failed_pages,
+                    first_failure,
+                    loaded_bytes,
+                    batches,
+                ) = self._load_pages(
+                    keys,
+                    addresses,
+                    sizes,
+                    [request_id] * len(keys),
+                    staging,
+                    handle,
+                    self._async_batch_size,
+                    recover=True,
+                    phases=phases,
+                )
             failed = bool(failed_requests)
             if failed:
                 logger.warning(
@@ -2549,8 +2805,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
             if self._group_blocks:
                 # One group per key that survived the existence filter.
+                page_groups = [batch_groups[i] for i in pending]
                 put_args += (
-                    _replicate_config(self._soft_pin_ttl_ms, [batch_groups[i] for i in pending]),
+                    _replicate_config(
+                        self._soft_pin_ttl_ms, page_groups, same_node=self._egm_direct
+                    ),
                 )
             elif self._put_config is not None:
                 put_args += (self._put_config,)
@@ -2603,11 +2862,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Filtered first, so a page already in the pool costs no encode.
         pending: List[Tuple[str, int, int]] = []
         for chunk in _batched(items, self._batch_size):
-            present = self._store.batch_is_exist([key for key, _, _ in chunk])
-            if len(present) != len(chunk):
-                # Unreadable as an answer per page: write them all.
-                pending.extend(chunk)
-                continue
+            present = _store_statuses(
+                len(chunk), self._store.batch_is_exist, [key for key, _, _ in chunk]
+            )
             pending.extend(
                 item
                 for item, status in zip(chunk, present)

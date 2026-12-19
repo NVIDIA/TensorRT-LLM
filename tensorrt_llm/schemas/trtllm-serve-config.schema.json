@@ -8801,6 +8801,24 @@
           },
           "title": "Device Name"
         },
+        "hbm_lend_size_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "GPU memory each rank lends to the pool, as a binary size ('64GiB') or a byte count. It is allocated after warmup and CUDA graph capture, from memory the KV cache left free, and needs a Mooncake release with MooncakeDistributedStore.mount_buffer; with an older release nothing is lent.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Hbm Lend Size Per Gpu"
+        },
         "late_auto": {
           "anyOf": [
             {
