@@ -219,6 +219,7 @@ def test_prompt_logprobs_survive_batch_dependent_projection_switch(
         item.py_use_chunked_generation_logits = False
         item.prepopulated_prompt_len = 0
         item.state = None
+    peer.py_draft_tokens = []
     batch = SimpleNamespace(context_requests=[request], all_requests=lambda: [request, peer])
     hidden = torch.randn(92, 32, device="cuda")
     reference = hidden[:91] @ model.lm_head.weight.t()
@@ -363,7 +364,9 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         _copier=None,
         _step_pack=None,
         _context_logits_heads=context_logits_heads(model, mapping, is_spec_decode=False),
-        _config=SimpleNamespace(is_spec_decode=False, spec_config=None, use_mrope=False),
+        _config=SimpleNamespace(
+            is_spec_decode=False, without_logits=False, spec_config=None, use_mrope=False
+        ),
         _graphs=graphs,
         make_graph_batch=lambda *args, **kwargs: (graph_batch, promoted_ids),
         _inputs=inputs,
