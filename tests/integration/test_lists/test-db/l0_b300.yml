@@ -30,7 +30,7 @@ l0_b300:
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_replay
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_compact_proposal
   - unittest/_torch/speculative/hw_agnostic/test_dspark_wkv_projection.py
-  - unittest/_torch/moe/test_sm103_shared_fc2.py
+  - unittest/_torch/moe/kernels/serial/decode/test_sm103_shared_fc2.py
   # The MegaMoE route staging and the adaptive route of the dispatch routers against its definition.
   - unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_single_gpu.py::test_bf16_inputs_stage_in_one_launch_as_in_two
@@ -90,9 +90,9 @@ l0_b300:
   - unittest/_torch/modules/test_qwen4_exp_ple_offload.py
   # Qwen3.5 decode kernels: MoE engines and CuTe FC2; FP8 / BF16 GEMMs with weights loaded before
   # the PDL wait (bitwise against SM103 cuBLAS).
-  - unittest/_torch/moe/test_moe_nvfp4_engine.py
-  - unittest/_torch/moe/test_moe_bf16_engine.py
-  - unittest/_torch/moe/test_moe_lowm_fc2.py
+  - unittest/_torch/moe/kernels/serial/decode/test_moe_nvfp4_engine.py
+  - unittest/_torch/moe/kernels/serial/decode/test_moe_bf16_engine.py
+  - unittest/_torch/moe/kernels/serial/decode/test_moe_lowm_fc2.py
   - unittest/_torch/modules/test_resident_fp8_gemm.py
   - unittest/_torch/modules/test_expert_l2_prefetch.py
   - unittest/_torch/modules/test_inproj_ba_splitk.py
@@ -360,7 +360,7 @@ l0_b300:
   # GLM-5.3-Flash FP8 modeling_v2 target (sm_100 / sm_103): its operations. The 4-rank boundary matrix runs in
   # l0_dgx_b300.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py --ignore=unittest/_torch/moe/kernels/serial/decode
   - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py

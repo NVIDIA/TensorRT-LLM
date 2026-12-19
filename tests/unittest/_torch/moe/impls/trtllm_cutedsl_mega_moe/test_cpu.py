@@ -35,8 +35,14 @@ from _torch.moe.impls.trtllm_cutedsl_mega_moe._weight_loading import (
     NUM_EXPERTS,
     _StreamingMoEModule,
 )
-from _torch.moe.megamoe_staging_test_utils import preparation_backend
-from _torch.moe.megamoe_ugpu_test_utils import _localized, _packed, env
+from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_staging_helpers import (
+    preparation_backend,
+)
+from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_ugpu_helpers import (
+    _localized,
+    _packed,
+    env,
+)
 
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl

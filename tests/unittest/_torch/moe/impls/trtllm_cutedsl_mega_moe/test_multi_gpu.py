@@ -25,7 +25,7 @@ from unittest.mock import patch
 import cloudpickle
 import pytest
 import torch
-from _torch.moe.megamoe_live_rows_test_utils import (
+from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_live_rows_helpers import (
     _DSV4_SHAPE,
     _FUSED_SHARED,
     _REAL_REQUESTS,
