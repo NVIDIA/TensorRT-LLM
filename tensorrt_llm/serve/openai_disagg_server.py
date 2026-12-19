@@ -46,11 +46,13 @@ from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   AnthropicResponseError,
                                                   anthropic_chat_error_response,
                                                   anthropic_error_response,
+                                                  anthropic_error_type,
                                                   convert_anthropic_request,
                                                   convert_chat_response,
                                                   reframe_openai_stream)
 from tensorrt_llm.serve.anthropic_protocol import (AnthropicCountTokensRequest,
                                                    AnthropicMessagesRequest)
+from tensorrt_llm.serve.chat_utils import mm_embeds_max_bytes
 from tensorrt_llm.serve.cluster_storage import (
     PUBLIC_STORAGE_HEADER, HttpClusterStorageServer, create_cluster_storage,
     read_body_within, validate_http_cluster_storage_scope)
@@ -65,6 +67,8 @@ from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
+from tensorrt_llm.serve.middleware.body_limit import (is_relayed_refusal,
+                                                      request_body_limit)
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
@@ -346,13 +350,19 @@ class OpenAIDisaggServer:
         self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
         self.app.router.route_class = KvHintsRoute
 
+        # Disaggregated serving refuses prompt_embeds, so only the multimodal
+        # embeddings limit counts, as on a worker without prompt_embeds.
+        max_request_body_bytes = request_body_limit(mm_embeds_max_bytes())
         if self._collect_perf_metrics:
             register_middlewares(self.app,
+                                 max_request_body_bytes=max_request_body_bytes,
                                  collect_perf_metrics=True,
                                  expose_perf_metrics=self._expose_perf_metrics,
                                  perf_metrics_writer=self._perf_metrics_writer)
         else:
-            register_middlewares(self.app, collect_perf_metrics=False)
+            register_middlewares(self.app,
+                                 max_request_body_bytes=max_request_body_bytes,
+                                 collect_perf_metrics=False)
 
         # Log request-body validation failures so a client/server schema mismatch
         # shows up server-side. Throttled (first, then every 1000th) to avoid
@@ -516,7 +526,8 @@ class OpenAIDisaggServer:
                 return Response(status_code=_CLIENT_CLOSED_REQUEST_STATUS)
             except Exception as e:
                 # Usually raises; returns a Response for worker errors that
-                # carry a machine-readable code (context_length_exceeded).
+                # carry a machine-readable code (context_length_exceeded) and
+                # for a worker's body limit refusal (413).
                 return self._finish_failed_request(e, req, hooks)
         return wrapper
 
@@ -596,8 +607,9 @@ class OpenAIDisaggServer:
 
         Must be called while ``error`` is being handled: _handle_exception logs
         with traceback.format_exc(). Raises HTTPException in most cases, returns
-        a JSONResponse for worker errors that carry a machine-readable code, and
-        returns None after an engine fatal error (SIGINT already sent).
+        a JSONResponse for worker errors that carry a machine-readable code and
+        for a worker's 413, and returns None after an engine fatal error
+        (SIGINT already sent).
         """
         return self._handle_exception(error)
 
@@ -772,10 +784,10 @@ class OpenAIDisaggServer:
         try:
             response = await self._service.anthropic_count_tokens(request)
         except aiohttp.ClientResponseError as error:
-            error_type = ("invalid_request_error"
-                          if 400 <= error.status < 500 else "api_error")
+            status = error.status or 500
             return anthropic_error_response(_upstream_error_message(error),
-                                            error_type, error.status or 500)
+                                            anthropic_error_type(status),
+                                            status)
         except (RuntimeError, ValueError) as error:
             # Raised when the cluster is not ready or has no context worker;
             # 503 tells the caller to retry rather than to fix the request.
@@ -820,6 +832,17 @@ class OpenAIDisaggServer:
                                         message=message,
                                         type="BadRequestError",
                                         code=CONTEXT_LENGTH_EXCEEDED_CODE,
+                                    ).model_dump())
+            if is_relayed_refusal(exception):
+                # A worker's request can be over its body limit when this
+                # server's is not: a generation request is larger, and limits
+                # come from each server's environment. Answer as this server's
+                # own limit does (RequestBodyLimitMiddleware).
+                return JSONResponse(status_code=status,
+                                    content=ErrorResponse(
+                                        message=message,
+                                        type="RequestTooLargeError",
+                                        code=status,
                                     ).model_dump())
             raise HTTPException(status_code=status,
                                 detail=message) from exception

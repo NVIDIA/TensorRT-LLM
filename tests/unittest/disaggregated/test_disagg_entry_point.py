@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import json
 import signal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -47,6 +48,7 @@ import tensorrt_llm.serve.openai_disagg_server as disagg_server_module
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi import tracing
+from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.openai_disagg_server import RawRequestResponseHooks
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -261,6 +263,48 @@ def test_upstream_error_keeps_its_status(tmp_path):
         _assert_counts(
             counters,
             "an upstream worker error",
+            total_requests=1,
+            nonstream_requests=1,
+            http_exceptions=1,
+        )
+
+
+def test_body_limit_error_returns_the_worker_envelope(tmp_path: Path) -> None:
+    """A worker's 413 reaches the client as the worker's own body limit answers it."""
+    sent = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    worker = RequestBodyLimitMiddleware(app=None, max_bytes=1)
+    scope = {
+        "type": "http",
+        "path": "/v1/chat/completions",
+        "root_path": "",
+        "headers": [(b"content-length", b"2")],
+    }
+    asyncio.run(worker(scope, None, send))
+    worker_body = sent[-1]["body"].decode()
+    with isolated_serve_env(tmp_path) as env:
+        server, counters = _server_with_counters(env)
+        entry_point = AsyncMock(
+            side_effect=aiohttp.ClientResponseError(
+                request_info=Mock(),
+                history=(),
+                status=413,
+                message=f"Request Entity Too Large: {worker_body}",
+            )
+        )
+        wrapper = server._wrap_entry_point(entry_point, ChatCompletionRequest)
+
+        response = asyncio.run(wrapper(_chat_request(), _raw_request()))
+
+        assert isinstance(response, JSONResponse)
+        assert response.status_code == 413
+        assert json.loads(bytes(response.body)) == json.loads(worker_body)
+        _assert_counts(
+            counters,
+            "a body-limit rejection",
             total_requests=1,
             nonstream_requests=1,
             http_exceptions=1,

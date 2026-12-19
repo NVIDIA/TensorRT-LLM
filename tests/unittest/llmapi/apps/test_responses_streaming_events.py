@@ -27,7 +27,7 @@ import json
 import os
 import re
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -415,6 +415,16 @@ async def test_a_broken_reporter_does_not_replace_the_original_fault():
         (EngineDeadError(), "engine_error", "EngineDeadError: Engine has died"),
         (ValueError("at 10.0.0.7:8001"), "internal_error", "ValueError"),
         (aiohttp.ClientPayloadError("from 10.0.0.7:8001"), "upstream_error", "ClientPayloadError"),
+        (
+            aiohttp.ClientResponseError(Mock(), (), status=502, message="from 10.0.0.7:8001"),
+            "upstream_error",
+            "ClientResponseError",
+        ),
+        (
+            aiohttp.ClientResponseError(Mock(), (), status=413, message="from 10.0.0.7:8001"),
+            "request_too_large",
+            "Request body is over a server's request body limit.",
+        ),
     ],
 )
 def test_termination_cause_and_client_facing_detail(exc, cause, detail):

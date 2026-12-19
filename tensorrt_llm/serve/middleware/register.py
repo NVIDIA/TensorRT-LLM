@@ -25,6 +25,7 @@ from fastapi import FastAPI
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
+from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
 from tensorrt_llm.serve.perf_metrics import PerfMetricsJsonlWriter
 
@@ -32,7 +33,9 @@ from tensorrt_llm.serve.perf_metrics import PerfMetricsJsonlWriter
 def register_middlewares(
     app: FastAPI,
     *,
+    max_request_body_bytes: int,
     collect_perf_metrics: bool,
+    body_limit_exempt_routes: frozenset[tuple[str, str]] = frozenset(),
     expose_perf_metrics: bool = False,
     perf_metrics_writer: Optional[PerfMetricsJsonlWriter] = None,
     adjusted_clock: Optional[AdjustedSteadyClock] = None,
@@ -41,11 +44,15 @@ def register_middlewares(
     """Install the built-in middleware of a trtllm-serve app.
 
     The stack, outermost first, is ServerArrivalTimeMiddleware, then PerfMetricsMiddleware
-    when perf metrics are collected. ``--middleware`` entries are added after the server is
-    built (serve/middleware/user_middleware.py), so they end up outside both.
+    when perf metrics are collected, then RequestBodyLimitMiddleware. ``--middleware`` entries
+    are added after the server is built (serve/middleware/user_middleware.py), so they end up
+    outside them all.
 
     Args:
         app: The app of OpenAIServer or OpenAIDisaggServer.
+        max_request_body_bytes: The largest request body passed on; larger ones get 413.
+        body_limit_exempt_routes: (method, path) pairs of routes that bound their own body and
+            are not limited.
         collect_perf_metrics: Install PerfMetricsMiddleware (metrics returned to clients or
             written to JSONL).
         expose_perf_metrics: Let PerfMetricsMiddleware return metrics in response headers and
@@ -57,6 +64,11 @@ def register_middlewares(
         input_processing_observer: The aggregated server's input-timing observer,
             forwarded only with its adjusted clock.
     """
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_bytes=max_request_body_bytes,
+        exempt_routes=body_limit_exempt_routes,
+    )
     if adjusted_clock is None:
         if collect_perf_metrics:
             app.add_middleware(

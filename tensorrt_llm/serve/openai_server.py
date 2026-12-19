@@ -110,12 +110,14 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,
+                                           mm_embeds_max_bytes,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
-from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
+from tensorrt_llm.serve.decision.routes import (mount_decision_endpoints,
+                                                self_limited_routes)
 from tensorrt_llm.serve.disagg_auth import (
     is_context_only_disagg_params, redact_response_opaque_state,
     redact_validation_error, request_requires_internal_disagg_auth,
@@ -125,6 +127,7 @@ from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
 from tensorrt_llm.serve.metadata_server import create_metadata_server
+from tensorrt_llm.serve.middleware.body_limit import request_body_limit
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
                                                AttachedFrontendWatchdog,
@@ -201,10 +204,9 @@ from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
                                                     start_tokenization_owners)
 from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings, build_visual_gen_timing_headers)
-from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
-                                                 parse_visual_gen_params,
-                                                 path_response_is_disabled,
-                                                 request_reads_files)
+from tensorrt_llm.serve.visual_gen_utils import (
+    IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES, check_path_response_policy,
+    parse_visual_gen_params, path_response_is_disabled, request_reads_files)
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
 
@@ -1000,6 +1002,14 @@ class OpenAIServer(_VideoRoutesMixin):
         # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
         self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
                                          if enable_prompt_embeds else None)
+        # The body limit allows for base64 embeddings within the embeddings limits.
+        self._max_request_body_bytes = request_body_limit(
+            mm_embeds_max_bytes() + (self._prompt_embeds_max_bytes or 0))
+        if self._is_visual_gen:
+            # Never below what the image-edit route accepts, base64-encoded.
+            self._max_request_body_bytes = max(
+                self._max_request_body_bytes,
+                request_body_limit(IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES))
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
@@ -1328,18 +1338,24 @@ class OpenAIServer(_VideoRoutesMixin):
                 mount_decision_endpoints(self.app, self)
 
         if self._collect_perf_metrics:
-            register_middlewares(self.app,
-                                 collect_perf_metrics=True,
-                                 expose_perf_metrics=self._expose_perf_metrics,
-                                 perf_metrics_writer=self._perf_metrics_writer,
-                                 adjusted_clock=self._adjusted_steady_clock,
-                                 input_processing_observer=(
-                                     self.metrics_collector.log_input_processing
-                                     if self.metrics_collector else None))
+            register_middlewares(
+                self.app,
+                max_request_body_bytes=self._max_request_body_bytes,
+                body_limit_exempt_routes=self_limited_routes(self.app),
+                collect_perf_metrics=True,
+                expose_perf_metrics=self._expose_perf_metrics,
+                perf_metrics_writer=self._perf_metrics_writer,
+                adjusted_clock=self._adjusted_steady_clock,
+                input_processing_observer=(
+                    self.metrics_collector.log_input_processing
+                    if self.metrics_collector else None))
         else:
-            register_middlewares(self.app,
-                                 collect_perf_metrics=False,
-                                 adjusted_clock=self._adjusted_steady_clock)
+            register_middlewares(
+                self.app,
+                max_request_body_bytes=self._max_request_body_bytes,
+                body_limit_exempt_routes=self_limited_routes(self.app),
+                collect_perf_metrics=False,
+                adjusted_clock=self._adjusted_steady_clock)
 
     @property
     def _media_processor(self) -> Any:

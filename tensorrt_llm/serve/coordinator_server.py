@@ -49,7 +49,11 @@ from fastapi.responses import Response
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.cluster_storage import HttpClusterStorageServer
-from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthMiddleware
+from tensorrt_llm.serve.coordinator_auth import (
+    MAX_REQUEST_BODY_BYTES,
+    CoordinatorAuthMiddleware,
+    CoordinatorBodyLimitMiddleware,
+)
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.output_length_predictor import MAX_TOKENS, RECORD_BATCH_MAX, is_token_count
 from tensorrt_llm.serve.router import ReservationNotFoundError
@@ -149,6 +153,11 @@ class CoordinatorServer:
         if effective_auth_key is not None:
             self.app.add_middleware(
                 CoordinatorAuthMiddleware, internal_request_auth_key=effective_auth_key
+            )
+        else:
+            # The auth middleware applies this limit itself.
+            self.app.add_middleware(
+                CoordinatorBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES
             )
         self.app.add_api_route("/select", self.select, methods=["POST"])
         self.app.add_api_route("/finish", self.finish, methods=["POST"])

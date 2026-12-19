@@ -75,6 +75,8 @@ from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.middleware.body_limit import (RELAYED_REFUSAL_MESSAGE,
+                                                      is_relayed_refusal)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
     InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
@@ -3389,6 +3391,8 @@ class ResponsesStreamingProcessor:
 STREAM_TERMINATION_ENGINE_ERROR = "engine_error"
 STREAM_TERMINATION_UPSTREAM_ERROR = "upstream_error"
 STREAM_TERMINATION_INTERNAL_ERROR = "internal_error"
+# A relayed server refused the request body as too large (HTTP 413).
+STREAM_TERMINATION_REQUEST_TOO_LARGE = "request_too_large"
 
 _SSE_EVENT_DELIMITER = "\n\n"
 # A terminal event frame always follows another frame, and JSON payloads
@@ -3413,6 +3417,8 @@ def classify_stream_termination(exc: Exception) -> str:
         return STREAM_TERMINATION_ENGINE_ERROR
     # By module, to keep the HTTP client library out of this layer.
     if type(exc).__module__.split(".")[0] in ("aiohttp", "httpx", "httpcore"):
+        if is_relayed_refusal(exc):
+            return STREAM_TERMINATION_REQUEST_TOO_LARGE
         return STREAM_TERMINATION_UPSTREAM_ERROR
     return STREAM_TERMINATION_INTERNAL_ERROR
 
@@ -3425,6 +3431,8 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     """
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
         return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
+    if cause == STREAM_TERMINATION_REQUEST_TOO_LARGE:
+        return RELAYED_REFUSAL_MESSAGE
     return type(exc).__name__
 
 

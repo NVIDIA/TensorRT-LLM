@@ -19,6 +19,7 @@ from starlette.requests import ClientDisconnect
 from tensorrt_llm.executor.utils import CONTEXT_LENGTH_EXCEEDED_CODE
 
 from ..encode_batcher import QueueFullError
+from ..middleware.body_limit import declares_more_than
 from . import openai, systemone
 from .openai import OpenAIDecisionRequest, OpenAIDecisionResponse, OpenAIValidationError
 from .scoring import (
@@ -58,11 +59,32 @@ class _DecisionBodyError(ValueError):
         self.status = status
 
 
+SYSTEMONE_PATH = "/v1/systemone"
+DECISIONS_PATH = "/v1/decisions"
+# Both routes read their body within MAX_BODY_BYTES and refuse it in their own error format,
+# so the server-wide body limit passes them by.
+SELF_LIMITED_PATHS = frozenset({SYSTEMONE_PATH, DECISIONS_PATH})
+
+
+def self_limited_routes(app: FastAPI) -> frozenset[tuple[str, str]]:
+    """Return the (method, path) pairs of the self-limited routes mounted on ``app``."""
+    return frozenset(
+        (method, route.path)
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path in SELF_LIMITED_PATHS
+        for method in route.methods
+    )
+
+
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    too_large = _DecisionBodyError(413, f"The request body exceeds {max_bytes >> 20} MiB.")
+    if declares_more_than(request.headers.get("content-length", ""), max_bytes):
+        # Refused unread, as the server-wide body limit refuses other routes.
+        raise too_large
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > max_bytes:
-            raise _DecisionBodyError(413, f"The request body exceeds {max_bytes >> 20} MiB.")
+            raise too_large
         data += chunk
     return bytes(data)
 
@@ -91,7 +113,7 @@ async def _read_openai_body(request: Request, encodings: list[str]) -> None:
 def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Response]]:
     """Validate a public JSON request and format errors for its decision protocol."""
     handle = APIRoute.get_route_handler(route)
-    systemone_route = route.path == "/v1/systemone"
+    systemone_route = route.path == SYSTEMONE_PATH
 
     def error(
         request: Request,
@@ -231,7 +253,7 @@ def mount_decision_endpoints(app: FastAPI, server: "OpenAIServer") -> None:
         return
     app.state._decision_metrics_collector = server.metrics_collector
 
-    @app.post("/v1/systemone", response_model=SystemOneResponse)
+    @app.post(SYSTEMONE_PATH, response_model=SystemOneResponse)
     async def create_systemone(request: SystemOneRequest, raw: Request) -> dict[str, Any]:
         if request.model not in (
             server.model,
@@ -255,7 +277,7 @@ def mount_decision_endpoints(app: FastAPI, server: "OpenAIServer") -> None:
             },
         }
 
-    @app.post("/v1/decisions", response_model=OpenAIDecisionResponse)
+    @app.post(DECISIONS_PATH, response_model=OpenAIDecisionResponse)
     async def decisions(request: OpenAIDecisionRequest, raw: Request) -> dict[str, Any]:
         if request.model not in (server.model, str(server.generator.args.model)):
             raise HTTPException(404, "The requested model is not served.")
