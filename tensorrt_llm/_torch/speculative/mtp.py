@@ -286,8 +286,8 @@ class MTPWorker(SpecWorkerBase):
 
     def _mtp_layers_pick_rows(self, draft_model: nn.Module) -> bool:
         """Whether the MTP layers take ``pick_rows`` (see
-        draft_layer_picks_rows). Declined under attention DP, where this
-        worker passes the MTP layers no per-rank token counts."""
+        draft_layer_picks_rows). Declined under attention DP because the
+        per-rank draft token counts include every row."""
         adp = self.mapping is not None and self.mapping.enable_attention_dp
         return self._row_pick.resolve(list(
             getattr(draft_model, "mtp_layers", None) or ()),
@@ -490,68 +490,80 @@ class MTPWorker(SpecWorkerBase):
                 f"{draft_inputs['input_ids'].shape[0]} rows after attention",
                 key="spec_mtp_pick_rows")
 
-        with self.draft_kv_cache_context(
-                attn_metadata,
-                draft_kv_cache_manager,
-                enable_draft_locality_domain_forkjoin=True):
-            for i, mtp_layer in enumerate(
-                    draft_model.mtp_layers[:runtime_draft_len]):
-                if self.guided_decoder is not None:
-                    new_tokens = draft_inputs['input_ids'][last_tokens_idx]
-                    self.guided_decoder.add_draft_batch(new_tokens,
-                                                        num_accepted_tokens,
-                                                        draft_step=i)
+        draft_all_rank_num_tokens = getattr(spec_metadata,
+                                            'all_rank_num_tokens', None)
+        original_all_rank_num_tokens = (getattr(attn_metadata,
+                                                'all_rank_num_tokens', None)
+                                        if attn_metadata is not None else None)
+        try:
+            if attn_metadata is not None and draft_all_rank_num_tokens is not None:
+                attn_metadata.all_rank_num_tokens = draft_all_rank_num_tokens
 
-                if picks_rows:
-                    draft_inputs["pick_rows"] = last_tokens_idx
-                hidden_states = mtp_layer(embed_tokens=draft_model.embed_tokens,
-                                          **draft_inputs)
-                # The rows of the requests' last tokens, in request order.
-                last_rows = (slice(None) if picks_rows else last_tokens_idx)
-
-                fused_draft_head = self._fused_draft_head_for(
-                    batch_size, spec_metadata)
-                if fused_draft_head is not None:
-                    # The shared head's input rows (each request's last
-                    # token) through the fused shard GEMV + argmax + exchange.
-                    new_draft_token = self._fused_draft_tokens(
-                        fused_draft_head, hidden_states[last_rows])
-                else:
-                    if picks_rows:
-                        # The output holds only the last rows: the head takes
-                        # every row it is given (return_context_logits).
-                        logits = mtp_layer.shared_head(hidden_states,
-                                                       draft_model.lm_head,
-                                                       attn_metadata,
-                                                       True).float()
-                    else:
-                        logits = mtp_layer.shared_head(hidden_states,
-                                                       draft_model.lm_head,
-                                                       attn_metadata).float()
+            with self.draft_kv_cache_context(
+                    attn_metadata,
+                    draft_kv_cache_manager,
+                    enable_draft_locality_domain_forkjoin=True):
+                for i, mtp_layer in enumerate(
+                        draft_model.mtp_layers[:runtime_draft_len]):
                     if self.guided_decoder is not None:
-                        self.guided_decoder.execute_draft_batch(logits,
-                                                                draft_step=i)
+                        new_tokens = draft_inputs['input_ids'][last_tokens_idx]
+                        self.guided_decoder.add_draft_batch(new_tokens,
+                                                            num_accepted_tokens,
+                                                            draft_step=i)
 
-                    new_draft_token = self.sample_draft_tokens(logits,
-                                                               spec_metadata,
-                                                               batch_size,
-                                                               draft_step=i)
-                next_draft_tokens.append(new_draft_token)
-                # shift input_ids and hidden_states
-                input_ids = draft_inputs["input_ids"]
-                input_ids[:-1] = input_ids[1:].clone()
-                input_ids[last_tokens_idx] = new_draft_token
-                draft_hidden_states = draft_inputs["hidden_states"]
-                draft_hidden_states[:-1] = draft_hidden_states[1:].clone()
-                draft_hidden_states[last_tokens_idx] = hidden_states[
-                    last_rows, :]
-                draft_inputs = {
-                    "input_ids": input_ids,
-                    "position_ids": draft_inputs["position_ids"],
-                    "hidden_states": draft_hidden_states,
-                    "attn_metadata": draft_inputs["attn_metadata"],
-                }
-            next_draft_tokens = torch.stack(next_draft_tokens, dim=1)
+                    if picks_rows:
+                        draft_inputs["pick_rows"] = last_tokens_idx
+                    if draft_all_rank_num_tokens is not None:
+                        draft_inputs[
+                            "all_rank_num_tokens"] = draft_all_rank_num_tokens
+                    hidden_states = mtp_layer(
+                        embed_tokens=draft_model.embed_tokens, **draft_inputs)
+                    # The rows of the requests' last tokens, in request order.
+                    last_rows = (slice(None) if picks_rows else last_tokens_idx)
+
+                    fused_draft_head = self._fused_draft_head_for(
+                        batch_size, spec_metadata)
+                    if fused_draft_head is not None:
+                        # The shared head's input rows (each request's last
+                        # token) through the fused shard GEMV + argmax + exchange.
+                        new_draft_token = self._fused_draft_tokens(
+                            fused_draft_head, hidden_states[last_rows])
+                    else:
+                        if picks_rows:
+                            # The output holds only the last rows: the head takes
+                            # every row it is given (return_context_logits).
+                            logits = mtp_layer.shared_head(
+                                hidden_states, draft_model.lm_head,
+                                attn_metadata, True).float()
+                        else:
+                            logits = mtp_layer.shared_head(
+                                hidden_states, draft_model.lm_head,
+                                attn_metadata).float()
+                        if self.guided_decoder is not None:
+                            self.guided_decoder.execute_draft_batch(
+                                logits, draft_step=i)
+
+                        new_draft_token = self.sample_draft_tokens(
+                            logits, spec_metadata, batch_size, draft_step=i)
+                    next_draft_tokens.append(new_draft_token)
+                    # shift input_ids and hidden_states
+                    input_ids = draft_inputs["input_ids"]
+                    input_ids[:-1] = input_ids[1:].clone()
+                    input_ids[last_tokens_idx] = new_draft_token
+                    draft_hidden_states = draft_inputs["hidden_states"]
+                    draft_hidden_states[:-1] = draft_hidden_states[1:].clone()
+                    draft_hidden_states[last_tokens_idx] = hidden_states[
+                        last_rows, :]
+                    draft_inputs = {
+                        "input_ids": input_ids,
+                        "position_ids": draft_inputs["position_ids"],
+                        "hidden_states": draft_hidden_states,
+                        "attn_metadata": draft_inputs["attn_metadata"],
+                    }
+                next_draft_tokens = torch.stack(next_draft_tokens, dim=1)
+        finally:
+            if attn_metadata is not None and draft_all_rank_num_tokens is not None:
+                attn_metadata.all_rank_num_tokens = original_all_rank_num_tokens
 
         # Override with SA draft tokens after all MTP layers have run,
         # so that MTP layers never see SA tokens in their inputs.
