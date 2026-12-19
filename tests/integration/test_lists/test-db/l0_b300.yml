@@ -57,6 +57,7 @@ l0_b300:
   - unittest/_torch/attention/sparse/csa2/test_indexer.py -k "test_sm103_candidate_prefill"
   - unittest/_torch/attention/sparse/csa2/test_steady_page_tables.py::test_dynamic_batch_owner_copy_after_intervening_conversion
   - unittest/_torch/attention/sparse/csa2/test_block_select.py
+  - unittest/_torch/attention/sparse/csa2/test_gen_fmha.py
   - unittest/_torch/modeling/test_qsa_runtime_wiring.py
   - unittest/_torch/modeling/test_qwen4_exp_support.py
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"
