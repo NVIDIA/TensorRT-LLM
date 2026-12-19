@@ -42,6 +42,8 @@ l0_l40s:
   - unittest/_torch/speculative/test_eagle3.py
   # Eagle3 text watermarking: Llama-3.1-8B + EAGLE3 need >= 35 GB (the test's memory guard).
   - unittest/_torch/speculative/test_watermark_spec.py
+  # FMHA v2 kernels compiled for SM89: paged context FMHA over an FP8 KV cache with BF16 output.
+  - unittest/_torch/attention/test_trtllm_fp8_kv_paged_context.py
   # ------------- Encoder-decoder tests ---------------
   # Representative pre-merge set: eager smoke, CUDA-graph greedy/beam, kv-v2,
   # overlap scheduler, mBART, mixed batches.
