@@ -448,7 +448,8 @@ class RuntimeHooks:
     dspark_ancestral_override: bool = False
     # Under attention DP the ranks agree on whether a one-model speculative step samples greedily (the group AND of
     # the all-greedy flags, before the CUDA graph key is built), as under LM-head TP: the model's sampled draft path
-    # runs a collective across the ranks, so every rank must take the same path.
+    # runs a collective across the ranks, so every rank must take the same path. Refused under attention DP with
+    # speculative_config.max_concurrency, which lets each rank turn speculation on or off on its own.
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_group_sampling_agreement: the decoder runner exchanges the
     # all-greedy flags before the graph key; the key is the engine's.
     adp_group_sampling_agreement: bool = False
