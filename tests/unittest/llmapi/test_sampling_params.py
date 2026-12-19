@@ -313,6 +313,8 @@ def test_sampling_params_rejects_nan(field):
         ("min_p", -0.1),
         ("min_p", 1.1),
         ("temperature", -1.0),
+        ("best_of", 0),
+        ("best_of", -1),
     ],
 )
 def test_sampling_params_rejects_out_of_range(field, value):
@@ -335,6 +337,11 @@ def test_sampling_params_rejects_out_of_range(field, value):
 )
 def test_sampling_params_accepts_in_range_values(field, value):
     assert getattr(SamplingParams(**{field: value}), field) == value
+
+
+@pytest.mark.parametrize(("best_of", "expected"), [(None, 2), (2, 2), (3, 3)])
+def test_sampling_params_resolves_best_of(best_of, expected):
+    assert SamplingParams(n=2, best_of=best_of, temperature=0.7).best_of == expected
 
 
 @pytest.mark.parametrize("stop", ["", [""], ["a", ""]])
