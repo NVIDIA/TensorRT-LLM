@@ -46,11 +46,11 @@ class MtpEmbedEhNorm(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="decode MTP step with non-power-of-two hidden width (H=1536, H_PAD=2048)",
+            why="strided hidden rows with non-power-of-two width (H=1536, H_PAD=2048)",
             spec=dict(rows=17, vocab=256, h=1536, strided=True),
         ),
         Cell(
-            why="single-row decode step with out-of-range token zeroing",
+            why="contiguous single row with out-of-range token zeroing",
             spec=dict(rows=1, vocab=64, h=512, strided=False),
         ),
     )

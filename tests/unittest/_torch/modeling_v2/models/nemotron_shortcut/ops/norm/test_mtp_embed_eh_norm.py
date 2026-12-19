@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
     TIE_WINDOW,
     Fp4Quantize,
@@ -34,7 +37,7 @@ from _validating import certifying, validating  # noqa: E402,F401
 _NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 _NEEDS_BLACKWELL = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="requires Blackwell SM100/SM103 (e2m1 / PDL)",
+    reason="requires Blackwell SM100/SM103 GPU",
 )
 
 
@@ -68,7 +71,9 @@ def _scale_near_tie(x: torch.Tensor, q_scale: torch.Tensor) -> torch.Tensor:
     return lo != hi
 
 
-def _make_inputs(rows: int, vocab: int, h: int, strided: bool, dev: torch.device, seed: int):
+def _make_inputs(
+    rows: int, vocab: int, h: int, strided: bool, dev: torch.device, seed: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     gen = torch.Generator(device=dev).manual_seed(seed)
     ids = torch.randint(0, vocab, (rows,), dtype=torch.int32, device=dev, generator=gen)
     emb_w = torch.randn((vocab, h), dtype=torch.bfloat16, device=dev, generator=gen)
@@ -83,7 +88,7 @@ def _make_inputs(rows: int, vocab: int, h: int, strided: bool, dev: torch.device
 
 
 @pytest.mark.cpu_only
-def test_mtp_embed_eh_norm_cpu_contracts():
+def test_mtp_embed_eh_norm_cpu_contracts() -> None:
     ids = torch.tensor([0, -1, 100], dtype=torch.int32)
     emb_w = torch.randn((16, 64), dtype=torch.bfloat16)
     hidden = torch.randn((3, 64), dtype=torch.bfloat16)
@@ -132,7 +137,7 @@ def test_mtp_embed_eh_norm_cpu_contracts():
         "nvfp4_two_element_q_scale",
     ],
 )
-def test_mtp_embed_eh_norm_cuda_rejections(case: str):
+def test_mtp_embed_eh_norm_cuda_rejections(case: str) -> None:
     dev = torch.device("cuda")
     ids, emb_w, hidden, enorm, hnorm = _make_inputs(4, 32, 128, False, dev, seed=7)
     valid_scale = torch.tensor([2.5], dtype=torch.float32, device=dev)
@@ -150,6 +155,12 @@ def test_mtp_embed_eh_norm_cuda_rejections(case: str):
         ids = ids[:3]
     elif case == "hidden_not_multiple_of_64":
         ids, emb_w, hidden, enorm, hnorm = _make_inputs(4, 32, 96, False, dev, seed=7)
+        assert supports_mtp_embed_eh_norm(ids, emb_w, hidden, enorm, hnorm, quant=QUANT_NONE)
+        assert supports_mtp_embed_eh_norm(
+            ids, emb_w, hidden, enorm, hnorm, quant=QUANT_FP8, q_scale=valid_scale
+        )
+        quant = QUANT_NVFP4
+        q_scale = valid_scale
     elif case == "hidden_above_8192":
         ids, emb_w, hidden, enorm, hnorm = _make_inputs(1, 2, 8256, False, dev, seed=7)
     elif case == "hidden_inner_stride_not_1":
@@ -190,7 +201,9 @@ def test_mtp_embed_eh_norm_cuda_rejections(case: str):
 
 @_NEEDS_CUDA
 @pytest.mark.parametrize("shape", [(), (1,)], ids=["scalar_0d", "singleton_1d"])
-def test_mtp_embed_eh_norm_cuda_q_scale_accepts_scalar_and_singleton(shape: tuple[int, ...]):
+def test_mtp_embed_eh_norm_cuda_q_scale_accepts_scalar_and_singleton(
+    shape: tuple[int, ...],
+) -> None:
     dev = torch.device("cuda")
     ids, emb_w, hidden, enorm, hnorm = _make_inputs(4, 32, 128, False, dev, seed=9)
     q_scale = torch.full(shape, 2.5, dtype=torch.float32, device=dev)
@@ -208,7 +221,7 @@ def test_mtp_embed_eh_norm_cuda_q_scale_accepts_scalar_and_singleton(shape: tupl
 
 @_NEEDS_BLACKWELL
 @pytest.mark.parametrize("cell", mtp_embed_eh_norm.CELLS, ids=lambda c: c.why)
-def test_mtp_embed_eh_norm_certified_cells(cell, certifying):  # noqa: F811
+def test_mtp_embed_eh_norm_certified_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(mtp_embed_eh_norm)
     spec = cell.spec
     dev = torch.device("cuda")
@@ -225,7 +238,7 @@ def test_mtp_embed_eh_norm_certified_cells(cell, certifying):  # noqa: F811
 
 
 @_NEEDS_BLACKWELL
-def test_mtp_embed_eh_norm_invalid_id_zero_eps():
+def test_mtp_embed_eh_norm_invalid_id_zero_eps() -> None:
     """Invalid token IDs stay zero without NaN when eps=0.0 across BF16, FP8, and NVFP4."""
     dev = torch.device("cuda")
     rows, vocab, h = 3, 64, 512
@@ -261,7 +274,7 @@ def test_mtp_embed_eh_norm_invalid_id_zero_eps():
 
 @_NEEDS_BLACKWELL
 @pytest.mark.parametrize("cell", mtp_embed_eh_norm_fp8.CELLS, ids=lambda c: c.why)
-def test_mtp_embed_eh_norm_fp8_certified_cells(cell, certifying):  # noqa: F811
+def test_mtp_embed_eh_norm_fp8_certified_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(mtp_embed_eh_norm_fp8)
     spec = cell.spec
     dev = torch.device("cuda")
@@ -274,16 +287,18 @@ def test_mtp_embed_eh_norm_fp8_certified_cells(cell, certifying):  # noqa: F811
         ids, emb_w, hidden, enorm, hnorm, 1e-6, q_scale
     )
     torch.testing.assert_close(got_bf16, ref_bf16, atol=1e-2, rtol=1e-2)
-    expected_fp8 = torch.clamp(got_bf16.float() / q_scale.float(), -448.0, 448.0).to(
-        torch.float8_e4m3fn
-    )
+    inv_s = 1.0 / q_scale.float().reshape(())
+    expected_fp8 = torch.clamp(got_bf16.float() * inv_s, -448.0, 448.0).to(torch.float8_e4m3fn)
     assert torch.equal(got_fp8.view(torch.uint8), expected_fp8.view(torch.uint8))
     torch.testing.assert_close(got_fp8.float(), ref_fp8.float(), atol=0.25, rtol=0.05)
 
 
 @_NEEDS_BLACKWELL
 @pytest.mark.parametrize("cell", mtp_embed_eh_norm_nvfp4.CELLS, ids=lambda c: c.why)
-def test_mtp_embed_eh_norm_nvfp4_certified_cells(cell, certifying):  # noqa: F811
+def test_mtp_embed_eh_norm_nvfp4_certified_cells(
+    cell: Cell,
+    certifying: Callable[..., None],  # noqa: F811
+) -> None:
     certifying(mtp_embed_eh_norm_nvfp4)
     spec = cell.spec
     dev = torch.device("cuda")

@@ -41,7 +41,18 @@ def _padded_scale_cols(k: int) -> int:
     return -(-(k // 16) // 4) * 4
 
 
-@triton.jit(do_not_specialize=["rows", "padded_rows", "vocab", "h_stride", "eps"])
+@triton.jit
+def _sf_offset(row64, gblk, total_blk):
+    return (
+        (gblk % 4)
+        + (gblk // 4) * 512
+        + (row64 % 32) * 16
+        + ((row64 % 128) // 32) * 4
+        + (row64 // 128) * (128 * total_blk)
+    )
+
+
+@triton.jit(do_not_specialize=["rows", "vocab", "eps"])
 def _mtp_embed_eh_norm_kernel(
     ids_ptr,
     embed_ptr,
@@ -53,7 +64,6 @@ def _mtp_embed_eh_norm_kernel(
     out_q,
     out_sf,
     rows,
-    padded_rows,
     vocab,
     h_stride,
     eps,
@@ -63,7 +73,7 @@ def _mtp_embed_eh_norm_kernel(
     QUANT_NVFP4: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
-    """Grid (padded_rows, 2): half 0 computes enorm(embed[id]), half 1 computes hnorm(hidden)."""
+    """Launch (padded_rows, 2) for NVFP4 or (rows, 2) for BF16/FP8; half 0 is embed, half 1 hidden."""
     N_BLK: tl.constexpr = H // 16
     N_BLK_PAD: tl.constexpr = H_PAD // 16
     HALF_H: tl.constexpr = H // 2
@@ -80,13 +90,7 @@ def _mtp_embed_eh_norm_kernel(
             blk = tl.arange(0, N_BLK_PAD)
             blk_ok = blk < N_BLK
             gblk = half * N_BLK + blk
-            sf_off = (
-                (gblk % 4)
-                + (gblk // 4) * 512
-                + (row64 % 32) * 16
-                + ((row64 % 128) // 32) * 4
-                + (row64 // 128) * (128 * TOTAL_BLK)
-            )
+            sf_off = _sf_offset(row64, gblk, TOTAL_BLK)
             tl.store(out_sf + sf_off, tl.zeros([N_BLK_PAD], tl.uint8), mask=blk_ok)
         if USE_PDL:
             tl.debug_barrier()
@@ -133,20 +137,14 @@ def _mtp_embed_eh_norm_kernel(
         sf_val = tl.minimum(gs * (block_max * rcp_6), _E4M3_MAX_C)
         sf_code = sf_val.to(tl.float8e4nv)
         sf_rnd = sf_code.to(tl.float32)
-        out_sc = tl.where((block_max != 0.0) & (sf_rnd > 0.0), _rcp_approx(sf_rnd * inv_gs), 0.0)
+        out_sc = tl.where(block_max != 0.0, _rcp_approx(sf_rnd * inv_gs), 0.0)
         v_sc = v_blk * out_sc[:, None]
         v_even, v_odd = tl.split(tl.reshape(v_sc, [HALF_H_PAD, 2]))
         codes = (_e2m1x2(v_even, v_odd) & 0xFF).to(tl.uint8)
         tl.store(out_q + row64 * H + half * HALF_H + half_cols, codes, mask=half_ok)
         sf_u8 = sf_code.to(tl.uint8, bitcast=True)
         gblk = half * N_BLK + blk
-        sf_off = (
-            (gblk % 4)
-            + (gblk // 4) * 512
-            + (row64 % 32) * 16
-            + ((row64 % 128) // 32) * 4
-            + (row64 // 128) * (128 * TOTAL_BLK)
-        )
+        sf_off = _sf_offset(row64, gblk, TOTAL_BLK)
         tl.store(out_sf + sf_off, sf_u8, mask=blk_ok)
 
     if USE_PDL:
@@ -172,7 +170,7 @@ def supports_mtp_embed_eh_norm(
     if (
         rows <= 0
         or h <= 0
-        or h % 64 != 0
+        or (quant == QUANT_NVFP4 and h % 64 != 0)
         or h > 8192
         or hidden_states.dtype != torch.bfloat16
         or hidden_states.stride(1) != 1
@@ -250,7 +248,7 @@ def launch_mtp_embed_eh_norm(
         gs_ptr = enorm
         p_rows = rows
 
-    h_pad = triton.next_power_of_2(h)
+    h_pad = max(16, triton.next_power_of_2(h))
     pdl = _ENABLE_PDL
     _mtp_embed_eh_norm_kernel[(p_rows, 2)](
         input_ids,
@@ -263,7 +261,6 @@ def launch_mtp_embed_eh_norm(
         q_ptr,
         sf_ptr,
         rows,
-        p_rows,
         embed_tokens.shape[0],
         hidden_states.stride(0),
         float(eps),

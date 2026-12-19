@@ -17,16 +17,20 @@ from .mtp_embed_eh_norm import _mtp_embed_eh_norm_ref
 
 
 class MtpEmbedEhNormFp8(OpWrapper):
-    """Compute BF16 MTP embed+eh_norm and return explicit ``(out_bf16, out_fp8)``."""
+    """Compute BF16 MTP embed+eh_norm and return ``(out_bf16, out_fp8)``.
+
+    ``out_fp8`` has shape ``[rows, 2 * H]`` in E4M3, quantized as ``clamp(out_bf16 / input_scale, -448, 448)``.
+    Pass the checkpoint's FP8 ``input_scale`` divisor (not its reciprocal).
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="decode MTP step with FP8 static output and non-power-of-two width (H=1536)",
+            why="strided hidden rows with non-power-of-two width (H=1536, FP8 output)",
             spec=dict(rows=17, vocab=256, h=1536, strided=True),
         ),
         Cell(
-            why="prefill MTP chunk with FP8 static output",
+            why="contiguous multi-row batch with power-of-two width (H=512, FP8 output)",
             spec=dict(rows=129, vocab=128, h=512, strided=False),
         ),
     )
@@ -39,7 +43,7 @@ class MtpEmbedEhNormFp8(OpWrapper):
         enorm: torch.Tensor,
         hnorm: torch.Tensor,
         eps: float,
-        q_scale: torch.Tensor,
+        input_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         out_bf16, out_q, _ = launch_mtp_embed_eh_norm(
             input_ids,
@@ -49,7 +53,7 @@ class MtpEmbedEhNormFp8(OpWrapper):
             hnorm,
             eps,
             quant=QUANT_FP8,
-            q_scale=q_scale,
+            q_scale=input_scale,
         )
         assert out_q is not None
         return out_bf16, out_q
@@ -62,11 +66,11 @@ class MtpEmbedEhNormFp8(OpWrapper):
         enorm: torch.Tensor,
         hnorm: torch.Tensor,
         eps: float,
-        q_scale: torch.Tensor,
+        input_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute BF16 MTP embed+eh_norm and static E4M3 FP8 quantization."""
         out_bf16 = _mtp_embed_eh_norm_ref(input_ids, embed_tokens, hidden_states, enorm, hnorm, eps)
-        inv_s = 1.0 / q_scale.float().reshape(())
+        inv_s = 1.0 / input_scale.float().reshape(())
         out_fp8 = torch.clamp(out_bf16.float() * inv_s, -448.0, 448.0).to(torch.float8_e4m3fn)
         return out_bf16, out_fp8
 
@@ -78,7 +82,7 @@ class MtpEmbedEhNormFp8(OpWrapper):
         enorm: torch.Tensor,
         hnorm: torch.Tensor,
         eps: float,
-        q_scale: torch.Tensor,
+        input_scale: torch.Tensor,
     ) -> None:
         assert supports_mtp_embed_eh_norm(
             input_ids,
@@ -87,7 +91,7 @@ class MtpEmbedEhNormFp8(OpWrapper):
             enorm,
             hnorm,
             quant=QUANT_FP8,
-            q_scale=q_scale,
+            q_scale=input_scale,
         ), "unsupported mtp_embed_eh_norm_fp8 inputs"
         assert eps >= 0.0, "eps must be non-negative"
 
