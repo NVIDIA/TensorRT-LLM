@@ -451,7 +451,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             )
         else:
             encoder_token_lengths, output_embedding_lengths = self._vision_item_lengths(
-                multimodal_data[modality]
+                multimodal_data[modality], modality, mm_item_order if prompt_token_ids else None
             )
         if mm_item_order:
             item_refs = [(entry["modality"], entry["index"]) for entry in mm_item_order]
@@ -469,7 +469,12 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         return metadata
 
     def _vision_item_lengths(
-        self, modality_data: Dict[str, Any], *, pooling_area: int | None = None
+        self,
+        modality_data: Dict[str, Any],
+        modality: str,
+        mm_item_order: list[dict] | None,
+        *,
+        pooling_area: int | None = None,
     ) -> Tuple[List[int], List[int]]:
         """Return the patch cost and soft-token count of every image or video.
 
@@ -499,6 +504,13 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 f"Processed Gemma4 frames must hold a multiple of {pooling_area} valid patches"
             )
         frame_starts = list(accumulate(frames_per_item, initial=0))
+        if self.mm_bidirectional_blocks and mm_item_order:
+            # Each frame attends to its last slot. Reordering embeddings must preserve
+            # the frame boundaries that the processor expanded in payload order.
+            indices = [item["index"] for item in mm_item_order if item["modality"] == modality]
+            frames = [seq_lens[a:b] for a, b in zip(frame_starts, frame_starts[1:])]
+            if [size for i in indices for size in frames[i]] != list(seq_lens):
+                raise ValueError("Multimodal item references do not match the prompt item order")
         encoder_token_lengths = [item_frames * patches_per_frame for item_frames in frames_per_item]
         output_embedding_lengths = [
             sum(int(seq_len) for seq_len in seq_lens[start:end]) // pooling_area

@@ -2027,6 +2027,21 @@ class TestGemma4EncoderItems(unittest.TestCase):
         self.assertEqual(list(metadata.encoder_token_lengths), [2520, 2520])
         self.assertEqual(list(metadata.output_embedding_lengths), [280, 140])
 
+    def test_image_order_preserves_bidirectional_windows(self) -> None:
+        processor = _make_item_input_processor()
+        order = [{"modality": "image", "index": i} for i in (1, 0)]
+        image = {"pixel_values": torch.zeros(2, 18, 1), "image_seq_lens": [18, 9]}
+        causal = processor.get_mm_item_metadata([7, 7, 0, 7], {"image": image}, order)
+        self.assertEqual(causal.output_embedding_lengths, (1, 2))
+
+        processor.mm_bidirectional_blocks = True
+        with self.assertRaisesRegex(ValueError, "prompt item order"):
+            processor.get_mm_item_metadata([7, 7, 0, 7], {"image": image}, order)
+
+        image["image_seq_lens"] = [9, 9]
+        metadata = processor.get_mm_item_metadata([7, 0, 7], {"image": image}, order)
+        self.assertEqual(metadata.item_refs, (("image", 1), ("image", 0)))
+
     def test_video_items_span_their_frames(self):
         processor = _make_item_input_processor()
         data = {
@@ -2054,6 +2069,22 @@ class TestGemma4EncoderItems(unittest.TestCase):
         self.assertEqual(reordered.item_refs, (("video", 1), ("video", 0)))
         self.assertEqual(reordered.encoder_token_lengths, (1890, 1260))
         self.assertEqual(reordered.output_embedding_lengths, (105, 140))
+
+    def test_video_order_preserves_bidirectional_windows(self) -> None:
+        processor = _make_item_input_processor()
+        processor.mm_bidirectional_blocks = True
+        video = {
+            "pixel_values": torch.zeros(3, 18, 1),
+            "image_seq_lens": [9, 9, 18],
+            "num_frames": [2, 1],
+        }
+        order = [{"modality": "video", "index": i} for i in (1, 0)]
+        with self.assertRaisesRegex(ValueError, "prompt item order"):
+            processor.get_mm_item_metadata([7, 0, 7, 0, 7, 7], {"video": video}, order)
+
+        video["image_seq_lens"] = [9, 9, 9]
+        metadata = processor.get_mm_item_metadata([7, 0, 7, 0, 7], {"video": video}, order)
+        self.assertEqual(metadata.output_embedding_lengths, (1, 2))
 
     def test_audio_items_count_subsampled_frames(self):
         """Each clip yields ceil(valid mel frames / 4) rows, the count HF's processor inserts."""
@@ -2216,6 +2247,12 @@ class TestGemma4EncoderItems(unittest.TestCase):
         )
         self.assertEqual(metadata.item_refs, (("image", 0), ("audio", 0), ("image", 1)))
         self.assertEqual(metadata.output_embedding_lengths, (2, 3, 4))
+        unified.mm_bidirectional_blocks = True
+        order = [{"modality": m, "index": i} for m, i in reversed(metadata.item_refs)]
+        with self.assertRaisesRegex(ValueError, "prompt item order"):
+            unified.get_mm_item_metadata(
+                [7, 7, 0, 8, 8, 8, 0, 7, 7, 7, 7], {"image": image, "audio": audio}, order
+            )
 
 
 # ---------------------------------------------------------------------------

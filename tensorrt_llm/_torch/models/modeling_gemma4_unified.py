@@ -238,7 +238,9 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
                 pixels = data.get("pixel_values")
                 if pixels is not None and pixels.ndim == 3:
                     # Each merged patch projects directly to a text embedding.
-                    _, lengths[modality] = self._vision_item_lengths(data, pooling_area=1)
+                    _, lengths[modality] = self._vision_item_lengths(
+                        data, modality, mm_item_order if prompt_token_ids else None, pooling_area=1
+                    )
             if (audio := multimodal_data.get("audio")) is not None:
                 mask = audio.get("audio_features_mask")
                 features = audio["audio_features"]
