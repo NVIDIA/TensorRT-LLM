@@ -593,7 +593,7 @@ def _parse_assistant_message_content(message: Dict[str, Any],
     tool_calls = message.get("tool_calls")
     if tool_calls is not None:
         if isinstance(tool_calls, list):
-            result["tool_calls"] = _parse_fallback_tool_calls(
+            parsed_tool_calls = _parse_fallback_tool_calls(
                 tool_calls, lenient_json, keep_raw)
         else:
             # The strict parse path delivers tool_calls as a single-use Pydantic `ValidatorIterator`
@@ -603,11 +603,15 @@ def _parse_assistant_message_content(message: Dict[str, Any],
             # request (or counts its tokens) after rendering it. A validation error still
             # surfaces from the `list()` above, so the raw-body fallback is unchanged.
             message["tool_calls"] = tool_calls
-            result["tool_calls"] = [
+            parsed_tool_calls = [
                 _normalize_tool_call_arguments(index, item, lenient_json,
                                                keep_raw)
                 for index, item in enumerate(tool_calls)
             ]
+        # An empty list holds no call. Leave the key out, so that templates
+        # testing `'tool_calls' in message` render the reply as plain text.
+        if parsed_tool_calls:
+            result["tool_calls"] = parsed_tool_calls
 
     return result
 
