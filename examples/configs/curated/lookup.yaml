@@ -86,6 +86,16 @@
   config_path: examples/configs/curated/qwen4-35b-a3b-fp8-rtx-pro-6000.yaml
   scenario: Single RTX PRO 6000
   gpu_compatibility: "H100, H200, B200, B300, GB200, GB300, RTX PRO 6000, Vera Rubin"
+- model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4
+  arch: NemotronHForCausalLM
+  config_path: examples/configs/curated/nemotron-3.5-lightning-rtx-pro-6000.yaml
+  scenario: Single RTX PRO 6000, agentic long-prefix serving
+  gpu_compatibility: "RTX PRO 6000"
+- model: nvidia/Qwen3.8-27B-NVFP4
+  arch: Qwen3_5ForConditionalGeneration
+  config_path: examples/configs/curated/qwen3.8-27b-nvfp4-rtx-pro-6000.yaml
+  scenario: Single RTX PRO 6000, agentic long-context serving
+  gpu_compatibility: "RTX PRO 6000"
 - model: nvidia/Qwen3.5-397B-A17B-NVFP4
   arch: Qwen3_5MoeForCausalLM
   config_path: examples/configs/curated/qwen3.5.yaml
