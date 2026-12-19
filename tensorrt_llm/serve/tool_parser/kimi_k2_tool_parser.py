@@ -34,12 +34,20 @@ class KimiK2ToolParser(BaseToolParser):
         self.tool_call_start_token: str = "<|tool_call_begin|>"
         self.tool_call_end_token: str = "<|tool_call_end|>"
 
+        call_header = (
+            r"<\|tool_call_begin\|>\s*(?P<tool_call_id>[\w.-]+:\d+)\s*"
+            r"<\|tool_call_argument_begin\|>\s*"
+        )
+        # Allow newlines but stop at unquoted tokens so an incomplete call
+        # cannot consume the next call's arguments.
         self.tool_call_regex = re.compile(
-            r"<\|tool_call_begin\|>\s*(?P<tool_call_id>[\w.-]+:\d+)\s*<\|tool_call_argument_begin\|>\s*(?P<function_arguments>\{.*?\})\s*<\|tool_call_end\|>"
+            call_header
+            + r'(?P<function_arguments>\{(?:[^"<]|"(?:[^"\\]|\\.)*")*?\})'
+            + r"\s*<\|tool_call_end\|>"
         )
 
         self.stream_tool_call_portion_regex = re.compile(
-            r"<\|tool_call_begin\|>\s*(?P<tool_call_id>[\w.-]+:\d+)\s*<\|tool_call_argument_begin\|>\s*(?P<function_arguments>\{.*)"
+            call_header + r"(?P<function_arguments>\{.*)", re.DOTALL
         )
 
         self._last_arguments = ""

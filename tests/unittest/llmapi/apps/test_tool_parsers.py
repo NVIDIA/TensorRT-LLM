@@ -893,6 +893,11 @@ _KIMI_K2_SEARCH_CALL = (
     '<|tool_call_begin|>functions.search_web:1<|tool_call_argument_begin|>'
     '{"query": "SF \\"weather\\" {today} <b>"}<|tool_call_end|>')
 _KIMI_K2_OUTPUTS = {
+    "multiline_arguments":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.search_web:0'
+     '<|tool_call_argument_begin|>{\n  "query": "a < b",\n'
+     '  "options": {\n    "limit": 2\n  }\n}<|tool_call_end|>'
+     '<|tool_calls_section_end|>'),
     "one_call": ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
                  "<|tool_calls_section_end|>"),
     "two_calls": ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
