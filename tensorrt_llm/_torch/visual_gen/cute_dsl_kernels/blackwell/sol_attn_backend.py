@@ -35,7 +35,8 @@ than overwrite:
 * Dense paths route to ``cute_dsl_fmha_fwd`` through ``dense_fn``. Upstream
   falls back to torch SDPA; staying inside the configured backend is what lets
   a ``backend: CUTEDSL`` A/B isolate sparsity rather than also swapping the
-  dense kernel.
+  dense kernel. On SM120 the dense CuTe DSL kernel does not run, so dense steps
+  use torch SDPA and ``backend: VANILLA`` is the dense baseline.
 * ``@torch.compiler.disable`` guards the launch boundary; see the comment on
   ``_run_sol_attn_bthd`` for why, and for the ``torch.library.custom_op``
   alternative upstream uses.
@@ -68,6 +69,8 @@ import torch
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
+from .sol_attn.interface import _CUTE_BACKENDS
+
 HEAD_DIM = 128
 DEFAULT_TAU = 1.0
 DEFAULT_THRESH_TYPE = "diag"
@@ -83,15 +86,21 @@ def _load_sol_attn() -> Callable:
     selected backend.
     """
 
+    from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
+
+    # The SM100 and SM120 kernels import ``flash_attn.cute``, whose pinned
+    # release still needs the CuTe aliases this restores.
+    install_cutlass_dsl_compatibility()
     from .sol_attn import sol_attn
 
     return sol_attn
 
 
 # SM versions with a Sol-Attn CuTe kernel, in ``get_sm_version()`` form
-# (major * 10 + minor). Kept in sync with ``sol_attn/interface.py::_CUTE_BACKENDS``;
-# duplicated here so the eligibility check does not have to import the CuTe DSL.
-SUPPORTED_ARCHS = frozenset({100, 103})
+# (major * 10 + minor). Derived from the kernel dispatch map; ``interface.py``
+# imports only ``functools`` and ``torch`` at module scope, so this does not
+# import the CuTe DSL.
+SUPPORTED_ARCHS = frozenset(major * 10 + minor for major, minor in _CUTE_BACKENDS)
 
 
 def sol_attn_ineligible_reason(q) -> Optional[str]:
@@ -217,7 +226,7 @@ def _run_sol_attn_bthd(
         v0,
         tau=float(tau),
         thresh_type=str(thresh_type),
-        # Only 1 split exists on the shipped sm100/sm103 kernels (2/4 was an
+        # Only 1 split exists on the shipped Blackwell kernels (2/4 was an
         # SM90-only path), so this is not a user-facing knob; the kernel
         # interface rejects anything else.
         kv_splits=int(kv_splits),

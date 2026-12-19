@@ -22,7 +22,7 @@ from .prims_routed import H3PrimsRoutedAttention
 from .runtime import H3AttentionRuntime
 from .scheduled_sparse import H3ScheduledSparseAttention
 from .skip_softmax_threshold import normalize_sol_params
-from .sol import H3SolAttention
+from .sol import H3SolAttention, H3SolSdpaDenseAttention
 from .trtllm_context import H3TrtllmContextAttention
 from .vanilla import H3VanillaAttention
 
@@ -143,20 +143,25 @@ def create_h3_attention(
         dense_layers, disabled_until = schedule
         dense_only = layer_idx in dense_layers
         if dense_only or disabled_until is not None:
-            dense_config = config.model_copy(
-                deep=False,
-                update={
-                    "attention": attention.model_copy(update={"sparse_attention_config": None}),
-                },
-            )
-            dense_child = create_h3_attention(
-                dense_config,
-                num_heads=num_heads,
-                head_dim=head_dim,
-                layer_idx=layer_idx,
-                module_name=module_name,
-                runtime=runtime,
-            )
+            if cls is H3SolAttention and not H3SolAttention.cute_dense_supported():
+                # SM120: the CUTEDSL dense adapter rejects the device, so SOL's
+                # dense steps run SDPA, as the non-H3 SOL backend does there.
+                dense_child = H3SolSdpaDenseAttention(num_heads=num_heads, head_dim=head_dim)
+            else:
+                dense_config = config.model_copy(
+                    deep=False,
+                    update={
+                        "attention": attention.model_copy(update={"sparse_attention_config": None}),
+                    },
+                )
+                dense_child = create_h3_attention(
+                    dense_config,
+                    num_heads=num_heads,
+                    head_dim=head_dim,
+                    layer_idx=layer_idx,
+                    module_name=module_name,
+                    runtime=runtime,
+                )
             if dense_only:
                 return dense_child
             assert disabled_until is not None

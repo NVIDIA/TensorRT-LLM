@@ -256,7 +256,7 @@ class SolAttentionConfig(BaseSparseAttentionConfig):
       envelopes raise instead of silently falling back to dense attention.
     - ``CUTEDSL`` runs the fused kernel vendored from the reference
       implementation, which folds routing, sparse computation and correction
-      into one online-softmax pass on datacenter Blackwell (sm100/sm103) with
+      into one online-softmax pass on Blackwell (sm100/sm103/sm120) with
       head_dim=128, bf16 and MHA. Inputs the kernel cannot serve fall back to
       dense attention and are counted; GQA/MQA raises at construction.
 
