@@ -14,6 +14,9 @@ rank), no attention DP; an NVFP4 KV cache with an NVFP4 index-K cache and the fu
 the standalone MiniMax DSpark drafter with 7 draft tokens; at most two requests. A decode step therefore has
 `DECODE_ROWS` rows: one or two requests, each its last token and 7 draft tokens.
 
+Each kernel launch's PDL is fixed in code; the ModelCore reads TRTLLM_ENABLE_PDL only to refuse a process that turns
+PDL off (`_validate_runtime`).
+
 **The core** (`MiniMaxM3Tp4ModelingV2`) holds the weights (`weights.MODEL_WEIGHTS`) and the runtime resources the
 steps use (one MSA attention backend per layer from the family's MSA engine, the TP all-reduce, the RoPE table, the
 MXFP8 GEMM state the engine tunes) and dispatches each step from its context count alone (`_select_target`):
@@ -1323,6 +1326,16 @@ def _validate_runtime(model_config: ModelConfig) -> None:
         )
     if model_config.quant_config.kv_cache_quant_algo != QuantAlgo.NVFP4:
         raise ValueError("this MiniMax-M3.1 ModelCore requires an NVFP4 KV cache")
+    if not _msa_engine.family_msa_enabled():
+        raise ValueError(
+            "this MiniMax-M3.1 ModelCore runs an NVFP4 index-K cache, which main's MSA classes do not support; "
+            "unset TRTLLM_M31_DISABLE_FAMILY_MSA"
+        )
+    if not get_env_enable_pdl():
+        raise ValueError(
+            "this MiniMax-M3.1 ModelCore fixes each kernel launch's PDL in code and does not support "
+            "TRTLLM_ENABLE_PDL=0"
+        )
 
 
 class MiniMaxM3Tp4ModelingV2(DecoderModel):
@@ -1335,8 +1348,8 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         mapping = model_config.mapping
         self.mapping = mapping
         self.vocab_size = cfg.vocab_size
-        # Whether the kernels launch with PDL: read once, at load (TRTLLM_ENABLE_PDL, the engine's switch).
-        self.use_pdl = get_env_enable_pdl()
+        # Every launch of this ModelCore uses PDL; `_validate_runtime` refuses a process with PDL turned off.
+        self.use_pdl = True
         d = _weights.MODEL_WEIGHTS.dims(self)
         self.num_layers = d.num_layers
         self.hidden = d.hidden

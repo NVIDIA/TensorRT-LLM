@@ -440,8 +440,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         + norm op. Eligibility is decided by the model and the mapping alone (the same on every rank); then the
         collective build. `DraftArNorm` runs the stock pair for any call it does not serve, so the fused AR + norm's
         own fallback (the Linear's fused all-reduce) never runs."""
-        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
         model = getattr(draft_model, "model", None)
         layers = list(getattr(model, "layers", []) or [])
         if not layers or getattr(draft_model, "has_block_conv", False):
@@ -468,7 +466,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             return False
         if not self.enable_fused_ar_norm(draft_model):
             return False
-        fold = DraftArNorm.build(self.mapping, ars[0], get_env_enable_pdl())
+        fold = DraftArNorm.build(self.mapping, ars[0], True)
         if fold is None:
             self.enable_fused_ar_norm(draft_model, False)
             return False
