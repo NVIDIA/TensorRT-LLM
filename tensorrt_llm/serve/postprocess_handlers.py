@@ -627,7 +627,8 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
                     tool_call_id = make_tool_call_id(
                         id_type=args.tool_call_id_type,
                         func_name=call_item.name,
-                        idx=call_item.tool_index)
+                        idx=(call_item.id_index if call_item.id_index
+                             is not None else call_item.tool_index))
                     function_name = call_item.name
                 else:
                     # Subsequent chunks: null ID and name for argument deltas
