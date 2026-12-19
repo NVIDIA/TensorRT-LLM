@@ -46,6 +46,7 @@ def topology_matches(mapping: Any) -> bool:
         and not mapping.enable_attention_dp
     )
 
+
 def _caches_refused(kv_cache_is_nvfp4: bool, sparse: Any) -> List[str]:
     refused = []
     if not kv_cache_is_nvfp4:

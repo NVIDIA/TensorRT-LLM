@@ -306,7 +306,9 @@ def _mx_scale_probe(kernel_module: str, amax: torch.Tensor) -> torch.Tensor:
 
 
 def _e4m3_word(values: torch.Tensor) -> int:
-    return int.from_bytes(bytes(values.to(torch.float8_e4m3fn).view(torch.uint8).tolist()), "little")
+    return int.from_bytes(
+        bytes(values.to(torch.float8_e4m3fn).view(torch.uint8).tolist()), "little"
+    )
 
 
 def _check_mx_scale_codes_0_and_1(kernel_module: str):
