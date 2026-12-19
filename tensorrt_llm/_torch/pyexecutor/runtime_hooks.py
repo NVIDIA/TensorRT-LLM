@@ -571,7 +571,8 @@ class RuntimeHooks:
     # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False
     # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
-    # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
+    # Read at executor loop entry, and once the model is loaded, where a pin keeps the executor's result host waits
+    # spinning (host_completion.py); TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
     # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on
     # its GPU's NUMA node; host threading is the executor's.
     executor_thread_pin_cores: int = 0

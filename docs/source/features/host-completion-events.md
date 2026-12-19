@@ -34,7 +34,7 @@ it in every rank's environment through the launcher.
 
 | Value | Which waits sleep |
 |---|---|
-| `auto` (default) | `result` and `background` waits. `fence` waits spin, because a driver wake can take longer than a short spin. |
+| `auto` (default) | `result` and `background` waits. `fence` waits spin, because a driver wake can take longer than a short spin. The executor's `result` waits also spin where its thread runs on cores of its own (`TRTLLM_EXECUTOR_THREAD_PIN_CORES`, or a model's pin). No other thread may use those cores, so a sleeping wait there frees no CPU time. |
 | `default` | None. Every event is CUDA's default event, and stream waits call `Stream.synchronize()`, as without this feature. |
 
 `default` turns the feature off. It is named after CUDA's default event; the

@@ -26,7 +26,10 @@ Each host-waited event is created here with the kind of wait it serves:
 
 ``auto`` (default)
     ``result`` and ``background`` waits block. ``fence`` waits spin, because
-    a driver wake can take longer than a short spin.
+    a driver wake can take longer than a short spin. ``result`` waits also spin
+    where the executor thread runs on cores of its own
+    (:func:`set_executor_thread_pinned`): no other thread may use those cores,
+    so a sleeping wait there frees no CPU time.
 ``default``
     No kind blocks: every event is a default ``torch.cuda.Event``, and
     :func:`synchronize_stream` calls ``Stream.synchronize()``.
@@ -49,11 +52,13 @@ _MODES = {
 }
 
 _tail_events = threading.local()
+# Whether the executor thread runs on cores of its own (set_executor_thread_pinned).
+_executor_thread_pinned = False
 
 
 @functools.cache
 def host_completion_policy() -> Mapping[str, bool]:
-    """Return whether each kind's host waits block, from ``TLLM_HOST_COMPLETION_EVENTS``."""
+    """Return whether each kind's host waits block in the mode ``TLLM_HOST_COMPLETION_EVENTS`` selects."""
     value = os.environ.get("TLLM_HOST_COMPLETION_EVENTS", "auto")
     blocking = _MODES.get(value)
     if blocking is None:
@@ -63,15 +68,41 @@ def host_completion_policy() -> Mapping[str, bool]:
     return MappingProxyType({kind: kind in blocking for kind in HOST_COMPLETION_KINDS})
 
 
+def set_executor_thread_pinned(pinned: bool) -> None:
+    """Record whether the executor thread runs on cores of its own (``host_stall``'s pin).
+
+    In ``auto``, the executor's ``result`` waits then spin, as in ``default``:
+    no other thread may use its cores, so a sleeping wait frees no CPU time
+    there. ``background`` waits run on helper threads, which the pin keeps off
+    those cores, so they still sleep. The model engine sets it once the model
+    is loaded, from the settings that pin the thread, before it creates any
+    ``result`` event: an event keeps the flags it is created with.
+
+    Args:
+        pinned: Whether the executor thread will run on cores of its own.
+    """
+    global _executor_thread_pinned
+    _executor_thread_pinned = bool(pinned)
+    if _executor_thread_pinned and host_completion_policy()["result"]:
+        logger.info(
+            "Host-completion events: the executor thread runs on cores of its own, so its "
+            "result waits spin"
+        )
+
+
 def host_completion_blocking(kind: str) -> bool:
     """Return whether host waits of ``kind`` sleep instead of spinning.
+
+    The selected mode decides (:func:`host_completion_policy`), except that
+    ``result`` waits spin where the executor thread runs on cores of its own
+    (:func:`set_executor_thread_pinned`).
 
     Args:
         kind: One of ``"result"``, ``"background"`` or ``"fence"``.
     """
     if kind not in HOST_COMPLETION_KINDS:
         raise ValueError(f"Unknown host-completion kind: {kind!r}")
-    return host_completion_policy()[kind]
+    return host_completion_policy()[kind] and not (kind == "result" and _executor_thread_pinned)
 
 
 def host_completion_event(

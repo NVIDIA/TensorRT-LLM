@@ -30,14 +30,17 @@ def host_completion_mode(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[
     """Pin ``TLLM_HOST_COMPLETION_EVENTS`` to ``auto`` for one test, whatever the environment says.
 
     The mode is read once per process, so the cache is cleared after every change and again at
-    teardown. The yielded function sets another mode.
+    teardown. The yielded function sets another mode. The executor thread counts as not pinned,
+    whatever a model engine built earlier in the process recorded.
     """
+    from tensorrt_llm._torch import host_completion
     from tensorrt_llm._torch.host_completion import host_completion_policy
 
     def set_mode(mode: str) -> None:
         monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
         host_completion_policy.cache_clear()
 
+    monkeypatch.setattr(host_completion, "_executor_thread_pinned", False)
     set_mode("auto")
     yield set_mode
     host_completion_policy.cache_clear()

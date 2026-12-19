@@ -401,9 +401,34 @@ def pin_executor_thread(
     return f"cpus={format_cpulist(dedicated)} {description}", t
 
 
+def _model_pin_opted_out() -> bool:
+    """Whether the affinity opt-out drops a model's pin: TLLM_NUMA_AWARE_WORKER_AFFINITY is not 1 and
+    TRTLLM_EXECUTOR_THREAD_PIN_CORES is unset."""
+    from tensorrt_llm.llmapi.utils import worker_affinity_managed
+
+    return not os.environ.get(PIN_CORES_ENV, "").strip() and not worker_affinity_managed()
+
+
+def will_pin_executor_thread(hooks: object) -> bool:
+    """Whether :func:`arm_executor_thread` will pin the executor thread, from the settings it reads, before the
+    thread exists: a positive core count (TRTLLM_EXECUTOR_THREAD_PIN_CORES, else the model's
+    ``RuntimeHooks.executor_thread_pin_cores``) that the affinity opt-out does not drop. Its plan can still find no
+    free core at loop entry, which it logs."""
+    from .runtime_hooks import RuntimeHooks
+
+    try:
+        ncores = pin_cores(
+            hooks.executor_thread_pin_cores if isinstance(hooks, RuntimeHooks) else 0
+        )
+    except ValueError:
+        return False  # arm_executor_thread warns and pins nothing
+    return ncores > 0 and not _model_pin_opted_out()
+
+
 def arm_executor_thread(executor) -> None:
     """Called once on the executor thread at loop entry: pins it to ``pin_cores`` cores (the model's
-    ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set)."""
+    ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set).
+    :func:`will_pin_executor_thread` answers ahead whether it will."""
     from .runtime_hooks import RuntimeHooks
 
     model = getattr(getattr(executor, "model_engine", None), "model", None)
@@ -418,9 +443,7 @@ def arm_executor_thread(executor) -> None:
         return
     if ncores <= 0:
         return
-    from tensorrt_llm.llmapi.utils import worker_affinity_managed
-
-    if not os.environ.get(PIN_CORES_ENV, "").strip() and not worker_affinity_managed():
+    if _model_pin_opted_out():
         logger.info(
             f"Executor thread pinning skipped on rank {rank}: TLLM_NUMA_AWARE_WORKER_AFFINITY="
             f"{os.environ.get('TLLM_NUMA_AWARE_WORKER_AFFINITY')} (affinity opt-out); set {PIN_CORES_ENV} to force"

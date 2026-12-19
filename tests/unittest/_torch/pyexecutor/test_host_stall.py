@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executor thread pin planning without a node-unique GPU identity."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -42,3 +44,60 @@ def test_one_visible_gpu_under_a_shared_mask_skips_the_pin(monkeypatch, _no_nvml
     else:
         assert description != "skipped (no node-unique GPU identity)"
         assert dedicated and dedicated <= allowed
+
+
+@pytest.mark.parametrize(
+    ("variable", "model_cores", "managed", "pinned"),
+    [
+        (None, 0, True, False),
+        (None, 2, True, True),
+        (None, 2, False, False),
+        ("2", 0, False, True),
+        ("0", 2, True, False),
+        ("two", 2, True, False),
+    ],
+    ids=[
+        "no_request",
+        "model",
+        "model_affinity_opt_out",
+        "variable",
+        "variable_off",
+        "variable_invalid",
+    ],
+)
+def test_the_executor_pin_is_known_before_its_thread_exists(
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str | None,
+    model_cores: int,
+    managed: bool,
+    pinned: bool,
+) -> None:
+    """Once the model is loaded, the engine asks whether the executor thread will be pinned, so that
+    its result host waits spin there (host_completion.set_executor_thread_pinned). The answer comes
+    from the settings arm_executor_thread reads at loop entry, and the two agree in every case: a
+    model's request, under the affinity opt-out too, the variable either way, and an invalid variable,
+    which pins nothing. Fail-before: nothing answered before the thread pinned itself."""
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+    from tensorrt_llm.llmapi import utils as llmapi_utils
+
+    if variable is None:
+        monkeypatch.delenv(host_stall.PIN_CORES_ENV, raising=False)
+    else:
+        monkeypatch.setenv(host_stall.PIN_CORES_ENV, variable)
+    monkeypatch.setattr(llmapi_utils, "worker_affinity_managed", lambda: managed)
+    hooks = RuntimeHooks(executor_thread_pin_cores=model_cores)
+    assert host_stall.will_pin_executor_thread(hooks) is pinned
+
+    pins: list[int] = []
+
+    def pin_executor_thread(ncores: int, reserve_tail: int | None = None, stop=None) -> tuple:
+        pins.append(ncores)
+        return "cpus=0", None
+
+    monkeypatch.setattr(host_stall, "pin_executor_thread", pin_executor_thread)
+    executor = SimpleNamespace(
+        model_engine=SimpleNamespace(model=SimpleNamespace(runtime_hooks=hooks)),
+        dist=SimpleNamespace(rank=0),
+    )
+    host_stall.arm_executor_thread(executor)
+    assert bool(pins) is pinned

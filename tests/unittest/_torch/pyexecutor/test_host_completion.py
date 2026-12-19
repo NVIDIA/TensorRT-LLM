@@ -34,6 +34,7 @@ pytestmark = pytest.mark.cpu_only
 def fresh_mode(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("TLLM_HOST_COMPLETION_EVENTS", raising=False)
     monkeypatch.setattr(host_completion, "_tail_events", threading.local())
+    monkeypatch.setattr(host_completion, "_executor_thread_pinned", False)
     host_completion_policy.cache_clear()
     yield
     host_completion_policy.cache_clear()
@@ -111,6 +112,44 @@ def test_mode_selects_blocking_kinds(
     assert {kind for kind in HOST_COMPLETION_KINDS if host_completion_blocking(kind)} == (
         blocking_kinds
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "pinned", "blocking_kinds"),
+    [
+        ("auto", False, {"result", "background"}),
+        ("auto", True, {"background"}),
+        ("default", True, set()),
+    ],
+    ids=["auto", "auto_pinned", "default_pinned"],
+)
+def test_a_pinned_executor_thread_keeps_its_result_waits_spinning(
+    monkeypatch: pytest.MonkeyPatch,
+    event_calls: list[dict],
+    mode: str,
+    pinned: bool,
+    blocking_kinds: set[str],
+) -> None:
+    """Where the executor thread runs on cores of its own, no other thread may use them, so a
+    sleeping result wait frees no CPU time there: under auto, its result events and stream waits
+    spin, as under default. Helper threads are kept off those cores, so background waits still
+    sleep. Fail-before: every result wait slept under auto, pinned or not."""
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
+    host_completion.set_executor_thread_pinned(pinned)
+    assert {kind for kind in HOST_COMPLETION_KINDS if host_completion_blocking(kind)} == (
+        blocking_kinds
+    )
+    host_completion_event("result")
+    host_completion_event("background")
+    stream = _stream(7)
+    synchronize_stream(stream, "result")
+    result_sleeps = "result" in blocking_kinds
+    assert event_calls == [
+        {"blocking": True} if result_sleeps else {},
+        {"blocking": True} if "background" in blocking_kinds else {},
+        *([{"blocking": True}] if result_sleeps else []),  # the stream wait's tail event
+    ]
+    assert stream.synchronize.call_count == int(not result_sleeps)
 
 
 def test_unknown_kind_is_rejected() -> None:
