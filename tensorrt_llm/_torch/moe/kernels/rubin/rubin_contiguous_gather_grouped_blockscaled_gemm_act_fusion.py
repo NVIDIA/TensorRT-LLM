@@ -3638,7 +3638,13 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         alpha_val,
         tCompute: cute.Tensor,
     ):
-        """Relu2: ``tCompute[i] = relu(alpha * up[i]) ** 2``."""
+        """Apply squared ReLU to the scaled FC1 output.
+
+        Without a clamp, compute ``relu(alpha * up[i]) ** 2``.
+        With ``relu2_clamp=c``, compute ``relu(c * tanh(bf16(alpha * up[i]) / c)) ** 2``.
+        Round to BF16 after the cap and after the square, matching Blackwell's
+        ``_apply_relu2_scalar``.
+        """
         if cutlass.const_expr(self.relu2_clamp is not None):
             # Match the BF16 rounding in the Blackwell ReLU2 epilogue.
             inv_c = cutlass.Float32(1.0 / self.relu2_clamp)

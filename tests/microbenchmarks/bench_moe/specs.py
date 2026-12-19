@@ -163,10 +163,17 @@ class ModelSpec:
         if self.routing_method == "MISTRAL_5_FLASH":
             if not self.router_fp32 or (self.n_group or 1, self.topk_group or 1) != (1, 1):
                 raise ValueError("Mistral 5 Flash requires single-group FP32 routing.")
-            if self.n_shared_experts or self.routed_scale_after_combine or self.top_k <= 1:
+            if self.n_shared_experts:
                 raise ValueError(
-                    "Mistral 5 Flash requires multiple routed experts and scaled weights."
+                    f"MISTRAL_5_FLASH requires n_shared_experts=0, got {self.n_shared_experts!r}."
                 )
+            if self.routed_scale_after_combine:
+                raise ValueError(
+                    "MISTRAL_5_FLASH requires routed_scale_after_combine=False, "
+                    f"got {self.routed_scale_after_combine!r}."
+                )
+            if self.top_k <= 1:
+                raise ValueError(f"MISTRAL_5_FLASH requires top_k > 1, got {self.top_k!r}.")
             if self.relu2_tanh_scale is None:
                 raise ValueError("Mistral 5 Flash requires tanh-clamped ReLU2.")
         if self.relu2_tanh_scale is not None and (

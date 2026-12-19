@@ -33,11 +33,12 @@ import torch
 from tensorrt_llm._torch.moe.fused_moe.activation import (
     ACTIVATION_PAYLOAD,
     MoEActivation,
+    Relu2Activation,
     SimpleActivation,
     SiTuActivation,
     SwigluActivation,
     SwigluBiasActivation,
-    TanhClampedRelu2Activation,
+    activation_constant_names,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEEnvFlag, collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind, MoEWeightLoadingMode
@@ -89,7 +90,10 @@ def _comm_method_name(moe) -> str:
 
 
 def _epilogue_activation_name(moe) -> str:
-    """Return the resolved epilogue kind, distinguishing plain and tanh-clamped ReLU2.
+    """Return the resolved epilogue kind.
+
+    Possible values are ``swiglu``, ``swiglu_bias``, ``situ``, ``relu2``,
+    and ``relu2_tanh``.
 
     The SiTU request can be dropped for reasons the spec cannot see (wrong
     backend, wrong quant, upstream fallback), so read it back rather than
@@ -106,7 +110,7 @@ def _epilogue_activation_name(moe) -> str:
     if activation_type is not None and ActivationType(activation_type) == ActivationType.SwigluBias:
         return "swiglu_bias"
     if activation_type is not None and ActivationType(activation_type) == ActivationType.Relu2:
-        if isinstance(getattr(backend, "activation", None), TanhClampedRelu2Activation):
+        if "clamp" in activation_constant_names(getattr(backend, "activation", None)):
             return "relu2_tanh"
         return "relu2"
     return "swiglu"
@@ -472,7 +476,7 @@ def _build_moe_module(
 
     swiglu_tensors = quantize_util.get_swiglu_tensors()
     if model.relu2_tanh_scale is not None:
-        activation = TanhClampedRelu2Activation(model.relu2_tanh_scale)
+        activation = Relu2Activation(tanh_clamp=model.relu2_tanh_scale)
     elif model.swiglu_clamp is not None:
         activation = SwigluActivation(clamp=model.swiglu_clamp)
     elif swiglu_tensors:
