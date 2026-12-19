@@ -21,11 +21,7 @@ import pytest
 pytest.importorskip("tensorrt_llm.scaffolding.trace_replay.execution_trace")
 
 _METRICS_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "examples"
-    / "scaffolding"
-    / "trace_replay"
-    / "metrics.py"
+    Path(__file__).resolve().parents[3] / "examples" / "scaffolding" / "trace_replay" / "metrics.py"
 )
 _SPEC = importlib.util.spec_from_file_location("trace_replay_metrics", _METRICS_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
