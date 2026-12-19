@@ -307,6 +307,7 @@ def test_convert_swaps_classes_in_place():
     ("layout", "visual_gen", "build_supported", "nvls_supported"),
     [
         (None, True, True, True),
+        ("replicated", True, True, True),
         ("token_sharded", True, True, True),
         (None, False, True, True),
         (None, True, False, True),
