@@ -8,7 +8,12 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextCo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import NemotronShortcutCacheManager
+from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
+    NemotronShortcutCacheManager,
+    auto_fp16_gdp_state_enabled,
+    index_key_bytes_per_token,
+    nvfp4_index_key_enabled,
+)
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig, MTPDecodingConfig
@@ -55,10 +60,33 @@ def test_sparse_kv_replication_and_gdp_sharding(tp, attention_dp, local_heads, k
     temporal_bytes = local_heads * 16 * 32 * torch.float32.itemsize
     assert params.get_states_bytes_per_layer(mapping) == conv_bytes + temporal_bytes
     assert NemotronShortcutCacheManager._estimate_attention_cache_cost(model, mapping) == (
-        kv_bytes + 32 * torch.bfloat16.itemsize,
+        kv_bytes + index_key_bytes_per_token(32),
         0,
         0,
     )
+
+
+@pytest.mark.cpu_only
+def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", raising=False)
+    monkeypatch.delenv("TLLM_SHORTCUT_GDP_STATE_FP16", raising=False)
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    assert nvfp4_index_key_enabled() is True
+    assert index_key_bytes_per_token(32) == 18
+    assert auto_fp16_gdp_state_enabled() is True
+
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "0")
+    monkeypatch.setenv("TLLM_SHORTCUT_GDP_STATE_FP16", "0")
+    assert nvfp4_index_key_enabled() is False
+    assert index_key_bytes_per_token(32) == 64
+    assert auto_fp16_gdp_state_enabled() is False
+
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "1")
+    monkeypatch.setenv("TLLM_SHORTCUT_GDP_STATE_FP16", "1")
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    assert nvfp4_index_key_enabled() is False
+    assert index_key_bytes_per_token(32) == 64
+    assert auto_fp16_gdp_state_enabled() is False
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
@@ -69,7 +97,8 @@ def test_repeated_mtp_layer_owns_one_index_page_per_block():
     spec = MTPDecodingConfig(max_draft_len=2)
     spec.num_nextn_predict_layers = 1
     estimate = NemotronShortcutCacheManager._estimate_attention_cache_cost
-    layer_bytes = (2 * config.head_dim + config.index_head_dim) * torch.bfloat16.itemsize
+    idx_bpt = index_key_bytes_per_token(config.index_head_dim)
+    layer_bytes = 2 * config.head_dim * torch.bfloat16.itemsize + idx_bpt
     assert (
         estimate(model, mapping, spec_config=spec, use_separate_draft_kv_cache=True)[0]
         == 2 * layer_bytes
@@ -99,8 +128,12 @@ def test_repeated_mtp_layer_owns_one_index_page_per_block():
         assert manager.pp_layers == [layer]
         assert manager.mamba_pp_layers == []
         index = manager.get_index_k_buffer(layer, num_heads=1, head_dim=config.index_head_dim)
-        assert index.dtype == torch.bfloat16
-        assert index.shape[1:] == (32, 1, config.index_head_dim)
+        if manager.nvfp4_index_key:
+            assert index.dtype == torch.uint8
+            assert index.shape[1:] == (32, 1, idx_bpt)
+        else:
+            assert index.dtype == torch.bfloat16
+            assert index.shape[1:] == (32, 1, config.index_head_dim)
         assert manager.get_cache_bytes_per_token() == layer_bytes
     finally:
         manager.shutdown()
@@ -127,7 +160,10 @@ def _disagg_manager(model, cache, manager_cls, spec):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
-def test_nvfp4_data_and_scale_views_share_slot_indices_with_bf16_index():
+def test_nvfp4_data_and_scale_views_share_slot_indices_with_bf16_index(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "0")
     config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
     model = ModelConfig(
         pretrained_config=config,
@@ -204,10 +240,15 @@ def test_gdp_and_index_page_views(mtp):
         assert state.temporal.dtype == torch.float32
         assert (getattr(state, "intermediate_ssm", None) is not None) == mtp
         index = manager.get_index_k_buffer(2, num_heads=1, head_dim=config.index_head_dim)
-        assert index.shape[1:] == (32, 1, 32)
-        assert index.dtype == torch.bfloat16
+        idx_bpt = index_key_bytes_per_token(config.index_head_dim)
+        if manager.nvfp4_index_key:
+            assert index.shape[1:] == (32, 1, idx_bpt)
+            assert index.dtype == torch.uint8
+        else:
+            assert index.shape[1:] == (32, 1, 32)
+            assert index.dtype == torch.bfloat16
         assert manager.get_index_k_buffer(3, head_dim=config.index_head_dim) is None
-        assert manager.get_cache_bytes_per_token() == (2 * 64 + 32) * torch.bfloat16.itemsize
+        assert manager.get_cache_bytes_per_token() == 2 * 64 * torch.bfloat16.itemsize + idx_bpt
 
         page_table = build_page_table_from_manager(manager)
         views = {
@@ -218,9 +259,7 @@ def test_gdp_and_index_page_views(mtp):
         }
         assert views["key"].mapper_kind == views["value"].mapper_kind == MapperKind.INDEXED
         assert views["index_key"].mapper_kind == MapperKind.REPLICATED
-        assert (
-            views["index_key"].bytes_per_layer == 32 * config.index_head_dim * index.element_size()
-        )
+        assert views["index_key"].bytes_per_layer == 32 * idx_bpt
         assert views["conv_state"].section_bytes == [512] * 5 + [1024] * 6
         assert views["ssm_state"].bytes_per_head == 16 * 32 * state.temporal.element_size()
     finally:
