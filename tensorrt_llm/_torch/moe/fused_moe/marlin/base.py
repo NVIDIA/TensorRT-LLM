@@ -72,7 +72,7 @@ def _sum_topk_kernel(
     block_h: tl.constexpr,
 ):
     """Sum contiguous ``[token, top_k, hidden]`` Marlin expert outputs."""
-    token_idx = tl.program_id(0)
+    token_idx = tl.program_id(0).to(tl.int64)
     hidden_offsets = tl.program_id(1) * block_h + tl.arange(0, block_h)
     mask = (token_idx < num_tokens) & (hidden_offsets < hidden_size)
     accumulator = tl.zeros((block_h,), dtype=tl.float32)

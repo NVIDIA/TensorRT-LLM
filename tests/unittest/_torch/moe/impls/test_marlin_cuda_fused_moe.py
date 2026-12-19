@@ -98,3 +98,50 @@ def test_noncontiguous_fallback_matches_triton() -> None:
     triton_out = sum_topk_expert_outputs(base, num_tokens, top_k, hidden_size, torch.bfloat16)
 
     torch.testing.assert_close(triton_out, aten_out, rtol=2e-2, atol=0.125)
+
+
+@_MARLIN_SM_SKIP
+@pytest.mark.no_xdist
+def test_triton_sum_topk_int64_offsets() -> None:
+    """Verify _sum_topk_kernel uses 64-bit pointer offsets when num_tokens * top_k * hidden_size > 2^31."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 6 * (1 << 30):
+        pytest.skip("Requires at least 6 GiB of free GPU memory")
+
+    num_tokens, top_k, hidden_size = 37450, 8, 7168
+    assert num_tokens * top_k * hidden_size > (1 << 31)
+
+    expert_outputs = None
+    actual = None
+    try:
+        expert_outputs = torch.zeros(
+            (num_tokens * top_k, hidden_size), dtype=torch.bfloat16, device="cuda"
+        )
+        expert_outputs[:top_k].fill_(1.0)
+        expert_outputs[(num_tokens - 2) * top_k : (num_tokens - 1) * top_k].fill_(0.5)
+        for k in range(top_k):
+            expert_outputs[(num_tokens - 1) * top_k + k].fill_(float(k + 1))
+
+        actual = sum_topk_expert_outputs(
+            expert_outputs, num_tokens, top_k, hidden_size, torch.bfloat16
+        )
+        torch.cuda.synchronize()
+
+        assert actual.shape == (num_tokens, hidden_size)
+        assert actual.dtype == torch.bfloat16
+        assert torch.equal(
+            actual[0], torch.full((hidden_size,), float(top_k), dtype=torch.bfloat16, device="cuda")
+        )
+        assert torch.equal(actual[1], torch.zeros(hidden_size, dtype=torch.bfloat16, device="cuda"))
+        assert torch.equal(
+            actual[num_tokens - 2],
+            torch.full((hidden_size,), 0.5 * top_k, dtype=torch.bfloat16, device="cuda"),
+        )
+        expected_last = float(sum(range(1, top_k + 1)))
+        assert torch.equal(
+            actual[num_tokens - 1],
+            torch.full((hidden_size,), expected_last, dtype=torch.bfloat16, device="cuda"),
+        )
+    finally:
+        del expert_outputs, actual
+        torch.cuda.empty_cache()
