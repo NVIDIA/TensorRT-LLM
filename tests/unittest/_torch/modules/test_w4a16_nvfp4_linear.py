@@ -811,3 +811,61 @@ def test_causal_lm_head_uses_global_w4a16_nvfp4_config(
         assert isinstance(causal_lm.lm_head.quant_method, W4A16NVFP4LinearMethod)
     else:
         assert not causal_lm.lm_head.has_any_quant
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_triton_dequant_nvfp4_int64_offsets() -> None:
+    """Guard against int32 stride-product overflow when output numel exceeds 2^31-1."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 8 * (1024**3):
+        pytest.skip("Requires at least 8 GiB free GPU memory")
+
+    from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import (
+        dequant_nvfp4_2d_triton,
+        dequant_nvfp4_active_triton,
+    )
+
+    device = "cuda"
+
+    # 3D MoE active dequant: E=129, N=4096, K=4096 -> expert 128 offset = 2^31
+    num_experts, n_dim, k_dim = 129, 4096, 4096
+    packed = torch.full((num_experts, n_dim, k_dim // 2), 0x22, dtype=torch.uint8, device=device)
+    scale = (
+        torch.ones((num_experts, n_dim, k_dim // 16), dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    scale2 = torch.full((num_experts,), 2.0, dtype=torch.float32, device=device)
+    active_mask = torch.zeros(num_experts, dtype=torch.uint8, device=device)
+    active_mask[0] = 1
+    active_mask[num_experts - 1] = 1
+
+    out_3d = dequant_nvfp4_active_triton(packed, scale, scale2, active_mask)
+    torch.testing.assert_close(
+        out_3d[0], torch.full((n_dim, k_dim), 2.0, dtype=torch.bfloat16, device=device)
+    )
+    torch.testing.assert_close(
+        out_3d[num_experts - 1],
+        torch.full((n_dim, k_dim), 2.0, dtype=torch.bfloat16, device=device),
+    )
+    del packed, scale, out_3d
+    torch.cuda.empty_cache()
+
+    # 2D Linear dequant: N=262145, K=8192 -> row 262144 offset = 2^31
+    n_2d, k_2d = 262145, 8192
+    packed_2d = torch.full((n_2d, k_2d // 2), 0x22, dtype=torch.uint8, device=device)
+    scale_2d = (
+        torch.ones((n_2d, k_2d // 16), dtype=torch.float32, device=device)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    scale2_2d = torch.tensor([1.5], dtype=torch.float32, device=device)
+
+    out_2d = dequant_nvfp4_2d_triton(packed_2d, scale_2d, scale2_2d)
+    torch.testing.assert_close(
+        out_2d[0], torch.full((k_2d,), 1.5, dtype=torch.bfloat16, device=device)
+    )
+    torch.testing.assert_close(
+        out_2d[-1], torch.full((k_2d,), 1.5, dtype=torch.bfloat16, device=device)
+    )

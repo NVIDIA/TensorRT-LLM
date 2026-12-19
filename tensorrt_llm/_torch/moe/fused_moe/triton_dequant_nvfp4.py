@@ -72,7 +72,7 @@ def _dequant_nvfp4_active_kernel(
     BLOCK_K: tl.constexpr,
 ):
     """Per-block dequant of one tile of one expert's weight."""
-    pid_e = tl.program_id(0)
+    pid_e = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1)
     pid_k = tl.program_id(2)
 
@@ -82,7 +82,7 @@ def _dequant_nvfp4_active_kernel(
         return
 
     # Output element offsets
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)  # [BLOCK_N]
+    n_offs = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)  # [BLOCK_N]
     k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)  # [BLOCK_K]
     n_mask = n_offs < N
     k_mask = k_offs < K
@@ -226,7 +226,7 @@ def _dequant_nvfp4_linear_kernel(
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
 
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_offs = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
     k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
     n_mask = n_offs < N
     k_mask = k_offs < K
