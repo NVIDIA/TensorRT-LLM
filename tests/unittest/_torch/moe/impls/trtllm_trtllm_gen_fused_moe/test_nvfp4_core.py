@@ -18,16 +18,24 @@
 import inspect
 import math
 from types import SimpleNamespace
-from typing import NamedTuple
 
 import pytest
 import torch
 import torch.nn.functional as F
+from _torch.moe.impls.trtllm_trtllm_gen_fused_moe.test_nvfp4_helpers import (
+    _BLOCK_SIZE,
+    _LAYOUTS,
+    _raw_operands,
+    _reference_fc1_rows,
+    _reference_pack,
+    _reference_scale_tiles,
+    _reference_shuffle_rows,
+)
 from _torch.moe.moe_test_utils import refit_moe_in_buckets
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.moe.core.trtllm_gen import launcher, nvfp4, row_permutation
+from tensorrt_llm._torch.moe.core.trtllm_gen import launcher
 from tensorrt_llm._torch.moe.fused_moe import (
     ConfigurableMoE,
     MoEActivation,
@@ -41,8 +49,6 @@ from tensorrt_llm._torch.utils import ActType_TrtllmGen, Fp4QuantizedTensor
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
-_BLOCK_SIZE = 16
-_INTERMEDIATE = 256
 _LOGICAL = 2880
 _PADDED = 3072
 _REFIT_WIDTH = 512
@@ -50,184 +56,12 @@ _EXPERTS = 8
 _INPUT_SCALE = 0.25
 _WEIGHT_SCALE = 1.0 / 256
 _SITU = SiTuActivation(gate_softcap=4.0, linear_softcap=25.0)
-_LAYOUTS = [
-    pytest.param(512, 512, True, id="swiglu-unpadded"),
-    pytest.param(2880, 3072, True, id="swiglu-padded"),
-    pytest.param(2880, 3072, False, id="ungated-padded"),
-]
 
 _REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 _REQUIRES_SM100F = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(),
     reason="the native TRTLLM-Gen NVFP4 cubins require the SM100 family",
 )
-
-
-class _ExpertOperands(NamedTuple):
-    fc1_weight: torch.Tensor
-    fc1_scale: torch.Tensor
-    fc2_weight: torch.Tensor
-    fc2_scale: torch.Tensor
-
-
-def _raw_operands(
-    hidden: int, padded_hidden: int, gated: bool, device: str = "cpu"
-) -> _ExpertOperands:
-    generator = torch.Generator().manual_seed(18408)
-    hidden_padding = padded_hidden - hidden
-    fc1_rows = (2 if gated else 1) * _INTERMEDIATE
-    return _ExpertOperands(
-        F.pad(
-            torch.randint(256, (fc1_rows, hidden // 2), generator=generator, dtype=torch.uint8),
-            (0, hidden_padding // 2),
-        ).to(device),
-        F.pad(
-            torch.randint(
-                127, (fc1_rows, hidden // _BLOCK_SIZE), generator=generator, dtype=torch.uint8
-            ),
-            (0, hidden_padding // _BLOCK_SIZE),
-        ).to(device),
-        F.pad(
-            torch.randint(
-                256, (hidden, _INTERMEDIATE // 2), generator=generator, dtype=torch.uint8
-            ),
-            (0, 0, 0, hidden_padding),
-        ).to(device),
-        F.pad(
-            torch.randint(
-                127, (hidden, _INTERMEDIATE // _BLOCK_SIZE), generator=generator, dtype=torch.uint8
-            ),
-            (0, 0, 0, hidden_padding),
-        ).to(device),
-    )
-
-
-def _reference_shuffle_rows(tensor: torch.Tensor) -> torch.Tensor:
-    return tensor.unflatten(0, (-1, 8, 4)).transpose(1, 2).flatten(0, 2)
-
-
-def _reference_fc1_rows(tensor: torch.Tensor, gated: bool) -> torch.Tensor:
-    if gated:
-        tensor = tensor.unflatten(0, (2, -1)).transpose(0, 1).flatten(0, 1)
-    return _reference_shuffle_rows(tensor)
-
-
-def _reference_scale_tiles(scales: torch.Tensor) -> torch.Tensor:
-    rows, cols = scales.shape
-    tiles = scales.reshape(rows // 128, 4, 32, cols // 4, 4)
-    return tiles.permute(0, 3, 2, 1, 4).reshape_as(scales)
-
-
-def _reference_pack(raw: _ExpertOperands, gated: bool) -> _ExpertOperands:
-    return _ExpertOperands(
-        _reference_fc1_rows(raw.fc1_weight, gated),
-        _reference_scale_tiles(_reference_fc1_rows(raw.fc1_scale, gated)),
-        _reference_shuffle_rows(raw.fc2_weight),
-        _reference_scale_tiles(_reference_shuffle_rows(raw.fc2_scale)),
-    )
-
-
-def _transform_inplace(
-    fc1_weight: torch.Tensor,
-    fc1_scale: torch.Tensor,
-    fc2_weight: torch.Tensor,
-    fc2_scale: torch.Tensor,
-    *,
-    gated: bool,
-) -> None:
-    cache: dict[tuple, torch.Tensor] = {}
-    nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(fc1_weight, is_gated=gated, cache=cache)
-    nvfp4.transform_trtllm_gen_nvfp4_fc1_scale_inplace(fc1_scale, is_gated=gated, cache=cache)
-    nvfp4.transform_trtllm_gen_nvfp4_fc2_weight_inplace(fc2_weight, cache=cache)
-    nvfp4.transform_trtllm_gen_nvfp4_fc2_scale_inplace(fc2_scale, cache=cache)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(("hidden", "padded_hidden"), [(512, 512), (2880, 3072)])
-def test_streaming_pack_matches_independent_reference(hidden: int, padded_hidden: int) -> None:
-    raw = _raw_operands(hidden=hidden, padded_hidden=padded_hidden, gated=True)
-    up, gate = raw.fc1_weight.chunk(2)
-    up_scale, gate_scale = raw.fc1_scale.chunk(2)
-    expected = _reference_pack(raw, gated=True)
-    shared = _ExpertOperands(
-        nvfp4.pack_trtllm_gen_nvfp4_fc1_weight(up, gate),
-        nvfp4.pack_trtllm_gen_nvfp4_fc1_scale(up_scale, gate_scale),
-        nvfp4.pack_trtllm_gen_nvfp4_fc2_weight(raw.fc2_weight),
-        nvfp4.pack_trtllm_gen_nvfp4_fc2_scale(raw.fc2_scale),
-    )
-    torch.testing.assert_close(shared, expected, rtol=0, atol=0)
-
-
-@pytest.mark.cpu_only
-def test_reference_rejects_same_shape_fc1_weight_and_scale_mispacking() -> None:
-    raw = _raw_operands(hidden=512, padded_hidden=512, gated=True)
-    correct = _reference_pack(raw, gated=True)
-    up, gate = raw.fc1_weight.chunk(2)
-    swapped_halves = nvfp4.pack_trtllm_gen_nvfp4_fc1_weight(gate, up)
-    unswizzled_scales = _reference_fc1_rows(raw.fc1_scale, gated=True)
-
-    assert swapped_halves.shape == correct.fc1_weight.shape
-    assert unswizzled_scales.shape == correct.fc1_scale.shape
-    with pytest.raises(AssertionError, match="Tensor-likes are not equal"):
-        torch.testing.assert_close(swapped_halves, correct.fc1_weight, rtol=0, atol=0)
-    with pytest.raises(AssertionError, match="Tensor-likes are not equal"):
-        torch.testing.assert_close(unswizzled_scales, correct.fc1_scale, rtol=0, atol=0)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("hidden,padded_hidden,gated", _LAYOUTS)
-def test_inplace_pack_matches_independent_reference(hidden, padded_hidden, gated) -> None:
-    raw = _raw_operands(hidden, padded_hidden, gated)
-    expected = _reference_pack(raw, gated)
-    fc1_scale = raw.fc1_scale.view(torch.float8_e4m3fn)
-    fc2_scale = raw.fc2_scale.view(torch.float8_e4m3fn)
-    parameters = tuple(
-        torch.nn.Parameter(tensor, requires_grad=False)
-        for tensor in (raw.fc1_weight, fc1_scale, raw.fc2_weight, fc2_scale)
-    )
-    pointers = tuple(param.data_ptr() for param in parameters)
-
-    fc1_weight, fc1_scale, fc2_weight, fc2_scale = parameters
-    _transform_inplace(fc1_weight, fc1_scale, fc2_weight, fc2_scale, gated=gated)
-
-    assert tuple(param.data_ptr() for param in parameters) == pointers
-    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
-
-
-@pytest.mark.cpu_only
-def test_row_permutation_cache_separates_epilogue_tiles() -> None:
-    cache: dict[tuple, torch.Tensor] = {}
-    operand = torch.empty((128, 64), dtype=torch.uint8)
-    fc1_64 = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-        operand, cache, epilogue_tile_m=64
-    )
-    fc1_128 = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-        operand, cache, epilogue_tile_m=128
-    )
-    fc1_128_ungated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-        operand, cache, epilogue_tile_m=128, is_gated_act_gemm=False
-    )
-    fc1_sf_gated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-        operand, cache, epilogue_tile_m=128, num_elts_per_sf=_BLOCK_SIZE, is_gated_act_gemm=True
-    )
-    fc1_sf_ungated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
-        operand, cache, epilogue_tile_m=128, num_elts_per_sf=_BLOCK_SIZE, is_gated_act_gemm=False
-    )
-    fc2_64 = row_permutation.trtllmgen_maybe_get_cached_w2_permute_indices(
-        operand, cache, epilogue_tile_m=64
-    )
-    fc2_128 = row_permutation.trtllmgen_maybe_get_cached_w2_permute_indices(
-        operand, cache, epilogue_tile_m=128
-    )
-    row_ids = torch.arange(operand.shape[0], dtype=torch.long).unsqueeze(1)
-    assert not torch.equal(fc1_64, fc1_128)
-    assert not torch.equal(fc2_64, fc2_128)
-    assert not torch.equal(fc1_128, fc1_128_ungated)
-    assert not torch.equal(fc1_sf_gated, fc1_sf_ungated)
-    assert torch.equal(fc1_128, _reference_fc1_rows(row_ids, gated=True).squeeze(1))
-    assert torch.equal(fc1_128_ungated, _reference_fc1_rows(row_ids, gated=False).squeeze(1))
-    assert torch.equal(fc1_sf_gated, _reference_fc1_rows(row_ids, gated=True).squeeze(1))
-    assert torch.equal(fc1_sf_ungated, _reference_fc1_rows(row_ids, gated=False).squeeze(1))
 
 
 @_REQUIRES_CUDA
