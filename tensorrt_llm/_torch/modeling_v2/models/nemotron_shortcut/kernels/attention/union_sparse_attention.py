@@ -7,7 +7,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from ._nvfp4_kv import _load_halves
+from ._nvfp4_kv import _P_INV_SCALE, _P_SCALE, _load_halves
 
 MAX_SPLITS = 64
 TILE_QUERY_ROWS = 128
@@ -117,6 +117,8 @@ def _decode_kv_kernel(
         "bits",
         "num_rows",
         "num_splits",
+        "num_pages",
+        "block_table_cols",
         "union_stride",
         "bits_stride",
     ]
@@ -144,6 +146,8 @@ def _union_sparse_attention_kernel(
     num_rows,
     num_splits,
     num_kv_heads,
+    num_pages,
+    block_table_cols,
     q_stride_row,
     q_stride_head,
     k_stride_page,
@@ -238,14 +242,16 @@ def _union_sparse_attention_kernel(
             k_even = tl.load(k_ptr, mask=valid[:, None], other=0.0)
             k_odd = tl.load(k_ptr + HALF, mask=valid[:, None], other=0.0)
         else:
+            logical_pages = tokens // TOKENS_PER_BLOCK
+            in_table = col_ok & (tokens >= 0) & (logical_pages < block_table_cols)
             pages = tl.load(
-                block_table + request * block_table_stride + tokens // TOKENS_PER_BLOCK,
-                mask=col_ok,
-                other=0,
+                block_table + request * block_table_stride + tl.where(in_table, logical_pages, 0),
+                mask=in_table,
+                other=-1,
             ).to(tl.int64)
-            valid = col_ok & (pages >= 0)
-            pages = tl.maximum(pages, 0)
-            within = tokens % TOKENS_PER_BLOCK
+            valid = in_table & (pages >= 0) & (pages < num_pages)
+            pages = tl.where(valid, pages, 0)
+            within = tl.where(valid, tokens % TOKENS_PER_BLOCK, 0)
             k_even, k_odd = _load_halves(
                 k_cache,
                 k_scale_cache + pages * ks_stride_page + kv_head * ks_stride_head + within * GROUPS,
@@ -291,7 +297,7 @@ def _union_sparse_attention_kernel(
                 BLOCK_N,
                 HEAD_DIM,
             )
-        weights = probabilities.to(tl.float16)
+        weights = (probabilities * _P_SCALE).to(tl.float16)
         acc_even = tl.dot(weights, v_even, acc_even * correction[:, None])
         acc_odd = tl.dot(weights, v_odd, acc_odd * correction[:, None])
         running_sum = running_sum * correction + tl.sum(probabilities, axis=1)
@@ -299,8 +305,8 @@ def _union_sparse_attention_kernel(
 
     has_values = running_sum > 0
     denominator = tl.maximum(running_sum[:, None], 1.0e-20)
-    even = tl.where(has_values[:, None], acc_even / denominator, 0.0) * v_global
-    odd = tl.where(has_values[:, None], acc_odd / denominator, 0.0) * v_global
+    even = tl.where(has_values[:, None], acc_even / denominator, 0.0) * (v_global * _P_INV_SCALE)
+    odd = tl.where(has_values[:, None], acc_odd / denominator, 0.0) * (v_global * _P_INV_SCALE)
     if num_splits == 1:
         out_ptr = (
             output
@@ -349,13 +355,14 @@ def _union_merge_kernel(
     )
     max_lse = tl.max(lse, axis=0)
     has_values = max_lse > -float("inf")
-    weights = tl.math.exp2(tl.where(split_mask & has_values, lse - max_lse, -float("inf")))
+    valid_split = split_mask & (lse > -float("inf"))
+    weights = tl.math.exp2(tl.where(valid_split & has_values, lse - max_lse, -float("inf")))
     denominator = tl.sum(weights, axis=0)
     partials = tl.load(
         partial_output
         + ((split_offsets[:, None] * num_rows + row) * NUM_QUERY_HEADS + head) * HEAD_DIM
         + dim_offsets[None, :],
-        mask=split_mask[:, None],
+        mask=valid_split[:, None],
         other=0.0,
     )
     merged = tl.sum(partials * weights[:, None], axis=0)

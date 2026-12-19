@@ -57,7 +57,14 @@ def build_selection_lamport(mapping, max_words: int) -> SelectionLamport | None:
 
     dist = Distributed.get(mapping)
     # Agree on positive matching capacity and peer access before entering IPC handle exchange.
-    local_ready = max_words > 0 and can_access_peer(mapping)
+    local_ready = False
+    if max_words > 0:
+        try:
+            local_ready = bool(can_access_peer(mapping))
+        except RuntimeError as error:
+            logger.warning(
+                f"Nemotron Shortcut index-split Lamport peer probe failed ({error}); disabling"
+            )
     readiness = dist.tp_allgather((local_ready, max_words))
     if not all(flag and cap == max_words for flag, cap in readiness):
         return None

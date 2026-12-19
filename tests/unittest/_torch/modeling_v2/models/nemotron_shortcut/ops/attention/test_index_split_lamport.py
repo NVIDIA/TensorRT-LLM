@@ -147,8 +147,10 @@ def test_build_selection_lamport_uses_peer_buffers_and_coordinates_failure(monke
         def __init__(self, responses: list[list[object]]):
             self._responses = list(responses)
             self.barriers = 0
+            self.gathered: list[object] = []
 
         def tp_allgather(self, payload):
+            self.gathered.append(payload)
             return self._responses.pop(0)
 
         def tp_barrier(self):
@@ -195,6 +197,18 @@ def test_build_selection_lamport_uses_peer_buffers_and_coordinates_failure(monke
     assert build_selection_lamport(mapping, 64) is None
     assert dist_memset_fail.barriers == 0
 
+    # Case 4: Single-rank can_access_peer RuntimeError still participates in readiness allgather.
+    dist_probe_err = FakeDist([[(False, 64), (True, 64)]])
+    monkeypatch.setattr(communicator.Distributed, "get", staticmethod(lambda m: dist_probe_err))
+
+    def _raise_probe(_mapping) -> bool:
+        raise RuntimeError("cudaDeviceCanAccessPeer failed")
+
+    monkeypatch.setattr(_ipc_utils, "can_access_peer", _raise_probe)
+    assert build_selection_lamport(mapping, 64) is None
+    assert dist_probe_err.gathered == [(False, 64)]
+    assert dist_probe_err.barriers == 0
+
 
 def _rank_run_lamport(spec: dict) -> str:
     """Execute multi-rank SelectionLamportAllgather across 2*SLOTS calls on one MPI worker."""
@@ -227,8 +241,11 @@ def _rank_run_lamport(spec: dict) -> str:
         got = selection_lamport_allgather_op(local_src, lam, dst_rows=dst_rows, out=out)
         torch.cuda.synchronize(dev)
         ref = selection_lamport_allgather_op.reference(shards, lam, dst_rows=dst_rows, out=out)
-        if not torch.equal(got, ref):
-            return f"round {round_idx}: gather mismatch on rank {rank}"
+        local_err = (
+            "" if torch.equal(got, ref) else f"round {round_idx}: gather mismatch on rank {rank}"
+        )
+        if any(comm.allgather(local_err)):
+            return local_err
     return ""
 
 

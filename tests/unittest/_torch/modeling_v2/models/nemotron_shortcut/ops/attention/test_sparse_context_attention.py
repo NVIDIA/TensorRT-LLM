@@ -241,3 +241,42 @@ def test_rejects_bad_kv_scales_and_unaligned_or_strided_inputs() -> None:
         cute_attention.sparse_context_attention.is_valid(
             q, kv, scales, row0, bad_size, kv_base, union, count, bits, D**-0.5, out
         )
+
+    # Overlapping items addressing the same query row must fail is_valid.
+    ov_row0 = torch.tensor([0, 0], dtype=torch.int32, device=DEV)
+    ov_size = torch.tensor([2, 2], dtype=torch.int32, device=DEV)
+    ov_kv_base = torch.tensor([0, 0], dtype=torch.int32, device=DEV)
+    ov_union = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32, device=DEV)
+    ov_count = torch.tensor([2, 2], dtype=torch.int32, device=DEV)
+    with pytest.raises(AssertionError, match="disjoint rows"):
+        cute_attention.sparse_context_attention.is_valid(
+            q, kv, scales, ov_row0, ov_size, ov_kv_base, ov_union, ov_count, bits, D**-0.5, out
+        )
+
+
+@pytest.mark.parametrize("chunked", [True, False], ids=["chunked", "unchunked"])
+def test_prescales_small_softmax_weights(chunked: bool) -> None:
+    """Verify exp(-18) softmax weight does not underflow to zero before FP16 P*V."""
+    heads, kv_heads = 16, 1
+    q = torch.zeros((1, heads * kv_heads, D), dtype=torch.bfloat16, device=DEV)
+    q[:, :, 0] = 1.0
+    kv = torch.zeros((2, 2, kv_heads, D), dtype=torch.float16, device=DEV)
+    # Score gap of 18 with scale=1.0: key 0 dominates with V=0, key 1 supplies all output with V=1.
+    kv[0, 0, :, 0] = 18.0
+    kv[0, 1, :, 0] = 0.0
+    kv[1, 1, :, :] = 1.0
+    scales = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32, device=DEV)
+    row0 = torch.tensor([0], dtype=torch.int32, device=DEV)
+    size = torch.tensor([1], dtype=torch.int32, device=DEV)
+    kv_base = torch.tensor([0], dtype=torch.int32, device=DEV)
+    union = torch.tensor([[0, 1]], dtype=torch.int32, device=DEV)
+    count = torch.tensor([2], dtype=torch.int32, device=DEV)
+    bits = torch.tensor([[0b11]], dtype=torch.int32, device=DEV)
+    out = torch.empty_like(q)
+
+    args = (q, kv, scales, row0, size, kv_base, union, count, bits, 1.0)
+    cute_attention.sparse_context_attention(*args, out, chunked=chunked)
+    ref = cute_attention.sparse_context_attention.reference(*args, out)
+    assert float(ref.abs().min()) > 0.0
+    assert float(out.abs().min()) > 0.0
+    _assert_rowwise_close(out, ref, rel_tol=2e-2)

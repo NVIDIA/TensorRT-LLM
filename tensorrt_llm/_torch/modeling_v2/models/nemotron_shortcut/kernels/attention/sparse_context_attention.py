@@ -17,8 +17,10 @@ CTA. The item reads the ascending union of its rows' selections (``index_union``
 - four correction warps: those rescales, then the epilogue.
 
 Operands are f16 (an e2m1 value times its e4m3 scale is exact in f16), products accumulate in
-fp32, and P is rounded to f16 before P.V, as in ``union_sparse_attention_nvfp4``; the second-level
-K scale acts on the scores and the V scale on the normalized output.
+fp32, and P is prescaled by ``2^(15 - ceil(max(rescale_threshold, 0)))`` before rounding to f16
+for P.V; the second-level K scale acts on the scores and the V scale on the normalized output.
+At the default ``rescale_threshold=8.0`` (prescale ``2^7``), f16 P is subnormal from 14.6 nats
+below the reference maximum and flushes to zero beyond 22.2 nats.
 
 ``SparseContextAttention`` packs each item's K and V row lists (padded to whole key tiles), its
 membership words per key tile and its tile count from the unions and the rows' membership words,
@@ -28,6 +30,7 @@ then runs the kernel once per KV head.
 from __future__ import annotations
 
 import functools
+import math
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -144,6 +147,19 @@ class SparseCtxFmhaSm100:
         self.qk_acc_stage = 2
         self.mma_corr_stage = 1
         self.rescale_threshold = rescale_threshold
+        if dtype == cutlass.Float16 and rescale_threshold > 15.0:
+            raise ValueError(
+                f"rescale_threshold must be <= 15.0 for FP16 P, got {rescale_threshold}"
+            )
+        # Shift FP16 P into the upper half of its exponent range so small weights
+        # (for example exp(-18)) stay above subnormal underflow while lagged tiles
+        # up to 2^rescale_threshold remain strictly below FP16 max (65504).
+        # The constant factor cancels out identically between P*V and row_sum.
+        self.p_scale_log2 = (
+            float(15 - math.ceil(max(float(rescale_threshold), 0.0)))
+            if dtype == cutlass.Float16
+            else 0.0
+        )
         self.use_pdl = use_pdl
         self.tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=1, num_threads=self.threads_per_cta
@@ -789,7 +805,7 @@ class SparseCtxFmhaSm100:
         cute.arch.fence_view_async_tmem_store()
         stats_handle.commit()
 
-        minus_max = (Float32(0.0) - row_max_safe) * scale_log2
+        minus_max = (Float32(0.0) - row_max_safe) * scale_log2 + Float32(self.p_scale_log2)
         p_handle = p_mma_producer.acquire_and_advance()
         frg = 32
         cnt = cute.size(tTMEM_LOADrS) // frg
@@ -948,7 +964,7 @@ class SparseCtxFmhaSm100:
         cute.arch.fence_view_async_tmem_store()
         stats_handle.commit()
 
-        minus_max = (Float32(0.0) - row_max_safe) * scale_log2
+        minus_max = (Float32(0.0) - row_max_safe) * scale_log2 + Float32(self.p_scale_log2)
         p_handle = p_mma_producer.acquire_and_advance()
         tStS_P = cute.make_tensor(
             tStS_slice.iterator,

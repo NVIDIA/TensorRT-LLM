@@ -416,11 +416,13 @@ class IndexUnion(OpWrapper):
                 and scratch.stride(1) == 1
                 and scratch.shape[0] >= num_tiles
             ), "IndexUnion requires a 2-D contiguous int32 scratch buffer when expand=False"
+        intervals: list[tuple[int, int]] = []
         for t, (row0, n) in enumerate(zip(tile_row0.tolist(), tile_rows.tolist())):
             assert n >= 1, f"IndexUnion tile {t} must address at least one row"
             assert 0 <= row0 and row0 + n <= n_rows
             assert row0 + n <= row_len.shape[0] and row0 + n <= bits.shape[0]
             assert not row_programs or n <= row_programs
+            intervals.append((row0, row0 + n))
             last_len = int(row_len[row0 + n - 1])
             assert last_len >= 0
             words = (last_len + 31) // 32
@@ -436,6 +438,11 @@ class IndexUnion(OpWrapper):
                 required_cap = max(required_cap, topk)
             assert union.shape[1] >= required_cap, (
                 f"IndexUnion tile {t} needs union width >= {required_cap}, got {union.shape[1]}"
+            )
+        intervals.sort()
+        for (_, prev_end), (start, _) in zip(intervals, intervals[1:]):
+            assert prev_end <= start, (
+                f"IndexUnion tiles must address disjoint rows; overlap at row {start}"
             )
 
 

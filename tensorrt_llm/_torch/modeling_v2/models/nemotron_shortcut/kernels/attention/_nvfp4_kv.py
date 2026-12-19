@@ -7,6 +7,9 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+_P_SCALE = tl.constexpr(32768.0)
+_P_INV_SCALE = tl.constexpr(1.0 / 32768.0)
+
 
 @triton.jit
 def _e2m1_to_f32(code):

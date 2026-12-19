@@ -87,8 +87,10 @@ class SparseContextAttention(OpWrapper):
 
     note = """
     f16 tensor-core products accumulated in fp32 and an fp32 online softmax whose reference
-    maximum may lag (P below 2^8 before rounding), P rounded to f16 for P.V, keys in ascending
-    position order; tests compare against an fp32 reference with an f16-level tolerance.
+    maximum may lag (P prescaled by 2^(15 - ceil(max(rescale_threshold, 0))) before rounding to f16
+    for P.V; at default rescale_threshold=8.0, P is subnormal from 14.6 nats and zero beyond
+    22.2 nats below the reference maximum), keys in ascending position order; tests compare against
+    an fp32 reference with an f16-level tolerance.
     """
 
     def __call__(
@@ -277,6 +279,7 @@ class SparseContextAttention(OpWrapper):
             and bits.shape[0] >= n
         )
         max_rows = rows_per_item(num_heads // kv.shape[2])
+        intervals: list[tuple[int, int]] = []
         for i in range(num_items):
             r0 = int(item_row0[i])
             nrows = int(item_rows[i])
@@ -285,11 +288,18 @@ class SparseContextAttention(OpWrapper):
             assert 0 <= nrows <= max_rows
             assert 0 <= r0 and r0 + nrows <= n
             assert 0 <= cnt <= union.shape[1]
+            if nrows > 0:
+                intervals.append((r0, r0 + nrows))
             if cnt > 0:
                 pos = union[i, :cnt]
                 assert bool((pos >= 0).all())
                 assert int((pos >> 5).max()) < bits.shape[1]
                 assert 0 <= kv_base + int(pos.min()) and kv_base + int(pos.max()) < kv.shape[1]
+        intervals.sort()
+        for (_, prev_end), (start, _) in zip(intervals, intervals[1:]):
+            assert prev_end <= start, (
+                f"SparseContextAttention items must address disjoint rows; overlap at row {start}"
+            )
 
 
 sparse_context_attention = SparseContextAttention()

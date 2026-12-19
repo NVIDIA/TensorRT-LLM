@@ -248,6 +248,33 @@ def test_index_union_and_sort_rows_validation_rejections():
     with pytest.raises(AssertionError):
         index_union.is_valid(idx3, strided_len, tile_row0, tile_rows, bits, scr, wide_union, count)
 
+    # Overlapping tiles addressing the same row must fail is_valid; unsorted disjoint tiles pass.
+    two_union = torch.zeros((2, 24), dtype=torch.int32)
+    two_count = torch.zeros((2,), dtype=torch.int32)
+    two_scr = torch.zeros((2, 8), dtype=torch.int32)
+    index_union.is_valid(
+        idx3,
+        row_len,
+        torch.tensor([1, 0], dtype=torch.int32),
+        torch.tensor([2, 1], dtype=torch.int32),
+        bits,
+        two_scr,
+        two_union,
+        two_count,
+    )
+    with pytest.raises(AssertionError, match="disjoint rows"):
+        index_union.is_valid(
+            idx3,
+            row_len,
+            torch.tensor([0, 0], dtype=torch.int32),
+            torch.tensor([2, 1], dtype=torch.int32),
+            bits,
+            None,
+            two_union,
+            two_count,
+            expand=True,
+        )
+
     # SortRowsSmem rejects out-of-range tile_row0 and strided union_count.
     with pytest.raises(AssertionError):
         sort_rows_smem_op.is_valid(idx3, torch.tensor([3], dtype=torch.int32), wide_union, count)

@@ -111,7 +111,7 @@ class DecodeKvNvfp4(OpWrapper):
     ) -> SplitHalfKv | torch.Tensor:
         _, num_kv_heads, tokens_per_block, packed = k_cache.shape
         head_dim = 2 * packed
-        kv = torch.empty(
+        kv = torch.zeros(
             2, total_rows, num_kv_heads, head_dim, dtype=torch.float16, device=k_cache.device
         )
         k, v = kv[0], kv[1]
@@ -268,15 +268,22 @@ class DecodeKvNvfp4(OpWrapper):
             )
         assert requests.numel() == lengths.numel() == bases.numel()
         assert total_rows >= 0 and max_length >= 0
+        intervals: list[tuple[int, int]] = []
         for b, n, base in zip(requests.tolist(), lengths.tolist(), bases.tolist()):
             assert 0 <= b < block_table.shape[0]
             assert 0 <= n <= max_length
             assert 0 <= base and base + n <= total_rows
             if n > 0:
+                intervals.append((base, base + n))
                 needed_pages = triton.cdiv(n, tokens_per_block)
                 assert needed_pages <= block_table.shape[1]
                 pages = block_table[b, :needed_pages]
                 assert bool(((pages >= 0) & (pages < num_pages)).all())
+        intervals.sort()
+        for (_, prev_end), (start, _) in zip(intervals, intervals[1:]):
+            assert prev_end <= start, (
+                f"DecodeKvNvfp4 decoded output ranges must be disjoint; overlap at row {start}"
+            )
 
 
 class UnionSparseAttentionNvfp4(OpWrapper):
@@ -375,7 +382,11 @@ class UnionSparseAttentionNvfp4(OpWrapper):
             dtype=torch.float32,
             device=q.device,
         )
-        partial_lse = torch.empty(partial_shape, dtype=torch.float32, device=q.device)
+        partial_lse = (
+            torch.full(partial_shape, float("-inf"), dtype=torch.float32, device=q.device)
+            if splits > 1
+            else torch.empty(partial_shape, dtype=torch.float32, device=q.device)
+        )
         if causal:
             union = union_count = bits = row_len
             union_stride = bits_stride = 0
@@ -409,6 +420,8 @@ class UnionSparseAttentionNvfp4(OpWrapper):
             rows,
             splits,
             num_kv_heads,
+            k_cache.shape[0],
+            block_table.shape[1],
             q.stride(0),
             q.stride(1),
             k_cache.stride(0),
@@ -675,20 +688,41 @@ class UnionSparseAttentionNvfp4(OpWrapper):
             row0_vals = tile_row0.tolist()
             nrows_vals = tile_rows.tolist()
             req_vals = tile_request.tolist()
+            staged_rows = dense_kv[0].k.shape[0] if dense_kv is not None else 0
+            kv_base_vals = dense_kv[1].tolist() if dense_kv is not None else None
             for t, (r0, n, req) in enumerate(zip(row0_vals, nrows_vals, req_vals)):
                 assert 0 <= n <= rows_per_tile
                 assert 0 <= r0 and r0 + n <= rows
                 assert 0 <= req < block_table.shape[0]
-                if not causal:
+                if causal:
+                    if kv_base_vals is not None and n > 0:
+                        max_len = int(row_len[r0 : r0 + n].max())
+                        if max_len > 0:
+                            base = kv_base_vals[t]
+                            assert 0 <= base and base + max_len <= staged_rows, (
+                                f"UnionSparseAttentionNvfp4 tile {t} staged causal rows "
+                                f"[{base}, {base + max_len}) exceed {staged_rows}"
+                            )
+                else:
                     assert union is not None and union_count is not None and bits is not None
                     cnt = int(union_count[t])
                     assert 0 <= cnt <= union.shape[1]
                     if compact_mask:
                         assert cnt <= bits.shape[1]
-                    elif cnt > 0:
+                    if cnt > 0:
                         keys = union[t, :cnt]
-                        assert bool((keys >= 0).all())
-                        assert int((keys >> 5).max()) < bits.shape[1]
+                        if not compact_mask:
+                            assert bool((keys >= 0).all())
+                            assert int((keys >> 5).max()) < bits.shape[1]
+                        if kv_base_vals is not None:
+                            base = kv_base_vals[t]
+                            assert bool((keys >= 0).all())
+                            lo = base + int(keys.min())
+                            hi = base + int(keys.max())
+                            assert 0 <= lo and hi < staged_rows, (
+                                f"UnionSparseAttentionNvfp4 tile {t} staged sparse rows "
+                                f"[{lo}, {hi}] out of bounds for {staged_rows}"
+                            )
 
 
 decode_kv_nvfp4 = DecodeKvNvfp4()

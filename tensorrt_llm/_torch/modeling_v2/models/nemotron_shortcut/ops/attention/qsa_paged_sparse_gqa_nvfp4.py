@@ -18,14 +18,11 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
-from ...kernels.attention._nvfp4_kv import _load_halves
+from ...kernels.attention._nvfp4_kv import _P_INV_SCALE, _P_SCALE, _load_halves
 from ...kernels.attention._nvfp4_kv import _nvfp4_halves as _nvfp4_halves
 
 #: Base-2 online softmax: scores are scaled by log2(e) once.
 _LOG2_E = tl.constexpr(1.4426950408889634)
-#: Power-of-two prescale applied to softmax weights before FP16 cast to prevent underflow.
-_P_SCALE = tl.constexpr(32768.0)
-_P_INV_SCALE = tl.constexpr(1.0 / 32768.0)
 #: Values per e4m3 block scale, e2m1 values per byte, tokens per V scale group.
 _SF_VEC = 16
 _PER_BYTE = 2
