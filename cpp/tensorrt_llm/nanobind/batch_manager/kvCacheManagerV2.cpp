@@ -3927,10 +3927,36 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "which is what sparse loading pulls into the per-request GPU cache.")
         .def(
             "resize",
-            [](kv::KvCacheManager& self, int cacheLevel, size_t quota, bool bestEfforts)
-            { return self.resize(kv::CacheLevel{cacheLevel}, quota, bestEfforts); },
+            [](kv::KvCacheManager& self, int cacheLevel, size_t quota, bool bestEfforts,
+                std::vector<kv::BatchDesc> const& minBatchConstraints)
+            { return self.resize(kv::CacheLevel{cacheLevel}, quota, bestEfforts, minBatchConstraints); },
             nb::arg("cache_level"), nb::arg("quota"), nb::arg("best_efforts") = false,
-            nb::call_guard<nb::gil_scoped_release>())
+            nb::arg("min_batch_constraints") = std::vector<kv::BatchDesc>{}, nb::call_guard<nb::gil_scoped_release>(),
+            "Resize ``cache_level`` toward ``quota`` bytes.\n\n"
+            "When ``best_efforts`` is False, all living KvCaches must be SUSPENDED because shrinking may "
+            "defragment and relocate pages (quota is rounded up for one domain or down per domain).\n\n"
+            "When ``best_efforts`` is True, ACTIVE KvCaches are allowed: no HELD or LOCKED page is "
+            "relocated. ``quota`` is rounded down to the level's allocation granularity (keeping the "
+            "target at or below the request and giving repeated unaligned calls the same target, "
+            "without guaranteeing the shrink reaches that target or making a repeat a no-op). Per "
+            "locality domain, each call splits that domain's equal share of the request by the "
+            "domain's current pool-group ratio, with floors (min-slot constraints and any optional "
+            "hot-level ``min_batch_constraints``, computed like ``KVCacheManagerConfig.constraints`` "
+            "divided by ``max_util_for_resume``) taken off the top. Shrinking reclaims only tail free "
+            "slots and DROPPABLE pages above the highest immovable slot, discarding those tail pages "
+            "by slot position regardless of retention priority, without offloading them to colder "
+            "tiers, and erasing any retained disk copies. A group that cannot shrink to its share (a "
+            "HELD or LOCKED tail slot, a live host registration, or a committed chain spanning "
+            "another level, pool group, or domain or having descendants below the cut) keeps the "
+            "excess for that call without another group or domain taking it over; a repeated call "
+            "re-splits by the new ratio and cuts again down to floors. Host-backed pools shrink only "
+            "at existing CUDA registration chunk boundaries. Expanding steps down on allocation "
+            "failure while zeroing newly exposed GPU "
+            "slots; partial restores scale saved pre-shrink targets proportionally to the requested "
+            "budget, falling back to pool-group order on OOM or pinned-tail overshoot. Must not run "
+            "while pool memory is exported/registered for external transfers; lockstep TP ranks must "
+            "reconcile rank-local outcomes. Returns True if the level reached ``quota`` or made "
+            "progress toward it; call ``get_quota(cache_level)`` for the resulting quota.")
         .def(
             "get_quota",
             [](kv::KvCacheManager const& self, int cacheLevel) { return self.getQuota(kv::CacheLevel{cacheLevel}); },
