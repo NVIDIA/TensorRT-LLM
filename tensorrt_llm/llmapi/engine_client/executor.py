@@ -139,6 +139,7 @@ class GenerationExecutor(ABC):
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        keep_prompt_int32: bool = False,
     ) -> GenerationResult:
         """Generate output for the given prompt token ids in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -176,7 +177,8 @@ class GenerationExecutor(ABC):
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
             kv_hints=kv_hints,
-            prompt_embeds=prompt_embeds)
+            prompt_embeds=prompt_embeds,
+            keep_prompt_int32=keep_prompt_int32)
         result = self.submit(request)
         # release memory in time
         if hasattr(request, "multimodal_params"):

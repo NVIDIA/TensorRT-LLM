@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import pickle
+import warnings
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -168,3 +171,193 @@ def test_array_module_prompt_and_list_enc_tokens_round_trip():
     clone = pickle.loads(pickle.dumps(req_list, protocol=pickle.HIGHEST_PROTOCOL))
     assert clone.__dict__["_prompt_token_ids"] is None
     np.testing.assert_array_equal(clone.__dict__["_prompt_token_ids_i32"], ids)
+
+
+def test_context_relay_reuses_the_bytes_its_worker_got(monkeypatch):
+    """A relayed context response's base64 is made from the bytes its worker got.
+
+    A context-only request submitted with keep_prompt_int32 keeps the int32 bytes its pickle
+    sends the worker, and the relay's base64 is made from them, with no second conversion of the
+    prompt's Python ints.
+    """
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
+
+    ids = _ids().tolist()
+    req = GenerationRequest(
+        prompt_token_ids=ids,
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        keep_prompt_int32=True,
+    )
+    state = req.__getstate__()  # submitting pickles it once
+    _, raw = state["_prompt_token_ids"]
+    assert "_keep_prompt_int32" not in state  # the worker gets the request as before
+    assert req.__dict__["_prompt_token_ids_wire"] is raw
+    result = GenerationResult(req)
+    relayed = req.prompt_token_ids_int32()
+    # A read-only array over those bytes: a caller cannot change the bytes the relay sends.
+    assert np.shares_memory(relayed, np.frombuffer(raw, dtype=np.int32))
+    assert not relayed.flags.writeable
+    expected = base64.b64encode(np.asarray(ids, dtype=np.int32).tobytes()).decode("ascii")
+    conversions = []
+    asarray = np.asarray
+    monkeypatch.setattr(
+        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
+    )
+    assert _encode_prompt_token_ids_b64(result, result.prompt_token_ids) == expected
+    assert conversions == []  # the relay sends the kept bytes as they are
+    # Without a request to reuse, the relay converts the response's own ids once.
+    assert _encode_prompt_token_ids_b64(SimpleNamespace(), ids) == expected
+    assert len(conversions) == 1
+    assert "_prompt_token_ids_wire" not in req.__getstate__()
+
+
+def test_context_relay_converts_the_response_ids_when_the_kept_bytes_do_not_match(monkeypatch):
+    """The relay sends a request's kept bytes only when they describe the response's prompt.
+
+    A request that kept the bytes of one prompt, and a response whose prompt has another length: the
+    relay converts the response's ids, once, and sends them instead of the kept bytes.
+    """
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
+
+    req = GenerationRequest(
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        keep_prompt_int32=True,
+    )
+    state = req.__getstate__()  # submitting pickles it once
+    _, raw = state["_prompt_token_ids"]
+    assert req.__dict__["_prompt_token_ids_wire"] is raw  # the request kept the bytes
+    result = GenerationResult(req)
+    conversions = []
+    asarray = np.asarray
+    monkeypatch.setattr(
+        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
+    )
+    encoded = _encode_prompt_token_ids_b64(result, [8, 9])
+    assert np.frombuffer(base64.b64decode(encoded), dtype=np.int32).tolist() == [8, 9]
+    assert len(conversions) == 1
+
+
+@pytest.mark.parametrize("prompt", ["list", "int32_array", "int64_tensor"])
+@pytest.mark.parametrize("read", ["after_the_pickle", "before_the_pickle"])
+def test_the_relayed_prompt_is_the_workers_bytes_and_cannot_be_written(read, prompt):
+    """The relay sends the bytes the worker got, and no caller can change them.
+
+    A request that relays its prompt keeps the immutable bytes its pickle sends the worker
+    (or, when the relay reads it before the pickle, immutable bytes of its own), whether it
+    holds the prompt as a list or as the int32 buffer it copies a flat array or tensor into.
+    The array a read returns cannot be written or made writable again, and a caller that
+    changes its layout, or the layout of any array it views, leaves the next read as it was.
+    """
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    ids = _ids()
+    prompt_token_ids = {
+        "list": ids.tolist(),
+        "int32_array": ids,
+        "int64_tensor": torch.from_numpy(ids.astype(np.int64)),
+    }[prompt]
+    req = GenerationRequest(
+        prompt_token_ids=prompt_token_ids,
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        keep_prompt_int32=True,
+    )
+    if read == "before_the_pickle":
+        relayed = req.prompt_token_ids_int32()
+        _, sent = req.__getstate__()["_prompt_token_ids"]  # submitting pickles it once
+    else:
+        _, sent = req.__getstate__()["_prompt_token_ids"]
+        relayed = req.prompt_token_ids_int32()
+        # The very bytes the worker got.
+        assert np.shares_memory(relayed, np.frombuffer(sent, dtype=np.int32))
+    with pytest.raises(ValueError):
+        relayed.flags.writeable = True
+    with pytest.raises(ValueError):
+        relayed[0] = -1
+    assert relayed.tobytes() == sent == ids.tobytes()
+    # Read the prompt in column order through every array the caller can reach.
+    arr = relayed
+    while isinstance(arr, np.ndarray):
+        with warnings.catch_warnings():
+            # Setting an array's shape or strides in place may warn as deprecated.
+            warnings.simplefilter("ignore", DeprecationWarning)
+            arr.shape = (2, arr.size // 2)
+            arr.strides = (arr.itemsize, 2 * arr.itemsize)
+        arr = arr.base
+    assert relayed.tobytes() != sent  # the caller's own array reads the new order
+    assert req.prompt_token_ids_int32().tobytes() == sent  # a later read does not
+
+
+@pytest.mark.parametrize("request_type", [None, "context_only"])
+def test_a_request_keeps_the_wire_encoding_only_when_asked(request_type):
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    params = DisaggregatedParams(request_type=request_type) if request_type else None
+    # Without the caller's ask, not even a context-only request keeps the bytes its pickle built.
+    req = GenerationRequest(
+        prompt_token_ids=_ids().tolist(),
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=params,
+    )
+    req.__getstate__()
+    assert "_prompt_token_ids_wire" not in req.__dict__
+    assert req.prompt_token_ids_int32().tobytes() == _ids().tobytes()
+    req.prompt_token_ids = [6, 7, 8]
+    assert "_prompt_token_ids_wire" not in req.__dict__
+    np.testing.assert_array_equal(req.prompt_token_ids_int32(), np.array([6, 7, 8], dtype=np.int32))
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_executor_passes_the_keep_flag_to_the_request(keep):
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+
+    submitted = []
+    executor = SimpleNamespace(
+        _maybe_initialize_iteration_results=lambda: None, submit=submitted.append
+    )
+    GenerationExecutor.generate_async(
+        executor, _ids().tolist(), SamplingParams(max_tokens=1), keep_prompt_int32=keep
+    )
+    (req,) = submitted
+    req.__getstate__()
+    assert ("_prompt_token_ids_wire" in req.__dict__) is keep
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_llm_passes_the_keep_flag_to_the_executor(keep):
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs, RequestOutput
+
+    received = []
+
+    def generate_async(prompt_token_ids, **kwargs):
+        received.append(kwargs)
+        request = GenerationRequest(prompt_token_ids, sampling_params=kwargs["sampling_params"])
+        return GenerationResult(request)
+
+    # The real BaseLLM.generate_async on prepared token ids, in front of a fake executor.
+    llm = SimpleNamespace(
+        _encode_only=False,
+        _executor=SimpleNamespace(is_shutdown=lambda: False, generate_async=generate_async),
+        _prepare_sampling_params=lambda sampling_params: sampling_params,
+        _check_arguments=lambda *args, **kwargs: None,
+        args=SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False),
+        tokenizer=None,
+        _post_processor_hook=None,
+    )
+    output = BaseLLM.generate_async(
+        llm,
+        PreprocessedInputs(prompt_token_ids=_ids().tolist()),
+        SamplingParams(max_tokens=1),
+        _keep_prompt_int32=keep,
+    )
+    (kwargs,) = received
+    assert kwargs.get("keep_prompt_int32") is keep
+    assert isinstance(output, RequestOutput)
