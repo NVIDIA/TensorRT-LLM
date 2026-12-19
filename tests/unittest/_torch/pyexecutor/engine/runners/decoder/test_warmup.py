@@ -9,6 +9,7 @@ import gc
 import os
 import sys
 import unittest
+import weakref
 from collections.abc import Iterator
 from dataclasses import replace
 from functools import partial
@@ -2992,3 +2993,160 @@ def test_flashinfer_fmha_prewarm_builds_shared_decode_prefill_mla_module_once() 
     decode.assert_called_once_with()
     prefill.assert_not_called()
     mla.assert_not_called()
+
+
+class _TrackableBuffer(bytearray):
+    """Byte buffer supporting weak references to observe c10::StorageImpl release."""
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("mode", "expect_released", "expect_serving_reclaimer"),
+    [
+        ("eligible_default", True, True),
+        ("eligible_unwarmed_breakable_prefill", True, False),
+        ("ineligible_non_reclaimable_primts", False, False),
+        ("ineligible_already_captured_breakable", False, False),
+        ("ineligible_already_captured_decode", False, True),
+        ("ineligible_locality_domain", False, True),
+    ],
+)
+def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expect_released: bool,
+    expect_serving_reclaimer: bool,
+) -> None:
+    """Free split eager-scratch storage before empty_cache() only when safe and uncaptured."""
+    monkeypatch.setenv("TRTLLM_RECLAIM_WORKSPACE", "1")
+    config = decoder_config()
+    model = DummyModel(torch.half)
+    backend = Mock(
+        enabled=True,
+        is_warmup_only=False,
+        graphs={"decode": object()} if mode == "ineligible_already_captured_decode" else {},
+    )
+    backend.allow_capture.side_effect = contextlib.nullcontext
+    graphs = decoder_graphs(config, model=model, cuda_graph_runner=backend)
+    if mode == "eligible_unwarmed_breakable_prefill":
+        graphs.breakable_cuda_graph_runner = SimpleNamespace(captured_num_tokens=[])
+    elif mode == "ineligible_already_captured_breakable":
+        graphs.breakable_cuda_graph_runner = SimpleNamespace(captured_num_tokens=[128])
+    engine = decoder_warmup(config, model=model, graphs=graphs)
+    engine._eager_workspace_reclaimable = True
+
+    with patch.object(TrtllmAttentionMetadata, "_post_init_with_buffers", lambda self, _b: None):
+        metadata = TrtllmAttentionMetadata(
+            seq_lens=None,
+            num_contexts=0,
+            max_num_requests=4,
+            max_num_tokens=16,
+            max_seq_len=16,
+            workspace=None,
+            locality_domain_enabled=(mode == "ineligible_locality_domain"),
+        )
+    engine._metadata.attn_metadata = metadata
+
+    storage_refs: list[weakref.ReferenceType[_TrackableBuffer]] = []
+    plan_view: torch.Tensor | None = None
+    mamba_done = False
+
+    def _mamba_warmup(*_args, **_kwargs) -> None:
+        nonlocal mamba_done, plan_view
+        backing = _TrackableBuffer(48)
+        storage_refs.append(weakref.ref(backing))
+        metadata.workspace = torch.frombuffer(backing, dtype=torch.int8)
+        del backing
+        if mode == "ineligible_non_reclaimable_primts":
+            metadata.workspace_reclaimable = False
+            plan_view = metadata.workspace[:16]
+        mamba_done = True
+
+    cache_manager = _StandInMambaCacheManager(available_tokens=64)
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache_manager})
+
+    events: list[str] = []
+    flush_observations: list[tuple[bool, bool, bool]] = []
+    in_guard = False
+    orig_torch_empty = torch.empty
+
+    def _tracking_empty(*args, **kwargs):
+        out = orig_torch_empty(*args, **kwargs)
+        if mamba_done:
+            events.append("alloc_replacement")
+        return out
+
+    @contextlib.contextmanager
+    def _fake_release_guard():
+        nonlocal in_guard
+        events.append("guard_enter")
+        in_guard = True
+        try:
+            yield
+        finally:
+            in_guard = False
+            if metadata.workspace is None:
+                events.append("guard_exit_dropped")
+
+    def _empty_cache() -> None:
+        if in_guard:
+            raise AssertionError("empty_cache() must run after release_guard() exits")
+        gc.collect()
+        events.append("empty_cache")
+        flush_observations.append(
+            (
+                metadata.workspace is None,
+                bool(storage_refs) and storage_refs[0]() is None,
+                "alloc_replacement" not in events,
+            )
+        )
+
+    # Finalize cyclic objects from earlier tests before patching empty_cache().
+    gc.collect()
+    for attr in (
+        "_prewarm_fmha_libraries",
+        "_prewarm_cute_dsl_indexer_q",
+        "_prewarm_throwaway_topk",
+        "_prewarm_model_decode_kernels",
+        "_prewarm_prims_ts_sparse_mla",
+        "_run_attention_warmup",
+        "_run_autotuner_warmup",
+        "_prewarm_lowm_mma_row_buckets",
+        "_prewarm_fp8_low_m_gemms",
+        "_warmup_dg_paged_mqa_logits_metadata",
+        "_warmup_cute_dsl_radix_topk",
+    ):
+        monkeypatch.setattr(engine, attr, Mock())
+    monkeypatch.setattr(decoder_warmup_module, "warmup_sampling_module", Mock())
+    monkeypatch.setattr(decoder_warmup_module, "log_mem_snapshot", Mock())
+    monkeypatch.setattr(decoder_warmup_module.AutoTuner, "get", Mock())
+    monkeypatch.setattr(engine, "_run_mamba_hybrid_warmup", _mamba_warmup)
+    monkeypatch.setattr(graphs, "warmup_and_capture", Mock())
+    monkeypatch.setattr(engine._prims_ts_dense_mla_warmup, "run", Mock())
+    monkeypatch.setattr(graphs, "preallocate_padding_dummies", Mock())
+    monkeypatch.setattr(decoder_warmup_module, "release_guard", _fake_release_guard, raising=False)
+    monkeypatch.setattr(torch, "empty", _tracking_empty)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _empty_cache)
+    reclaimer = engine._warmup_scheduled(resource_manager, cache_manager)
+
+    assert len(storage_refs) == 1
+    assert flush_observations and flush_observations[0] == (expect_released, expect_released, True)
+    if expect_released:
+        assert events[:4] == [
+            "guard_enter",
+            "guard_exit_dropped",
+            "empty_cache",
+            "alloc_replacement",
+        ]
+        assert events.count("alloc_replacement") == 1
+    else:
+        assert "guard_enter" not in events
+        assert "alloc_replacement" not in events
+    assert metadata.workspace is not None
+    assert metadata.workspace.numel() == 48
+    assert metadata.workspace.untyped_storage().nbytes() == 48
+    assert (reclaimer is not None) is expect_serving_reclaimer
+    if reclaimer is not None:
+        assert reclaimer.policy.floor_bytes == 48
+    if plan_view is not None:
+        assert plan_view.data_ptr() == metadata.workspace.data_ptr()

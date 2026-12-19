@@ -292,6 +292,7 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
         "_ensure_dsa_attn_metadata_for_warmup",
         "_warmup_dg_paged_mqa_logits_metadata",
         "_warmup_cute_dsl_radix_topk",
+        "_release_eager_workspace_tail",
         "_freeze_eager_workspace_floor",
     ):
         monkeypatch.setattr(warmup, method, Mock())

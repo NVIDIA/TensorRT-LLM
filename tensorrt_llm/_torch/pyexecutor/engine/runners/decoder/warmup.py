@@ -22,7 +22,7 @@ from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
 from tensorrt_llm._torch.kernel_builder import KernelBuilder
-from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
+from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers, release_guard
 from tensorrt_llm._torch.models.modeling_utils import timing_metric
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
@@ -679,8 +679,7 @@ class DecoderWarmup:
             # exploration leftovers are pure waste that hide tens of GiB from
             # non-torch allocators (cuBLAS handle workspace, UCX/NIXL,
             # NVSHMEM).
-            gc.collect()
-            torch.cuda.empty_cache()
+            self._release_eager_workspace_tail()
         with self._warmup_timer.phase("lowm_mma_row_buckets"):
             self._prewarm_lowm_mma_row_buckets()
         with self._warmup_timer.phase("fp8_low_m_gemms"):
@@ -761,6 +760,40 @@ class DecoderWarmup:
         maybe_bolt_clear_counters()
 
         return self._freeze_eager_workspace_floor()
+
+    def _release_eager_workspace_tail(self) -> None:
+        """Release cached segments pinned by warmup growth of reclaimable eager scratch."""
+        metadata = self._metadata.attn_metadata
+        breakable_runner = self._graphs.breakable_cuda_graph_runner
+        has_captured_graphs = bool(getattr(self._graphs.cuda_graph_runner, "graphs", None)) or (
+            breakable_runner is not None and bool(breakable_runner.captured_num_tokens)
+        )
+        if (
+            not self._eager_workspace_reclaimable
+            or os.environ.get("TRTLLM_RECLAIM_WORKSPACE", "1") == "0"
+            or self._config.is_spec_decode
+            or self.mapping.cp_size != 1
+            or self.sparse_attention_config is not None
+            or self._config.torch_compile_enabled
+            or has_captured_graphs
+            or type(metadata) is not TrtllmAttentionMetadata
+            or metadata.locality_domain_enabled
+            or metadata.is_cuda_graph
+            or not metadata.workspace_reclaimable
+            or metadata.workspace is None
+            or (workspace_bytes := metadata.workspace.untyped_storage().nbytes()) == 0
+        ):
+            gc.collect()
+            torch.cuda.empty_cache()
+            return
+        device = metadata.workspace.device
+        with release_guard():
+            # Drop the storage inside release_guard() before empty_cache() frees
+            # the split segment, matching EagerWorkspaceReclaimer.forward().
+            metadata.workspace = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        metadata.workspace = torch.empty(workspace_bytes, dtype=torch.int8, device=device)
 
     def _freeze_eager_workspace_floor(self) -> EagerWorkspaceReclaimer | None:
         if not self._eager_workspace_reclaimable:
