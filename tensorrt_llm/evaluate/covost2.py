@@ -22,6 +22,7 @@ Gemma4's HF blog reports CoVoST scores for the E2B/E4B checkpoints, so this
 task is added here for apples-to-apples comparison.
 """
 
+import re
 from typing import Iterable, List, Optional, Tuple
 
 import click
@@ -249,28 +250,23 @@ class CoVoST2(Evaluator):
         The Gemma4 HF model-card AST prompt instructs the model to emit
         transcription first, then ``"{TARGET_LANGUAGE}: <translation>"``.
         To score BLEU we need the translation only, not the transcription.
-        Strategy: look for the ``"{target_lang_name}:"`` marker on its own
-        line (most robust) or after a newline.  If found, return the text
-        after the last occurrence (the final translation line when the
-        model emits multiple sections).  If not found (model disobeyed the
-        format, thinking-mode output, etc.), fall back to
-        ``_normalize_prediction`` on the whole response.
+        A marker is a header only at the start of a line. Use the last
+        header when the model emits multiple sections, and normalize the
+        whole response when it emits no header.
         """
-        if not text:
-            return ""
-        marker = f"{target_lang_name}:"
-        lower = text.lower()
-        marker_lower = marker.lower()
-        # rfind so that if the model dumps chain-of-thought with the
-        # target language name mentioned earlier, we still pick the
-        # last (= canonical) translation line.
-        idx = lower.rfind(marker_lower)
-        if idx >= 0:
-            translation = text[idx + len(marker) :]
-            # Stop at the next all-caps language tag (e.g. "CHINESE:") if
-            # the model looped back — rare but defensive.
-            translation = translation.split("\n\n", 1)[0]
-            return cls._normalize_prediction(translation)
+        # Unicode space separators, tabs, and ignorable invisible prefixes.
+        indentation = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\u200b\ufeff]*"
+        header = re.compile(rf"{indentation}{re.escape(target_lang_name)}:", re.IGNORECASE)
+        lines = text.splitlines(keepends=True)
+        for index in range(len(lines) - 1, -1, -1):
+            line = lines[index]
+            if match := header.match(line):
+                translation_lines = [line[match.end() :]]
+                for following in lines[index + 1 :]:
+                    if following.splitlines() == [""]:
+                        break
+                    translation_lines.append(following)
+                return cls._normalize_prediction("".join(translation_lines))
         return cls._normalize_prediction(text)
 
     def _dump_samples(self, predictions: List[str], references: List[str]) -> None:
