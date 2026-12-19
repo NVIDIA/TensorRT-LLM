@@ -41,19 +41,16 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
         moves.page_tables.append((cache, None, None))
     compute_stream = mock.Mock()
 
-    class Boom(RuntimeError):
-        pass
-
     with (
         mock.patch(
             "tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.common.cudart.cudaMemcpyAsync",
-            side_effect=Boom,
+            side_effect=RuntimeError("Metadata upload failed"),
         ) as upload,
         mock.patch.object(
             torch.cuda, "current_stream", return_value=compute_stream
         ) as current_stream,
     ):
-        with pytest.raises(Boom):
+        with pytest.raises(RuntimeError, match="Metadata upload failed"):
             tri.evict([_make_request(7)])
 
     for cache in (manager, draft_manager):

@@ -27,7 +27,7 @@ class MLABufferLayout(NamedTuple):
     words_per_token: int
 
 
-def build_mla_compaction_layout(
+def _build_mla_buffer_layouts(
     manager: "KVCacheManagerV2", layout: "KVLayout"
 ) -> list[MLABufferLayout]:
     """Describe all buffers that must follow a single set of retained positions."""
@@ -135,7 +135,7 @@ def build_mla_copy(
     """Build the address table once. Dense MLA and DSA share the same copy kernel."""
     if rows_per_request != 1:
         raise ValueError("MLA requires one row of kept positions per request")
-    buffers = build_mla_compaction_layout(cache, layout)
+    buffers = _build_mla_buffer_layouts(cache, layout)
     table = torch.tensor(buffers, device=block_offsets.device, dtype=torch.int64)
     num_buffers = len(buffers)
     column_tiles = triton.cdiv(max(buf.words_per_token for buf in buffers), 32)
