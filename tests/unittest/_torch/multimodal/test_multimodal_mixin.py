@@ -1132,6 +1132,95 @@ def test_breakable_inputs_leave_mrope_config_to_the_model(mrope_config):
     assert prepared["mrope_config"] is mrope_config
 
 
+class ExtraForwardKwargsMultimodalModel(DummyMultimodalModel):
+    def get_language_model_extra_forward_kwargs(self, **kwargs):
+        return {"orig_input_ids": None, "deepstack_embeds": []}
+
+
+def _media_step_forward_kwargs(model: MultimodalModelMixin, **forward_kwargs) -> dict:
+    """Language-model arguments for a three-token context step with media fused into the embeddings."""
+    inputs_embeds = torch.zeros(3, model.embedding_dim)
+    return model.get_language_model_forward_kwargs(
+        attn_metadata=SimpleNamespace(num_contexts=1, num_generations=0),
+        input_ids=None,
+        raw_input_ids=torch.tensor([1, 99, 2]),
+        position_ids=None,
+        inputs_embeds=inputs_embeds,
+        mm_inputs=mixin_module.PreparedLlmInputs(input_ids=None, inputs_embeds=inputs_embeds),
+        return_context_logits=False,
+        **forward_kwargs,
+    )
+
+
+@pytest.mark.cpu_only
+def test_language_model_forward_kwargs_carry_speculative_decoding_and_lora_arguments():
+    # Every wrapper's language model gets what a one-engine drafter and LoRA read; a wrapper that
+    # dropped one would silently lose part of drafting.
+    model = DummyMultimodalModel(make_embedding(), torch.tensor([99]))
+    spec_metadata, resource_manager, lora_params = object(), object(), {"adapter": 1}
+
+    kwargs = _media_step_forward_kwargs(
+        model,
+        spec_metadata=spec_metadata,
+        resource_manager=resource_manager,
+        lora_params=lora_params,
+    )
+
+    assert kwargs["spec_metadata"] is spec_metadata
+    assert kwargs["resource_manager"] is resource_manager
+    assert kwargs["lora_params"] is lora_params
+    # The fused embeddings replace `input_ids`, so the drafter reads the prompt from `orig_input_ids`.
+    assert kwargs["input_ids"] is None
+    assert kwargs["orig_input_ids"].tolist() == [1, 99, 2]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("forward_kwargs", [{}, {"lora_params": None}], ids=["absent", "none"])
+def test_language_model_forward_kwargs_omit_lora_params_without_lora(forward_kwargs):
+    # The engine passes `lora_params` only while LoRA is active.
+    model = DummyMultimodalModel(make_embedding(), torch.tensor([99]))
+
+    kwargs = _media_step_forward_kwargs(model, **forward_kwargs)
+
+    assert "lora_params" not in kwargs
+    assert kwargs["spec_metadata"] is None
+    assert kwargs["resource_manager"] is None
+
+
+@pytest.mark.cpu_only
+def test_language_model_extra_forward_kwargs_replace_the_defaults():
+    model = ExtraForwardKwargsMultimodalModel(make_embedding(), torch.tensor([99]))
+
+    kwargs = _media_step_forward_kwargs(model, spec_metadata=object())
+
+    assert kwargs["orig_input_ids"] is None
+    assert kwargs["deepstack_embeds"] == []
+
+
+@pytest.mark.cpu_only
+def test_forward_passes_speculative_decoding_and_lora_arguments_to_the_language_model():
+    model = DummyMultimodalModel(make_embedding(), torch.tensor([99]))
+    llm = model.llm = MagicMock()
+    spec_metadata, resource_manager, lora_params = object(), object(), {"adapter": 1}
+    input_ids = torch.tensor([1, 2, 3])
+
+    model.forward(
+        attn_metadata=SimpleNamespace(num_contexts=0, num_generations=3),
+        input_ids=input_ids,
+        position_ids=torch.arange(3),
+        spec_metadata=spec_metadata,
+        resource_manager=resource_manager,
+        lora_params=lora_params,
+    )
+
+    kwargs = llm.forward.call_args.kwargs
+    assert kwargs["spec_metadata"] is spec_metadata
+    assert kwargs["resource_manager"] is resource_manager
+    assert kwargs["lora_params"] is lora_params
+    assert kwargs["input_ids"] is input_ids
+    assert kwargs["orig_input_ids"] is input_ids
+
+
 @pytest.mark.cpu_only
 def test_cast_multimodal_encoder_dtype_keeps_meta_tensors_meta():
     module = torch.nn.Linear(4, 4, device="meta")

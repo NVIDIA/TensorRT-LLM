@@ -319,10 +319,7 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
             )
             image_mask[indices] = True
         return {
-            "orig_input_ids": raw_input_ids,
             "image_mask": image_mask,
-            "spec_metadata": forward_kwargs.get("spec_metadata"),
-            "resource_manager": forward_kwargs.get("resource_manager"),
             # Preserve Encoder recovery information for the text backbone.
             "context_requests": forward_kwargs.get("context_requests"),
         }

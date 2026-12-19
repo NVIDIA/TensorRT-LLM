@@ -28,8 +28,7 @@ from tensorrt_llm._torch.models.checkpoints.mistral.weight_mapper import \
 from tensorrt_llm._torch.models.modeling_mistral_large3 import (
     Mistral3Gate, MistralLarge3ForCausalLM)
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
-    EncoderGroup, MultimodalModelMixin, PreparedLlmInputs,
-    make_multimodal_encoder_model_config)
+    EncoderGroup, MultimodalModelMixin, make_multimodal_encoder_model_config)
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     _MULTIMODAL_ENV_NAME, _is_mm_disagg)
 from tensorrt_llm._torch.models.modeling_utils import (DecoderModel,
@@ -1178,23 +1177,6 @@ class Mistral3VLM(MultimodalModelMixin, PreTrainedModel):
             raise ValueError(
                 "Raw multimodal inputs require a local multimodal encoder.")
         return super().encode_multimodal_inputs(multimodal_params)
-
-    def get_language_model_extra_forward_kwargs(
-        self,
-        *,
-        raw_input_ids: torch.Tensor | None,
-        position_ids: torch.Tensor | None,
-        mm_inputs: PreparedLlmInputs,
-        spec_metadata: SpecMetadata | None,
-        resource_manager: Any | None = None,
-        lora_params: Any | None = None,
-        **forward_kwargs: Any,
-    ) -> dict[str, Any]:
-        return {
-            "spec_metadata": spec_metadata,
-            "resource_manager": resource_manager,
-            "lora_params": lora_params,
-        }
 
     @staticmethod
     def _get_sub_model_config(
