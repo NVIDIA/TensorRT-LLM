@@ -305,6 +305,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             )
         if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
             raise NoTarget("FORCE_DETERMINISTIC=1 does not support breakable prefill CUDA graphs.")
+        if bool(getattr(cfg, "media_config", None)) and not llm_args.disable_mm_encoder:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support enabled multimodal encoders; "
+                "set disable_mm_encoder=True or disable prefill_cuda_graph_backend='breakable'."
+            )
     if online_eplb:
         if mapping.moe_tp_size > 1:
             raise NoTarget(

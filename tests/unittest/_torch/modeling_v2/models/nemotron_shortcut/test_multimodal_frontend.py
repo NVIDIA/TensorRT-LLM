@@ -272,7 +272,7 @@ def test_chat_placeholder_and_disabled_encoder(
 
     def fake_decoder(**kw):
         seen_decoder.update(kw)
-        return torch.zeros((3, text.hidden_size), dtype=torch.bfloat16)
+        return torch.zeros((kw["inputs_embeds"].shape[0], text.hidden_size), dtype=torch.bfloat16)
 
     monkeypatch.setattr(model.llm.model, "forward", fake_decoder)
     monkeypatch.setattr(
@@ -286,7 +286,7 @@ def test_chat_placeholder_and_disabled_encoder(
         lambda **kw: seen_worker.update(kw) or kw["logits"],
     )
     model.forward(
-        SimpleNamespace(num_contexts=1, num_generations=0),
+        SimpleNamespace(num_contexts=1, num_generations=0, padded_num_tokens=None),
         input_ids=raw_ids,
         position_ids=position_ids,
         inputs_embeds=inputs_embeds,
@@ -295,6 +295,21 @@ def test_chat_placeholder_and_disabled_encoder(
     assert seen_decoder["input_ids"] is None
     assert seen_decoder["inputs_embeds"] is inputs_embeds
     assert seen_worker["input_ids"] is raw_ids
+
+    padded_ids = torch.tensor([1, 2, 3, 0], dtype=torch.int32)
+    padded_pos = torch.tensor([0, 1, 2, 0], dtype=torch.int32)
+    padded_embeds = torch.zeros((4, text.hidden_size), dtype=torch.bfloat16)
+    seen_worker.clear()
+    model.forward(
+        SimpleNamespace(num_contexts=1, num_generations=0, num_tokens=3, padded_num_tokens=4),
+        input_ids=padded_ids,
+        position_ids=padded_pos,
+        inputs_embeds=padded_embeds,
+        spec_metadata=SimpleNamespace(gather_ids=torch.tensor([2])),
+    )
+    assert torch.equal(seen_worker["input_ids"], padded_ids[:3])
+    assert torch.equal(seen_worker["position_ids"], padded_pos[:3])
+    assert seen_worker["hidden_states"].shape[0] == 3
 
     for kind in ("image", "video"):
         with pytest.raises(ValueError, match=f"no local multimodal encoder for {kind}"):

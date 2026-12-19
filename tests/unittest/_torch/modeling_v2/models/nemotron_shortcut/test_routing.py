@@ -48,7 +48,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "TLLM_DISABLE_MPI",
         "RAY_LOCAL_WORLD_SIZE",
         "FORCE_DETERMINISTIC",
-        "TLLM_SHORTCUT_BREAKABLE_PREFILL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -348,24 +347,32 @@ def test_rejects_torch_compile_and_piecewise_prefill(
         )
 
 
-def test_accepts_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_accepts_breakable_prefill() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+        DecodeTarget,
+        PrefillTarget,
+    )
+
     cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
     assert cls.__module__.split(".")[-2] == "bf16__sm_10x__default"
+    vlm_text_only = _route(
+        None,
+        4,
+        2,
+        settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
+        disable_mm_encoder=True,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert vlm_text_only.__name__.endswith("ForConditionalGenerationV2")
+
     config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
     )
-    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
-    assert refusals == []
-    assert warnings == []
-    # Opting out via env warns on PrefillTarget while DecodeTarget stays silent.
-    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
-    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
-    assert refusals == []
-    assert warnings == [
-        f"{cls.__name__}'s PrefillTarget does not support prefill_cuda_graph_backend='breakable'"
-    ]
+    assert AdvancedFeature.partition_gaps(cls, config, args) == ([], [])
+    assert AdvancedFeature.partition_gaps(PrefillTarget, config, args) == ([], [])
+    assert AdvancedFeature.partition_gaps(DecodeTarget, config, args) == ([], [])
 
 
 @pytest.mark.parametrize(
@@ -865,6 +872,14 @@ def test_breakable_prefill_graph_rejects_eplb_lora_and_deterministic(
             4,
             2,
             lora_config=LoraConfig(lora_target_modules=["attn_q"]),
+            prefill_cuda_graph_backend=bcg,
+        )
+    with pytest.raises(NoTarget, match="enabled multimodal encoders"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
             prefill_cuda_graph_backend=bcg,
         )
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")

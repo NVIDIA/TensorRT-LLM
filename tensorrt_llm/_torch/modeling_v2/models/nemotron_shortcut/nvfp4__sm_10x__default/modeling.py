@@ -192,41 +192,6 @@ class Nvfp4Decoder(ShortcutDecoder):
                 views["expert_op"] = grouped_quantized_experts
         return views
 
-    def _moe_views(self, prefix: str) -> dict:
-        views = super()._moe_views(prefix)
-        up, down = views["experts_up"], views["experts_down"]
-        placement = views.get("placement")
-        online_scales_uniform = (
-            placement is None
-            or not placement.online
-            or (
-                getattr(self, "uniform_expert_scales", {}).get(f"{prefix}experts_up", False)
-                and getattr(self, "uniform_expert_scales", {}).get(f"{prefix}experts_down", False)
-            )
-        )
-        if (
-            IS_CUTLASS_DSL_AVAILABLE
-            and is_blackwell_datacenter()
-            and online_scales_uniform
-            and isinstance(up, Nvfp4Projection)
-            and isinstance(down, Nvfp4Projection)
-            and up.weight.shape[0] > 0
-            and up.weight.shape[1] == down.weight.shape[2] * 2
-            and up.weight.shape[2] * 2 % 256 == 0
-            and 0 < self.topk <= 22
-            and self.moe_ep_size * up.weight.shape[0] <= 1024
-            and _F32_MIN_NORMAL <= self.clamp <= _F32_MAX_RECIP_NORMAL
-            and bool((up.inverse_input_scale == up.inverse_input_scale[0]).all())
-            and bool((down.inverse_input_scale == down.inverse_input_scale[0]).all())
-        ):
-            views["expert_op"] = partial(
-                fused_nvfp4_experts,
-                num_slots=self.moe_ep_size * up.weight.shape[0],
-                batch_invariant=self.batch_invariant
-                or self.model_config.moe_disable_finalize_fusion,
-            )
-        return views
-
     _grouped_experts = staticmethod(grouped_quantized_experts)
 
 
