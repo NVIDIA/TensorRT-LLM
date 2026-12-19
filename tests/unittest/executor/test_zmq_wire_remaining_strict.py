@@ -569,10 +569,11 @@ def test_metadata_unsupported_falls_back_only_in_auto(
     monkeypatch.setattr(control.ZmqControlServer, "_dispatch", old_dispatch)
     legacy = {"dtype": "float16"}
     disagg = {"ctx_info_endpoint": ["host:9000"]}
-    proxy.rpc_client = SimpleNamespace(
+    legacy_rpc = SimpleNamespace(
         get_engine_config=lambda: SimpleNamespace(remote=lambda **kwargs: legacy),
         get_disaggregated_params=lambda: SimpleNamespace(remote=lambda **kwargs: disagg),
     )
+    proxy.rpc_client = legacy_rpc
     try:
         assert proxy.get_engine_config() == {}
         proxy._serve_engine_wire_mode = "auto"
@@ -581,9 +582,10 @@ def test_metadata_unsupported_falls_back_only_in_auto(
         def raise_timeout(*_args: object, **_kwargs: object) -> object:
             raise TimeoutError("control lane timed out")
 
-        proxy._proto_control_client = cast(
+        timeout_client = cast(
             control.ZmqControlClient, SimpleNamespace(call=raise_timeout, close=lambda: None)
         )
+        proxy._proto_control_client = timeout_client
         proxy._serve_engine_wire_mode = "strict"
         assert proxy.get_disaggregated_params() == {}
         proxy._serve_engine_wire_mode = "auto"
@@ -591,6 +593,26 @@ def test_metadata_unsupported_falls_back_only_in_auto(
     finally:
         proxy.rpc_client = None
         proxy._proto_control_client = None
+
+    rpc_reads = 0
+
+    class _OneShotRpcProxy(GenerationExecutorProxy):
+        @property
+        def rpc_client(self) -> Any:  # type: ignore[override]
+            nonlocal rpc_reads
+            rpc_reads += 1
+            return legacy_rpc if rpc_reads == 1 else None
+
+    racy_proxy = _OneShotRpcProxy.__new__(_OneShotRpcProxy)
+    racy_proxy._proto_control_client = timeout_client
+    racy_proxy._serve_engine_wire_mode = "strict"
+    assert racy_proxy.get_disaggregated_params() == {}
+    assert rpc_reads == 0
+    racy_proxy._serve_engine_wire_mode = "auto"
+    assert racy_proxy.get_disaggregated_params() == disagg
+    assert rpc_reads == 1
+    assert racy_proxy.get_disaggregated_params() == {}
+    assert rpc_reads == 2
 
 
 def test_control_service_has_no_pickle_imports() -> None:
@@ -2237,8 +2259,10 @@ def test_wait_first_completed_waits_for_all_fanout_candidates_without_postproc_p
             threading.Event.set(observed_event)
 
 
+@pytest.mark.parametrize("finish_first_candidate", [False, True])
 def test_wait_first_completed_unblocks_direct_fanout_on_worker_death(
     proxy: GenerationExecutorProxy,
+    finish_first_candidate: bool,
 ) -> None:
     assert proxy._frontend_postproc_pool is None
     request = GenerationRequest(
@@ -2253,6 +2277,12 @@ def test_wait_first_completed_unblocks_direct_fanout_on_worker_death(
     )
     result = proxy.submit(request)
     assert len(proxy._results) == 2
+    if finish_first_candidate:
+        cand0_id, cand1_id = list(proxy._thinking_requests[request.id])
+        assert cand0_id == request.id
+        _step(proxy, cand0_id, [65], FinishReason.END_ID)
+        assert cand0_id not in proxy._results and cand1_id in proxy._results
+        assert request.id in proxy._thinking_requests
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         wait_future = executor.submit(lambda: next(proxy.wait_first_completed([result])))

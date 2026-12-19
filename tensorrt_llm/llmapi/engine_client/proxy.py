@@ -2844,11 +2844,13 @@ class GenerationExecutorProxy(GenerationExecutor):
                     f"Error fetching runtime metadata via control RPC: {exc}")
                 return None
 
-        if self._serve_engine_wire_mode == "strict" or self.rpc_client is None:
+        if self._serve_engine_wire_mode == "strict":
+            return None
+        rpc_client = self.rpc_client
+        if rpc_client is None:
             return None
         try:
-            row = getattr(self.rpc_client,
-                          legacy_method)().remote(timeout=timeout)
+            row = getattr(rpc_client, legacy_method)().remote(timeout=timeout)
             if isinstance(row, str):
                 row = json.loads(row)
             return row if isinstance(row, dict) else None
