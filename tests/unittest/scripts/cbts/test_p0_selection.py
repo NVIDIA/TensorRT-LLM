@@ -739,9 +739,10 @@ def test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split():
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py"
         not in b200_kept
     )
+    # The dense attention test imports the H3 pipeline. Its VAE uses the Quack kernel.
     assert (
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py"
-        not in b200_kept
+        in b200_kept
     )
     assert (
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py"

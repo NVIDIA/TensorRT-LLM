@@ -117,6 +117,11 @@ MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
     "tests/unittest/_torch/modeling_v2/moe/_fp4_moe_test_utils.py": (
         "unittest/_torch/modeling_v2",
     ),
+    "tests/unittest/_torch/visual_gen/multi_gpu/_worker_pool.py": (
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/"
+        "test_distributed_transformer_and_vae.py",
+        "unittest/_torch/visual_gen/test_wino_vae_kernels.py",
+    ),
     f"tests/{_K3_TP16_EP1_UNIT_DIR}/ops/moe/_k3_moe_engines.py": (_K3_TP16_EP1_UNIT_DIR,),
     # This GPU-only anchor selects spec without its separately registered CPU siblings.
     f"tests/{_GLM_SM107_UNIT_DIR}/test_modeling_v2_mtp_draft_moe.py": (
