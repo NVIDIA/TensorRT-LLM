@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax-M3.1 TP8 implementation."""
+"""MiniMax-M3.1 TP8 implementation.
+
+Each kernel launch's PDL is fixed in code; the ModelCore reads TRTLLM_ENABLE_PDL only to refuse a process that turns
+PDL off (`_validate_runtime`)."""
 
 from __future__ import annotations
 
@@ -35,6 +38,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
     msa_paged_kv,
 )
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ModelingV2Mode,
@@ -540,6 +544,16 @@ def _validate_runtime(model_config: ModelConfig) -> None:
         raise ValueError(
             "this MiniMax-M3.1-Flash target requires sparse_attention_config algorithm='minimax_m3', "
             "implementation='msa', indexer_kv_dtype='nvfp4' and fuse_qkv_index_projection, with an NVFP4 KV cache"
+        )
+    if not _msa_engine.family_msa_enabled():
+        raise ValueError(
+            "this MiniMax-M3.1 ModelCore runs an NVFP4 index-K cache, which main's MSA classes do not support; "
+            "unset TRTLLM_M31_DISABLE_FAMILY_MSA"
+        )
+    if not get_env_enable_pdl():
+        raise ValueError(
+            "this MiniMax-M3.1 ModelCore fixes each kernel launch's PDL in code and does not support "
+            "TRTLLM_ENABLE_PDL=0"
         )
 
 
