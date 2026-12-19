@@ -69,8 +69,9 @@ on the leader process; with attention DP, they run on each owning rank.
     Both example connectors walk `new_requests` only, so neither one demonstrates this.
 
 * **`request_reset(self, request: LlmRequest)`**
-  * **Description**: Optional, with a no-op default. The request's allocation has been released and it will run again from the start, unlike `request_finished`, which ends it. Any per-request state held in page indices now describes pages another request may own, so it must be dropped or rebuilt here.
-  * **When it fires**: on `KVCacheManagerV2`, from `free_resources`, which is the path a rollback or a failed admission takes. A restart after a failed prefix load (see the worker's `reports_failed_loads` below) takes it too. Direct preemption calls `request_finished` instead, so a connector keying state by request id sees exactly one of the two.
+  * **Description**: This optional callback does nothing by default. Discard or rebuild state that refers to page indices before another request can use the pages.
+  * **V1**: An active request can run again after a weight update. V1 calls `request_reset` before it releases the allocation for replay. A pending load blocks release. If the callback raises, V1 keeps the pages and the connector manager keeps the deltas. The executor does not retry the callback. Normal completion uses `request_finished`.
+  * **V2**: `KVCacheManagerV2.free_resources` calls `request_reset` on rollback, failed admission or restart after a failed prefix load. See `reports_failed_loads` below. Direct preemption uses `request_finished`.
 
 * **`update_state_after_alloc_by_layer_group(self, request: LlmRequest, block_ids_by_layer_group: list[list[int]])`**
 * **`request_finished_by_layer_group(self, request: LlmRequest, cache_block_ids_by_layer_group: list[list[int]]) -> bool`**
@@ -206,7 +207,7 @@ following configuration limits at bring-up.
 | Configuration | Mechanism |
 |---|---|
 | Speculative decoding, outside the [speculative-prefill-only mode](#speculative-decoding-on-a-disaggregated-context-server) | Rejected draft tokens shrink a request's page list, and the freed slot goes to whichever request allocates next. The connector is never told the tail block moved. |
-| A capacity scheduler policy other than `GUARANTEED_NO_EVICT` with KV cache manager V1 | V1 does not reset the connector block delta when a request is destroyed and replayed. V2 resets that state and permits replay; an active connector load retains its allocation until completion. |
+| A capacity scheduler policy other than `GUARANTEED_NO_EVICT` with KV cache manager V1 | V1 supports replay after a weight update. The runtime still requires V2 for other capacity scheduler policies. |
 | A host or disk cache tier | Tier eviction reassigns the GPU slot. See [KV cache tiers are GPU-only under a connector](#kv-cache-tiers-are-gpu-only-under-a-connector). |
 
 The exact set the runtime refuses depends on your cache configuration; the bring-up error is

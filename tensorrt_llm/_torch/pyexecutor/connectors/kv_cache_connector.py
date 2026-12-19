@@ -1706,17 +1706,22 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             "docs/source/features/kv-cache-connector.md, 'Blocks with no page'."
         )
 
-    def reset_request_state(self, request: LlmRequest) -> None:
-        """Retire bookkeeping only after the allocation's writes have completed."""
+    def reset_request_state(self, request: LlmRequest, *, notify_scheduler: bool = True) -> None:
+        """Clear allocation state after its writes finish.
+
+        Set ``notify_scheduler`` to False for a terminal release. The scheduler
+        receives ``request_finished`` for completion and ``request_reset`` for replay.
+        """
         if self.has_pending_load(request):
             raise RuntimeError("Cannot reset connector state while a load owns the allocation")
         self.release_prefix_reservation(request)
+        # If the scheduler raises, the caller still owns the pages. Keep
+        # their deltas until the callback succeeds.
+        if notify_scheduler and self.scheduler is not None:
+            self.scheduler.request_reset(request)
         self.scheduler_output_manager.reset_request(request.request_id)
         self.finished_async_loading_requests.pop(request.request_id, None)
         self._deferred_load_terminations.pop(request.request_id, None)
-        # The connector's own per-request state is keyed to the allocation too.
-        if self.scheduler is not None:
-            self.scheduler.request_reset(request)
 
     def should_add_sequence(self, request: LlmRequest) -> bool:
         req_id = request.request_id

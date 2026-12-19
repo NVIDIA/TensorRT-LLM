@@ -13,12 +13,16 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from utils.kv_connector import (ConnectorAdapterMock, connector_mpi,
+                                connector_request)
 
 import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
 from tensorrt_llm._torch.peft.lora.ownership import DecoderLoraOwner
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import \
+    KvCacheConnectorManager
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -1334,6 +1338,146 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
         connector.update_state_after_alloc.assert_called_once()
         self.assertEqual(connector.update_state_after_alloc.call_args.args[1],
                          [4, 5])
+
+    @staticmethod
+    def _report_allocation(manager: KVCacheManager,
+                           connector: KvCacheConnectorManager,
+                           request: LlmRequest) -> ScheduledRequests:
+        manager.commit_and_get_block_hashes = MagicMock(return_value=[])
+        batch = ScheduledRequests()
+        batch.context_requests_last_chunk = [request]
+        manager.report_batch_to_connector(batch)
+        connector.handle_metadata()
+        return batch
+
+    def test_replay_reports_the_whole_new_allocation(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            batch = self._report_allocation(manager, connector, request)
+            first = scheduler.build_connector_meta.call_args.args[0]
+            self.assertEqual(first.new_requests[0].new_block_ids, [4, 5])
+
+            manager.free_resources(request)
+            manager.get_cache_indices = MagicMock(return_value=[8, 9])
+            manager.report_batch_to_connector(batch)
+            connector.handle_metadata()
+            replay = scheduler.build_connector_meta.call_args.args[0]
+            self.assertEqual(replay.cached_requests, [])
+            self.assertEqual(len(replay.new_requests), 1)
+            self.assertEqual(replay.new_requests[0].new_block_ids, [8, 9])
+            self.assertEqual(replay.new_requests[0].new_tokens,
+                             request.get_tokens(0))
+            scheduler.request_reset.assert_called_once_with(request)
+
+    def test_pending_load_blocks_release_until_retry(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            loading = connector.pending_async_requests.loading
+            loading[request.request_id] = request
+
+            with self.assertRaisesRegex(RuntimeError, "load owns"):
+                manager.free_resources(request)
+            manager.impl.remove_sequence.assert_not_called()
+            scheduler.request_reset.assert_not_called()
+
+            del loading[request.request_id]
+            manager.free_resources(request)
+            manager.impl.remove_sequence.assert_called_once_with(
+                request.py_request_id, request, False)
+            scheduler.request_reset.assert_called_once_with(request)
+
+    def test_failed_reset_keeps_deltas_until_release(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            self._report_allocation(manager, connector, request)
+            records = connector.scheduler_output_manager.requests
+            allocation = records.get(request.request_id)
+            self.assertIsNotNone(allocation)
+
+            scheduler.request_reset.side_effect = RuntimeError("reset failed")
+            with self.assertRaisesRegex(RuntimeError, "reset failed"):
+                manager.free_resources(request)
+            manager.impl.remove_sequence.assert_not_called()
+            self.assertIs(records.get(request.request_id), allocation)
+
+            scheduler.request_reset.side_effect = None
+            manager.free_resources(request)
+            self.assertNotIn(request.request_id, records)
+            manager.impl.remove_sequence.assert_called_once()
+            self.assertEqual(scheduler.request_reset.call_count, 2)
+
+    def test_finished_request_clears_deltas_without_replay(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        scheduler.request_finished.return_value = False
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            self._report_allocation(manager, connector, request)
+            self.assertIn(request.request_id,
+                          connector.scheduler_output_manager.requests)
+
+            request.is_finished = True
+            self.assertFalse(connector.request_finished(request, [4, 5]))
+            scheduler.request_finished.assert_called_once_with(request, [4, 5])
+            manager.free_resources(request)
+            self.assertNotIn(request.request_id,
+                             connector.scheduler_output_manager.requests)
+            scheduler.request_reset.assert_not_called()
+            manager.impl.remove_sequence.assert_called_once()
+
+    def test_reset_failure_preserves_sampler_and_slot(self) -> None:
+        scheduler = ConnectorAdapterMock()
+        with connector_mpi():
+            connector = KvCacheConnectorManager(ConnectorAdapterMock(),
+                                                scheduler)
+            manager = self._make_manager(connector)
+            request = connector_request(1)
+            self._report_allocation(manager, connector, request)
+            slots = MagicMock()
+            executor = object.__new__(PyExecutor)
+            executor.enable_attention_dp = False
+            executor.kv_connector_manager = connector
+            executor.kv_cache_manager = manager
+            executor.resource_manager = ResourceManager({
+                ResourceManagerType.KV_CACHE_MANAGER:
+                manager,
+                ResourceManagerType.SEQ_SLOT_MANAGER:
+                slots,
+            })
+            executor.sampler = MagicMock()
+            executor.model_engine = executor.draft_model_engine = None
+            executor._disagg_coordinator = MagicMock()
+            executor._prefetched_request_ids = set()
+
+            scheduler.request_reset.side_effect = RuntimeError("reset failed")
+            with self.assertRaisesRegex(RuntimeError, "reset failed"):
+                executor._free_request_resources(request)
+            executor.sampler.release_request.assert_not_called()
+            slots.free_resources.assert_not_called()
+            manager.impl.remove_sequence.assert_not_called()
+            self.assertFalse(request.py_request_resources_released)
+
+            scheduler.request_reset.side_effect = None
+            executor._free_request_resources(request)
+            self.assertEqual(scheduler.request_reset.call_count, 2)
+            executor.sampler.release_request.assert_called_once_with(request)
+            slots.free_resources.assert_called_once_with(request)
+            manager.impl.remove_sequence.assert_called_once()
+            self.assertTrue(request.py_request_resources_released)
 
     def test_a_capacity_only_connector_is_told_of_no_allocation(self):
         """It cannot reach these blocks, so gathering indices is wasted."""

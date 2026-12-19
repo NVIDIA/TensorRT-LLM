@@ -20,10 +20,10 @@ import math
 import os
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict, deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import (TYPE_CHECKING, Callable, Dict, List, Literal, NamedTuple,
-                    Optional, Sequence, Set, Tuple, Union, overload)
+from typing import (TYPE_CHECKING, Callable, Dict, Iterator, List, Literal,
+                    NamedTuple, Optional, Sequence, Set, Tuple, Union, overload)
 
 import torch
 
@@ -1792,7 +1792,33 @@ class KVCacheManager(BaseResourceManager):
         for request in scheduled_batch.context_requests:
             self.impl.store_context_blocks(request)
 
+    _prepared_connector_release: Optional[LlmRequest] = None
+
+    def _reset_connector(self, request: LlmRequest) -> None:
+        connector = self.kv_connector_manager
+        if (connector is not None and not self.is_draft
+                and not connector.capacity_only
+                and not request.is_dummy_request):
+            # Both paths discard page and token deltas. Only a replay
+            # needs the scheduler to prepare for another allocation.
+            connector.reset_request_state(
+                request, notify_scheduler=not request.is_finished)
+
+    @contextmanager
+    def prepare_connector_release(self, request: LlmRequest) -> Iterator[None]:
+        """Check the connector before sampler teardown, once per release."""
+        self._reset_connector(request)
+        previous = self._prepared_connector_release
+        self._prepared_connector_release = request
+        try:
+            yield
+        finally:
+            self._prepared_connector_release = previous
+
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
+        if self._prepared_connector_release is not request:
+            self._reset_connector(request)
+
         # py_kv_reuse_poisoned: failed before completing its first context
         # chunk, so the blocks were never written. remove_sequence has no
         # no-store variant, so move the cursor off position 0: usable-token

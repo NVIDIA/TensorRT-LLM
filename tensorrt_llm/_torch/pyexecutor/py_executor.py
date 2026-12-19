@@ -2567,11 +2567,9 @@ class PyExecutor:
                 raise NotImplementedError(
                     "KV Cache Connector in this configuration is only "
                     "supported with the GUARANTEED_NO_EVICT capacity "
-                    "scheduler policy. A policy that destroys and replays a "
-                    "live request leaves the connector's per-request block "
-                    "delta measured against pages that were freed with it. "
-                    "Set kv_cache_config.use_kv_cache_manager_v2=True, which "
-                    "drops the delta when an allocation dies.")
+                    "scheduler policy. Set "
+                    "kv_cache_config.use_kv_cache_manager_v2=True to use "
+                    "another policy.")
 
             kv_cache_config = getattr(self.llm_args, 'kv_cache_config', None)
             if not is_kv_cache_manager_v2 and not capacity_only and (
@@ -15576,8 +15574,15 @@ class PyExecutor:
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
-        self.sampler.release_request(request)
-        self.resource_manager.free_resources(request)
+        # A V1 connector can reject the reset. Keep the sampler's stop-word
+        # storage and the sequence slot live until the reset succeeds.
+        release = (self.kv_cache_manager.prepare_connector_release(request)
+                   if connector is not None and not connector.capacity_only
+                   and isinstance(self.kv_cache_manager, KVCacheManager) else
+                   nullcontext())
+        with release:
+            self.sampler.release_request(request)
+            self.resource_manager.free_resources(request)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 if request.is_context_only_request:
@@ -17115,15 +17120,15 @@ class PyExecutor:
         # reset the request for a re-prefill. Terminating instead would pop
         # the request's response routing (its Ray result wait queue) and release
         # its multimodal inputs, neither of which a continuing request can lose.
-        for request in requests_to_recompute:
-            self._free_request_resources(request, for_recompute=True)
-            self._pause_recompute_request(request)
-
-        # free_resources() may register old-weight blocks for reuse. Clear the
-        # reuse tree after the recomputed requests have released their caches.
-        # Requests left untouched (disaggregated ctx-only / gen-only) may still
-        # register blocks when they finish later, see _is_disagg_transfer_bound.
-        self.reset_prefix_cache()
+        try:
+            for request in requests_to_recompute:
+                self._free_request_resources(request, for_recompute=True)
+                self._pause_recompute_request(request)
+        finally:
+            # Earlier releases can register old-weight blocks for reuse even
+            # if a later connector reset fails. Invalidate those blocks before
+            # the control action lets the scheduler resume.
+            self.reset_prefix_cache()
 
     def _handle_guided_decoder_errors(
             self, scheduled_batch: ScheduledRequests,
