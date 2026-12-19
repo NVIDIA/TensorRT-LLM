@@ -1281,6 +1281,11 @@ _WEATHER_TOOL = {
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
     },
 }
+_READ_PARAMETERS = {
+    "type": "object",
+    "properties": {"path": {"type": "string"}},
+    "required": ["path"],
+}
 
 
 class TestExtensionHooks:
@@ -1302,7 +1307,10 @@ class TestExtensionHooks:
         assert extension.render_prompt(request) is None
         assert extension.output_mode() is serving_extensions.OutputMode.TEXT
         assert extension.allows_required_tool_choice() is False
-        assert extension.serialize_tool(request.tools[0]) == request.tools[0].model_dump()
+        assert extension.serialize_tool(request.tools[0]) == {
+            "type": "function",
+            "function": {**_WEATHER_TOOL["function"], "description": None},
+        }
         assert extension.dynamic_tools(request.messages) == []
         assert (
             extension.prompt_tokens_excluded_from_usage(
@@ -1310,6 +1318,98 @@ class TestExtensionHooks:
             )
             == 0
         )
+
+    @pytest.mark.parametrize("model_type", [None, "deepseek_v41", "kimi_k3", "nemotron_h"])
+    @pytest.mark.parametrize(
+        "function",
+        [
+            pytest.param(
+                {"name": "read", "description": "Read a file.", "parameters": _READ_PARAMETERS},
+                id="no_strict",
+            ),
+            pytest.param(
+                {"name": "read", "parameters": _READ_PARAMETERS, "strict": True}, id="strict"
+            ),
+            pytest.param(
+                {"name": "read", "parameters": _READ_PARAMETERS, "strict": False},
+                id="strict_false",
+            ),
+            pytest.param(
+                {
+                    "name": "find",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"limit": {"type": ["integer", "null"], "default": None}},
+                    },
+                },
+                id="null_inside_parameters",
+            ),
+        ],
+    )
+    def test_a_tool_is_dumped_with_only_the_fields_the_client_set(
+        self, model_type, function
+    ) -> None:
+        """Unset ``strict`` never leaks as ``null``; generic Jinja keeps ``description`` key."""
+        tool = {"type": "function", "function": function}
+        extension = serving_extensions.get_serving_extension(model_type)
+        expected_fn = dict(function)
+        if model_type in (None, "nemotron_h") and "description" not in expected_fn:
+            expected_fn["description"] = None
+
+        assert extension.serialize_tool(_chat_request(tools=[tool]).tools[0]) == {
+            "type": "function",
+            "function": expected_fn,
+        }
+
+    @pytest.mark.parametrize(
+        "model_type, expected_extra",
+        [
+            pytest.param(None, {"description": None}, id="generic"),
+            pytest.param("deepseek_v41", {}, id="deepseek_v41"),
+            pytest.param("kimi_k3", {}, id="kimi_k3"),
+        ],
+    )
+    def test_a_null_optional_field_is_left_out_like_an_unset_one(
+        self, model_type, expected_extra
+    ) -> None:
+        sent = {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": None,
+                "parameters": _READ_PARAMETERS,
+                "strict": None,
+            },
+        }
+        extension = serving_extensions.get_serving_extension(model_type)
+
+        assert extension.serialize_tool(_chat_request(tools=[sent]).tools[0]) == {
+            "type": "function",
+            "function": {"name": "read", "parameters": _READ_PARAMETERS, **expected_extra},
+        }
+
+    @pytest.mark.parametrize(
+        "model_type, dumped_defaults",
+        [
+            # Chat templates read ``parameters`` / ``description`` by name and fail on Undefined.
+            pytest.param(None, {"description": None, "parameters": None}, id="generic"),
+            pytest.param("nemotron_h", {"description": None, "parameters": None}, id="nemotron_h"),
+            # These checkpoints' own renderers print each tool as JSON, as the client declared it.
+            pytest.param("deepseek_v41", {}, id="deepseek_v41"),
+            pytest.param("kimi_k3", {}, id="kimi_k3"),
+        ],
+    )
+    @pytest.mark.parametrize("sent", [{}, {"parameters": None}], ids=["unset", "null"])
+    def test_a_tool_without_parameters_is_dumped_for_its_renderer(
+        self, model_type, dumped_defaults, sent
+    ) -> None:
+        tool = {"type": "function", "function": {"name": "noop", **sent}}
+        extension = serving_extensions.get_serving_extension(model_type)
+
+        assert extension.serialize_tool(_chat_request(tools=[tool]).tools[0]) == {
+            "type": "function",
+            "function": {"name": "noop", **dumped_defaults},
+        }
 
     def test_load_builtin_extensions_keeps_its_private_alias(self) -> None:
         assert (
@@ -1366,7 +1466,12 @@ class TestExtensionHooks:
         return serving_extensions.get_serving_extension("deepseek_v41")
 
     @staticmethod
-    def _namespaced_tool(namespace="multi_agent_v1", name="spawn_agent", description=None):
+    def _namespaced_tool(
+        namespace="multi_agent_v1",
+        name="spawn_agent",
+        description=None,
+        namespace_description="Sub-agents.",
+    ):
         from tensorrt_llm.serve.openai_protocol import (
             FunctionDefinition,
             NamespacedFunctionToolParam,
@@ -1375,11 +1480,11 @@ class TestExtensionHooks:
         return NamespacedFunctionToolParam(
             function=FunctionDefinition(
                 name=f"{namespace}.{name}",
-                description=description or "Sub-agents.",
+                description=description or namespace_description,
                 parameters={"type": "object", "properties": {}},
             ),
             namespace=namespace,
-            namespace_description="Sub-agents.",
+            namespace_description=namespace_description,
             declared_name=name,
             declared_description=description,
         )
@@ -1387,7 +1492,7 @@ class TestExtensionHooks:
     def test_deepseek_v41_dumps_a_tool_without_a_namespace_unchanged(self, deepseek_v41) -> None:
         tool = _chat_request(tools=[_WEATHER_TOOL]).tools[0]
 
-        assert deepseek_v41.serialize_tool(tool) == tool.model_dump()
+        assert deepseek_v41.serialize_tool(tool) == _WEATHER_TOOL
 
     def test_other_models_get_a_namespaced_tool_as_a_plain_function(self) -> None:
         from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam
@@ -1400,22 +1505,29 @@ class TestExtensionHooks:
             extension = serving_extensions.get_serving_extension(model_type)
             assert extension.serialize_tool(tool) == extension.serialize_tool(plain)
 
+    @pytest.mark.parametrize("namespace_description", ["Sub-agents.", None])
     @pytest.mark.parametrize("description", [None, "Spawn one."])
     def test_deepseek_v41_dumps_a_namespaced_tool_in_the_checkpoint_form(
-        self, deepseek_v41, description
+        self, deepseek_v41, description, namespace_description
     ) -> None:
-        """The namespace beside the function, as the checkpoint's encoder reads it."""
-        tool = self._namespaced_tool(description=description)
+        """The namespace beside the function, as the checkpoint's encoder reads it.
+
+        Only what was declared: no description the tool or its namespace left out.
+        """
+        tool = self._namespaced_tool(
+            description=description, namespace_description=namespace_description
+        )
+        namespace = {"name": "multi_agent_v1", "description": namespace_description}
+        function = {
+            "name": "spawn_agent",
+            "description": description,
+            "parameters": {"type": "object", "properties": {}},
+        }
 
         assert deepseek_v41.serialize_tool(tool) == {
             "type": "function",
-            "namespace": {"name": "multi_agent_v1", "description": "Sub-agents."},
-            "function": {
-                "name": "spawn_agent",
-                "description": description,
-                "parameters": {"type": "object", "properties": {}},
-                "strict": None,
-            },
+            "namespace": {key: value for key, value in namespace.items() if value is not None},
+            "function": {key: value for key, value in function.items() if value is not None},
         }
 
     @pytest.mark.parametrize("namespace, name", [("a::b", "tool"), ("ns", "a::tool")])
@@ -1423,8 +1535,78 @@ class TestExtensionHooks:
         self, deepseek_v41, namespace, name
     ) -> None:
         tool = self._namespaced_tool(namespace=namespace, name=name)
+        generic = serving_extensions.get_serving_extension(None)
 
-        assert deepseek_v41.serialize_tool(tool) == tool.model_dump()
+        assert deepseek_v41.serialize_tool(tool) == generic.serialize_tool(tool)
+
+    def test_deepseek_v41_omits_parameters_only_with_its_encoder(self, deepseek_v41) -> None:
+        from types import SimpleNamespace
+
+        from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
+
+        parameterless = _chat_request(
+            tools=[{"type": "function", "function": {"name": "noop"}}]
+        ).tools[0]
+        namespaced = self._namespaced_tool()
+        generic = serving_extensions.get_serving_extension(None)
+
+        encoder_res = SimpleNamespace(tokenizer=DeepseekV41Tokenizer(SimpleNamespace()))
+        hf_res = SimpleNamespace(tokenizer=SimpleNamespace())
+
+        assert deepseek_v41.serialize_tool_with_resources(parameterless, encoder_res) == {
+            "type": "function",
+            "function": {"name": "noop"},
+        }
+        assert deepseek_v41.serialize_tool_with_resources(
+            namespaced, encoder_res
+        ) == deepseek_v41.serialize_tool(namespaced)
+
+        assert deepseek_v41.serialize_tool_with_resources(parameterless, hf_res) == (
+            generic.serialize_tool(parameterless)
+        )
+        assert deepseek_v41.serialize_tool_with_resources(namespaced, hf_res) == {
+            "type": "function",
+            "namespace": {"name": "multi_agent_v1", "description": "Sub-agents."},
+            "function": {
+                "name": "spawn_agent",
+                "description": None,
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        colon_namespaced = self._namespaced_tool(namespace="a::b", name="tool")
+        assert deepseek_v41.serialize_tool_with_resources(colon_namespaced, hf_res) == (
+            generic.serialize_tool(colon_namespaced)
+        )
+
+    def test_deepseek_v41_renders_parameterless_tool_with_hf_chat_template(
+        self, deepseek_v41
+    ) -> None:
+        from tensorrt_llm.serve.render import render_chat
+
+        from .render_helpers import byte_level_tokenizer, resources
+
+        template = (
+            "{% for tool in tools %}"
+            "{% if tool.namespace is defined %}{{ tool.namespace.name }}:"
+            "{{ tool.namespace.description | tojson }}:{% endif %}"
+            "{{ tool.function.name }}:"
+            "{{ tool.function.description | tojson }}:"
+            "{{ tool.function.parameters | tojson }}|{% endfor %}"
+        )
+        res = resources(
+            byte_level_tokenizer(template),
+            model_type="deepseek_v41",
+            extension=deepseek_v41,
+            default_chat_template=template,
+        )
+        namespaced = self._namespaced_tool(namespace_description=None)
+        namespaced.function.parameters = None
+        request = _chat_request(tools=[{"type": "function", "function": {"name": "noop"}}])
+        request.tools.append(namespaced)
+
+        rendered = render_chat(request, res)
+
+        assert rendered.text == "noop:null:null|multi_agent_v1:null:spawn_agent:null:null|"
 
 
 @pytest.mark.parametrize(

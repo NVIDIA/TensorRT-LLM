@@ -92,7 +92,7 @@ def prepare_chat_request(request: "ChatCompletionRequest", res: RenderResources)
     tool_dicts = (
         None
         if request.tools is None
-        else [extension.serialize_tool(tool) for tool in request.tools]
+        else [extension.serialize_tool_with_resources(tool, res) for tool in request.tools]
     )
     return PreparedChat(request=request, tool_dicts=tool_dicts)
 
@@ -602,6 +602,9 @@ class _LengthExtension(ServingExtension):
 
     def serialize_tool(self, tool: Any) -> Dict[str, Any]:
         return self._model_extension.serialize_tool(tool)
+
+    def serialize_tool_with_resources(self, tool: Any, res: Any) -> Dict[str, Any]:
+        return self._model_extension.serialize_tool_with_resources(tool, res)
 
 
 def render_chat_for_length(

@@ -107,6 +107,11 @@ REASONING_EFFORT = {
     "high": ReasoningEffort.HIGH,
     "medium": ReasoningEffort.MEDIUM,
     "low": ReasoningEffort.LOW,
+    # OpenAI's "minimal" takes harmony's lowest level and "xhigh" and "max"
+    # its highest, as on the chat completions route.
+    "minimal": ReasoningEffort.LOW,
+    "xhigh": ReasoningEffort.HIGH,
+    "max": ReasoningEffort.HIGH,
 }
 
 # The parameter a freeform custom tool is described with; see
@@ -506,7 +511,8 @@ class ConversationHistoryStore:
 
 def _get_system_message(
     model_identity: Optional[str] = None,
-    reasoning_effort: Optional[Literal["high", "medium", "low"]] = None,
+    reasoning_effort: Optional[Literal["none", "minimal", "low", "medium",
+                                       "high", "xhigh", "max"]] = None,
     start_date: Optional[str] = None,
     browser_description: Optional[str] = None,
     python_description: Optional[str] = None,
@@ -514,7 +520,12 @@ def _get_system_message(
     sys_msg_content = SystemContent.new()
     if model_identity is not None:
         sys_msg_content = sys_msg_content.with_model_identity(model_identity)
-    if reasoning_effort is not None:
+    if reasoning_effort == "none":
+        # "none" names no harmony level, so the harmony adapter's default
+        # level applies, as on the chat completions route.
+        sys_msg_content = sys_msg_content.with_reasoning_effort(
+            get_harmony_adapter().default_reasoning_effort)
+    elif reasoning_effort is not None:
         sys_msg_content = sys_msg_content.with_reasoning_effort(
             REASONING_EFFORT[reasoning_effort])
     if start_date:
@@ -548,7 +559,7 @@ def _get_developer_message(instructions: Optional[str] = None,
             function_tool_descriptions = [
                 ToolDescription.new(
                     name=tool.name,
-                    description=tool.description,
+                    description=tool.description or "",
                     parameters=tool.parameters,
                 ) for tool in function_tools
             ]
@@ -1534,7 +1545,8 @@ async def _render_input_tokens(
         processor=processor,
         default_chat_template=chat_template)
     flat_tool_dicts = [
-        render_resources.extension.serialize_tool(tool)
+        render_resources.extension.serialize_tool_with_resources(
+            tool, render_resources)
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(

@@ -193,7 +193,7 @@ class ResourceGovernor:
             tool_dicts = (
                 None
                 if request.tools is None
-                else [extension.serialize_tool(tool) for tool in request.tools]
+                else [extension.serialize_tool_with_resources(tool, res) for tool in request.tools]
             )
             chat_request = _chat_route_request(request, extension, res)
 

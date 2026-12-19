@@ -517,12 +517,23 @@ class BlockHashMixin:
         # Outside the fallbacks below: resources that cannot be loaded are a configuration
         # error, not a request the router cannot render.
         resources = self._render_resources(request.model)
+        # Render on a shallow copy so extension preprocessing does not mutate
+        # the forwarded request (which the worker will render itself whenever
+        # router-produced prompt_token_ids are not written back).
+        copy_updates: dict[str, object] = {}
+        if request.chat_template_kwargs is not None:
+            copy_updates["chat_template_kwargs"] = dict(request.chat_template_kwargs)
+        if request.injected_chat_template_kwargs is not None:
+            copy_updates["injected_chat_template_kwargs"] = list(
+                request.injected_chat_template_kwargs
+            )
+        render_request = request.model_copy(update=copy_updates or None)
         try:
             rendered = render_chat(
-                request,
+                render_request,
                 resources,
                 tokenize=True,
-                encode_rendered=self._make_encode_rendered(request),
+                encode_rendered=self._make_encode_rendered(render_request),
             )
         except UnrenderableMessagesError as error:
             # The exact render spent the request's message iterators; the worker has the raw body.
