@@ -78,6 +78,7 @@ _VISUAL_GEN_FILES = (
     _SERVE / "_visual_gen_errors.py",
 )
 _CLI_ENTRY = Path("tensorrt_llm/commands/serve.py")
+_CLI_PACKAGE = Path("tensorrt_llm/commands/serve_cli")
 _EXCLUDED_DIRS = (_SERVE / "scripts",)  # a published client package
 _EXCLUDED_FILES = (_ENVS_FILE,)  # the module that reads os.environ for everyone
 
@@ -208,6 +209,8 @@ def scope_files(repo_root: Path, *, visual_gen: bool) -> list[Path]:
         files.append(path)
     if (repo_root / _CLI_ENTRY).is_file():
         files.append(repo_root / _CLI_ENTRY)
+    if (repo_root / _CLI_PACKAGE).is_dir():
+        files.extend(sorted((repo_root / _CLI_PACKAGE).rglob("*.py")))
     return files
 
 

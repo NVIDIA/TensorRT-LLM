@@ -275,9 +275,12 @@
     "D212": 6
   },
   "tensorrt_llm/commands/serve.py": {
-    "D202": 2,
     "D212": 1,
-    "D415": 5
+    "D415": 3
+  },
+  "tensorrt_llm/commands/serve_cli/disaggregated.py": {
+    "D202": 2,
+    "D415": 2
   },
   "tensorrt_llm/evaluate/lm_eval.py": {
     "D200": 1,

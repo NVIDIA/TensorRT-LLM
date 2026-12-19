@@ -18,8 +18,10 @@ Each row checks object identity, the warning and imports of the old path.
 """
 
 import ast
+import importlib
 import sys
 import textwrap
+import warnings
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,24 @@ from test_common.serve.shims import ShimRow, check_identity, check_warnings, fin
 pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+# Rows are added only by the pull requests that create the kept shims.
+_SERVE_SHIM_ROWS: tuple[ShimRow, ...] = (
+    # tensorrt_llm/commands/serve.py stays the trtllm-serve entry point and re-exports the public
+    # names that moved into commands/serve_cli/ lazily: each warns on its first read, never at import.
+    ShimRow(
+        "tensorrt_llm.commands.serve",
+        "DisaggWorkerEnvs",
+        "tensorrt_llm.commands.serve_cli._disagg_fleet",
+        retire_in="a future release",
+    ),
+    ShimRow(
+        "tensorrt_llm.commands.serve",
+        "set_cuda_device",
+        "tensorrt_llm.commands.serve_cli.disaggregated",
+        retire_in="a future release",
+    ),
+)
 
 _TOOL_EXPORTS = {
     "": ("ToolParserFactory",),
@@ -77,17 +97,6 @@ _TOOL_EXPORTS = {
         "infer_type_from_json_schema",
     ),
 }
-SHIM_ROWS = tuple(
-    ShimRow(
-        f"tensorrt_llm.serve.tool_parser{suffix}",
-        name,
-        f"tensorrt_llm.serve.parsers.tool{suffix}",
-        "a future release",
-    )
-    for suffix, names in _TOOL_EXPORTS.items()
-    for name in names
-)
-
 
 _REASONING_EXPORTS = {
     "base": ("ReasoningParserResult", "BaseReasoningParser", "IdentityReasoningParser"),
@@ -117,20 +126,37 @@ _REASONING_EXPORTS = {
         "resolve_auto_reasoning_parser",
     ),
 }
-SHIM_ROWS += tuple(
-    ShimRow(
-        "tensorrt_llm.llmapi.reasoning_parser",
-        name,
-        f"tensorrt_llm.llmapi.reasoning.{module}",
-        "a future release",
+
+SHIM_ROWS: tuple[ShimRow, ...] = (
+    _SERVE_SHIM_ROWS
+    + tuple(
+        ShimRow(
+            f"tensorrt_llm.serve.tool_parser{suffix}",
+            name,
+            f"tensorrt_llm.serve.parsers.tool{suffix}",
+            "a future release",
+        )
+        for suffix, names in _TOOL_EXPORTS.items()
+        for name in names
     )
-    for module, names in _REASONING_EXPORTS.items()
-    for name in names
+    + tuple(
+        ShimRow(
+            "tensorrt_llm.llmapi.reasoning_parser",
+            name,
+            f"tensorrt_llm.llmapi.reasoning.{module}",
+            "a future release",
+        )
+        for module, names in _REASONING_EXPORTS.items()
+        for name in names
+    )
 )
+
+# Entry-point modules keep lazy __getattr__ re-exports and are not pure shim files.
+_LAZY_SHIM_MODULES = frozenset({row.old_module for row in _SERVE_SHIM_ROWS})
 
 
 def test_pure_shims() -> None:
-    modules = {row.old_module for row in SHIM_ROWS}
+    modules = {row.old_module for row in SHIM_ROWS} - _LAZY_SHIM_MODULES
     root = REPO_ROOT / "tensorrt_llm/serve/tool_parser"
     assert {p.stem for p in root.glob("*.py")} == {
         suffix.lstrip(".") or "__init__" for suffix in _TOOL_EXPORTS
@@ -158,6 +184,77 @@ def test_shim_identity():
 
 def test_shim_warnings():
     assert check_warnings(SHIM_ROWS) == []
+
+
+def test_serve_shims_warn_lazily_on_first_read():
+    """Each serve.py shim stays lazy: silent at import, warns on first read, silent on second."""
+    module_name = "tensorrt_llm.commands.serve"
+    parent_name = "tensorrt_llm.commands"
+    serve_rows = [row for row in SHIM_ROWS if row.old_module == module_name]
+    assert {row.name for row in serve_rows} == {"DisaggWorkerEnvs", "set_cuda_device"}
+
+    missing = object()
+    saved_module = sys.modules.pop(module_name, missing)
+    parent = sys.modules.get(parent_name)
+    saved_parent_attr = vars(parent).get("serve", missing) if parent is not None else missing
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            module = importlib.import_module(module_name)
+            import_warnings = [
+                str(r.message)
+                for r in caught
+                if issubclass(r.category, FutureWarning) and str(r.message).startswith(module_name)
+            ]
+            assert import_warnings == [], (
+                f"importing `{module_name}` emitted unexpected FutureWarning(s): {import_warnings}"
+            )
+            lazy_names = getattr(module, "_LAZY_NAMES", None)
+            assert isinstance(lazy_names, dict), f"`{module_name}` must define `_LAZY_NAMES`"
+
+            for row in serve_rows:
+                assert row.name in lazy_names, (
+                    f"`{row.name}` must stay in `{module_name}._LAZY_NAMES` instead of being "
+                    "eagerly re-exported"
+                )
+                assert row.name not in vars(module), (
+                    f"`{row.name}` was eagerly bound on `{module_name}` at import time"
+                )
+                expected = (
+                    f"{row.old_module}.{row.name} has moved to {row.new_module} "
+                    f"and will be removed in {row.retire_in}."
+                )
+                before_first = len(caught)
+                first_value = getattr(module, row.name)
+                first_warnings = [
+                    str(r.message)
+                    for r in caught[before_first:]
+                    if issubclass(r.category, FutureWarning)
+                    and str(r.message).startswith(f"{module_name}.{row.name} ")
+                ]
+                assert first_warnings == [expected]
+
+                before_second = len(caught)
+                second_value = getattr(module, row.name)
+                second_warnings = [
+                    str(r.message)
+                    for r in caught[before_second:]
+                    if issubclass(r.category, FutureWarning)
+                    and str(r.message).startswith(f"{module_name}.{row.name} ")
+                ]
+                assert second_warnings == []
+                assert first_value is second_value
+    finally:
+        if saved_module is missing:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = saved_module  # type: ignore[assignment]
+        restored_parent = sys.modules.get(parent_name)
+        if restored_parent is not None:
+            if saved_parent_attr is missing:
+                vars(restored_parent).pop("serve", None)
+            else:
+                setattr(restored_parent, "serve", saved_parent_attr)
 
 
 def test_no_old_path_imports():
