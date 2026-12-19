@@ -34,6 +34,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from ..mxfp8_streamk_gemm import StreamKLayout, streamk_column_masks
 from ..utils import griddepcontrol_launch_dependents, griddepcontrol_wait
 from .mhc_boundary import (
     bf16x2_absmax4,
@@ -166,6 +167,14 @@ def _ldg_v4_u32_ordered(addr: Int64, *, loc=None, ip=None) -> tuple[Int32, ...]:
         ip=ip,
     )
     return tuple(Int32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ldg_v4_f32_ordered(addr: Int64, *, loc=None, ip=None) -> tuple[Float32, ...]:
+    return tuple(
+        Float32(llvm.bitcast(T.f32(), word.ir_value(loc=loc, ip=ip), loc=loc, ip=ip))
+        for word in _ldg_v4_u32_ordered(addr, loc=loc, ip=ip)
+    )
 
 
 @dsl_user_op
@@ -651,6 +660,7 @@ class MhcPostCollapseNormKernel:
         fold_num_experts: int = 0,
         fold_idx_i32: bool = False,
         fold_shared_live_rows: bool = False,
+        streamk_layout: StreamKLayout | None = None,
     ):
         if not (post_update or collapse):
             raise ValueError("the kernel needs a post update or a collapse")
@@ -666,6 +676,14 @@ class MhcPostCollapseNormKernel:
             raise ValueError(f"unsupported fold_topk {fold_topk}; expected 1..32")
         if effective_fold_mode is not None and moe_rows > 0:
             raise ValueError("fold_mode and moe_rows are mutually exclusive")
+        if streamk_layout and (not post_update or moe_rows or fold_mode):
+            raise ValueError("Stream-K requires a plain mHC post update")
+        self.streamk_layout = streamk_layout
+        self.streamk_masks = (
+            streamk_column_masks(streamk_layout, hidden, 64) if streamk_layout else ()
+        )
+        if streamk_layout and not self.streamk_masks:
+            raise ValueError("Stream-K mHC requires a one-row Swap-AB grid")
         self.hidden = hidden
         # Also write ``out`` quantized for its consumer, byte for byte what the native quantizer
         # returns for the M rows:
@@ -942,6 +960,11 @@ class MhcPostCollapseNormKernel:
             words = self._moe_x_words(tok, tidx, gX, rows_addr)
             for i in cutlass.range_constexpr(VEC // 2):
                 x_words[i] = Int32(words[i])
+        elif const_expr(self.streamk_layout is not None):
+            x_words = cute.recast_tensor(x_bf, Int32)
+            words = self._streamk_x_words(tok, tidx, gX)
+            for i in cutlass.range_constexpr(VEC // 2):
+                x_words[i] = Int32(words[i])
         elif const_expr(self.post_update):
             cute.copy(copy_bf16, gX_v[tok, (None, tidx)], x_bf)
         pre, post, comb = self._load_coefficients(tok, gPost_v, gComb_v, gPre_v, copy_f32)
@@ -1048,6 +1071,8 @@ class MhcPostCollapseNormKernel:
             ]
         elif const_expr(self.post_update and self.moe_rows > 0):
             x = [self._moe_x_words(tok, tidx + i * T, gX, rows_addr) for i in range(V)]
+        elif const_expr(self.streamk_layout is not None):
+            x = [self._streamk_x_words(tok, tidx + i * T, gX) for i in range(V)]
         elif const_expr(self.post_update):
             x = [
                 ldg_v4_u32(gX.iterator.toint() + (Int64(tok) * H + Int64(tidx + i * T) * VEC) * 2)
@@ -1175,6 +1200,27 @@ class MhcPostCollapseNormKernel:
             if shared_live_rows % requests == Int32(0):
                 live = shared_live_rows // requests * real
         return Int32(1) if Int32(tok) < live else Int32(0)
+
+    @cute.jit
+    def _streamk_x_words(self, tok: Int32, vi: Int32, gX: cute.Tensor):
+        # CSA2 O-B uses 64 K blocks of 128 elements. Preserve its BF16 cast.
+        layout = self.streamk_layout
+        col = vi * VEC
+        tile = col // layout.cluster_m
+        stride = layout.rows * self.hidden * 4
+        base = gX.iterator.toint() + (Int64(tok) * self.hidden + col) * 4
+        values = cute.make_rmem_tensor((8,), Float32)
+        for rep in cutlass.range_constexpr(2):
+            words = _ldg_v4_f32_ordered(base + 16 * rep)
+            for i in cutlass.range_constexpr(4):
+                values[4 * rep + i] = words[i]
+        for plane in cutlass.range_constexpr(1, len(self.streamk_masks) + 1):
+            if ((cutlass.Uint64(self.streamk_masks[plane - 1]) >> tile) & 1) != 0:
+                for rep in cutlass.range_constexpr(2):
+                    fragment = _ldg_v4_f32_ordered(base + 16 * rep + plane * stride)
+                    for i in cutlass.range_constexpr(4):
+                        values[4 * rep + i] = values[4 * rep + i] + fragment[i]
+        return [pack_bf16x2(values[2 * i], values[2 * i + 1]) for i in range(4)]
 
     @cute.jit
     def _fold_x_words(

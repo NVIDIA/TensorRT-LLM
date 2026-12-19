@@ -20,6 +20,7 @@ from ..._router_index import (
     input_processor_for,
     moe_eplb_mode,
     recurrent_kv_cache_managers,
+    recurrent_state_dtypes,
     recurrent_state_specs,
     routes,
 )
@@ -358,9 +359,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         if layout not in allowed:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
-            from .bf16__sm_10x__default.multimodal import ShortcutBf16ForConditionalGeneration
+            from .bf16__sm_10x__default.multimodal import ShortcutBf16ForConditionalGenerationV2
 
-            return ShortcutBf16ForConditionalGeneration
+            return ShortcutBf16ForConditionalGenerationV2
         from .bf16__sm_10x__default.modeling import ShortcutBf16ForCausalLM
 
         return ShortcutBf16ForCausalLM
@@ -377,9 +378,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
         if media:
-            from .mxfp8__sm_10x__default.multimodal import ShortcutMxfp8ForConditionalGeneration
+            from .mxfp8__sm_10x__default.multimodal import ShortcutMxfp8ForConditionalGenerationV2
 
-            return ShortcutMxfp8ForConditionalGeneration
+            return ShortcutMxfp8ForConditionalGenerationV2
         from .mxfp8__sm_10x__default.modeling import ShortcutMxfp8ForCausalLM
 
         return ShortcutMxfp8ForCausalLM
@@ -393,9 +394,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
         if media:
-            from .nvfp4__sm_10x__default.multimodal import ShortcutNvfp4ForConditionalGeneration
+            from .nvfp4__sm_10x__default.multimodal import ShortcutNvfp4ForConditionalGenerationV2
 
-            return ShortcutNvfp4ForConditionalGeneration
+            return ShortcutNvfp4ForConditionalGenerationV2
         from .nvfp4__sm_10x__default.modeling import ShortcutNvfp4ForCausalLM
 
         return ShortcutNvfp4ForCausalLM
@@ -410,6 +411,20 @@ def input_processor(config: Any) -> type | None:
     from .multimodal import ShortcutInputProcessor
 
     return ShortcutInputProcessor
+
+
+@recurrent_state_dtypes(
+    NemotronShortcutTextConfig.model_type,
+    NemotronShortcutTextConfig.media_model_type,
+    architectures=(NemotronShortcutTextConfig.causal_lm_architecture,),
+)
+def recurrent_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Use the requested or checkpoint cache dtype, defaulting to GDP's FP32 accumulation dtype."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_ssm_cache_dtype
+
+    return requested_dtype or resolve_ssm_cache_dtype(pretrained_config) or torch.float32
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)

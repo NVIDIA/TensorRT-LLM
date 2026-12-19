@@ -26,7 +26,10 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     _active_encoder_layout,
     resolve_mm_encoder_embedding_dtype,
 )
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _concat_embeddings
+from tensorrt_llm._torch.models.modeling_multimodal_utils import (
+    _concat_embeddings,
+    raw_media_modalities,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.models.multimodal_encoder_data_parallel import (
     EncoderDpStatus,
@@ -182,18 +185,29 @@ def check_layer_registries_in_language_model(model: nn.Module, language_model: n
 
 
 def _validate_multimodal_input(model: nn.Module, mm_data: dict) -> None:
-    """Check prefill media and embeddings against the routed Modeling V2 worker."""
+    """Check prefill media and embeddings against a worker without a local encoder.
+
+    A routed Modeling V2 worker counts each media entry as encoder input. It also checks
+    embeddings when it has its encoder. Other models count only encoder inputs, because
+    attached embeddings can come with metadata such as grids.
+    """
     model = getattr(model, "_orig_mod", model)
     config = getattr(model, "model_config", None)
-    if config is None or getattr(config, "modeling_v2_target", None) is None:
+    if config is None:
         return
+    routed = getattr(config, "modeling_v2_target", None) is not None
 
-    if config.disable_mm_encoder:
-        media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
+    if mm_encoder_disabled(model):
+        if routed:
+            media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
+        else:
+            media = raw_media_modalities(mm_data)
         if media:
             raise ValueError(
                 f"{type(model).__name__} has no local multimodal encoder for {', '.join(media)}"
             )
+    elif not routed:
+        return
     if mm_data.get("multimodal_embedding") is not None and not getattr(
         model, "support_mm_disagg", False
     ):
@@ -254,6 +268,59 @@ def use_mrope(model: nn.Module) -> bool:
         pass
     logger.debug(f"Detected use_mrope: {use_mrope}")
     return use_mrope
+
+
+def validate_mrope_positions(
+    request: LlmRequest,
+    mrope_config: Mapping[str, torch.Tensor],
+    table_size: int,
+    decode_lookahead: int,
+    *,
+    can_finish_disagg_on_first_token: bool,
+) -> None:
+    """Check all prompt axes and stop decoding at the end of the rotary table."""
+    # Helix decode uses global prompt positions even when this rank owns only a slice.
+    prompt_length = request.total_input_len_cp
+    positions = mrope_config.get("mrope_position_ids")
+    delta = mrope_config.get("mrope_position_deltas")
+    # LLM API P/D generation and E/PD prefill workers get these on the device. Skip the check
+    # there: a host read on the executor thread would wait for the in-flight forward. gRPC
+    # prepared decode restores host tensors, so its decode is capped here.
+    if any(value is not None and value.device.type != "cpu" for value in (positions, delta)):
+        return
+    if positions is None or positions.numel() == 0:
+        first, last = 0, prompt_length - 1
+    else:
+        lowest, highest = torch.aminmax(positions)
+        first, last = int(lowest), int(highest)
+    if first < 0 or last >= table_size:
+        raise ValueError(
+            f"M-RoPE positions [{first}, {last}] of the prompt exceed the model's rotary table "
+            f"[0, {table_size}). Check the video source clock or shorten the prompt."
+        )
+    needs_disagg_decode_check = request.is_generation_only_request and (
+        request.py_beam_width != 1 or not can_finish_disagg_on_first_token
+    )
+    if request.max_new_tokens > 1 or needs_disagg_decode_check:
+        decode_start = prompt_length + (int(delta.item()) if delta is not None else 0)
+        # Prefill produces the first token, and the final sampled token is never forwarded.
+        # Decode forwards decode_start + max_new_tokens - 2 at most, plus the lookahead tokens.
+        fitting = table_size + 1 - decode_start - decode_lookahead
+        if request.is_generation_only_request and decode_start <= table_size:
+            # The first token came from the context worker: end there when no decode step fits.
+            fitting = max(fitting, 1)
+        if decode_start < 0 or fitting < (2 if needs_disagg_decode_check else 1):
+            raise ValueError(
+                f"M-RoPE positions from {decode_start} exceed the model's rotary table "
+                f"[0, {table_size}) for the decode steps of this request. Shorten the prompt."
+            )
+        if request.max_new_tokens > fitting:
+            # As max_tokens defaults to max_seq_len - prompt_len, stop at the table's end.
+            logger.debug(
+                f"Request {request.py_request_id}: capping max_new_tokens from "
+                f"{request.max_new_tokens} to {fitting} to fit the M-RoPE rotary table."
+            )
+            request.max_new_tokens = request.py_max_new_tokens = fitting
 
 
 def mm_encoder_cache_enabled(model: nn.Module) -> bool:
