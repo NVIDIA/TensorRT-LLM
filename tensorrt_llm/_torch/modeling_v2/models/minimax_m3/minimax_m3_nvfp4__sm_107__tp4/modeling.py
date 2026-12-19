@@ -100,6 +100,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cach
 )
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
+from tensorrt_llm._torch.distributed.ops import mcast_group_supported
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
@@ -1539,7 +1540,14 @@ def _mc_allreduce_norm(core, x, x2, residual, norm_w, *, quant=False, prepushed=
     (out, fc_norm weight, eps): the boundary also writes the Eagle3 capture norm of the updated residual. Up to
     ``MC_AR_CLUSTER_MAX_ROWS`` rows the one-shot 8-CTA cluster form runs; ``MC_AR_CARVEOUT`` sets its shared-memory
     carveout."""
-    workspace = m3_mc_allreduce.get_workspace(core.mapping, x.shape[-1])
+    if not getattr(core, "mc_supported", True):
+        return None
+    workspace = m3_mc_allreduce.get_workspace(
+        core.mapping,
+        x.shape[-1],
+        store=getattr(core, "_mc_workspaces", None),
+        mc_supported=getattr(core, "mc_supported", None),
+    )
     if workspace is None:
         return None
     _record("m3_mc_allreduce_norm", x.shape[0], x2 is not None, quant, prepushed)
@@ -1995,6 +2003,8 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
         self.mapping = mapping
+        self._mc_workspaces: dict = {}
+        self.mc_supported = mcast_group_supported(mapping, mapping.is_multi_node())
         self.vocab_size = cfg.vocab_size
         d = _weights.MODEL_WEIGHTS.dims(self)
         self.num_layers = d.num_layers
@@ -2865,7 +2875,7 @@ class PrefillTarget:
         """A generic layer boundary: the multicast all-reduce + residual + RMSNorm on the rows it takes (with the
         shared + routed add folded in), else the built-in fused all-reduce."""
         core = self.core
-        if _can_mc(x, folded=x2 is not None):
+        if getattr(core, "mc_supported", True) and _can_mc(x, folded=x2 is not None):
             fused = _mc_allreduce_norm(core, x, x2, residual, norm_w)
             if fused is not None:
                 return fused
@@ -2883,7 +2893,7 @@ class PrefillTarget:
             residual = hidden
             hidden = flashinfer_rmsnorm(hidden, core.w[f"l{i}_in_norm"], core.rms_eps)
         hidden, _ = self._attention(i, position_ids, hidden, step)
-        if _can_mc(hidden):
+        if getattr(core, "mc_supported", True) and _can_mc(hidden):
             fused = _mc_allreduce_norm(core, hidden, None, residual, core.w[f"l{i}_post_norm"])
             hidden, residual = (
                 fused
@@ -2895,7 +2905,11 @@ class PrefillTarget:
                 core, hidden, residual, core.w[f"l{i}_post_norm"]
             )
         if i in core.moe_layers:
-            out, routed = self._moe(i, hidden, return_parts=_can_mc(hidden, folded=True))
+            out, routed = self._moe(
+                i,
+                hidden,
+                return_parts=getattr(core, "mc_supported", True) and _can_mc(hidden, folded=True),
+            )
         else:
             out = self._swiglu_mlp(hidden, f"l{i}_mlp", True, dense=True)
             routed = None
@@ -3097,6 +3111,10 @@ class DecodeTarget:
         if kernels:
             num_tokens = int(input_ids.numel())
             plan = plan_for(num_tokens)
+            if not getattr(self.core, "mc_supported", True):
+                plan = dataclasses.replace(
+                    plan, attn_mc_ar=False, moe_mc_ar=False, qkv_prequant=False
+                )
             _record("decode", num_tokens, plan.name)
             hidden, residual = self._embed(input_ids, num_tokens)
         else:
@@ -3171,7 +3189,12 @@ class DecodeTarget:
 
     def _bucket_flags(self, num_tokens: int):
         """(bucket workspace, its 8-CTA call counters) of the boundary all-reduce for ``num_tokens``, or None."""
-        workspace = m3_mc_allreduce.get_workspace(self.core.mapping, self.core.hidden)
+        workspace = m3_mc_allreduce.get_workspace(
+            self.core.mapping,
+            self.core.hidden,
+            store=getattr(self.core, "_mc_workspaces", None),
+            mc_supported=getattr(self.core, "mc_supported", None),
+        )
         workspace = None if workspace is None else m3_mc_allreduce._bucket(workspace, num_tokens)
         flags = None if workspace is None else workspace.flags_for(8)
         return None if flags is None else (workspace, flags)
@@ -3261,7 +3284,12 @@ class DecodeTarget:
                     + (", cluster" if rows <= MC_AR_CLUSTER_MAX_ROWS else ""),
                 )
                 return fused
-            workspace = m3_mc_allreduce.get_workspace(core.mapping, x.shape[-1])
+            workspace = m3_mc_allreduce.get_workspace(
+                core.mapping,
+                x.shape[-1],
+                store=getattr(core, "_mc_workspaces", None),
+                mc_supported=getattr(core, "mc_supported", None),
+            )
             missed(
                 MC_ALLREDUCE.path,
                 x.shape[0],
@@ -3381,7 +3409,12 @@ class DecodeTarget:
                     residual,
                     norm_w,
                     core.rms_eps,
-                    m3_mc_allreduce.get_workspace(core.mapping, core.hidden),
+                    m3_mc_allreduce.get_workspace(
+                        core.mapping,
+                        core.hidden,
+                        store=getattr(core, "_mc_workspaces", None),
+                        mc_supported=getattr(core, "mc_supported", None),
+                    ),
                     use_pdl=get_env_enable_pdl(),
                     quant=quant,
                 )
@@ -3492,7 +3525,7 @@ class DecodeTarget:
         """A generic layer boundary: the multicast all-reduce + residual + RMSNorm on the rows it takes (with the
         shared + routed add folded in), else the built-in fused all-reduce."""
         core = self.core
-        if _can_mc(x, folded=x2 is not None):
+        if getattr(core, "mc_supported", True) and _can_mc(x, folded=x2 is not None):
             fused = _mc_allreduce_norm(core, x, x2, residual, norm_w)
             if fused is not None:
                 return fused
@@ -3510,7 +3543,7 @@ class DecodeTarget:
             residual = hidden
             hidden = flashinfer_rmsnorm(hidden, core.w[f"l{i}_in_norm"], core.rms_eps)
         hidden, _ = self._attention(i, position_ids, hidden, step)
-        if _can_mc(hidden):
+        if getattr(core, "mc_supported", True) and _can_mc(hidden):
             fused = _mc_allreduce_norm(core, hidden, None, residual, core.w[f"l{i}_post_norm"])
             hidden, residual = (
                 fused
@@ -3522,7 +3555,11 @@ class DecodeTarget:
                 core, hidden, residual, core.w[f"l{i}_post_norm"]
             )
         if i in core.moe_layers:
-            out, routed, _, _ = self._moe(i, hidden, return_parts=_can_mc(hidden, folded=True))
+            out, routed, _, _ = self._moe(
+                i,
+                hidden,
+                return_parts=getattr(core, "mc_supported", True) and _can_mc(hidden, folded=True),
+            )
         else:
             out, _ = self._swiglu_mlp(hidden, f"l{i}_mlp", True, dense=True)
             routed = None
@@ -4447,9 +4484,17 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
     with the fused branches inserted.
     """
 
+    _mc_supported: bool = True
+
     def __init__(self, spec_config, mapping, use_separate_draft_kv_cache: bool = False) -> None:
         super().__init__(
             spec_config, mapping=mapping, use_separate_draft_kv_cache=use_separate_draft_kv_cache
+        )
+        self._mc_workspaces: dict = {}
+        self._mc_supported = (
+            True
+            if (mapping is None or mapping.tp_size <= 1)
+            else mcast_group_supported(mapping, mapping.is_multi_node())
         )
         # Per-step state, reset at the top of every _forward_impl: the first draft pass's gather rows when this step
         # takes the fused first drafter inputs, and the fc output a fork computed beside the target head.
@@ -4778,6 +4823,12 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         TP ranks, so the ranks agree.
         """
         if not self._m3_structural_ok(attn_metadata, spec_metadata):
+            return False
+        if not self._mc_supported:
+            uncovered(
+                SHARD_ACCEPT.path if spec_metadata.is_all_greedy_sample else "m3_sampled_accept",
+                "device does not support CUDA multicast",
+            )
             return False
         if getattr(spec_metadata, "enable_penalty", False):
             return False
@@ -5266,7 +5317,12 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
     def _m3_drafter_supported(self, draft_model: M3Eagle3Draft) -> bool:
         """The drafter the fused draft loop runs (``M3Eagle3Draft`` validates its shape at construction) over this
         worker's tensor-parallel group with a bias-free vocab-sharded BF16 head without padding."""
-        if self.mapping is None or self.mapping.tp_size <= 1 or self.mapping.enable_attention_dp:
+        if (
+            not self._mc_supported
+            or self.mapping is None
+            or self.mapping.tp_size <= 1
+            or self.mapping.enable_attention_dp
+        ):
             return False
         if self._d2t is not None:
             return False
@@ -5288,7 +5344,12 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         rows = x.shape[0]
         path = DRAFT_MC_AR.path
         if DRAFT_MC_AR.covers(rows):
-            workspace = m3_mc_allreduce.get_workspace(self.mapping, x.shape[-1])
+            workspace = m3_mc_allreduce.get_workspace(
+                self.mapping,
+                x.shape[-1],
+                store=self._mc_workspaces,
+                mc_supported=self._mc_supported,
+            )
             out = None
             if workspace is not None:
                 out = m3_mc_allreduce.m3_mc_allreduce_norm(
@@ -5332,7 +5393,12 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         workspace decide it, so the TP ranks agree)."""
         if not (DRAFT_AR_PUSH and DRAFT_MC_AR.covers(rows)):
             return
-        workspace = m3_mc_allreduce.get_workspace(self.mapping, weight.shape[0])
+        workspace = m3_mc_allreduce.get_workspace(
+            self.mapping,
+            weight.shape[0],
+            store=self._mc_workspaces,
+            mc_supported=self._mc_supported,
+        )
         if workspace is not None:
             _draft_lowm_kernel.arm_push(weight, workspace, rows)
 
@@ -5661,6 +5727,8 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
                 self.spec_worker,
                 self.use_separate_draft_kv_cache,
             ) = _build_speculation(self, model_config)
+            if self.spec_worker is not None:
+                self.spec_worker._mc_workspaces = self.model._mc_workspaces
             if STEP_SPEC_FOLD:
                 spec_fold = M3SpecStepFold(
                     in_forward=STEP_SPEC_FOLD_IN_FORWARD,

@@ -26,6 +26,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.distributed import allgather
+from tensorrt_llm._torch.distributed.ops import mcast_group_supported, use_mnnvl_fabric_handle
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import m31_capture_fork
@@ -163,7 +164,7 @@ def _qk_norm_rope_append_logged(*args):
     return out
 
 
-def _s9b_mc_op(mapping):
+def _s9b_mc_op(mapping, store=None, mc_supported=None):
     """The fused AR + norm op DRAFT_AR_NORM_CLUSTER installs: (normed, residual + reduced) from the multicast
     all-reduce + norm, or None (the stock fused all-reduce runs) for operands it does not take. Shapes and the
     collectively created workspace decide, so every TP rank agrees."""
@@ -171,7 +172,9 @@ def _s9b_mc_op(mapping):
     def op(partial, residual, norm_weight, eps):
         if partial.dim() != 2 or not 1 <= partial.shape[0] <= S9B_MC_MAX_ROWS:
             return None
-        workspace = m3_mc_allreduce.get_workspace(mapping, partial.shape[-1])
+        workspace = m3_mc_allreduce.get_workspace(
+            mapping, partial.shape[-1], store=store, mc_supported=mc_supported
+        )
         if workspace is None:
             return None
         return m3_mc_allreduce.m3_mc_allreduce_norm(
@@ -469,6 +472,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     padding-row zeroing in captured batch-1 graphs, bitwise (spec_metadata's tail_bookkeep; switch
     ``TRTLLM_M31_DISABLE_TAIL_BOOKKEEP``). Everything else is the in-tree path."""
 
+    _mc_supported: bool = False
+
     _ctxlen_on = (
         False  # TP8 CTXLEN_FUSE: the resume update in one launch (prebuild compiled its kernels)
     )
@@ -584,6 +589,11 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
                 f"({len(missing)} of {len(_WORKER_HOOKS)} missing); the in-tree DSpark worker paths run"
             )
             return None
+        if not hasattr(self, "_mc_workspaces"):
+            self._mc_workspaces: dict = {}
+        self._mc_supported = (
+            mcast_group_supported(self.mapping) if self.mapping is not None else False
+        )
         # Lean drafter glue: the drafter's strided-view glue (bitwise; kill switch TRTLLM_M31_DISABLE_DRAFTER_LEAN_GLUE,
         # read at import).
         k = getattr(getattr(self, "spec_config", None), "max_draft_len", 0) or 0
@@ -623,8 +633,21 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         )
         # DRAFT_AR_NORM_CLUSTER (opt-in): the multicast workspace is the target's (created collectively at its first
         # eager boundary, the warmup forward, before any capture); until it exists the op declines on every rank alike.
+        mc_ar_ok = (
+            self._mc_supported
+            if self.mapping is not None
+            and use_mnnvl_fabric_handle(self.mapping) == self.mapping.is_multi_node()
+            else (
+                mcast_group_supported(self.mapping, self.mapping.is_multi_node())
+                if self.mapping is not None
+                else False
+            )
+        )
         s9b_mc = self.enable_fused_ar_norm_op(
-            draft_model, _s9b_mc_op(self.mapping) if s9b and S9B_MC else None
+            draft_model,
+            _s9b_mc_op(self.mapping, self._mc_workspaces, mc_ar_ok)
+            if (s9b and S9B_MC and mc_ar_ok)
+            else None,
         )
         logger.info(
             f"M3.1 DSpark DRAFT_AR_NORM_CLUSTER: drafter all-reduce + norm on the multicast kernel "
@@ -883,6 +906,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             return None
         cols = int(getattr(lm_head, "out_features", 0))
         sms = torch.cuda.get_device_properties(lm_head.weight.device).multi_processor_count
+        mc_ok = self._mc_supported
         # Why this rank would not set A1 up (empty: it would). The grid is a function of rows and the SM count:
         # requiring every SM up to the workspace's MAX_GRID makes it a function of rows alone, the same on every rank.
         off = [
@@ -916,6 +940,10 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
                 (
                     f"{sms} SMs (fewer than {_allgather_cast.MAX_GRID})",
                     sms < _allgather_cast.MAX_GRID,
+                ),
+                (
+                    "device does not support CUDA multicast",
+                    not mc_ok,
                 ),
             )
             if bad
@@ -970,6 +998,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         width = int(fc_shard.w_shard.shape[0])
         rows = tuple(range(1, min(FC_SHARD_MAX_ROWS, _allgather_cast.MAX_ROWS_FP32) + 1))
         if width <= 0 or width % 8 != 0:
+            return None
+        if not self._mc_supported:
             return None
         cols = width // 2
         if not _allgather_cast.precompile_f32(
@@ -1330,6 +1360,7 @@ def build_dspark(
     # construction sets it.
     draft.logits_processor = shell.logits_processor
     worker = M3DSparkWorker(spec, model_config.mapping, use_separate_draft_kv_cache=use_separate)
+    worker._mc_workspaces = shell.model._mc_workspaces
     worker.set_draft_model(draft)
     shell.epilogue.append(draft)
     shell.epilogue.append(worker)

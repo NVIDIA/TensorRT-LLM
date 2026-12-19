@@ -83,6 +83,10 @@ class _FakeMapping:
         self.tp_group_pg = tp_group_pg
         self.multi_node = False
 
+    @property
+    def tp_group(self):
+        return list(range(self.tp_size))
+
     def has_cp(self):
         return False
 
@@ -119,18 +123,37 @@ def test_workspace_comm_rejects_missing_process_group(ray_mode):
 def test_workspace_comm_splits_mpi_comm_by_tp_rank(mpi_mode, monkeypatch):
     recorded = {}
 
+    class _FakeMpiGroup:
+        def __init__(self, ranks=None):
+            self.ranks = ranks
+            self.freed = False
+
+        def Incl(self, ranks):
+            recorded["incl"] = list(ranks)
+            return _FakeMpiGroup(list(ranks))
+
+        def Free(self):
+            self.freed = True
+
     class _FakeMpiComm:
+        def Get_size(self):
+            return 4
+
+        def Get_group(self):
+            return _FakeMpiGroup()
+
+        def Create_group(self, group):
+            recorded["group"] = group.ranks
+            return "tp-group-comm"
+
         def Split(self, color, key):
-            recorded["color"] = color
-            recorded["key"] = key
-            return "split-comm"
+            pytest.fail("parent-wide Split must not be used for TP workspace comm")
 
     monkeypatch.setattr(ops, "mpi_comm", lambda: _FakeMpiComm())
 
     mapping = _FakeMapping()
-    assert ops._get_mnnvl_workspace_comm(mapping) == "split-comm"
-    # Ranks sharing a PP/CP slice land in the same group, ordered by TP rank.
-    assert recorded == {"color": 0, "key": mapping.tp_rank}
+    assert ops._get_mnnvl_workspace_comm(mapping) == "tp-group-comm"
+    assert recorded == {"incl": mapping.tp_group, "group": mapping.tp_group}
 
 
 def test_convergence_uses_process_group_cpu_backend_under_ray(ray_mode, monkeypatch):
@@ -250,6 +273,11 @@ def mnnvl_capable_hardware(monkeypatch):
 
     monkeypatch.setattr(ops.platform, "machine", lambda: "aarch64")
     monkeypatch.setattr(mnnvl_utils.MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    monkeypatch.setattr(ops, "mcast_device_supported", lambda *args, **kwargs: True)
+    monkeypatch.setattr(ops, "mpi_disabled", lambda: False)
+    from test_common.rank_barrier import HomogeneousMpiParent
+
+    monkeypatch.setattr(ops, "mpi_comm", lambda: HomogeneousMpiParent())
     monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
 
 
