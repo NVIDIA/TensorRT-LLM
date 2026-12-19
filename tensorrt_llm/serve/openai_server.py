@@ -247,24 +247,21 @@ def _relays_prompt_token_ids_b64(request: Any) -> bool:
                 and params.return_prompt_token_ids_b64 and not request.stream)
 
 
-def _encode_prompt_token_ids_b64(promise: Any, prompt_token_ids) -> str:
+def _encode_prompt_token_ids_b64(promise: RequestOutput,
+                                 prompt_token_ids: list[int]) -> str:
     """Base64 of the prompt as int32 bytes, for the disaggregated orchestrator.
 
-    Reuses the bytes the request kept when it was submitted with
-    ``_keep_prompt_int32``: the ones its worker received. So a context server
-    converts its prompt from Python ints once, not twice. Without them, or when
-    they do not describe ``prompt_token_ids``, converts the list.
+    Sends the bytes the request kept when it was built with
+    ``keep_prompt_int32``. Its worker received these same bytes, so a context
+    server converts its prompt from Python ints once. Without them, or when
+    they hold a different number of ids, converts ``prompt_token_ids``.
     """
-    import numpy as np
     gen_req = getattr(promise, "_generation_request", None)
-    if gen_req is None:
-        gen_res = getattr(promise, "_generation_result", None)
-        gen_req = getattr(gen_res, "_generation_request", None)
-    to_int32 = getattr(gen_req, "prompt_token_ids_int32", None)
-    ids = to_int32() if callable(to_int32) else None
-    if ids is None or len(ids) != len(prompt_token_ids):
-        ids = np.asarray(prompt_token_ids, dtype=np.int32)
-    return base64.b64encode(ids.tobytes()).decode("ascii")
+    raw = None if gen_req is None else gen_req._prompt_int32_bytes()
+    if raw is None or len(raw) != 4 * len(prompt_token_ids):
+        import numpy as np
+        raw = np.asarray(prompt_token_ids, dtype=np.int32).tobytes()
+    return base64.b64encode(raw).decode("ascii")
 
 # yapf: enable
 
