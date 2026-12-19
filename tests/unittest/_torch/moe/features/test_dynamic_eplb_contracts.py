@@ -795,6 +795,16 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
     )
     live_executors = [False]
+    csa2_module_name = "tensorrt_llm._torch.attention.backends.sparse.csa2.module"
+    monkeypatch.setitem(
+        sys.modules,
+        csa2_module_name,
+        SimpleNamespace(
+            release_o_a_input_workspaces=lambda device_index=None,
+            *,
+            stream_handle=None: events.append(("o_a", device_index, stream_handle))
+        ),
+    )
     executor_cls = _extract_class(
         _TORCH_ROOT / "pyexecutor/py_executor.py",
         "PyExecutor",
@@ -836,6 +846,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("finish", "first"),
         ("finish", "second"),
         ("cache", 3, 99),
+        ("o_a", 3, None),
         ("shared_act",),
     ]
     assert executor._terminal_model_engines == ()
@@ -844,7 +855,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
     events.clear()
     live_executors[0] = True
     executor.release_rank_local_caches()
-    assert events == [("cache", 3, 99)]
+    assert events == [("cache", 3, 99), ("o_a", 3, None)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):
