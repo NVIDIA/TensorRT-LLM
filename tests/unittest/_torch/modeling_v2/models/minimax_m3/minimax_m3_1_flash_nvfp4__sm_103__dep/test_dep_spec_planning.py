@@ -62,31 +62,25 @@ def test_head_groups_keep_nccl2_parent_policy(
 
     monkeypatch.setattr(dist, "all_gather_into_tensor", gather_nodes)
     monkeypatch.setattr(dist, "all_reduce", lambda *a, **kw: None)
-    create_group = Mock(return_value=SimpleNamespace(group_name="vocabulary"))
-    monkeypatch.setattr(dist, "new_group", create_group)
-    import torch.distributed._symmetric_memory as symm_mem
     from cuda.bindings import driver as cu
 
     monkeypatch.setattr(cu, "cuDeviceGetAttribute", lambda *a: (cu.CUresult.CUDA_SUCCESS, 1))
 
-    class RegistrationBoundary(Exception):
+    class GroupBoundary(Exception):
         pass
 
-    def register_group(name: str) -> None:
-        raise RegistrationBoundary
-
-    monkeypatch.setattr(symm_mem, "enable_symm_mem_for_group", register_group)
-    monkeypatch.setattr(lmhead_tp, "_SETUP_DONE", False)
     nodes = [list(range(rank, rank + lmhead_tp.TP)) for rank in range(0, 32, lmhead_tp.TP)]
-    with pytest.raises(RegistrationBoundary):
+    size = lmhead_tp.TP if scope == "node" else 16
+    expected_groups = [list(range(rank, rank + size)) for rank in range(0, 32, size)]
+    create_group = Mock(side_effect=[None] * (len(expected_groups) - 1) + [GroupBoundary])
+    monkeypatch.setattr(dist, "new_group", create_group)
+    monkeypatch.setattr(lmhead_tp, "_SETUP_DONE", False)
+    with pytest.raises(GroupBoundary):
         if scope == "node":
             lmhead_tp.setup(head)
         else:
             lmhead_tp._setup_wide(head, 16, 1, nodes, None)
-    size = lmhead_tp.TP if scope == "node" else 16
-    assert [call.kwargs["ranks"] for call in create_group.call_args_list] == [
-        list(range(rank, rank + size)) for rank in range(0, 32, size)
-    ]
+    assert [call.kwargs["ranks"] for call in create_group.call_args_list] == expected_groups
     assert all(call.kwargs["pg_options"].lazy_init for call in create_group.call_args_list)
 
 

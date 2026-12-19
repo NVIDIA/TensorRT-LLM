@@ -173,6 +173,13 @@ def test_debug_wrapped_gloo_remains_unsupported(gloo_world: dist.ProcessGroup) -
         dist.set_debug_level(previous_level)
 
 
+@pytest.mark.parametrize("backend_name", ["nccl", "nccl2", "nccl-lazy"])
+def test_nccl_backend_names_are_supported(backend_name: str) -> None:
+    backend = SimpleNamespace(name=lambda: backend_name)
+    group = SimpleNamespace(_get_backend=lambda device: backend)
+    assert symm_mem_pool._nccl_backend_reasons(group, torch.device("cuda:0")) == []
+
+
 def test_probe_declines_gloo_without_cuda(gloo_world):
     ok, reason = probe_symmetric_memory(gloo_world, torch.device("cpu"))
     assert ok is False
