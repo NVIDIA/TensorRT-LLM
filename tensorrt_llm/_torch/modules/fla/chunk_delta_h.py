@@ -99,9 +99,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         NT = tl.cdiv(T, BT)
         boh = tl.load(chunk_offsets + i_n).to(tl.int32)
     else:
-        bos, eos = i_n * T, i_n * T + T
+        bos, eos = i_n.to(tl.int64) * T, i_n.to(tl.int64) * T + T
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
+    # The offsets below can pass 2**31 elements in long batches.
+    bos, boh = bos.to(tl.int64), boh.to(tl.int64)
 
     # [BK, BV]
     b_h1 = tl.zeros([64, BV], dtype=tl.float32)
@@ -128,11 +130,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         h0 = h0 + state_index * stride_h0
         ht = h0
     if USE_INITIAL_STATE:
-        h0 = h0 + ((i_h if USE_INDEXED_STATE else i_nh) * K * V)
+        h0 = h0 + (i_h if USE_INDEXED_STATE else i_nh).to(tl.int64) * K * V
     if STORE_FINAL_STATE:
-        ht = ht + i_nh * K * V
+        ht = ht + i_nh.to(tl.int64) * K * V
     elif USE_INDEXED_STATE:
-        ht = ht + i_h * K * V
+        ht = ht + i_h.to(tl.int64) * K * V
 
     # load initial state
     # Pool layout [slots, HV, V, K], K innermost: logical block (K, V) but K has
@@ -183,9 +185,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     # main recurrence
     for i_t in range(NT):
+        h_t = h + tl.cast(i_t, tl.int64) * stride_h
         p_h1_offsets_0 = (0) + tl.arange(0, 64)
         p_h1_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-        p_h1 = (h + i_t * stride_h) + p_h1_offsets_0[:, None].to(
+        p_h1 = h_t + p_h1_offsets_0[:, None].to(
             tl.int64) * (V) + p_h1_offsets_1[None, :].to(tl.int64) * (1)
         p_h1_mask_0 = (p_h1_offsets_0 >= 0) & (p_h1_offsets_0 < (K))
         p_h1_mask_1 = (p_h1_offsets_1 >= 0) & (p_h1_offsets_1 < (V))
@@ -195,7 +198,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if K > 64:
             p_h2_offsets_0 = (64) + tl.arange(0, 64)
             p_h2_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h2 = (h + i_t * stride_h) + p_h2_offsets_0[:, None].to(
+            p_h2 = h_t + p_h2_offsets_0[:, None].to(
                 tl.int64) * (V) + p_h2_offsets_1[None, :].to(tl.int64) * (1)
             p_h2_mask_0 = (p_h2_offsets_0 >= 0) & (p_h2_offsets_0 < (K))
             p_h2_mask_1 = (p_h2_offsets_1 >= 0) & (p_h2_offsets_1 < (V))
@@ -205,7 +208,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if K > 128:
             p_h3_offsets_0 = (128) + tl.arange(0, 64)
             p_h3_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h3 = (h + i_t * stride_h) + p_h3_offsets_0[:, None].to(
+            p_h3 = h_t + p_h3_offsets_0[:, None].to(
                 tl.int64) * (V) + p_h3_offsets_1[None, :].to(tl.int64) * (1)
             p_h3_mask_0 = (p_h3_offsets_0 >= 0) & (p_h3_offsets_0 < (K))
             p_h3_mask_1 = (p_h3_offsets_1 >= 0) & (p_h3_offsets_1 < (V))
@@ -215,7 +218,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         if K > 192:
             p_h4_offsets_0 = (192) + tl.arange(0, 64)
             p_h4_offsets_1 = (i_v * BV) + tl.arange(0, BV)
-            p_h4 = (h + i_t * stride_h) + p_h4_offsets_0[:, None].to(
+            p_h4 = h_t + p_h4_offsets_0[:, None].to(
                 tl.int64) * (V) + p_h4_offsets_1[None, :].to(tl.int64) * (1)
             p_h4_mask_0 = (p_h4_offsets_0 >= 0) & (p_h4_offsets_0 < (K))
             p_h4_mask_1 = (p_h4_offsets_1 >= 0) & (p_h4_offsets_1 < (V))
@@ -291,7 +294,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         if USE_G:
             last_idx = min((i_t + 1) * BT, T) - 1
-            b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
+            b_g_last = tl.load(g + (bos + last_idx) * H + i_h)
             p_g_offsets_0 = (i_t * BT) + tl.arange(0, BT)
             p_g = (g + bos * H + i_h) + p_g_offsets_0.to(tl.int64) * (H)
             p_g_mask_0 = (p_g_offsets_0 >= 0) & (p_g_offsets_0 < (T))
