@@ -68,6 +68,7 @@ def git(repo, *args):
         + list(args),
         check=True,
         capture_output=True,
+        timeout=60,
     ).stdout
 
 
@@ -174,6 +175,7 @@ def test_manifest_digest_is_reproducible_with_coreutils(repo, model):
         check=True,
         capture_output=True,
         text=True,
+        timeout=60,
     ).stdout.split()[0]
 
     assert provenance(repo, model)["py_manifest_sha256"] == by_hand

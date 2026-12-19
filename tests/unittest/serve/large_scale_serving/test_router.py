@@ -5676,6 +5676,7 @@ class ReviewHardeningTests(PoolFixture):
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=30,
                 )
                 self.assertEqual(0, res.returncode, res.stderr)
                 self.assertIn("ignoring stale quit", res.stdout)
@@ -5686,6 +5687,7 @@ class ReviewHardeningTests(PoolFixture):
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=30,
                 )
                 self.assertEqual(0, res_ok.returncode, res_ok.stderr)
                 with open(os.path.join(shared_dir, "control", "quit")) as handle:
@@ -5698,6 +5700,7 @@ class ReviewHardeningTests(PoolFixture):
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=30,
                 )
                 self.assertEqual(0, res_manual.returncode, res_manual.stderr)
                 with open(os.path.join(shared_dir, "control", "quit")) as handle:
@@ -5713,6 +5716,7 @@ class ReviewHardeningTests(PoolFixture):
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=30,
                 )
                 self.assertEqual(0, res_legacy_blocked.returncode, res_legacy_blocked.stderr)
                 self.assertIn("ignoring stale legacy quit", res_legacy_blocked.stdout)
@@ -5724,6 +5728,7 @@ class ReviewHardeningTests(PoolFixture):
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=30,
                 )
                 self.assertEqual(0, res_legacy_ok.returncode, res_legacy_ok.stderr)
                 with open(os.path.join(shared_dir, "control", "quit")) as handle:
@@ -5884,6 +5889,7 @@ class ReviewHardeningTests(PoolFixture):
                         capture_output=True,
                         text=True,
                         check=False,
+                        timeout=30,
                     )
                     self.assertEqual(0, res_run_stale.returncode, res_run_stale.stderr)
                     self.assertIn("ignoring stale quit", res_run_stale.stdout)
@@ -5892,6 +5898,7 @@ class ReviewHardeningTests(PoolFixture):
                         capture_output=True,
                         text=True,
                         check=False,
+                        timeout=30,
                     )
                     self.assertEqual(0, res_run_quit.returncode, res_run_quit.stderr)
                     run_out, run_err = run_proc.communicate(timeout=15)
@@ -8011,6 +8018,7 @@ class ReviewHardeningTests(PoolFixture):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(0, proc.returncode, proc.stderr)
             self.assertFalse(os.path.exists(marker), "marker written for stale %r" % (extra,))
@@ -8031,6 +8039,7 @@ class ReviewHardeningTests(PoolFixture):
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         self.assertEqual(0, proc_ok.returncode, proc_ok.stderr)
         with open(marker) as handle:
@@ -8045,6 +8054,7 @@ class ReviewHardeningTests(PoolFixture):
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         self.assertEqual(0, proc_plain.returncode, proc_plain.stderr)
         with open(marker) as handle:
@@ -8103,6 +8113,7 @@ class ReviewHardeningTests(PoolFixture):
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             self.assertEqual(0, res.returncode, res.stderr)
             match = [line for line in res.stdout.splitlines() if line.startswith("STARTS=")]
@@ -9280,7 +9291,9 @@ class ReviewHardeningTests(PoolFixture):
             f"stop_server() {{ :; }}; provenance() {{ :; }}; write_fleet() {{ :; }}; "
             f'PATH="{fake_bin}:$PATH" start_attempt'
         )
-        res_p13 = subprocess.run(["bash", "-c", p13_cmd], capture_output=True, text=True)
+        res_p13 = subprocess.run(
+            ["bash", "-c", p13_cmd], capture_output=True, text=True, timeout=30
+        )
         self.assertNotEqual(0, res_p13.returncode)
         self.assertTrue(os.path.exists(flock_called))
         self.assertFalse(os.path.exists(launched_flag))
@@ -9304,7 +9317,9 @@ class ReviewHardeningTests(PoolFixture):
             f"start_attempt() {{ echo STARTED; }}; "
             f"process_start_restart_markers"
         )
-        res_p21 = subprocess.run(["bash", "-c", p21_cmd], capture_output=True, text=True)
+        res_p21 = subprocess.run(
+            ["bash", "-c", p21_cmd], capture_output=True, text=True, timeout=30
+        )
         self.assertEqual(0, res_p21.returncode, res_p21.stderr)
         self.assertNotIn("STARTED", res_p21.stdout)
 
