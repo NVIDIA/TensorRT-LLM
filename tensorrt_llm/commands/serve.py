@@ -41,6 +41,8 @@ from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._torch.mmap_utils import \
+    RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
 from tensorrt_llm.commands import _telemetry as _command_telemetry
 from tensorrt_llm.commands._config_overrides import (ConfigOverride,
@@ -636,6 +638,27 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
     llm_args["cache_transceiver_config"] = config
 
 
+def _apply_default_checkpoint_page_cache_release(llm_args: dict,
+                                                 default_value: str = "auto"
+                                                 ) -> None:
+    """Propagate effective TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE via env_overrides.
+
+    Precedence is explicit ``llm_args["env_overrides"]`` (server YAML), then
+    the current process ``os.environ``, then ``default_value``. Forwarding the
+    effective value through ``env_overrides`` ensures existing MPI workers
+    observe the same setting as rank 0.
+    """
+    overrides = llm_args.get("env_overrides")
+    if overrides and _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in overrides:
+        return
+    env_value = envs.TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE
+    effective_value = default_value if env_value is None else env_value
+    llm_args["env_overrides"] = {
+        **(overrides or {}),
+        _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: effective_value,
+    }
+
+
 def launch_server(
         host: str,
         port: int,
@@ -767,7 +790,14 @@ def launch_server(
                   owns_engine=not multi_frontend.is_attached_frontend
                   and envs.TLLM_ENGINE_ENDPOINT is None) as llm_args):
             if backend == 'pytorch':
+                llm_args = dict(llm_args)
                 llm_args.pop("build_config", None)
+                default_page_cache = ("0" if (
+                    envs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT == "1"
+                    and envs.TLLM_DISAGG_COLOCATED_INSTANCES == "1") else
+                                      "auto")
+                _apply_default_checkpoint_page_cache_release(
+                    llm_args, default_value=default_page_cache)
                 llm = PyTorchLLM(**llm_args)
             else:
                 raise click.BadParameter(
@@ -2163,6 +2193,8 @@ def serve(
             except KeyError:
                 raise ValueError(f"Invalid server role: {server_role}. " \
                                 f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+        _apply_default_checkpoint_page_cache_release(llm_args,
+                                                     default_value="auto")
         if grpc:
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)

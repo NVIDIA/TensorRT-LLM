@@ -22,7 +22,7 @@ import subprocess  # nosec B404
 import sys
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import click
 import torch
@@ -46,6 +46,9 @@ from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.serve import OpenAIDisaggServer, envs
 from tensorrt_llm.usage import config as _telemetry_config
 from tensorrt_llm.usage import set_lifecycle_phase, set_usage_context
+
+if TYPE_CHECKING:
+    from mpi4py import MPI
 
 # Popen for the disaggregated proxy's process guard.
 _child_p_global: Optional[subprocess.Popen] = None
@@ -364,6 +367,24 @@ def _shared_draft_kv_default(server_configs, blocker: Optional[str]) -> str:
     return "auto" if blocker is None and sides == {"ctx", "gen"} else "0"
 
 
+def _has_colocated_disagg_instances(world_comm: "MPI.Intracomm",
+                                    sub_comm: "MPI.Intracomm",
+                                    instance_idx: int) -> bool:
+    """Return whether any host running ``sub_comm`` also hosts another instance.
+
+    Collective over ``world_comm`` and ``sub_comm``: every rank must call this
+    before branching on leader vs. worker roles.
+    """
+    from mpi4py import MPI
+
+    host_comm = world_comm.Split_type(MPI.COMM_TYPE_SHARED)
+    try:
+        local_colocated = len(set(host_comm.allgather(instance_idx))) > 1
+    finally:
+        host_comm.Free()
+    return any(sub_comm.allgather(local_colocated))
+
+
 @click.command("disaggregated_mpi_worker")
 @stability_option(
     "-c",
@@ -474,8 +495,12 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         _launch_disaggregated_server(config_file, llm_args)
         return
 
+    from mpi4py import MPI
+
     is_leader, instance_idx, sub_comm = split_world_comm(
         disagg_cfg.server_configs)
+    colocated_instances = _has_colocated_disagg_instances(
+        MPI.COMM_WORLD, sub_comm, instance_idx)
 
     logger.set_level(log_level)
     set_mpi_comm(sub_comm)
@@ -488,6 +513,8 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     if is_leader:
         os.environ[DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX] = str(
             instance_idx)
+        os.environ[DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES] = (
+            "1" if colocated_instances else "0")
         server_cfg = disagg_cfg.server_configs[instance_idx]
 
         # NOTE: the resulting llm_args is currently unused; _launch_disaggregated_leader
