@@ -152,7 +152,14 @@ from .ops.gemm.m3_mxfp8_gemm import m3_mxfp8_gemm
 from .ops.gemm.m3_mxfp8_linear import m3_mxfp8_linear
 from .ops.gemm.m3_mxfp8_pinned_quantize import m3_mxfp8_pinned_quantize
 from .ops.m3_router_gemv import m3_router_tc as _router_tc
-from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, m3_moe_engine
+from .ops.moe.m3_moe_engine import (
+    ROUTED_SCALING,
+    SHARED_ALPHA,
+    SHARED_LIMIT,
+    M3MoeState,
+    ar_push_desc,
+    m3_moe_engine,
+)
 from .ops.moe.m3_router_tc import m3_router_tc
 from .ops.mx_gemv import d16p_qkvfold as _d16p_fold
 from .ops.mx_gemv import op as mx_gemv
@@ -1368,6 +1375,13 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
         self.swiglu_alpha = float(getattr(cfg, "swiglu_alpha", 1.702))
         self.swiglu_beta = 1.0  # the (up + 1) offset of SwiGLU-OAI
         self.swiglu_limit = float(getattr(cfg, "swiglu_limit", 7.0))
+        engine_constants = (ROUTED_SCALING, SHARED_ALPHA, SHARED_LIMIT)
+        if (self.routed_scaling_factor, self.swiglu_alpha, self.swiglu_limit) != engine_constants:
+            raise ValueError(
+                "this MiniMax-M3.1 ModelCore's fused decode MoE is built for routed_scaling_factor, swiglu_alpha and "
+                f"swiglu_limit {engine_constants}; the checkpoint has "
+                f"{(self.routed_scaling_factor, self.swiglu_alpha, self.swiglu_limit)}"
+            )
         self.max_num_tokens = model_config.max_num_tokens
         self.moe_max_num_tokens = model_config.moe_max_num_tokens
         self.sparse_layers = frozenset(_sparse_layer_ids(cfg))
