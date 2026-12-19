@@ -43,7 +43,6 @@ slot samples below temperature 1 by its maximum (``shift_rows``), a pass over th
 whole vocabulary that changes no argmax or softmax.
 """
 
-import weakref
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
@@ -54,6 +53,8 @@ from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias
+
+from ..pyexecutor.sampler.sampler_common import slot_owner_ref
 
 # The forms SamplingParams.embedding_bias takes; LlmRequest.py_embedding_bias is always sparse.
 _EmbeddingBiasInput = EmbeddingBias | torch.Tensor | list[float]
@@ -136,14 +137,6 @@ def request_has_logit_edits(request) -> bool:
     return getattr(request, "py_embedding_bias", None) is not None or bool(
         getattr(request, "py_bad_words", None)
     )
-
-
-def _owner_ref(request) -> Callable[[], object]:
-    """A reference to ``request`` that does not keep it alive when it can be weak."""
-    try:
-        return weakref.ref(request)
-    except TypeError:
-        return lambda: request
 
 
 @dataclass(kw_only=True)
@@ -305,7 +298,7 @@ class LogitEditState:
                     # Stale until the copy below is through, even if an upload before it raises.
                     self._slot_shifts[slot] = shift
                     self._shift_rows_stale = True
-                loaded.append((slot, _owner_ref(request), bool(ids), bool(tokens)))
+                loaded.append((slot, slot_owner_ref(request), bool(ids), bool(tokens)))
 
             # Only rules with a prefix read the tail; skip the token-history copy otherwise.
             if any(len(word) > 1 for word in getattr(request, "py_bad_words", None) or ()):

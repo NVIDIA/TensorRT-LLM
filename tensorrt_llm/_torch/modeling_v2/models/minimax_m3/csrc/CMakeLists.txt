@@ -41,6 +41,7 @@ set_source_files_properties(
   m31/toppRenormDetSm103.cu
   m31/toppRenormDetV3Sm103.cu
   m31/softmaxMcSm103.cu
+  m31/fusedSoftmaxToppSm103.cu
   m31/softmaxPathBSm107.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_107__dep/csrc/samplingFromProbsMcFiSm107.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
