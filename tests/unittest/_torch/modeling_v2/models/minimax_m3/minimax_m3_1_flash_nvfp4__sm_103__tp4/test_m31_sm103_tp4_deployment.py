@@ -39,7 +39,14 @@ def _mapping(**overrides):
 
 
 def _sparse(**overrides):
-    fields = dict(implementation="msa", indexer_kv_dtype="nvfp4", fuse_qkv_index_projection=True)
+    fields = dict(
+        implementation="msa",
+        indexer_kv_dtype="nvfp4",
+        fuse_qkv_index_projection=True,
+        sparse_topk_blocks=16,
+        sparse_init_blocks=0,
+        sparse_local_blocks=1,
+    )
     fields.update(overrides)
     return SimpleNamespace(**fields)
 
@@ -98,6 +105,7 @@ def test_admits_the_decode_worker():
         (dict(sparse=_sparse(implementation="dsa")), "implementation other than msa"),
         (dict(sparse=_sparse(indexer_kv_dtype="fp8")), "index-K cache other than NVFP4"),
         (dict(sparse=_sparse(fuse_qkv_index_projection=False)), "fused QKV and index projection"),
+        (dict(sparse=_sparse(sparse_init_blocks=1)), "1 / 1, not 16 / 0 / 1"),
         (dict(max_batch_size=4), "max_batch_size 4"),
         (dict(cuda_graph_config=None), "no decode CUDA graphs"),
         (dict(cuda_graph_config=SimpleNamespace(batch_sizes=[1])), "do not cover"),

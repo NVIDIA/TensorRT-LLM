@@ -25,6 +25,10 @@ MOE_BACKEND = "TRTLLM"
 #: The DSpark drafter's draft tokens per step; the decode kernels are written for 1 + 7 rows per request.
 DRAFT_LEN = 7
 
+#: MSA's (sparse_topk_blocks, sparse_init_blocks, sparse_local_blocks) the decode block select implements: the top 16
+#: blocks with no forced leading block and the row's last block forced.
+TOPK_INIT_LOCAL = (16, 0, 1)
+
 
 def topology_matches(mapping: Any) -> bool:
     """Whether `mapping` is 8 ranks of tensor-parallel attention and experts (MoE TP8, EP1), no attention DP, no
@@ -39,7 +43,6 @@ def topology_matches(mapping: Any) -> bool:
         and not mapping.enable_attention_dp
     )
 
-
 def _caches_refused(kv_cache_is_nvfp4: bool, sparse: Any) -> List[str]:
     refused = []
     if not kv_cache_is_nvfp4:
@@ -50,6 +53,15 @@ def _caches_refused(kv_cache_is_nvfp4: bool, sparse: Any) -> List[str]:
         refused.append("an index-K cache other than NVFP4 (indexer_kv_dtype)")
     if not getattr(sparse, "fuse_qkv_index_projection", False):
         refused.append("no fused QKV and index projection (fuse_qkv_index_projection)")
+    blocks = tuple(
+        getattr(sparse, name, None)
+        for name in ("sparse_topk_blocks", "sparse_init_blocks", "sparse_local_blocks")
+    )
+    if blocks != TOPK_INIT_LOCAL:
+        refused.append(
+            "sparse_topk_blocks / sparse_init_blocks / sparse_local_blocks "
+            f"{' / '.join(str(b) for b in blocks)}, not {' / '.join(str(b) for b in TOPK_INIT_LOCAL)}"
+        )
     return refused
 
 
