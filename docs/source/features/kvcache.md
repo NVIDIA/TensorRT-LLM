@@ -53,6 +53,38 @@ See [this example](../examples/kvcacheconfig.md) for an example of how to use Kv
 
 Perhaps the most important property is ```dtype``` which specifies what data type is held in KV cache. The default 'auto' specifies that data type should be inferred from model config.
 
+#### ModelOpt layer-wise KV cache
+
+Leave `kv_cache_config.dtype` at `auto` to use the checkpoint's KV recipe.
+An explicit KV dtype overrides the recipe for all layers.
+ModelOpt stores the recipe in `hf_quant_config.json` or in the `quantization_config` field of `config.json`.
+The following example shows the quantization fields for two Qwen3 layers.
+
+```json
+{
+  "kv_cache_quant_algo": "MIXED_PRECISION",
+  "kv_cache_schema_version": 1,
+  "kv_cache_quantized_layers": {
+    "model.layers.0.self_attn": {"quant_algo": "FP8"},
+    "model.layers.1.self_attn": {"quant_algo": "NVFP4"}
+  }
+}
+```
+
+Each layer uses the same format for keys and values. Other layers keep the model dtype.
+KV cache manager V2 allocates each layer's data and NVFP4 block scales at their native sizes.
+The recipe leaves weight quantization unchanged. Each NVFP4 layer needs a QKV projection that supplies KV scales.
+For NVFP4 KV with an unquantized attention output, use BF16 and the default 32 tokens per block.
+The PyTorch backend uses unit FP8 KV scales.
+
+For Nemotron-H, use attention names such as `backbone.layers.5.mixer` from the checkpoint.
+Keep the original layer numbers. Recurrent layers retain their own state layout.
+
+The recipe works with full-context GQA and MQA decoders that use standard TRTLLM attention and independent KV per layer.
+Examples include compatible Llama, Qwen3 and Qwen3 MoE configurations.
+Each attention layer must use head dimension 128. Use 32 or 64 tokens per block.
+NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding, cache transfer or offload.
+
 ### How Much Memory is Allocated to KV Cache
 
 Property ```free_gpu_memory_fraction``` is a ratio > 0 and < 1 that specifies how much of free GPU memory should be allocated to KV cache. The default is 90% (ratio of 0.9). If ```max_tokens``` is also set, KV cache will determine how much memory is needed to hold ```max_tokens``` and will allocate the lesser of ```max_tokens``` and ```free_gpu_memory_fraction```.

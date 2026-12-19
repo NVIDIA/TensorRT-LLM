@@ -150,7 +150,7 @@ def test_small_context_fallback_preserves_mixed_batch_generation(
     [(torch.bfloat16, 100), (torch.float16, 103)],
     ids=["small_bf16_batch", "sm103_fp16"],
 )
-def test_flashinfer_quantized_kv_context_avoids_fp16_bf16_fallback(
+def test_flashinfer_quantized_kv_with_16bit_output(
     monkeypatch: pytest.MonkeyPatch,
     kv_cache_dtype: DataType,
     dtype: torch.dtype,
@@ -213,6 +213,15 @@ def test_flashinfer_quantized_kv_context_avoids_fp16_bf16_fallback(
         else:
             assert supported, reason
             assert reason == ""
+
+    if attention_mask == PredefinedAttentionMask.CAUSAL:
+        metadata.num_contexts = 0
+        metadata.num_generations = 1
+        forward_args.attention_input_type = AttentionInputType.generation_only
+        supported, reason = fmha._is_supported_with_reason(
+            q, None, None, attn, metadata, forward_args, phase=FmhaPhase.GENERATION
+        )
+        assert supported == (kv_cache_dtype == DataType.FP8), reason
 
 
 @pytest.mark.parametrize(
