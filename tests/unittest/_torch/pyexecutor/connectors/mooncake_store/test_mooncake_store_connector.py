@@ -41,6 +41,7 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorManager,
+    KvCacheConnectorShutdownIncomplete,
     RequestData,
     SchedulerOutput,
 )
@@ -1198,6 +1199,35 @@ def test_worker_poll_raises_a_load_error_kept_after_its_first_check(store_config
         with pytest.raises(RuntimeError, match="background load failed"):
             worker.get_finished([], [5])
         assert worker.take_failed_async_load_requests() == set()
+
+
+@pytest.mark.parametrize(
+    "world_size, attention_dp, raises_at_batch_start",
+    [(2, False, False), (2, True, True), (1, False, True)],
+    ids=["tensor_parallel", "attention_dp", "single_rank"],
+)
+def test_worker_raises_a_background_error_where_no_peer_is_left_waiting(
+    store_config, fake_store, monkeypatch, world_size, attention_dp, raises_at_batch_start
+):
+    """A load-thread error stashed after the last poll.
+
+    Under attention DP batch start runs inside the executor's failure vote, and
+    a single rank has no peers. A tensor-parallel rank that raised there alone
+    would leave its peers in their next collective, so the poll raises it,
+    where `KvCacheConnectorManager.get_finished` shares every rank's status.
+    """
+    enable_async_load(store_config)
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: world_size)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: world_size - 1)
+    with make_worker(fake_store, layout=make_layout(), enable_attention_dp=attention_dp) as worker:
+        worker._stash_load_error(RuntimeError("load thread failed"))
+        if raises_at_batch_start:
+            with pytest.raises(RuntimeError, match="background load failed"):
+                worker.start_load_kv(None)
+        else:
+            worker.start_load_kv(None)
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [])
 
 
 def test_worker_failed_load_drops_that_requests_saves_from_the_pass(store_config, fake_store):
@@ -4853,21 +4883,45 @@ def test_shutdown_retains_staging_arenas_when_store_close_fails(
                 lambda orig=orig_free: (freed.append(True), orig())[1],
             )
         monkeypatch.setattr(fake_store, "close", close_store)
-        worker.shutdown()
+        # Raised, so the executor keeps the worker and with it the arenas.
+        with pytest.raises(KvCacheConnectorShutdownIncomplete, match=r"store\.close\(\) failed"):
+            worker.shutdown()
         assert freed == []
         assert worker._store is fake_store
         assert worker._load_arena is not None and worker._save_arena is not None
         # Repeated shutdown (for example from __del__) keeps the arenas until close succeeds.
-        worker.shutdown()
+        with pytest.raises(KvCacheConnectorShutdownIncomplete, match=r"store\.close\(\) failed"):
+            worker.shutdown()
         assert freed == []
         assert worker._store is fake_store
         assert worker._load_arena is not None and worker._save_arena is not None
         # Once close succeeds, shutdown releases both arenas cleanly.
         monkeypatch.setattr(fake_store, "close", lambda: 0)
-        worker.shutdown()
+        assert worker.shutdown() is True
         assert len(freed) == 2
         assert worker._store is None
         assert worker._load_arena is None and worker._save_arena is None
+
+
+def test_failed_registration_names_a_store_that_did_not_close(
+    store_config, fake_store, monkeypatch
+):
+    """The cleanup after a failed registration reports the store close, not a stuck thread."""
+    registration_error = RuntimeError("registration failed")
+
+    def fail_registration(_layout):
+        raise registration_error
+
+    with make_worker(fake_store) as worker:
+        monkeypatch.setattr(worker, "_register_layout", fail_registration)
+        monkeypatch.setattr(fake_store, "close", lambda: -1)
+        with pytest.raises(
+            KvCacheConnectorShutdownIncomplete, match=r"store\.close\(\) failed"
+        ) as raised:
+            worker.register_kv_cache_layout(make_layout())
+        assert raised.value.__context__ is registration_error
+        # Lets the context manager's shutdown close the store.
+        monkeypatch.setattr(fake_store, "close", lambda: 0)
 
 
 @pytest.mark.parametrize(
