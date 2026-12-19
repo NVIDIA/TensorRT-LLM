@@ -221,6 +221,8 @@ def _fmt_summary(
         lines.append(f"split sizing ({len(splits)} stages, kept_entries -> shards):")
         for s in sorted(splits):
             lines.append(f"  - {s}: {counts.get(s, '?')} -> {splits[s]}")
+    if result.get("coverage_dedup"):
+        lines.append("coverage_dedup: " + json.dumps(result["coverage_dedup"], indent=2))
     dropped = result.get("coverage_dropped_stages", [])
     if dropped:
         lines.append(f"coverage dropped stages ({len(dropped)}, emptied -> not run):")

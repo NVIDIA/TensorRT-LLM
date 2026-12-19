@@ -71,6 +71,37 @@ class _FakeDB:
     def untrusted_tests(self, *_args) -> set[str]:
         return set()
 
+    def model_classes_by_family(self, *_args) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+        return {}
+
+
+@pytest.mark.parametrize("kind", ["runtime", "uncovered_function", "test_consumer", "test_file"])
+def test_dedup_evidence_requires_direct_production_function_rows(tmp_path: Path, kind: str) -> None:
+    path = "tests/helper.py" if kind in ("test_file", "test_consumer") else "tensorrt_llm/helper.py"
+    old = "def caller():\n    return 1\n"
+    new = "def caller():\n    return 2\n"
+    if kind == "uncovered_function":
+        old, new = "def helper():\n    return 1\n", "def helper():\n    return 2\n"
+    elif kind == "test_consumer":
+        old = "VALUE = 1\ndef caller():\n    return VALUE\n"
+        new = old.replace("VALUE = 1", "VALUE = 2")
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    source.write_text(new)
+    diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
+    selection = CoverageSelector(_FakeDB(), tmp_path)
+    result = selection.decide([path], {path: diff})
+    assert result.ok, result.reason
+    if kind == "uncovered_function":
+        assert result.dependency_impacted == {"A10-PyTorch": {"test_caller", "test_unrelated"}}
+    elif kind in ("test_file", "test_consumer"):
+        assert not result.consumer_function_tests
+        assert result.dependency_impacted == {"A10-PyTorch": {"test_caller"}}
+    projection = result.changed_function_tests
+    assert projection == (
+        {(path, "caller"): {"A10-PyTorch-1/test_caller"}} if kind == "runtime" else {}
+    )
+
 
 @pytest.mark.parametrize(
     "suffix",
@@ -440,6 +471,35 @@ def test_selector_uses_local_caller_rows_for_no_data_import_consumer() -> None:
     assert result.skippable == {"A10-PyTorch": {"test_unrelated"}}
     assert result.no_data_funcs == ["tensorrt_llm/example.py::helper"]
     assert result.caller_bounded_funcs == ["tensorrt_llm/example.py::helper"]
+    assert not result.consumer_function_tests
+    assert result.dependency_impacted == result.impacted
+
+
+def test_class_consumer_protects_only_declaration_hits_after_shard_union(tmp_path: Path) -> None:
+    path = "tensorrt_llm/example.py"
+    old = "class Example:\n    def run(self):\n        return 1\n"
+    new = "class Example:\n    _last = 0\n    def run(self):\n        return self._last\n"
+    diff = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
+    db = _FakeDB()
+    db.rows["Example"] = {
+        "A10-PyTorch-1/test_unrelated",
+        "A10-PyTorch-1/test_caller",
+        "H100-PyTorch-1/test_caller",
+    }
+    db.rows["Example.run"] = {"A10-PyTorch-2/test_caller"}
+    selector = CoverageSelector(db, tmp_path, read_source=lambda _path: new)
+    result = selector.decide([path], {path: diff})
+    assert result.ok, result.reason
+    assert (
+        result.consumer_function_tests
+        == result.changed_function_tests
+        == {(path, "Example.run"): db.rows["Example.run"]}
+    )
+    assert result.declaration_function_tests == {(path, "Example"): db.rows["Example"]}
+    assert result.dependency_impacted == {
+        "A10-PyTorch": {"test_unrelated"},
+        "H100-PyTorch": {"test_caller"},
+    }
 
 
 def test_selector_resolves_closure_change_to_its_own_recorded_qualname() -> None:
@@ -856,6 +916,8 @@ def test_selector_ignores_old_binding_rows_and_uses_new_function_and_consumer_ro
 
     assert result.ok
     assert result.impacted == {"A10-PyTorch": {"test_new", "test_consumer"}}
+    assert result.dependency_impacted == {"A10-PyTorch": {"test_new"}}
+    assert result.consumer_function_tests == {(path, "consumer"): {"A10-PyTorch-1/test_consumer"}}
     assert result.skippable == {"A10-PyTorch": {"test_old", "test_unrelated"}}
     assert checked_bindings == [{"old_helper"}]
 
@@ -974,16 +1036,20 @@ def test_selector_declines_deleted_literal_with_external_reference() -> None:
     assert "VALUE" in result.reason
 
 
-def test_selector_selects_registered_external_test_reference() -> None:
+@pytest.mark.parametrize("reference", ["VALUE", "helper"])
+def test_selector_selects_registered_external_test_reference(reference: str) -> None:
     path = "tensorrt_llm/example.py"
     source = "VALUE = 522\n"
+    if reference == "helper":
+        source += "def helper():\n    return VALUE\n"
     diff = "@@ -1 +1 @@\n-VALUE = 521\n+VALUE = 522\n"
     selector = CoverageSelector(
         _ExternalTestReferenceDB(),
         REPO_ROOT,
         read_source=lambda _path: source,
+        no_data_policy="ignore",
         external_reference_paths=lambda _path, names: {
-            name: {"tests/unittest/pkg/test_consumer.py"} for name in names
+            name: {"tests/unittest/pkg/test_consumer.py"} for name in names if name == reference
         },
     )
 
@@ -992,6 +1058,7 @@ def test_selector_selects_registered_external_test_reference() -> None:
     consumer = "test_unittests.py::test_unittests_v2[unittest/pkg]"
     unrelated = "test_unittests.py::test_unittests_v2[unittest/pkg/test_unrelated.py]"
     assert result.ok
+    assert result.dependency_impacted == result.impacted
     assert result.impacted == {
         "B300-PyTorch": {
             "test_unittests.py::test_unittests_v2[unittest/pkg/test_consumer.py::test_one]",

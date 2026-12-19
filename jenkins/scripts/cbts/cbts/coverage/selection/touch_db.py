@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
@@ -70,6 +71,16 @@ def split_stage(test: str) -> tuple[str, str]:
 def stage_family(stage: str) -> str:
     """Collapse a pytest-split shard name to its family (`A10-PyTorch-2` -> `A10-PyTorch`)."""
     return _SPLIT_SUFFIX_RE.sub("", stage)
+
+
+def tests_by_family(tests: Iterable[str]) -> dict[str, set[str]]:
+    """Group stage-prefixed tests by family, ignoring unattributed rows."""
+    result: dict[str, set[str]] = {}
+    for test in tests:
+        stage, nodeid = split_stage(test)
+        if stage:
+            result.setdefault(stage_family(stage), set()).add(nodeid)
+    return result
 
 
 def unwrap_unittest(nodeid: str) -> Optional[str]:
@@ -261,13 +272,42 @@ class TouchDB:
         return out
 
     def known_by_family(self) -> dict[str, set[str]]:
-        """`{stage family -> {bare nodeid, ...}}` — a stage's shards unioned."""
-        out: dict[str, set[str]] = {}
-        for test in self.known_tests():
-            stage, nodeid = split_stage(test)
-            if stage:
-                out.setdefault(stage_family(stage), set()).add(nodeid)
-        return out
+        """Union all known test IDs across the shards of each family."""
+        return tests_by_family(self.known_tests())
+
+    def model_classes_by_family(
+        self,
+        paths: tuple[str, ...],
+        methods: tuple[str, ...],
+        excluded: frozenset[tuple[str, str]],
+    ) -> dict[tuple[str, str], frozenset[tuple[str, str]]]:
+        """Collect executed classes per family and node across all shards.
+
+        Args:
+            paths: Model implementation file globs.
+            methods: Runtime method names that identify a class.
+            excluded: Shared (file, class) pairs that do not identify a model.
+        """
+        if not paths or not methods:
+            return {}
+        files = " OR ".join("file.path GLOB ?" for _ in paths)
+        calls = " OR ".join("symbol.qualname GLOB ?" for _ in methods)
+        classes: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        rows = self._conn.execute(
+            "SELECT DISTINCT stage.name, case_stage.test, file.path, symbol.qualname "
+            "FROM file JOIN symbol ON symbol.file_id=file.id "
+            "JOIN touch ON touch.symbol_id=symbol.id "
+            "JOIN case_stage ON case_stage.id=touch.case_stage_id "
+            "JOIN stage ON stage.id=case_stage.stage_id "
+            f"WHERE case_stage.test!='' AND ({files}) AND ({calls})",
+            (*paths, *(f"*.{method}" for method in methods)),
+        )
+        for stage, nodeid, path, qualname in rows:
+            owner = qualname.rpartition(".")[0]
+            if not stage or not owner or "<locals>" in owner or (path, owner) in excluded:
+                continue
+            classes.setdefault((stage_family(stage), nodeid), set()).add((path, owner))
+        return {key: frozenset(value) for key, value in classes.items()}
 
     # -- forward lookup (debug / explain-why) --
 

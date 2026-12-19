@@ -13,7 +13,7 @@ run, based on what the PR changed. New rules are added in Python only.
 | Tier | Where | Basis |
 |---|---|---|
 | **1. Rules** | `cbts/rules/` | Path patterns and diffs. Each rule claims the files it understands and narrows to the blocks they affect. |
-| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualnames and removes entries no changed function reaches. Declines to the full run otherwise. See `cbts/coverage/selection/SELECTION.md`. |
+| **2. Coverage** | `cbts/coverage/selection/`, `cbts/coverage/tier.py` | Runs only on what Tier 1 left unclaimed (the *residual*), and only when every residual file is Python with test-attributed records in the touch DB, subject to AST checks for shared pytest state. Maps changed lines to qualified names and removes safe entries. It deduplicates eligible GPU hits as part of Tier 2. If the safety checks fail, CI keeps the baseline. See `cbts/coverage/selection/SELECTION.md`. |
 
 The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
@@ -26,6 +26,12 @@ Jenkins prepares and audits the touch DB for Tier-2
 residuals, and successful coverage decisions narrow the actual test run.
 If coverage is unavailable or cannot safely narrow the changes, CI keeps the
 command-selected stages. `/bot run --disable-cbts` still disables CBTS.
+
+Tier 2 automatically deduplicates GPU entries selected only by coverage.
+Each group keeps at least 50% of its entries, rounded up.
+The selector takes one entry per pytest function each round until it fills the quota. See
+[GPU deduplication](cbts/coverage/selection/SELECTION.md#gpu-deduplication-of-tier-2-hits)
+for the grouping and protection rules.
 
 ## Consumption layers
 
@@ -137,7 +143,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           ├── selection/
 │           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
-│           │   └── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
+│           │   └── explain.py  `coverage selection explain` — show impact before GPU deduplication (see coverage_dedup for removals)
 │           └── collection/
 │               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
 │               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
@@ -239,18 +245,14 @@ The `ci: full pre-merge approved` label authorizes multi-GPU dispatch; it does
 not itself add stages to the scope. Dispatch also requires eligible multi-GPU
 work and the normal single-GPU prerequisite checks.
 
-Tier 2 only narrows single-GPU coverage. Its `enable_multi_gpu=true` means
-“retain baseline multi-GPU work”, not that coverage proved a multi-GPU impact.
-Coverage decisions retain all multi-GPU stages already in the command scope,
-including Post-Merge PerfSanity stages selected by `--post-merge` or an explicit
-stage flag. These run the original case lists without coverage narrowing.
-Post-Merge multi-GPU stages are intentionally not excluded by the retention
-clause. Auto-trigger retention in coverage mode also remains within the command
-scope. Null decisions use the full command-selected baseline.
+Tier 2 can narrow single-node, single-GPU and multi-GPU stages.
+The normal scheduling gates still apply. CBTS keeps multi-node blocks and
+blocks that serve an uninstrumented stage. If selection fails, the command
+uses its baseline stage set.
 
 ## How it's invoked (CI)
 
-`getCbtsResult` calls `cbts.command main` twice on the L0_MergeRequest agent
+`getCbtsResult` calls `cbts.command main` on the L0_MergeRequest agent
 (via `PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command main ...`):
 
 1. `main --list-needed-diffs` → file patterns whose diffs Groovy must fetch
@@ -259,6 +261,15 @@ scope. Null decisions use the full command-selected baseline.
    narrowed, writes `${LLM_ROOT}/cbts_test_db/` with the affected YAMLs and
    only their affected blocks (kept entries preserve `TIMEOUT (n)`,
    `ISOLATION`, `-k`, `-m` verbatim).
+
+3. For eligible residual files, Jenkins repeats the selection with
+   `--coverage-db-meta` and the available `--coverage-db`. Tier 2 deduplicates
+   eligible GPU entries when it writes the test DB. Tier 1 selections stay
+   outside the groups and do not count toward the quota.
+
+The console and the dry-run summary show `coverage_dedup`. Its `groups` list
+identifies the representatives and the entries removed from the generated
+YAMLs. Jenkins sends only the summary in `reasons` to downstream jobs.
 
 INPUT_JSON:
 
@@ -328,12 +339,9 @@ Explicit stage selection instead preserves the original shard assignment and
 applies `--cbts-test-list` after splitting. This applies to both ordinary and
 sbatch execution.
 
-`cbtsResizeSplits` also renames each narrowed stage with a `-cbts` suffix so its
-narrowed result is never reused (whole-stage `REUSE_STAGE_LIST` or per-test
-`reusePassedTestResults`) by a non-CBTS full run on the same commit. A suffix (not
-a prefix) keeps the GPU type as the first `-` token, so positional stage-name
-parsers need no change; full sanity / PerfSanity stages keep their original names
-and reuse normally.
+`cbtsResizeSplits` adds `-cbts` to each narrowed stage name.
+The suffix separates whole-stage reuse for narrowed and full stages.
+`reusePassedTestResults` shares individual passing results across sibling shards, including their narrowed and full variants.
 
 ## Adding a new rule
 

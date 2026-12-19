@@ -473,6 +473,26 @@ _RENDER_CPU = {"x86": "x86_64", "sbsa": "aarch64"}
 
 # Stages CBTS always runs, whatever the decision.
 ALWAYS_RUN_STAGE_PREFIX = "CPU-"
+PACKAGE_SANITY_MARKER = "PackageSanityCheck"
+
+
+def is_never_pruned(name: str) -> bool:
+    """Keep CPU, package sanity and multi-node stages at their baseline."""
+    return (
+        name.startswith(ALWAYS_RUN_STAGE_PREFIX)
+        or PACKAGE_SANITY_MARKER in name
+        or "_Nodes" in name
+    )
+
+
+def served_stage_names(block: Block, stages: dict[str, Stage]) -> list[str]:
+    """Return the stages that can render this test-db block."""
+    return [
+        stage.name
+        for stage in stages.values()
+        if stage.yaml_stem == block.yaml_stem and block_matches_stage(block, stage)
+    ]
+
 
 # Backend name -> mako value. Same patterns as getMakoArgsFromStageName in
 # jenkins/L0_Test.groovy (line ~2079). IMPORTANT: keep this list in sync.
@@ -666,6 +686,19 @@ def block_matches_stage(block: Block, stage: Stage) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def filtered_entries(tests: list[str], prefix_to_waives: dict[str, set[str]]) -> list[str]:
+    """Apply a Tier-1 block filter. Keep the original list if no entry matches."""
+    return [
+        entry
+        for entry in tests
+        if any(
+            _entry_matches_filter(entry, prefix)
+            and any(_entry_applies_to_waive(entry, w) for w in waives)
+            for prefix, waives in prefix_to_waives.items()
+        )
+    ] or tests
+
+
 def _kept_entries_for_stage(
     block_by_key: dict[tuple[str, int], Block],
     stage: "Stage",
@@ -679,17 +712,7 @@ def _kept_entries_for_stage(
         block = block_by_key.get((yaml_stem, idx))
         if block is None or not block_matches_stage(block, stage):
             continue
-        kept: list[str] = []
-        for t in block.tests:
-            matched_waives: set[str] = set()
-            for prefix, waives in prefix_to_waives.items():
-                if _entry_matches_filter(t, prefix):
-                    matched_waives |= waives
-            if not matched_waives:
-                continue
-            if any(_entry_applies_to_waive(t, w) for w in matched_waives):
-                kept.append(t)
-        entries.extend(kept if kept else list(block.tests))
+        entries.extend(filtered_entries(block.tests, prefix_to_waives))
     return entries
 
 
@@ -842,22 +865,8 @@ def write_filtered_test_db(
                 # Drop unaffected blocks (see docstring rationale).
                 continue
             original = block_data.get("tests") or []
-            prefix_to_waives = block_filters[key]
-            kept = []
-            for t in original:
-                matched_waives: set[str] = set()
-                for prefix, waives in prefix_to_waives.items():
-                    if _entry_matches_filter(t, prefix):
-                        matched_waives |= waives
-                if not matched_waives:
-                    continue
-                # Keep entries whose options allow at least one matching waive.
-                if any(_entry_applies_to_waive(t, w) for w in matched_waives):
-                    kept.append(t)
-            # Safety: empty filter result → fallback to original (prevents
-            # silent skip from typo'd waive ids or granularity mismatch).
-            if kept:
-                block_data["tests"] = kept
+            if original:
+                block_data["tests"] = filtered_entries(original, block_filters[key])
             new_blocks.append(block_data)
 
         write_context_file(output_dir, data, stem, new_blocks)
