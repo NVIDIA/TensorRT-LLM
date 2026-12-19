@@ -394,10 +394,10 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri._selection_width_capacity = 256
             for pool, original in zip(layout.layer_pools, original_pools):
                 pool.copy_(original)
-            with mock.patch.object(
-                tri, "_resolve_attention_layers", return_value=([0, 1], [], None)
-            ):
-                tri._initialize_triattention()
+            tri.pretrained_config = SimpleNamespace(
+                get_text_config=lambda: SimpleNamespace(to_dict=lambda: {})
+            )
+            tri._initialize_triattention()
             # Initialization launches the fallback kernels with no KV reads or
             # moves: the entire nonzero pool must remain unchanged.
             for pool, original in zip(layout.layer_pools, original_pools):
@@ -488,11 +488,11 @@ def test_resident_selection_at_maximum_budget():
         prompt_lengths=torch.tensor([17], device="cuda", dtype=torch.int32)
     )
     manager._provisional_rows = torch.empty((1, manager.budget), device="cuda", dtype=torch.int32)
-    manager._kept_positions = torch.empty_like(manager._provisional_rows)
+    manager.compaction.kept_positions = torch.empty_like(manager._provisional_rows)
     # Exercise the same all-equal selection input used by initialization warmup.
     manager._select_topk_tokens(1)
     expected = torch.arange(17, 17 + manager.budget, device="cuda", dtype=torch.int32)[None]
-    torch.testing.assert_close(manager._kept_positions, expected, rtol=0, atol=0)
+    torch.testing.assert_close(manager.compaction.kept_positions, expected, rtol=0, atol=0)
     scores = torch.randperm(width, device="cuda").float()[None]
     manager._selection_scores_rows.copy_(scores)
     expected = torch.topk(scores, manager.budget).indices.sort(dim=-1).values.int() + 17
@@ -502,4 +502,4 @@ def test_resident_selection_at_maximum_budget():
     manager._select_topk_tokens(1)
     torch.cuda.synchronize()
     assert torch.cuda.max_memory_allocated() == allocated
-    torch.testing.assert_close(manager._kept_positions, expected, rtol=0, atol=0)
+    torch.testing.assert_close(manager.compaction.kept_positions, expected, rtol=0, atol=0)

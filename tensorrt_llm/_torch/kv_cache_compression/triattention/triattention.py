@@ -25,7 +25,7 @@ official tool (github.com/WeianMao/triattention) and is converted at load.
 
 from collections.abc import Iterator, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import triton
@@ -38,7 +38,7 @@ from tensorrt_llm.logger import logger
 from ...distributed import allgather
 from ...modules.top_k import TopK, TopKImplementation
 from ..buffers import batch_buffer, reserve_rows
-from ..token_eviction.compaction import KVLayout, TokenCompaction, build_kv_layout
+from ..token_eviction.compaction import TokenCompaction, build_kv_layout
 from ..token_eviction.manager import EvictionRequest, SelectionBatch, TokenEvictionManager
 from ..token_eviction.selection import fold_union_ranks, settle_ties
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
@@ -111,67 +111,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._request_capacity = kv_cache_manager.max_batch_size
         self._initialize_triattention()
-
-    def _resolve_attention_layers(self) -> Tuple[List[int], List[int], Optional[int]]:
-        """SWA layers here are stored at full length; the window applies only in the kernel."""
-        global_layers = self.kv_cache_manager.pp_layers
-        num_layers = len(global_layers)
-
-        config_values = self.pretrained_config.get_text_config().to_dict()
-        layer_types = config_values.get("layer_types")
-        if not layer_types:
-            use_sliding_window = config_values.get("use_sliding_window")
-            has_swa_signal = (
-                use_sliding_window
-                if isinstance(use_sliding_window, bool)
-                else any(
-                    config_values.get(field)
-                    for field in (
-                        "sliding_window",
-                        "sliding_window_size",
-                        "sliding_window_pattern",
-                        "max_window_layers",
-                    )
-                )
-            )
-            if has_swa_signal:
-                raise ValueError(
-                    "Model config exposes sliding-window metadata but no layer_types; "
-                    "TriAttention cannot classify kernel-masked SWA layers safely"
-                )
-            return (list(range(num_layers)), [], None)
-        if global_layers and max(global_layers) >= len(layer_types):
-            raise ValueError(
-                f"Model config has {len(layer_types)} layer_types entries, "
-                f"but this PP rank references global layer {max(global_layers)}"
-            )
-
-        swa_layers = [
-            local_layer
-            for local_layer, global_layer in enumerate(global_layers)
-            if "sliding" in str(layer_types[global_layer]).lower()
-        ]
-        swa_set = set(swa_layers)
-        dense_layers = [layer for layer in range(num_layers) if layer not in swa_set]
-        # GPT-OSS SWA keeps full-length V2 pools and masks in the kernel; native
-        # sliding-eviction layouts such as Gemma 4 remain unsupported.
-        if not dense_layers:
-            raise ValueError("TriAttention requires at least one full-attention layer")
-        window_size = None
-        if swa_layers:
-            raw_window = config_values.get("sliding_window")
-            if not isinstance(raw_window, int) or raw_window <= 0:
-                raise ValueError(
-                    "TriAttention requires a positive integer model sliding_window "
-                    "when layer_types contains sliding attention"
-                )
-            if self.budget < raw_window:
-                raise ValueError(
-                    f"TriAttention budget={self.budget} must be at least "
-                    f"the kernel-masked SWA window size {raw_window}"
-                )
-            window_size = raw_window
-        return (dense_layers, swa_layers, window_size)
 
     def _load_calibration(self) -> None:
         raw = torch.load(self.calibration_path, map_location="cpu", weights_only=True)
@@ -354,7 +293,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             lengths,
             self.compaction.prompt_lengths,
             indices,
-            self._kept_positions,
+            self.compaction.kept_positions,
             request_count=request_count,
         )
 
@@ -400,7 +339,9 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         """Bind the local calibration and compile the score pipeline."""
         if self.kv_cache_manager.kv_factor != 2:
             raise ValueError("TriAttention scoring requires paired K/V heads")
-        layout = build_kv_layout(self.kv_cache_manager, *self._resolve_attention_layers())
+        layout = build_kv_layout(
+            self.kv_cache_manager, model_config=self.pretrained_config.get_text_config().to_dict()
+        )
         anchor_pool = layout.layer_pools[layout.dense_layers[0]]
         self._device = device = anchor_pool.device
         _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
@@ -443,9 +384,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._num_kv_heads = int(num_kv_heads)
         self._allocate_score_buffers(tp_size=tp_size, num_freqs=num_freqs)
         self.compaction = TokenCompaction(
-            self.kv_cache_manager, self.draft_kv_cache_manager, layout, self._kept_positions
+            self.kv_cache_manager,
+            self.draft_kv_cache_manager,
+            layout,
+            keep_count=self.budget,
+            rows_per_request=self._selection_rows_per_request,
         )
-        self._build_score_runtime(layout, score_token_capacity=self._selection_width_capacity + 128)
+        self._build_score_runtime(score_token_capacity=self._selection_width_capacity + 128)
         self._warmup_eviction()
 
         logger.info(
@@ -490,7 +435,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._provisional_rows = reserve_rows(
             rows, self.budget, dtype=torch.int32, device=device, fill=0
         )
-        self._kept_positions = torch.empty_like(self._provisional_rows)
         if union:
             self._decode_lengths_device = self._selection_row_lengths
             return
@@ -502,14 +446,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def _build_score_runtime(
         self,
-        layout: KVLayout,
         *,
         score_token_capacity: int,
         resident_requests: int = 1,
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
         scores, launch_score = build_score_pipeline(
-            layout,
+            self.compaction.layout,
             block_offsets=self.compaction.block_offsets,
             source_lengths=self.compaction.source_lengths,
             prompt_lengths=self.compaction.prompt_lengths,

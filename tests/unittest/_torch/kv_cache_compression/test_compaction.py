@@ -30,7 +30,7 @@ def _logical_view(pool: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("eviction_mode", ["union", "per_head", "per_layer_perhead"])
 def test_eager_compaction_preserves_exact_selected_bytes_and_tail(eviction_mode):
-    # Supported bf16 geometry; kept ordinals span all three pages so moves
+    # Supported bf16 geometry; kept positions span all three pages so moves
     # cross page boundaries.
     device = torch.device("cuda", torch.cuda.current_device())
     request_count = 2
@@ -48,7 +48,7 @@ def test_eager_compaction_preserves_exact_selected_bytes_and_tail(eviction_mode)
     initial_pools = _make_ramp_pools(num_layers, device=device)
     pools = [pool.clone() for pool in initial_pools]
 
-    # Decode-only kept ordinals holding absolute positions.
+    # Decode-only kept positions holding absolute positions.
     union_decode = torch.tensor(
         [[16, 32, 56, 72], [24, 40, 48, 64]], dtype=torch.int64, device=device
     )
@@ -80,15 +80,15 @@ def test_eager_compaction_preserves_exact_selected_bytes_and_tail(eviction_mode)
     compaction = _build_compaction(
         eviction_mode=eviction_mode,
         layer_pools=pools,
-        kept_token_ordinals=keep.to(torch.int32),
+        kept_positions=keep.to(torch.int32),
         valid_sequence_lengths=torch.tensor([seq_len, seq_len], dtype=torch.int32, device=device),
         kv_block_offsets=_encode_block_offsets(page_tables.unsqueeze(0)),
         prompt_offsets=torch.tensor(prompt_lens, dtype=torch.int32, device=device),
         protected_tail_capacity=max(protected_tails),
     )
     _set_protected_tails(compaction, protected_tails)
-    # Production settles the kept ordinals into the contract's decision
-    # rows; with pre-settled ordinals the pack launch inside compact() is
+    # Production settles the kept positions into the contract's decision
+    # rows; with preselected positions the pack launch inside compact() is
     # its exact analog.
     _run_compaction(compaction)
     torch.cuda.synchronize(device)
@@ -138,7 +138,7 @@ def test_eager_compaction_rebases_masked_swa_window_and_tail():
     swa_tables = torch.tensor([[1, 2, 0], [4, 5, 3]], dtype=torch.int32, device=device)
     initial_pools = _make_ramp_pools(2, num_kv_heads=1, device=device)
     pools = [pool.clone() for pool in initial_pools]
-    # Decode-only kept ordinals holding absolute positions past the prompt.
+    # Decode-only kept positions holding absolute positions past the prompt.
     keep = torch.tensor(
         [[16, 32, 40, 56], [16, 24, 40, 48]],
         dtype=torch.int64,
@@ -153,7 +153,7 @@ def test_eager_compaction_rebases_masked_swa_window_and_tail():
         layer_group_representative={0: 0},
         # Dense layer 0 stages in plane 0, the SWA layer in its own plane 1.
         layer_pool_ids=[0, 1],
-        kept_token_ordinals=keep.to(torch.int32),
+        kept_positions=keep.to(torch.int32),
         valid_sequence_lengths=valid_seq_lens,
         kv_block_offsets=_encode_block_offsets(torch.stack((dense_tables, swa_tables))),
         prompt_offsets=torch.tensor([2, 2], dtype=torch.int32, device=device),
@@ -224,7 +224,7 @@ def _launched_draft_compaction(draft_protected_tails):
     compaction = _build_compaction(
         layer_pools=target_pools,
         layer_pool_ids=[0, 0],
-        kept_token_ordinals=keep.to(torch.int32),
+        kept_positions=keep.to(torch.int32),
         valid_sequence_lengths=torch.tensor(valid_seq_lens, dtype=torch.int32, device=device),
         kv_block_offsets=_encode_block_offsets(target_tables),
         prompt_offsets=torch.full((request_count,), prompt_len, dtype=torch.int32, device=device),
@@ -292,7 +292,7 @@ def test_draft_moves_and_pack_match_keep_broadcast_and_tail_oracle():
                 before.index_select(2, target_source),
             )
 
-        # Same kept ordinals through the draft's OWN table/heads/tail.
+        # Same kept positions through the draft's OWN table/heads/tail.
         draft_pages = built.draft_tables[request].to(torch.long)
         draft_tail = torch.arange(
             valid,

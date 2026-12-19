@@ -64,8 +64,7 @@ def test_direct_positions_compact_two_rounds() -> None:
     batch = SimpleNamespace(generation_requests=[request], context_requests=[request])
     method = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     method.bind_kv_cache_managers(target)
-    selected = torch.empty((1, 3), dtype=torch.int32, device=pool.device)
-    method.compaction = TokenCompaction(target, None, build_kv_layout(target), selected)
+    method.compaction = TokenCompaction(target, None, build_kv_layout(target), keep_count=3)
     table = encode_block_offsets(torch.tensor([[0, 1, 0, 0]], device="cuda", dtype=torch.int32))
     method.compaction.block_offsets.copy_(table)
     address = method.compaction.kept_positions.data_ptr()
@@ -92,7 +91,8 @@ def test_direct_positions_compact_two_rounds() -> None:
     assert cache.resize.call_args_list == [mock.call(8, None)] * 2
 
 
-def test_direct_positions_batch_compacts_sliding_layers_without_scoring():
+@pytest.mark.parametrize("window", [2, 3])
+def test_direct_positions_batch_compacts_sliding_layers_without_scoring(window):
     """A position-only policy can compact two requests and sliding layers in one pass."""
     dense, sliding = make_ramp_pools(2, pages=2, device="cuda")
     before, window_before = dense.clone(), sliding.clone()
@@ -113,8 +113,14 @@ def test_direct_positions_batch_compacts_sliding_layers_without_scoring():
     policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     policy.bind_kv_cache_managers(manager)
     policy.positions = torch.tensor([[4, 6, 8], [5, 7, 9]], dtype=torch.int32, device="cuda")
-    layout = build_kv_layout(manager, [0], [1], swa_window=2)
-    policy.compaction = TokenCompaction(manager, None, layout, torch.empty_like(policy.positions))
+    layout = build_kv_layout(
+        manager,
+        model_config={
+            "layer_types": ["full_attention", "sliding_attention"],
+            "sliding_window": window,
+        },
+    )
+    policy.compaction = TokenCompaction(manager, None, layout, keep_count=3)
     table = encode_block_offsets(
         torch.tensor([[0, 0, 0, 0], [1, 0, 0, 0]], device="cuda", dtype=torch.int32)
     )
@@ -128,7 +134,10 @@ def test_direct_positions_batch_compacts_sliding_layers_without_scoring():
         manager.kv_cache_map[i].resize.assert_called_once_with(8, None)
         expected = [0, 1, 2, 3, 4 + i, 6 + i, 8 + i, 10]
         assert torch.equal(dense[i, :, :, :8], before[i, :, :, expected])
-        assert torch.equal(sliding[i, :, :, 5:8], window_before[i, :, :, 8:11])
+        # Include the reserved token even when the window fills the entire retained suffix.
+        assert torch.equal(
+            sliding[i, :, :, 7 - window : 8], window_before[i, :, :, 10 - window : 11]
+        )
 
 
 @pytest.mark.cpu_only
@@ -141,7 +150,7 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
         },
     )
-    method.compaction = SimpleNamespace(keep_count=3, position_mapping=None)
+    method.compaction = SimpleNamespace(keep_count=3, shared_position_mapping=None)
     with mock.patch.object(method, "select_tokens") as execute:
         method.evict([make_request(i, py_prompt_len=4) for i in range(3)])
         execute.assert_not_called()
@@ -283,9 +292,7 @@ def test_mla_compacts_latents_and_indexer_with_one_decision(index_dtype):
         policy.positions = torch.tensor(
             [list(range(p + 1, p + 70, 2)) for p in prompts], dtype=torch.int32, device="cuda"
         )
-        policy.compaction = TokenCompaction(
-            cache, None, build_kv_layout(cache), torch.empty_like(policy.positions)
-        )
+        policy.compaction = TokenCompaction(cache, None, build_kv_layout(cache), keep_count=35)
         if index_dtype:
             assert isinstance(cache, DSACacheManagerV2)
             assert cache.indexer_k_cache_local_layer_mask == [True, False, True]

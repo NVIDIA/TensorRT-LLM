@@ -108,7 +108,7 @@ def make_ramp_pools(
 
 def build_compaction(**overrides):
     """Bind real movers to the caller's test pools, lengths and position rows."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.common import (
         KVLayout,
         build_compactor,
     )
@@ -125,7 +125,7 @@ def build_compaction(**overrides):
     )
     args.update(overrides)
     args.pop("eviction_mode")
-    kept = args.pop("kept_token_ordinals")
+    kept = args.pop("kept_positions")
     assert isinstance(kept, torch.Tensor)
     request_count = args["request_count"]
     keep_count = args["decode_keep_count"]
@@ -149,6 +149,7 @@ def build_compaction(**overrides):
     positions = kept.reshape(-1, keep_count)
     movers = [
         build_compactor(
+            make_fake_v2(),
             KVLayout(
                 layer_pools=tuple(args["layer_pools"]),
                 dense_layers=tuple(args["dense_layers"]),
@@ -169,6 +170,7 @@ def build_compaction(**overrides):
     if has_draft:
         movers.append(
             build_compactor(
+                make_fake_v2(is_draft=True),
                 KVLayout(
                     layer_pools=tuple(args["draft_layer_pools"]),
                     dense_layers=tuple(args["draft_layers"]),
@@ -347,14 +349,15 @@ def make_request(request_id, **overrides):
 @contextmanager
 def mocked_eviction_gpu(manager):
     """Exercise scheduling, publication and resize without running CUDA."""
-    moves = SimpleNamespace(
-        position_mapping=None,
-        keep_count=manager.budget,
-        last_use=None,
-        draft_tail=1,
-        compact=mock.Mock(),
-        prepare_inputs=mock.Mock(),
-    )
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import TokenCompaction
+
+    moves = TokenCompaction.__new__(TokenCompaction)
+    moves.keep_count = manager.budget
+    moves.last_use = None
+    draft = manager.draft_kv_cache_manager
+    moves.draft_tail_length = None if draft is None else draft._generation_kv_capacity_headroom
+    moves.prepare_inputs = mock.Mock()
+    moves.compact = mock.Mock()
     with (
         mock.patch.object(manager, "compaction", moves, create=True),
         mock.patch.object(manager, "select_tokens"),
@@ -484,15 +487,19 @@ def make_cute_buffers(
     manager._num_kv_heads = int(layer_pools[0].shape[2])
     manager._device = layer_pools[0].device
     manager._allocate_score_buffers(tp_size=1, num_freqs=int(q_real.shape[2]))
-    manager.compaction = TokenCompaction(target, None, layout, manager._kept_positions)
-    manager._build_score_runtime(
-        layout, score_token_capacity=seq_len, resident_requests=max_requests
+    manager.compaction = TokenCompaction(
+        target,
+        None,
+        layout,
+        keep_count=keep_count,
+        rows_per_request=manager._selection_rows_per_request,
     )
+    manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
     return manager
 
 
 def write_block_offsets(manager, encoded):
-    """Load a test page table into the staged block-offset plane."""
+    """Load test page offsets into the target snapshot."""
     manager.compaction.block_offsets.zero_()
     manager.compaction.block_offsets[:, : encoded.shape[1], :, : encoded.shape[-1]].copy_(encoded)
 

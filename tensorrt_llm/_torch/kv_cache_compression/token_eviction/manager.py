@@ -66,7 +66,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 compaction.prepare_inputs(batch, stream)
                 select_tokens(batch)
                 compaction.compact(len(batch))
-            self._update_cache_lengths(batch)
+            compaction.update_cache_lengths(batch)
 
     def should_evict(self, request: LlmRequest, num_decode_tokens: int) -> bool:
         return num_decode_tokens > self.compaction.keep_count
@@ -83,7 +83,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
     ) -> list[EvictionRequest]:
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        mapping = self._shared_score_mapping or self.compaction.position_mapping
+        mapping = self._shared_score_mapping or self.compaction.shared_position_mapping
         group = Distributed.get(mapping) if mapping is not None else None
         candidates = []
         try:
@@ -151,32 +151,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
         plan = np.asarray(rows, dtype=np.uint64).view(np.int64).ravel()
         if (group.tp_allgather_int64(plan, prefer_cpu=True) != plan).any():
             raise RuntimeError("TP ranks disagree on eviction requests or lengths")
-
-    def _update_cache_lengths(self, batch: Sequence[EvictionRequest]) -> None:
-        """Account for every successful move before a resize can fail."""
-        keep = self.compaction.keep_count
-        for item in batch:
-            request = item.request
-            request.py_num_compressed_tokens += (
-                item.source_length - int(request.py_prompt_len) - keep
-            )
-
-        for item in batch:
-            size = int(item.request.py_prompt_len) + keep + item.target_tail_length
-            if not item.target_cache.resize(size, None):
-                raise RuntimeError(
-                    f"Failed to resize compacted target KV cache for request {item.request.py_request_id} "
-                    f"to {size} tokens"
-                )
-        if self.draft_kv_cache_manager is not None:
-            draft_tail = self.compaction.draft_tail
-            for item in batch:
-                size = int(item.request.py_prompt_len) + keep + draft_tail
-                if not item.draft_cache.resize(size, None):
-                    raise RuntimeError(
-                        f"Failed to resize compacted draft KV cache for request {item.request.py_request_id} "
-                        f"to {size} tokens"
-                    )
 
     def shutdown(self) -> None:
         # CUDA copies use raw host pointers. Drain them before releasing their owners.

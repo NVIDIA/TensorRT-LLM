@@ -491,11 +491,16 @@ class TestFixedScoreMetadata:
 
 
 class TestKernelMaskedSwa:
-    @pytest.mark.parametrize("budget,fits_window", [(128, True), (127, False)])
-    def test_attention_layers_use_local_config_and_validate_window(self, budget, fits_window):
-        mgr = _make_triattention()
-        mgr.budget = budget
-        mgr.kv_cache_manager.pp_layers = [0, 1, 2, 3]
+    def test_attention_layers_use_local_config_and_validate_window(self):
+        from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+            TokenCompaction,
+            build_kv_layout,
+        )
+
+        cache = _make_fake_v2()
+        cache.pp_layers = [0, 1, 2, 3]
+        cache.layer_offsets = cache.layer_to_pool_mapping_dict = {i: i for i in cache.pp_layers}
+        cache.get_buffers = mock.Mock(return_value=torch.empty(1, 2, 1, 32, 64))
         config = _make_hf_config(
             layer_types=[
                 "sliding_attention",
@@ -506,15 +511,9 @@ class TestKernelMaskedSwa:
             sliding_window=128,
         )
 
-        mgr.pretrained_config = config
-
-        if not fits_window:
-            # The decode budget must cover the kernel-masked SWA window.
-            with pytest.raises(ValueError, match="budget=127"):
-                mgr._resolve_attention_layers()
-            return
-        dense, sliding, window = mgr._resolve_attention_layers()
-
-        assert dense == [1, 3]
-        assert sliding == [0, 2]
-        assert window == 128
+        layout = build_kv_layout(cache, model_config=config.get_text_config().to_dict())
+        assert layout.dense_layers == (1, 3)
+        assert layout.swa_layers == (0, 2)
+        assert layout.swa_window == 128
+        with pytest.raises(ValueError, match="budget=127"):
+            TokenCompaction(cache, None, layout, keep_count=127)

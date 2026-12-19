@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""TriAttention draft lifecycle, ordering, admission, and publication."""
+"""TriAttention draft lifecycle, ordering, admission, and cache resizing."""
 
 from types import SimpleNamespace
 from unittest import mock
@@ -25,20 +25,20 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     host = torch.zeros(6, 9, dtype=torch.int32)
     tri = _make_triattention(budget=4, beta=4)
     tri.compaction = moves = TokenCompaction.__new__(TokenCompaction)
-    moves.keep_count, moves.window, moves.draft_tail = 4, None, 1
+    moves.keep_count, moves.swa_window, moves.draft_tail_length = 4, None, 1
     moves.host_copy_done = mock.Mock()
     moves.last_use = event
     moves.source_lengths = host[1, :8]
-    moves.host, moves.lengths_and_offsets = host, host.numpy()
-    moves.device_rows = metadata_device = mock.Mock()
+    moves.metadata_host, moves.lengths_and_offsets = host, host.numpy()
+    moves.metadata_device = metadata_device = mock.Mock()
     manager = tri.kv_cache_manager
     tri.draft_kv_cache_manager = draft_manager = _make_fake_v2(is_draft=True)
-    moves.snapshots = []
+    moves.page_tables = []
     for cache in (manager, draft_manager):
         cache.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=8, history_length=0)}
         cache._page_table_materializer.uses_device_staging = True
         cache.materialize_block_offsets_snapshot = mock.Mock()
-        moves.snapshots.append((cache, None, None))
+        moves.page_tables.append((cache, None, None))
     compute_stream = mock.Mock()
 
     class Boom(RuntimeError):
@@ -46,7 +46,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
 
     with (
         mock.patch(
-            "tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.cudart.cudaMemcpyAsync",
+            "tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.common.cudart.cudaMemcpyAsync",
             side_effect=Boom,
         ) as upload,
         mock.patch.object(
@@ -131,7 +131,7 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     uncompressed = 6
     confirmed = uncompressed
     cache.capacity = confirmed
-    previous_published = 0
+    previous_count = 0
     eviction_rounds = 0
     with _mocked_eviction_gpu(manager) as stage:
         for _ in range(6):
@@ -141,21 +141,21 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
 
             manager.on_generation_step_end(batch)
 
-            published = request.py_num_compressed_tokens
-            if published > previous_published:
+            compressed = request.py_num_compressed_tokens
+            if compressed > previous_count:
                 # An eviction round compacted the cache to prompt + budget.
                 eviction_rounds += 1
-                confirmed -= published - previous_published
+                confirmed -= compressed - previous_count
                 cache.capacity = confirmed
                 assert confirmed == 2 + 4
-            # The published count equals the uncompressed confirmed logical
+            # The compressed token count equals the uncompressed confirmed logical
             # length minus the physical confirmed length, and never decreases.
-            assert published == uncompressed - confirmed
-            assert published >= previous_published
-            previous_published = published
+            assert compressed == uncompressed - confirmed
+            assert compressed >= previous_count
+            previous_count = compressed
 
     assert eviction_rounds == 3
-    assert previous_published == 12
+    assert previous_count == 12
     # Each round the draft cache shrinks with the target, and the one
     # executor call runs on the compression manager, which carries both cache
     # managers while handing completion back through the target manager.
@@ -224,7 +224,7 @@ def test_request_admission_accepts_unaligned_sequence_limit_without_growth():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("fail_second", [False, True])
-def test_serial_eviction_publishes_each_completed_request(fail_second):
+def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second):
     """A later failure cannot hide target/draft compaction already completed."""
     manager = _make_triattention(budget=4, beta=4)
     requests = [_make_request(i, py_prompt_len=2) for i in range(2)]
