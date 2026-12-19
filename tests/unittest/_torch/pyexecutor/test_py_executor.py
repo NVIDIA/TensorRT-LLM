@@ -3867,6 +3867,7 @@ def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     executor._is_kv_manager_v2 = False
     executor.dist = Mock(pp_rank=1, rank=1, is_first_pp_rank=False)
     executor.device_id = 0
+    executor.model_engine = Mock()
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
     executor._profiler = Mock(return_value=profiler)
@@ -3938,6 +3939,7 @@ def test_each_pp_rank_schedules_once_per_iteration(
     executor.enable_attention_dp = enable_attention_dp
     executor.dist = Mock(rank=rank, pp_rank=rank // 2, tp_size=2, is_first_pp_rank=is_first_pp_rank)
     executor.device_id = 0
+    executor.model_engine = Mock()
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
     executor._profiler = Mock(return_value=profiler)
@@ -3994,6 +3996,7 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
         pp_rank=1, rank=1, tp_size=1, cp_size=1, pp_size=2, world_size=2, is_first_pp_rank=False
     )
     executor.device_id = 0
+    executor.model_engine = Mock()
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
     executor._profiler = Mock(return_value=profiler)
@@ -7414,7 +7417,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     metadata = object()
     executor._is_kv_manager_v2 = True
     executor.model_engine = types.SimpleNamespace(
-        attn_metadata=metadata, kv_cache_dtype_byte_size=2.0
+        attn_metadata=metadata, kv_cache_dtype_byte_size=2.0, wait_for_input_copy=lambda: None
     )
     executor.kv_cache_manager = Mock()
     executor.resource_manager = Mock()

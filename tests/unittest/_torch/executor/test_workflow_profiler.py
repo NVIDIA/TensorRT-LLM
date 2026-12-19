@@ -873,6 +873,7 @@ def test_pp_loop_call_propagates_actual_slot(
         is_warmup=False,
         model_engine=SimpleNamespace(runtime_draft_len=0),
         perf_manager=SimpleNamespace(record_perf_events=lambda *args: nullcontext()),
+        _wait_for_model_engine_input_copy=lambda: None,
         _update_request_states=lambda batch: None,
         sampler=SimpleNamespace(SampleState=lambda **kwargs: None),
     )

@@ -5990,6 +5990,12 @@ class PyExecutor:
                     self._event_loop_completed = True
                     break
 
+                # Wait for the input copy of the previous microbatch before
+                # the host memory that it reads is changed. Scheduling and
+                # input preparation change host page tables and pinned
+                # staging buffers.
+                self._wait_for_model_engine_input_copy()
+
                 self._handle_control_request()
 
                 self.disagg.prepare_context_schedulable(new_requests)
@@ -6189,6 +6195,10 @@ class PyExecutor:
 
                             assert sample_state is not None, "Sampling failed"
 
+                            # _update_request_states() can terminate attention-DP
+                            # dummy requests and rewrite V2 host page-index
+                            # entries. Wait until the current input copy is done.
+                            self._wait_for_model_engine_input_copy()
                             self._update_request_states(scheduled_batch)
                             if not self.disable_overlap_scheduler:
                                 self._update_generation_requests_that_will_complete_next_iteration(
@@ -6778,6 +6788,10 @@ class PyExecutor:
                                executed_batch: Optional[BatchStatePP]) -> None:
         finished_requests = []
         if executed_batch is not None:
+            # This method can terminate requests and resize generation KV
+            # caches. These changes can rewrite V2 host page tables that the
+            # input copy of the current microbatch reads.
+            self._wait_for_model_engine_input_copy()
             with torch.cuda.nvtx.range("_handle_executed_batch_pp"):
                 self._update_requests(executed_batch.sample_state)
                 if self.speculation_gate is not None:
@@ -10688,6 +10702,10 @@ class PyExecutor:
             self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
         sampler_event = torch.cuda.Event()
         sampler_event.record()
+        # _update_request_states() can terminate attention-DP dummy requests
+        # and rewrite V2 host page-index entries. Wait until the current input
+        # copy is done.
+        self._wait_for_model_engine_input_copy()
         self._update_request_states(scheduled_batch)
         sampling_requests = scheduled_batch.context_requests_last_chunk + scheduled_batch.generation_requests
         return self.sampler.SampleState(

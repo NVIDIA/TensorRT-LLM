@@ -1236,6 +1236,9 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     exe._add_inflight_ids = MagicMock()
     exe._handle_dynamic_draft_len = MagicMock()
     exe.resource_manager = MagicMock()
+    # The loop waits on the input copy of the model engine before it changes
+    # host input memory.
+    exe.model_engine = MagicMock()
     exe.wait_on_pp_send_handles = MagicMock()
     exe.kv_cache_transceiver = None
     # Empty: an idle iteration finds no deferred recompute pause, so it needs no
