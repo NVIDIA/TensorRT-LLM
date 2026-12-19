@@ -14,6 +14,7 @@
 # limitations under the License.
 import io
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from tensorrt_llm.bench import benchmark as benchmark_module
 from tensorrt_llm.bench.benchmark import get_general_cli_options
 from tensorrt_llm.bench.benchmark.utils.general import get_settings
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
@@ -81,6 +83,21 @@ def _benchmark_runtime_config(backend: str) -> RuntimeConfig:
         },
         backend=backend,
     )
+
+
+@pytest.mark.parametrize("policy", [None, "GUARANTEED_NO_EVICT"])
+def test_scheduler_policy_is_passed_only_when_set(policy) -> None:
+    """An unset policy stays out of the scheduler config, which the V2 scheduler requires."""
+    from tensorrt_llm.bench.dataclasses.configuration import ExecutorSettingsConfig
+
+    settings = ExecutorSettingsConfig(max_batch_size=8, max_num_tokens=256, scheduler_policy=policy)
+    scheduler_config = settings.get_scheduler_config()
+
+    assert ("capacity_scheduler_policy" in scheduler_config.model_fields_set) is (
+        policy is not None
+    )
+    if policy is not None:
+        assert scheduler_config.capacity_scheduler_policy.value == policy
 
 
 def test_runtime_config_omits_legacy_trt_args():
@@ -323,6 +340,66 @@ def test_report_engine_config_from_worker(
     assert {k: engine[k] for k in expected} == expected
 
 
+@pytest.mark.parametrize(
+    "policy, kv_cache_config, scheduler_config, expected",
+    [
+        (None, {}, "cli", "MAX_UTILIZATION"),
+        (None, {"use_kv_cache_manager_v2": False}, "cli", "GUARANTEED_NO_EVICT"),
+        ("GUARANTEED_NO_EVICT", {}, "cli", "GUARANTEED_NO_EVICT"),
+        (None, {}, {"capacity_scheduler_policy": "GUARANTEED_NO_EVICT"}, "GUARANTEED_NO_EVICT"),
+        (None, {}, {"capacity_scheduler_policy": "not_a_policy"}, "not_a_policy"),
+        # A YAML scheduler_config replaces the command-line one wholesale.
+        (
+            "MAX_UTILIZATION",
+            {},
+            {"capacity_scheduler_policy": "GUARANTEED_NO_EVICT"},
+            "GUARANTEED_NO_EVICT",
+        ),
+        (
+            "GUARANTEED_NO_EVICT",
+            {},
+            {"context_chunking_policy": "FIRST_COME_FIRST_SERVED"},
+            "MAX_UTILIZATION",
+        ),
+        (None, {}, None, "MAX_UTILIZATION"),
+    ],
+    ids=[
+        "implicit_v2",
+        "implicit_v1",
+        "explicit",
+        "yaml",
+        "yaml_unparsed",
+        "yaml_overrides_flag",
+        "yaml_without_policy_drops_flag",
+        "no_scheduler_config",
+    ],
+)
+def test_report_shows_the_policy_the_manager_runs(
+    monkeypatch, policy, kv_cache_config, scheduler_config, expected
+) -> None:
+    monkeypatch.setattr(ReportUtility, "_query_gpu_info", lambda _self: None)
+    keeper = StatsKeeper()
+    keeper.register_request_perf_item(_perf_item(0, num_out=4, decoding_iteration=3))
+    lengths = PercentileStats.from_iterable([8])
+    rt_cfg = _benchmark_runtime_config("pytorch")
+    rt_cfg.model = "nonexistent/checkpoint"
+    rt_cfg.mapping["world_size"] = 1
+    rt_cfg.settings_config.scheduler_policy = policy
+    if scheduler_config == "cli":
+        scheduler_config = rt_cfg.settings_config.get_scheduler_config()
+    report = ReportUtility(
+        keeper,
+        DatasetMetadata(
+            isl_stats=lengths, osl_stats=lengths, seq_len_stats=lengths, num_requests=1
+        ),
+        rt_cfg,
+        mock.MagicMock(),
+        {"kv_cache_config": kv_cache_config, "scheduler_config": scheduler_config},
+    )
+
+    assert report.get_statistics_dict()["world_info"]["scheduling_policy"] == expected
+
+
 def test_empty_stream_raises_dataset_format_error():
     tokenizer = _FakeTokenizer()
     empty_stream = io.StringIO("")
@@ -412,23 +489,45 @@ def test_mismatched_weights_length_raises():
         PercentileStats.from_iterable([1.0, 2.0, 3.0], weights=[1.0, 2.0])
 
 
-def _perf_item(rid, num_out, decoding_iteration):
+def _perf_item(rid, num_out, decoding_iteration, start_ns=0):
     """Build a final PerfItemTuple for a single request.
 
     ``num_total_output_tokens`` is ``len(tokens)``, so ``tokens`` is sized to
     ``num_out``; ``decoding_iteration`` maps onto ``RequestRecord.decode_iteration``.
+    ``start_ns`` is the issue timestamp in nanoseconds.
     """
     return PerfItemTuple(
-        start_timestamp=0,
-        end_timestamp=1000,
+        start_timestamp=start_ns,
+        end_timestamp=start_ns + 1000,
         request_id=rid,
         num_input_tokens=8,
         response_is_final=True,
         error=False,
         tokens=list(range(num_out)),
         decoding_iteration=decoding_iteration,
-        time_on_first_token=100,
+        time_on_first_token=start_ns + 100,
     )
+
+
+@pytest.mark.parametrize(
+    "start_times_ns, expected_req_per_s",
+    [
+        # Three requests issued 0.5 s apart: two intervals in one second.
+        ([0, 500_000_000, 1_000_000_000], 2.0),
+        # A single request spans no interval, so no rate can be measured.
+        ([0], 0.0),
+    ],
+)
+def test_issue_rate_is_requests_per_second(start_times_ns, expected_req_per_s):
+    keeper = StatsKeeper()
+    for rid, start_ns in enumerate(start_times_ns):
+        keeper.register_request_perf_item(
+            _perf_item(rid, num_out=4, decoding_iteration=3, start_ns=start_ns)
+        )
+
+    stats = keeper.generate_statistics_summary(max_draft_tokens=0, batch_size=1)
+
+    assert ReportUtility.convert_rate_to_s(stats.issue_rate_ns) == pytest.approx(expected_req_per_s)
 
 
 def test_acceptance_length_weighted_by_iterations():
@@ -506,6 +605,7 @@ def test_get_device_memory_falls_back_when_nvml_memory_not_supported(monkeypatch
 
 def test_get_device_memory_shuts_down_nvml_on_other_errors(monkeypatch):
     calls, bench_logger = _patch_nvml(monkeypatch, _raise_nvml(pynvml.NVML_ERROR_UNKNOWN))
+    # pyrefly: ignore [missing-attribute]
     with pytest.raises(pynvml.NVMLError_Unknown):
         tuning_utils.get_device_memory()
     bench_logger.warning.assert_not_called()
@@ -901,3 +1001,36 @@ def test_report_reads_config_json_in_the_hugging_face_format(tmp_path):
     engine = _engine_report(checkpoint, None)
     assert engine["dtype"] == "bfloat16"
     assert engine["quantization"] is None
+
+
+_RELEASE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+
+
+@pytest.fixture
+def llm_kwargs(monkeypatch: pytest.MonkeyPatch) -> Callable[..., dict]:
+    """``get_llm``, returning the LLM's keyword arguments instead of an LLM."""
+    monkeypatch.delenv(_RELEASE_ENV, raising=False)
+    monkeypatch.setattr(benchmark_module, "PyTorchLLM", lambda **kwargs: kwargs)
+    runtime_config = SimpleNamespace(iteration_log=None, backend="pytorch")
+
+    def get_llm_kwargs(**kwargs: object) -> dict:
+        return benchmark_module.get_llm(runtime_config, {"model": "org/model", **kwargs})
+
+    return get_llm_kwargs
+
+
+def test_get_llm_releases_the_checkpoint_page_cache(llm_kwargs: Callable[..., dict]) -> None:
+    assert llm_kwargs()["env_overrides"] == {_RELEASE_ENV: "1"}
+    assert llm_kwargs(env_overrides={"OTHER": "x"})["env_overrides"] == {
+        "OTHER": "x",
+        _RELEASE_ENV: "1",
+    }
+
+
+def test_get_llm_keeps_an_explicit_page_cache_setting(
+    monkeypatch: pytest.MonkeyPatch, llm_kwargs: Callable[..., dict]
+) -> None:
+    assert llm_kwargs(env_overrides={_RELEASE_ENV: "0"})["env_overrides"] == {_RELEASE_ENV: "0"}
+
+    monkeypatch.setenv(_RELEASE_ENV, "0")
+    assert "env_overrides" not in llm_kwargs()

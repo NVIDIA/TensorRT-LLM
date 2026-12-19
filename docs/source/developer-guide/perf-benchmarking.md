@@ -220,7 +220,7 @@ Max Runtime Batch Size: 2048
 Max Runtime Tokens:     4096
 Scheduling Policy:      Guaranteed No Evict
 KV Memory Percentage:   90.00%
-Issue Rate (req/sec):   7.6753E+14
+Issue Rate (req/sec):   1302.4464
 
 ===========================================================
 = PERFORMANCE OVERVIEW
@@ -268,6 +268,16 @@ burst instead of one per request. The sender thread must take the GIL first, so
 while the submitting thread keeps running Python, as a busy `trtllm-serve` event
 loop does, a lone request can wait up to the interpreter's switch interval (5 ms
 by default) before it is sent.
+
+`trtllm-bench throughput` and `trtllm-bench latency` also default
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1` through `env_overrides`, releasing the
+checkpoint's page cache after loading (a 5–120 s wait when its files total
+1 GiB or more) so later eviction does not stall the measured run, at the cost
+of reading the checkpoint from storage again on the next start. Set
+`TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=0` in the environment or in the `--config`
+file's `env_overrides` to keep it cached; see
+[Releasing the Page Cache After Loading](../features/checkpoint-loading.md#releasing-the-page-cache-after-loading)
+for conditions and details.
 
 #### Benchmarking with LoRA Adapters in PyTorch workflow
 
@@ -407,7 +417,7 @@ Max Runtime Batch Size: 4
 Max Runtime Tokens:     12288
 Scheduling Policy:      GUARANTEED_NO_EVICT
 KV Memory Percentage:   90.00%
-Issue Rate (req/sec):   1.4117E+17
+Issue Rate (req/sec):   6.3753
 
 ===========================================================
 = PERFORMANCE OVERVIEW

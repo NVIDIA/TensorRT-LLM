@@ -14,9 +14,11 @@
 # limitations under the License.
 
 import contextlib
+import functools
 import importlib
 import os
 import pickle  # nosec B403
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -467,6 +469,12 @@ class TransformersTokenizer(TokenizerBase):
         else:
             return "".join(sub_texts)
 
+    @functools.cached_property
+    def keeps_trailing_whitespace(self) -> bool:
+        """Whether this tokenizer's byte decoder preserves trailing whitespace across chunks."""
+        return isinstance(getattr(self.tokenizer, "byte_decoder", None),
+                          Mapping)
+
     @nvtx_range_debug("decode_incrementally")
     def decode_incrementally(
             self,
@@ -478,7 +486,8 @@ class TransformersTokenizer(TokenizerBase):
             skip_special_tokens: bool = False,
             clean_up_tokenization_spaces: Optional[bool] = None,
             spaces_between_special_tokens: bool = True,
-            stream_interval: int = 1) -> Tuple[str, dict]:
+            stream_interval: int = 1,
+            hold_trailing_whitespace: bool = False) -> Tuple[str, dict]:
         """Incremental detokenization, typically used for streaming generation.
 
         Args:
@@ -490,6 +499,8 @@ class TransformersTokenizer(TokenizerBase):
             clean_up_tokenization_spaces (bool): Whether to clean up tokenization spaces.
             spaces_between_special_tokens (bool): Whether to add spaces between special tokens.
             stream_interval (int): The iteration interval to create responses under the streaming mode.
+            hold_trailing_whitespace (bool): Keep buffering trailing-whitespace-only tokens
+                (e.g. when a request has an excluded stop string starting with whitespace).
 
         Returns:
             text, states (Tuple[str, dict]): text is the current decoded text, states is the current incremental detokenization states.
@@ -507,7 +518,8 @@ class TransformersTokenizer(TokenizerBase):
                 flush=flush,
                 skip_special_tokens=skip_special_tokens,
                 clean_up_tokenization_spaces=clean_up_tokenization_spaces,
-                spaces_between_special_tokens=spaces_between_special_tokens)
+                spaces_between_special_tokens=spaces_between_special_tokens,
+                hold_trailing_whitespace=hold_trailing_whitespace)
         else:
             return self.hf_decode_incrementally(
                 token_ids,
@@ -526,7 +538,8 @@ class TransformersTokenizer(TokenizerBase):
             flush: bool = False,
             skip_special_tokens: bool = False,
             clean_up_tokenization_spaces: Optional[bool] = None,
-            spaces_between_special_tokens: bool = True) -> Tuple[str, dict]:
+            spaces_between_special_tokens: bool = True,
+            hold_trailing_whitespace: bool = False) -> Tuple[str, dict]:
         # Adapted from
         # https://github.com/vllm-project/vllm/blob/v0.6.3/vllm/transformers_utils/detokenizer.py#L238
         if prev_text is None:
@@ -560,8 +573,19 @@ class TransformersTokenizer(TokenizerBase):
             last_new_tokens + pending_tokens,
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens)
-        if not flush and (len(curr_new_text.rstrip()) <= len(
-                last_new_text.rstrip()) or curr_new_text.endswith("�")):
+        if clean_up_tokenization_spaces is None:
+            clean_up_tokenization_spaces = self.clean_up_tokenization_spaces
+        # Release trailing whitespace immediately for byte-level tokenizers
+        # unless cleanup lookahead or a whitespace-prefixed stop string needs holdback.
+        release_trailing_whitespace = (not hold_trailing_whitespace
+                                       and not clean_up_tokenization_spaces
+                                       and self.keeps_trailing_whitespace)
+        compare_curr = (curr_new_text if release_trailing_whitespace else
+                        curr_new_text.rstrip())
+        compare_last = (last_new_text if release_trailing_whitespace else
+                        last_new_text.rstrip())
+        if not flush and (len(compare_curr) <= len(compare_last)
+                          or curr_new_text.endswith("\ufffd")):
             return prev_text, {
                 'last_new_tokens': last_new_tokens,
                 'pending_tokens': pending_tokens
@@ -569,8 +593,6 @@ class TransformersTokenizer(TokenizerBase):
 
         # Remove the part of last_new_text
         curr_new_text = curr_new_text[len(last_new_text):]
-        if clean_up_tokenization_spaces is None:
-            clean_up_tokenization_spaces = self.clean_up_tokenization_spaces
         if clean_up_tokenization_spaces:
             curr_new_text = self.clean_up_tokenization(curr_new_text)
         return prev_text + curr_new_text, {'last_new_tokens': pending_tokens}
@@ -731,6 +753,17 @@ def tokenizer_factory(obj: Optional[Union[str, Path, PreTrainedTokenizerBase,
         raise TypeError(f"Unrecognized tokenizer {obj}")
 
 
+def _is_byte_level_vocab(tokenizer) -> bool:
+    """Whether vocabulary strings use the byte-to-unicode mapping (" " is "Ġ").
+
+    Some tiktoken tokenizers (e.g. Kimi's) expose their vocabulary that way,
+    like byte-level BPE tokenizers; xgrammar must then decode it as byte-level
+    or no grammar can match a space or a multi-byte character.
+    """
+    ids = tokenizer.encode(" ", add_special_tokens=False)
+    return bool(ids) and tokenizer.convert_ids_to_tokens(ids)[0] == "Ġ"
+
+
 def _xgrammar_tokenizer_info(tokenizer):
     # Reference: https://github.com/mlc-ai/xgrammar/blob/b9a16de54e1e0eff58da14c65750414cceaf1a6f/python/xgrammar/tokenizer_info.py#L133
     if isinstance(tokenizer, TokenizerBase):
@@ -760,8 +793,12 @@ def _xgrammar_tokenizer_info(tokenizer):
     elif ("vocab_file" in tokenizer.vocab_files_names
           and "tiktoken" in tokenizer.vocab_files_names["vocab_file"]):
         return {
-            "encoded_vocab": encoded_vocab,
-            "stop_token_ids": stop_token_ids
+            "encoded_vocab":
+            encoded_vocab,
+            "stop_token_ids":
+            stop_token_ids,
+            "vocab_type":
+            "byte_level" if _is_byte_level_vocab(tokenizer) else "raw",
         }
     else:
         raise ValueError(f"Unsupported tokenizer type: {type(tokenizer)}")

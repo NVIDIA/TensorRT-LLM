@@ -49,16 +49,25 @@ _GEMMA4_MODELS = os.path.join(_LLM_MODELS_ROOT, "gemma")
 # Imported after the module-level skip guard so that collecting this module on
 # a machine without LLM_MODELS_ROOT does not pull in the runtime import.
 from tensorrt_llm._torch.pyexecutor.hang_diagnostics import HANG_DIAGNOSTICS_ENV  # noqa: E402
-from tensorrt_llm.llmapi import LLM, KvCacheConfig, SamplingParams  # noqa: E402
+from tensorrt_llm.llmapi import LLM, CudaGraphConfig, KvCacheConfig, SamplingParams  # noqa: E402
 
 # These dummy models are tiny, but the default KV-cache fraction sizes the pool
 # to most of the (very large B200) device memory, leaving nothing for the other
 # executor components -> OOM at executor creation. Cap it so the whole pipeline
 # fits regardless of card size.
-# These tests never offload KV pages, so also skip the host tier that KV cache
-# manager V2 otherwise sizes to match the device pool: tens of GiB of pinned
-# host memory that executor startup must populate and shutdown must release.
-_KV_CACHE_CONFIG = KvCacheConfig(free_gpu_memory_fraction=0.5, host_cache_size=0)
+# These tests never offload KV pages, so skip the KV cache manager V2 host tier.
+_KV_CACHE_CONFIG = KvCacheConfig(max_tokens=1024, host_cache_size=0)
+# Bound batch/graph capture shapes to the single-prompt smoke traffic so startup
+# still validates CUDA-graph capture and replay without sweeping dozens of
+# unused batch buckets.
+_E2E_ENGINE_KWARGS = dict(
+    load_format="dummy",
+    attn_backend="FLASHINFER",
+    dtype="bfloat16",
+    max_batch_size=2,
+    cuda_graph_config=CudaGraphConfig(batch_sizes=[1]),
+    kv_cache_config=_KV_CACHE_CONFIG,
+)
 
 # Real model paths — used for tokenizer + base config
 MODEL_PATHS = {
@@ -197,17 +206,11 @@ def _make_dummy_config_dir(
 
 
 @requires_gemma4_transformers
-def test_e2e_text_26b_dummy():
+def test_e2e_text_26b_dummy() -> None:
     """E2E text generation for 26B-A4B (MoE + K=V + softcap + hybrid attn)."""
     dummy_dir = _make_dummy_config_dir(MODEL_PATHS["26B"])
     try:
-        llm = LLM(
-            dummy_dir,
-            load_format="dummy",
-            attn_backend="FLASHINFER",
-            dtype="bfloat16",
-            kv_cache_config=_KV_CACHE_CONFIG,
-        )
+        llm = LLM(dummy_dir, max_num_tokens=512, **_E2E_ENGINE_KWARGS)
         with llm:
             output = llm.generate(["Hello"], SamplingParams(max_tokens=4))
             assert len(output) == 1
@@ -217,17 +220,11 @@ def test_e2e_text_26b_dummy():
 
 
 @requires_gemma4_transformers
-def test_e2e_text_e2b_dummy():
+def test_e2e_text_e2b_dummy() -> None:
     """E2E text generation for E2B (KV sharing + PLE + double-wide MLP)."""
     dummy_dir = _make_dummy_config_dir(MODEL_PATHS["E2B"])
     try:
-        llm = LLM(
-            dummy_dir,
-            load_format="dummy",
-            attn_backend="FLASHINFER",
-            dtype="bfloat16",
-            kv_cache_config=_KV_CACHE_CONFIG,
-        )
+        llm = LLM(dummy_dir, max_num_tokens=512, **_E2E_ENGINE_KWARGS)
         with llm:
             output = llm.generate(["Hello"], SamplingParams(max_tokens=4))
             assert len(output) == 1
@@ -237,20 +234,15 @@ def test_e2e_text_e2b_dummy():
 
 
 @requires_gemma4_transformers
+@pytest.mark.private_mpi_session
 @pytest.mark.timeout(600)
-def test_e2e_text_31b_dummy(monkeypatch):
+def test_e2e_text_31b_dummy(monkeypatch: pytest.MonkeyPatch) -> None:
     """E2E text generation for 31B (K=V + hybrid attn + softcap)."""
     # Preserve worker phase and CUDA completion state if this rare CI stall recurs.
     monkeypatch.setenv(HANG_DIAGNOSTICS_ENV, "1")
     dummy_dir = _make_dummy_config_dir(MODEL_PATHS["31B"])
     try:
-        llm = LLM(
-            dummy_dir,
-            load_format="dummy",
-            attn_backend="FLASHINFER",
-            dtype="bfloat16",
-            kv_cache_config=_KV_CACHE_CONFIG,
-        )
+        llm = LLM(dummy_dir, max_num_tokens=512, **_E2E_ENGINE_KWARGS)
         with llm:
             output = llm.generate(["Hello"], SamplingParams(max_tokens=4))
             assert len(output) == 1
@@ -261,7 +253,7 @@ def test_e2e_text_31b_dummy(monkeypatch):
 
 @requires_gemma4_transformers
 @pytest.mark.parametrize("max_seq_len", [256, 512])
-def test_e2e_text_e2b_dummy_small_max_seq_len(max_seq_len):
+def test_e2e_text_e2b_dummy_small_max_seq_len(max_seq_len: int) -> None:
     """E2E with max_seq_len <= sliding_window (256 and 512).
 
     Regression test: when max_seq_len is at most the sliding window size, all
@@ -285,11 +277,9 @@ def test_e2e_text_e2b_dummy_small_max_seq_len(max_seq_len):
     try:
         llm = LLM(
             dummy_dir,
-            load_format="dummy",
-            attn_backend="FLASHINFER",
-            dtype="bfloat16",
             max_seq_len=max_seq_len,
-            kv_cache_config=_KV_CACHE_CONFIG,
+            max_num_tokens=max_seq_len,
+            **_E2E_ENGINE_KWARGS,
         )
         with llm:
             output = llm.generate(["Hello"], SamplingParams(max_tokens=4))
@@ -300,17 +290,11 @@ def test_e2e_text_e2b_dummy_small_max_seq_len(max_seq_len):
 
 
 @requires_gemma4_transformers
-def test_e2e_text_e4b_dummy():
+def test_e2e_text_e4b_dummy() -> None:
     """E2E text generation for E4B (KV sharing + hybrid attn)."""
     dummy_dir = _make_dummy_config_dir(MODEL_PATHS["E4B"])
     try:
-        llm = LLM(
-            dummy_dir,
-            load_format="dummy",
-            attn_backend="FLASHINFER",
-            dtype="bfloat16",
-            kv_cache_config=_KV_CACHE_CONFIG,
-        )
+        llm = LLM(dummy_dir, max_num_tokens=512, **_E2E_ENGINE_KWARGS)
         with llm:
             output = llm.generate(["Hello"], SamplingParams(max_tokens=4))
             assert len(output) == 1
@@ -325,7 +309,7 @@ def test_e2e_text_e4b_dummy():
 
 
 @requires_gemma4_transformers
-def test_e2e_multimodal_26b_dummy():
+def test_e2e_multimodal_26b_dummy() -> None:
     """E2E multimodal: image → vision tower → embedder → LLM → output."""
     import numpy as np
     from PIL import Image
@@ -350,13 +334,7 @@ def test_e2e_multimodal_26b_dummy():
             tokenize=False,
         )
 
-        llm = LLM(
-            dummy_dir,
-            load_format="dummy",
-            attn_backend="FLASHINFER",
-            dtype="bfloat16",
-            kv_cache_config=_KV_CACHE_CONFIG,
-        )
+        llm = LLM(dummy_dir, max_num_tokens=1024, **_E2E_ENGINE_KWARGS)
         with llm:
             img = Image.fromarray(np.random.randint(0, 255, (224, 224, 3), dtype=np.uint8))
             prompt = {

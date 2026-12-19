@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -102,7 +101,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         if self._uses_nvfp4_compress:
             # The base update builds FMHA libraries before the effective cache
             # mode is converted from NVFP4 storage to FP8 execution.
-            self._fmha_manager = FmhaManager(self)
+            self._rebuild_fmha_manager()
 
     def __init__(
         self,
@@ -217,7 +216,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             start_idx = 0
             end_idx = metadata.num_tokens
 
-        sparse_args = replace(forward_args.sparse_runtime_params)
+        sparse_args = forward_args.sparse_runtime_params
         sparse_args.sparse_attn_kv_lens = metadata.sparse_mla_topk_lens[self.compress_ratio][
             start_idx:end_idx
         ]
@@ -235,7 +234,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             self.sparse_attention_config.window_size
             + metadata.max_compressed_indices[self.compress_ratio]
         )
-        return replace(forward_args, sparse_runtime_params=sparse_args)
+        return forward_args
 
     def forward(
         self,
@@ -248,9 +247,8 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
     ):
         forward_args = merge_attention_forward_args(forward_args, kwargs)
         attn_sink = getattr(self, "attn_sink", None)
-        if attn_sink is not None:
-            if forward_args.attention_sinks is None:
-                forward_args = replace(forward_args, attention_sinks=attn_sink.data)
+        if attn_sink is not None and forward_args.attention_sinks is None:
+            forward_args.attention_sinks = attn_sink.data
 
         forward_args = self._prepare_sparse_forward_args(metadata, forward_args)
         return super().forward(q, k, v, metadata, forward_args=forward_args)
@@ -457,6 +455,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             num_compressed_indices = metadata.max_compressed_indices[self.compress_ratio]
             compressed_indices = global_indices[:, -num_compressed_indices:].contiguous()
             if sparse_state is not None:
+                descriptor = sparse_state.layers[layer_idx]
                 if descriptor.scale_buffer_index is None or sparse_state.nvfp4_scratch is None:
                     raise RuntimeError(
                         "Sparse NVFP4 attention requires block scales and gather scratch"

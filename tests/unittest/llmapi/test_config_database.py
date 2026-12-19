@@ -25,9 +25,9 @@ from fastapi.testclient import TestClient
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
-from tensorrt_llm.commands.serve import _apply_fastapi_middlewares
 from tensorrt_llm.commands.serve import main as serve_main
 from tensorrt_llm.llmapi import llm_args as llm_args_module
+from tensorrt_llm.serve.middleware.user_middleware import _apply_fastapi_middlewares
 
 from .yaml_validation_harness import (
     assert_no_default_valued_leaves,
@@ -112,6 +112,13 @@ def _get_default_values_for_config(config_path: Path) -> dict:
     model = entry["model"]
     arch = entry["arch"]
     model_cls = get_registered_model_class(arch)
+    if model_cls is None and model == "moonshotai/Kimi-K3.1-Pro":
+        # The GB300 DEP16 recipe uses a modeling_v2-only architecture.
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__dep.modeling import (
+            ModelingV2KimiK31ProMxfp4Sm103Dep,
+        )
+
+        model_cls = ModelingV2KimiK31ProMxfp4Sm103Dep
     if not model_cls or not hasattr(model_cls, "get_model_defaults"):
         return global_default
 
@@ -155,12 +162,28 @@ def test_database_yaml_config_does_not_disable_kv_cache_block_reuse(config_path:
     _assert_kv_cache_block_reuse_policy(config_dict)
 
 
+def _discriminator_tags_in_use(config_dict: dict) -> list[str]:
+    """Tags of discriminated-union sections that also set other fields.
+
+    Such a section cannot parse without its tag, so it names the member even where a model
+    default selects the same one (Qwen4-Exp defaults `sparse_attention_config` to QSA).
+    """
+    tags = []
+    for section, tag in (("sparse_attention_config", "algorithm"),):
+        value = config_dict.get(section)
+        if isinstance(value, dict) and tag in value and len(value) > 1:
+            tags.append(f"{section}.{tag}")
+    return tags
+
+
 @pytest.mark.part0
 @pytest.mark.parametrize("config_path", ALL_CONFIGS, ids=get_config_id)
 def test_database_yaml_config_does_not_set_default_leaves(config_path: Path):
     config_dict = load_yaml_dict(config_path)
     default_cfg = _get_default_values_for_config(config_path)
-    assert_no_default_valued_leaves(config_dict, default_cfg)
+    assert_no_default_valued_leaves(
+        config_dict, default_cfg, allowlist=_discriminator_tags_in_use(config_dict)
+    )
 
 
 @pytest.mark.part0

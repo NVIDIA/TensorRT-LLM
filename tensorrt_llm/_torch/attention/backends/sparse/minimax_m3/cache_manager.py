@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, MiniMaxM3SparseAttentionConfig
 
 
@@ -1075,7 +1076,7 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         # Native layers run at the target's 128-token pages. trtllm-gen has P128
         # kernels for their dense-GQA shapes but not for every shape, so opt in
         # here rather than in the global allowlist. On SM107 this opt-in is the
-        # only route for these layers: FallbackFmha has no P128 paged-context kernels.
+        # only route for these layers: the native FMHA libraries have no P128 paged-context kernels.
         if self.tokens_per_block == 128:
             # On SM107 the dense layers keep SDPA (see the model's native dense attention
             # setup), so only the shared draft layers need the route there.
@@ -1223,6 +1224,10 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         if guard is not None:
             guard.record(self.host_kv_cache_block_offsets, key=key)
 
+    def forget_block_offsets(self, dst_tensor: torch.Tensor) -> None:
+        """Drop cached unchanged-copy bookkeeping for a retired block-offset buffer."""
+        self._unchanged_copies.pop(dst_tensor.untyped_storage().data_ptr(), None)
+
     def update_resources(self, scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None):
         # Only tree acceptance relocates draft KV, which M3's pool layout cannot do.
         if any(r.py_num_accepted_draft_tokens_indices for r in scheduled_batch.generation_requests):
@@ -1319,6 +1324,21 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
 
     def has_index_value(self, layer_idx: int) -> bool:
         return layer_idx in self._index_v_buffers
+
+    def validate_sleep_config(self, mode: RestoreMode) -> None:
+        """Reject KV sleep with external index-V buffers or sparse KV offload."""
+        if self._index_v_buffers:
+            raise ValueError(
+                "KV_CACHE sleep does not support MiniMaxM3 index-V buffers: they are "
+                "indexed by KV slot outside the native pools, so restored pages would "
+                "not match them."
+            )
+        if self._enable_kv_cache_offload:
+            raise ValueError(
+                "KV_CACHE sleep does not support MiniMax-M3 sparse KV offload. "
+                "Exclude KV_CACHE from the release."
+            )
+        super().validate_sleep_config(mode)
 
     def _kv_slot_geometry(
         self, layer_idx: int, kv_layout: Optional[str] = None
@@ -1883,6 +1903,10 @@ class MiniMaxM3DraftKVCacheView:
             )
         if guard is not None:
             guard.record(self.host_kv_cache_block_offsets, key=key)
+
+    def forget_block_offsets(self, dst_tensor: torch.Tensor) -> None:
+        """Drop cached unchanged-copy bookkeeping for a retired draft block-offset buffer."""
+        self._unchanged_copies.pop(dst_tensor.untyped_storage().data_ptr(), None)
 
 
 def get_minimax_m3_kv_cache_manager_cls():

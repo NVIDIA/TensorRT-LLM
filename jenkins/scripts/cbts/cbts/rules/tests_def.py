@@ -17,7 +17,8 @@ Handles any path under `tests/` whose first component (after the
 `tests/integration/defs/` strip) appears in some YAML entry's namespace.
 For `test_*.py` files, AST scope mapping yields function-level anchors
 (`file::TestC::test_m`) when every changed line lands in a pytest scope;
-otherwise file-level. For Python helpers, direct static imports identify
+otherwise file-level. L0 tests that import a changed test module are also
+selected. For Python helpers, direct static imports identify
 their test-file consumers. Ambiguous helpers and other non-test paths
 (conftest and data files) walk up enclosing directories to the narrowest
 YAML-covered ancestor.
@@ -64,6 +65,13 @@ QA_PERF_HARNESS_SOURCES = {
     f"{DEFS_GIT_PREFIX}perf/utils.py",
 }
 QA_PERF_FUNCTIONAL_TEST = "unittest/others/test_perf_qa_functional.py"
+
+# List a shared MoE helper only if each consumer is a test module with a direct, static import.
+_MOE_SHARED_TEST_HELPERS = {
+    "tests/unittest/_torch/moe/megamoe_ugpu_test_utils.py",
+    "tests/unittest/_torch/moe/megamoe_staging_test_utils.py",
+    "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+}
 
 M3_UNIT_DIR = "unittest/_torch/modeling_v2/models/minimax_m3"
 _M3_SM107_TARGETS = {tp: f"{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_107__tp{tp}" for tp in (2, 4, 8)}
@@ -398,6 +406,15 @@ class TestsDefRule(Rule):
             repo_root / DEFS_GIT_PREFIX,
             module_prefixes=("tests.integration.defs", "defs"),
         )
+        self._test_module_references = RepositoryReferenceIndex(
+            repo_root,
+            module_prefixes=(
+                "tests",
+                "tests.unittest",
+                "tests.integration",
+                "tests.integration.defs",
+            ),
+        )
         self._total_blocks = len(yaml_index.blocks)
         self._acc_class_indexes: Optional[tuple[dict[str, list[str]], dict[str, list[str]]]] = None
         self._acc_reference_consumers: dict[str, set[str]] = {}
@@ -415,6 +432,21 @@ class TestsDefRule(Rule):
         accuracy/references/*.yaml diffs are refined to per-test-class
         anchors via the model-name mapping.
         """
+        if git_path in _MOE_SHARED_TEST_HELPERS:
+            # Keep directory coverage if a helper disappears or another helper imports it.
+            if not (self._repo_root / git_path).is_file():
+                return [yaml_path]
+            anchors = []
+            for path in sorted(self._test_module_references.static_importer_paths(git_path)):
+                if not path.startswith("tests/unittest/") or not Path(path).name.startswith(
+                    "test_"
+                ):
+                    return [yaml_path]
+                key = self.yaml_index.git_path_to_yaml_key(path)
+                if not key or not self.yaml_index.find_match_for_path(key):
+                    return [yaml_path]
+                anchors.append(key)
+            return anchors or [yaml_path]
         if git_path in MODELING_V2_TEST_GROUPS and not Path(git_path).name.startswith("test_"):
             return [yaml_path]
         import_consumers = _direct_test_importers(
@@ -693,6 +725,13 @@ class TestsDefRule(Rule):
             yaml_path = self.yaml_index.git_path_to_yaml_key(git_path)
             qa_perf = git_path in QA_PERF_HARNESS_SOURCES
             basename = PurePosixPath(git_path).name
+            is_test_module = basename.startswith("test_") and basename.endswith(".py")
+            importer_anchors = []
+            if is_test_module:
+                for path in sorted(self._test_module_references.static_importer_paths(git_path)):
+                    if path.startswith("tests/") and PurePosixPath(path).name.startswith("test_"):
+                        if anchor := self.yaml_index.git_path_to_yaml_key(path):
+                            importer_anchors.append(anchor)
             if (
                 not qa_perf
                 and git_path.startswith(DEFS_GIT_PREFIX)
@@ -714,13 +753,10 @@ class TestsDefRule(Rule):
                 if not qa_blocks:
                     # Without the CPU harness test, narrowing cannot protect QA execution.
                     return None
-            if yaml_path is None and not qa_perf:
-                base = git_path.rsplit("/", 1)[-1]
-                if base.startswith("test_") and base.endswith(".py"):
-                    # Standalone test_*.py not referenced by any L0 YAML —
-                    # pytest doesn't auto-import test files into other
-                    # tests, so this file's edits can't affect what L0
-                    # runs. Claim as noop contribution.
+            if yaml_path is None and not qa_perf and not importer_anchors:
+                if is_test_module:
+                    # An unregistered test module with no identified L0 importer
+                    # contributes no test anchors.
                     handled.add(git_path)
                     no_match.add(git_path)
                     continue
@@ -752,16 +788,18 @@ class TestsDefRule(Rule):
                     if yaml_path is not None
                     else []
                 )
-                whole_file = anchors == [yaml_path]
+                include_group = anchors == [yaml_path] or git_path in _MOE_SHARED_TEST_HELPERS
                 # Package-file anchors keep directory scopes at their own level.
                 group_anchors = [
                     path if path.endswith(".py") else f"{path}/__init__.py"
                     for path in MODELING_V2_TEST_GROUPS.get(git_path, ())
                 ]
-                if whole_file:
+                if include_group:
                     anchors = list(dict.fromkeys([*anchors, *group_anchors]))
-                file_bf, _ = lookup_paths_into_block_filters(self.yaml_index, anchors)
-                if group_anchors and not whole_file:
+                file_bf, _ = lookup_paths_into_block_filters(
+                    self.yaml_index, [*anchors, *importer_anchors]
+                )
+                if group_anchors and not include_group:
                     group_bf, _ = lookup_paths_into_block_filters(self.yaml_index, group_anchors)
                     for key, prefixes in group_bf.items():
                         # A scoped anchor still runs a whole registered directory. Keep

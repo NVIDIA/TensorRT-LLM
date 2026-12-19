@@ -36,6 +36,15 @@ pytestmark = pytest.mark.skipif(
 MB = 1 << 20
 
 
+@pytest.fixture(autouse=True)
+def _reset_monitor_providers():
+    from tensorrt_llm._torch.memory.monitor import providers
+
+    providers.clear_registered_providers()
+    yield
+    providers.clear_registered_providers()
+
+
 @pytest.fixture
 def pool():
     p = PagePool.create(slot_sizes=[64 * MB, 64 * MB], device_id=0)
@@ -124,25 +133,45 @@ def test_slot_count_survives_release():
         p.release()
 
 
-def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch, pool, unreleased):
-    from tensorrt_llm._torch.memory.monitor.providers.misc import DwdpPagePoolProvider
+def test_monitor_reports_held_pages_and_lists_failed_releases_apart(monkeypatch, unreleased):
+    import gc
+
+    from tensorrt_llm._torch.memory.monitor import providers
     from tensorrt_llm._torch.memory.monitor.schema import Basis
 
-    provider = DwdpPagePoolProvider()
-    monkeypatch.setattr(provider, "_pool", lambda: pool)
+    local_pool = PagePool.create(slot_sizes=[64 * MB, 64 * MB], device_id=0)
+    try:
+        provider = next(
+            p
+            for p in providers.default_providers()
+            if isinstance(p, providers.DwdpPagePoolProvider)
+        )
+        (entry,) = provider.collect()
+        assert entry.basis is Basis.PHYSICAL_BACKING and entry.size_bytes > 0
 
-    (entry,) = provider.collect()
-    assert entry.basis is Basis.PHYSICAL_BACKING and entry.size_bytes > 0
-
-    _fail_every(monkeypatch, 1)
-    pool.release()
-    held, failed = provider.collect()
-    assert held.size_bytes == 0, "released pages are no longer held"
-    # Whether the GPU still backs these is unknown, so they are listed, not summed.
-    assert failed.size_bytes == unreleased() > 0
-    assert failed.counts_toward_total is False
+        _fail_every(monkeypatch, 1)
+        local_pool.release()
+        assert provider.collect() == []
+        (failed,) = [
+            e
+            for e in providers.collect_all(device_index=0)
+            if e.owner == "dwdp.PagePool, failed to release"
+        ]
+        assert failed.size_bytes == unreleased() > 0
+        assert failed.counts_toward_total is False
+    finally:
+        local_pool.release()
+        del local_pool
+    gc.collect()
 
     # The pool is dropped after release in production; the failed bytes stay visible.
-    monkeypatch.setattr(provider, "_pool", lambda: None)
-    assert provider.available()
-    assert [e.size_bytes for e in provider.collect()] == [unreleased()]
+    assert all(
+        not isinstance(p, providers.DwdpPagePoolProvider) for p in providers.default_providers()
+    )
+    (after_drop,) = [
+        e
+        for e in providers.collect_all(device_index=0)
+        if e.owner == "dwdp.PagePool, failed to release"
+    ]
+    assert after_drop.size_bytes == unreleased() > 0
+    assert after_drop.counts_toward_total is False

@@ -27,6 +27,10 @@ class TransferRequest(SimpleNamespace):
     def __init__(self, rid: int, **overrides) -> None:
         defaults = dict(
             py_request_id=rid,
+            py_request_termination_requested=False,
+            py_request_terminated=False,
+            py_request_resources_released=False,
+            py_request_pp_termination_agreed=False,
             request_id=rid,
             parent_request_id=None,
             is_child=False,
@@ -67,6 +71,10 @@ class TransferRequest(SimpleNamespace):
     def is_generation_only_request(self) -> bool:
         return not self.is_context_only_request
 
+    @property
+    def is_disagg_generation_transmission_complete(self) -> bool:
+        return self.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+
 
 class CoordinatorHarness:
     """One coordinator with its rank-local collaborators.
@@ -76,6 +84,8 @@ class CoordinatorHarness:
     multi-rank tests pass one FakeDist rank (or a stub of one CP rank) per
     harness instead, and that object then defines those sizes.
     """
+
+    taken_fences: list[int]
 
     def __init__(
         self,
@@ -125,6 +135,7 @@ class CoordinatorHarness:
             admission_controller=admission_controller,
             is_kv_manager_v2=is_kv_manager_v2,
             defer_unready_gen_receives=defer_unready_gen_receives,
+            enable_transfer_metrics=True,
         )
 
     def send(self, *requests: TransferRequest) -> None:

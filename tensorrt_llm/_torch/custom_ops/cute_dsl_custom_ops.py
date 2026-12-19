@@ -6,8 +6,9 @@ import functools
 import itertools
 import math
 import os
+import weakref
 from dataclasses import replace
-from typing import ClassVar, List, Optional, Tuple, Type
+from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 
 import torch
 
@@ -21,10 +22,13 @@ from ...math_utils import ceil_div, pad_up
 from ..autotuner import (AutoTuner, BuildStrategy, ConstraintSpec,
                          DistributedTuningStrategy, DynamicTensorSpec,
                          OptimizationProfile, TunableRunner, TuningConfig)
-from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
-                              IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
-                              IS_CUTLASS_DSL_RUBIN_AVAILABLE,
-                              reserved_max_active_clusters, sm_reserve)
+from ..cute_dsl_utils import (
+    IS_CUTLASS_DSL_AVAILABLE,
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE,
+    IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
+    IS_CUTLASS_DSL_RUBIN_AVAILABLE, MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS,
+    MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS, MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
+    reserved_max_active_clusters, sm_reserve)
 from ..locality_domain.autotune import tune_locality_domain_concurrent
 from ..locality_domain.runtime import LocalityDomainRuntime
 from ..locality_domain_utils import (get_current_locality_domain,
@@ -84,6 +88,8 @@ SWIGLU_LIMIT_SCALAR_DISABLED = -1.0
 _CUDA_MAX_GRID_DIM_Z = 65_535
 _CUTEDSL_FC2_N_TILE_SIZE_ENV = "TRTLLM_CUTEDSL_FC2_N_TILE_SIZE"
 _CUTEDSL_FC2_N_TILE_SIZES = (128, 256)
+_F32_MIN_NORMAL = float.fromhex("0x1p-126")
+_F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
 
 # Legacy Rubin ops use a float sentinel for absent SiTU soft-caps.
 # The Blackwell act-fusion op accepts Optional[float] directly.
@@ -95,6 +101,25 @@ def _canonicalize_situ_beta(situ_beta: float) -> Optional[float]:
 
 
 _KIMI_K3_MXFP8_TUNING_BUCKETS = (1, 2, 4, 8, *range(16, 193, 16))
+
+
+def _new_mxfp8_fused_fc12_fc1_scratch(
+        m: int, interm_size: int, sf_vec: int, fc1_a: torch.Tensor,
+        fc1_sfa: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """One call's FC1 intermediate (the FC2 A operand) and its swizzled block
+    scales for the MXFP8 fused FC12 runners: the kernel writes them in FC1 and
+    reads them back in FC2, so they are plain uninitialized scratch.
+
+    Both runners allocate it through their ``new_fc1_scratch`` attribute, so a
+    test can wrap the allocation (e.g. to poison it).
+    """
+    return (
+        torch.empty(m, interm_size, dtype=fc1_a.dtype, device=fc1_a.device),
+        torch.empty(m * interm_size // sf_vec,
+                    dtype=fc1_sfa.dtype,
+                    device=fc1_sfa.device),
+    )
+
 
 # Both dense MXFP8 wrappers pass a scalar one to the CuTe kernel. Keep one
 # read-only tensor per CUDA device so steady-state calls, including CUDA graph
@@ -177,6 +202,58 @@ def _validate_16_byte_aligned_dense_tensor(tensor: torch.Tensor,
                 "16-byte alignment, got "
                 f"shape={tuple(tensor.shape)} and stride={tuple(tensor.stride())}."
             )
+
+
+def _validate_mxfp8_fused_fc12_op_inputs(
+    aligned: Dict[str, torch.Tensor],
+    dense: Dict[str, torch.Tensor],
+    input: torch.Tensor,
+    fc1_weight: torch.Tensor,
+    output: torch.Tensor,
+    token_final_scales: torch.Tensor,
+    top_k: int,
+    hidden_alignment: int,
+) -> None:
+    """Reject what an MXFP8 fused FC12 kernel would silently misread.
+
+    The kernel wrappers build dense row-major layouts from each tensor's
+    ``data_ptr()`` and assume 16-byte alignment for the FP8, scale-factor and
+    output operands, so a strided view or a misaligned slice would scatter
+    into the wrong rows or fault instead of failing. ``aligned`` maps argument
+    names to those operands, ``dense`` to the other tensors handed to the
+    kernel. Only the base pointer must be aligned: the weight scales are a
+    128x4-swizzled buffer whose ``[L, N, K/32]`` view can have rows of any
+    byte width.
+    """
+    for name, tensor in {**aligned, **dense}.items():
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous, got strides "
+                             f"{tuple(tensor.stride())}")
+    for name, tensor in aligned.items():
+        if tensor.data_ptr() % 16 != 0:
+            raise ValueError(
+                f"{name} data pointer must be 16-byte aligned, got "
+                f"data_ptr={tensor.data_ptr()}.")
+    if input.dim() != 2 or output.dim() != 2:
+        raise ValueError("input and output must be 2-D [tokens, hidden], got "
+                         f"{tuple(input.shape)} and {tuple(output.shape)}")
+    hidden = input.size(1)
+    if hidden % hidden_alignment != 0:
+        raise ValueError(f"hidden size {hidden} must be a multiple of "
+                         f"{hidden_alignment}")
+    if fc1_weight.dim() != 3 or fc1_weight.size(2) != hidden:
+        raise ValueError(
+            f"fc1_weight must be [experts, 2 * intermediate, {hidden}], got "
+            f"{tuple(fc1_weight.shape)}")
+    if output.dtype != torch.bfloat16 or output.size(1) != hidden:
+        raise ValueError(f"output must be bfloat16 [tokens, {hidden}], got "
+                         f"{output.dtype} {tuple(output.shape)}")
+    if (token_final_scales.dtype != torch.float32
+            or token_final_scales.shape != (output.size(0), top_k)):
+        raise ValueError("token_final_scales must be float32 "
+                         f"[{output.size(0)}, {top_k}], got "
+                         f"{token_final_scales.dtype} "
+                         f"{tuple(token_final_scales.shape)}")
 
 
 def _canonicalize_swiglu_limit_scalar(swiglu_limit_scalar: float) -> float:
@@ -491,7 +568,8 @@ class GroupedGemmInputsHelper:
             assert (token_selected_experts >= 0).all().item()
         return token_selected_experts
 
-    def inputs_pre_hook(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+    def inputs_pre_hook(self,
+                        inputs: List[torch.Tensor]) -> Sequence[torch.Tensor]:
         a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, num_non_exiting_tiles, *others = inputs
         num_tokens = self.infer_num_tokens(a.size(0))
         num_tokens_per_expert = self.generate_num_tokens_per_expert(
@@ -782,6 +860,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
     import cutlass
     import cutlass.cute as cute
+
+    def _current_cu_stream(tensor: torch.Tensor) -> cuda.CUstream:
+        if tensor.is_cuda:
+            return cuda.CUstream(
+                torch._C._cuda_getCurrentRawStream(tensor.get_device()))
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     from ..kernels.blackwell import fp8_block_scale_low_m_gemm as fp8_low_m
     from ..kernels.blackwell import kimi_k3_attn_res
@@ -2651,10 +2735,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return (self.use_tvm_ffi, 'gelu_fp4out')
 
     # a/b: fp4, scale: fp8, output: fp4 + sfc, fused non-gated GELU(tanh)
-    @torch.library.custom_op(
-        "trtllm::cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell",
+                    mutates_args=())
     def cute_dsl_nvfp4_dense_gemm_gelu_fp4out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -3001,10 +3083,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return c_tensor, raw_sf_tensor
 
     # a/b: fp4, scale: fp8, output: fp4 + raw sf (deferred), fused non-gated GELU(tanh)
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_dense_gemm_gelu_deferred_fp4out_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+        mutates_args=())
     def cute_dsl_nvfp4_dense_gemm_gelu_deferred_fp4out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -3393,10 +3474,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      scaling_vector_size: int = 16,
                      use_expert_counts: bool = False,
                      weights_evict_first: bool = False,
-                     weights_evict_first_max_tokens: int = 0):
+                     weights_evict_first_max_tokens: int = 0,
+                     round_to_bf16_before_reduce: bool = False):
             """``weights_evict_first``: load the expert weights (B / SFB) evict-first. Such a runner serves calls
             of up to ``weights_evict_first_max_tokens`` tokens (the caller's bound; 0: unknown), and its tuning
-            covers row buckets up to that bound whatever the tuning call's rows."""
+            covers row buckets up to that bound whatever the tuning call's rows.
+            ``round_to_bf16_before_reduce``: round each scaled expert output to BF16 and widen it to FP32
+            before the reduction. Requires ``output_dtype=torch.float32``."""
             super().__init__()
             self.num_experts = num_experts
             self.top_k = top_k
@@ -3404,8 +3488,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
             self.local_expert_offset = local_expert_offset
             self.tile_size = tile_size
 
-            assert output_dtype == torch.bfloat16
+            assert output_dtype in (torch.bfloat16, torch.float32)
             self.output_dtype = output_dtype
+            if round_to_bf16_before_reduce and self.output_dtype != torch.float32:
+                raise ValueError(
+                    "round_to_bf16_before_reduce requires output_dtype=torch.float32"
+                )
+            self.round_to_bf16_before_reduce = round_to_bf16_before_reduce
             self.scaling_vector_size = scaling_vector_size
             self.use_expert_counts = use_expert_counts
             if self.use_expert_counts:
@@ -3445,6 +3534,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
             if self.weights_evict_first:
                 runner_id += ("weights_evict_first", )
+            if self.round_to_bf16_before_reduce:
+                runner_id += ("round_to_bf16_before_reduce", )
             return runner_id
 
         def _get_default_tactic(
@@ -3455,6 +3546,27 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 (self.tile_size // 128, 1),
                 False,
             )
+
+        def _is_valid_tactic(self, out_dtype: Type[cutlass.Numeric],
+                             mma_tiler_mn: Tuple[int, int],
+                             cluster_shape_mn: Tuple[int, int], m: int, n: int,
+                             k: int, l: int) -> bool:  # noqa: E741
+            return (n % (mma_tiler_mn[1] * cluster_shape_mn[1]) == 0
+                    and self.__class__.kernel_class.can_implement(
+                        ab_dtype=cutlass.Float4E2M1FN,
+                        sf_dtype=cutlass.Float8E4M3FN,
+                        sf_vec_size=self.scaling_vector_size,
+                        out_dtype=out_dtype,
+                        mma_tiler_mn=mma_tiler_mn,
+                        cluster_shape_mn=cluster_shape_mn,
+                        m=m,
+                        n=n,
+                        k=k,
+                        l=l,
+                        a_major="k",
+                        b_major="k",
+                        out_major="n",
+                    ))
 
         def get_valid_tactics(
             self,
@@ -3479,6 +3591,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             raster_along_m_candidates = [False]
 
             valid_tactics = []
+            out_dtype = (cutlass.Float32 if self.output_dtype == torch.float32
+                         else cutlass.BFloat16)
             for mma_tiler_mn, cluster_shape_mn, raster_along_m in itertools.product(
                     mma_tiler_mn_candidates, cluster_shape_mn_candidates,
                     raster_along_m_candidates):
@@ -3488,21 +3602,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 if (ceil_div(m, mma_tiler_mn[0]) < cluster_shape_mn[0]
                         or ceil_div(n, mma_tiler_mn[1]) < cluster_shape_mn[1]):
                     continue
-                if self.__class__.kernel_class.can_implement(
-                        ab_dtype=cutlass.Float4E2M1FN,
-                        sf_dtype=cutlass.Float8E4M3FN,
-                        sf_vec_size=self.scaling_vector_size,
-                        out_dtype=cutlass.BFloat16,
-                        mma_tiler_mn=mma_tiler_mn,
-                        cluster_shape_mn=cluster_shape_mn,
-                        m=m,
-                        n=n,
-                        k=k,
-                        l=l,
-                        a_major="k",
-                        b_major="k",
-                        out_major="n",
-                ):
+                if self._is_valid_tactic(out_dtype, mma_tiler_mn,
+                                         cluster_shape_mn, m, n, k, l):
                     valid_tactics.append(
                         (mma_tiler_mn, cluster_shape_mn, raster_along_m))
 
@@ -3596,6 +3697,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             assert c.dtype == self.output_dtype
             assert c.dim() == 2
+            if not c.is_contiguous():
+                raise ValueError(
+                    "CuTeDSL grouped GEMM finalize output must be contiguous")
             num_tokens = c.size(0)
             assert c.size(1) == n
             expert_capacity = 0
@@ -3662,13 +3766,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
             token_final_scales_ptr = make_ptr(cutlass.Float32,
                                               token_final_scales.data_ptr(),
                                               cute.AddressSpace.gmem)
-            c_ptr = make_ptr(cutlass.BFloat16,
+            out_dtype = (cutlass.Float32 if self.output_dtype == torch.float32
+                         else cutlass.BFloat16)
+            c_ptr = make_ptr(out_dtype,
                              c.data_ptr(),
                              cute.AddressSpace.gmem,
                              assumed_align=16)
 
-            torch_stream = torch.cuda.current_stream()
-            stream = cuda.CUstream(torch_stream.cuda_stream)
+            stream = _current_cu_stream(a)
 
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
@@ -3677,6 +3782,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self._get_default_tactic())
             assert mma_tiler_mn[
                 0] == self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
+            if not self._is_valid_tactic(out_dtype, mma_tiler_mn,
+                                         cluster_shape_mn, m, n, k, l):
+                mma_tiler_mn, cluster_shape_mn, raster_along_m = (
+                    self._get_default_tactic())
+                if not self._is_valid_tactic(out_dtype, mma_tiler_mn,
+                                             cluster_shape_mn, m, n, k, l):
+                    raise ValueError(
+                        f"Unsupported finalize tactic {(mma_tiler_mn, cluster_shape_mn)} "
+                        f"for N={n} (fc2_n_tile_size_override={self.fc2_n_tile_size_override})"
+                    )
 
             # A kernel class a subclass swaps in need not take the L2 hint. The
             # runner's own weights_evict_first (a model-declared token bound)
@@ -3692,7 +3807,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             cache_key = (self.scaling_vector_size, self.tile_size, mma_tiler_mn,
                          cluster_shape_mn, raster_along_m,
                          self.use_expert_counts, self.num_local_experts,
-                         weight_evict_first)
+                         weight_evict_first, self.output_dtype)
+            if self.round_to_bf16_before_reduce:
+                cache_key += ("round_to_bf16_before_reduce", )
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
                     sf_vec_size=self.scaling_vector_size,
@@ -3704,6 +3821,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     **({
                         "weight_evict_first": True
                     } if weight_evict_first else {}),
+                    **({
+                        "round_to_bf16_before_reduce": True
+                    } if self.round_to_bf16_before_reduce else {}),
                 )
                 # Compute max active clusters on current device
                 hardware_info = cutlass.utils.HardwareInfo()
@@ -3768,10 +3888,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compiled_gemm(*exec_args, stream=stream)
             return c
 
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell",
-        mutates_args=("output", ),
-        device_types="cuda")
+        mutates_args=("output", ))
     def cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -3795,11 +3914,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         weights_evict_first: bool = False,
         weights_evict_first_max_tokens: int = 0,
+        round_to_bf16_before_reduce: bool = False,
     ) -> None:
         """``weights_evict_first``: load the expert weights (B / SFB) with an L2 evict_first policy (same math).
         ``weights_evict_first_max_tokens``: the most tokens of a call that takes ``weights_evict_first`` (the
         caller's bound): that runner is tuned up to it, whatever the tuning call's tokens (0: up to the tuning
-        call's)."""
+        call's).
+        ``round_to_bf16_before_reduce``: round each scaled expert output to BF16 and widen it to FP32 before
+        the reduction. Requires ``output_dtype=torch.float32``."""
         tuner = AutoTuner.get()
         if expert_counts is None and expert_capacity != 0:
             raise ValueError(
@@ -3812,6 +3934,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             if output.size(0) != num_local_experts * expert_capacity:
                 raise ValueError("Expert-major output rows must equal "
                                  "num_local_experts * expert_capacity")
+        if not output.is_contiguous():
+            raise ValueError(
+                "CuTeDSL grouped GEMM finalize output must be contiguous")
 
         runner = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner(
             num_experts,
@@ -3823,7 +3948,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             scaling_vector_size,
             use_expert_counts=expert_counts is not None,
             weights_evict_first=weights_evict_first,
-            weights_evict_first_max_tokens=weights_evict_first_max_tokens)
+            weights_evict_first_max_tokens=weights_evict_first_max_tokens,
+            round_to_bf16_before_reduce=round_to_bf16_before_reduce)
 
         inputs = [
             input, weight, input_scale, weight_scale, alpha, output,
@@ -3865,6 +3991,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         weights_evict_first: bool = False,
         weights_evict_first_max_tokens: int = 0,
+        round_to_bf16_before_reduce: bool = False,
     ) -> None:
         num_tokens = token_final_scales.size(0)
         n = weight.size(1)
@@ -3876,6 +4003,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             raise ValueError(
                 "CuTeDSL grouped GEMM finalize output dtype must match "
                 f"output_dtype={output_dtype}, got {output.dtype}")
+        if not output.is_contiguous():
+            raise ValueError(
+                "CuTeDSL grouped GEMM finalize output must be contiguous")
         if expert_counts is None and expert_capacity != 0:
             raise ValueError(
                 "expert_capacity must be zero when expert_counts is absent")
@@ -4304,7 +4434,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      swiglu_limit_scalar: float = float("inf"),
                      use_expert_counts: bool = False,
                      situ_beta: Optional[float] = None,
-                     situ_linear_beta: Optional[float] = None):
+                     situ_linear_beta: Optional[float] = None,
+                     relu2_clamp: Optional[float] = None,
+                     has_row_scales: bool = False):
             """Initialize the runner.
 
             Args:
@@ -4315,12 +4447,32 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 situ_beta: Gate-side SiTU soft-cap. Required for -- and only
                     valid with -- ``ActivationType.SiTu``.
                 situ_linear_beta: Linear-side SiTU soft-cap, same rule.
+                relu2_clamp: Optional positive normal float32 soft-cap for
+                    ``ActivationType.Relu2`` whose reciprocal is also normal.
+                    It cannot combine with ``swiglu_limit_scalar``.
+                has_row_scales: Whether ``forward`` receives contiguous
+                    float32 ``[orig_m, top_k]`` per-route scales. Sorted
+                    ``Relu2`` inputs only.
             """
             super().__init__()
             self.activation_type = validate_activation_type(activation_type)
             self.is_gated = is_gated_activation(self.activation_type)
             self.situ_beta = situ_beta
             self.situ_linear_beta = situ_linear_beta
+            self.swiglu_limit_scalar = swiglu_limit_scalar
+            self.has_row_scales = has_row_scales
+            if relu2_clamp is not None:
+                if self.activation_type != ActivationType.Relu2:
+                    raise ValueError(
+                        "relu2_clamp requires ActivationType.Relu2")
+                if not _F32_MIN_NORMAL <= relu2_clamp <= _F32_MAX_RECIP_NORMAL:
+                    raise ValueError(
+                        "relu2_clamp and its reciprocal must be normal float32")
+                if self.swiglu_limit_scalar != float("inf"):
+                    raise ValueError(
+                        "relu2_clamp cannot be combined with swiglu_limit")
+            self.relu2_clamp = None if relu2_clamp is None else float(
+                relu2_clamp)
             self.num_experts = num_experts
             self.top_k = top_k
             self.num_local_experts = num_local_experts
@@ -4331,8 +4483,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
             self.tile_size = tile_size
             self.scaling_vector_size = scaling_vector_size
-            self.swiglu_limit_scalar = swiglu_limit_scalar
             self.use_expert_counts = use_expert_counts
+            if self.has_row_scales and (self.use_expert_counts
+                                        or self.activation_type
+                                        != ActivationType.Relu2):
+                raise ValueError("row scales require sorted Relu2 inputs")
             if self.use_expert_counts:
                 if self.top_k != 1:
                     raise ValueError("Expert-count scheduling requires top_k=1")
@@ -4356,7 +4511,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             soft-caps appear: ``swiglu_limit_scalar`` and the two SiTU betas
             are baked in as ``const_expr``, not passed at launch.
             """
-            return (
+            runner_id = (
                 self.num_experts,
                 self.top_k,
                 self.num_local_experts,
@@ -4369,6 +4524,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 self.situ_beta,
                 self.situ_linear_beta,
             )
+            if self.relu2_clamp is not None:
+                runner_id += ("relu2_clamp", self.relu2_clamp)
+            if self.has_row_scales:
+                runner_id += ("has_row_scales", )
+            return runner_id
 
         def get_valid_tactics(
             self,
@@ -4465,16 +4625,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         GatherGroupedGemmInputsHelper.IDX_SHAPE_INFER, 0,
                         helper.gen_tuning_buckets,
                         helper.map_to_tuning_buckets), ),
-                    constraint_specs=(ConstraintSpec(
-                        0, 0, helper.infer_shape_num_tokens),
-                                      ConstraintSpec(
-                                          2, 0, helper.infer_shape_num_tokens),
-                                      ConstraintSpec(
-                                          5, 0,
-                                          helper.infer_shape_max_num_tiles),
-                                      ConstraintSpec(
-                                          6, 0,
-                                          helper.infer_shape_max_num_tiles)),
+                    constraint_specs=(
+                        ConstraintSpec(0, 0, helper.infer_shape_num_tokens),
+                        ConstraintSpec(2, 0, helper.infer_shape_num_tokens),
+                        ConstraintSpec(5, 0, helper.infer_shape_max_num_tiles),
+                        ConstraintSpec(6, 0, helper.infer_shape_max_num_tiles))
+                    + ((ConstraintSpec(10, 0, helper.infer_shape_num_tokens), )
+                       if self.has_row_scales else ()),
                     inputs_pre_hook=helper.inputs_pre_hook,
                     use_cold_l2_cache=True,
                     build_strategy=BuildStrategy.SHARED,
@@ -4509,7 +4666,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             """
             a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, \
                 tile_idx_to_mn_limit, permuted_idx_to_expanded_idx, \
-                num_non_exiting_tiles, global_sf = inputs
+                num_non_exiting_tiles, global_sf = inputs[:10]
 
             # Verify input dtypes and dimensions
             assert a.dtype == torch.float4_e2m1fn_x2
@@ -4525,6 +4682,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             # a.size(0) is orig_m (original input size before gather).
             orig_m, k = a.size(0), a.size(1) * 2
+            token_final_scales_ptr = None
+            if self.has_row_scales:
+                assert len(inputs) == 11
+                token_final_scales = inputs[10]
+                assert token_final_scales.dtype == torch.float32
+                assert token_final_scales.dim() == 2
+                assert token_final_scales.size() == (orig_m, self.top_k)
+                assert token_final_scales.is_contiguous()
+                token_final_scales_ptr = make_ptr(cutlass.Float32,
+                                                  token_final_scales.data_ptr(),
+                                                  cute.AddressSpace.gmem)
+            row_scale_kwargs = ({
+                "token_final_scales_ptr": token_final_scales_ptr
+            } if self.has_row_scales else {})
             expert_capacity = 0
             if self.use_expert_counts:
                 helper = GroupedGemmInputsHelper(
@@ -4627,8 +4798,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             global_sf_ptr = make_ptr(cutlass.Float32, global_sf.data_ptr(),
                                      cute.AddressSpace.gmem)
 
-            torch_stream = torch.cuda.current_stream()
-            stream = cuda.CUstream(torch_stream.cuda_stream)
+            stream = _current_cu_stream(a)
 
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
@@ -4650,7 +4820,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                          self.activation_type, self.swiglu_limit_scalar,
                          self.use_expert_counts, self.num_local_experts,
                          self.situ_beta, self.situ_linear_beta,
-                         weight_evict_first)
+                         weight_evict_first, self.relu2_clamp,
+                         self.has_row_scales)
             # The scheduler warp also zeroes [address, address + bytes).
             zero_args = getattr(self, "zero_args", None)
             zero_kwargs = {}
@@ -4675,6 +4846,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     situ_linear_beta=self.situ_linear_beta,
                     zero_fill=zero_args is not None,
                     weight_evict_first=weight_evict_first,
+                    relu2_clamp=self.relu2_clamp,
+                    has_row_scales=self.has_row_scales,
                 )
                 hardware_info = cutlass.utils.HardwareInfo()
                 max_active_clusters = hardware_info.get_max_active_clusters(
@@ -4709,6 +4882,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     max_active_clusters=max_active_clusters,
                     stream=stream,
                     activation_type=self.activation_type,
+                    **row_scale_kwargs,
                     **zero_kwargs,
                 )
                 self.__class__.kernel_cache[cache_key] = compiled_gemm
@@ -4738,14 +4912,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 expert_capacity,
             ]
 
-            compiled_gemm(*exec_args, stream=stream, **zero_kwargs)
+            compiled_gemm(*exec_args,
+                          stream=stream,
+                          **row_scale_kwargs,
+                          **zero_kwargs)
 
             return c, c_sf
 
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+        mutates_args=())
     def cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -4769,6 +4945,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """CuteDSL-based NVFP4 gather grouped GEMM with activation fusion.
 
@@ -4779,6 +4957,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
         ``situ_beta`` / ``situ_linear_beta`` carry the two SiTU soft-caps, and
         are ``None`` for every other activation. The runner rejects a mismatch
         against ``activation_type`` in either direction.
+
+        ``relu2_clamp``: optional positive normal float32 soft-cap for
+        ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
+        combine with ``swiglu_limit_scalar``.
+        ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
+        per-route scales applied before requantization; sorted ``Relu2``
+        only.
         """
         tuner = AutoTuner.get()
         swiglu_limit_scalar = _canonicalize_swiglu_limit_scalar(
@@ -4806,12 +4991,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
             swiglu_limit_scalar=swiglu_limit_scalar,
             use_expert_counts=expert_counts is not None,
             situ_beta=situ_beta,
-            situ_linear_beta=situ_linear_beta)
+            situ_linear_beta=situ_linear_beta,
+            relu2_clamp=relu2_clamp,
+            has_row_scales=token_final_scales is not None)
         inputs = [
             input, weight, input_scale, weight_scale, alpha,
             tile_idx_to_group_idx, tile_idx_to_mn_limit,
             permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf
         ]
+        if token_final_scales is not None:
+            inputs.append(token_final_scales)
 
         _, best_tactic = tuner.choose_one(
             "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
@@ -4846,9 +5035,21 @@ if IS_CUTLASS_DSL_AVAILABLE:
         scaling_vector_size: int = 16,
         activation_type: int = int(ActivationType.Swiglu),
         swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+        situ_beta: Optional[float] = None,
+        situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """``cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell`` (with its tactic) whose
-        scheduler warp also zeroes the contiguous ``zero_out`` while FC1 runs."""
+        scheduler warp also zeroes the contiguous ``zero_out`` while FC1 runs.
+
+        ``relu2_clamp``: optional positive normal float32 soft-cap for
+        ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
+        combine with ``swiglu_limit_scalar``.
+        ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
+        per-route scales applied before requantization; sorted ``Relu2``
+        only.
+        """
         tuner = AutoTuner.get()
         swiglu_limit_scalar = _canonicalize_swiglu_limit_scalar(
             swiglu_limit_scalar)
@@ -4864,12 +5065,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
             tile_size,
             scaling_vector_size,
             activation_type=ActivationType(activation_type),
-            swiglu_limit_scalar=swiglu_limit_scalar)
+            swiglu_limit_scalar=swiglu_limit_scalar,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            relu2_clamp=relu2_clamp,
+            has_row_scales=token_final_scales is not None)
         inputs = [
             input, weight, input_scale, weight_scale, alpha,
             tile_idx_to_group_idx, tile_idx_to_mn_limit,
             permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf
         ]
+        if token_final_scales is not None:
+            inputs.append(token_final_scales)
         _, best_tactic = tuner.choose_one(
             "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
             [runner],
@@ -4905,6 +5112,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
         scaling_vector_size: int = 16,
         activation_type: int = int(ActivationType.Swiglu),
         swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+        situ_beta: Optional[float] = None,
+        situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return _fake_single_b(input, weight, input_scale, weight_scale, alpha,
                               tile_idx_to_group_idx, tile_idx_to_mn_limit,
@@ -4912,7 +5123,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                               num_non_exiting_tiles, global_sf, num_experts,
                               top_k, num_local_experts, local_expert_offset,
                               tile_size, scaling_vector_size, activation_type,
-                              swiglu_limit_scalar)
+                              swiglu_limit_scalar, None, 0, situ_beta,
+                              situ_linear_beta, relu2_clamp, token_final_scales)
 
     @torch.library.register_fake(
         "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell")
@@ -4939,6 +5151,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Meta-device shapes for the FC1 output and its block scales.
 
@@ -5592,9 +5806,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             return c_tensor
 
     # a/b: fp8, scale: fp32, output: bf16
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_gemm_blackwell",
-                             mutates_args=(),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_gemm_blackwell", mutates_args=())
     def cute_dsl_fp8_gemm_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -5947,9 +6159,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
 
     # a/b: fp8, scale: fp32, output: bf16
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_bmm_blackwell",
-                             mutates_args=("output", ),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_fp8_bmm_blackwell",
+                    mutates_args=("output", ))
     def cute_dsl_fp8_bmm_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -8210,7 +8421,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_row_states"
         _buf_prefix = "sp_mcta_"
         _kernel_class = SinglePassMultiCTARadixTopKKernel
@@ -8416,20 +8627,23 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compiled_kernel = cls.kernel_cache[key]
             reserve = torch.cuda.is_current_stream_capturing()
 
-            # Allocate row_states once with num_sms rows — large enough for
-            # any ctas_per_group config because group_id < num_groups
-            # <= num_sms // ctas_per_group <= num_sms.  The kernel resets
-            # the slots it used at end-of-kernel, so the buffer stays clean
-            # across calls without re-zeroing (FlashInfer pattern).
-            # extra buffer: 148 * 770 * 4 bytes = 452960 bytes = 440 KB
+            # Size row_states for num_sms rows — large enough for any
+            # ctas_per_group config because group_id < num_groups
+            # <= num_sms // ctas_per_group <= num_sms (148 * 770 * 4 bytes
+            # ~= 440 KB). The kernel resets the slots it used at end-of-kernel,
+            # so each underlying storage only needs zeroing before its first
+            # launch. A zero recorded during CUDA graph capture executes only
+            # on replay, so only an eager zero marks the storage initialized.
             buf_name = cls._row_states_buffer_name
             row_states = cls.buffers.get_buffer([num_sms, cls._state_size],
                                                 torch.int32,
                                                 buffer_name=buf_name,
                                                 reserve_buffer=reserve)
-            if not cls._row_states_initialized:
+            row_states_storage = row_states.untyped_storage()
+            if row_states_storage not in cls._initialized_row_states_storages:
                 row_states.zero_()
-                cls._row_states_initialized = True
+                if not reserve:
+                    cls._initialized_row_states_storages.add(row_states_storage)
 
             # Allocate outputs
             if output_indices is not None:
@@ -8473,7 +8687,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_cluster_row_states"
         _buf_prefix = "sp_mcta_cluster_"
         _kernel_class = SinglePassMultiCTARadixTopKClusterKernel
@@ -9886,6 +10100,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from ..attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
         is_uneven_split, legal_atoms, validate_atom_split)
 
+    @functools.lru_cache(maxsize=128, typed=True)
+    def _validated_atom_split(next_n: int, num_heads: int,
+                              num_next_n_atoms: int, atom: Optional[int],
+                              max_n_tile: int) -> Tuple[int, bool]:
+        resolved_atom = validate_atom_split(
+            next_n, num_heads, num_next_n_atoms, atom,
+            legal_atoms(num_heads, max_n_tile, 8))
+        return resolved_atom, is_uneven_split(next_n, num_next_n_atoms,
+                                              resolved_atom)
+
     class CuteDSLPagedMQALogitsRunner:
         """Runner for CuTe DSL FP8 Paged MQA Logits kernel (SM100 family).
 
@@ -10048,9 +10272,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 logits: [B*next_n, max_context_len] output_dtype
             """
             B, next_n, H, D = q.shape
-            atom = validate_atom_split(next_n, H, num_next_n_atoms, atom,
-                                       legal_atoms(H, 256, 8))
-            uneven = is_uneven_split(next_n, num_next_n_atoms, atom)
+            atom, uneven = _validated_atom_split(next_n, H, num_next_n_atoms,
+                                                 atom, 256)
             exp_B = B * num_next_n_atoms
             N = atom * H
             phys_block_kv = kv_fused.shape[1]
@@ -10106,9 +10329,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      context_lens, schedule_meta, num_phys_blocks, exp_B)
             return logits
 
-    @torch.library.custom_op("trtllm::cute_dsl_fp8_paged_mqa_logits",
-                             mutates_args=(),
-                             device_types="cuda")
+    # Guard the one-time debug log below.
+    _logged_fp8_paged_mqa_logits_inputs = False
+
+    @fast_custom_op(
+        "trtllm::cute_dsl_fp8_paged_mqa_logits",
+        mutates_args=(),
+        direct_eager=True,
+    )
     def cute_dsl_fp8_paged_mqa_logits(
         q: torch.Tensor,
         kv_fused: torch.Tensor,
@@ -10124,25 +10352,49 @@ if IS_CUTLASS_DSL_AVAILABLE:
         num_next_n_atoms: int = 1,
         atom: Optional[int] = None,
     ) -> torch.Tensor:
+        """Run the SM100-family CuTe DSL FP8 paged MQA logits kernel.
+
+        Args:
+            q: Query tensor ``[B, next_n, H, D]`` in FP8 (``float8_e4m3fn``).
+            kv_fused: Paged FP8 KV cache ``[num_blocks, phys_block_kv, 1, D + 4]`` ``uint8``.
+            weights: Per-head weights ``[B * next_n, H]`` ``float32``.
+            context_lens: Per-sequence context lengths ``[B]`` ``int32``.
+            block_table: Paged KV block table ``[B, max_blocks]`` ``int32``.
+            schedule_meta: Persistent-scheduler metadata ``[num_sms + 1, 2]`` ``int32``.
+            max_context_len: Maximum context length in tokens.
+            num_epi_subtiles: Epilogue sub-tile count (1, 2, or 4).
+            epi_dtype: Epilogue compute dtype.
+            acc_dtype: MMA accumulator dtype.
+            output_dtype: Output logits dtype.
+            num_next_n_atoms: Number of in-kernel ``next_n`` split atoms.
+            atom: Fixed tile width, required when ``num_next_n_atoms`` does not divide ``next_n``.
+
+        Returns:
+            Logits view ``[B * next_n, max_context_len]`` of ``output_dtype`` backed by the
+            shared ``cute_dsl_mqa_logits`` arena buffer (overwritten by the next call).
+        """
+        global _logged_fp8_paged_mqa_logits_inputs
         if not is_sm_100f():
             raise ValueError(
                 f"CuteDSL: SM version {get_sm_version()} is not supported. "
                 f"CuteDSL FP8 Paged MQA Logits only supports SM 100 family.")
-        # Caller (dsa.py) prepares all tensors with metadata-guaranteed
-        # dtype/shape; skip per-call validation to keep decode-hot-path
-        # latency low. Log inputs once for debugging.
-        logger.info_once(
-            f"cute_dsl_fp8_paged_mqa_logits inputs: "
-            f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
-            f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
-            f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
-            f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
-            f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
-            f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
-            f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
-            f"epi_dtype={epi_dtype} acc_dtype={acc_dtype} output_dtype={output_dtype}",
-            key="cute_dsl_fp8_paged_mqa_logits_inputs",
-        )
+        # Caller (sparse/dsa/indexer.py) prepares all tensors
+        # with metadata-guaranteed dtype/shape; skip per-call validation to keep
+        # decode-hot-path latency low.
+        # Manually log once so the heavy f-string expression is not evaluated every time.
+        if not _logged_fp8_paged_mqa_logits_inputs:
+            _logged_fp8_paged_mqa_logits_inputs = True
+            logger.info(
+                f"cute_dsl_fp8_paged_mqa_logits inputs: "
+                f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
+                f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
+                f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
+                f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
+                f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
+                f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
+                f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
+                f"epi_dtype={epi_dtype} acc_dtype={acc_dtype} output_dtype={output_dtype}",
+            )
         return CuteDSLPagedMQALogitsRunner.forward(
             q,
             kv_fused,
@@ -10312,9 +10564,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             by exactly one of them, so the scores do not depend on it.
 
             The compile allocates, so it must not land inside a CUDA graph
-            capture. It does not: CUDAGraphRunner.capture runs eager warmup
-            forwards first, and those cover every geometry the graphs it then
-            captures will replay.
+            capture. It does not: before any capture, the warmup-only pass runs
+            an eager forward of every geometry the captured graphs replay.
             """
             _, num_heads, head_dim = idx_q.shape
             key = (idx_q.dtype, num_heads, max_decode_query_len, head_dim,
@@ -10795,7 +11046,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              c_tensor.data_ptr(),
                              cute.AddressSpace.gmem,
                              assumed_align=16)
-            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            stream = _current_cu_stream(a_tensor)
 
             cache_key = (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn,
                          raster_along, swizzle_size)
@@ -10844,9 +11095,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         assert output.stride(2) == 1, "output N dim must be contiguous"
 
     # a/b: bf16, output: fp8 e4m3 (scale 1.0), possibly a strided column slice
-    @torch.library.custom_op("trtllm::cute_dsl_bf16_bmm_fp8out_blackwell",
-                             mutates_args=("output", ),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_bf16_bmm_fp8out_blackwell",
+                    mutates_args=("output", ))
     def cute_dsl_bf16_bmm_fp8out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -11217,6 +11467,879 @@ if IS_CUTLASS_DSL_AVAILABLE:
             "CuTe DSL bf16 gemm output dtype must be bf16 or fp32"
         assert output.shape == (
             m, n), "CuTe DSL bf16 gemm output shape is incorrect"
+
+    # ----------------------------------------------------------------
+    # Blackwell (SM100/SM103) MXFP8 fused FC12 MoE: gather + FC1 GEMM + SwiGLU
+    # + MXFP8 requant + FC2 GEMM + top-k finalize in ONE persistent kernel.
+    # SM100 port of the Rubin kernel below; same op contract and inputs.
+    # ----------------------------------------------------------------
+    if IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+        # As for the Rubin kernel below: a build that passes the cute_dsl_utils
+        # probe but lacks something else the vendored kernel imports disables
+        # this op instead of breaking the import of every CuTe DSL op.
+        try:
+            from ..kernels.blackwell.utils import \
+                TRTLLM_ENABLE_PDL as _BW_TRTLLM_ENABLE_PDL
+            from ..kernels.blackwell.utils import make_ptr as _bw_make_ptr
+            from ..moe.kernels.blackwell.blackwell_contiguous_grouped_blockscaled_gemm_fused_fc12_mxfp8 import \
+                Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel
+            from ..moe.kernels.blackwell.blackwell_contiguous_grouped_blockscaled_gemm_fused_fc12_mxfp8 import \
+                validate_l2_atomic_descriptor_bounds as \
+                _bw_validate_l2_atomic_descriptor_bounds
+        except (ImportError, AttributeError) as e:
+            logger.warning(
+                "The installed CuTe DSL cannot build the Blackwell MXFP8 fused "
+                f"FC12 MoE kernel ({e!r}); MXFP8 CuTe DSL MoE on SM100/SM103 is "
+                "disabled")
+            IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
+            from .. import cute_dsl_utils
+            cute_dsl_utils.IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE = False
+            cute_dsl_utils.MXFP8_FUSED_FC12_BLACKWELL_UNAVAILABLE_REASON = (
+                "importing the Blackwell MXFP8 fused FC12 kernel failed: "
+                f"{e!r}")
+
+    if IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE:
+        # MXFP8: E4M3 operands with UE8M0 scales over 32 elements.
+        MXFP8_FUSED_FC12_BW_SF_VEC_SIZE = 32
+
+        class Sm100Mxfp8FusedFc12InputsHelper(GatherGroupedGemmInputsHelper):
+            """Autotuning helper for the Blackwell fused FC12 MoE op.
+
+            Same input layout as the Rubin op (see the Rubin helper below):
+            inputs 0..9 are the FC1 gather operands (the parent's moe_sort
+            regeneration is reused verbatim), 10..14 the FC2 operands, the
+            accumulated output and the routing scales.
+            """
+            IDX_FC2_B = 10
+            IDX_FC2_SFB = 11
+            IDX_FC2_ALPHA = 12
+            IDX_OUTPUT = 13
+            IDX_ROUTING = 14
+
+            def inputs_pre_hook(
+                    self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+                fc1_prefix = list(
+                    super().inputs_pre_hook(list(inputs[:10]) +
+                                            [None, None]))[:10]
+                permuted = fc1_prefix[self.IDX_PERMUTED_IDX_TO_EXPANDED_IDX]
+                num_tokens = self.infer_num_tokens(permuted.size(0))
+                output = inputs[self.IDX_OUTPUT]
+                routing = inputs[self.IDX_ROUTING]
+                return (
+                    *fc1_prefix,
+                    inputs[self.IDX_FC2_B],
+                    inputs[self.IDX_FC2_SFB],
+                    inputs[self.IDX_FC2_ALPHA],
+                    output.new_zeros((num_tokens, output.size(1))),
+                    routing.new_ones((num_tokens, routing.size(1))),
+                )
+
+        class Sm100Mxfp8FusedFc12MoeRunner(TunableRunner):
+            """Blackwell (SM100/SM103) runner for the MXFP8 fused FC1+FC2 MoE kernel.
+
+            Same contract as ``Sm107Mxfp8FusedFc12MoeRunner`` (pre-zeroed
+            ``output`` that the finalize accumulates into, linear activation
+            scales, 128x4 swizzled weight scales, gate/up interleave at
+            granularity 64, ``hidden % 512 == 0``, routing tile == MMA tile M).
+
+            Tactic: ``(mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
+            stream_weights, fc1_prefetch_ktiles, fc2_prefetch_ktiles,
+            sparse_gather)``. The first four match the Rubin tactic
+            (``mma_tiler_m == mma_inst_m == tile_size``, ``mma_n in {128,
+            256}``, ``cluster_shape_mn == (cta_group, 1)``); the K tile is
+            fixed at 128 (256 measured 8-12% slower on GB300). The last four
+            are the GB300-measured policies the autotuner picks per token
+            bucket: weight L2 evict_first streaming, L2 prefetch distances of
+            the TMA weight warp for FC1/FC2, and skipping padded 16-row gather
+            groups. Decode buckets favour ``(True, 2, 2, True)``; prefill
+            buckets ``(False, 0, 0, False)`` with the 2CTA 256x256 tile.
+            """
+            # Bound here: a failed import above clears the availability flag.
+            kernel_class = Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel  # pyrefly: ignore[unbound-name]
+            kernel_cache = dict()
+            tuning_config_cache = dict()
+            sf_vec_size = MXFP8_FUSED_FC12_BW_SF_VEC_SIZE
+            # FP8 UMMA_K is 64; the CTA K tile is one 128-byte atom.
+            mma_inst_k = 64
+            mma_tiler_k_candidates = (128, )
+            mma_n_candidates = (128, 256)
+            scheduler_candidates = ("l2_atomic", "static")
+            # (stream_weights, fc1_prefetch_ktiles, fc2_prefetch_ktiles, sparse_gather)
+            policy_candidates = (
+                (True, 2, 2, True),
+                (True, 0, 2, True),
+                (True, 0, 0, False),
+                (False, 0, 0, False),
+            )
+            supported_sm_versions = MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS
+            # The FC1 SFA gather fetches 16-byte chunks of scales per row.
+            fc1_k_alignment = 16 * MXFP8_FUSED_FC12_BW_SF_VEC_SIZE
+            # FC1 intermediate and its scales, allocated per call.
+            new_fc1_scratch = staticmethod(_new_mxfp8_fused_fc12_fc1_scratch)
+
+            def __init__(
+                self,
+                num_experts: int,
+                top_k: int,
+                num_local_experts: int,
+                local_expert_offset: int,
+                tile_size: int,
+                swiglu_limit: float = float("inf")) -> None:
+                super().__init__()
+                self.num_experts = num_experts
+                self.top_k = top_k
+                self.num_local_experts = num_local_experts
+                self.local_expert_offset = local_expert_offset
+                self.tile_size = tile_size
+                swiglu_limit = float(swiglu_limit)
+                self.swiglu_limit = swiglu_limit if swiglu_limit >= 0 else float(
+                    "inf")
+                if (sm_version :=
+                        get_sm_version()) not in self.supported_sm_versions:
+                    raise ValueError(
+                        f"{self.__class__.kernel_class.__name__} supports SM "
+                        f"{self.supported_sm_versions} (data-center Blackwell) "
+                        f"only, but got SM {sm_version}")
+                if self.tile_size not in (128, 256):
+                    raise ValueError(
+                        f"{self.__class__.kernel_class.__name__} supports "
+                        f"tile_size 128 and 256 only, but got {self.tile_size}")
+
+            def unique_id(self) -> Tuple[int, int, int, int, int, float]:
+                return (
+                    self.num_experts,
+                    self.top_k,
+                    self.num_local_experts,
+                    self.local_expert_offset,
+                    self.tile_size,
+                    self.swiglu_limit,
+                )
+
+            @property
+            def cta_group(self) -> int:
+                return self.tile_size // 128
+
+            def _default_tactic(self) -> Tuple:
+                return (
+                    (self.tile_size, 128, 128),
+                    (self.tile_size, 128, self.mma_inst_k),
+                    (self.cta_group, 1),
+                    "l2_atomic",
+                    True,
+                    2,
+                    2,
+                    True,
+                )
+
+            @staticmethod
+            def _normalize_tactic(tactic: Sequence) -> Tuple:
+                """Tuple form of a tactic read back from JSON or a string."""
+                if len(tactic) != 8:
+                    raise ValueError(
+                        "Blackwell MXFP8 fused FC12 tactic needs 8 elements "
+                        "(mma_tiler, mma_inst_shape, cluster_shape_mn, "
+                        "scheduler, stream_weights, fc1_prefetch_ktiles, "
+                        f"fc2_prefetch_ktiles, sparse_gather), got {tactic!r}")
+                (mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
+                 stream_weights, fc1_prefetch, fc2_prefetch,
+                 sparse_gather) = tactic
+                return (tuple(int(v) for v in mma_tiler),
+                        tuple(int(v) for v in mma_inst_shape),
+                        tuple(int(v) for v in cluster_shape_mn), str(scheduler),
+                        bool(stream_weights), int(fc1_prefetch),
+                        int(fc2_prefetch), bool(sparse_gather))
+
+            def _is_tactic_feasible(
+                    self,
+                    mma_tiler: Tuple[int, int, int],
+                    mma_inst_shape: Tuple[int, int, int],
+                    cluster_shape_mn: Tuple[int, int],
+                    scheduler: str,
+                    m: int,
+                    fc1_n: int,
+                    k: int,
+                    l: int,  # noqa: E741
+                    fc2_n: int,
+                    fc2_k: int) -> bool:
+                if not self.__class__.kernel_class.can_implement(
+                        a_dtype=cutlass.Float8E4M3FN,
+                        b_dtype=cutlass.Float8E4M3FN,
+                        sf_dtype=cutlass.Float8E8M0FNU,
+                        sf_vec_size=self.sf_vec_size,
+                        fc1_c_dtype=cutlass.Float8E4M3FN,
+                        fc2_c_dtype=cutlass.BFloat16,
+                        mma_inst_shape=mma_inst_shape,
+                        mma_tiler=mma_tiler,
+                        cluster_shape_mn=cluster_shape_mn,
+                        fc1_gemm_shape=(m, fc1_n, k, l),
+                        fc2_gemm_shape=(m, fc2_n, fc2_k, l),
+                        a_major="k",
+                        b_major="k",
+                        fc1_c_major="n",
+                        fc2_c_major="n",
+                ):
+                    return False
+                if scheduler == "l2_atomic" and (cluster_shape_mn[0] *
+                                                 cluster_shape_mn[1]) > 1:
+                    cta_tile_m = mma_tiler[0] // self.cta_group
+                    try:
+                        _bw_validate_l2_atomic_descriptor_bounds(
+                            phase="FC1",
+                            gemm_shape=(m, fc1_n // 2, 1),
+                            cta_tile_shape_mnk=(cta_tile_m, mma_tiler[1] // 2,
+                                                mma_tiler[2]))
+                        _bw_validate_l2_atomic_descriptor_bounds(
+                            phase="FC2",
+                            gemm_shape=(m, fc2_n, 1),
+                            cta_tile_shape_mnk=(cta_tile_m, mma_tiler[1],
+                                                mma_tiler[2]))
+                    except ValueError:
+                        return False
+                return True
+
+            def get_valid_tactics(
+                self,
+                inputs: List[torch.Tensor],
+                profile: OptimizationProfile,
+                **kwargs,
+            ) -> List[Tuple]:
+                (fc1_a, fc1_b, fc1_sfa, fc1_sfb, fc1_alpha,
+                 tile_idx_to_group_idx, tile_idx_to_mn_limit,
+                 permuted_idx_to_expanded_idx, num_non_exiting_tiles,
+                 fc1_norm_const, fc2_b, *_) = inputs
+                m = permuted_idx_to_expanded_idx.size(0)
+                k = fc1_a.size(1)
+                l, fc1_n = fc1_b.size(0), fc1_b.size(1)  # noqa: E741
+                fc2_n, fc2_k = fc2_b.size(1), fc2_b.size(2)
+                mma_m = self.tile_size
+                cluster_shape_mn = (self.cta_group, 1)
+                valid_tactics = []
+                for mma_n, mma_tiler_k, scheduler in itertools.product(
+                        self.mma_n_candidates, self.mma_tiler_k_candidates,
+                        self.scheduler_candidates):
+                    if fc1_n % mma_n != 0 or fc2_n % mma_n != 0:
+                        continue
+                    if k % mma_tiler_k != 0 or fc2_k % mma_tiler_k != 0:
+                        continue
+                    mma_tiler = (mma_m, mma_n, mma_tiler_k)
+                    mma_inst_shape = (mma_m, mma_n, self.mma_inst_k)
+                    if not self._is_tactic_feasible(
+                            mma_tiler, mma_inst_shape, cluster_shape_mn,
+                            scheduler, m, fc1_n, k, l, fc2_n, fc2_k):
+                        continue
+                    for policy in self.policy_candidates:
+                        valid_tactics.append(
+                            (mma_tiler, mma_inst_shape, cluster_shape_mn,
+                             scheduler, *policy))
+                logger.debug(
+                    f"CuteDSL Blackwell MXFP8 FusedFC12: Found {len(valid_tactics)} "
+                    f"valid tactics for M={m}, FC1_N={fc1_n}, FC2_N={fc2_n}, "
+                    f"K={k}, L={l}")
+                return valid_tactics
+
+            def get_tuning_config(self) -> TuningConfig:
+                key = self.unique_id()
+                if key not in self.__class__.tuning_config_cache:
+                    helper = Sm100Mxfp8FusedFc12InputsHelper(
+                        self.num_experts, self.top_k, self.num_local_experts,
+                        self.local_expert_offset, self.tile_size)
+                    self.__class__.tuning_config_cache[key] = TuningConfig(
+                        dynamic_tensor_specs=(DynamicTensorSpec(
+                            GatherGroupedGemmInputsHelper.IDX_SHAPE_INFER, 0,
+                            helper.gen_tuning_buckets,
+                            helper.map_to_tuning_buckets), ),
+                        constraint_specs=(
+                            ConstraintSpec(0, 0, helper.infer_shape_num_tokens),
+                            ConstraintSpec(2, 0, helper.infer_shape_num_tokens),
+                            ConstraintSpec(5, 0,
+                                           helper.infer_shape_max_num_tiles),
+                            ConstraintSpec(6, 0,
+                                           helper.infer_shape_max_num_tiles),
+                            ConstraintSpec(helper.IDX_OUTPUT, 0,
+                                           helper.infer_shape_num_tokens),
+                            ConstraintSpec(helper.IDX_ROUTING, 0,
+                                           helper.infer_shape_num_tokens),
+                        ),
+                        inputs_pre_hook=helper.inputs_pre_hook,
+                    )
+                return self.__class__.tuning_config_cache[key]
+
+            def forward(self, inputs: List[torch.Tensor],
+                        tactic: Optional[tuple], **kwargs) -> torch.Tensor:
+                (fc1_a, fc1_b, fc1_sfa, fc1_sfb, fc1_alpha,
+                 tile_idx_to_group_idx, tile_idx_to_mn_limit,
+                 permuted_idx_to_expanded_idx, num_non_exiting_tiles,
+                 fc1_norm_const, fc2_b, fc2_sfb, fc2_alpha, output,
+                 token_final_scales) = inputs
+                assert fc1_a.dtype == torch.float8_e4m3fn and fc1_a.dim() == 2
+                assert fc1_b.dtype == torch.float8_e4m3fn and fc1_b.dim() == 3
+                assert fc2_b.dtype == torch.float8_e4m3fn and fc2_b.dim() == 3
+                assert fc1_sfa.dtype == torch.uint8 and fc1_sfa.dim() == 2
+                assert fc1_sfb.dtype == torch.uint8 and fc1_sfb.dim() == 3
+                assert fc2_sfb.dtype == torch.uint8 and fc2_sfb.dim() == 3
+                assert fc1_alpha.dtype == torch.float32 and fc1_alpha.dim() == 1
+                assert fc2_alpha.dtype == torch.float32 and fc2_alpha.dim() == 1
+                assert fc1_norm_const.dtype == torch.float32
+                assert fc1_norm_const.numel() == 1
+                assert output.dtype == torch.bfloat16 and output.dim() == 2
+                assert token_final_scales.dtype == torch.float32
+
+                sf_vec = self.sf_vec_size
+                orig_m, k = fc1_a.size(0), fc1_a.size(1)
+                m = permuted_idx_to_expanded_idx.size(0)
+                l, fc1_n = fc1_b.size(0), fc1_b.size(1)  # noqa: E741
+                interm_size = fc1_n // 2
+                fc2_n, fc2_k = fc2_b.size(1), fc2_b.size(2)
+                num_tokens = output.size(0)
+                num_tiles = m // self.tile_size
+                assert fc1_b.size(2) == k
+                assert fc2_k == interm_size, (
+                    f"FC2 K ({fc2_k}) must equal the FC1 intermediate "
+                    f"({interm_size})")
+                assert fc2_n == k, (
+                    f"FC2 N ({fc2_n}) must equal the FC1 K / hidden size ({k})")
+                assert k % self.fc1_k_alignment == 0, (
+                    f"hidden size {k} must be a multiple of "
+                    f"{self.fc1_k_alignment}")
+                assert fc1_n % 128 == 0 and interm_size % 128 == 0
+                assert m % self.tile_size == 0 and m % 128 == 0
+                scale_k = k // sf_vec
+                fc2_scale_k = fc2_k // sf_vec
+                assert fc1_sfa.size() == (orig_m, scale_k)
+                assert fc1_sfb.size() == (l, fc1_n, scale_k)
+                assert fc2_sfb.size() == (l, fc2_n, fc2_scale_k)
+                assert fc1_alpha.size(0) == l and fc2_alpha.size(0) == l
+                assert tile_idx_to_group_idx.dtype == torch.int32
+                assert tile_idx_to_group_idx.size() == (num_tiles, )
+                assert tile_idx_to_mn_limit.dtype == torch.int32
+                assert tile_idx_to_mn_limit.size() == (num_tiles, )
+                assert permuted_idx_to_expanded_idx.dtype == torch.int32
+                assert num_non_exiting_tiles.dtype == torch.int32
+                assert num_non_exiting_tiles.numel() == 1
+                assert output.size(1) == fc2_n
+                assert token_final_scales.size() == (num_tokens, self.top_k)
+
+                # The fallback tactic is -1 (or None).
+                (mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
+                 stream_weights, fc1_prefetch, fc2_prefetch,
+                 sparse_gather) = (self._normalize_tactic(tactic) if isinstance(
+                     tactic, (tuple, list)) else self._default_tactic())
+                assert mma_tiler[0] == self.tile_size, (
+                    f"Tactic ({tactic}) is incompatible with tile size "
+                    f"({self.tile_size})")
+
+                # FC1 intermediate (FC2 A operand) and its swizzled block
+                # scales: written and re-read by the kernel, so plain scratch.
+                fc1_c, fc1_sfc = type(self).new_fc1_scratch(
+                    m, interm_size, sf_vec, fc1_a, fc1_sfa)
+                # Per-launch zeroed workspace: FC1->FC2 readiness counters (one
+                # per 128-row M tile) and the two L2-atomic work-ID counters on
+                # their own 128 B lines.
+                num_ready = m // 128
+                ready_words = (num_ready + 31) // 32 * 32
+                workspace = torch.zeros(ready_words + 64,
+                                        dtype=torch.int32,
+                                        device=fc1_a.device)
+                fc1_ready = workspace[:num_ready]
+                fc1_scheduler_counter = workspace[ready_words:ready_words + 1]
+                fc2_scheduler_counter = workspace[ready_words + 32:ready_words +
+                                                  33]
+
+                def _e4m3_ptr(t: torch.Tensor) -> cute.Pointer:
+                    return _bw_make_ptr(cutlass.Float8E4M3FN,
+                                        t.data_ptr(),
+                                        cute.AddressSpace.gmem,
+                                        assumed_align=16)
+
+                def _ue8m0_ptr(t: torch.Tensor) -> cute.Pointer:
+                    return _bw_make_ptr(cutlass.Float8E8M0FNU,
+                                        t.data_ptr(),
+                                        cute.AddressSpace.gmem,
+                                        assumed_align=16)
+
+                def _f32_ptr(t: torch.Tensor) -> cute.Pointer:
+                    return _bw_make_ptr(cutlass.Float32, t.data_ptr(),
+                                        cute.AddressSpace.gmem)
+
+                def _i32_ptr(t: torch.Tensor) -> cute.Pointer:
+                    return _bw_make_ptr(cutlass.Int32, t.data_ptr(),
+                                        cute.AddressSpace.gmem)
+
+                fc1_a_ptr = _e4m3_ptr(fc1_a)
+                fc1_b_ptr = _e4m3_ptr(fc1_b)
+                fc1_c_ptr = _e4m3_ptr(fc1_c)
+                fc1_sfa_ptr = _ue8m0_ptr(fc1_sfa)
+                fc1_sfb_ptr = _ue8m0_ptr(fc1_sfb)
+                fc1_sfc_ptr = _ue8m0_ptr(fc1_sfc)
+                fc1_norm_const_ptr = _f32_ptr(fc1_norm_const)
+                fc1_alpha_ptr = _f32_ptr(fc1_alpha)
+                fc2_alpha_ptr = _f32_ptr(fc2_alpha)
+                tile_idx_to_group_idx_ptr = _i32_ptr(tile_idx_to_group_idx)
+                tile_idx_to_mn_limit_ptr = _i32_ptr(tile_idx_to_mn_limit)
+                permuted_idx_to_expanded_idx_ptr = _i32_ptr(
+                    permuted_idx_to_expanded_idx)
+                num_non_exiting_tiles_ptr = _i32_ptr(num_non_exiting_tiles)
+                fc1_ready_ptr = _i32_ptr(fc1_ready)
+                fc1_scheduler_counter_ptr = _i32_ptr(fc1_scheduler_counter)
+                fc2_scheduler_counter_ptr = _i32_ptr(fc2_scheduler_counter)
+                fc2_b_ptr = _e4m3_ptr(fc2_b)
+                fc2_sfb_ptr = _ue8m0_ptr(fc2_sfb)
+                output_ptr = _bw_make_ptr(cutlass.BFloat16,
+                                          output.data_ptr(),
+                                          cute.AddressSpace.gmem,
+                                          assumed_align=16)
+                token_final_scales_ptr = _f32_ptr(token_final_scales)
+
+                torch_stream = torch.cuda.current_stream()
+                stream = cuda.CUstream(torch_stream.cuda_stream)
+                max_active_clusters = get_max_activate_clusters(
+                    cluster_shape_mn[0] * cluster_shape_mn[1])
+                cache_key = (self.tile_size, self.top_k, mma_tiler,
+                             mma_inst_shape, cluster_shape_mn, scheduler,
+                             stream_weights, fc1_prefetch, fc2_prefetch,
+                             sparse_gather, self.swiglu_limit,
+                             max_active_clusters)
+                if cache_key not in self.__class__.kernel_cache:
+                    gemm = self.__class__.kernel_class(
+                        self.sf_vec_size,
+                        mma_inst_shape,
+                        mma_tiler,
+                        cluster_shape_mn,
+                        True,  # vectorized_f32
+                        topk=self.top_k,
+                        use_pdl=_BW_TRTLLM_ENABLE_PDL,
+                        swiglu_limit=self.swiglu_limit,
+                        scheduler=scheduler,
+                        stream_weights=stream_weights,
+                        sparse_gather=sparse_gather,
+                        weight_prefetch_ktiles=fc1_prefetch,
+                        fc2_weight_prefetch_ktiles=fc2_prefetch,
+                    )
+                    sf_vec_cx = self.sf_vec_size
+                    tile_size_cx = self.tile_size
+                    top_k_cx = self.top_k
+
+                    @cute.jit
+                    def _fused_fc12_wrapper(
+                        a_ptr: cute.Pointer,
+                        b_ptr: cute.Pointer,
+                        c_ptr: cute.Pointer,
+                        sfa_ptr: cute.Pointer,
+                        sfb_ptr: cute.Pointer,
+                        sfc_ptr: cute.Pointer,
+                        norm_const_ptr: cute.Pointer,
+                        tile_grp_ptr: cute.Pointer,
+                        tile_mn_ptr: cute.Pointer,
+                        num_non_exiting_ptr: cute.Pointer,
+                        fc1_alpha_ptr: cute.Pointer,
+                        fc2_alpha_ptr: cute.Pointer,
+                        ready_ptr: cute.Pointer,
+                        fc1_sched_ptr: cute.Pointer,
+                        fc2_sched_ptr: cute.Pointer,
+                        w2_ptr: cute.Pointer,
+                        out_ptr: cute.Pointer,
+                        w2_sf_ptr: cute.Pointer,
+                        permuted_ptr: cute.Pointer,
+                        routing_ptr: cute.Pointer,
+                        orig_m: cutlass.Int64,
+                        m: cutlass.Int64,
+                        fc1_n: cutlass.Int64,
+                        k: cutlass.Int64,
+                        l: cutlass.Int64,  # noqa: E741
+                        fc2_n: cutlass.Int64,
+                        fc2_k: cutlass.Int64,
+                        num_tokens: cutlass.Int64,
+                        max_active_clusters: cutlass.Constexpr,
+                        stream: cuda.CUstream,
+                    ) -> None:
+                        interm_size = fc1_n // 2
+                        scale_k = k // sf_vec_cx
+                        fc2_scale_k = fc2_k // sf_vec_cx
+                        num_tiles = m // tile_size_cx
+                        num_ready_tiles = m // 128
+                        a = cute.make_tensor(a_ptr,
+                                             layout=cute.make_ordered_layout(
+                                                 (orig_m, k, 1),
+                                                 order=(1, 0, 2)))
+                        b = cute.make_tensor(b_ptr,
+                                             layout=cute.make_ordered_layout(
+                                                 (fc1_n, k, l),
+                                                 order=(1, 0, 2)))
+                        c = cute.make_tensor(c_ptr,
+                                             layout=cute.make_layout(
+                                                 (m, interm_size, 1),
+                                                 stride=(interm_size, 1,
+                                                         m * interm_size)))
+                        sfa = cute.make_tensor(sfa_ptr,
+                                               layout=cute.make_ordered_layout(
+                                                   (orig_m, scale_k, 1),
+                                                   order=(1, 0, 2)))
+                        sfb = cute.make_tensor(
+                            sfb_ptr,
+                            layout=cute.make_ordered_layout(
+                                (32, 4, fc1_n // 128, 4, scale_k // 4, l),
+                                order=(2, 1, 4, 0, 3, 5)))
+                        sfc = cute.make_tensor(
+                            sfc_ptr,
+                            layout=cute.make_ordered_layout(
+                                (32, 4, m // 128, 4, interm_size //
+                                 (sf_vec_cx * 4), 1),
+                                order=(2, 1, 4, 0, 3, 5)))
+                        norm_const = cute.make_tensor(norm_const_ptr,
+                                                      layout=cute.make_layout(
+                                                          (1, )))
+                        fc1_alpha = cute.make_tensor(fc1_alpha_ptr,
+                                                     layout=cute.make_layout(
+                                                         (l, )))
+                        fc2_alpha = cute.make_tensor(fc2_alpha_ptr,
+                                                     layout=cute.make_layout(
+                                                         (l, )))
+                        tile_grp = cute.make_tensor(tile_grp_ptr,
+                                                    layout=cute.make_layout(
+                                                        (num_tiles, )))
+                        tile_mn = cute.make_tensor(tile_mn_ptr,
+                                                   layout=cute.make_layout(
+                                                       (num_tiles, )))
+                        num_non_exiting = cute.make_tensor(
+                            num_non_exiting_ptr, layout=cute.make_layout((1, )))
+                        ready = cute.make_tensor(ready_ptr,
+                                                 layout=cute.make_layout(
+                                                     (num_ready_tiles, )))
+                        fc1_sched = cute.make_tensor(fc1_sched_ptr,
+                                                     layout=cute.make_layout(
+                                                         (1, )))
+                        fc2_sched = cute.make_tensor(fc2_sched_ptr,
+                                                     layout=cute.make_layout(
+                                                         (1, )))
+                        w2 = cute.make_tensor(w2_ptr,
+                                              layout=cute.make_ordered_layout(
+                                                  (fc2_n, fc2_k, l),
+                                                  order=(1, 0, 2)))
+                        w2_sf = cute.make_tensor(
+                            w2_sf_ptr,
+                            layout=cute.make_ordered_layout(
+                                (32, 4, fc2_n // 128, 4, fc2_scale_k // 4, l),
+                                order=(2, 1, 4, 0, 3, 5)))
+                        out = cute.make_tensor(out_ptr,
+                                               layout=cute.make_layout(
+                                                   (num_tokens, fc2_n, 1),
+                                                   stride=(fc2_n, 1,
+                                                           num_tokens * fc2_n)))
+                        permuted = cute.make_tensor(permuted_ptr,
+                                                    layout=cute.make_layout(
+                                                        (m, )))
+                        routing = cute.make_tensor(
+                            routing_ptr,
+                            layout=cute.make_ordered_layout(
+                                (num_tokens, top_k_cx), order=(1, 0)))
+                        gemm(
+                            a,
+                            b,
+                            c,
+                            sfa,
+                            sfb,
+                            sfc,
+                            norm_const,
+                            tile_grp,
+                            tile_mn,
+                            num_non_exiting,
+                            fc1_alpha,
+                            fc2_alpha,
+                            ready,
+                            fc1_sched,
+                            fc2_sched,
+                            w2,
+                            out,
+                            w2_sf,
+                            permuted,
+                            routing,
+                            max_active_clusters=max_active_clusters,
+                            stream=stream,
+                        )
+
+                    compiled_gemm = cute.compile(
+                        _fused_fc12_wrapper,
+                        fc1_a_ptr,
+                        fc1_b_ptr,
+                        fc1_c_ptr,
+                        fc1_sfa_ptr,
+                        fc1_sfb_ptr,
+                        fc1_sfc_ptr,
+                        fc1_norm_const_ptr,
+                        tile_idx_to_group_idx_ptr,
+                        tile_idx_to_mn_limit_ptr,
+                        num_non_exiting_tiles_ptr,
+                        fc1_alpha_ptr,
+                        fc2_alpha_ptr,
+                        fc1_ready_ptr,
+                        fc1_scheduler_counter_ptr,
+                        fc2_scheduler_counter_ptr,
+                        fc2_b_ptr,
+                        output_ptr,
+                        fc2_sfb_ptr,
+                        permuted_idx_to_expanded_idx_ptr,
+                        token_final_scales_ptr,
+                        orig_m,
+                        m,
+                        fc1_n,
+                        k,
+                        l,
+                        fc2_n,
+                        fc2_k,
+                        num_tokens,
+                        max_active_clusters=max_active_clusters,
+                        stream=stream,
+                    )
+                    self.__class__.kernel_cache[cache_key] = compiled_gemm
+                else:
+                    compiled_gemm = self.__class__.kernel_cache[cache_key]
+
+                compiled_gemm(
+                    fc1_a_ptr,
+                    fc1_b_ptr,
+                    fc1_c_ptr,
+                    fc1_sfa_ptr,
+                    fc1_sfb_ptr,
+                    fc1_sfc_ptr,
+                    fc1_norm_const_ptr,
+                    tile_idx_to_group_idx_ptr,
+                    tile_idx_to_mn_limit_ptr,
+                    num_non_exiting_tiles_ptr,
+                    fc1_alpha_ptr,
+                    fc2_alpha_ptr,
+                    fc1_ready_ptr,
+                    fc1_scheduler_counter_ptr,
+                    fc2_scheduler_counter_ptr,
+                    fc2_b_ptr,
+                    output_ptr,
+                    fc2_sfb_ptr,
+                    permuted_idx_to_expanded_idx_ptr,
+                    token_final_scales_ptr,
+                    orig_m,
+                    m,
+                    fc1_n,
+                    k,
+                    l,
+                    fc2_n,
+                    fc2_k,
+                    num_tokens,
+                    stream=stream,
+                )
+                return output
+
+        def _run_mxfp8_fused_fc12_moe_blackwell(
+            input: torch.Tensor,
+            fc1_weight: torch.Tensor,
+            input_scale: torch.Tensor,
+            fc1_weight_scale: torch.Tensor,
+            fc1_alpha: torch.Tensor,
+            tile_idx_to_group_idx: torch.Tensor,
+            tile_idx_to_mn_limit: torch.Tensor,
+            permuted_idx_to_expanded_idx: torch.Tensor,
+            num_non_exiting_tiles: torch.Tensor,
+            fc1_norm_const: torch.Tensor,
+            fc2_weight: torch.Tensor,
+            fc2_weight_scale: torch.Tensor,
+            fc2_alpha: torch.Tensor,
+            output: torch.Tensor,
+            token_final_scales: torch.Tensor,
+            num_experts: int,
+            top_k: int,
+            num_local_experts: int,
+            local_expert_offset: int,
+            tile_size: int,
+            swiglu_limit: float,
+            precomputed_tactic: Optional[str],
+            tuner_key: str,
+            zero_output: bool = False,
+        ) -> None:
+            _validate_mxfp8_fused_fc12_op_inputs(
+                {
+                    "input": input,
+                    "input_scale": input_scale,
+                    "fc1_weight": fc1_weight,
+                    "fc1_weight_scale": fc1_weight_scale,
+                    "fc2_weight": fc2_weight,
+                    "fc2_weight_scale": fc2_weight_scale,
+                    "output": output,
+                },
+                {
+                    "fc1_alpha": fc1_alpha,
+                    "fc2_alpha": fc2_alpha,
+                    "fc1_norm_const": fc1_norm_const,
+                    "tile_idx_to_group_idx": tile_idx_to_group_idx,
+                    "tile_idx_to_mn_limit": tile_idx_to_mn_limit,
+                    "permuted_idx_to_expanded_idx":
+                    permuted_idx_to_expanded_idx,
+                    "num_non_exiting_tiles": num_non_exiting_tiles,
+                    "token_final_scales": token_final_scales,
+                },
+                input,
+                fc1_weight,
+                output,
+                token_final_scales,
+                top_k,
+                Sm100Mxfp8FusedFc12MoeRunner.fc1_k_alignment,
+            )
+            # The Blackwell kernel's workspace reset neither clears the
+            # output nor quantizes the input (both are fused on Rubin), so
+            # honour the shared op contract with separate launches here.
+            if input.dtype != torch.float8_e4m3fn:
+                num_rows, hidden = input.shape
+                input, input_scale = torch.ops.trtllm.mxfp8_quantize(
+                    input, False, alignment=MXFP8_FUSED_FC12_BW_SF_VEC_SIZE)
+                input_scale = input_scale.view(
+                    num_rows, hidden // MXFP8_FUSED_FC12_BW_SF_VEC_SIZE)
+            if zero_output:
+                output.zero_()
+            tuner = AutoTuner.get()
+            runner = Sm100Mxfp8FusedFc12MoeRunner(
+                num_experts,
+                top_k,
+                num_local_experts,
+                local_expert_offset,
+                tile_size,
+                swiglu_limit=swiglu_limit,
+            )
+            # Input order matches Sm100Mxfp8FusedFc12InputsHelper.
+            inputs = [
+                input, fc1_weight, input_scale, fc1_weight_scale, fc1_alpha,
+                tile_idx_to_group_idx, tile_idx_to_mn_limit,
+                permuted_idx_to_expanded_idx, num_non_exiting_tiles,
+                fc1_norm_const, fc2_weight, fc2_weight_scale, fc2_alpha, output,
+                token_final_scales
+            ]
+            if precomputed_tactic is None:
+                _, best_tactic = tuner.choose_one(
+                    tuner_key,
+                    [runner],
+                    runner.get_tuning_config(),
+                    inputs,
+                )
+            else:
+                best_tactic = ast.literal_eval(precomputed_tactic)
+            runner(inputs, tactic=best_tactic)
+
+        @torch.library.custom_op(
+            "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell",
+            mutates_args=("output", ),
+            schema=
+            "(Tensor input, Tensor fc1_weight, Tensor input_scale, Tensor fc1_weight_scale, "
+            "Tensor fc1_alpha, Tensor tile_idx_to_group_idx, Tensor tile_idx_to_mn_limit, "
+            "Tensor permuted_idx_to_expanded_idx, Tensor num_non_exiting_tiles, "
+            "Tensor fc1_norm_const, Tensor fc2_weight, Tensor fc2_weight_scale, "
+            "Tensor fc2_alpha, Tensor(a13!) output, Tensor token_final_scales, "
+            "SymInt num_experts, SymInt top_k, SymInt num_local_experts, "
+            "SymInt local_expert_offset, SymInt tile_size, "
+            f"float swiglu_limit={SWIGLU_LIMIT_SCALAR_DISABLED}, "
+            "str? precomputed_tactic=None, bool zero_output=False) -> ()",
+            device_types="cuda")
+        def cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell(
+            input: torch.Tensor,
+            fc1_weight: torch.Tensor,
+            input_scale: torch.Tensor,
+            fc1_weight_scale: torch.Tensor,
+            fc1_alpha: torch.Tensor,
+            tile_idx_to_group_idx: torch.Tensor,
+            tile_idx_to_mn_limit: torch.Tensor,
+            permuted_idx_to_expanded_idx: torch.Tensor,
+            num_non_exiting_tiles: torch.Tensor,
+            fc1_norm_const: torch.Tensor,
+            fc2_weight: torch.Tensor,
+            fc2_weight_scale: torch.Tensor,
+            fc2_alpha: torch.Tensor,
+            output: torch.Tensor,
+            token_final_scales: torch.Tensor,
+            num_experts: int,
+            top_k: int,
+            num_local_experts: int,
+            local_expert_offset: int,
+            tile_size: int,
+            swiglu_limit: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+            precomputed_tactic: Optional[str] = None,
+            zero_output: bool = False,
+        ) -> None:
+            """MXFP8 fused FC1+FC2 MoE on SM100/SM103, scatter-adding into ``output``.
+
+            Same contract as the Rubin op: ``output`` must already be zero for
+            the rows this rank produces (see ``moe_output_memset_inplace``);
+            the fused finalize accumulates ``token_final_scales * fc2`` into
+            it. With ``zero_output`` the op clears the whole ``output``
+            itself. BF16/FP16 input is quantized to MXFP8 by the op;
+            ``input_scale`` then only supplies the expected [orig_m, K/32]
+            shape and is never read or modified. Unlike Rubin, both happen
+            in separate launches ahead of the fused kernel. A negative
+            ``swiglu_limit`` disables the SwiGLU clamp.
+
+            With ``M`` input rows, ``T`` output tokens, ``K`` the hidden size
+            (a multiple of 512), ``N`` the per-expert intermediate size,
+            ``L`` local experts and ``P`` permuted rows (a multiple of
+            ``tile_size``), every tensor is contiguous and row-major:
+
+            - ``input``: ``[M, K]`` float8_e4m3fn, or bfloat16/float16 to be
+              quantized; 16-byte aligned.
+            - ``input_scale``: ``[M, K // 32]`` uint8 (UE8M0), linear layout.
+            - ``fc1_weight``: ``[L, 2N, K]`` float8_e4m3fn, gate/up
+              interleaved at granularity 64.
+            - ``fc1_weight_scale``: ``[L, 2N, K // 32]`` uint8 (UE8M0), 128x4
+              swizzled.
+            - ``fc1_alpha``, ``fc2_alpha``: ``[L]`` float32.
+            - ``tile_idx_to_group_idx``, ``tile_idx_to_mn_limit``:
+              ``[P // tile_size]`` int32, from ``moe_sort``.
+            - ``permuted_idx_to_expanded_idx``: ``[P]`` int32.
+            - ``num_non_exiting_tiles``: ``[1]`` int32.
+            - ``fc1_norm_const``: ``[1]`` float32.
+            - ``fc2_weight``: ``[L, K, N]`` float8_e4m3fn.
+            - ``fc2_weight_scale``: ``[L, K, N // 32]`` uint8 (UE8M0), 128x4
+              swizzled.
+            - ``output``: ``[T, K]`` bfloat16, 16-byte aligned; written in
+              place.
+            - ``token_final_scales``: ``[T, top_k]`` float32.
+
+            Raises:
+                ValueError: if a tensor is not contiguous, an FP8, scale or
+                    output tensor is not 16-byte aligned, or the input, FC1
+                    weight, output or routing-scale shapes disagree.
+            """
+            _run_mxfp8_fused_fc12_moe_blackwell(
+                input, fc1_weight, input_scale, fc1_weight_scale, fc1_alpha,
+                tile_idx_to_group_idx, tile_idx_to_mn_limit,
+                permuted_idx_to_expanded_idx, num_non_exiting_tiles,
+                fc1_norm_const, fc2_weight, fc2_weight_scale, fc2_alpha, output,
+                token_final_scales, num_experts, top_k, num_local_experts,
+                local_expert_offset, tile_size, swiglu_limit,
+                precomputed_tactic,
+                "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell",
+                zero_output)
+
+        @torch.library.register_fake(
+            "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell")
+        def _(
+            input: torch.Tensor,
+            fc1_weight: torch.Tensor,
+            input_scale: torch.Tensor,
+            fc1_weight_scale: torch.Tensor,
+            fc1_alpha: torch.Tensor,
+            tile_idx_to_group_idx: torch.Tensor,
+            tile_idx_to_mn_limit: torch.Tensor,
+            permuted_idx_to_expanded_idx: torch.Tensor,
+            num_non_exiting_tiles: torch.Tensor,
+            fc1_norm_const: torch.Tensor,
+            fc2_weight: torch.Tensor,
+            fc2_weight_scale: torch.Tensor,
+            fc2_alpha: torch.Tensor,
+            output: torch.Tensor,
+            token_final_scales: torch.Tensor,
+            num_experts: int,
+            top_k: int,
+            num_local_experts: int,
+            local_expert_offset: int,
+            tile_size: int,
+            swiglu_limit: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+            precomputed_tactic: Optional[str] = None,
+            zero_output: bool = False,
+        ) -> None:
+            return None
 
     # ======================================================================
     # BF16 Dense Persistent GEMM / BMM (CuTe DSL) for SM107
@@ -12406,6 +13529,19 @@ if IS_CUTLASS_DSL_AVAILABLE:
     #  CuTE DSL FP4 Paged MQA Logits (SM100 family)                      #
     # ------------------------------------------------------------------ #
 
+    from ..attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
+        MAX_DWS_BATCH, Fp4MqaTactic, _target_is_rubin)
+
+    @functools.cache
+    def fp4_mqa_num_sms(device: torch.device) -> int:
+        """Return the SM count for the query device after validating the CuTe target."""
+        props = torch.cuda.get_device_properties(device)
+        if props.major != 10 or (props.minor >= 7) != _target_is_rubin():
+            raise ValueError(
+                f"FP4 MQA needs a matching CuTe target for {device} (SM{props.major}{props.minor})"
+            )
+        return props.multi_processor_count
+
     class CuteDSLFP4PagedMQALogitsRunner:
         """Runner for CuTe DSL FP4 Paged MQA Logits kernel (SM100 family).
 
@@ -12440,14 +13576,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      num_next_n_atoms=1,
                      atom=None,
                      row_heads=0,
-                     emit_block_max=False):
+                     emit_block_max=False,
+                     tactic=None):
             """Compile kernel using fake tensors + TVM FFI."""
             key = (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n,
                    num_sms, num_epi_subtiles, epi_dtype, output_dtype,
                    remove_online_sf_transpose, emit_block_meta, emit_hit_stats,
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
-                   row_heads, emit_block_max)
+                   row_heads, emit_block_max, tactic)
             if key in cls.kernel_cache:
                 return
 
@@ -12639,6 +13776,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 accept_cap=accept_cap,
                 row_heads=row_heads,
                 emit_block_max=emit_block_max,
+                tactic=tactic,
             )
 
             compiled = cute.compile(
@@ -12707,6 +13845,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             row_heads: int = 0,
             block_max32_out: Optional[torch.Tensor] = None,
             row_visible: Optional[torch.Tensor] = None,
+            tactic: Optional[Fp4MqaTactic] = None,
         ) -> torch.Tensor:
             """Execute FP4 paged MQA logits kernel.
 
@@ -12722,6 +13861,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 num_epi_subtiles: epilogue sub-tile count (1, 2, or 4)
                 epi_dtype: epilogue compute dtype
                 output_dtype: output logits dtype
+                tactic: optional SM103 FP32 schedule. Tapering raises ValueError
+                    above 1024 requests. A cold capture raises RuntimeError.
                 row_heads: when nonzero, each H-head query row holds H / row_heads
                     rows of row_heads heads, each its own logits row (FP32, one
                     epilogue sub-tile, no emission); block_table rows may be strided.
@@ -12749,6 +13890,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             eager / CUDA-graph only.
             """
             B, next_n, H, half_D = q.shape
+            if q.device.index != torch.cuda.current_device():
+                raise ValueError(f"Select {q.device} before launching FP4 MQA")
+            num_sms = fp4_mqa_num_sms(q.device)
             if row_heads:
                 if (H % row_heads or num_next_n_atoms != 1 or atom is not None
                         or num_epi_subtiles != 1 or epi_dtype != torch.float32
@@ -12759,16 +13903,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         "one atom and no GVR emission")
             split_rows = H // row_heads if row_heads else 1
             # num_next_n_atoms / atom: in-kernel split, as in the FP8 runner.
-            atom = validate_atom_split(next_n, H, num_next_n_atoms, atom,
-                                       legal_atoms(H, _fp4_max_n_tile(), 8))
-            uneven = is_uneven_split(next_n, num_next_n_atoms, atom)
+            atom, uneven = _validated_atom_split(next_n, H, num_next_n_atoms,
+                                                 atom, _fp4_max_n_tile())
             exp_B = B * num_next_n_atoms
             N = atom * H
             D = half_D * 2
             phys_block_kv = kv_fused.shape[1]
             compute_block_kv = 128
             num_phys_blocks = kv_fused.shape[0]
-            num_sms = _get_num_sms()
+            if tactic is not None and not tactic.supports_batch(B):
+                raise ValueError(
+                    f"Batch {B} exceeds the FP4 MQA schedule capacity {MAX_DWS_BATCH}"
+                )
 
             # Reshape Q: [B, next_n, H, D/2] -> [B, N, D/2] -> [N, D/2, B]
             # NOTE: do NOT call .contiguous() — that would repack memory and
@@ -12979,8 +14125,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                    remove_online_sf_transpose, emit_block_meta, emit_hit_stats,
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
-                   row_heads, emit_block_max)
+                   row_heads, emit_block_max, tactic)
             if key not in cls.kernel_cache:
+                if tactic is not None and _reserve:
+                    raise RuntimeError(
+                        "Warm up CSA2 FP4 MQA before CUDA graph capture")
                 cls._compile(
                     compute_block_kv,
                     phys_block_kv,
@@ -13003,8 +14152,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     num_next_n_atoms=num_next_n_atoms,
                     atom=atom,
                     row_heads=row_heads,
-                    emit_block_max=emit_block_max)
+                    emit_block_max=emit_block_max,
+                    tactic=tactic)
             compiled = cls.kernel_cache[key]
+            if tactic is not None and tactic.taper:
+                # A private ticket replaces the static schedule. Capture the
+                # reset so replays never share work with a previous launch.
+                schedule_meta = torch.zeros((1, 2),
+                                            device=q.device,
+                                            dtype=torch.int32)
 
             # TVM FFI: pass raw tensors, no dlpack/stream needed
             if emit_block_meta:
@@ -13020,11 +14176,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      block_max32_out, row_visible)
             return logits
 
+    # Guard the one-time debug log below.
+    _logged_fp4_paged_mqa_logits_inputs = False
+
     # NOTE: the optional emission tensors ARE written by the kernel but must
     # stay out of mutates_args (torch.library IndexErrors on None defaults).
-    @torch.library.custom_op("trtllm::cute_dsl_fp4_paged_mqa_logits",
-                             mutates_args=(),
-                             device_types="cuda")
+    @fast_custom_op(
+        "trtllm::cute_dsl_fp4_paged_mqa_logits",
+        mutates_args=(),
+        direct_eager=True,
+    )
     def cute_dsl_fp4_paged_mqa_logits(
         q: torch.Tensor,
         sf_q: torch.Tensor,
@@ -13051,59 +14212,111 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not is_sm_100f():
-            raise ValueError(
-                f"CuteDSL: SM version {get_sm_version()} is not supported. "
-                f"CuteDSL FP4 Paged MQA Logits only supports SM 100 family.")
+        """Run the SM100-family CuTe DSL FP4 paged MQA logits kernel.
+
+        Note:
+            Optional emission buffers (``block_max_out``, ``seed_thr``, ``cand_out``,
+            ``cand_idx_out``, ``cand_ctl_out``, ``cand_cur_out``, ``block_max32_out``)
+            are written in place outside ``mutates_args`` and must be omitted in
+            compiled calls (rejected during compilation/fake tracing).
+
+        Args:
+            q: Packed FP4 query tensor ``[B, next_n, H, D // 2]`` ``uint8``.
+            sf_q: Query scale factors ``[B, next_n, H]`` ``int32`` (4 UE8M0 packed per token).
+            kv_fused: Paged FP4 KV cache ``[num_blocks, phys_block_kv, 1, D // 2 + 4]`` ``uint8``.
+            weights: Per-head weights ``[B * next_n, H]`` ``float32``.
+            context_lens: Per-sequence context lengths ``[B]`` ``int32``.
+            block_table: Paged KV block table ``[B, max_blocks]`` ``int32``.
+            schedule_meta: Persistent-scheduler metadata ``[num_sms + 1, 2]`` ``int32``.
+            max_context_len: Maximum context length in tokens.
+            num_epi_subtiles: Epilogue sub-tile count (1, 2, or 4).
+            epi_dtype: Epilogue compute dtype.
+            output_dtype: Output logits dtype.
+            remove_online_sf_transpose: Whether scale factors are pre-transposed.
+            block_max_out: Optional caller-owned contiguous ``[B * next_n, nb_pad * 4]`` ``float32``
+                block-max output (mutually exclusive with ``block_max32_out``).
+            seed_thr: Optional contiguous ``[B * next_n, 8]`` ``float32`` packed seed buffer
+                (thresholds at cols ``0..2``, counts accumulated in place as ``float32`` at cols
+                ``3..5``; caller zeroes cols ``3..7`` each step). Requires ``block_max_out``.
+            cand_out: Optional caller-owned contiguous ``[B * next_n, W]`` ``float32`` bucketed
+                SoA candidate values buffer with ``W > 2 * accept_cap`` (``2 * segA + capC``).
+                Requires ``seed_thr``.
+            cand_idx_out: Optional caller-owned contiguous ``int32`` bucketed SoA candidate
+                positions buffer with the same shape as ``cand_out`` (required when ``cand_out``
+                is provided).
+            cand_ctl_out: Optional caller-owned caller-zeroed contiguous ``[B * next_n, 4]``
+                ``int32`` bucketed candidate control buffer ``{n0, void, n1, n2}`` (required when
+                ``cand_out`` is provided).
+            cand_cur_out: Optional caller-owned caller-zeroed contiguous ``[B * next_n, 4]``
+                ``int32`` bucketed candidate cursor buffer (required when ``cand_out`` is
+                provided).
+            accept_cap: Per-segment bucketed candidate acceptance capacity (``segA``).
+            num_next_n_atoms: Number of in-kernel ``next_n`` split atoms.
+            atom: Fixed tile width, required when ``num_next_n_atoms`` does not divide ``next_n``.
+            row_heads: Split-head row width (0 for unsplit).
+            block_max32_out: Optional caller-owned ``[B * next_n * split_rows, >= aligned_ctx // 32]``
+                ``float32`` buffer with unit last-dim stride (mutually exclusive with
+                ``block_max_out``; requires ``row_visible``).
+            row_visible: Optional contiguous ``[B * next_n * split_rows]`` ``int32`` per-row
+                visible lengths (provided together with ``block_max32_out``).
+
+        Returns:
+            Logits view ``[B * next_n * (H // row_heads if row_heads else 1), max_context_len]``
+            of ``output_dtype`` backed by the shared ``cute_dsl_mqa_logits`` arena buffer
+            (overwritten by the next call).
+        """
+        global _logged_fp4_paged_mqa_logits_inputs
         if num_epi_subtiles not in (1, 2, 4):
             raise ValueError(
                 f"num_epi_subtiles must be one of (1, 2, 4), got {num_epi_subtiles}"
             )
-        # Caller (dsa.py) prepares all tensors with metadata-guaranteed
-        # dtype/shape; skip per-call validation to keep decode-hot-path
-        # latency low. Log inputs once for debugging.
-        logger.info_once(
-            f"cute_dsl_fp4_paged_mqa_logits inputs: "
-            f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
-            f"sf_q dtype={sf_q.dtype} shape={tuple(sf_q.shape)} stride={sf_q.stride()}; "
-            f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
-            f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
-            f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
-            f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
-            f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
-            f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
-            f"epi_dtype={epi_dtype} output_dtype={output_dtype}",
-            key="cute_dsl_fp4_paged_mqa_logits_inputs",
-        )
-        ret = CuteDSLFP4PagedMQALogitsRunner.forward(
-            q,
-            sf_q,
-            kv_fused,
-            weights,
-            context_lens,
-            block_table,
-            schedule_meta,
-            max_context_len,
-            num_epi_subtiles=num_epi_subtiles,
-            epi_dtype=epi_dtype,
-            output_dtype=output_dtype,
-            remove_online_sf_transpose=remove_online_sf_transpose,
-            emit_block_meta=block_max_out is not None,
-            emit_hit_stats=False,
-            block_max_out=block_max_out,
-            emit_seed_counts=seed_thr is not None,
-            seed_thr=seed_thr,
-            emit_cand_bucketed=cand_out is not None,
-            accept_cap=accept_cap,
-            cand_out=cand_out,
-            cand_idx_out=cand_idx_out,
-            cand_ctl_out=cand_ctl_out,
-            cand_cur_out=cand_cur_out,
-            num_next_n_atoms=num_next_n_atoms,
-            atom=atom,
-            row_heads=row_heads,
-            block_max32_out=block_max32_out,
-            row_visible=row_visible)
+        # Callers (sparse/dsa/indexer.py, sparse/csa2/indexer.py) prepare all tensors
+        # with metadata-guaranteed dtype/shape; skip per-call validation to keep
+        # decode-hot-path latency low.
+        # Manually log once so the heavy f-string expression is not evaluated every time.
+        if not _logged_fp4_paged_mqa_logits_inputs:
+            _logged_fp4_paged_mqa_logits_inputs = True
+            logger.info(
+                f"cute_dsl_fp4_paged_mqa_logits inputs: "
+                f"q dtype={q.dtype} shape={tuple(q.shape)} stride={q.stride()}; "
+                f"sf_q dtype={sf_q.dtype} shape={tuple(sf_q.shape)} stride={sf_q.stride()}; "
+                f"kv_fused dtype={kv_fused.dtype} shape={tuple(kv_fused.shape)} stride={kv_fused.stride()}; "
+                f"weights dtype={weights.dtype} shape={tuple(weights.shape)} stride={weights.stride()}; "
+                f"context_lens dtype={context_lens.dtype} shape={tuple(context_lens.shape)}; "
+                f"block_table dtype={block_table.dtype} shape={tuple(block_table.shape)} stride={block_table.stride()}; "
+                f"schedule_meta dtype={schedule_meta.dtype} shape={tuple(schedule_meta.shape)}; "
+                f"max_context_len={max_context_len} num_epi_subtiles={num_epi_subtiles} "
+                f"epi_dtype={epi_dtype} output_dtype={output_dtype}", )
+        with torch.cuda.device(q.device):
+            ret = CuteDSLFP4PagedMQALogitsRunner.forward(
+                q,
+                sf_q,
+                kv_fused,
+                weights,
+                context_lens,
+                block_table,
+                schedule_meta,
+                max_context_len,
+                num_epi_subtiles=num_epi_subtiles,
+                epi_dtype=epi_dtype,
+                output_dtype=output_dtype,
+                remove_online_sf_transpose=remove_online_sf_transpose,
+                emit_block_meta=block_max_out is not None,
+                emit_hit_stats=False,
+                block_max_out=block_max_out,
+                emit_seed_counts=seed_thr is not None,
+                seed_thr=seed_thr,
+                emit_cand_bucketed=cand_out is not None,
+                accept_cap=accept_cap,
+                cand_out=cand_out,
+                cand_idx_out=cand_idx_out,
+                cand_ctl_out=cand_ctl_out,
+                cand_cur_out=cand_cur_out,
+                num_next_n_atoms=num_next_n_atoms,
+                atom=atom,
+                row_heads=row_heads,
+                block_max32_out=block_max32_out,
+                row_visible=row_visible)
         # with emission on the runner returns a tuple; the op returns
         # logits only (emission buffers are caller-owned)
         return ret[0] if isinstance(ret, tuple) else ret
@@ -13135,6 +14348,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if any(buf is not None
+               for buf in (block_max_out, seed_thr, cand_out, cand_idx_out,
+                           cand_ctl_out, cand_cur_out, block_max32_out)):
+            raise RuntimeError(
+                "trtllm::cute_dsl_fp4_paged_mqa_logits does not support optional "
+                "emission buffers during compilation or fake/meta tracing because "
+                "they are written in place outside mutates_args.")
         B = q.shape[0]
         next_n = q.shape[1]
         rows = B * next_n * (q.shape[2] // row_heads if row_heads else 1)
@@ -13342,9 +14562,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             that needed a larger workspace would resize the buffer, dangling
             the address baked into every previously captured graph.
 
-            # cuda graph capture(B=8):   eager warmup N times  →  capture graph_8
-            # cuda graph capture(B=4):   eager warmup N times  →  capture graph_4
-            # ...
+            # warmup-only pass:  eager forward of B=8, then of B=4, ...
+            # capture pass:      capture graph_8, then graph_4, ...
             # cuda graph replay
             # A later capture with a bigger workspace would resize it, so the
             # bound covers every batch size up-front; ``forward`` lowers
@@ -17441,6 +18660,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     if a_path == "tma" and cluster_shape_mn[1] > 1:
                         continue
 
+                    if k % mma_tiler_k != 0:
+                        continue
+
                     mma_tiler = (mma_tiler_m, mma_n, mma_tiler_k)
                     mma_inst_shape = (mma_inst_m, mma_n, mma_inst_k)
 
@@ -17651,6 +18873,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     a_path = "cpasync"
                 assert mma_tiler[
                     0] >= self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
+                if n % (mma_tiler[1] * cluster_shape_mn[1]) != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with N={n}: "
+                        f"mma_n={mma_tiler[1]} and cluster_n={cluster_shape_mn[1]} "
+                        "require N to be divisible by their product.")
+                if k % mma_tiler[2] != 0:
+                    raise ValueError(
+                        f"Tactic ({tactic}) is incompatible with K={k}: "
+                        f"Rubin FC1 requires K to be divisible by mma_k={mma_tiler[2]}."
+                    )
 
                 # c_stride_m for locality domain strided output (0 = default contiguous)
                 c_stride_m_val = cutlass.Int64(
@@ -19596,6 +20828,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             # kernel imports disables this op instead of breaking the import of
             # every CuTe DSL op; the MoEDep probe reads the cleared flag.
             try:
+                from ..moe.kernels.rubin.fused_fc12_mxfp8_workspace import \
+                    prepare_fc12_launch
                 from ..moe.kernels.rubin.rubin_contiguous_grouped_blockscaled_gemm_fused_fc12_mxfp8 import \
                     Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel as \
                     Sm107Mxfp8BlockScaledContiguousGroupedGemmFusedFc12Kernel
@@ -19614,6 +20848,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         if IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE:
             # MXFP8: E4M3 operands with UE8M0 scales over 32 elements.
             MXFP8_FUSED_FC12_SF_VEC_SIZE = 32
+            # The FC1 SFA gather fetches 16-byte chunks of scales per row.
+            MXFP8_FUSED_FC12_K_ALIGNMENT = 16 * MXFP8_FUSED_FC12_SF_VEC_SIZE
 
             class Sm107Mxfp8FusedFc12InputsHelper(GatherGroupedGemmInputsHelper
                                                   ):
@@ -19625,9 +20861,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 count and are re-materialized for the profiled bucket.
 
                 Input tensor layout:
-                    0: input                      - [orig_m, K] e4m3 activations
+                    0: input                      - [orig_m, K] e4m3 activations,
+                                                    or raw bf16/fp16 that the op
+                                                    quantizes in its reset launch
                     1: fc1_weight                 - [L, 2*I, K] e4m3
-                    2: input_scale                - [orig_m, K/32] uint8, linear
+                    2: input_scale                - [orig_m, K/32] uint8, linear;
+                                                    shape only for raw input
                     3: fc1_weight_scale           - [L, 2*I, K/32] uint8, swizzled
                     4: fc1_alpha                  - [L] float32
                     5: tile_idx_to_group_idx      - [num_tiles] int32
@@ -19641,6 +20880,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     13: output                    - [num_tokens, H] bf16 (accumulated)
                     14: token_final_scales        - [num_tokens, top_k] float32
                 """
+                # IDX_A (0) and IDX_PERMUTED_IDX_TO_EXPANDED_IDX (7) come from
+                # the gather helper.
+                IDX_FC1_B = 1
+                IDX_SFA = 2
+                IDX_FC1_SFB = 3
                 IDX_FC2_B = 10
                 IDX_FC2_SFB = 11
                 IDX_FC2_ALPHA = 12
@@ -19677,9 +20921,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 the finalize scatter-adds ``route_scale * fc2`` into ``output``.
 
                 Contract:
-                - ``output`` must be zero on entry for the rows this rank owns
-                  (the backend runs ``moe_output_memset_inplace``); the kernel
-                  accumulates into it.
+                - The kernel accumulates into ``output``, so it must be zero on
+                  entry for the rows this rank owns: with ``zero_output`` the
+                  op's workspace reset clears it, otherwise the caller runs
+                  ``moe_output_memset_inplace`` first.
                 - Weight scales are in the 128x4 swizzled layout produced by
                   ``block_scale_interleave``; the activation scale is linear
                   ``[orig_m, K/32]``. FC1 weights and scales are gate/up
@@ -19689,52 +20934,93 @@ if IS_CUTLASS_DSL_AVAILABLE:
                   MMA tile M (no B-reuse in the fused kernel).
 
                 Tactic: ``(mma_tiler, mma_inst_shape, cluster_shape_mn,
-                scheduler)`` with ``mma_tiler_m == mma_inst_m == tile_size``,
-                ``mma_n in {128, 256}``, ``mma_tiler_k in {128, 256}``
-                (``UMMA_K = 64`` for FP8), ``cluster_shape_mn == (cta_group, 1)``
-                and ``scheduler in {"l2_atomic", "static"}``.
+                scheduler, stream_weights)`` with ``mma_tiler_m == mma_inst_m
+                == tile_size``, ``mma_n in {128, 256}``, ``mma_tiler_k in {128,
+                256}`` (``UMMA_K = 64`` for FP8), ``cluster_shape_mn ==
+                (cta_group, 1)``, ``scheduler in {"l2_atomic", "static"}`` and
+                ``stream_weights`` selecting L2 evict-first loads of the FC1
+                and FC2 weights.
                 """
                 kernel_class = Sm107Mxfp8BlockScaledContiguousGroupedGemmFusedFc12Kernel
                 kernel_cache = dict()
                 tuning_config_cache = dict()
+                # (use_pdl, zero_output, input dtype) -> compiled reset for one
+                # workspace (forward), or ("locality_domain_parent", use_pdl,
+                # zero_output, input dtype) -> compiled reset for both
+                # locality-domain shards (launch_locality_domain_parent_reset)
+                reset_kernel_cache = dict()
                 sf_vec_size = MXFP8_FUSED_FC12_SF_VEC_SIZE
                 # FP8 UMMA_K is 64; the CTA K tile may be one or two 128-byte atoms.
                 mma_inst_k = 64
                 mma_tiler_k_candidates = (128, 256)
                 mma_n_candidates = (128, 256)
                 scheduler_candidates = ("l2_atomic", "static")
-                # The FC1 SFA gather fetches 16-byte chunks of scales per row.
-                fc1_k_alignment = 16 * MXFP8_FUSED_FC12_SF_VEC_SIZE
+                # L2 evict-first weight loads keep the routed activations and
+                # the FC1 intermediate in L2. With L2 flushed before each run,
+                # as serving finds it after the other layers, they win by a
+                # few percent at most token counts and lose by as much at
+                # some, under either gather, so the autotuner picks per
+                # bucket.
+                stream_weights_candidates = (False, True)
+                # Every profiled run first reads this many bytes, so the
+                # weights come from HBM as in serving, where a layer's experts
+                # leave L2 before the layer runs again.
+                cold_l2_flush_bytes = 256 << 20
+                supported_sm_versions = MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS
+                fc1_k_alignment = MXFP8_FUSED_FC12_K_ALIGNMENT
+                # Int32 slots per 128-byte line: the work-ID counters each
+                # take a line of their own in the per-launch workspace.
+                int32_per_line = 128 // 4
 
-                def __init__(
-                    self,
-                    num_experts: int,
-                    top_k: int,
-                    num_local_experts: int,
-                    local_expert_offset: int,
-                    tile_size: int,
-                    swiglu_limit: float = float("inf")) -> None:
+                def __init__(self,
+                             num_experts: int,
+                             top_k: int,
+                             num_local_experts: int,
+                             local_expert_offset: int,
+                             tile_size: int,
+                             swiglu_limit: float = float("inf"),
+                             zero_output: bool = False,
+                             skip_reset: bool = False) -> None:
                     super().__init__()
                     self.num_experts = num_experts
                     self.top_k = top_k
                     self.num_local_experts = num_local_experts
                     self.local_expert_offset = local_expert_offset
                     self.tile_size = tile_size
+                    # Clear the whole output inside the workspace reset launch
+                    # instead of a separate memset (dense case only; the caller
+                    # keeps its sparse row memset for alltoall with ep > top_k).
+                    self.zero_output = zero_output
+                    # Locality-domain shards: the composite op clears both
+                    # partitions' workspaces (and quantizes raw input) in one
+                    # parent launch before the fork, so the shard launches
+                    # skip their own reset and receive E4M3 input.
+                    self.skip_reset = skip_reset
+                    if skip_reset and zero_output:
+                        raise ValueError(
+                            "skip_reset leaves the output to the parent reset; "
+                            "zero_output must be False")
                     # The kernel treats a negative limit as "no clamp".
                     swiglu_limit = float(swiglu_limit)
                     self.swiglu_limit = swiglu_limit if swiglu_limit >= 0 else float(
                         "inf")
 
-                    if (sm_version := get_sm_version()) != 107:
+                    if (sm_version :=
+                            get_sm_version()) not in self.supported_sm_versions:
                         raise ValueError(
-                            f"{self.__class__.kernel_class.__name__} supports SM 107 "
-                            f"(Rubin) only, but got SM {sm_version}")
+                            f"{self.__class__.kernel_class.__name__} supports SM "
+                            f"{self.supported_sm_versions} (Rubin) only, "
+                            f"but got SM {sm_version}")
                     # tile_M == inst_M: 128 (1-CTA MMA) or 256 (2-CTA MMA).
                     if self.tile_size not in (128, 256):
                         raise ValueError(
                             f"{self.__class__.kernel_class.__name__} supports "
                             f"tile_size 128 and 256 only, but got {self.tile_size}"
                         )
+                    # Maps padded routes to the tuning bucket's token count.
+                    self._bucket_helper = GroupedGemmInputsHelper(
+                        num_experts, top_k, num_local_experts,
+                        local_expert_offset, tile_size)
 
                 def unique_id(self) -> Tuple:
                     return (
@@ -19744,11 +21030,212 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         self.local_expert_offset,
                         self.tile_size,
                         self.swiglu_limit,
+                        self.zero_output,
+                        self.skip_reset,
                     )
+
+                # FC1 intermediate and its scales, allocated per call like the
+                # workspace below.
+                new_fc1_scratch = staticmethod(
+                    _new_mxfp8_fused_fc12_fc1_scratch)
+
+                @classmethod
+                def new_sync_workspace(
+                        cls, device: torch.device,
+                        num_padded_rows: int) -> Tuple[torch.Tensor, ...]:
+                    """One call's FC1->FC2 readiness counters (one per 128-row M
+                    tile is an upper bound for every tile geometry), padded to
+                    whole 128-byte lines, then the two L2-atomic work-ID
+                    counters, each on a line of its own, as one uninitialized
+                    allocation the reset launch clears.
+
+                    Allocated per call: the caching allocator is stream-ordered,
+                    so calls in flight on different streams (chunk overlap,
+                    locality-domain partitions) never share a workspace, and
+                    CUDA graphs capture fixed addresses from their pool.
+                    """
+                    line = cls.int32_per_line
+                    num_ready = num_padded_rows // 128
+                    fc1_counter_at = pad_up(num_ready, line)
+                    fc2_counter_at = fc1_counter_at + line
+                    workspace = torch.empty(fc2_counter_at + line,
+                                            dtype=torch.int32,
+                                            device=device)
+                    return (workspace[:num_ready],
+                            workspace[fc1_counter_at:fc1_counter_at + 1],
+                            workspace[fc2_counter_at:fc2_counter_at + 1])
+
+                @staticmethod
+                def new_input_quant_scratch(
+                    input_raw: torch.Tensor, scale_shape: torch.Size
+                ) -> Tuple[torch.Tensor, torch.Tensor]:
+                    """One call's E4M3 values and linear UE8M0 scales, written by
+                    the fused input quantization in the reset launch and read by
+                    the GEMM; allocated per call like the workspace."""
+                    if input_raw.numel() > MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS:
+                        raise ValueError(
+                            "MXFP8 fused FC12 input quantization takes at most "
+                            f"{MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS} "
+                            f"elements, got {input_raw.numel()}")
+                    return (
+                        torch.empty(input_raw.shape,
+                                    dtype=torch.float8_e4m3fn,
+                                    device=input_raw.device),
+                        torch.empty(scale_shape,
+                                    dtype=torch.uint8,
+                                    device=input_raw.device),
+                    )
+
+                @classmethod
+                def launch_locality_domain_parent_reset(
+                    cls, inputs: List[torch.Tensor], zero_output: bool
+                ) -> Tuple[List[Tuple[torch.Tensor, ...]], Optional[Tuple[
+                        torch.Tensor, torch.Tensor]]]:
+                    """One reset launch for both locality-domain shards.
+
+                    Runs on the current (parent) stream before the fork: clears
+                    the sync workspaces of partitions 0 and 1, optionally the
+                    whole BF16 output both shards scatter-add into, and
+                    quantizes raw BF16/FP16 input into the scratch the shards
+                    then consume. ``inputs`` follows the fused FC12 op order
+                    (input, ..., permuted_idx_to_expanded_idx at 7, output at
+                    13). Returns this call's two workspaces and the E4M3 input
+                    scratch (``None`` for E4M3 input); the caller hands them to
+                    the shard launches. They are allocated on the parent stream
+                    and released after the join, so the shards' streams never
+                    see them reused while in flight.
+                    """
+                    slots = Sm107Mxfp8FusedFc12InputsHelper
+                    input_raw = inputs[slots.IDX_A]
+                    scale_holder = inputs[slots.IDX_SFA]
+                    output = inputs[slots.IDX_OUTPUT]
+                    m = inputs[slots.IDX_PERMUTED_IDX_TO_EXPANDED_IDX].size(0)
+                    device = input_raw.device
+                    assert m % 128 == 0
+                    workspaces = [
+                        cls.new_sync_workspace(device, m) for _ in (0, 1)
+                    ]
+                    scratch = None
+                    quant_args = {}
+                    input_dtype = None
+                    if input_raw.dtype != torch.float8_e4m3fn:
+                        assert input_raw.dtype in (torch.bfloat16,
+                                                   torch.float16)
+                        assert input_raw.is_contiguous() and \
+                            input_raw.data_ptr() % 16 == 0
+                        scratch = cls.new_input_quant_scratch(
+                            input_raw, scale_holder.shape)
+                        quant, scale = scratch
+                        input_dtype = input_raw.dtype
+                        quant_args = dict(
+                            input_raw_ptr=make_ptr(
+                                _TORCH_TO_CUTLASS_DTYPE[input_dtype],
+                                input_raw.data_ptr(),
+                                cute.AddressSpace.gmem,
+                                assumed_align=16),
+                            input_quant_ptr=make_ptr(cutlass.Float8E4M3FN,
+                                                     quant.data_ptr(),
+                                                     cute.AddressSpace.gmem,
+                                                     assumed_align=16),
+                            input_scale_ptr=make_ptr(cutlass.Float8E8M0FNU,
+                                                     scale.data_ptr(),
+                                                     cute.AddressSpace.gmem,
+                                                     assumed_align=16),
+                            input_numel=cutlass.Int32(input_raw.numel()))
+                    # The reset kernel indexes the output with Int32 and reads
+                    # its extent only with zero_output.
+                    reset_output_numel = 0
+                    if zero_output:
+                        assert output.is_contiguous() and output.numel() % 8 == 0 \
+                            and output.data_ptr() % 16 == 0, (
+                                "zero_output needs a contiguous, 16-byte aligned "
+                                "BF16 output with a multiple of 8 elements")
+                        if output.numel() > MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS:
+                            raise ValueError(
+                                "zero_output clears at most "
+                                f"{MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS} output "
+                                "elements, got "
+                                f"{output.numel()}; clear the output before "
+                                "the call instead")
+                        reset_output_numel = output.numel()
+
+                    def _i32_ptr(t: torch.Tensor) -> cute.Pointer:
+                        return make_ptr(cutlass.Int32, t.data_ptr(),
+                                        cute.AddressSpace.gmem)
+
+                    output_ptr = make_ptr(cutlass.BFloat16,
+                                          output.data_ptr(),
+                                          cute.AddressSpace.gmem,
+                                          assumed_align=16)
+                    stream = cuda.CUstream(
+                        torch.cuda.current_stream().cuda_stream)
+                    args = (_i32_ptr(workspaces[0][0]),
+                            cutlass.Int32(workspaces[0][0].numel()),
+                            _i32_ptr(workspaces[0][1]),
+                            _i32_ptr(workspaces[0][2]), output_ptr,
+                            cutlass.Int32(reset_output_numel), stream)
+                    second = dict(ready_1_ptr=_i32_ptr(workspaces[1][0]),
+                                  fc1_counter_1_ptr=_i32_ptr(workspaces[1][1]),
+                                  fc2_counter_1_ptr=_i32_ptr(workspaces[1][2]))
+                    # PDL against the caller's preceding kernel (routing
+                    # metadata or the previous forward); the shards are
+                    # ordered behind this launch by the fork events.
+                    reset_key = ("locality_domain_parent", TRTLLM_ENABLE_PDL,
+                                 zero_output, input_dtype)
+                    compiled_reset = cls.reset_kernel_cache.get(reset_key)
+                    if compiled_reset is None:
+                        compiled_reset = cute.compile(prepare_fc12_launch,
+                                                      *args, TRTLLM_ENABLE_PDL,
+                                                      zero_output, **quant_args,
+                                                      **second)
+                        cls.reset_kernel_cache[reset_key] = compiled_reset
+                    compiled_reset(*args, **quant_args, **second)
+                    return workspaces, scratch
 
                 @property
                 def cta_group(self) -> int:
                     return self.tile_size // 128
+
+                def _use_sparse_gather(self, num_rows: int,
+                                       padded_routes: int) -> bool:
+                    """Pick the dynamic-trip-count FC1 A gather from static shapes.
+
+                    Decode tiles carry a few valid rows per 128-row tile and win
+                    from skipping the wholly padded 16-row groups; full tiles
+                    keep the statically unrolled gather. Pick the sparse gather
+                    when the rank's valid routes are fewer than its worst-case
+                    tile padding, i.e. when padding can outnumber the gathered
+                    rows. moe_sort sizes ``padded_routes`` from all
+                    ``num_rows * top_k`` routes plus up to ``tile_size - 1``
+                    padding rows per local expert, so the padding bound is
+                    ``padded_routes - num_rows * top_k``. The valid count is not
+                    known statically, so estimate it as ``num_rows * top_k``
+                    scaled by this rank's share of the experts (routes land on
+                    local experts in proportion), and never below ``num_rows``
+                    (with alltoall every arriving row has at least one local
+                    route). Overestimating keeps the static gather, so the
+                    estimate errs that way.
+                    """
+                    local_routes = ceil_div(
+                        num_rows * self.top_k * self.num_local_experts,
+                        self.num_experts)
+                    local_routes = max(num_rows, local_routes)
+                    padding_bound = padded_routes - num_rows * self.top_k
+                    return local_routes < padding_bound
+
+                def _sparse_gather_for_bucket(self, padded_routes: int) -> bool:
+                    """Gather variant of the tuning bucket ``padded_routes`` maps to.
+
+                    Tactics are tuned, cached and primed per power-of-two token
+                    bucket, so the variant is decided at the bucket's shape:
+                    every row count in one bucket compiles and runs the kernel
+                    that tuning and priming built for it.
+                    """
+                    helper = self._bucket_helper
+                    num_rows = last_positive_power_of_2(
+                        helper.infer_num_tokens(padded_routes))
+                    return self._use_sparse_gather(
+                        num_rows, helper.get_max_num_permuted_tokens(num_rows))
 
                 def _default_tactic(self) -> Tuple:
                     return (
@@ -19756,28 +21243,30 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         (self.tile_size, 128, self.mma_inst_k),
                         (self.cta_group, 1),
                         "l2_atomic",
+                        False,
                     )
 
                 @staticmethod
-                def _normalize_tactic(tactic: Tuple) -> Tuple:
-                    mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler = tactic
+                def _normalize_tactic(tactic: Sequence) -> Tuple:
+                    """Tuple form of a tactic read back from JSON or a string."""
+                    if len(tactic) != 5:
+                        raise ValueError(
+                            "MXFP8 fused FC12 tactic needs 5 elements (mma_tiler, "
+                            "mma_inst_shape, cluster_shape_mn, scheduler, "
+                            f"stream_weights), got {tactic!r}")
+                    (mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
+                     stream_weights) = tactic
                     return (tuple(int(v) for v in mma_tiler),
                             tuple(int(v) for v in mma_inst_shape),
-                            tuple(int(v)
-                                  for v in cluster_shape_mn), str(scheduler))
+                            tuple(int(v) for v in cluster_shape_mn),
+                            str(scheduler), bool(stream_weights))
 
-                def _is_tactic_feasible(
-                        self,
-                        mma_tiler: Tuple[int, int, int],
-                        mma_inst_shape: Tuple[int, int, int],
-                        cluster_shape_mn: Tuple[int, int],
-                        scheduler: str,
-                        m: int,
-                        fc1_n: int,
-                        k: int,
-                        l: int,  # noqa: E741
-                        fc2_n: int,
-                        fc2_k: int) -> bool:
+                def _is_tactic_feasible(self, mma_tiler: Tuple[int, int, int],
+                                        mma_inst_shape: Tuple[int, int, int],
+                                        cluster_shape_mn: Tuple[int, int],
+                                        scheduler: str, m: int, fc1_n: int,
+                                        k: int, num_groups: int, fc2_n: int,
+                                        fc2_k: int) -> bool:
                     if not self.__class__.kernel_class.can_implement(
                             a_dtype=cutlass.Float8E4M3FN,
                             b_dtype=cutlass.Float8E4M3FN,
@@ -19788,8 +21277,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             mma_inst_shape=mma_inst_shape,
                             mma_tiler=mma_tiler,
                             cluster_shape_mn=cluster_shape_mn,
-                            fc1_gemm_shape=(m, fc1_n, k, l),
-                            fc2_gemm_shape=(m, fc2_n, fc2_k, l),
+                            fc1_gemm_shape=(m, fc1_n, k, num_groups),
+                            fc2_gemm_shape=(m, fc2_n, fc2_k, num_groups),
                             a_major="k",
                             b_major="k",
                             fc1_c_major="n",
@@ -19835,9 +21324,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     mma_m = self.tile_size
                     cluster_shape_mn = (self.cta_group, 1)
                     valid_tactics = []
-                    for mma_n, mma_tiler_k, scheduler in itertools.product(
-                            self.mma_n_candidates, self.mma_tiler_k_candidates,
-                            self.scheduler_candidates):
+                    for (mma_n, mma_tiler_k, scheduler,
+                         stream_weights) in itertools.product(
+                             self.mma_n_candidates, self.mma_tiler_k_candidates,
+                             self.scheduler_candidates,
+                             self.stream_weights_candidates):
                         # The fused N tile must divide both the FC1 (2*I) and the
                         # FC2 (hidden) output N; the K tile both GEMM K extents.
                         if fc1_n % mma_n != 0 or fc2_n % mma_n != 0:
@@ -19846,12 +21337,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             continue
                         mma_tiler = (mma_m, mma_n, mma_tiler_k)
                         mma_inst_shape = (mma_m, mma_n, self.mma_inst_k)
-                        if self._is_tactic_feasible(mma_tiler, mma_inst_shape,
-                                                    cluster_shape_mn, scheduler,
-                                                    m, fc1_n, k, l, fc2_n,
-                                                    fc2_k):
-                            valid_tactics.append((mma_tiler, mma_inst_shape,
-                                                  cluster_shape_mn, scheduler))
+                        if not self._is_tactic_feasible(
+                                mma_tiler, mma_inst_shape, cluster_shape_mn,
+                                scheduler, m, fc1_n, k, l, fc2_n, fc2_k):
+                            continue
+                        valid_tactics.append(
+                            (mma_tiler, mma_inst_shape, cluster_shape_mn,
+                             scheduler, stream_weights))
 
                     logger.debug(
                         f"CuteDSL Rubin MXFP8 FusedFC12: Found {len(valid_tactics)} "
@@ -19886,6 +21378,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                                helper.infer_shape_num_tokens),
                             ),
                             inputs_pre_hook=helper.inputs_pre_hook,
+                            cold_l2_flush_bytes=self.cold_l2_flush_bytes,
                         )
                     return self.__class__.tuning_config_cache[key]
 
@@ -19897,8 +21390,17 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      fc1_norm_const, fc2_b, fc2_sfb, fc2_alpha, output,
                      token_final_scales) = inputs
 
-                    assert fc1_a.dtype == torch.float8_e4m3fn and fc1_a.dim(
-                    ) == 2
+                    assert fc1_a.dtype in (torch.float8_e4m3fn, torch.bfloat16,
+                                           torch.float16) and fc1_a.dim() == 2
+                    input_unquantized = (fc1_a if fc1_a.dtype
+                                         != torch.float8_e4m3fn else None)
+                    if input_unquantized is not None:
+                        assert fc1_a.is_contiguous(
+                        ) and fc1_a.data_ptr() % 16 == 0, (
+                            "fused input quantization needs a contiguous, "
+                            "16-byte aligned input, got shape "
+                            f"{tuple(fc1_a.shape)}, stride {fc1_a.stride()}, "
+                            f"data_ptr {fc1_a.data_ptr():#x}")
                     assert fc1_b.dtype == torch.float8_e4m3fn and fc1_b.dim(
                     ) == 3
                     assert fc2_b.dtype == torch.float8_e4m3fn and fc2_b.dim(
@@ -19914,6 +21416,23 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     assert fc1_norm_const.numel() == 1
                     assert output.dtype == torch.bfloat16 and output.dim() == 2
                     assert token_final_scales.dtype == torch.float32
+                    # The reset kernel indexes the output with Int32 and reads
+                    # its extent only with zero_output.
+                    reset_output_numel = 0
+                    if self.zero_output:
+                        # 128-bit vector stores in the workspace reset.
+                        assert output.is_contiguous() and output.numel() % 8 == 0 \
+                            and output.data_ptr() % 16 == 0, (
+                                "zero_output needs a contiguous, 16-byte aligned "
+                                "BF16 output with a multiple of 8 elements")
+                        if output.numel() > MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS:
+                            raise ValueError(
+                                "zero_output clears at most "
+                                f"{MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS} output "
+                                "elements, got "
+                                f"{output.numel()}; clear the output before "
+                                "the call instead")
+                        reset_output_numel = output.numel()
 
                     sf_vec = self.sf_vec_size
                     orig_m, k = fc1_a.size(0), fc1_a.size(1)
@@ -19952,37 +21471,50 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     assert output.size(1) == fc2_n
                     assert token_final_scales.size() == (num_tokens, self.top_k)
 
-                    if isinstance(tactic, (tuple, list)) and len(tactic) == 4:
-                        mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler = \
-                            self._normalize_tactic(tactic)
-                    else:
-                        mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler = \
-                            self._default_tactic()
+                    # The fallback tactic is -1 (or None).
+                    (mma_tiler, mma_inst_shape, cluster_shape_mn, scheduler,
+                     stream_weights) = (self._normalize_tactic(tactic)
+                                        if isinstance(tactic, (tuple, list))
+                                        else self._default_tactic())
                     assert mma_tiler[0] == self.tile_size, (
                         f"Tactic ({tactic}) is incompatible with tile size "
                         f"({self.tile_size})")
 
+                    # Raw input is quantized by the existing workspace-reset
+                    # launch. Own both outputs here: custom-op inputs remain
+                    # read-only, including the scale-shape placeholder. Like
+                    # the workspace below, the scratch is allocated per call:
+                    # the caching allocator is stream-ordered, so concurrent
+                    # calls on different streams (chunk overlap, locality
+                    # domain partitions) never share it, and nothing is
+                    # retained per row count.
+                    if input_unquantized is not None:
+                        assert not self.skip_reset, (
+                            "skip_reset shards receive E4M3 input quantized by "
+                            "the parent reset")
+                        fc1_a, fc1_sfa = self.__class__.new_input_quant_scratch(
+                            input_unquantized, fc1_sfa.shape)
+
                     # FC1 intermediate (FC2 A operand) and its swizzled block
                     # scales: written and re-read by the kernel, so plain scratch.
-                    fc1_c = torch.empty(m,
-                                        interm_size,
-                                        dtype=fc1_a.dtype,
-                                        device=fc1_a.device)
-                    fc1_sfc = torch.empty(m * interm_size // sf_vec,
-                                          dtype=fc1_sfa.dtype,
-                                          device=fc1_sfa.device)
-                    # Per-launch zeroed workspaces: FC1->FC2 readiness counters
-                    # (one per 128-row M tile is an upper bound for every tile
-                    # geometry) and the two L2-atomic work-ID counters.
-                    fc1_ready = torch.zeros(m // 128,
-                                            dtype=torch.int32,
-                                            device=fc1_a.device)
-                    fc1_scheduler_counter = torch.zeros(1,
-                                                        dtype=torch.int32,
-                                                        device=fc1_a.device)
-                    fc2_scheduler_counter = torch.zeros(1,
-                                                        dtype=torch.int32,
-                                                        device=fc1_a.device)
+                    fc1_c, fc1_sfc = self.__class__.new_fc1_scratch(
+                        m, interm_size, sf_vec, fc1_a, fc1_sfa)
+                    # Per-launch zeroed workspace, cleared by one reset launch
+                    # below (no fill kernels). Allocated per call, see
+                    # new_sync_workspace. Locality-domain shards skip their own
+                    # reset and receive the workspace the composite op's parent
+                    # reset cleared before the fork.
+                    if self.skip_reset:
+                        workspace = kwargs.get("sync_workspace")
+                        assert workspace is not None, (
+                            "skip_reset shards need the sync_workspace the "
+                            "parent reset cleared")
+                    else:
+                        workspace = self.__class__.new_sync_workspace(
+                            fc1_a.device, m)
+                    fc1_ready, fc1_scheduler_counter, fc2_scheduler_counter = \
+                        workspace
+                    num_ready = fc1_ready.numel()
 
                     def _e4m3_ptr(t: torch.Tensor) -> cute.Pointer:
                         return make_ptr(cutlass.Float8E4M3FN,
@@ -20034,9 +21566,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     max_active_clusters = get_max_activate_clusters(
                         cluster_shape_mn[0] * cluster_shape_mn[1])
 
+                    # Decided per tuning bucket, like the tactic.
+                    sparse_gather = self._sparse_gather_for_bucket(m)
+
                     cache_key = (self.tile_size, self.top_k, mma_tiler,
                                  mma_inst_shape, cluster_shape_mn, scheduler,
-                                 self.swiglu_limit, max_active_clusters)
+                                 self.swiglu_limit, max_active_clusters,
+                                 sparse_gather, stream_weights)
                     if cache_key not in self.__class__.kernel_cache:
                         gemm = self.__class__.kernel_class(
                             self.sf_vec_size,
@@ -20048,6 +21584,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             use_pdl=TRTLLM_ENABLE_PDL,
                             swiglu_limit=self.swiglu_limit,
                             scheduler=scheduler,
+                            sparse_gather=sparse_gather,
+                            stream_weights=stream_weights,
                         )
                         sf_vec_cx = self.sf_vec_size
                         tile_size_cx = self.tile_size
@@ -20234,6 +21772,59 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     else:
                         compiled_gemm = self.__class__.kernel_cache[cache_key]
 
+                    if not self.skip_reset:
+                        # Clear the readiness flags and work-ID counters (and, with
+                        # zero_output, the output itself) with one launch. Locality
+                        # domain shards skip this: the composite op's parent reset
+                        # cleared both workspaces before the fork. PDL lets
+                        # it overlap the previous kernel's tail and the fused GEMM's
+                        # prologue; the GEMM's griddepcontrol_wait precedes its
+                        # first workspace access whatever its cluster shape.
+                        use_reset_pdl = TRTLLM_ENABLE_PDL
+                        quant_args = {}
+                        input_dtype = None
+                        if input_unquantized is not None:
+                            input_dtype = input_unquantized.dtype
+                            quant_args = dict(input_raw_ptr=make_ptr(
+                                _TORCH_TO_CUTLASS_DTYPE[input_dtype],
+                                input_unquantized.data_ptr(),
+                                cute.AddressSpace.gmem,
+                                assumed_align=16),
+                                              input_quant_ptr=fc1_a_ptr,
+                                              input_scale_ptr=fc1_sfa_ptr,
+                                              input_numel=cutlass.Int32(
+                                                  input_unquantized.numel()))
+                        reset_key = (use_reset_pdl, self.zero_output,
+                                     input_dtype)
+                        compiled_reset = self.__class__.reset_kernel_cache.get(
+                            reset_key)
+                        if compiled_reset is None:
+                            compiled_reset = cute.compile(
+                                prepare_fc12_launch,
+                                fc1_ready_ptr,
+                                cutlass.Int32(num_ready),
+                                fc1_scheduler_counter_ptr,
+                                fc2_scheduler_counter_ptr,
+                                output_ptr,
+                                cutlass.Int32(reset_output_numel),
+                                stream,
+                                use_reset_pdl,
+                                self.zero_output,
+                                **quant_args,
+                            )
+                            self.__class__.reset_kernel_cache[
+                                reset_key] = compiled_reset
+                        compiled_reset(
+                            fc1_ready_ptr,
+                            cutlass.Int32(num_ready),
+                            fc1_scheduler_counter_ptr,
+                            fc2_scheduler_counter_ptr,
+                            output_ptr,
+                            cutlass.Int32(reset_output_numel),
+                            stream,
+                            **quant_args,
+                        )
+
                     compiled_gemm(
                         fc1_a_ptr,
                         fc1_b_ptr,
@@ -20291,7 +21882,36 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 swiglu_limit: float,
                 precomputed_tactic: Optional[str],
                 tuner_key: str,
+                zero_output: bool = False,
             ) -> None:
+                _validate_mxfp8_fused_fc12_op_inputs(
+                    {
+                        "input": input,
+                        "input_scale": input_scale,
+                        "fc1_weight": fc1_weight,
+                        "fc1_weight_scale": fc1_weight_scale,
+                        "fc2_weight": fc2_weight,
+                        "fc2_weight_scale": fc2_weight_scale,
+                        "output": output,
+                    },
+                    {
+                        "fc1_alpha": fc1_alpha,
+                        "fc2_alpha": fc2_alpha,
+                        "fc1_norm_const": fc1_norm_const,
+                        "tile_idx_to_group_idx": tile_idx_to_group_idx,
+                        "tile_idx_to_mn_limit": tile_idx_to_mn_limit,
+                        "permuted_idx_to_expanded_idx":
+                        permuted_idx_to_expanded_idx,
+                        "num_non_exiting_tiles": num_non_exiting_tiles,
+                        "token_final_scales": token_final_scales,
+                    },
+                    input,
+                    fc1_weight,
+                    output,
+                    token_final_scales,
+                    top_k,
+                    Sm107Mxfp8FusedFc12MoeRunner.fc1_k_alignment,
+                )
                 tuner = AutoTuner.get()
                 runner = Sm107Mxfp8FusedFc12MoeRunner(
                     num_experts,
@@ -20300,6 +21920,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     local_expert_offset,
                     tile_size,
                     swiglu_limit=swiglu_limit,
+                    zero_output=zero_output,
                 )
                 # Input order matches Sm107Mxfp8FusedFc12InputsHelper.
                 inputs = [
@@ -20332,7 +21953,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 "SymInt num_experts, SymInt top_k, SymInt num_local_experts, "
                 "SymInt local_expert_offset, SymInt tile_size, "
                 f"float swiglu_limit={SWIGLU_LIMIT_SCALAR_DISABLED}, "
-                "str? precomputed_tactic=None) -> ()",
+                "str? precomputed_tactic=None, bool zero_output=False) -> ()",
                 device_types="cuda")
             def cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin(
                 input: torch.Tensor,
@@ -20357,13 +21978,25 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 tile_size: int,
                 swiglu_limit: float = SWIGLU_LIMIT_SCALAR_DISABLED,
                 precomputed_tactic: Optional[str] = None,
+                zero_output: bool = False,
             ) -> None:
                 """MXFP8 fused FC1+FC2 MoE on Rubin, scatter-adding into ``output``.
 
                 ``output`` must already be zero for the rows this rank produces
                 (see ``moe_output_memset_inplace``): the fused finalize
-                accumulates ``token_final_scales * fc2`` into it. A negative
-                ``swiglu_limit`` disables the SwiGLU clamp.
+                accumulates ``token_final_scales * fc2`` into it. With
+                ``zero_output`` the op clears the whole ``output`` itself, inside
+                its workspace reset launch, so the caller can skip the dense
+                memset. BF16/FP16 input fuses MXFP8 input quantization into
+                that reset launch; ``input_scale`` then supplies only the
+                expected [orig_m, K/32] shape and is never read or modified.
+                E4M3 input requires populated linear UE8M0 scales.
+                A negative ``swiglu_limit`` disables the SwiGLU clamp.
+
+                Raises:
+                    ValueError: if a tensor is not contiguous, an FP8, scale
+                        or output tensor is not 16-byte aligned, or the input,
+                        FC1 weight, output or routing-scale shapes disagree.
                 """
                 _run_mxfp8_fused_fc12_moe_rubin(
                     input, fc1_weight, input_scale, fc1_weight_scale, fc1_alpha,
@@ -20373,7 +22006,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     output, token_final_scales, num_experts, top_k,
                     num_local_experts, local_expert_offset, tile_size,
                     swiglu_limit, precomputed_tactic,
-                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin")
+                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin",
+                    zero_output)
 
             @torch.library.register_fake(
                 "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin")
@@ -20400,6 +22034,261 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 tile_size: int,
                 swiglu_limit: float = SWIGLU_LIMIT_SCALAR_DISABLED,
                 precomputed_tactic: Optional[str] = None,
+                zero_output: bool = False,
+            ) -> None:
+                return None
+
+            # Shares the runner above, so it exists only where that does.
+            _MXFP8_FUSED_FC12_LOCALITY_ARGS = (
+                "(Tensor input, Tensor fc1_weight_0, Tensor fc1_weight_1, "
+                "Tensor input_scale, Tensor fc1_weight_scale_0, Tensor fc1_weight_scale_1, "
+                "Tensor fc1_alpha, Tensor tile_idx_to_group_idx, Tensor tile_idx_to_mn_limit, "
+                "Tensor permuted_idx_to_expanded_idx, Tensor num_non_exiting_tiles, "
+                "Tensor fc1_norm_const, Tensor fc2_weight_0, Tensor fc2_weight_1, "
+                "Tensor fc2_weight_scale_0, Tensor fc2_weight_scale_1, Tensor fc2_alpha, "
+                "Tensor(a17!) output, Tensor token_final_scales, "
+                "SymInt num_experts, SymInt top_k, SymInt num_local_experts, "
+                "SymInt local_expert_offset, SymInt tile_size, "
+                f"float swiglu_limit={SWIGLU_LIMIT_SCALAR_DISABLED}, "
+                "bool zero_output=False) -> ()")
+
+            def _check_locality_shards(name: str, shard_0: torch.Tensor,
+                                       shard_1: torch.Tensor) -> None:
+                if shard_0.shape != shard_1.shape or shard_0.dtype != shard_1.dtype:
+                    raise ValueError(
+                        f"locality domain MXFP8 fused FC12 MoE {name} shards must have "
+                        f"identical shapes and dtypes, got {tuple(shard_0.shape)} "
+                        f"{shard_0.dtype} and {tuple(shard_1.shape)} {shard_1.dtype}."
+                    )
+
+            @torch.library.custom_op(
+                "trtllm::cute_dsl_mxfp8_fused_fc12_moe_locality_domain_inplace_rubin",
+                mutates_args=("output", ),
+                schema=_MXFP8_FUSED_FC12_LOCALITY_ARGS,
+                device_types="cuda")
+            def cute_dsl_mxfp8_fused_fc12_moe_locality_domain_inplace_rubin(
+                input: torch.Tensor,
+                fc1_weight_0: torch.Tensor,
+                fc1_weight_1: torch.Tensor,
+                input_scale: torch.Tensor,
+                fc1_weight_scale_0: torch.Tensor,
+                fc1_weight_scale_1: torch.Tensor,
+                fc1_alpha: torch.Tensor,
+                tile_idx_to_group_idx: torch.Tensor,
+                tile_idx_to_mn_limit: torch.Tensor,
+                permuted_idx_to_expanded_idx: torch.Tensor,
+                num_non_exiting_tiles: torch.Tensor,
+                fc1_norm_const: torch.Tensor,
+                fc2_weight_0: torch.Tensor,
+                fc2_weight_1: torch.Tensor,
+                fc2_weight_scale_0: torch.Tensor,
+                fc2_weight_scale_1: torch.Tensor,
+                fc2_alpha: torch.Tensor,
+                output: torch.Tensor,
+                token_final_scales: torch.Tensor,
+                num_experts: int,
+                top_k: int,
+                num_local_experts: int,
+                local_expert_offset: int,
+                tile_size: int,
+                swiglu_limit: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+                zero_output: bool = False,
+            ) -> None:
+                """Tune and launch both locality-domain shards of the MXFP8 fused FC12 MoE.
+
+                Each shard holds half of every expert's inner channels: FC1 weights
+                and scales sliced along N (whole gate/up pairs), FC2 weights and
+                scales sliced along K. Both shards see all local experts and routes,
+                so the routing metadata is shared, and both scatter-add their partial
+                FC2 result into ``output`` through the fused finalize. ``output`` must
+                therefore be zero on entry for the rows this rank produces unless
+                ``zero_output`` is set, in which case one parent reset launch on the
+                caller's stream clears the whole output before the fork (dense case;
+                the alignment rules of the full-GPU op apply). That same launch
+                clears both partitions' synchronization workspaces and, for BF16 /
+                FP16 ``input``, performs the MXFP8 input quantization once for both
+                shards (``input_scale`` then only supplies the [orig_m, K/32]
+                shape), so the split pays one reset like the full-GPU op instead of
+                one per shard plus a separate quantize and memset.
+                Splitting FC2 changes the BF16 accumulation order, so results agree
+                with the full-GPU kernel within the MoE tolerances, not bitwise.
+
+                The MoE outer runner invokes this op during preparation so locality
+                domain resources, tactics and kernels are ready before CUDA graph
+                capture. Direct callers must likewise invoke it once before capture.
+                """
+                _check_locality_shards("FC1 weight", fc1_weight_0, fc1_weight_1)
+                _check_locality_shards("FC1 weight-scale", fc1_weight_scale_0,
+                                       fc1_weight_scale_1)
+                _check_locality_shards("FC2 weight", fc2_weight_0, fc2_weight_1)
+                _check_locality_shards("FC2 weight-scale", fc2_weight_scale_0,
+                                       fc2_weight_scale_1)
+                if fc2_weight_0.size(2) * 2 != fc1_weight_0.size(1):
+                    raise ValueError(
+                        "locality domain MXFP8 fused FC12 MoE shards must split the "
+                        f"inner channels: FC2 K {fc2_weight_0.size(2)} vs FC1 N "
+                        f"{fc1_weight_0.size(1)}.")
+                # The parent reset sizes the quantization scratch from
+                # input_scale and clears the output before any shard launch
+                # checks them, so reject a malformed call here.
+                _validate_mxfp8_fused_fc12_op_inputs(
+                    {
+                        "input": input,
+                        "input_scale": input_scale,
+                        "fc1_weight_0": fc1_weight_0,
+                        "fc1_weight_1": fc1_weight_1,
+                        "fc1_weight_scale_0": fc1_weight_scale_0,
+                        "fc1_weight_scale_1": fc1_weight_scale_1,
+                        "fc2_weight_0": fc2_weight_0,
+                        "fc2_weight_1": fc2_weight_1,
+                        "fc2_weight_scale_0": fc2_weight_scale_0,
+                        "fc2_weight_scale_1": fc2_weight_scale_1,
+                        "output": output,
+                    },
+                    {
+                        "fc1_alpha": fc1_alpha,
+                        "fc2_alpha": fc2_alpha,
+                        "fc1_norm_const": fc1_norm_const,
+                        "tile_idx_to_group_idx": tile_idx_to_group_idx,
+                        "tile_idx_to_mn_limit": tile_idx_to_mn_limit,
+                        "permuted_idx_to_expanded_idx":
+                        permuted_idx_to_expanded_idx,
+                        "num_non_exiting_tiles": num_non_exiting_tiles,
+                        "token_final_scales": token_final_scales,
+                    },
+                    input,
+                    fc1_weight_0,
+                    output,
+                    token_final_scales,
+                    top_k,
+                    MXFP8_FUSED_FC12_K_ALIGNMENT,
+                )
+                if input.dtype not in (torch.float8_e4m3fn, torch.bfloat16,
+                                       torch.float16):
+                    raise ValueError(
+                        "locality domain MXFP8 fused FC12 MoE input must be E4M3, "
+                        f"BF16 or FP16, got {input.dtype}.")
+                scale_shape = (input.size(0),
+                               input.size(1) // MXFP8_FUSED_FC12_SF_VEC_SIZE)
+                if (input_scale.dtype != torch.uint8
+                        or tuple(input_scale.shape) != scale_shape):
+                    raise ValueError(
+                        f"input_scale must be uint8 {list(scale_shape)}, got "
+                        f"{input_scale.dtype} {tuple(input_scale.shape)}.")
+
+                runtime = LocalityDomainRuntime(num_partitions=2)
+                tuner_key = (
+                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin::locality_domain"
+                )
+                # One runner owns the tactic space and launches both shards. The
+                # shards skip their own workspace reset: the parent reset (the
+                # prologue below) clears both partitions' workspaces, the output
+                # and quantizes raw input in one launch before the fork. The
+                # shards share the full-GPU op's tactic space and its cold-L2
+                # profiling.
+                op_runner = Sm107Mxfp8FusedFc12MoeRunner(
+                    num_experts,
+                    top_k,
+                    num_local_experts,
+                    local_expert_offset,
+                    tile_size,
+                    swiglu_limit=swiglu_limit,
+                    zero_output=False,
+                    skip_reset=True,
+                )
+                # Input order matches Sm107Mxfp8FusedFc12InputsHelper (shard 0).
+                inputs = [
+                    input, fc1_weight_0, input_scale, fc1_weight_scale_0,
+                    fc1_alpha, tile_idx_to_group_idx, tile_idx_to_mn_limit,
+                    permuted_idx_to_expanded_idx, num_non_exiting_tiles,
+                    fc1_norm_const, fc2_weight_0, fc2_weight_scale_0, fc2_alpha,
+                    output, token_final_scales
+                ]
+
+                shard_weights = (
+                    (fc1_weight_0, fc1_weight_scale_0, fc2_weight_0,
+                     fc2_weight_scale_0),
+                    (fc1_weight_1, fc1_weight_scale_1, fc2_weight_1,
+                     fc2_weight_scale_1),
+                )
+
+                # This call's workspaces and input scratch, set by the parent
+                # reset and read by the shard launches that follow it.
+                call_buffers = {}
+
+                def parent_reset(partition_inputs: List[torch.Tensor],
+                                 tactic: Optional[tuple]) -> None:
+                    # Derived from the call's own inputs so autotuner profiles at
+                    # other row counts reset (and quantize into) matching buffers.
+                    (
+                        call_buffers["workspaces"], call_buffers["scratch"]
+                    ) = Sm107Mxfp8FusedFc12MoeRunner.launch_locality_domain_parent_reset(
+                        partition_inputs, zero_output)
+
+                def launch_partition(
+                    partition_id: int,
+                    partition_inputs: List[torch.Tensor],
+                    tactic: Optional[tuple],
+                ) -> None:
+                    (fc1_weight, fc1_weight_scale, fc2_weight,
+                     fc2_weight_scale) = shard_weights[partition_id]
+                    slots = Sm107Mxfp8FusedFc12InputsHelper
+                    shard_inputs = list(partition_inputs)
+                    if shard_inputs[slots.IDX_A].dtype != torch.float8_e4m3fn:
+                        # Quantized by the parent reset into this call's scratch.
+                        (shard_inputs[slots.IDX_A],
+                         shard_inputs[slots.IDX_SFA]) = call_buffers["scratch"]
+                    shard_inputs[slots.IDX_FC1_B] = fc1_weight
+                    shard_inputs[slots.IDX_FC1_SFB] = fc1_weight_scale
+                    shard_inputs[slots.IDX_FC2_B] = fc2_weight
+                    shard_inputs[slots.IDX_FC2_SFB] = fc2_weight_scale
+                    op_runner(
+                        shard_inputs,
+                        tactic=tactic,
+                        sync_workspace=call_buffers["workspaces"][partition_id])
+
+                runner, best_tactic = tune_locality_domain_concurrent(
+                    tuner_key,
+                    op_runner,
+                    runtime,
+                    2,
+                    launch_partition,
+                    inputs,
+                    op_runner.get_tuning_config(),
+                    prologue_fn=parent_reset,
+                )
+                runner(inputs, tactic=best_tactic)
+
+            @torch.library.register_fake(
+                "trtllm::cute_dsl_mxfp8_fused_fc12_moe_locality_domain_inplace_rubin"
+            )
+            def _(
+                input: torch.Tensor,
+                fc1_weight_0: torch.Tensor,
+                fc1_weight_1: torch.Tensor,
+                input_scale: torch.Tensor,
+                fc1_weight_scale_0: torch.Tensor,
+                fc1_weight_scale_1: torch.Tensor,
+                fc1_alpha: torch.Tensor,
+                tile_idx_to_group_idx: torch.Tensor,
+                tile_idx_to_mn_limit: torch.Tensor,
+                permuted_idx_to_expanded_idx: torch.Tensor,
+                num_non_exiting_tiles: torch.Tensor,
+                fc1_norm_const: torch.Tensor,
+                fc2_weight_0: torch.Tensor,
+                fc2_weight_1: torch.Tensor,
+                fc2_weight_scale_0: torch.Tensor,
+                fc2_weight_scale_1: torch.Tensor,
+                fc2_alpha: torch.Tensor,
+                output: torch.Tensor,
+                token_final_scales: torch.Tensor,
+                num_experts: int,
+                top_k: int,
+                num_local_experts: int,
+                local_expert_offset: int,
+                tile_size: int,
+                swiglu_limit: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+                zero_output: bool = False,
             ) -> None:
                 return None
 

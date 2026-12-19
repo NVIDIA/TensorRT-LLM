@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from test_common.interface_checks import verify_instance
 from transformers import PretrainedConfig, WhisperConfig
 
 import tensorrt_llm
@@ -125,7 +126,7 @@ def _make_model_config(
 
 def _make_mock_model_engine(model_config: ModelConfig) -> Mock:
     """Mock ModelEngine shell; a real engine needs GPU + loaded weights."""
-    engine = Mock(spec=ModelEngine, model=Mock())
+    engine = Mock(spec=ModelEngine, model=Mock(runtime_hooks=None))
     engine.model.model_config = model_config
     engine.model.config.torch_dtype = model_config.torch_dtype
     engine.input_processor = SimpleNamespace(requires_encoder_features=False)
@@ -171,6 +172,11 @@ def _make_creator(
     creator._llm_args = llm_args
     creator._disable_overlap_scheduler = llm_args.disable_overlap_scheduler
     creator._cache_transceiver_config = None
+    verify_instance(
+        creator,
+        "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator",
+        members=("_cache_transceiver_config", "_get_draft_cache_cost"),
+    )
     creator._speculative_config = None
     creator._sparse_attention_config = None
     creator._tokens_per_block = 64
@@ -1028,7 +1034,7 @@ class TestKVCacheV2SchedulerCrossParam:
     """KVCacheV2Scheduler should accept and store cross_kv_cache_manager."""
 
     def _make_mock_kv_mgr(self, tokens_per_block=64):
-        mgr = Mock(spec=KVCacheManagerV2)
+        mgr = Mock(spec=KVCacheManagerV2, dkv=None)
         mgr.tokens_per_block = tokens_per_block
         mgr._has_cp_helix = False
         mgr.enable_joint_kv_cache_reuse = False
@@ -1038,6 +1044,13 @@ class TestKVCacheV2SchedulerCrossParam:
         mgr.block_reuse_policy = BlockReusePolicy.PER_REQUEST
         mgr.can_share_inflight_prefix = False
         mgr.max_beam_width = 1
+        mgr.is_estimating_kv_cache = False
+        mgr.kv_connector_manager = None
+        verify_instance(
+            mgr,
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2",
+            members=("is_estimating_kv_cache", "kv_connector_manager"),
+        )
         return mgr
 
     def test_default_cross_is_none(self):
@@ -1325,6 +1338,8 @@ class TestCrossCacheV2Lifecycle:
 
         cache.resize.side_effect = resize
         manager = object.__new__(KVCacheManagerV2)
+        manager.kv_connector_manager = None
+        manager.is_estimating_kv_cache = False
         manager.kv_cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType.CROSS
         manager.kv_cache_map = {1: cache}
         manager.enable_block_reuse = False
@@ -1332,6 +1347,7 @@ class TestCrossCacheV2Lifecycle:
         manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
         manager.conversation_manager = None
         manager.is_draft = False
+        manager._retained_generation_allocations = {}
         manager._allocated_draft_lens = {}
         manager.kv_compression_manages_history = False
         manager._has_cp_helix = False

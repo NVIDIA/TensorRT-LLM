@@ -12,27 +12,47 @@ Name files and symbols here, never line numbers.
 
 ## Where code goes
 
+- New endpoint: a router and a serving class under `serve/api/<dialect>/<endpoint>/`
+  (`api_router.py` + `serving.py`). Create the router with `make_router()`
+  (`serve/_base/routing.py`) and add a `RouterSpec` to `ROUTERS`. Never add a method or a
+  route to `OpenAIServer`. Check: `tests/unittest/api_stability/test_serve_routes.py`.
+- Attach a router with `app.include_router(router)` and no `prefix=`; give the prefix to
+  `make_router(prefix=...)` instead. The composition root sets each serving object on
+  `app.state.<bucket>_serving_<endpoint>` before attaching; routers read it from
+  `request.app.state`, never from a closure.
 - Model-specific behavior: a hook on `ServingExtension` (`serve/serving_extensions.py`,
   `serve/extensions/`). Do not branch on a model name in a handler.
 - Prompt rendering: `serve/render/` only. Handlers do not call `apply_chat_template`.
-- Request and response models: a new field needs a row in
+- Request and response models: `serve/openai_protocol/<api>.py`. Import the submodule, not the
+  package; the package's name table is frozen. A new field needs a row in
   `tests/unittest/api_stability/references/trtllm_serve_api.yaml`.
-  Check: `tests/unittest/api_stability/test_serve_api.py`.
+  Check: `tests/unittest/api_stability/test_serve_api.py` and
+  `tests/unittest/serve/openai_protocol/test_openai_protocol_facade.py`.
 - Routes: every server configuration's routes (path, method, route class, and the order of
   routes that can match the same request) are pinned in
   `tests/unittest/api_stability/references/trtllm_serve_routes.yaml`. A route change
   regenerates it and needs the API review committee.
   Check: `tests/unittest/api_stability/test_serve_routes.py`.
-- Middleware order matters: `add_middleware` inserts at the front, so the last one added is
-  outermost. Do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
+- Middleware: register built-in middleware in `serve/middleware/register.py`, which both apps
+  call. Order matters (`add_middleware` inserts at the front, so the last one added is
+  outermost); do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
 - Import directions between layers are tests; a PR that creates a package adds its contract.
   Check: `tests/unittest/serve/test_layering.py`.
 - VisualGen serve tests live under a path that contains `visual_gen/`
   (`tests/unittest/serve/api/visual_gen/`), or CI selection misses them.
+- Environment variables: read them only through `serve/envs.py`, where each one is declared
+  once (name, kind, default, description, secret). The published `serve/scripts/` client
+  package and `serve/render/trtllm-render` bootstrap are exceptions: the bootstrap reads
+  `CUDA_HOME` before it can import `tensorrt_llm`. Tests use `monkeypatch.setenv` or
+  `monkeypatch.delenv`, not `setattr` on the module: a module attribute shadows its dynamic
+  environment reader. Check: `tests/unittest/serve/test_envs.py`.
 
 ## Moving code
 
 - A move PR only moves code: no reformatting, no logic change.
+- A move PR is redone on the latest `main` right before merge instead of being rebased,
+  and its PR body lists every moved definition with its old and new location, and every
+  definition the PR changes on purpose.
 - In the same PR update the multi-GPU file list (`getMultiGpuFileChanged` in
   `jenkins/L0_MergeRequest.groovy`), `.github/CODEOWNERS` and `legacy-files.txt`. A new file
   takes the formatting group of the file its code comes from.
@@ -69,6 +89,12 @@ Name files and symbols here, never line numbers.
 - The harmony tests guard whole files with try-imports. After renaming anything they import,
   run them with `pytest -rs` and check that nothing is skipped as "not importable": a green run
   can mean every test was skipped.
+
+## Checklists
+
+- Endpoint: package under `serve/api/`; `RouterSpec` in `ROUTERS`; regenerate the route
+  snapshot (API review); multi-GPU list entry if it runs on the disaggregated path; CPU test
+  registered in `tests/integration/test_lists/test-db/l0_cpu.yml`.
 
 ## Commands
 

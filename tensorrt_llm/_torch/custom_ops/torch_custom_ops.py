@@ -43,6 +43,7 @@ from ..cublaslt_utils import IS_CUBLASLT_AVAILABLE
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
 from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from ..modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
 from . import mxfp8_cute_pinned_tactics as _mxfp8_cute_pinned
 from .fast_custom_op import fast_custom_op
 from .mxfp8_gemm import MXFP8_DEFAULT_BACKENDS, MXFP8GemmUnifiedRunner
@@ -54,7 +55,7 @@ if IS_FLASHINFER_AVAILABLE:
     from flashinfer import mxfp8_quantize as _flashinfer_mxfp8_quantize
     from flashinfer.fp4_quantization import nvfp4_quantize as _flashinfer_nvfp4_quantize
 
-from ..modules.multi_stream_utils import do_multi_stream
+from ..modules.multi_stream_utils import _record_stream, do_multi_stream
 from ..modules.swiglu import silu_and_mul_2in_kernel, silu_and_mul_kernel
 from ..utils import (ActivationType, deep_gemm_jit_warmup_buckets,
                      fp4_scale_infer_shape,
@@ -79,9 +80,18 @@ IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE = (IS_FLASHINFER_AVAILABLE
 
 
 # Used to WAR an issue in torch.bmm that it would break the graph when the out is not contiguous.
-@torch.library.custom_op("trtllm::bmm_out", mutates_args=("out", ))
+# disable_grad because torch.bmm rejects out= when grad mode is on and an input requires grad.
+@fast_custom_op("trtllm::bmm_out",
+                mutates_args=("out", ),
+                device_types=None,
+                disable_grad=True)
 def bmm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
     torch.bmm(a, b, out=out)
+
+
+@bmm_out.register_fake
+def _(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    return None
 
 
 class MoERunner(TunableRunner):
@@ -232,7 +242,7 @@ class MoERunner(TunableRunner):
         )
 
 
-@torch.library.custom_op("trtllm::fused_moe", mutates_args=())
+@fast_custom_op("trtllm::fused_moe", mutates_args=(), device_types=None)
 def fused_moe(
     input: torch.Tensor,
     token_selected_experts: torch.Tensor,
@@ -364,6 +374,11 @@ def fused_moe(
         raise RuntimeError(
             "MoE LoRA is not supported in min-latency mode. Disable min_latency_mode or pass no LoRA tensors."
         )
+    if min_latency_mode and out_tensor is not None:
+        # The min-latency path returns its outputs, so writing them into
+        # out_tensor would make the op return an alias of an input.
+        raise RuntimeError(
+            "fused_moe: out_tensor is not supported with min_latency_mode.")
     if (fc1_lora_ranks is not None) and (fc1_slot_lora_ranks is not None):
         raise RuntimeError(
             "MoE LoRA: per-request and slot-indexed input schemas are mutually exclusive. "
@@ -408,10 +423,10 @@ def fused_moe(
         raise
 
     # When out_tensor is provided, the result is written in-place to out_tensor.
-    # Return empty list to avoid aliasing constraint violation in PyTorch 2.9.1+
-    # (custom op output cannot be the same tensor as input).
+    # The schema declares no output that aliases an input, so return an empty
+    # list rather than out_tensor itself.
     # Callers should use out_tensor directly when they provide it.
-    if out_tensor is not None and not min_latency_mode:
+    if out_tensor is not None:
         return []
 
     return output if min_latency_mode else [output]
@@ -471,6 +486,11 @@ def _(input: torch.Tensor,
       gated_slot_lora_weight_ptrs: Optional[torch.Tensor] = None,
       token_to_slot: Optional[torch.Tensor] = None,
       swiglu_clamp_after_silu: bool = False):
+    if out_tensor is not None:
+        if min_latency_mode:
+            raise RuntimeError(
+                "fused_moe: out_tensor is not supported with min_latency_mode.")
+        return []
     seq_len = input.shape[0]
     if use_int8_woq_per_channel:
         # Note: The weight shape for INT8 weight only quantization is different, i.e.,
@@ -550,7 +570,7 @@ class FP8RowwiseGemmRunner(TunableRunner):
         )
 
 
-@torch.library.custom_op("trtllm::fp8_rowwise_gemm", mutates_args=())
+@fast_custom_op("trtllm::fp8_rowwise_gemm", mutates_args=(), device_types=None)
 def fp8_rowwise_gemm(
     act: torch.Tensor,
     weight: torch.Tensor,
@@ -677,6 +697,12 @@ class MXFP8GemmRunner(TunableRunner):
                           profile: OptimizationProfile, **kwargs) -> List[int]:
         """Return the generic fallback followed by every compiled tactic."""
         return [-1, *range(self.mxfp8_gemm_runner.get_num_configs())]
+
+    def tactic_name(self, tactic: int) -> Optional[str]:
+        """The CUTLASS config of a native tactic; "fallback" for -1."""
+        if tactic == -1:
+            return "fallback"
+        return self.mxfp8_gemm_runner.get_config_name(int(tactic))
 
     @classmethod
     def sync_all_tactic_caches(cls, tuner: AutoTuner) -> None:
@@ -881,7 +907,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
 
 
 def _choose_mxfp8_tactic(custom_op: str,
-                         runner: TunableRunner,
+                         runner: Union[MXFP8GemmUnifiedRunner,
+                                       MXFP8QuantizeRunner],
                          inputs: List[torch.Tensor],
                          tune: Optional[bool] = None):
     """Pick this token bucket's tactic; ``tune`` profiles on a cache miss (None: inside
@@ -1973,7 +2000,9 @@ def _(
     return (fake_out, fake_dq_sfs_c)
 
 
-@torch.library.custom_op("trtllm::w4a8_mxfp4_fp8_gemm", mutates_args=())
+@fast_custom_op("trtllm::w4a8_mxfp4_fp8_gemm",
+                mutates_args=(),
+                device_types=None)
 def w4a8_mxfp4_fp8_gemm(
         act_fp8: torch.Tensor,
         weight: torch.Tensor,
@@ -2066,7 +2095,9 @@ class WeightOnlyQuantGemmRunner(TunableRunner):
         )
 
 
-@torch.library.custom_op("trtllm::weight_only_quant_gemm", mutates_args=())
+@fast_custom_op("trtllm::weight_only_quant_gemm",
+                mutates_args=(),
+                device_types=None)
 def weight_only_quant_gemm(
         activation: torch.Tensor,
         weight: torch.Tensor,
@@ -2165,8 +2196,9 @@ class FinegrainedMixedDtypeGemm(TunableRunner):
             kwargs["bias"], kwargs["zeros"], alpha)
 
 
-@torch.library.custom_op("trtllm::finegrained_mixed_dtype_gemm",
-                         mutates_args=())
+@fast_custom_op("trtllm::finegrained_mixed_dtype_gemm",
+                mutates_args=(),
+                device_types=None)
 def finegrained_mixed_dtype_gemm(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -2462,7 +2494,10 @@ def _(
                                 dtype=output_dtype)
 
 
-@torch.library.custom_op("trtllm::fp8_swap_ab_gemm", mutates_args=())
+@fast_custom_op("trtllm::fp8_swap_ab_gemm",
+                mutates_args=(),
+                device_types=None,
+                disable_grad=True)
 def fp8_swap_ab_gemm(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2648,13 +2683,24 @@ def small_m_applies_on_tuning_group(
 def router_gemm_autotuned(input: torch.Tensor,
                           weight: torch.Tensor) -> torch.Tensor:
     """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
+    if is_torch_compiling():
+        return torch.ops.trtllm.dsv3_router_gemm_op(input,
+                                                    weight.t(),
+                                                    bias=None,
+                                                    out_dtype=torch.float32)
+    tuner = AutoTuner.get()
+    if not tuner.is_tuning_mode and not (0 < input.shape[0] <=
+                                         LOWM_FP8_MMA_MAX_M):
+        return torch.ops.trtllm.dsv3_router_gemm_op(input,
+                                                    weight.t(),
+                                                    bias=None,
+                                                    out_dtype=torch.float32)
     runner = RouterGemmRunner()
     inputs = [input, weight]
-    if is_torch_compiling() or not small_m_applies_on_tuning_group(
-            runner, inputs):
+    if not small_m_applies_on_tuning_group(runner, inputs):
         return runner(inputs)
-    _, tactic = AutoTuner.get().choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
-                                           runner.tuning_config, inputs)
+    _, tactic = tuner.choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
+                                 runner.tuning_config, inputs)
     return runner(inputs, tactic=tactic if tactic in (-1, 0) else -1)
 
 
@@ -2738,12 +2784,16 @@ def fp8_block_scale_swiglu_prefers_bf16(
     While tuning, races both paths for the batch and returns True, so the BF16 GEMM race of
     the down projection is tuned as well.
     """
+    tuner = AutoTuner.get()
+    if not tuner.is_tuning_mode and (
+            block_scale is None
+            or not (0 < gate_up.shape[0] <= LOWM_FP8_MMA_MAX_M)):
+        return False
     runner = FP8BlockScaleSwigluGemmRunner(
         swiglu_limit, use_cute_dsl_rubin=use_cute_dsl_rubin)
     inputs = [gate_up, weight, weight_scale, block_scale]
     if not small_m_applies_on_tuning_group(runner, inputs):
         return False
-    tuner = AutoTuner.get()
     if tuner.is_tuning_mode:
         # Tunes and compiles the quantized candidate before the race.
         runner.run_quantized(gate_up, weight, weight_scale)
@@ -2883,7 +2933,7 @@ def _(a, b, a_scale, b_scale, tune_max_num_tokens=4096):
     return a.new_empty((m, n), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("trtllm::silu_and_mul", mutates_args=())
+@fast_custom_op("trtllm::silu_and_mul", mutates_args=(), device_types=None)
 def silu_and_mul(x: torch.Tensor,
                  scale: Optional[torch.Tensor] = None,
                  dtype: Optional[torch.dtype] = None,
@@ -3311,6 +3361,14 @@ def _(inputs: List[torch.Tensor], outputs: List[torch.Tensor],
     return None
 
 
+@torch.library.register_fake("trtllm::release_nccl_window_tensor_scope_leases")
+def _fake_release_nccl_window_tensor_scope_leases(
+    inputs: List[torch.Tensor],
+    outputs: List[torch.Tensor],
+) -> None:
+    return None
+
+
 # These operations modify host-side allocator state. Ordered effects keep the
 # runtime boundaries in AOT graphs without marking model tensors as mutable.
 _NCCL_WINDOW_EFFECT_HANDLES = (
@@ -3506,10 +3564,145 @@ def record_stream(tensor: torch.Tensor, stream_id: int) -> None:
         return
     stream = get_stream(stream_id)
     assert stream is not None
-    tensor.record_stream(stream)
+    _record_stream(tensor, stream)
+
+
+class GemmAllreduceRunner:
+    """Bound TorchDist runner for FP16 or BF16 GEMM + all-reduce.
+
+    The C++ custom class owns the ProcessGroup, so callers need not pass a
+    non-Tensor distributed object through every compiled forward.
+
+    Call prepare() collectively during model setup to bind the width and tactic
+    before inference or capture. Prepared calls use no host collectives and may
+    use different streams on each rank. All ranks must still issue fused calls
+    in matching order with matching row counts, including calls using different
+    groups on the same device. Eager calls are ordered across device streams;
+    callers must explicitly order graph replays against eager collectives and
+    other collective graphs with stream dependencies.
+
+    Unprepared runners retain checked host rendezvous on every eager call and
+    require collective warmup on each capture stream. Workspaces have immutable
+    group/width/dtype/tactic bindings (also stream-bound when unprepared), retained
+    for captured graphs. At most 16 bindings per device are retained; prepare()
+    returns False collectively at that limit or on TorchDist allocation OOM.
+    Each binding retains the configured output capacity (128 MiB by default)
+    plus the persistent staging/barrier workspace. Unprepared calls raise on
+    slot or allocation exhaustion.
+    """
+
+    runner_dict = dict()
+
+    def __init__(self,
+                 output_dtype: torch.dtype,
+                 process_group: torch.distributed.ProcessGroup,
+                 device: torch.device,
+                 input_dtype: Optional[torch.dtype] = None) -> None:
+        device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
+        input_dtype = input_dtype or output_dtype
+        instance_key = (input_dtype, output_dtype, device.index, process_group)
+        if instance_key not in self.runner_dict:
+            with torch.cuda.device(device):
+                self.runner_dict[
+                    instance_key] = torch.classes.trtllm.GemmAllreduceRunner(
+                        input_dtype, output_dtype, process_group.boxed())
+        self.runner = self.runner_dict[instance_key]
+
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
+        """Collectively prepare an immutable binding before inference or capture.
+
+        Args:
+            columns: Positive shared output width N, matching all ranks and
+                subsequent calls.
+            tactic: Launch-configuration index; negative values select
+                configuration 0. The effective configuration must match across
+                ranks and subsequent prepared calls.
+
+        Returns:
+            False if every rank agreed to fall back because no binding slot or
+            TorchDist allocation memory is available. Other setup failures raise.
+        """
+        token = self.runner.prepare_gemm(columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
+
+    def __call__(self,
+                 mat1: torch.Tensor,
+                 mat2: torch.Tensor,
+                 tactic: int = -1) -> torch.Tensor:
+        if self._prepared_token is not None:
+            return self.runner.run_prepared(mat1, mat2, tactic,
+                                            self._prepared_token)
+        return self.runner.run_gemm(mat1, mat2, tactic)
+
+
+class Fp8BlockScaleGemmAllreduceRunner:
+    """ProcessGroup-bound FP8 block-scaled GEMM + all-reduce runner.
+
+    Uses the collective ordering and workspace lifetime contract documented by
+    :class:`GemmAllreduceRunner`.
+    """
+
+    runner_dict = dict()
+
+    def __init__(self, output_dtype: torch.dtype,
+                 process_group: torch.distributed.ProcessGroup,
+                 device: torch.device) -> None:
+        device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
+        instance_key = (output_dtype, device.index, process_group)
+        if instance_key not in self.runner_dict:
+            with torch.cuda.device(device):
+                self.runner_dict[instance_key] = (
+                    torch.classes.trtllm.Fp8BlockScaleGemmAllreduceRunner(
+                        output_dtype, process_group.boxed()))
+        self.runner = self.runner_dict[instance_key]
+
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
+        """Collectively prepare an immutable binding before inference or capture.
+
+        Args:
+            columns: Positive shared output width N, matching all ranks and
+                subsequent calls.
+            tactic: Launch-configuration index; negative values select
+                configuration 0. The effective configuration must match across
+                ranks and subsequent prepared calls.
+
+        Returns:
+            False if every rank agreed to fall back because no binding slot or
+            TorchDist allocation memory is available. Other setup failures raise.
+        """
+        token = self.runner.prepare_gemm(columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
+
+    def __call__(self,
+                 mat1: torch.Tensor,
+                 mat2: torch.Tensor,
+                 mat1_scale: torch.Tensor,
+                 mat2_scale: torch.Tensor,
+                 tactic: int = -1) -> torch.Tensor:
+        if self._prepared_token is not None:
+            return self.runner.run_prepared(mat1, mat2, mat1_scale, mat2_scale,
+                                            tactic, self._prepared_token)
+        return self.runner.run_gemm(mat1, mat2, mat1_scale, mat2_scale, tactic)
 
 
 class Fp4GemmAllreduceRunner(TunableRunner):
+    """FP4 runner using GemmAllreduceRunner's collective preparation contract.
+
+    MPI and TorchDist callers may prepare a fixed width/tactic collectively
+    before inference. Unprepared runners retain checked execution for profiling
+    different tactics and require warmup on every capture stream.
+    """
+
     runner_dict = dict()
     tuning_config = TuningConfig(dynamic_tensor_specs=(DynamicTensorSpec(
         0, 0, get_last_power_of_2_num_tokens_buckets,
@@ -3520,22 +3713,59 @@ class Fp4GemmAllreduceRunner(TunableRunner):
     def __init__(
         self,
         output_dtype: torch.dtype,
-        tp_rank: int,
-        tp_group: List[int],
-    ):
+        tp_rank: Optional[int] = None,
+        tp_group: Optional[List[int]] = None,
+        process_group: Optional[torch.distributed.ProcessGroup] = None,
+        device: Optional[torch.device] = None,
+    ) -> None:
         self.output_dtype = output_dtype
-        self.tp_rank = tp_rank
-        self.tp_group_str = '-'.join(str(g) for g in tp_group)
-        instance_key = (output_dtype, self.tp_group_str)
-        if instance_key not in Fp4GemmAllreduceRunner.runner_dict:
-            Fp4GemmAllreduceRunner.runner_dict[
-                instance_key] = torch.classes.trtllm.Fp4GemmAllreduceRunner(
-                    output_dtype, tp_rank, tp_group)
-        self.fp4_gemm_all_reduce_runner = Fp4GemmAllreduceRunner.runner_dict[
-            instance_key]
+        device = (torch.device("cuda", torch.cuda.current_device())
+                  if device is None else torch.device(device))
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
+        if process_group is not None:
+            self.tp_rank = process_group.rank()
+            self.tp_group_str = f"pg:{id(process_group)}"
+            instance_key = (output_dtype, device.index, process_group)
+            if instance_key not in self.runner_dict:
+                with torch.cuda.device(device):
+                    runner = torch.classes.trtllm.Fp4GemmAllreduceRunner(
+                        output_dtype, process_group.rank(),
+                        list(range(process_group.size())))
+                    runner.set_process_group(process_group.boxed())
+                    self.runner_dict[instance_key] = runner
+        else:
+            if tp_rank is None or tp_group is None:
+                raise ValueError(
+                    "Either process_group or both tp_rank and tp_group are required"
+                )
+            self.tp_rank = tp_rank
+            self.tp_group_str = '-'.join(str(g) for g in tp_group)
+            instance_key = (output_dtype, device.index, self.tp_group_str)
+            if instance_key not in self.runner_dict:
+                with torch.cuda.device(device):
+                    self.runner_dict[instance_key] = (
+                        torch.classes.trtllm.Fp4GemmAllreduceRunner(
+                            output_dtype, tp_rank, tp_group))
+        self.fp4_gemm_all_reduce_runner = self.runner_dict[instance_key]
+        self._instance_key = instance_key
 
     def unique_id(self):
-        return (self.output_dtype, self.tp_group_str)
+        return self._instance_key
+
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
+        """Collectively bind a width/tactic; return False on agreed exhaustion.
+
+        Exhaustion covers binding slots and TorchDist allocation OOM.
+        All subsequent prepared calls must use the same effective tactic.
+        Use a separate unprepared wrapper to profile other tactics.
+        """
+        token = self.fp4_gemm_all_reduce_runner.prepare_gemm(
+            columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
 
     def get_valid_tactics(self, inputs: List[torch.Tensor],
                           profile: OptimizationProfile, **kwargs) -> List[int]:
@@ -3545,8 +3775,15 @@ class Fp4GemmAllreduceRunner(TunableRunner):
         self,
         inputs: List[torch.Tensor],
         tactic: int = 0,
+        prepared_token: int = -1,
     ) -> torch.Tensor:
         mat1, mat2, mat1_scale, mat2_scale, global_scale = inputs
+        if prepared_token < 0 and self._prepared_token is not None:
+            prepared_token = self._prepared_token
+        if prepared_token >= 0:
+            return self.fp4_gemm_all_reduce_runner.run_prepared(
+                mat1, mat2, mat1_scale, mat2_scale, global_scale, tactic,
+                prepared_token)
         return self.fp4_gemm_all_reduce_runner.run_gemm(
             mat1,
             mat2,
@@ -3567,12 +3804,15 @@ def nvfp4_gemm_allreduce(
     output_dtype: torch.dtype,
     tp_rank: int,
     tp_group: List[int],
+    prepared_token: int = -1,
 ) -> torch.Tensor:
     AutoTuner.get()
 
     # Use Cutlass runner with predefined configs
-    nvfp4_gemm_allreduce_runner = Fp4GemmAllreduceRunner(
-        output_dtype, tp_rank, tp_group)
+    nvfp4_gemm_allreduce_runner = Fp4GemmAllreduceRunner(output_dtype,
+                                                         tp_rank,
+                                                         tp_group,
+                                                         device=act_fp4.device)
 
     # TODO: Enable auto-tuning
     # runner_type = type(nvfp4_gemm_allreduce_runner).__name__
@@ -3587,7 +3827,8 @@ def nvfp4_gemm_allreduce(
 
     return nvfp4_gemm_allreduce_runner(
         inputs=[act_fp4, weight_fp4, act_sf, weight_scale, alpha],
-        tactic=best_tactic)
+        tactic=best_tactic,
+        prepared_token=prepared_token)
 
 
 @nvfp4_gemm_allreduce.register_fake
@@ -3600,6 +3841,7 @@ def _(
     output_dtype: torch.dtype,
     tp_rank: int,
     tp_group: List[int],
+    prepared_token: int = -1,
 ) -> torch.Tensor:
     return act_fp4.new_empty((act_fp4.size(0), weight_fp4.size(0)),
                              dtype=output_dtype)
@@ -3920,12 +4162,30 @@ def _(
 class Fp8PerTokenQuantTactic(enum.IntEnum):
     """FP8 per-token quantization backend selection."""
 
-    TRTLLM = -1
+    TRTLLM = 0
     VECTORIZED = 1
+    WARP_PDL = 2
+
+
+# Saved tactic IDs are only valid for these ordered definitions.
+_FP8_QUANT_TACTIC_SET = tuple((t.name, int(t)) for t in Fp8PerTokenQuantTactic)
+
+
+def _fp8_warp_quant_eligible(x: torch.Tensor) -> bool:
+    """Whether the tuner offers WARP_PDL for ``x``.
+
+    The warp kernel reads whole 16-byte vectors; on any other width the launcher
+    runs the vectorized kernel instead. With one warp per row and 8 rows per CTA,
+    WARP_PDL is offered only from 16 rows (2 CTAs) per SM. The launcher also falls
+    back on an unaligned pointer, which the tuner cannot see.
+    """
+    rows = x.numel() // x.shape[-1]
+    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
+    return x.shape[-1] % (16 // x.element_size()) == 0 and rows >= 16 * sm_count
 
 
 class Fp8PerTokenQuantRunner(TunableRunner):
-    """Profiles TRT-LLM vs vectorized FP8 per-token activation quantization kernels."""
+    """Profiles the TRTLLM, VECTORIZED and WARP_PDL FP8 per-token quantization kernels."""
 
     tuning_config = TuningConfig(
         dynamic_tensor_specs=(DynamicTensorSpec(0, 0, ()), ),
@@ -3933,7 +4193,8 @@ class Fp8PerTokenQuantRunner(TunableRunner):
     )
 
     def unique_id(self):
-        return ()
+        # Saved tactic IDs are only valid for this tactic set.
+        return (_FP8_QUANT_TACTIC_SET, )
 
     def get_valid_tactics(
         self,
@@ -3941,41 +4202,50 @@ class Fp8PerTokenQuantRunner(TunableRunner):
         profile: OptimizationProfile,
         **kwargs,
     ) -> List[int]:
-        return [
+        tactics = [
             Fp8PerTokenQuantTactic.TRTLLM, Fp8PerTokenQuantTactic.VECTORIZED
         ]
+        if _fp8_warp_quant_eligible(inputs[0]):
+            tactics.append(Fp8PerTokenQuantTactic.WARP_PDL)
+        return tactics
 
     def forward(
         self,
         inputs: List[torch.Tensor],
-        tactic: int = Fp8PerTokenQuantTactic.TRTLLM,
+        tactic: int = -1,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         x = inputs[0]
-        if tactic == Fp8PerTokenQuantTactic.VECTORIZED:
-            qx, scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
-        else:
+        if tactic == Fp8PerTokenQuantTactic.WARP_PDL:
+            qx, scale = torch.ops.tensorrt_llm.warp_per_token_fp8_quant(x)
+        elif tactic == Fp8PerTokenQuantTactic.TRTLLM:
             qx, scale = torch.ops.tensorrt_llm.quantize_e4m3_activation(x)
+        else:  # VECTORIZED, or -1: no profile for this token count
+            qx, scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
         return qx, scale.float()
 
 
 @fast_custom_op("trtllm::tunable_fp8_per_token_quant", mutates_args=())
 def tunable_fp8_per_token_quant(x: torch.Tensor) -> List[torch.Tensor]:
-    """FP8 per-token quantization with autotuning between TRT-LLM and vectorized kernels.
+    """FP8 per-token quantization autotuned across TRTLLM, VECTORIZED and WARP_PDL.
 
-    During warmup, the AutoTuner profiles both backends and caches the fastest
-    one per input shape. Subsequent calls use the cached selection.
+    A token count the warmup did not profile runs VECTORIZED (the AutoTuner's -1).
+    TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized|warp_pdl forces a tactic (any other
+    value raises ValueError); TRTLLM_ENABLE_PDL=0 disables PDL for the warp kernel.
 
     Returns:
         [qx, scale] — fp8_e4m3fn tensor + float32 per-token scales [..., 1]
     """
     runner = Fp8PerTokenQuantRunner()
 
-    # TRTLLM_FP8_QUANT_TACTIC=trtllm|vectorized forces a specific kernel.
-    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "").lower()
-    if forced == "trtllm":
-        best_tactic = Fp8PerTokenQuantTactic.TRTLLM
-    elif forced == "vectorized":
-        best_tactic = Fp8PerTokenQuantTactic.VECTORIZED
+    forced = os.environ.get("TRTLLM_FP8_QUANT_TACTIC", "")
+    if forced:
+        try:
+            best_tactic = Fp8PerTokenQuantTactic[forced.upper()]
+        except KeyError:
+            accepted = ", ".join(t.name.lower() for t in Fp8PerTokenQuantTactic)
+            raise ValueError(
+                f"TRTLLM_FP8_QUANT_TACTIC={forced!r} is not a tactic; use one of "
+                f"{accepted}, or leave it unset to autotune") from None
     else:
         tuner = AutoTuner.get()
         _, best_tactic = tuner.choose_one(

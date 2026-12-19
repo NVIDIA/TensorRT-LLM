@@ -18,8 +18,8 @@
 server, while the previous decode step is still in flight: it releases the slots of requests that
 left the batch and assigns the slots of requests that joined, seeding a joining request's context
 length at its first position (its prompt's drafter context arrived in the unified cache's draft
-layers). Every write there has to stay stream-ordered (pinned uploads), or the host waits for the
-step in flight.
+layers); for a CUDA-graph warmup batch it reseeds every generation row's slot the same way. Every
+write there has to stay stream-ordered (pinned uploads), or the host waits for the step in flight.
 
 ``K3DFlashWorker._store_prefill_context`` runs right after the target forward of a context server
 has been enqueued. On the unified draft cache it bounds each chunk by the row's page count, which
@@ -88,13 +88,15 @@ def _worker():
     return worker
 
 
-def _prepare(worker, request_ids, first_positions):
+def _prepare(worker, request_ids, first_positions, *, is_cuda_graph=False, is_warmup=False):
     """Main's ``DFlashSpecMetadata.prepare`` for a generation-only batch."""
     metadata = SimpleNamespace(
         request_ids=request_ids,
         num_generations=len(request_ids),
         seq_lens=[TOKENS_PER_GEN] * len(request_ids),
         host_position_ids=[p + j for p in first_positions for j in range(TOKENS_PER_GEN)],
+        is_cuda_graph=is_cuda_graph,
+        is_warmup=is_warmup,
         _batch_indices_buffer=DeviceCopyBuffer(
             torch.zeros(NUM_SLOTS, dtype=torch.int, device="cuda"), pin_memory=True
         ),
@@ -118,6 +120,33 @@ def test_join_and_leave_on_the_unified_draft_cache_are_stream_ordered():
     assert worker._ctx_len.tolist() == expected_lengths
     assert worker._ctx_len_host == expected_lengths
     assert worker._batch_to_slot_buffer.tensor[:2].tolist() == [1, 2]
+
+
+@pytest.mark.parametrize("is_warmup", [True, False], ids=["warmup", "serving"])
+def test_a_cuda_graph_warmup_batch_takes_its_own_lengths_on_the_unified_draft_cache(is_warmup):
+    """The family worker's reseeding through the engine's ``prepare``: a CUDA-graph warmup
+    batch's dummy requests reuse ids, so their slots still hold the lengths the previous batch's
+    replays advanced. For a warmup batch prepare seeds them from this batch's first positions,
+    as it seeds a joining request's, without waiting for the GPU; a serving step keeps the
+    lengths its replays advanced."""
+    worker = _worker()
+    _bind(worker, "_reseed_warmup_generation_slots")
+    worker._req_to_slot = {100: 0, 101: 1}
+    for slot in (0, 1):
+        worker._free_slots.remove(slot)
+    worker._ctx_len[:2] = 900
+    worker._ctx_len_host[:2] = [900, 900]
+    with _no_host_sync():
+        _prepare(worker, [100, 101], [40, 7], is_cuda_graph=True, is_warmup=is_warmup)
+    torch.cuda.synchronize()
+
+    expected_lengths = [900, 900] + list(range(12, 10 + NUM_SLOTS + 1))
+    if is_warmup:
+        expected_lengths[:2] = [40, 7]
+    assert worker._ctx_len.tolist() == expected_lengths
+    assert worker._ctx_len_host == expected_lengths
+    assert worker._req_to_slot == {100: 0, 101: 1}
+    assert worker._batch_to_slot_buffer.tensor[:2].tolist() == [0, 1]
 
 
 def test_slot_reset_on_the_unified_draft_cache_is_stream_ordered():

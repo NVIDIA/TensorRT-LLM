@@ -47,13 +47,26 @@ def map_runtime_lora_names(names: dict[str, str]) -> dict[str, str]:
     return mapped
 
 
+# ``ff.net.0.proj`` tensors whose leading dimension is the fused output width. Every other
+# tensor of that module (``input_scale``, ``weight_scale_2``, FP8's ``weight_scale``)
+# describes the whole module and goes to both halves.
+_FEED_FORWARD_ROW_SPLIT_SUFFIXES = frozenset({"weight", "bias", "weight_scale"})
+
+
 def remap_feed_forward_weights(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     remapped = {}
     for key, value in weights.items():
         if ".ff.net.0.proj." in key:
             prefix, suffix = key.split("net.0.proj.", maxsplit=1)
-            # The checkpoint packs up before gate.
-            up, gate = value.chunk(2, dim=0)
+            if (
+                suffix in _FEED_FORWARD_ROW_SPLIT_SUFFIXES
+                and value.dim() > 0
+                and value.shape[0] > 1
+            ):
+                # The checkpoint packs up before gate.
+                up, gate = value.chunk(2, dim=0)
+            else:
+                up = gate = value
             remapped[f"{prefix}gate.{suffix}"] = gate
             remapped[f"{prefix}up.{suffix}"] = up
         else:

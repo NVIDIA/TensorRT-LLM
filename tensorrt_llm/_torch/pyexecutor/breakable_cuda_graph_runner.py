@@ -14,6 +14,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
+from ..memory_buffer_utils import clear_memory_buffers_for_pool, retire_memory_buffers_for_pool
 from ..models.modeling_utils import timing_metric
 from ..nccl_window_graph import (
     abandon_nccl_window_graph_owner,
@@ -28,6 +29,7 @@ from .breakable_cuda_graph import (
     BreakableCUDAGraphCapture,
     enable_breakable_cuda_graph,
 )
+from .breakable_cuda_graph.context import enable_parent_moe_graph
 from .resource_manager import ResourceManager
 
 
@@ -154,7 +156,11 @@ def _copy_inputs(destination: Any, source: Any, buffer_inputs: Container[int] = 
 
 
 class BreakableCUDAGraphRunner:
-    """Capture and replay prefill model bodies as breakable CUDA graphs."""
+    """Capture and replay prefill model bodies as breakable CUDA graphs.
+
+    Current-stream capture keeps stream-bound producers on the executor
+    stream during warmup, capture, and replay.
+    """
 
     _WARMUP_STEPS = 2
 
@@ -168,6 +174,8 @@ class BreakableCUDAGraphRunner:
         prepare_inputs: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         agree_replay: Callable[[bool], bool] | None = None,
         input_buffers: Callable[[], Sequence[torch.Tensor]] | None = None,
+        *,
+        capture_on_current_stream: bool = False,
     ) -> None:
         self.layer_model = layer_model
         # Refreshes state the captured body reads but computes outside capture, from the
@@ -195,7 +203,10 @@ class BreakableCUDAGraphRunner:
         # hold live data in blocks that pool's allocator counts as free.
         self._break_graph_pool = None
         self._capturing_break_graphs = False
-        self._capture_stream = torch.cuda.Stream()
+        self._capture_on_current_stream = capture_on_current_stream
+        self._capture_stream: torch.cuda.Stream | None = (
+            None if capture_on_current_stream else torch.cuda.Stream()
+        )
         self._shared_output: Optional[torch.Tensor] = None
         self._state = BreakableCUDAGraphRunnerState.IDLE
         self._active_graph: Optional[BreakableCUDAGraph] = None
@@ -242,6 +253,11 @@ class BreakableCUDAGraphRunner:
     @property
     def is_capturing(self) -> bool:
         return self._state == BreakableCUDAGraphRunnerState.CAPTURE
+
+    @property
+    def uses_parent_moe_graph(self) -> bool:
+        """Whether this runner prepares dynamic MoE on the executor stream."""
+        return self._capture_on_current_stream
 
     def has_graph(self, num_tokens: int) -> bool:
         return num_tokens in self._graphs
@@ -316,11 +332,25 @@ class BreakableCUDAGraphRunner:
 
         promote_synchronized_nccl_window_releases()
         current_stream = torch.cuda.current_stream()
-        self._capture_stream.wait_stream(current_stream)
+        if self._capture_on_current_stream:
+            if current_stream.cuda_stream == 0:
+                raise RuntimeError("BCG capture requires a nondefault executor execution stream")
+            if self._capture_stream is not None and self._capture_stream != current_stream:
+                raise RuntimeError("BCG capture must use its bound execution stream")
+            self._capture_stream = current_stream
+        capture_stream = self._capture_stream
+        assert capture_stream is not None
+        if capture_stream != current_stream:
+            capture_stream.wait_stream(current_stream)
         graph = None
         created_memory_pool = False
+        parent_moe_scope = (
+            enable_parent_moe_graph()
+            if self._capture_on_current_stream
+            else contextlib.nullcontext()
+        )
         try:
-            with torch.cuda.stream(self._capture_stream):
+            with torch.cuda.stream(capture_stream), parent_moe_scope:
                 with timing_metric(self.CUDA_GRAPH_WARMUP_METRIC, self._metrics):
                     self.warmup(engine_forward, scope_inputs)
                     torch.cuda.synchronize()
@@ -328,10 +358,9 @@ class BreakableCUDAGraphRunner:
                     return False
 
                 with timing_metric(self.CUDA_GRAPH_CAPTURE_METRIC, self._metrics):
-                    # Every segment in the first BCG bucket must receive the same
-                    # explicit pool handle. Passing None lets each CUDAGraph create
-                    # its own private pool, which multiplies the model workspace by
-                    # the number of eager breaks.
+                    # All BCG buckets share one explicit pool handle so segments
+                    # reuse workspace across buckets and clear() can release the
+                    # pool's allocations together.
                     if self._memory_pool is None:
                         self._memory_pool = torch.cuda.graph_pool_handle()
                         created_memory_pool = True
@@ -344,7 +373,8 @@ class BreakableCUDAGraphRunner:
                         output = engine_forward()
                     torch.cuda.synchronize()
 
-            current_stream.wait_stream(self._capture_stream)
+            if capture_stream != current_stream:
+                current_stream.wait_stream(capture_stream)
             if not torch.is_tensor(output):
                 raise TypeError(
                     f"Breakable prefill capture requires a tensor body output, got {type(output)}"
@@ -354,7 +384,7 @@ class BreakableCUDAGraphRunner:
             bisect.insort(self._captured_num_tokens, num_tokens)
             self._outputs[num_tokens] = make_weak_ref(output)
             return True
-        except Exception:
+        except BaseException:
             if graph is not None:
                 graph.reset()
             self._inputs.pop(num_tokens, None)
@@ -452,24 +482,51 @@ class BreakableCUDAGraphRunner:
         eager_on_graph). Other replays only replay break graphs."""
         if self._state != BreakableCUDAGraphRunnerState.IDLE:
             raise RuntimeError(f"Cannot capture break graphs while runner is {self._state.value}")
-        if self._break_graph_pool is None:
+        created_break_pool = self._break_graph_pool is None
+        if created_break_pool:
             self._break_graph_pool = torch.cuda.graph_pool_handle()
+        # Snapshot existing break-graph keys so a partial failure rolls back only
+        # the graphs captured in this attempt before dropping the new pool.
+        existing_break_keys: list[tuple[Any, set[Any]]] = [
+            (fn, set(fn.graphs.keys()))
+            for graph in self._graphs.values()
+            for fn in graph._break_functions
+            if hasattr(fn, "graphs")
+        ]
         current_stream = torch.cuda.current_stream()
-        self._capture_stream.wait_stream(current_stream)
+        # Current-stream capture has no stream before its first bucket or after clear(), and
+        # then no bucket graph either: the forward runs eagerly on the caller's stream.
+        capture_stream = (
+            self._capture_stream if self._capture_stream is not None else current_stream
+        )
+        if capture_stream != current_stream:
+            capture_stream.wait_stream(current_stream)
         self._capturing_break_graphs = True
         try:
             with (
-                torch.cuda.stream(self._capture_stream),
+                torch.cuda.stream(capture_stream),
                 discard_nccl_window_tensor_outputs(scope_inputs),
             ):
                 engine_forward()
+        except BaseException:
+            for fn, prior_keys in existing_break_keys:
+                for key in list(fn.graphs.keys()):
+                    if key not in prior_keys:
+                        fn.graphs.pop(key).reset()
+            if created_break_pool and self._break_graph_pool is not None:
+                clear_memory_buffers_for_pool(self._break_graph_pool)
+                self._break_graph_pool = None
+            raise
         finally:
             self._capturing_break_graphs = False
-        current_stream.wait_stream(self._capture_stream)
+        if capture_stream != current_stream:
+            current_stream.wait_stream(capture_stream)
 
     def replay(self, num_tokens: int) -> torch.Tensor:
         if num_tokens not in self._graphs:
             raise KeyError(f"No BCG captured for num_tokens={num_tokens}")
+        if self._capture_on_current_stream and torch.cuda.current_stream() != self._capture_stream:
+            raise RuntimeError("BCG replay must use its bound execution stream")
         self._graphs[num_tokens].replay(
             self._break_graph_pool if self._capturing_break_graphs else None
         )
@@ -530,8 +587,16 @@ class BreakableCUDAGraphRunner:
             raise RuntimeError(f"Cannot clear BCG while runner is {self._state.value}")
         for graph in self._graphs.values():
             graph.reset()
-        if release_nccl_window_owners and self._memory_pool is not None:
-            release_nccl_window_graph_owner(self._memory_pool)
+        if release_nccl_window_owners:
+            if self._memory_pool is not None:
+                release_nccl_window_graph_owner(self._memory_pool)
+            if self._break_graph_pool is not None:
+                clear_memory_buffers_for_pool(self._break_graph_pool)
+        else:
+            if self._memory_pool is not None:
+                retire_memory_buffers_for_pool(self._memory_pool)
+            if self._break_graph_pool is not None:
+                retire_memory_buffers_for_pool(self._break_graph_pool)
         self._graphs.clear()
         self._captured_num_tokens.clear()
         self._outputs.clear()
@@ -540,3 +605,5 @@ class BreakableCUDAGraphRunner:
         self._shared_output = None
         self._memory_pool = None
         self._break_graph_pool = None
+        if self._capture_on_current_stream:
+            self._capture_stream = None

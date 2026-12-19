@@ -23,12 +23,16 @@ from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (MXFP8_DEFAULT_BACKENDS,
                                                        validate_mxfp8_backends)
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP, IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
-    BufferKind, FP8BlockScaleGemmRunner, MXFP8QuantizeRunner,
-    fp8_block_scale_gemm_autotuned, fp8_block_scale_swiglu_prefers_bf16,
-    mxfp8_quantize_gemm_autotuned, small_m_applies_on_tuning_group)
+    BufferKind, FlashInferMXFP8GemmRunner, Fp4GemmAllreduceRunner,
+    Fp8BlockScaleGemmAllreduceRunner, FP8BlockScaleGemmRunner,
+    GemmAllreduceRunner, MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
+    fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
+    small_m_applies_on_tuning_group)
+from tensorrt_llm._torch.modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
+from tensorrt_llm.bindings.BuildInfo import ENABLE_TORCH_DIST_NVLS
 from tensorrt_llm.functional import (AllReduceFusionOp, AllReduceParams,
                                      AllReduceStrategy)
 from tensorrt_llm.logger import logger
@@ -110,6 +114,13 @@ class WeightMode(str, enum.Enum):
 class WeightsLoadingConfig:
     weight_mode: WeightMode = WeightMode.VANILLA
     ignore_tensor_parallel: bool = False
+
+
+class ScaledMmEpilogue(enum.IntEnum):
+    """``epilogue`` of ``trtllm::cublas_scaled_mm`` (values match the C++ ScaledMmEpilogue)."""
+
+    DEFAULT = 0  # bias added when given
+    GELU = 1  # tanh GELU after the optional bias
 
 
 class TensorParallelMode(str, enum.Enum):
@@ -228,11 +239,15 @@ def _fp8_block_scale_small_m_tuned(input: torch.Tensor, weight: torch.Tensor,
                                    block_scale: Optional[torch.Tensor]) -> bool:
     """Whether ``fp8_block_scale_gemm_autotuned`` runs these rows: while tuning, to race its
     small-M kernel against the quantized GEMM, and afterwards wherever that race ran."""
+    tuner = AutoTuner.get()
+    if not tuner.is_tuning_mode and (
+            block_scale is None
+            or not (0 < input.shape[0] <= LOWM_FP8_MMA_MAX_M)):
+        return False
     runner = FP8BlockScaleGemmRunner(torch.bfloat16)
     inputs = [input, weight, weight_scale, block_scale]
     if not small_m_applies_on_tuning_group(runner, inputs):
         return False
-    tuner = AutoTuner.get()
     if tuner.is_tuning_mode:
         return True
     hit, _, _, _ = tuner.profiling_cache.search_cache(
@@ -261,6 +276,55 @@ def _set_weight_scale_block128(module: Linear,
         module.register_buffer("weight_scale_block128",
                                weight_scale,
                                persistent=False)
+
+
+def _fp8_low_m_gemm_rows(module: Linear, max_rows: Optional[int],
+                         small_m_race: bool) -> List[int]:
+    """Row counts up to ``max_rows`` (None: all) at which an eager forward of ``module`` runs
+    ``trtllm::fp8_block_scale_low_m_gemm``; with ``small_m_race``, less those its tuned small-M
+    race takes."""
+    last = module.fp8_low_m_gemm.max_m
+    if max_rows is not None:
+        last = min(last, max_rows)
+    rows = range(1, last + 1)
+    block_scale = getattr(module, "weight_scale_block128", None)
+    if not small_m_race or block_scale is None or last < 1:
+        return list(rows)
+    # The race decides on the shape of the contiguous BF16 rows, the only rows this GEMM takes.
+    probe = torch.empty((last, module.weight.shape[1]),
+                        dtype=torch.bfloat16,
+                        device=module.weight.device)
+    return [
+        m for m in rows if not _fp8_block_scale_small_m_tuned(
+            probe[:m], module.weight, module.weight_scale, block_scale)
+    ]
+
+
+def prewarm_fp8_low_m_gemms(model: nn.Module, max_rows: Optional[int],
+                            small_m_race: bool) -> Tuple[int, int]:
+    """Compile the ``trtllm::fp8_block_scale_low_m_gemm`` kernels that eager forwards of the FP8
+    block-scale linears in ``model`` run at up to ``max_rows`` rows (None: their whole range);
+    returns how many were not compiled yet and for how many weight shapes.
+
+    ``small_m_race``: the forwards are tuned and not traced, so the rows a small-M race takes never
+    reach this GEMM.
+    """
+    rows: Dict[Tuple[int, int], set] = {}
+    for module in model.modules():
+        low_m = getattr(module, "fp8_low_m_gemm", None)
+        if (isinstance(low_m, Fp8BlockScaleLowMGemmRange) and low_m.max_m > 0
+                and getattr(module, "weight", None) is not None):
+            module_rows = _fp8_low_m_gemm_rows(module, max_rows, small_m_race)
+            if module_rows:
+                rows.setdefault(tuple(module.weight.shape),
+                                set()).update(module_rows)
+    if not rows:
+        return 0, 0
+    from ..kernels.blackwell import fp8_block_scale_low_m_gemm
+    compiled = sum(
+        fp8_block_scale_low_m_gemm.precompile(n, k, shape_rows)
+        for (n, k), shape_rows in sorted(rows.items()))
+    return compiled, len(rows)
 
 
 # Prefill-sized MXFP8 GEMMs of opted-in modules run on the SM107 CuTe DSL GEMM, which is faster
@@ -586,6 +650,10 @@ class LinearMethodBase(ABC):
               bias: Optional[torch.Tensor], *args, **kwargs):
         raise NotImplementedError
 
+    def supports_cublas_epilogues(self, module: Linear) -> bool:
+        """Whether cuBLASLt epilogues (bias, GELU, FP8 output) can serve this layer."""
+        return False
+
     def apply_slice(self, module: Linear, input: torch.Tensor, start: int,
                     end: int) -> torch.Tensor:
         raise NotImplementedError(
@@ -846,6 +914,28 @@ class UnquantizedLinearMethod(LinearMethodBase):
             output = F.linear(input, weight, bias)
         return output
 
+    def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
+                               bias: Optional[torch.Tensor], tp_rank: int,
+                               tp_group: List[int], *args,
+                               **kwargs) -> torch.Tensor:
+        process_group = module._gemm_allreduce_process_group
+        if process_group is None:
+            raise RuntimeError(
+                'TorchDist GEMM+allreduce requires mapping.tp_group_pg')
+
+        input_2d = input.reshape(-1, input.shape[-1]).contiguous()
+        runner = getattr(module, '_torch_dist_gemm_allreduce_runner', None)
+        if runner is None:
+            runner = GemmAllreduceRunner(module.dtype, process_group,
+                                         input.device)
+            module._torch_dist_gemm_allreduce_runner = runner
+
+        output = runner(input_2d, module.weight, -1)
+        output = output.reshape(*input.shape[:-1], module.weight.shape[0])
+        if bias is not None:
+            output = output + bias
+        return output
+
     def apply_slice(self, module: Linear, input: torch.Tensor, start: int,
                     end: int) -> torch.Tensor:
         bias = module.bias[start:end] if module.bias is not None else None
@@ -932,6 +1022,42 @@ class FP8QDQLinearMethod(UnquantizedLinearMethod):
             return module.input_scale
         return None
 
+    def supports_cublas_epilogues(self, module: Linear) -> bool:
+        """Whether cuBLASLt epilogues can serve this layer: a static input scale, BF16 output,
+        the cuBLAS GEMM path and no tensor-parallel partial output."""
+        bias = getattr(module, "bias", None)
+        return (self.get_static_input_scale(module) is not None
+                and module.dtype == torch.bfloat16
+                and (bias is None or bias.dtype == torch.bfloat16)
+                and not module.produces_partial_output()
+                and not _fp8_per_tensor_uses_cute_dsl_sm107())
+
+    def apply_gelu_fp8_out(self, module: Linear, input: torch.Tensor,
+                           inv_out_scale: torch.Tensor) -> torch.Tensor:
+        """GELU(tanh)(input @ W^T + bias) quantized to e4m3 by inv_out_scale in the GEMM epilogue.
+
+        Needs supports_cublas_epilogues(module).
+        """
+        original_shape = input.shape
+        if input.dim() > 2:
+            input = input.reshape(-1, input.shape[-1])
+        if input.dtype != torch.float8_e4m3fn:
+            input, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+                input, module.input_scale)
+        output = torch.ops.trtllm.cublas_scaled_mm(
+            input,
+            module.weight.t(),
+            scale_a=module.input_scale,
+            scale_b=module.weight_scale,
+            bias=module.bias,
+            out_dtype=torch.float8_e4m3fn,
+            epilogue=ScaledMmEpilogue.GELU,
+            d_scale=inv_out_scale.reshape(1),
+        )
+        if len(original_shape) > 2:
+            output = output.reshape(*original_shape[:-1], output.shape[-1])
+        return output
+
     def create_weights(self, module: Linear, in_features: int,
                        out_features: int, bias: bool, dtype: torch.dtype):
         weight_shape = (out_features, in_features)
@@ -1012,7 +1138,8 @@ class FP8QDQLinearMethod(UnquantizedLinearMethod):
                  if output_buffer_kind == int(BufferKind.NCCL_WINDOW)
                  and module.mapping is not None else None)
 
-        # These ops do not support bias.
+        # The CuTe DSL and CUDA-core GEMMs take no bias (it is added below); the cuBLAS GEMM takes
+        # it in its epilogue for layers with enable_fp8_bias_epilogue().
         if _fp8_per_tensor_uses_cute_dsl_sm107():
             output = torch.ops.trtllm.cute_dsl_fp8_per_tensor_gemm_rubin(
                 qinput,
@@ -1034,12 +1161,16 @@ class FP8QDQLinearMethod(UnquantizedLinearMethod):
                 group=group,
             )
         else:
+            # Layers with enable_fp8_bias_epilogue() add the bias in the GEMM epilogue.
+            fused_bias = None
+            if module._fp8_fuse_bias:
+                fused_bias, bias = bias, None
             output = torch.ops.trtllm.cublas_scaled_mm(
                 qinput,
                 module.weight.t(),
                 scale_a=cur_input_scale,
                 scale_b=module.weight_scale,
-                bias=None,
+                bias=fused_bias,
                 out_dtype=module.dtype or input.dtype,
                 output_buffer_kind=output_buffer_kind,
                 group=group,
@@ -1340,6 +1471,10 @@ class W8A16FP8LinearMethod(FP8QDQLinearMethod):
                                                          torch.float16)
 
     requires_unquantized_activation: ClassVar[bool] = True
+
+    def supports_cublas_epilogues(self, module: Linear) -> bool:
+        """The activation stays 16-bit, so the FP8 GEMM epilogues never apply."""
+        return False
 
     def apply(self, module: Linear, input: torch.Tensor,
               bias: Optional[torch.Tensor]):
@@ -1696,6 +1831,37 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             output = output + bias
         return output
 
+    def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
+                               bias: Optional[torch.Tensor], tp_rank: int,
+                               tp_group: List[int], *args,
+                               **kwargs) -> torch.Tensor:
+        process_group = module._gemm_allreduce_process_group
+        if process_group is None:
+            raise RuntimeError(
+                'FP8 block-scale GEMM+allreduce requires mapping.tp_group_pg')
+
+        original_shape = input.shape
+        input_2d = input.reshape(-1, input.shape[-1])
+        if input_2d.dtype == torch.float8_e4m3fn:
+            input_2d = input_2d.to(torch.bfloat16) * module.input_scale
+        assert input_2d.dtype == torch.bfloat16
+
+        act_fp8, act_scale = torch.ops.trtllm.fp8_quantize_1x128(input_2d)
+        runner = getattr(module,
+                         '_torch_dist_fp8_blockscale_gemm_allreduce_runner',
+                         None)
+        if runner is None:
+            runner = Fp8BlockScaleGemmAllreduceRunner(module.dtype,
+                                                      process_group,
+                                                      input.device)
+            module._torch_dist_fp8_blockscale_gemm_allreduce_runner = runner
+
+        output = runner(act_fp8, module.weight, act_scale, module.weight_scale)
+        output = output.reshape(*original_shape[:-1], module.weight.shape[0])
+        if bias is not None:
+            output = output + bias
+        return output
+
     def apply_slice(self, module: Linear, input: torch.Tensor, start: int,
                     end: int) -> torch.Tensor:
         # Keep the original N-block quantization grid when a head boundary
@@ -1851,35 +2017,36 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         # Consumers that read UE8M0 scales from the FP32 K128 layout (e.g. the
         # fused shared FC12 kernel) ask for the rounding alone.
         round_to_ue8m0 = getattr(module, "round_block_scales_to_ue8m0", False)
-        if use_deep_gemm_layout or use_indexer_q_cutedsl_layout or round_to_ue8m0:
-            weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
-                                                        module.weight_scale)
-            if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
-                # The small-M kernel reads the power-of-two 128x128 scales as FP32.
-                _set_weight_scale_block128(module, weight_scale)
+        if not (use_deep_gemm_layout or use_indexer_q_cutedsl_layout
+                or round_to_ue8m0):
+            return
+        weight, weight_scale = resmooth_to_fp8_e8m0(module.weight,
+                                                    module.weight_scale)
+        if use_deep_gemm_layout and _uses_fp8_small_m_gemm(module):
+            # The small-M kernel reads the power-of-two 128x128 scales as FP32.
+            _set_weight_scale_block128(module, weight_scale)
 
-            if use_indexer_q_cutedsl_layout:
-                # Native SM100 MXF8 MMA consumes one scale per 32 K values.
-                # The checkpoint/production quantization contract remains
-                # 128x128: expand each row block and repeat each K scale four
-                # times, then materialize CUTLASS/CuTe's 128x4 swizzle once at
-                # weight-load time.
-                n = weight.shape[0]
-                scale_cutedsl = weight_scale.repeat_interleave(128, dim=0)[:n]
-                scale_cutedsl = scale_cutedsl.repeat_interleave(4, dim=1)
-                scale_cutedsl = torch.ops.trtllm.block_scale_interleave(
-                    scale_cutedsl.to(torch.float8_e8m0fnu).view(torch.uint8))
-                module.register_buffer(
-                    "indexer_q_weight_scale_cutedsl",
-                    scale_cutedsl,
-                    persistent=False,
-                )
-                module.register_buffer(
-                    "indexer_q_alpha_cutedsl",
-                    torch.ones((1, ), dtype=torch.float32,
-                               device=weight.device),
-                    persistent=False,
-                )
+        if use_indexer_q_cutedsl_layout:
+            # Native SM100 MXF8 MMA consumes one scale per 32 K values.
+            # The checkpoint/production quantization contract remains
+            # 128x128: expand each row block and repeat each K scale four
+            # times, then materialize CUTLASS/CuTe's 128x4 swizzle once at
+            # weight-load time.
+            n = weight.shape[0]
+            scale_cutedsl = weight_scale.repeat_interleave(128, dim=0)[:n]
+            scale_cutedsl = scale_cutedsl.repeat_interleave(4, dim=1)
+            scale_cutedsl = torch.ops.trtllm.block_scale_interleave(
+                scale_cutedsl.to(torch.float8_e8m0fnu).view(torch.uint8))
+            module.register_buffer(
+                "indexer_q_weight_scale_cutedsl",
+                scale_cutedsl,
+                persistent=False,
+            )
+            module.register_buffer(
+                "indexer_q_alpha_cutedsl",
+                torch.ones((1, ), dtype=torch.float32, device=weight.device),
+                persistent=False,
+            )
 
         if use_deep_gemm_layout:
             transformed_scale = transform_sf_into_required_layout(
@@ -2123,11 +2290,12 @@ class NVFP4LinearMethod(LinearMethodBase):
                                bias: Optional[torch.Tensor], tp_rank: int,
                                tp_group: List[int]):
         act_fp4, act_sf, alpha = self._input_prepare(module, input)
-        output = torch.ops.trtllm.nvfp4_gemm_allreduce(act_fp4, module.weight,
-                                                       act_sf,
-                                                       module.weight_scale,
-                                                       alpha, module.dtype,
-                                                       tp_rank, tp_group)
+        runner = getattr(module, '_fp4_gemm_allreduce_runner', None)
+        prepared_token = (runner._prepared_token if runner is not None
+                          and runner._prepared_token is not None else -1)
+        output = torch.ops.trtllm.nvfp4_gemm_allreduce(
+            act_fp4, module.weight, act_sf, module.weight_scale, alpha,
+            module.dtype, tp_rank, tp_group, prepared_token)
         # Take the dim of out_features if padded. Make sure the output is contiguous
         if output.shape[-1] > module.out_features:
             output = output[..., :module.out_features].contiguous()
@@ -3725,17 +3893,20 @@ def mxfp8_gemm_backend_override() -> Optional[str]:
     return backend
 
 
-# FlashInfer's CuTe DSL quantizer writes the same bytes as the native op and
-# takes less GPU time at every size, but about 9 us more host time per call;
-# from this many rows on, the GPU saving outweighs it.
+# Above this threshold, the GPU savings cover about 9 us of extra host time.
 _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS = 8192
+
+
+def uses_cute_dsl_mxfp8_quantization(rows: int) -> bool:
+    """Select the eager activation quantizer. Native scaling can flush subnormal values."""
+    return (IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE and not is_torch_compiling()
+            and rows >= _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS)
 
 
 def mxfp8_quantize_activation(
         input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """MXFP8-quantize an eager 2-D activation with swizzled scales."""
-    if (IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE and not is_torch_compiling()
-            and input.shape[0] >= _CUTE_DSL_MXFP8_QUANTIZE_MIN_ROWS):
+    if uses_cute_dsl_mxfp8_quantization(input.shape[0]):
         return MXFP8QuantizeRunner(
             input.dtype)([input], tactic=MXFP8QuantizeRunner.CUTE_DSL)
     return torch.ops.trtllm.mxfp8_quantize(input, True)
@@ -3745,6 +3916,10 @@ _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE = ContextVar(
     "flashinfer_mxfp8_autotune_active", default=False)
 _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE = ContextVar(
     "flashinfer_mxfp8_decode_graph_capture_active", default=False)
+_MXFP8_NATIVE_DISPATCH_ACTIVE = ContextVar("mxfp8_native_dispatch_active",
+                                           default=False)
+_MXFP8_CUTE_DSL_DISPATCH_ACTIVE = ContextVar("mxfp8_cute_dsl_dispatch_active",
+                                             default=False)
 
 
 def flashinfer_mxfp8_autotune_active() -> bool:
@@ -3757,6 +3932,15 @@ def flashinfer_mxfp8_decode_graph_capture_active() -> bool:
     return _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
 
 
+FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS = frozenset({"trtllm_batch_decode_mla"})
+"""FlashInfer ops ``flashinfer_mxfp8_autotune`` keeps out of profiling.
+
+``trtllm_batch_decode_mla``: FlashInfer profiles MLA decode with page tables of random
+pages below ``kv_cache.shape[0]``, the attention extent, which with KV pool rebalancing
+is a bound the pool may grow into, not the mapped pool. The trtllm-gen backend TRT-LLM
+calls it with has one tactic, so skipping it loses no tuning."""
+
+
 @contextmanager
 def flashinfer_mxfp8_autotune() -> Iterator[None]:
     """Tune FlashInfer MXFP8 tactics while enabling auto-dispatched calls."""
@@ -3764,7 +3948,8 @@ def flashinfer_mxfp8_autotune() -> Iterator[None]:
 
     token = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.set(True)
     try:
-        with autotune(), no_eager_forks():
+        with autotune(skip_ops=set(
+                FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS)), no_eager_forks():
             yield
     finally:
         _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.reset(token)
@@ -3844,6 +4029,39 @@ def flashinfer_mxfp8_decode_graph_capture() -> Iterator[None]:
         yield
     finally:
         _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.reset(token)
+
+
+@contextmanager
+def mxfp8_native_dispatch() -> Iterator[None]:
+    """Run automatically dispatched MXFP8 linears on the native TensorRT-LLM GEMM.
+
+    Inside, an MXFP8 linear skips the decode-graph tuned quantize and GEMM and
+    the automatic FlashInfer dispatch, and runs the native op with its tuned
+    tactic. An explicit ``TRTLLM_MXFP8_GEMM_BACKEND=flashinfer`` still runs
+    FlashInfer.
+    """
+    token = _MXFP8_NATIVE_DISPATCH_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _MXFP8_NATIVE_DISPATCH_ACTIVE.reset(token)
+
+
+@contextmanager
+def mxfp8_cute_dsl_dispatch() -> Iterator[None]:
+    """Run automatically dispatched MXFP8 linears on FlashInfer's CuTe DSL GEMM.
+
+    Inside, an MXFP8 linear skips the decode-graph tuned quantize and GEMM and
+    the automatic FlashInfer dispatch: it quantizes its activation with the
+    native op, then runs FlashInfer's CuTe DSL MXFP8 GEMM, whose persistent
+    grid leaves SMs to a kernel running beside it. Without that GEMM it runs
+    the native op. An explicit ``TRTLLM_MXFP8_GEMM_BACKEND`` still applies.
+    """
+    token = _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.reset(token)
 
 
 class MXFP8LinearMethod(LinearMethodBase):
@@ -4029,6 +4247,64 @@ class MXFP8LinearMethod(LinearMethodBase):
         else:
             module.register_parameter("bias", None)
 
+    def _autotune_dispatch(self) -> bool:
+        """Whether the GEMM goes through the MXFP8 backend AutoTuner (outside
+        the native and CuTe DSL dispatch scopes)."""
+        return (self.uses_mxfp8_backend_autotune
+                and not _MXFP8_NATIVE_DISPATCH_ACTIVE.get()
+                and not _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())
+
+    def _gemm_quantized(self, module: Linear, act_e4m3: torch.Tensor,
+                        act_sf: torch.Tensor) -> torch.Tensor:
+        """``act @ weight.T`` (no bias) of already-quantized MXFP8 activations
+        on the GEMM this call's dispatch scopes and backend select."""
+        # The dispatch scopes are ContextVars, read only outside compilation.
+        cute_dsl_dispatch = (self.backend == "auto"
+                             and not is_torch_compiling()
+                             and _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())
+        if cute_dsl_dispatch and not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
+            logger.warning_once(
+                "FlashInfer's CuTe DSL MXFP8 GEMM is unavailable; "
+                "mxfp8_cute_dsl_dispatch runs the native GEMM.",
+                key="mxfp8_cute_dsl_dispatch_unavailable")
+        use_flashinfer = self.backend == "flashinfer" or (
+            self.backend == "auto" and not is_torch_compiling()
+            and not _MXFP8_NATIVE_DISPATCH_ACTIVE.get()
+            and not _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get() and
+            (_FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or
+             (self._flashinfer_autotuned
+              and _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get())))
+        if cute_dsl_dispatch and IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE:
+            return FlashInferMXFP8GemmRunner(module.dtype).forward(
+                [act_e4m3, act_sf, module.weight, module.weight_scale],
+                tactic=FlashInferMXFP8GemmRunner.CUTE_DSL,
+            )
+        if use_flashinfer:
+            flashinfer_mxfp8 = self._flashinfer_mxfp8
+            assert flashinfer_mxfp8 is not None
+            return flashinfer_mxfp8(
+                act_e4m3,
+                act_sf,
+                module.weight,
+                module.weight_scale,
+                module.dtype,
+            )
+        output = _mxfp8_prefill_gemm_sm107(module, act_e4m3, act_sf,
+                                           module.weight, module.weight_scale)
+        if output is not None:
+            return output
+        gemm = (torch.ops.trtllm.mxfp8_mxfp8_gemm_autotuned
+                if self.needs_native_autotune else
+                torch.ops.trtllm.mxfp8_mxfp8_gemm)
+        return gemm(
+            act_e4m3,
+            act_sf,
+            module.weight,
+            module.weight_scale,
+            module._mxfp8_alpha,
+            module.dtype,
+        )
+
     def apply(self, module: Linear, input: torch.Tensor,
               bias: Optional[torch.Tensor]):
         """Apply MXFP8 linear projection with eager or capture-safe dispatch."""
@@ -4038,7 +4314,7 @@ class MXFP8LinearMethod(LinearMethodBase):
 
         if self.use_cutlass:
             input = input.contiguous()
-            if self.uses_mxfp8_backend_autotune:
+            if self._autotune_dispatch():
                 # Profiling is controlled by flashinfer_mxfp8_autotune.
                 output = mxfp8_quantize_gemm_autotuned(
                     input,
@@ -4051,37 +4327,7 @@ class MXFP8LinearMethod(LinearMethodBase):
                 # Dynamic MXFP8 activation quantization (swizzled SF layout),
                 # then the CUTLASS block-scaled e4m3xe4m3 GEMM.
                 act_e4m3, act_sf = mxfp8_quantize_activation(input)
-                use_flashinfer = self.backend == "flashinfer" or (
-                    self.backend == "auto" and not is_torch_compiling() and
-                    (_FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or
-                     (self._flashinfer_autotuned
-                      and _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get())))
-                if use_flashinfer:
-                    flashinfer_mxfp8 = self._flashinfer_mxfp8
-                    assert flashinfer_mxfp8 is not None
-                    output = flashinfer_mxfp8(
-                        act_e4m3,
-                        act_sf,
-                        module.weight,
-                        module.weight_scale,
-                        module.dtype,
-                    )
-                else:
-                    output = _mxfp8_prefill_gemm_sm107(module, act_e4m3, act_sf,
-                                                       module.weight,
-                                                       module.weight_scale)
-                    if output is None:
-                        gemm = (torch.ops.trtllm.mxfp8_mxfp8_gemm_autotuned
-                                if self.needs_native_autotune else
-                                torch.ops.trtllm.mxfp8_mxfp8_gemm)
-                        output = gemm(
-                            act_e4m3,
-                            act_sf,
-                            module.weight,
-                            module.weight_scale,
-                            module._mxfp8_alpha,
-                            module.dtype,
-                        )
+                output = self._gemm_quantized(module, act_e4m3, act_sf)
             if bias is not None:
                 output = output + bias
         else:
@@ -4473,7 +4719,8 @@ class Linear(nn.Module):
                 Marlin by default on SM120/121.
                 Configure via nvfp4_gemm_config.allowed_backends in extra_llm_api_options.yaml.
             mxfp8_allowed_backends: Candidates for automatic MXFP8 GEMM selection.
-                Defaults to FlashInfer CUTLASS, FlashInfer CuTeDSL and CuTeDSL Swap-AB.
+                Defaults to FlashInfer CUTLASS, FlashInfer CuTeDSL, CuTeDSL Swap-AB,
+                CuTeDSL Dense and TRT-LLM CUTLASS.
                 Explicit TRTLLM_MXFP8_GEMM_BACKEND overrides retain their routing policy.
         """
         from ..distributed import AllReduce
@@ -4497,6 +4744,7 @@ class Linear(nn.Module):
         self.disable_deep_gemm = disable_deep_gemm
         self.enable_locality_domain_bf16_linear = enable_locality_domain_bf16_linear
         self._enable_gemm_allreduce_fusion = enable_gemm_allreduce_fusion
+        self._fused_gemm_allreduce_workspace_size = 0
         self.fused_weight_shard_indices_mapping = fused_weight_shard_indices_mapping
         # Store NVFP4 GEMM allowed backends configuration
         # Read from model_extra_attrs if not explicitly provided (allows config via llm_api_options)
@@ -4548,6 +4796,7 @@ class Linear(nn.Module):
                     f"features={features} must be divisible by tp_size={self.tp_size}."
                 )
 
+        self._gemm_allreduce_global_in_features = in_features
         self.in_features = self.calculate_local_in_features(in_features)
         self.out_features = self.calculate_local_out_features(out_features)
 
@@ -4586,6 +4835,8 @@ class Linear(nn.Module):
         self._weights_created = False
         self._weights_transformed = False
         self.reduce_output = reduce_output
+        # Set by enable_fp8_bias_epilogue(): the static FP8 GEMM adds the bias in its epilogue.
+        self._fp8_fuse_bias = False
         self._output_slice_cache: Optional[Fp8BlockScaleWeightSliceCache] = None
         self.use_custom_cublas_mm = use_custom_cublas_mm
         self.use_cute_dsl_bf16_gemm = use_cute_dsl_bf16_gemm
@@ -4776,6 +5027,10 @@ class Linear(nn.Module):
                 slice_start, slice_end = self.tp_sharding
             elif isinstance(self.tp_sharding, dict):
                 slice_start, slice_end = self.tp_sharding[name]
+            else:
+                raise TypeError(
+                    f"Unsupported tensor-parallel sharding: {type(self.tp_sharding)}"
+                )
 
             if scale_span:
                 assert slice_end % scale_span == 0 and slice_start % scale_span == 0
@@ -4806,9 +5061,18 @@ class Linear(nn.Module):
             return
 
         # Mixed-precision loading may replace quant_config after __init__.
-        # Weight-only W4A16 must not retain the activation-quantized fused path.
-        if not quant_config_has_nvfp4_activation_quantization(
-                self.quant_config):
+        # Keep fusion for either the existing activation-quantized MPI path or
+        # the unquantized TorchDist path. Weight-only methods support neither.
+        has_nvfp4_activation_quantization = quant_config_has_nvfp4_activation_quantization(
+            self.quant_config)
+        is_unquantized = self.quant_config is None or self.quant_config.quant_algo is None
+        is_fp8_block_scaled = (self.quant_config is not None
+                               and self.quant_config.quant_algo
+                               == QuantAlgo.FP8_BLOCK_SCALES)
+        has_torch_dist_rendezvous = self._gemm_allreduce_process_group is not None
+        if not has_nvfp4_activation_quantization and not (
+            (is_unquantized or is_fp8_block_scaled)
+                and has_torch_dist_rendezvous):
             self.use_fused_gemm_allreduce = False
 
         self.rebuild_tensor_metadata = {}
@@ -5018,7 +5282,8 @@ class Linear(nn.Module):
 
     def forward(
         self,
-        input: Union[torch.Tensor, Fp4QuantizedTensor],
+        input: Union[torch.Tensor, Fp4QuantizedTensor, Tuple[torch.Tensor,
+                                                             torch.Tensor]],
         *,
         all_reduce_params: Optional[AllReduceParams] = None,
         lora_params: Optional[dict] = None,
@@ -5035,6 +5300,20 @@ class Linear(nn.Module):
                                         and lora_params is None)
             if use_fused_gemm_allreduce and all_reduce_params is not None:
                 use_fused_gemm_allreduce = all_reduce_params.enable_allreduce and all_reduce_params.fusion_op == AllReduceFusionOp.NONE
+            if (use_fused_gemm_allreduce
+                    and self._fused_gemm_allreduce_workspace_size > 0):
+                if isinstance(input, Fp4QuantizedTensor):
+                    input_tensor = input.fp4_tensor
+                elif isinstance(input, tuple):
+                    input_tensor = input[0]
+                else:
+                    input_tensor = input
+                output_bytes = (math.prod(input_tensor.shape[:-1]) *
+                                self.weight.shape[0] * self.dtype.itemsize)
+                # Capacity is agreed during setup. An oversized input falls
+                # back for this call without discarding the prepared binding.
+                use_fused_gemm_allreduce = (
+                    output_bytes <= self._fused_gemm_allreduce_workspace_size)
 
             bias = None if (self.tp_rank > 0) else self.bias
             fused_norm = None
@@ -5048,30 +5327,29 @@ class Linear(nn.Module):
                 output = fused_norm
             elif self.reduce_output:
                 if use_fused_gemm_allreduce:
-                    output = self.apply_linear_allreduce(
-                        input, self.bias, layer_idx)
+                    return self.apply_linear_allreduce(input, self.bias,
+                                                       layer_idx)
+                fuse_bias = self._maybe_fuse_bias_into_allreduce(
+                    bias, all_reduce_params)
+                bias = None if fuse_bias else bias
+                # Write GEMM output directly into the NCCL window buffer when
+                # available so allreduce reads it without a copy. apply()
+                # derives output_buffer_kind from supports_nccl_symmetric_memory_window_output
+                # (ClassVar); a failed window allocation falls back gracefully
+                # inside the C++ allocate_output.
+                use_nccl_symmetric_memory_window = (
+                    not use_locality_domain and self.all_reduce is not None
+                    and self.quant_method.
+                    supports_nccl_symmetric_memory_window_output
+                    and self.all_reduce.uses_nccl_symmetric_memory_window()
+                    and not (self.lora is not None and lora_params))
+                if use_nccl_symmetric_memory_window:
+                    output = self.quant_method.apply(self, input, bias)
                 else:
-                    fuse_bias = self._maybe_fuse_bias_into_allreduce(
-                        bias, all_reduce_params)
-                    bias = None if fuse_bias else bias
-                    # Write GEMM output directly into the NCCL window buffer when
-                    # available so allreduce reads it without a copy. apply()
-                    # derives output_buffer_kind from supports_nccl_symmetric_memory_window_output
-                    # (ClassVar); a failed window allocation falls back gracefully
-                    # inside the C++ allocate_output.
-                    use_nccl_symmetric_memory_window = (
-                        not use_locality_domain and self.all_reduce is not None
-                        and self.quant_method.
-                        supports_nccl_symmetric_memory_window_output
-                        and self.all_reduce.uses_nccl_symmetric_memory_window()
-                        and not (self.lora is not None and lora_params))
-                    if use_nccl_symmetric_memory_window:
-                        output = self.quant_method.apply(self, input, bias)
-                    else:
-                        output = self.apply_linear(input, bias, lora_params,
-                                                   layer_idx)
-                    output = self.all_reduce(
-                        output, all_reduce_params=all_reduce_params)
+                    output = self.apply_linear(input, bias, lora_params,
+                                               layer_idx)
+                output = self.all_reduce(output,
+                                         all_reduce_params=all_reduce_params)
             else:
                 output = self.apply_linear(input, bias, lora_params, layer_idx)
         elif self.tp_mode == TensorParallelMode.COLUMN:
@@ -5085,6 +5363,36 @@ class Linear(nn.Module):
             output = self.apply_linear(input, self.bias, lora_params, layer_idx)
 
         return output
+
+    def enable_fp8_bias_epilogue(self) -> bool:
+        """Add the bias in the static FP8 GEMM's epilogue. Call after weights are loaded;
+        returns whether the quantization method supports it for this layer."""
+        self._fp8_fuse_bias = self.quant_method.supports_cublas_epilogues(self)
+        return self._fp8_fuse_bias
+
+    def produces_partial_output(self) -> bool:
+        """Whether each rank's GEMM output is a partial sum across tensor-parallel ranks.
+
+        True for any row-parallel layer with tp_size > 1, whether forward() reduces it
+        (reduce_output) or a wrapper reduces it later (e.g. token-sharded TP's
+        reduce-scatter, which sets reduce_output=False). Fused epilogues on such an output
+        (bias, FP8 quantization) would run before the reduction and count the bias once
+        per rank.
+        """
+        return self.tp_mode == TensorParallelMode.ROW and self.tp_size > 1
+
+    def forward_without_bias(
+            self, input: Union[torch.Tensor,
+                               Fp4QuantizedTensor]) -> torch.Tensor:
+        """The output without the bias, for callers that add the bias in a later fused kernel.
+
+        Only for layers whose output is not a tensor-parallel partial sum.
+        """
+        if self.produces_partial_output() or self.gather_output:
+            raise ValueError(
+                "forward_without_bias does not support tensor-parallel output reduction."
+            )
+        return self.apply_linear(input, None, None, None)
 
     def load_weights(self,
                      weights: List[Dict],
@@ -5139,6 +5447,41 @@ class Linear(nn.Module):
     def post_load_weights(self) -> None:
         self.transform_weights()
 
+    def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
+        """Collectively bind eligible fusion before inference/capture."""
+        if (not self.use_fused_gemm_allreduce or self.partition_plan.enabled):
+            return
+
+        if not mpi_disabled():
+            runner = getattr(self, '_fp4_gemm_allreduce_runner', None)
+            if runner is None:
+                runner = Fp4GemmAllreduceRunner(self.dtype,
+                                                self.tp_rank,
+                                                self.mapping.tp_group,
+                                                device=device)
+                self._fp4_gemm_allreduce_runner = runner
+        else:
+            fp8_block_scaled = (self.quant_config is not None
+                                and self.quant_config.quant_algo
+                                == QuantAlgo.FP8_BLOCK_SCALES)
+            runner_attribute = (
+                '_torch_dist_fp8_blockscale_gemm_allreduce_runner'
+                if fp8_block_scaled else '_torch_dist_gemm_allreduce_runner')
+            runner = getattr(self, runner_attribute, None)
+            if runner is None:
+                runner_type = (Fp8BlockScaleGemmAllreduceRunner
+                               if fp8_block_scaled else GemmAllreduceRunner)
+                runner = runner_type(self.dtype,
+                                     self._gemm_allreduce_process_group, device)
+                setattr(self, runner_attribute, runner)
+        if not runner.prepare(self.weight.shape[0]):
+            # Every rank agrees on slot exhaustion or TorchDist allocation OOM
+            # during preparation and keeps this layer unfused.
+            self.use_fused_gemm_allreduce = False
+        else:
+            self._fused_gemm_allreduce_workspace_size = (
+                torch.ops.trtllm.gemm_allreduce_workspace_size())
+
     def pre_reload_weights(self):
         self._output_slice_cache = None
         assert hasattr(
@@ -5160,22 +5503,74 @@ class Linear(nn.Module):
 
     def _refresh_fused_gemm_allreduce(self) -> None:
         """Recompute the fused GEMM/all-reduce gate from final quantization."""
-        quant_valid = quant_config_has_nvfp4_activation_quantization(
-            self.quant_config)
-        enabled = all([
-            self.reduce_output,
-            not mpi_disabled(),
-            self.dtype in (torch.float16, torch.bfloat16),
-            self.in_features % 128 == 0,
-            self.out_features % 64 == 0,
-            self.tp_mode == TensorParallelMode.ROW,
-            self.tp_size > 1,
-            quant_valid,
-            get_sm_version() >= 100,
-            self._enable_gemm_allreduce_fusion,
-            os.environ.get("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "0") == "1",
-        ])
-        self.use_fused_gemm_allreduce = enabled and ipc_nvls_supported()
+        self._gemm_allreduce_process_group = None
+        self._fused_gemm_allreduce_workspace_size = 0
+        self.use_fused_gemm_allreduce = False
+        if not all([
+                self.reduce_output,
+                self.dtype in (torch.float16, torch.bfloat16),
+                self.out_features % 64 == 0,
+                self.tp_mode == TensorParallelMode.ROW,
+                self.tp_size > 1,
+                self._enable_gemm_allreduce_fusion,
+                os.environ.get("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "0")
+                == "1",
+        ]):
+            return
+
+        if not mpi_disabled():
+            eligible = (quant_config_has_nvfp4_activation_quantization(
+                self.quant_config) and get_sm_version() >= 100
+                        and self.in_features % 128 == 0
+                        and ipc_nvls_supported())
+        else:
+            if not ENABLE_TORCH_DIST_NVLS:
+                return
+            if not getattr(self.mapping, "_supports_torch_dist_gemm_allreduce",
+                           False):
+                return
+            unquantized = self.quant_config is None or self.quant_config.quant_algo is None
+            if unquantized and self.tp_size > 8:
+                return
+            fp8_block_scaled = (self.quant_config is not None
+                                and self.quant_config.quant_algo
+                                == QuantAlgo.FP8_BLOCK_SCALES)
+            if get_sm_version() != 90 or not (
+                    unquantized or
+                (fp8_block_scaled and self.dtype == torch.bfloat16)):
+                return
+            # Every rank must select the same collective. Custom shard layouts
+            # cannot be proven eligible from this rank's local width alone.
+            if self.tp_sharding is not None and not self._tp_sharding_is_auto:
+                return
+            if self._tp_sharding_is_auto:
+                widths = [
+                    end - start
+                    for start, end in (self._auto_tp_sharding(
+                        self._gemm_allreduce_global_in_features,
+                        self.quant_config, rank)
+                                       for rank in range(self.tp_size))
+                ]
+            else:
+                widths = [
+                    self._gemm_allreduce_global_in_features // self.tp_size
+                ]
+            if any(width == 0 or width % 128 for width in widths):
+                return
+            runner_name = ('Fp8BlockScaleGemmAllreduceRunner'
+                           if fp8_block_scaled else 'GemmAllreduceRunner')
+            try:
+                getattr(torch.classes.trtllm, runner_name)
+            except RuntimeError:
+                # OSS_CUTLASS_ALLREDUCE_GEMM=OFF omits these custom classes.
+                return
+            try:
+                self._gemm_allreduce_process_group = self.mapping.tp_group_pg
+            except (AttributeError, NotImplementedError):
+                return
+            eligible = self._gemm_allreduce_process_group is not None
+            # TorchDist agrees on NVLS support during collective preparation.
+        self.use_fused_gemm_allreduce = eligible
 
     def _replan_locality_domain(self) -> None:
         """Plan locality domain execution from the final effective Linear config."""

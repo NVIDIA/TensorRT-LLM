@@ -297,6 +297,9 @@ class HunyuanVideo15RefinerAttention(Attention):
         attention_head_dim: int,
         bias: bool = True,
         model_config: Optional[DiffusionModelConfig] = None,
+        *,
+        layer_idx: int = 0,
+        module_name: Optional[str] = None,
     ) -> None:
         super().__init__(
             hidden_size=dim,
@@ -306,6 +309,8 @@ class HunyuanVideo15RefinerAttention(Attention):
             qk_norm=False,
             bias=bias,
             config=model_config or DiffusionModelConfig(),
+            layer_idx=layer_idx,
+            module_name=module_name,
         )
 
     def forward(
@@ -328,6 +333,8 @@ class HunyuanVideo15IndividualTokenRefinerBlock(torch.nn.Module):
         mlp_drop_rate: float = 0.0,
         attention_bias: bool = True,
         model_config: Optional[DiffusionModelConfig] = None,
+        *,
+        layer_idx: int = 0,
     ) -> None:
         super().__init__()
 
@@ -341,6 +348,8 @@ class HunyuanVideo15IndividualTokenRefinerBlock(torch.nn.Module):
             attention_head_dim=attention_head_dim,
             bias=attention_bias,
             model_config=model_config,
+            layer_idx=layer_idx,
+            module_name=f"context_embedder.token_refiner.refiner_blocks.{layer_idx}.attn",
         )
 
         self.norm2 = LayerNorm(hidden_size=hidden_size, has_weights=True, has_bias=True, eps=1e-6)
@@ -399,8 +408,9 @@ class HunyuanVideo15IndividualTokenRefiner(torch.nn.Module):
                     mlp_drop_rate=mlp_drop_rate,
                     attention_bias=attention_bias,
                     model_config=model_config,
+                    layer_idx=layer_idx,
                 )
-                for _ in range(num_layers)
+                for layer_idx in range(num_layers)
             ]
         )
 
@@ -511,6 +521,8 @@ class HunyuanVideo15Attention(Attention):
         config: Optional[DiffusionModelConfig] = None,
         layer_idx: int = 0,
         qk_norm: bool = True,
+        *,
+        module_name: Optional[str] = None,
     ):
         config = config or DiffusionModelConfig()
         super().__init__(
@@ -521,6 +533,8 @@ class HunyuanVideo15Attention(Attention):
             qk_norm_mode="per_head",
             qkv_mode=QKVMode.FUSE_QKV,
             qk_norm=qk_norm,
+            layer_idx=layer_idx,
+            module_name=module_name,
         )
 
         self.heads = num_attention_heads
@@ -682,7 +696,15 @@ class HunyuanVideo15TransformerBlock(torch.nn.Module):
         self.norm1_context = HunyuanVideo15AdaLayerNormZero(hidden_size, model_config=config)
 
         self.attn = HunyuanVideo15Attention(
-            dim, num_attention_heads, attention_head_dim, eps, dtype, config, layer_idx, qk_norm
+            dim,
+            num_attention_heads,
+            attention_head_dim,
+            eps=eps,
+            dtype=dtype,
+            config=config,
+            layer_idx=layer_idx,
+            qk_norm=qk_norm,
+            module_name=f"transformer_blocks.{layer_idx}.attn",
         )
 
         self.norm2 = torch.nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)

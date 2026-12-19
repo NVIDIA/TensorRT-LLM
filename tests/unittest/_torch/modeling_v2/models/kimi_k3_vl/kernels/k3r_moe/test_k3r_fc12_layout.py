@@ -78,7 +78,7 @@ def test_die_words_need_floor_cluster_and_tokens():
 
 
 def test_tp_slice_and_ep_partition():
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe.k3r_experts import (
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.common.weights import (
         ep_partition,
         tp_slice,
     )
@@ -100,6 +100,7 @@ _FAMILY_MOE_SOURCES = (
     "kernels/k3r_moe/fc12_runner.py",
     "kernels/k3r_moe/die_locality.py",
     "ops/moe/k3r_experts.py",
+    "common/weights.py",
 )
 #: Module layers of V1 the family does not build on (kernels and torch ops are fine).
 _V1_LAYERS = (

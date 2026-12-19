@@ -258,15 +258,14 @@ def test_free_space_of_a_private_pool_is_named_even_alone():
     assert "free in pool 'sleep: executor_extra', reusable only by that pool 3.00" in summary
 
 
-def test_activations_of_the_failing_step_are_not_called_held_memory(monkeypatch):
+def test_activations_of_the_failing_step_are_not_called_held_memory():
     """The baseline is at rest; an OOM report is taken inside a forward pass."""
-    from tensorrt_llm._torch.memory.monitor import summary as summary_module
+    from tensorrt_llm._torch.memory.monitor.startup import MemoryPlan, StartupReport
     from tensorrt_llm._torch.memory.monitor.summary import render_summary
 
     advice = {Group.TORCH_UNATTRIBUTED: "reduce max_num_tokens"}
 
-    def oom_summary(unattributed, activation):
-        monkeypatch.setattr(summary_module, "_profiled_activation", lambda: activation)
+    def summary(unattributed, activation, headline="", sites=None, baseline_sites=None):
         frame = _typical(
             process=20 * GIB + unattributed,
             reserved=2 * GIB + unattributed,
@@ -277,35 +276,68 @@ def test_activations_of_the_failing_step_are_not_called_held_memory(monkeypatch)
                 frame,
                 group_totals(frame),
                 baseline=_baseline(),
+                baseline_sites=baseline_sites,
                 advice=advice,
-                headline="OUT OF MEMORY",
+                headline=headline,
+                startup_report=StartupReport(MemoryPlan(8 * GIB, activation), None, None),
+                unattributed_sites=sites,
             )
         )
 
-    text = oom_summary(3 * GIB, activation=4 * GIB)
+    text = summary(3 * GIB, activation=4 * GIB, headline="OUT OF MEMORY")
     assert "within the 4.00 GiB the profiled forward pass allocated" in text, "activations"
     assert "leak" not in text and "TLLM_MEM_MONITOR_STACKS" not in text
     assert "reduce max_num_tokens" in text
 
-    text = oom_summary(10 * GIB, activation=4 * GIB)
+    text = summary(10 * GIB, activation=4 * GIB, headline="OUT OF MEMORY")
     assert "6.00 GiB more than the profiled forward pass allocated (4.00 GiB)" in text, "excess"
     assert "TLLM_MEM_MONITOR_STACKS=1" in text
 
+    # A startup site unchanged since baseline must not be blamed for post-warmup growth.
+    text = summary(
+        10 * GIB,
+        activation=4 * GIB,
+        headline="OUT OF MEMORY",
+        sites={"startup.py:init": 2 * GIB},
+        baseline_sites={"startup.py:init": 2 * GIB},
+    )
+    assert "startup.py:init" not in text.split("Suggestion:")[1]
+    assert "TLLM_MEM_MONITOR_STACKS=1" in text
+
+    text = summary(
+        10 * GIB,
+        activation=4 * GIB,
+        headline="OUT OF MEMORY",
+        sites={"startup.py:init": 2 * GIB, "serving.py:leak": 7 * GIB},
+        baseline_sites={"startup.py:init": 2 * GIB},
+    )
+    assert "serving.py:leak" in text.split("Suggestion:")[1]
+    assert "TLLM_MEM_MONITOR_STACKS=1" not in text
+
+    # Rank sites by delta above baseline, not absolute current size: site A grew
+    # by 1 GiB (8 -> 9 GiB) while site B grew by 3 GiB (0 -> 3 GiB).
+    frame = _typical(process=32 * GIB, reserved=14 * GIB, live=13 * GIB)
+    baseline = {**_baseline(), Group.TORCH_UNATTRIBUTED: 8 * GIB}
+    text = "\n".join(
+        render_summary(
+            frame,
+            group_totals(frame),
+            baseline=baseline,
+            baseline_sites={"site_a.py:grow": 8 * GIB},
+            advice=advice,
+            headline="OUT OF MEMORY",
+            startup_report=StartupReport(MemoryPlan(8 * GIB, 1 * GIB), None, None),
+            unattributed_sites={"site_a.py:grow": 9 * GIB, "site_b.py:new": 3 * GIB},
+        )
+    )
+    suggestion = text.split("Suggestion:")[1]
+    assert "site_b.py:new" in suggestion and "3.00 GiB" in suggestion
+    assert "site_a.py:grow" not in suggestion
+
     # Without a failure, growth is named only when the part beyond the
     # activations is large.
-    def periodic(unattributed, activation):
-        monkeypatch.setattr(summary_module, "_profiled_activation", lambda: activation)
-        frame = _typical(
-            process=20 * GIB + unattributed,
-            reserved=2 * GIB + unattributed,
-            live=GIB + unattributed,
-        )
-        return "\n".join(
-            render_summary(frame, group_totals(frame), baseline=_baseline(), advice=advice)
-        )
-
-    assert "Suggestion" not in periodic(2 * GIB, activation=4 * GIB), "within activations"
-    assert "Suggestion" in periodic(6 * GIB, activation=4 * GIB), "2 GiB beyond activations"
+    assert "Suggestion" not in summary(2 * GIB, activation=4 * GIB), "within activations"
+    assert "Suggestion" in summary(6 * GIB, activation=4 * GIB), "2 GiB beyond activations"
 
 
 def test_a_group_absent_at_warmup_counts_as_grown_from_zero():

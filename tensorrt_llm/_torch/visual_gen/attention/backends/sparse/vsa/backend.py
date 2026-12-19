@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import BaseQuantAttentionConfig
 
 from ......attention.backends.fmha.prims_ts_block_sparse import PrimsTSBlockSparseFmha
 from ......attention.backends.interface import PredefinedAttentionMask
@@ -90,6 +90,9 @@ def _get_unsupported_primts_reason(
 class VSATrtllmAttention(TrtllmAttention):
     """TRTLLM VSA backend using the generic block-sparse forward lifecycle."""
 
+    def support_kv_cache(self) -> bool:
+        return False
+
     def __init__(
         self,
         layer_idx: int = 0,
@@ -100,7 +103,7 @@ class VSATrtllmAttention(TrtllmAttention):
         dtype: Optional[torch.dtype] = None,
         max_batch_size: int = 16,
         max_seq_len: int = 4096,
-        quant_attention_config: Optional[QuantAttentionConfig] = None,
+        quant_attention_config: Optional[BaseQuantAttentionConfig] = None,
         attention_metadata_state: Optional[dict] = None,
     ) -> None:
         num_kv_heads = num_kv_heads or num_heads
@@ -198,6 +201,9 @@ class VSATrtllmAttention(TrtllmAttention):
 
 class VSACuTeDSLAttention(CuTeDSLAttention):
     """CuTe DSL VSA backend reusing TRTLLM's predictor and post-processing."""
+
+    def support_kv_cache(self) -> bool:
+        return False
 
     def __init__(
         self,

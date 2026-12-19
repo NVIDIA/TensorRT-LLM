@@ -35,7 +35,12 @@ from .bindings import (
     openengine_pb2_grpc,
     server_pb2,
 )
-from .capabilities import supported_guides, supports_image_routing
+from .capabilities import (
+    OpenEngineFacts,
+    RemoteCapabilitiesUnavailable,
+    resolve_engine_facts,
+    supports_image_routing,
+)
 from .coordinator import CoordinationError, FrontendClient, InvalidRequestIdError
 from .errors import AbortFailedError
 from .kv_events import data_parallel_size, events_config
@@ -45,9 +50,7 @@ __all__ = ["OpenEngineControlServicer"]
 
 _ENGINE_NAME = "tensorrt_llm"
 
-# Translation only. Which guides a backend can build is defined once, in
-# `servicer.GUIDE_SUPPORT_BY_BACKEND`, so the advertisement cannot drift from
-# what Generate enforces.
+# OpenEngine also defines choice, which the GuidedDecodingParams adapter cannot map.
 _MODE_BY_GUIDE_FIELD = {
     "json_schema": model_pb2.GUIDED_DECODING_MODE_JSON_SCHEMA,
     "regex": model_pb2.GUIDED_DECODING_MODE_REGEX,
@@ -82,6 +85,16 @@ def _positive_int(value: Any) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+def _logprob_capabilities(max_top_n: int | None) -> model_pb2.LogprobCapabilities:
+    if max_top_n is None:
+        return model_pb2.LogprobCapabilities(supported=False)
+    return model_pb2.LogprobCapabilities(
+        supported=True,
+        candidate_selection_modes=[model_pb2.CANDIDATE_TOKEN_SELECTION_MODE_TOP_N],
+        max_top_n=min(max_top_n, MAX_TOP_LOGPROBS),
+    )
 
 
 class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
@@ -140,25 +153,32 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     def _engine_is_healthy(self) -> bool:
         """Readiness via the predicate the engine's own HTTP /health uses.
 
-        `_check_health` is stronger than the `is_shutdown()` guard generate_async
+        `check_health()` is stronger than the `is_shutdown()` guard generate_async
         raises on: it drains the executor's error queue, so a fatal error queued
         but not yet promoted is caught, and the proxy polls MPI worker liveness.
-        It also covers encode-only engines, where `_executor` is None.
+        It also covers encode-only engines, where there is no generation executor.
         """
-        check = getattr(self._llm, "_check_health", None)
-        if callable(check):
-            try:
-                return bool(check())
-            except (RuntimeError, ValueError, OSError) as error:
-                logger.warning(f"OpenEngine health check reported a failure: {error}")
-                return False
-            except (TypeError, AttributeError) as error:
-                logger.error(f"OpenEngine health check contract failed: {error}")
-                return False
-        executor = getattr(self._llm, "_executor", None)
-        return executor is not None and not executor.is_shutdown()
+        if getattr(self._inference, "_encoder_cleanup_failed", False):
+            return False
+        if getattr(getattr(self._inference, "_encoder_cache", None), "failed", False):
+            return False
+        try:
+            return bool(self._llm.check_health())
+        except (RuntimeError, ValueError, OSError) as error:
+            logger.warning(f"OpenEngine health check reported a failure: {error}")
+            return False
+        except (TypeError, AttributeError) as error:
+            logger.error(f"OpenEngine health check contract failed: {error}")
+            return False
 
     # -- Runtime metadata ---------------------------------------------------
+
+    async def _engine_facts(self, context: grpc.aio.ServicerContext) -> OpenEngineFacts:
+        try:
+            return resolve_engine_facts(self._llm)
+        except RemoteCapabilitiesUnavailable as error:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
+            raise
 
     async def GetServerInfo(
         self,
@@ -168,8 +188,12 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         info = server_pb2.ServerInfo(
             engine_name=_ENGINE_NAME,
             engine_version=str(trtllm_version),
-            # The same build serves either phase; the role is per request.
-            engine_role=server_pb2.ENGINE_ROLE_UNSPECIFIED,
+            # P/D phases remain per request; an encoder has a dedicated native role.
+            engine_role=(
+                server_pb2.ENGINE_ROLE_ENCODER
+                if getattr(self._inference, "encoder_role", "") == "encode"
+                else server_pb2.ENGINE_ROLE_UNSPECIFIED
+            ),
             instance_id=self._instance_id,
             supported_models=[self._model],
             schema_revision=SCHEMA_REVISION,
@@ -178,15 +202,12 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         )
 
         parallelism = server_pb2.ParallelismInfo()
-        args = self._llm.args
+        facts = await self._engine_facts(context)
         for field, value in (
-            ("tensor_parallel_size", args.tensor_parallel_size),
-            ("pipeline_parallel_size", args.pipeline_parallel_size),
-            ("decode_context_parallel_size", args.context_parallel_size),
-            # One KV event publisher binds per attention-DP rank, so a client
-            # subscribing to GetKvEventSources needs this to tell a complete set
-            # of sources from a partial one.
-            ("data_parallel_size", data_parallel_size(self._llm)),
+            ("tensor_parallel_size", facts.tp),
+            ("pipeline_parallel_size", facts.pp),
+            ("decode_context_parallel_size", facts.cp),
+            ("data_parallel_size", facts.routable_dp_size),
         ):
             size = _positive_int(value)
             if size is not None:
@@ -213,13 +234,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             )
 
         capacity = server_pb2.DeploymentCapacity()
-        max_batch_size = _positive_int(self._llm.args.max_batch_size)
+        max_batch_size = _positive_int(facts.max_batch_size)
         if max_batch_size is not None:
             capacity.max_running_requests = max_batch_size
-        max_num_tokens = _positive_int(self._llm.args.max_num_tokens)
+        max_num_tokens = _positive_int(facts.max_num_tokens)
         if max_num_tokens is not None:
             capacity.max_batched_tokens = max_num_tokens
-        block_size = _positive_int(self._llm.args.kv_cache_config.tokens_per_block)
+        block_size = _positive_int(facts.tokens_per_block)
         if block_size is not None:
             capacity.kv_block_size = block_size
         executor = getattr(self._llm, "_executor", None)
@@ -227,8 +248,12 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if callable(capacity_getter):
             kv_capacity = await asyncio.to_thread(capacity_getter)
             local_blocks = _positive_int(kv_capacity.get("maxNumBlocks"))
-            if local_blocks is not None and data_parallel_size(self._llm) == 1:
+            if local_blocks is not None and facts.dp_size == 1:
                 capacity.total_kv_blocks = local_blocks
+            if facts.remote is not None:
+                live_block_size = _positive_int(kv_capacity.get("tokensPerBlock"))
+                if live_block_size is not None:
+                    capacity.kv_block_size = live_block_size
         discovery_getter = getattr(executor, "get_openengine_discovery", None)
         discovery = await asyncio.to_thread(discovery_getter) if callable(discovery_getter) else {}
         events = events_config(self._llm)
@@ -253,11 +278,12 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
 
         # A rank hint places the first turn; conversation affinity preserves
         # that binding on later turns, even if their hints differ.
-        info.extra.update({"trtllm_supports_dp_rank_targeting": True})
+        info.extra.update({"trtllm_supports_dp_rank_targeting": facts.supports_dp_targeting})
         info.extra.update(
             {
                 "trtllm_supports_subagent_affinity": bool(
-                    getattr(self._inference, "subagent_affinity_auth_key", None)
+                    facts.remote is None
+                    and getattr(self._inference, "subagent_affinity_auth_key", None)
                     and conversation_affinity_enabled(self._llm)
                 )
             }
@@ -268,7 +294,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             snapshot = await self._get_kv_cache_load()
             if snapshot.get("ranks"):
                 info.capacity.total_kv_blocks = snapshot["totalKvBlocks"]
-            elif data_parallel_size(self._llm) > 1:
+            elif facts.dp_size is not None and facts.dp_size > 1:
                 await context.abort(
                     grpc.StatusCode.UNAVAILABLE,
                     "Per-rank KV capacity is unavailable",
@@ -299,7 +325,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if supports_image_routing(self._llm, media_modalities):
             info.extra.update({"trtllm_image_routing_version": 1})
 
-        max_seq_len = _positive_int(self._llm.args.max_seq_len)
+        facts = await self._engine_facts(context)
+        max_seq_len = _positive_int(facts.max_seq_len)
         if max_seq_len is not None:
             info.max_context_length = max_seq_len
         # max_output_tokens stays unset. max_seq_len is the combined input+output
@@ -310,33 +337,41 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         # discovery-becomes-a-per-request-failure case this service exists to
         # avoid. Unset means "unknown", which is the honest claim.
 
+        if getattr(self._inference, "encoder_role", "") == "encode":
+            info.generation.CopyFrom(
+                model_pb2.GenerationCapabilities(
+                    prompt_logprobs=model_pb2.LogprobCapabilities(supported=False),
+                    output_logprobs=model_pb2.LogprobCapabilities(supported=False),
+                    guided_decoding=model_pb2.GuidedDecodingCapabilities(supported=False),
+                    max_num_sequences=1,
+                )
+            )
+            return info
         generation = model_pb2.GenerationCapabilities()
-        # The bound is enforced per request, so it is known rather than unknown.
-        logprobs = model_pb2.LogprobCapabilities(
-            supported=True,
-            candidate_selection_modes=[model_pb2.CANDIDATE_TOKEN_SELECTION_MODE_TOP_N],
-            max_top_n=MAX_TOP_LOGPROBS,
+        output_top_n: int | None = MAX_TOP_LOGPROBS
+        prompt_top_n: int | None = MAX_TOP_LOGPROBS
+        if facts.remote is not None:
+            logprobs = facts.remote.capabilities.logprobs
+            output_top_n = logprobs.max_top_k if logprobs.HasField("max_top_k") else None
+            prompt_top_n = logprobs.prompt.max_top_k if logprobs.prompt.supported else None
+        generation.output_logprobs.CopyFrom(_logprob_capabilities(output_top_n))
+        generation.prompt_logprobs.CopyFrom(_logprob_capabilities(prompt_top_n))
+        modes = sorted(
+            _MODE_BY_GUIDE_FIELD[field]
+            for field in facts.guided_modes
+            if field in _MODE_BY_GUIDE_FIELD
         )
-        generation.output_logprobs.CopyFrom(logprobs)
-        generation.prompt_logprobs.CopyFrom(logprobs)
-        guided_backend = str(self._llm.args.guided_decoding_backend or "")
         generation.guided_decoding.CopyFrom(
             model_pb2.GuidedDecodingCapabilities(
-                supported=bool(guided_backend),
-                modes=sorted(
-                    _MODE_BY_GUIDE_FIELD[field]
-                    for field in supported_guides(guided_backend)
-                    if field in _MODE_BY_GUIDE_FIELD
-                )
-                if guided_backend
-                else [],
+                supported=bool(modes),
+                modes=modes,
             )
         )
         # max_num_sequences stays unset: n > 1 is served by sampling, not beam
         # search, so max_beam_width is not its limit.
         generation.supports_priority = False  # Generate rejects openengine-priority
         generation.supports_stop_in_output = True
-        generation.supports_cache_salt = True
+        generation.supports_cache_salt = facts.supports_cache_salt
         generation.supports_prefix_cache_bypass = False  # Generate rejects it
         info.generation.CopyFrom(generation)
 
@@ -478,6 +513,15 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     async def _run_inference_probe(self, model: str) -> lifecycle_pb2.HealthCheck:
         from tensorrt_llm.sampling_params import SamplingParams
 
+        if getattr(self._inference, "encoder_role", "") == "encode":
+            return lifecycle_pb2.HealthCheck(
+                name="inference_probe",
+                state=lifecycle_pb2.HEALTH_STATE_READY,
+                message=(
+                    "probe not applicable: encoder-only engine does not generate tokens; "
+                    "inference liveness was not tested"
+                ),
+            )
         if not token_ids_input_supported(self._llm):
             return lifecycle_pb2.HealthCheck(
                 name="inference_probe",

@@ -60,6 +60,16 @@ target_include_directories(
   PRIVATE ${PROJECT_SOURCE_DIR}/../tensorrt_llm/_torch/modeling_v2/models)
 target_compile_definitions(minimaxM3Prob1AgreementTest
                            PRIVATE TRTLLM_MV2_SCOPE=minimax_m3::shared)
+add_tllm_gtest(
+  convertKVCacheWordTest
+  OWNER
+  kernel
+  SOURCES
+  convertKVCacheWordTest.cu
+  LINK_LIBRARIES
+  tllm::common_headers
+  LABELS
+  "unit;kernels;xqa;gpu")
 
 macro(remove_compile_definition TARGET_NAME DEFINITION)
   get_target_property(DEFS ${TARGET_NAME} COMPILE_DEFINITIONS)
@@ -69,6 +79,17 @@ macro(remove_compile_definition TARGET_NAME DEFINITION)
                                                     "${DEFS}")
   endif()
 endmacro()
+
+add_tllm_gtest(
+  preQuantScaleKernelTest
+  OWNER
+  kernel
+  SOURCES
+  preQuantScaleKernelTest.cu
+  LINK_LIBRARIES
+  tllm::kernel_pre_quant_scale
+  LABELS
+  "unit;kernels;quantization;gpu")
 
 add_tllm_gtest(
   mixtureOfExpertsTest
@@ -186,6 +207,21 @@ add_tllm_gtest(
   Threads::Threads
   LABELS
   "unit;kernels;moe-communication;gpu")
+add_tllm_gtest(
+  moeRebalanceHaloRTest
+  OWNER
+  kernel
+  SOURCES
+  moe/moeRebalanceHaloRTest.cpp
+  LINK_LIBRARIES
+  tllm::common_headers
+  Threads::Threads
+  LABELS
+  "unit;kernels;moe-load-balance;host"
+  # A lane that skips a collective deadlocks the host warp; fail instead of
+  # stalling the kernels group.
+  TIMEOUT
+  120)
 
 add_tllm_gtest(
   routingKernelsTest
@@ -304,41 +340,33 @@ add_tllm_gtest(
   tllm::runtime_buffers
   LABELS
   "unit;kernels;fmha;gpu")
-set(fmha_test_sources ../../../tensorrt_llm/kernels/fmhaDispatcher.cpp)
 set(fmha_test_libraries context_attention_src trtllm_gen_fmha ${CUDA_DRV_LIB}
                         tllm::common_environment tllm::common_logging)
-if(TRTLLM_BUILD_CPP_TEST_BUNDLE)
-  add_library(tllm_test_fmha SHARED EXCLUDE_FROM_ALL ${fmha_test_sources})
-  target_compile_features(tllm_test_fmha PRIVATE cxx_std_20)
-  target_link_libraries(
-    tllm_test_fmha
-    PRIVATE ${fmha_test_libraries}
-    PUBLIC trtllm_gen_fmha_interface CUDA::cudart)
-  set(fmha_test_sources)
-  set(fmha_test_libraries tllm_test_fmha)
-endif()
 add_tllm_gtest(
   fmhaHead104Test
   OWNER
   kernel
   SOURCES
   fmhaHead104Test.cpp
-  ${fmha_test_sources}
   LINK_LIBRARIES
   ${fmha_test_libraries}
   LABELS
   "unit;kernels;fmha;gpu")
 add_tllm_gtest(
-  fmhaDispatcherTest
+  fmhaMaskSelectionTest
   OWNER
   kernel
   SOURCES
-  fmhaDispatcherTest.cpp
-  ${fmha_test_sources}
+  fmhaMaskSelectionTest.cpp
   LINK_LIBRARIES
   ${fmha_test_libraries}
   LABELS
   "unit;kernel;host")
+include(tllm_cubin_archive)
+foreach(_fmha_test fmhaDsv4EpilogueFusionTest fmhaHead104Test
+                   fmhaMaskSelectionTest)
+  tllm_configure_cubin_lrodata_layout(${_fmha_test})
+endforeach()
 
 add_tllm_gtest(
   nvfp4ColdPageKernelsTest

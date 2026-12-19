@@ -14,8 +14,11 @@
 # limitations under the License.
 """Quantized DS-V4.1 routed/shared MoE parity with real MPI reductions."""
 
+import os
 import pickle
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from itertools import repeat
 from typing import NamedTuple
 
@@ -36,6 +39,7 @@ from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig
 from utils.util import skip_pre_blackwell
 
+from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv4
 from tensorrt_llm._torch.models.modeling_deepseekv4 import (
@@ -44,11 +48,15 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     full_tp_shared_expert_forward,
 )
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
 from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cutlass import CutlassFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, MoEDecodeOptions
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import TrtllmGenFusedMoEBase
+from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
+from tensorrt_llm._torch.moe.kernels.blackwell.sm103_shared_expert import SharedFc2FastCtasRunner
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import AuxStreamType, Fp4QuantizedTensor
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
@@ -154,6 +162,19 @@ def _nvfp4_input(x: torch.Tensor, scale: torch.Tensor) -> Fp4QuantizedTensor:
     return Fp4QuantizedTensor(*mhc_boundary.nvfp4_quantize(x, scale.view(1)), is_sf_swizzled=False)
 
 
+@contextmanager
+def _preserve_env_var(name: str) -> Iterator[None]:
+    """Restore ``os.environ[name]`` on exit, removing it if originally unset."""
+    previous = os.environ.get(name)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+
+
 def _run_shared_moe(
     ep_size: int,
     attention_dp: bool,
@@ -172,6 +193,10 @@ def _run_shared_moe(
         supported = mpi_comm().allgather(NVLinkOneSided.is_platform_supported())
         if not all(supported):
             pytest.skip(f"Requires NVLink/MNNVL support on every EP rank: {supported}")
+    elif comm_method == "DEEPEPLOWLATENCY":
+        supported = mpi_comm().allgather(DeepEPLowLatency.is_platform_supported())
+        if not all(supported):
+            pytest.skip(f"Requires DeepEP Low Latency support on every EP rank: {supported}")
     mapping = Mapping(
         world_size=world_size,
         rank=rank,
@@ -207,8 +232,21 @@ def _run_shared_moe(
         torch.device(f"cuda:{local_rank}"),
         torch.inference_mode(),
         pytest.MonkeyPatch.context() as env,
+        _preserve_env_var("NVSHMEM_QP_DEPTH")
+        if comm_method == "DEEPEPLOWLATENCY"
+        else nullcontext(),
     ):
         env.setenv("TRTLLM_FORCE_COMM_METHOD", comm_method)
+        # Exercise the V4.1 options on the six-row TP4 piece. Keep the other cases on stock.
+        fast_pair = (
+            moe_backend == "TRTLLM"
+            and ep_size == 1
+            and all(mpi_comm().allgather(sm103_lowm_moe_supported()))
+        )
+        if fast_pair:
+            model_config.extra_attrs[MOE_DECODE_OPTIONS] = MoEDecodeOptions(
+                sm103_fast_shared_fc1=True, sm103_fast_shared_fc2=True
+            )
         torch.manual_seed(1701)
         moe = DeepseekV4MoE(
             num_experts=parallel_moe._NUM_EXPERTS,
@@ -378,9 +416,45 @@ def _run_shared_moe(
                     lambda *_: shared_expert_streams.append(torch.cuda.current_stream())
                 )
 
-                def run_piece(*args):
+                options = {"use_sm103_fast_fc1": fast_pair, "use_sm103_fast_fc2": fast_pair}
+                applied = []
+                selected = None
+                if fast_pair:
+                    weights = moe._full_tp_shared(x)
+                    assert weights is not None and weights[2].shape == (5120, 576)
+                    tuner = AutoTuner(warmup=1, repeat=3)
+                    tuner.setup_distributed_state(mapping)
+                    env.setattr(AutoTuner, "_instance", tuner)
+                    with autotune(True, skip_dynamic_tuning_buckets=True, quiet=True):
+                        # Simulate a rank without an eligible piece during warmup.
+                        if rank != 0:
+                            full_tp_shared_expert_forward(
+                                x, weights, parallel_moe._CLAMP, **options
+                            )
+                    if rank == 0:
+                        assert not tuner.profiling_cache.get_specific_custom_op(
+                            SharedFc2FastCtasRunner.op_name
+                        )
+                    tuner.post_tune_merge_tactics()
+                    cache = tuner.profiling_cache.get_specific_custom_op(
+                        SharedFc2FastCtasRunner.op_name
+                    )
+                    assert all(peer == cache for peer in mpi_comm().allgather(cache))
+                    ((_, selected, _),) = cache.values()
+                    assert selected != -1
+                    forward = SharedFc2FastCtasRunner.forward
+
+                    def record_tactic(self, inputs, *, tactic=-1, **kwargs):
+                        applied.append(tactic)
+                        return forward(self, inputs, tactic=tactic, **kwargs)
+
+                    env.setattr(SharedFc2FastCtasRunner, "forward", record_tactic)
+                piece_kwargs = []
+
+                def run_piece(*args, **kwargs):
                     shared_expert_streams.append(torch.cuda.current_stream())
-                    return full_tp_shared_expert_forward(*args)
+                    piece_kwargs.append(kwargs)
+                    return full_tp_shared_expert_forward(*args, **kwargs)
 
                 env.setattr(modeling_deepseekv4, "full_tp_shared_expert_forward", run_piece)
                 if attention_dp:
@@ -388,6 +462,12 @@ def _run_shared_moe(
                     moe.eager_overlap_min_tokens = counts[rank] + 1
                 actual = moe(x, all_rank_num_tokens=all_rank_num_tokens, **routed_input)
                 torch.cuda.synchronize()
+                if fast_pair:
+                    assert applied == [selected]
+                if not attention_dp and moe._full_tp_shared(x) is not None:
+                    assert piece_kwargs == [options]
+                else:
+                    assert all(kw == options for kw in piece_kwargs)
                 assert shared_expert_streams == [torch.cuda.current_stream()], (
                     "the serial forward forked"
                 )
@@ -413,6 +493,8 @@ def _run_shared_moe(
                     )
                     if comm_method == "NVLINK_ONE_SIDED":
                         assert isinstance(moe.experts.comm, NVLinkOneSided)
+                    elif comm_method == "DEEPEPLOWLATENCY":
+                        assert isinstance(moe.experts.comm, DeepEPLowLatency)
                     if moe_backend == "CUTLASS":
                         assert torch.equal(forked, actual), (
                             "the shared-expert fork changed the output"
@@ -451,6 +533,16 @@ def _run_shared_moe(
             False,
             id="tp4-ep4-dp-sharedtp1-cutedsl-nvfp4",
         ),
+        pytest.param(
+            4,
+            4,
+            True,
+            "CUTEDSL",
+            "DEEPEPLOWLATENCY",
+            1,
+            False,
+            id="tp4-ep4-dp-sharedtp1-cutedsl-nvfp4-deepep-ll",
+        ),
         # The ctx DEP2 target at 32K tokens per rank on the FFN boundary's NVFP4 rows: one-launch routing,
         # pull combine with the shared output added, FC1 zeroing the payload.
         pytest.param(
@@ -471,7 +563,7 @@ def _run_shared_moe(
     indirect=["parallel_moe_executor"],
 )
 def test_deepseek_v41_shared_moe(
-    parallel_moe_executor: MPIPoolExecutor | None,
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None,
     ep_size: int,
     attention_dp: bool,
     moe_backend: str,
@@ -482,8 +574,8 @@ def test_deepseek_v41_shared_moe(
     if parallel_moe_executor is None:
         _run_shared_moe(ep_size, attention_dp, moe_backend, comm_method, num_tokens, nvfp4_input)
         return
-    world_size = parallel_moe_executor.num_workers
-    results = parallel_moe_executor.map(
+    executor, world_size = parallel_moe_executor
+    results = executor.map(
         _run_shared_moe,
         repeat(ep_size, world_size),
         repeat(attention_dp, world_size),
