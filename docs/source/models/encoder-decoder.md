@@ -53,6 +53,7 @@ The following table describes the supported and recommended configurations.
 | Attention data parallelism | No | Keep `enable_attention_dp=False`. |
 | Chunked prefill | Not supported for the encoder phase | Set `enable_chunked_prefill=False`. The complete encoder input must fit in the iteration token budget. |
 | Piecewise CUDA graph | No | Do not set `torch_compile_config.enable_piecewise_cuda_graph=True`. |
+| Echoed prompt logprobs | No | `/v1/completions` rejects a request that sets both `echo` and `logprobs`, because the prompt feeds the encoder, which scores no prompt tokens. A request with only one of the two is served. |
 
 BF16 is the recommended model dtype. Validate accuracy with your checkpoint and
 task before deploying a different precision or quantization configuration.
