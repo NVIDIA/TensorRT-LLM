@@ -1,0 +1,1376 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Build the engine of a serving configuration on each rank and time the forwards of the cases.
+
+Each rank builds its executor with ``create_py_executor``, as a serving worker does. The executor
+comes from the serving configuration with the settings of ``cases.engine_llm_args`` and no KV
+cache estimation. Under ``load_format: DUMMY``, the breakdown module of the ModelCore gives the
+dummy weights their state (``_with_dummy_state``). The engine skips its startup warmup, which
+prepares each batch shape that a server can run. The tool warms up the batches of the cases
+instead. Each batch runs one time eagerly, which compiles its kernels, while the autotuner tunes
+the shapes that the forward reaches. Then the engine captures the CUDA graphs of the decode cases
+with only the start and end probes of the forward. Their replays give the reference time of each
+decode case.
+
+Each case runs untimed forwards of its own before the timed forwards. Prefill cases run eagerly,
+one time with a bracket recording and one time with the probes. Then the engine captures the
+decode graphs again with the probes, and their replays give the breakdowns of the decode cases.
+The probes time each decoder layer, and the modules of a few layers of each layer kind
+(``cases.module_layers``). A probed graph runs the kernels of its reference graph and the probes.
+On some rank, the reference replays of a decode case can take longer than its probed replays.
+Then the tool times the reference again, on graphs that it captures again with the start and end
+probes. It does this a maximum of two times.
+
+Each timed forward starts after a barrier across the GPUs of the ranks (``_StartBarrier``). Thus
+the segments of a rank do not hold most of its wait for a rank that started later. A prefill
+forward runs the barrier at its start probe, when the GPUs are idle. A decode graph runs the
+barrier just before the replay, outside the graph. Thus the work of the graph before its start
+probe still spreads the starts of the ranks. On each rank, the barrier and the full replay are
+queued behind a hold of its GPU. The ranks release their holds together.
+
+Each case starts from the cache contents that its ``cache_fill`` sets and feeds seeded random token
+ids. With ``random``, the cache contents are seeded random bytes in each cache pool, then seeded
+Gaussian DSA index keys. The tool quantizes these keys as the indexer quantizes its keys. With
+``zeros``, the pools and the index keys hold zeros. Then the tool sets the accepted-draft counts
+of the recurrent state slots as the forced acceptance sets them (``_AcceptedDrafts``).
+Thus the data-dependent kernels (MoE routing, sparse attention selection) see different inputs.
+The tool checks that each forward ran those ids. The ranks of a tensor-parallel group run the
+same ids. Under attention DP, each rank runs the batch of the case as its own batch, with ids of
+its own. Thus the experts see the tokens of all the ranks, as in serving. A DFlash2 drafter maps
+each dummy request to its dummy slot, whose history is zero. Thus the drafter part of a step costs
+less than in serving.
+
+Under one-engine speculative decoding, the random draft tokens match none of the tokens of the
+target. Thus the decode cases need a pinned acceptance of their steps
+(``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS``), as perf-sanity pins it. Without it, the tool
+does not run them. The tool checks that the requests of each replayed step accepted a pinned
+count, and it reports the tokens for each step.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import gc
+import inspect
+import os
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+import torch
+from cuda.bindings import driver
+
+from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+from tensorrt_llm._torch.distributed.ops import allgather, warmup_named_allreduce_topologies
+from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
+from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
+from tensorrt_llm._torch.pyexecutor import model_loader
+from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import AutotunerWarmupMode
+from tensorrt_llm._torch.pyexecutor.hang_detector import distributed_warmup_guard
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executor
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.utils import (
+    get_draft_kv_cache_manager,
+    get_static_draft_len,
+    resolve_draft_len,
+)
+from tensorrt_llm._utils import global_mpi_rank, global_mpi_size, mpi_barrier, mpi_comm
+from tensorrt_llm.executor._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
+from tensorrt_llm.executor.base_worker import _init_hf_modules
+from tensorrt_llm.executor.mpi_session import MpiPoolSession, set_mpi_session_cpp
+from tensorrt_llm.executor.utils import create_mpi_comm_session, get_spawn_proxy_process_env
+from tensorrt_llm.llmapi.llm_args import LoadFormat, TorchLlmArgs, update_llm_args_with_extra_dict
+from tensorrt_llm.llmapi.llm_utils import ModelLoader
+from tensorrt_llm.llmapi.utils import configure_cpu_affinity
+from tensorrt_llm.logger import logger
+from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import cache_regions, fill_random_
+
+from .cases import (
+    DEFAULT_MODULE_LAYERS_PER_KIND,
+    FORCE_ACCEPTED_TOKENS_ENV,
+    BreakdownCase,
+    check_pinned_acceptance,
+    engine_llm_args,
+    forced_acceptance,
+    module_layers,
+    pinned_tokens_per_step,
+)
+from .instrument import check_forward, instrument
+from .recording import RecordedForward, Recording, Segment
+from .spec import breakdown_module
+
+#: One iteration of a case: its segments in forward order.
+Forward = List[Segment]
+
+#: The counters of the CUDA caching allocator that increase when it gives memory back to the driver.
+#: They also increase when it frees its cache and tries an allocation again. A timed forward must
+#: not make these synchronizing calls.
+ALLOCATOR_RELEASE_STATS = ("num_alloc_retries", "num_device_free", "reserved_bytes.all.freed")
+
+
+@dataclass(frozen=True)
+class RankSpec:
+    """What every rank of a breakdown runs; the MPI session sends it to the ranks."""
+
+    model: str
+    llm_args: TorchLlmArgs
+    cases: Tuple[BreakdownCase, ...]
+    iterations: int
+    warmup: int
+    seed: int
+    log_level: str
+    module_layers_per_kind: Optional[int]
+    breakdown_dir: Optional[str]
+
+
+def _set_log_level(level: str) -> None:
+    # As in the serving workers, TLLM_LOG_LEVEL takes precedence.
+    if os.environ.get(logger.ENV_VARIABLE) is None:
+        logger.set_level(level)
+
+
+def build_llm_args(
+    model: str,
+    config: Mapping[str, Any],
+    cases: Sequence[BreakdownCase],
+    *,
+    load_format: str,
+) -> TorchLlmArgs:
+    """The engine's llm_args, from a serving configuration and the breakdown's settings.
+
+    ``config`` is what ``trtllm-serve --config`` reads, for the checkpoint directory ``model``; the
+    breakdown's settings are those of ``cases.engine_llm_args``.
+    """
+
+    def llm_args(overrides: Mapping[str, Any]) -> TorchLlmArgs:
+        merged = update_llm_args_with_extra_dict(
+            {"model": model, "backend": "pytorch"}, dict(overrides)
+        )
+        return TorchLlmArgs(**merged)
+
+    serving = llm_args(config)
+    spec_config = serving.speculative_config
+    tokens_per_decode_step = 1 if spec_config is None else spec_config.tokens_per_gen_step
+    one_engine = spec_config is not None and spec_config.spec_dec_mode.use_one_engine()
+    # The ranks run with this process's environment and the configuration's overrides on top.
+    check_pinned_acceptance(
+        cases,
+        one_engine_spec_decode=one_engine,
+        forced=forced_acceptance({**os.environ, **(serving.env_overrides or {})}),
+    )
+    # One-engine speculative decoding captures a decode graph per sampling variant, unless the
+    # graphs are planned before the variant is known (confidence scheduling).
+    greedy_graphs_only = one_engine and not getattr(
+        spec_config, "enable_confidence_scheduling", False
+    )
+    args = llm_args(
+        engine_llm_args(
+            config,
+            cases,
+            tokens_per_decode_step=tokens_per_decode_step,
+            load_format=load_format,
+            greedy_graphs_only=greedy_graphs_only,
+        )
+    )
+    mapping = args.parallel_config.to_mapping()
+    if mapping.pp_size > 1 or mapping.cp_size > 1:
+        raise NotImplementedError(
+            "the E2E breakdown runs one batch on every rank of a tensor- and expert-parallel "
+            "engine, or one per rank under attention DP: pipeline and context parallelism are "
+            "not supported"
+        )
+    # As the LLM API's model loader does for a local checkpoint before it starts the workers.
+    ModelLoader(args)._update_from_hf_quant_config()
+    return args
+
+
+def run_breakdown(
+    model: str,
+    config: Mapping[str, Any],
+    cases: Sequence[BreakdownCase],
+    *,
+    iterations: int = 10,
+    warmup: int = 3,
+    seed: int = 0,
+    load_format: str = "dummy",
+    log_level: str = "info",
+    module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
+    breakdown_dir: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Measure ``cases`` on every rank of the engine ``config`` builds; one result per rank.
+
+    The ranks are the ranks of the launcher that a serving LLM uses: the external MPI processes of
+    ``trtllm-llmapi-launch``, or MPI workers on this node. A single-rank engine runs in this
+    process. ``log_level`` applies to this process and to rank 0. The other ranks keep their log
+    level. The tool probes the modules of ``module_layers_per_kind`` layers of each layer kind, or
+    of each layer if None (``cases.module_layers``). The breakdown module of the target is in
+    ``breakdown_dir`` (``spec.breakdown_module``). Without one, the tool times only whole forwards.
+    """
+    _set_log_level(log_level)
+    llm_args = build_llm_args(model, config, cases, load_format=load_format)
+    spec = RankSpec(
+        model,
+        llm_args,
+        tuple(cases),
+        iterations,
+        warmup,
+        seed,
+        log_level,
+        module_layers_per_kind,
+        breakdown_dir,
+    )
+    world_size = llm_args.parallel_config.world_size
+    if get_spawn_proxy_process_env():
+        session = create_mpi_comm_session(world_size)
+    elif world_size > 1:
+        session = MpiPoolSession(n_workers=world_size)
+    else:
+        return [run_rank(spec)]
+    try:
+        results: Any = session.submit_sync(run_rank, spec)
+    finally:
+        session.shutdown()
+    # The session of trtllm-llmapi-launch returns the exception of the first rank that failed in
+    # place of the ranks' results.
+    if isinstance(results, BaseException):
+        raise results
+    return results
+
+
+def run_rank(spec: RankSpec) -> Dict[str, Any]:
+    """This rank's part of a breakdown: build the engine, measure every case, shut the engine down.
+
+    Every rank of the session runs it at once.
+    """
+    with _rank_environment(spec.llm_args, spec.log_level):
+        runner = BreakdownRunner(
+            spec.model,
+            spec.llm_args,
+            seed=spec.seed,
+            module_layers_per_kind=spec.module_layers_per_kind,
+            breakdown_dir=spec.breakdown_dir,
+        )
+        try:
+            cases = runner.measure(spec.cases, iterations=spec.iterations, warmup=spec.warmup)
+            return {
+                "rank": global_mpi_rank(),
+                "tokens_per_decode_step": runner.tokens_per_decode_step,
+                "forced_acceptance": runner.forced_acceptance,
+                "layer_kinds": runner.layer_kinds(),
+                "module_layers": (
+                    None if runner.module_layers is None else sorted(runner.module_layers)
+                ),
+                "cases": cases,
+            }
+        finally:
+            runner.shutdown()
+
+
+@contextlib.contextmanager
+def _rank_environment(llm_args: TorchLlmArgs, log_level: str) -> Iterator[None]:
+    """What an executor worker sets up before it builds its engine, and no KV cache estimation.
+
+    The setup is that of ``worker_main`` and ``BaseWorker._configure_device``. The process
+    environment is restored afterwards.
+    """
+    saved = dict(os.environ)
+    try:
+        launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
+        if llm_args.env_overrides:
+            os.environ.update(llm_args.env_overrides)
+        queue_overrides = configure_moe_launch_queues(
+            getattr(llm_args, "moe_config", None),
+            llm_args.env_overrides,
+            initial_setting=launch_queues,
+        )
+        if queue_overrides is not llm_args.env_overrides:
+            llm_args.env_overrides = queue_overrides
+        os.environ["TRTLLM_SKIP_KV_CACHE_ESTIMATION"] = "1"
+        if llm_args.trust_remote_code:
+            _init_hf_modules()
+        mpi_barrier()
+        set_mpi_session_cpp(mpi_comm())
+        rank = global_mpi_rank()
+        if rank == 0:
+            _set_log_level(log_level)
+        if global_mpi_size() > 1:
+            logger.set_rank(rank)
+        device = rank % torch.cuda.device_count()
+        torch.cuda.set_device(device)
+        configure_cpu_affinity(device)
+        yield
+    finally:
+        for name in set(os.environ) - set(saved):
+            del os.environ[name]
+        for name, value in saved.items():
+            if os.environ.get(name) != value:
+                os.environ[name] = value
+
+
+@contextlib.contextmanager
+def _without_startup_warmup() -> Iterator[List[ModelEngine]]:
+    """Build executors whose engines skip their startup warmup; yields the engines that skipped it.
+
+    The startup warmup prepares every batch shape a server may run; ``BreakdownRunner.warm_up``
+    prepares the shapes of the cases.
+    """
+    skipped: List[ModelEngine] = []
+
+    def skip(engine: ModelEngine, resource_manager: Any = None) -> None:
+        skipped.append(engine)
+
+    warmup = ModelEngine.warmup
+    ModelEngine.warmup = skip
+    try:
+        yield skipped
+    finally:
+        ModelEngine.warmup = warmup
+
+
+@contextlib.contextmanager
+def _with_dummy_state(breakdown_dir: Optional[str]) -> Iterator[List[torch.nn.Module]]:
+    """Build executors whose dummy weights get the dummy state of the breakdown module of the ModelCore.
+
+    Under ``load_format: DUMMY``, the engine fills each weight with small random values
+    (``model_loader.initialize_dummy_weights``). After that fill, this context calls the
+    ``initialize_dummy_state`` function of the breakdown module in ``breakdown_dir``, if it has
+    one (``spec.breakdown_module``). That function gives the weights the values and the derived
+    state that the forward needs. The context yields the ModelCores that got this state.
+    """
+    initialized: List[torch.nn.Module] = []
+    fill = model_loader.initialize_dummy_weights
+    signature = inspect.signature(fill)
+
+    def initialize(model: torch.nn.Module, *args: Any, **kwargs: Any) -> None:
+        fill(model, *args, **kwargs)
+        initialize_state = getattr(
+            breakdown_module(model, breakdown_dir), "initialize_dummy_state", None
+        )
+        if initialize_state is None:
+            return
+        arguments = signature.bind(model, *args, **kwargs)
+        arguments.apply_defaults()
+        initialize_state(model, seed=arguments.arguments["seed"])
+        initialized.append(model)
+
+    model_loader.initialize_dummy_weights = initialize
+    try:
+        yield initialized
+    finally:
+        model_loader.initialize_dummy_weights = fill
+
+
+@contextlib.contextmanager
+def _without_gc() -> Iterator[None]:
+    """Python's cyclic garbage collector off, after one collection.
+
+    A collection's pause in an eager forward leaves the GPU idle inside whichever segment is open.
+    """
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def _align_ranks() -> None:
+    """Start the ranks' next eager forward once their GPUs are idle."""
+    torch.cuda.synchronize()
+    mpi_barrier()
+
+
+class _StartBarrier:
+    """A barrier across the ranks on the GPU, which each timed forward runs before it starts.
+
+    An eager forward runs the barrier at its start probe. A decode graph runs it just before the
+    replay, because in a graph its collective can change the times of the layers of the graph. The
+    barrier all-gathers one word over the tensor-parallel group, on the stream that calls it. This
+    group holds each rank of the engine, because ``build_llm_args`` refuses pipeline and context
+    parallelism. The next work of the stream starts when the GPU of each rank has reached the
+    barrier. The first call, here, sets up the communicator of the group.
+    """
+
+    def __init__(self, mapping: Any) -> None:
+        self._mapping = mapping
+        self._word = torch.zeros(1, dtype=torch.int32, device="cuda")
+        self()
+        torch.cuda.synchronize()
+
+    def __call__(self) -> None:
+        allgather(self._word, self._mapping, dim=0)
+
+
+#: How long a GPU stays held before it starts its queued work anyway (``_HeldStart``).
+_HOLD_TIMEOUT_S = 10.0
+
+#: How many more times a decode case's reference is timed while it took longer than its probed
+#: forwards (``BreakdownRunner.measure``).
+_REFERENCE_RETRIES = 2
+
+
+def _check_cu(error: Any, call: str) -> None:
+    if error != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"{call} failed: {error!r}")
+
+
+class _HeldStart:
+    """Starts the GPUs of the ranks together on work that each rank queued while its GPU was held.
+
+    ``hold`` makes the stream wait for a word in pinned, device-mapped host memory. Thus the work
+    that the host queues on the stream next also waits. ``release`` writes the word. The ranks hold
+    their GPUs and queue the start barrier (``_StartBarrier``) and the replay of a decode graph.
+    Then they meet at a host barrier and release their GPUs. Thus each GPU starts with the full
+    replay queued. A rank whose host launches its replay later does not delay its collectives.
+
+    A call that waits for the held stream's work blocks until the GPU starts. ``timeout_s`` after
+    ``hold`` the GPU starts anyway, and ``release`` reports the expiry.
+    """
+
+    def __init__(self, stream: torch.cuda.Stream, timeout_s: float = _HOLD_TIMEOUT_S) -> None:
+        self._stream = int(stream.cuda_stream)
+        self._timeout_s = timeout_s
+        error, self._host = driver.cuMemHostAlloc(
+            4, driver.CU_MEMHOSTALLOC_PORTABLE | driver.CU_MEMHOSTALLOC_DEVICEMAP
+        )
+        _check_cu(error, "cuMemHostAlloc")
+        error, self._device = driver.cuMemHostGetDevicePointer(self._host, 0)
+        _check_cu(error, "cuMemHostGetDevicePointer")
+        self._word = ctypes.c_uint32.from_address(self._host)
+        self._word.value = 0
+        self._generation = 0
+        self._timer: Optional[threading.Timer] = None
+        self._expired = False
+
+    def hold(self) -> None:
+        """Hold the work queued on the stream next, once the device is idle, until ``release``."""
+        torch.cuda.synchronize()
+        self._generation = (self._generation + 1) & 0xFFFFFFFF
+        (error,) = driver.cuStreamWaitValue32(
+            self._stream,
+            self._device,
+            self._generation,
+            driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+        )
+        _check_cu(error, "cuStreamWaitValue32")
+        self._expired = False
+        self._timer = threading.Timer(self._timeout_s, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        self._expired = True
+        self._word.value = self._generation
+
+    def release(self) -> bool:
+        """Start the held work; False if ``timeout_s`` had started it already."""
+        self._word.value = self._generation
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer.join()
+            self._timer = None
+        return not self._expired
+
+    def close(self) -> None:
+        if self._host:
+            (error,) = driver.cuMemFreeHost(self._host)
+            self._host = 0
+            _check_cu(error, "cuMemFreeHost")
+
+
+#: fp32(1 / 448): E4M3's largest finite value is 448.
+_INV_E4M3_MAX = torch.tensor(1.0 / 448.0, dtype=torch.float32).item()
+#: Tokens of index keys generated at a time (``_IndexKeys.fill_``), bounding its temporaries.
+_INDEX_KEY_FILL_TOKENS = 1 << 16
+
+
+def _ue8m0(x: torch.Tensor) -> torch.Tensor:
+    """Positive fp32 ``x`` rounded up to a power of two."""
+    bits = x.view(torch.int32)
+    exponent = bits & 0x7F800000
+    exponent = torch.where((bits & 0x007FFFFF) != 0, exponent + 0x00800000, exponent)
+    return exponent.view(torch.float32)
+
+
+class _IndexKeys:
+    """The DSA indexer's FP8 key cache, filled with keys as the indexer's quantizer writes them.
+
+    Each page of an index-key pool holds the E4M3 keys of ``tokens_per_block`` tokens, then their
+    FP32 scales, one for each ``quant_block_size`` elements. The pages of a layer are each
+    ``indexer_k_cache_page_scale``-th page of its pool. ``fill_`` draws each key element from
+    N(0, 1) in BF16, the dtype of the keys that the indexer quantizes. Then it quantizes each block
+    as the indexer does: E4M3 codes with a UE8M0 scale. The scale is ``max(amax, 1e-12) / 448``,
+    rounded up to a power of two. The logits of the indexer and the cost of its top-k selection
+    follow the distribution of the keys. Random bytes would make the FP32 scales span dozens of
+    decades.
+    """
+
+    def __init__(self, kv_cache_manager: Any) -> None:
+        pools = getattr(kv_cache_manager, "indexer_k_cache_pool_per_layer", None) or []
+        if isinstance(pools, dict):
+            pools = list(pools.values())
+        # A layer that owns no index keys has no pool (None).
+        pools = [pool for pool in pools if pool is not None]
+        self.pages: List[torch.Tensor] = []
+        self.tokens_per_block = self.head_dim = self.block = 0
+        if not pools:
+            return
+        if getattr(kv_cache_manager, "use_fp4", False) or (
+            getattr(kv_cache_manager, "indexer_k_dtype", "fp8") != "fp8"
+        ):
+            raise ValueError("the E2E breakdown fills FP8 DSA index keys only")
+        self.tokens_per_block = int(kv_cache_manager.tokens_per_block)
+        self.head_dim = int(kv_cache_manager.index_head_dim)
+        self.block = int(kv_cache_manager.quant_block_size)
+        if self.head_dim % self.block:
+            raise ValueError(f"index head dim {self.head_dim} is not a multiple of {self.block}")
+        page_bytes = self.tokens_per_block * (self.head_dim + self.head_dim // self.block * 4)
+        page_scale = int(getattr(kv_cache_manager, "indexer_k_cache_page_scale", 1))
+        for pool in pools:
+            pages = pool.view(pool.shape[0], -1)
+            if pages.dtype != torch.uint8 or pages.shape[1] != page_bytes:
+                raise ValueError(
+                    f"an index-key pool of {pages.dtype} pages of {pages.shape[1]} elements, not "
+                    f"of {page_bytes} bytes ({self.tokens_per_block} tokens' {self.head_dim} FP8 "
+                    "keys and their scales)"
+                )
+            self.pages.append(pages[::page_scale])
+
+    def fill_(self, seed: int) -> None:
+        """Fill every page with seeded keys, quantized as the indexer quantizes them."""
+        if not self.pages:
+            return
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        tokens, groups = self.tokens_per_block, self.head_dim // self.block
+        key_bytes = tokens * self.head_dim
+        pages_per_fill = max(1, _INDEX_KEY_FILL_TOKENS // tokens)
+        for pages in self.pages:
+            for start in range(0, pages.shape[0], pages_per_fill):
+                view = pages[start : start + pages_per_fill]
+                n = view.shape[0]
+                keys = torch.randn(
+                    (n, tokens, groups, self.block),
+                    dtype=torch.bfloat16,
+                    device=view.device,
+                    generator=generator,
+                ).float()
+                amax = keys.abs().amax(dim=-1, keepdim=True).clamp_min_(1e-12)
+                scale = _ue8m0(amax * _INV_E4M3_MAX)
+                codes = (keys / scale).to(torch.float8_e4m3fn).view(torch.uint8)
+                view[:, :key_bytes].copy_(codes.view(n, key_bytes))
+                view[:, key_bytes:].copy_(scale.view(n, tokens * groups).view(torch.uint8))
+
+
+class _AcceptedDrafts:
+    """The accepted-draft counts of the recurrent state slots, as a served step sets them.
+
+    Under speculative decoding, a recurrent cache manager can keep the number of drafts that the
+    last verify step of each state slot accepted (``prev_num_accepted_tokens``). The next verify
+    step of the slot first applies the cached updates of these drafts to its state. The counts are
+    int32 values in the cache pools, thus the random fill gives counts that no step writes. The
+    engine does not write the counts of dummy requests, which the tool's requests are. ``fill_``
+    sets each count as a served step under the forced acceptance ``forced`` does: ``int(forced)``,
+    plus one with the probability ``forced - int(forced)``, and a maximum of ``draft_len``. Without
+    a forced acceptance, the tool runs no decode case, and the counts are 0, as for new requests.
+    """
+
+    def __init__(self, kv_cache_manager: Any) -> None:
+        self.counts: List[torch.Tensor] = []
+        layer_cache = getattr(kv_cache_manager, "mamba_layer_cache", None)
+        if layer_cache is None:
+            return
+        for layer in getattr(kv_cache_manager, "mamba_pp_layers", None) or ():
+            counts = getattr(layer_cache(layer), "prev_num_accepted_tokens", None)
+            # The layers can share one count for each slot.
+            if counts is not None and all(c.data_ptr() != counts.data_ptr() for c in self.counts):
+                self.counts.append(counts)
+
+    def fill_(self, seed: int, forced: Optional[float], draft_len: int) -> None:
+        """Set each count as a served step under the forced acceptance ``forced`` sets it."""
+        if not forced or forced <= 0:
+            for counts in self.counts:
+                counts.zero_()
+            return
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        whole = int(forced)
+        for counts in self.counts:
+            draws = torch.rand(counts.shape, device=counts.device, generator=generator)
+            more = (draws < forced - whole).to(counts.dtype)
+            counts.copy_((more + whole).clamp_(max=draft_len))
+
+
+def allocator_releases() -> Dict[str, int]:
+    """This device's ``ALLOCATOR_RELEASE_STATS``."""
+    stats = torch.cuda.memory_stats()
+    return {name: int(stats.get(name, 0)) for name in ALLOCATOR_RELEASE_STATS}
+
+
+def _gather_ranks(value: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every rank's ``value``, in rank order: a collective that every rank calls."""
+    return mpi_comm().allgather(value) if global_mpi_size() > 1 else [value]
+
+
+def _mean_forward_ms(forwards: List[Forward]) -> float:
+    return sum(sum(segment.ms for segment in forward) for forward in forwards) / len(forwards)
+
+
+def _slower_references(
+    cases: Sequence[BreakdownCase],
+    reference: Mapping[str, List[Forward]],
+    probed: Mapping[str, List[Forward]],
+) -> List[BreakdownCase]:
+    """The cases whose reference forwards took longer than their probed forwards on some rank.
+
+    A collective that every rank calls: the ranks decide together.
+    """
+    slower = {
+        case.name: _mean_forward_ms(reference[case.name]) > _mean_forward_ms(probed[case.name])
+        for case in cases
+    }
+    gathered = _gather_ranks(slower)
+    return [case for case in cases if any(rank[case.name] for rank in gathered)]
+
+
+def _raise_on_every_rank(error: Optional[RuntimeError]) -> None:
+    """Raise on every rank if a rank's checks raised ``error``: a collective that every rank calls.
+
+    A rank whose own checks passed raises the first failed rank's error too, instead of waiting at
+    its next barrier for a rank that raised.
+    """
+    gathered = _gather_ranks({"error": None if error is None else str(error)})
+    failed = [rank for rank, value in enumerate(gathered) if value["error"] is not None]
+    if not failed:
+        return
+    if error is not None and failed[0] == global_mpi_rank():
+        raise error
+    raise RuntimeError(f"on ranks {failed}: {gathered[failed[0]]['error']}")
+
+
+def check_no_allocator_release(case: str, before: Mapping[str, int]) -> None:
+    """Raise on every rank if the allocator of any rank released memory or retried since ``before``.
+
+    ``before`` is the ``allocator_releases`` of this rank. Each rank calls this function at the
+    same point. The ranks share their counts. Thus a rank whose allocator stayed quiet also raises
+    the error. It does not wait at its next barrier for a rank that raised the error.
+    """
+    after = allocator_releases()
+    risen = {name: after[name] - before[name] for name in before if after[name] > before[name]}
+    by_rank = {rank: counts for rank, counts in enumerate(_gather_ranks(risen)) if counts}
+    if by_rank:
+        raise RuntimeError(
+            f"case {case}: the CUDA caching allocator released memory or retried allocations "
+            f"during the timed forwards (by rank: {by_rank}), so their times hold its "
+            "synchronizations; leave the activations more memory beside the KV cache (a lower "
+            "kv_cache_config.free_gpu_memory_fraction)"
+        )
+
+
+def _sampling_params(case: BreakdownCase) -> Optional[SamplingParams]:
+    """The sampling params of ``case``'s requests; None when the case sets none."""
+    return SamplingParams(**dict(case.sampling)) if case.sampling else None
+
+
+def _vocab_size(model: torch.nn.Module) -> int:
+    config = model.model_config.pretrained_config
+    for candidate in (config, getattr(config, "text_config", None)):
+        size = getattr(candidate, "vocab_size", None)
+        if size:
+            return int(size)
+    raise ValueError("the model's config has no vocab_size")
+
+
+class BreakdownRunner:
+    """This rank's engine, built as a serving worker builds it, and the cases' timed forwards."""
+
+    def __init__(
+        self,
+        model: str,
+        llm_args: TorchLlmArgs,
+        *,
+        seed: int,
+        module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
+        breakdown_dir: Optional[str] = None,
+    ) -> None:
+        self.seed = seed
+        self.llm_args = llm_args
+        executor = None
+        start = time.perf_counter()
+        try:
+            with (
+                _without_startup_warmup() as skipped,
+                _with_dummy_state(breakdown_dir) as initialized,
+            ):
+                executor = create_py_executor(llm_args, checkpoint_dir=model, start_worker=False)
+            if not isinstance(executor, PyExecutor):
+                raise TypeError(
+                    f"{model} builds a {type(executor).__name__}; the E2E breakdown times a "
+                    "generation model's forwards"
+                )
+            if not any(engine is executor.model_engine for engine in skipped):
+                raise RuntimeError(
+                    "the executor no longer warms up its engine through ModelEngine.warmup, which "
+                    "the E2E breakdown skips to warm up only the batches of its cases"
+                )
+            model_core = executor.model_engine.model
+            if (
+                llm_args.load_format == LoadFormat.DUMMY
+                and hasattr(breakdown_module(model_core, breakdown_dir), "initialize_dummy_state")
+                and not any(core is model_core for core in initialized)
+            ):
+                raise RuntimeError(
+                    "the engine no longer fills dummy weights through model_loader.initialize_dummy_weights, "
+                    "after which the E2E breakdown gives the ModelCore its dummy state"
+                )
+        except BaseException:
+            # A built executor holds GPU memory and communicators; release them before raising.
+            if executor is not None:
+                executor.shutdown()
+            raise
+        logger.info(
+            f"E2E breakdown: engine built in {time.perf_counter() - start:.1f} s without the "
+            "startup warmup"
+        )
+        self.executor = executor
+        self._held_start = _HeldStart(executor.execution_stream)
+        # The decode graphs replay into this recording's timestamp slots; it outlives them.
+        self._graph_recording: Optional[Recording] = None
+        assert executor.model_engine is not None and executor.resource_manager is not None
+        self.model_engine = executor.model_engine
+        self.resource_manager = executor.resource_manager
+        self.kv_cache_manager = self.resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER
+        )
+        mapping = self.model_engine.mapping
+        self._start_barrier = _StartBarrier(mapping)
+        # An attention-DP rank's own requests: the seed of its token ids is its own.
+        self._ids_seed = seed + (mapping.tp_rank if mapping.enable_attention_dp else 0)
+        runner: Any = self.model_engine._runner
+        self._decoder = runner
+        self._factory = runner._dummy_requests
+        self._graphs = runner._graphs
+        self._config = self._factory._config
+        self.draft_len = get_static_draft_len(self._config.spec_config)
+        self.tokens_per_decode_step = self._factory.get_runtime_tokens_per_gen_step(self.draft_len)
+        spec_config = llm_args.speculative_config
+        # A forward of one-engine speculative decoding verifies the drafts and accepts some of them.
+        # These are the pinned acceptance of this rank, as its worker read it, and the token counts
+        # that it allows.
+        self.forced_acceptance: Optional[float] = None
+        self._pinned_tokens: Optional[Tuple[int, ...]] = None
+        # One-engine speculative decoding samples the step's tokens inside the forward.
+        self._samples_in_forward = (
+            spec_config is not None and spec_config.spec_dec_mode.use_one_engine()
+        )
+        if self._samples_in_forward:
+            self.forced_acceptance = forced_acceptance(os.environ)
+            if self.forced_acceptance > 0:
+                self._pinned_tokens = pinned_tokens_per_step(self.forced_acceptance, self.draft_len)
+        self._vocab_size = _vocab_size(self.model_engine.model)
+        self._cache_regions = cache_regions(self.kv_cache_manager)
+        self._index_keys = _IndexKeys(self.kv_cache_manager)
+        self._accepted_drafts = _AcceptedDrafts(self.kv_cache_manager)
+        self._batch_stack = contextlib.ExitStack()
+        self._unchecked_input_ids = False
+        # The segments of the ModelCore's forward and the calls where they start.
+        module = breakdown_module(model_core, breakdown_dir)
+        self.spec = None if module is None else module.breakdown_spec(model_core)
+        if module is None:
+            logger.info(
+                f"E2E breakdown: no breakdown module of {type(model_core).__module__} in "
+                f"{breakdown_dir}; the tool times only whole forwards"
+            )
+        else:
+            logger.info(f"E2E breakdown: breakdown module {module.__file__}")
+        # The decoder layers whose modules the probed forwards probe; the others are timed whole.
+        self.module_layers = module_layers(
+            self.layer_kinds(),
+            module_layers_per_kind,
+            () if self.spec is None else self.spec.whole_kinds,
+        )
+        logger.info(
+            f"E2E breakdown: {len(self._cache_regions)} cache pools, "
+            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, filled as each "
+            f"case sets, index keys in {len(self._index_keys.pages)} DSA layers, forced "
+            f"accepted-draft counts in {len(self._accepted_drafts.counts)} recurrent caches; "
+            "module probes in "
+            + (
+                "every layer"
+                if self.module_layers is None
+                else f"layers {sorted(self.module_layers)}, every other layer timed whole"
+            )
+        )
+
+    def layer_kinds(self) -> Dict[int, str]:
+        """The layer kinds of the breakdown spec of the ModelCore, or no kinds."""
+        if self.spec is None:
+            return {}
+        return {int(k): str(v) for k, v in self.spec.layer_kinds.items()}
+
+    def measure(
+        self, cases: Sequence[BreakdownCase], *, iterations: int, warmup: int
+    ) -> Dict[str, Dict[str, Any]]:
+        """Warm up the cases, then every case's reference and probed forwards.
+
+        On some rank, the reference forwards of a decode case can take longer than its probed
+        forwards. Then the tool times the reference forwards again, on new bracket graphs. It does
+        this a maximum of ``_REFERENCE_RETRIES`` times. Each value is the value of one timed
+        iteration. The result is ``{case: {"forward_ms": [...], "probed_forward_ms": [...],
+        "segments": [{"name", "layer", "ms": [...]}]}}``. Under one-engine speculative decoding, a
+        decode case also has ``"tokens_per_step": [...]``: the mean tokens that its requests emitted
+        in each step without probes.
+        """
+        self.warm_up(cases)
+        start = time.perf_counter()
+        reference: Dict[str, List[Forward]] = {}
+        probed: Dict[str, List[Forward]] = {}
+        tokens: Dict[str, List[float]] = {}
+        decode = [case for case in cases if case.is_decode]
+        with _without_gc():
+            for case in decode:
+                assert self._graph_recording is not None
+                logger.info(f"E2E breakdown: {case.name}, unprobed graph replays")
+                reference[case.name], tokens[case.name] = self._replays(
+                    case, self._graph_recording, case.iterations or iterations, warmup
+                )
+            for case in cases:
+                if not case.is_decode:
+                    logger.info(f"E2E breakdown: {case.name}, eager forwards")
+                    count = case.iterations or iterations
+                    reference[case.name] = self._eager_forwards(case, True, count, warmup)
+                    probed[case.name] = self._eager_forwards(case, False, count, warmup)
+                    self._check_segments(case, probed[case.name])
+            if decode:
+                logger.info("E2E breakdown: capturing the decode graphs with the probes")
+                recording = self._capture_decode_graphs(bracket=False)
+                for case in decode:
+                    logger.info(f"E2E breakdown: {case.name}, probed graph replays")
+                    probed[case.name], _ = self._replays(
+                        case, recording, case.iterations or iterations, warmup
+                    )
+                    self._check_segments(case, probed[case.name])
+                slower = _slower_references(decode, reference, probed)
+                for _ in range(_REFERENCE_RETRIES):
+                    if not slower:
+                        break
+                    logger.warning(
+                        "E2E breakdown: the unprobed replays of "
+                        f"{', '.join(case.name for case in slower)} took longer than their probed "
+                        "replays; timing them again on graphs captured anew"
+                    )
+                    recording = self._capture_decode_graphs(bracket=True)
+                    for case in slower:
+                        logger.info(f"E2E breakdown: {case.name}, unprobed graph replays again")
+                        reference[case.name], tokens[case.name] = self._replays(
+                            case, recording, case.iterations or iterations, warmup
+                        )
+                    slower = _slower_references(slower, reference, probed)
+                if slower:
+                    logger.warning(
+                        "E2E breakdown: the unprobed replays of "
+                        f"{', '.join(case.name for case in slower)} still took longer than their "
+                        f"probed replays after {_REFERENCE_RETRIES} more timings"
+                    )
+        logger.info(f"E2E breakdown: measured the cases in {time.perf_counter() - start:.1f} s")
+        return {
+            case.name: _case_result(reference[case.name], probed[case.name], tokens.get(case.name))
+            for case in cases
+        }
+
+    def warm_up(self, cases: Sequence[BreakdownCase]) -> None:
+        """Compile and tune the kernels of the cases' forwards, and capture their decode graphs.
+
+        The batch of each case runs one time eagerly, as in the startup warmup, with the autotuner
+        in tuning mode. Here the autotuner profiles only the tuning buckets of the shapes that the
+        forward reaches, not each bucket up to the token bound. Thus the timed forwards dispatch the
+        tactics that a server tuned for their shapes. The engine captures the decode graphs with only
+        the start and end probes of the forward.
+
+        The autotuner pass of the startup warmup also chooses the backends of MXFP8 GEMMs and tunes
+        them. Thus a model with MXFP8 GEMMs runs that pass, and its cases then run without tuning.
+        """
+        start = time.perf_counter()
+        executor, engine = self.executor, self.model_engine
+        model = engine.model
+        startup_autotune = any(
+            isinstance(getattr(module, "quant_method", None), MXFP8LinearMethod)
+            for module in model.modules()
+        )
+        tune = self.llm_args.enable_autotuner and not startup_autotune
+        stream = executor.execution_stream
+        stream.wait_stream(torch.cuda.current_stream())
+        # As the executor runs its startup warmup.
+        with (
+            executor.warmup_scope(),
+            torch.cuda.stream(stream),
+            distributed_warmup_guard(executor.dist, executor.dist.mapping),
+        ):
+            warmup_named_allreduce_topologies(model)
+            engine._configure_allreduce_tuning()
+            if startup_autotune:
+                logger.info("E2E breakdown: the autotuner pass of the startup warmup (MXFP8 GEMMs)")
+                self._run_startup_autotuner()
+            elif tune:
+                AutoTuner.get().setup_distributed_state(engine.mapping, executor.dist)
+            with (
+                self._graphs.no_cuda_graph(),
+                autotune(tune_mode=tune, skip_dynamic_tuning_buckets=True),
+            ):
+                for case in cases:
+                    logger.info(f"E2E breakdown: {case.name}, warmup forward")
+                    try:
+                        batch, _ = (self._decode_batch if case.is_decode else self._prefill_batch)(
+                            case
+                        )
+                        self._forward(batch)
+                        torch.cuda.synchronize()
+                    finally:
+                        self.release_batch()
+            if tune and runtime_hooks_of(model).merge_tuned_tactics_across_ranks:
+                # Tensor-parallel peers dispatch the same tactic for a shape.
+                AutoTuner.get().post_tune_merge_tactics()
+            # The forwards reallocate the tuning's workspaces at their own sizes.
+            clear_memory_buffers()
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.empty_cache()
+        if any(case.is_decode for case in cases):
+            logger.info("E2E breakdown: capturing the decode graphs with the bracket probes")
+            self._capture_decode_graphs(bracket=True)
+        logger.info(
+            f"E2E breakdown: warmed up the {len(cases)} cases in {time.perf_counter() - start:.1f} s"
+        )
+
+    def _run_startup_autotuner(self) -> None:
+        """Run the autotuner pass of the startup warmup, in the mode that the startup warmup uses."""
+        warmup = self._decoder._warmup
+        mapping = self.model_engine.mapping
+        helix = mapping.has_cp_helix()
+        if (helix and warmup._config.is_disagg) or is_decode_only(warmup.sparse_attention_config):
+            mode = AutotunerWarmupMode.GENERATION_ONLY
+        elif helix:
+            mode = AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
+        else:
+            mode = AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION
+        with warmup._torch_compile_bypass():
+            warmup._run_autotuner_warmup(self.resource_manager, mode=mode)
+
+    def _check_segments(self, case: BreakdownCase, forwards: List[Forward]) -> None:
+        """Check that the probed forwards of ``case`` ran the segments of the ModelCore's spec.
+
+        The check is ``instrument.check_forward``; it raises on every rank where a rank's forwards
+        fail it. They all ran the first's segments (``_case_result``).
+        """
+        error: Optional[RuntimeError] = None
+        try:
+            check_forward(self.spec, self.module_layers, forwards[0])
+        except RuntimeError as failure:
+            error = RuntimeError(f"case {case.name}: {failure}")
+        _raise_on_every_rank(error)
+
+    def _forward(self, batch: ScheduledRequests) -> Any:
+        with torch.cuda.stream(self.executor.execution_stream), torch.inference_mode():
+            return self.model_engine.forward(
+                batch,
+                self.resource_manager,
+                None,
+                enable_spec_decode=self._config.is_spec_decode,
+                runtime_draft_len=self.draft_len,
+            )
+
+    def _replays(
+        self,
+        case: BreakdownCase,
+        recording: Recording,
+        iterations: int,
+        warmup: int,
+    ) -> Tuple[List[Forward], List[float]]:
+        """Replay ``case``'s decode graph; the segments and the tokens per step of each timed replay.
+
+        The GPUs of the ranks start every replay together (``_HeldStart``, then ``_StartBarrier``).
+        The tokens per step (``_tokens_per_step``) are those of one-engine speculative decoding, and
+        none without it.
+        """
+        batch, fed_ids = self._decode_batch(case)
+        expected = (case.batch_size, 0, case.num_tokens(self.tokens_per_decode_step))
+        try:
+            forwards: List[Forward] = []
+            tokens: List[float] = []
+            expired = 0
+            for iteration in range(warmup + iterations):
+                self._held_start.hold()
+                try:
+                    with torch.cuda.stream(self.executor.execution_stream):
+                        recording.reset()
+                        self._start_barrier()
+                        outputs = self._forward(batch)
+                    # Every rank has queued its replay.
+                    mpi_barrier()
+                finally:
+                    expired += not self._held_start.release()
+                replayed = recording.stamped()
+                error: Optional[RuntimeError] = None
+                emitted: Optional[float] = None
+                try:
+                    if len(replayed) != 1:
+                        raise RuntimeError(
+                            f"case {case.name}: {len(replayed)} captured forwards ran, not one "
+                            "CUDA graph; a decode case replays the graph of its batch size"
+                        )
+                    self._check(case, replayed[0], expected, recording, fed_ids, iteration == 0)
+                    # Under attention DP each rank checks its own requests' tokens.
+                    emitted = self._tokens_per_step(case, outputs)
+                except RuntimeError as failure:
+                    error = failure
+                _raise_on_every_rank(error)
+                if iteration >= warmup:
+                    forwards.append(recording.segments(replayed[0]))
+                    if emitted is not None:
+                        tokens.append(emitted)
+            held_late = [
+                rank
+                for rank, counts in enumerate(_gather_ranks({"expired": expired}))
+                if counts["expired"]
+            ]
+            if held_late:
+                raise RuntimeError(
+                    f"case {case.name}: on ranks {held_late} a replay started when its GPU hold "
+                    f"expired ({_HOLD_TIMEOUT_S:.0f} s), not when the ranks released their GPUs "
+                    "together: the replay waited for the held GPU, or a rank reached the barrier "
+                    "that late"
+                )
+            return forwards, tokens
+        finally:
+            self.release_batch()
+
+    def _tokens_per_step(self, case: BreakdownCase, outputs: Any) -> Optional[float]:
+        """The tokens a request of ``case`` emitted in the step that returned ``outputs``, on average.
+
+        They are its accepted drafts and the target's token; None without one-engine speculative
+        decoding. The step's outputs are read after it ran (``Recording.stamped`` synchronizes).
+        Under a pinned acceptance every request must have emitted a count the pin allows.
+        """
+        if self.forced_acceptance is None:
+            return None
+        counts = outputs.get("new_tokens_lens") if isinstance(outputs, Mapping) else None
+        if counts is None:
+            raise RuntimeError(
+                f"case {case.name}: the forward returned no new_tokens_lens, the tokens each "
+                "request accepted"
+            )
+        emitted = counts[: case.batch_size].tolist()
+        if self._pinned_tokens is not None and not set(emitted) <= set(self._pinned_tokens):
+            raise RuntimeError(
+                f"case {case.name}: the step's requests emitted {sorted(set(emitted))} tokens, "
+                f"where {FORCE_ACCEPTED_TOKENS_ENV}={self.forced_acceptance} allows "
+                f"{list(self._pinned_tokens)} of {self.draft_len} drafts and the target's token"
+            )
+        return sum(emitted) / len(emitted)
+
+    def _eager_forwards(
+        self, case: BreakdownCase, bracket: bool, iterations: int, warmup: int
+    ) -> List[Forward]:
+        """Run ``case``'s prefill chunk eagerly; the segments of each timed forward.
+
+        The timed forwards must not make the caching allocator release memory or retry.
+        """
+        batch, fed_ids = self._prefill_batch(case)
+        expected = (
+            case.batch_size,
+            case.batch_size,
+            case.num_tokens(self.tokens_per_decode_step),
+        )
+        try:
+            forwards = []
+            releases: Mapping[str, int] = {}
+            for iteration in range(warmup + iterations):
+                if iteration == warmup:
+                    releases = allocator_releases()
+                # On the forward's stream, which then clears the timestamp slots before its probes.
+                with (
+                    torch.cuda.stream(self.executor.execution_stream),
+                    instrument(
+                        self.model_engine.model,
+                        self.spec,
+                        captured=False,
+                        bracket=bracket,
+                        module_layers=self.module_layers,
+                        start_barrier=self._start_barrier,
+                    ) as recording,
+                ):
+                    # Aligned once the calls are wrapped, so that no rank starts its forward late.
+                    _align_ranks()
+                    self._forward(batch)
+                ran = recording.forwards()
+                error: Optional[RuntimeError] = None
+                try:
+                    if len(ran) != 1:
+                        raise RuntimeError(
+                            f"case {case.name}: {len(ran)} eager forwards recorded, not one; a "
+                            "prefill case runs without CUDA graphs"
+                        )
+                    self._check(case, ran[0], expected, recording, fed_ids, iteration == 0)
+                except RuntimeError as failure:
+                    error = failure
+                _raise_on_every_rank(error)
+                if iteration >= warmup:
+                    forwards.append(recording.segments(ran[0]))
+            check_no_allocator_release(case.name, releases)
+            return forwards
+        finally:
+            self.release_batch()
+
+    def _check(
+        self,
+        case: BreakdownCase,
+        forward: RecordedForward,
+        expected_shape: Tuple[int, int, int],
+        recording: Recording,
+        fed_ids: torch.Tensor,
+        check_inputs: bool,
+    ) -> None:
+        """The forward ran the case's batch with its sampling, and (``check_inputs``) its token ids."""
+        if forward.shape != expected_shape:
+            raise RuntimeError(
+                f"case {case.name}: the forward ran (requests, context requests, tokens) "
+                f"{forward.shape}, not {expected_shape}"
+            )
+        if self._samples_in_forward:
+            # The step's sampling as the forward resolved it, for its graph key among others.
+            # Without greedy graphs, greedy requests take the sampled path, as in serving.
+            spec_metadata = self._decoder.spec_metadata
+            greedy = spec_metadata.is_all_greedy_sample
+            expected = case.decodes_greedily and spec_metadata.greedy_graphs
+            if greedy != expected:
+                raise RuntimeError(
+                    f"case {case.name}: the forward took the "
+                    + ("greedy" if greedy else "sampled")
+                    + " path, not the "
+                    + ("greedy" if expected else "sampled")
+                    + " path of the case's requests"
+                    + (f" ({dict(case.sampling)})" if case.sampling else "")
+                )
+        if not check_inputs:
+            return
+        input_ids = recording.input_ids(forward)
+        if input_ids is None:
+            if not self._unchecked_input_ids:
+                logger.warning(
+                    "E2E breakdown: the ModelCore's forward ran without input_ids, so the tool "
+                    "cannot check that the forwards ran the seeded token ids"
+                )
+                self._unchecked_input_ids = True
+            return
+        # The ids are read on another stream than the forward's.
+        torch.cuda.synchronize()
+        ran = input_ids[: fed_ids.numel()].to("cpu", torch.int32)
+        if not torch.equal(ran, fed_ids):
+            raise RuntimeError(
+                f"case {case.name}: the forward's input_ids are not the seeded ids fed to its "
+                "requests; the engine's input path no longer reads them from the requests"
+            )
+
+    def _random_ids(self, rows: int, columns: int) -> torch.Tensor:
+        # The ranks of a tensor-parallel group draw the same ids: they run the same tokens.
+        generator = torch.Generator().manual_seed(self._ids_seed)
+        return torch.randint(
+            0, self._vocab_size, (rows, columns), dtype=torch.int32, generator=generator
+        )
+
+    def _decode_batch(self, case: BreakdownCase) -> Tuple[ScheduledRequests, torch.Tensor]:
+        """``case``'s generation requests and the token ids they feed.
+
+        The requests are built as the decoder's CUDA graph warmup builds them, with ``kv_len``
+        cached tokens each.
+        """
+        factory, config, rm = self._factory, self._config, self.resource_manager
+        size = case.batch_size
+        add_kwargs = {}
+        # With SWA scratch reuse, the manager cannot add the draft tokens to a materialized
+        # history. The requests then declare their history, as the decoder's CUDA graph warmup
+        # does, and a sliding-window pool keeps only the window of each request.
+        if (
+            "materialize_history"
+            in inspect.signature(self.kv_cache_manager.add_dummy_requests).parameters
+            and not self.kv_cache_manager.enable_swa_scratch_reuse
+        ):
+            add_kwargs["materialize_history"] = True
+        # The history is cached; the request's one input token comes on top of it.
+        requests = self.kv_cache_manager.add_dummy_requests(
+            list(range(size)),
+            token_nums=[case.kv_len + 1] * size,
+            is_gen=True,
+            max_num_draft_tokens=self.tokens_per_decode_step - 1,
+            kv_reserve_draft_tokens=config.max_draft_loop_tokens,
+            use_mrope=config.use_mrope,
+            max_beam_width=config.max_beam_width,
+            draft_kv_cache_manager=get_draft_kv_cache_manager(config.spec_config, rm),
+            capture_sampling_params=_sampling_params(case),
+            **factory._dummy_request_kwargs(rm, size),
+            **add_kwargs,
+        )
+        if requests is None:
+            raise RuntimeError(
+                f"case {case.name}: no KV cache for {size} requests of {case.kv_len} cached "
+                "tokens; raise kv_cache_config"
+            )
+        batch = ScheduledRequests()
+        batch.generation_requests = requests
+        batch = factory.finish_cuda_graph_warmup_request(batch, rm, size, self.draft_len)
+        if batch is None:
+            raise RuntimeError(f"case {case.name}: the dummy requests' other resources do not fit")
+        batch = self._batch_stack.enter_context(factory.release_batch_context(batch, rm))
+        # The engine reads a generation request's input from its last token and draft tokens.
+        ids = self._random_ids(size, self.tokens_per_decode_step)
+        fed = []
+        for request, row in zip(batch.generation_requests, ids.tolist()):
+            request.get_last_tokens = lambda beam=0, token=row[0]: token
+            request.py_draft_tokens = row[1 : 1 + len(request.py_draft_tokens or [])]
+            fed += [row[0], *request.py_draft_tokens]
+        self._fill_caches(case)
+        return batch, torch.tensor(fed, dtype=torch.int32)
+
+    def _prefill_batch(self, case: BreakdownCase) -> Tuple[ScheduledRequests, torch.Tensor]:
+        """``case``'s context requests and the token ids they feed.
+
+        The requests are built as the engine's general warmup builds them, each computing prompt
+        tokens ``[kv_len, kv_len + input_len)``.
+        """
+        config, rm = self._config, self.resource_manager
+        size = case.batch_size
+        prompt_len = case.kv_len + case.input_len
+        requests = self.kv_cache_manager.add_dummy_requests(
+            list(range(size)),
+            token_nums=[prompt_len] * size,
+            is_gen=False,
+            max_num_draft_tokens=config.max_total_draft_tokens,
+            kv_reserve_draft_tokens=config.max_draft_loop_tokens,
+            use_mrope=config.use_mrope,
+            draft_kv_cache_manager=get_draft_kv_cache_manager(config.spec_config, rm),
+            capture_sampling_params=_sampling_params(case),
+        )
+        if requests is None:
+            raise RuntimeError(
+                f"case {case.name}: no KV cache for {size} requests of {prompt_len} tokens; "
+                "raise kv_cache_config"
+            )
+        # The engine reads a context chunk's input from the request's prompt tokens.
+        ids = self._random_ids(size, prompt_len)
+        for request, row in zip(requests, ids.tolist()):
+            request.context_current_position = case.kv_len
+            request.context_chunk_size = case.input_len
+            request.get_tokens_range = lambda beam, begin, end, tokens=row: tokens[begin:end]
+        batch = ScheduledRequests()
+        batch.reset_context_requests(requests)
+        batch = self._batch_stack.enter_context(self._factory.release_batch_context(batch, rm))
+        spec_resource_manager = rm.get_resource_manager(ResourceManagerType.SPEC_RESOURCE_MANAGER)
+        if spec_resource_manager is not None:
+            spec_resource_manager.add_dummy_requests(request_ids=list(range(size)))
+        static_draft_len = get_static_draft_len(config.spec_config)
+        resolve_draft_len(
+            config.spec_config,
+            batch,
+            max_draft_len=config.max_draft_len,
+            static_draft_len=static_draft_len,
+            draft_len=static_draft_len,
+        )
+        self._fill_caches(case)
+        return batch, ids[:, case.kv_len :].reshape(-1)
+
+    def _fill_caches(self, case: BreakdownCase) -> None:
+        """Fill the cache pools and index keys as ``case.cache_fill`` sets, then the draft counts.
+
+        With ``random``, the pools hold seeded random bytes, and the index keys are seeded keys as
+        the indexer writes them (``_IndexKeys``). With ``zeros``, the pools and the index keys hold
+        zeros. The accepted-draft counts of the recurrent state slots are those of the forced
+        acceptance (``_AcceptedDrafts``). The fills run on the stream of the forwards that read the
+        caches. That stream first waits for the stream of the caller, where the requests of the
+        batch set up their resources.
+        """
+        stream = self.executor.execution_stream
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            if case.cache_fill == "zeros":
+                for region in self._cache_regions:
+                    region.zero_()
+                for pages in self._index_keys.pages:
+                    pages.zero_()
+            else:
+                fill_random_(self._cache_regions, self.seed)
+                self._index_keys.fill_(self.seed)
+            self._accepted_drafts.fill_(self.seed, self.forced_acceptance, self.draft_len)
+
+    def _capture_decode_graphs(self, *, bracket: bool) -> Recording:
+        """Capture the decode cases' CUDA graphs in place of any captured before.
+
+        With ``bracket``, the graphs fire only the start and end probes of the forward. Else they
+        fire the probes of each layer and the module probes of ``module_layers``. The graph warmup
+        builds its requests in an empty KV cache. Thus the function first frees the padding requests
+        of the CUDA graphs and then allocates them again. A release of the graphs only forgets these
+        requests.
+        """
+        executor = self.executor
+        graph_runner = self._graphs.cuda_graph_runner
+        torch.cuda.synchronize()
+        padding = graph_runner.release_padding_dummies(self.resource_manager)
+        self.model_engine._release_cuda_graphs()
+        # Its graphs are gone.
+        self._graph_recording = None
+        stream = executor.execution_stream
+        stream.wait_stream(torch.cuda.current_stream())
+        # As the executor runs its startup warmup.
+        with (
+            executor.warmup_scope(),
+            torch.cuda.stream(stream),
+            instrument(
+                self.model_engine.model,
+                self.spec,
+                captured=True,
+                bracket=bracket,
+                module_layers=self.module_layers,
+            ) as recording,
+            distributed_warmup_guard(executor.dist, executor.dist.mapping),
+        ):
+            self._graphs.warmup_and_capture(self.resource_manager)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph_runner.restore_padding_dummies(self.resource_manager, padding)
+        self._graph_recording = recording
+        return recording
+
+    def release_batch(self) -> None:
+        self._batch_stack.close()
+        self._batch_stack = contextlib.ExitStack()
+
+    def shutdown(self) -> None:
+        self.release_batch()
+        self.executor.shutdown()
+        self._graph_recording = None
+        self._held_start.close()
+
+
+def _case_result(
+    reference: List[Forward], probed: List[Forward], tokens_per_step: Optional[List[float]] = None
+) -> Dict[str, Any]:
+    layout = [(segment.name, segment.layer) for segment in probed[0]]
+    for forward in probed[1:]:
+        if [(segment.name, segment.layer) for segment in forward] != layout:
+            raise RuntimeError("the probed forwards of a case fired different probes")
+    result: Dict[str, Any] = {
+        "forward_ms": [sum(segment.ms for segment in forward) for forward in reference],
+        "probed_forward_ms": [sum(segment.ms for segment in forward) for forward in probed],
+        "segments": [
+            {"name": name, "layer": layer, "ms": [forward[i].ms for forward in probed]}
+            for i, (name, layer) in enumerate(layout)
+        ],
+    }
+    if tokens_per_step:
+        result["tokens_per_step"] = tokens_per_step
+    return result
