@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import sys
 from collections.abc import Mapping as AbcMapping
 from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
 
@@ -1422,6 +1423,18 @@ def load_pretrained_config(model_name_or_path: str,
         }
         model_config = CONFIG_MAPPING[model_type].from_dict(patched_dict)
     else:
+        # A custom module may register its own config class when it is
+        # imported, for a model_type transformers does not know. A worker
+        # holds only the module's name at this point, so import it first.
+        # Only the first architecture: it is the one the model class is
+        # resolved from (resolve_model_class).
+        # External modules are declared through modeling_utils, so if it is
+        # not loaded yet there is nothing to import. It is heavy, do not
+        # load it from here.
+        if (requested_architectures
+                and "tensorrt_llm._torch.models.modeling_utils" in sys.modules):
+            from ..models.modeling_utils import import_external_model_provider
+            import_external_model_provider(requested_architectures[0])
         try:
             model_config = transformers.AutoConfig.from_pretrained(
                 model_name_or_path, trust_remote_code=trust_remote_code)

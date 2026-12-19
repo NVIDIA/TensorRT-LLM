@@ -1484,6 +1484,21 @@ def _ensure_model_registered(model_arch: str) -> None:
                        f"{model_arch} failed: {e!r}")
 
 
+def import_external_model_provider(model_arch: str) -> None:
+    """Import the externally declared module that provides ``model_arch``.
+
+    A custom module can register more than its model class when it is
+    imported, e.g. a configuration class for a ``model_type`` that
+    transformers does not know. A process that was only handed the module's
+    name (``register_external_model_modules``) has none of that until the
+    module is imported, and it reads the checkpoint's config before it looks
+    the architecture up. Does nothing for architectures no external module
+    was declared for.
+    """
+    if model_arch in _EXTERNAL_ARCH_TO_MODULE:
+        _ensure_model_registered(model_arch)
+
+
 def get_registered_model_class(model_arch: str) -> Optional[Type[nn.Module]]:
     """Resolve ``model_arch`` to its registered model class, or ``None``.
 

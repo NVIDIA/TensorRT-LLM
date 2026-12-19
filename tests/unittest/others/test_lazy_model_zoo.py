@@ -628,3 +628,71 @@ def test_propagated_provider_replaces_a_builtin():
             f"custom override ignored, still {custom.__module__}")
         """)
     )
+
+
+def test_propagated_provider_config_class_is_known_when_config_loads():
+    # A custom module can bring its own config class, registered with
+    # AutoConfig when the module is imported. A worker is only told the
+    # module's name and reads the checkpoint's config before it looks the
+    # architecture up, so the provider has to be imported by then.
+    _run_fresh(
+        textwrap.dedent("""\
+        import json
+        import pathlib
+        import sys
+        import tempfile
+
+        root = tempfile.mkdtemp()
+        pathlib.Path(root, "custom_arch.py").write_text(
+            "import torch.nn as nn\\n"
+            "from transformers import AutoConfig, PretrainedConfig\\n"
+            "from tensorrt_llm._torch.models.modeling_utils import register_auto_model\\n"
+            "\\n"
+            "class CustomArchConfig(PretrainedConfig):\\n"
+            "    model_type = 'custom_arch'\\n"
+            "\\n"
+            "    def __init__(self, hidden_size=8, **kwargs):\\n"
+            "        self.hidden_size = hidden_size\\n"
+            "        super().__init__(**kwargs)\\n"
+            "\\n"
+            "AutoConfig.register('custom_arch', CustomArchConfig)\\n"
+            "\\n"
+            "@register_auto_model('CustomArchForCausalLM')\\n"
+            "class Model(nn.Module):\\n"
+            "    pass\\n")
+        pathlib.Path(root, "other_arch.py").write_text(
+            "import torch.nn as nn\\n"
+            "from tensorrt_llm._torch.models.modeling_utils import register_auto_model\\n"
+            "\\n"
+            "@register_auto_model('OtherArchForCausalLM')\\n"
+            "class Model(nn.Module):\\n"
+            "    pass\\n")
+        checkpoint = pathlib.Path(root, "checkpoint")
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps({
+            "architectures": ["CustomArchForCausalLM", "OtherArchForCausalLM"],
+            "model_type": "custom_arch",
+            "hidden_size": 16,
+        }))
+        sys.path.insert(0, root)
+
+        from tensorrt_llm._torch.models.modeling_utils import (
+            register_external_model_modules)
+        from tensorrt_llm._torch.pyexecutor.config_utils import (
+            load_pretrained_config)
+
+        # What a worker holds: the providers' names, nothing imported.
+        register_external_model_modules({
+            "CustomArchForCausalLM": "custom_arch",
+            "OtherArchForCausalLM": "other_arch",
+        })
+        assert "custom_arch" not in sys.modules
+
+        config = load_pretrained_config(str(checkpoint))
+        assert type(config).__name__ == "CustomArchConfig", type(config)
+        assert config.hidden_size == 16, config.hidden_size
+        # Only architectures[0] is ever resolved to a model class, so a
+        # provider declared for another entry stays unimported.
+        assert "other_arch" not in sys.modules
+        """)
+    )
