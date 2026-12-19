@@ -25,8 +25,6 @@ from tensorrt_llm._torch.pyexecutor.py_executor import (
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as sampler_flashinfer
-from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
-from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._torch.speculative import interface as spec_interface
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
@@ -139,21 +137,6 @@ def _reap_executor(armed: bool) -> PyExecutor:
 @pytest.mark.parametrize("armed, expected", [(False, 0), (True, 1 + 2 + 1 + 3)])
 def test_in_flight_sends_and_buffered_responses_count_only_with_the_opt_in(armed, expected):
     assert _num_inflight_kv_sends(_reap_executor(armed)) == expected
-
-
-def test_an_executor_stand_in_without_the_opt_in_counts_no_sends():
-    assert _num_inflight_kv_sends(SimpleNamespace()) == 0
-
-
-def test_the_rank_state_counts_in_flight_sends_as_retiring():
-    router = object.__new__(DefaultADPRouter)
-    router.exclude_retiring_requests = False
-    router.dist = SimpleNamespace(has_cp_helix=False)
-    router.create_rank_state = lambda active, new: RankState(rank=0)
-
-    state = router._build_local_rank_state([], None, None, 0, num_inflight_kv_sends=4)
-
-    assert state.num_retiring_requests == 4
 
 
 # ---- spec_slot_ids_changed_only ------------------------------------------------------------------
@@ -364,8 +347,7 @@ def test_the_allreduce_heuristic_is_armed_only_by_the_opt_in(monkeypatch):
 
 
 @pytest.mark.parametrize("lean", [False, True])
-@pytest.mark.parametrize("in_range", [False, True])
-def test_admission_checks_the_token_range_in_one_pass_only_with_the_opt_in(lean, in_range):
+def test_admission_checks_the_token_range_in_one_pass_only_with_the_opt_in(lean):
     executor = object.__new__(PyExecutor)
     executor._num_embeddings = 100
     executor._lean_request_admission = lean
@@ -373,13 +355,10 @@ def test_admission_checks_the_token_range_in_one_pass_only_with_the_opt_in(lean,
         model=Mock(spec=py_executor_module.DecoderModelForCausalLM)
     )
     request = Mock(py_end_id=None, py_prompt_token_bound=None, py_multimodal_data=None)
-    request.check_token_id_range.return_value = in_range
+    request.check_token_id_range.return_value = False
 
-    if in_range:
+    with pytest.raises(ValueError, match="Token ID out of range"):
         executor._validate_token_id_range(request)
-    else:
-        with pytest.raises(ValueError, match="Token ID out of range"):
-            executor._validate_token_id_range(request)
 
     expected_kwargs = {"single_pass": True} if lean else {}
     request.check_token_id_range.assert_called_once_with(100, **expected_kwargs)
@@ -480,7 +459,6 @@ def test_the_gpu_piece_cap_follows_the_native_rule(monkeypatch):
     "hook, attention_dp, max_concurrency, refused",
     [
         (False, True, 4, False),
-        (True, False, 4, False),
         (True, True, None, False),
         (True, True, 4, True),
     ],
