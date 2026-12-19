@@ -1343,9 +1343,8 @@ class KvCacheCreator:
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
     _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
-    # The estimation probes get no host tier (the model's
     # RuntimeHooks.kv_estimation_without_host_tier, passed by the executor
-    # creator); off unless the model declares it.
+    # creator.
     _kv_estimation_without_host_tier: bool = False
 
     # This rank's donation (remote_cache_config.donor), started before the
@@ -4969,9 +4968,9 @@ class KvCacheCreator:
 
         # The estimation probes hold only dummy requests; with no explicit
         # budget they auto-size a host tier whose host memory stays resident
-        # after the probe. A model that opts out (RuntimeHooks.
-        # kv_estimation_without_host_tier) gives them none, so that memory
-        # stays free for the rest of the node.
+        # after the probe. A model with kv_estimation_without_host_tier gives
+        # them none.
+
         if estimating_kv_cache and self._kv_estimation_without_host_tier:
             self_kv_cache_config = self_kv_cache_config.model_copy(
                 update={"host_cache_size": 0})
@@ -5354,7 +5353,7 @@ def _honours_guaranteed_no_evict(
 
 
 def _arm_generation_resize_guard(manager, model) -> None:
-    """Turn on a KV cache manager V2's generation resize guard when ``model``'s hooks ask for it
+    """Turn on a KV cache manager V2's generation resize guard when `model`'s hooks ask for it
     (RuntimeHooks.adp_resize_guard); every other manager keeps raising on an update that does not fit."""
     if not isinstance(manager, KVCacheManagerV2):
         return

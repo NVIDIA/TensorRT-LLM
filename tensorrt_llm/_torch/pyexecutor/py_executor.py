@@ -891,13 +891,13 @@ def _ctx_batch_wait_skip_enabled(hooks: RuntimeHooks) -> bool:
 
 
 def _num_inflight_kv_sends(executor: "PyExecutor") -> int:
-    """KV-transfer work ``executor``'s rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
+    """KV-transfer work `executor`'s rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
 
     Context requests whose KV send is in flight, plus responses buffered for
     the next synced flush: under attention DP a failed request (a KV
-    transfer error or timeout) leaves ``active_requests`` at once while its
-    error response waits in ``_pending_transfer_responses`` (or, for a
-    timeout, in the coordinator's ``_pending_timed_out_requests``) for the
+    transfer error or timeout) leaves `active_requests` at once while its
+    error response waits in `_pending_transfer_responses` (or, for a
+    timeout, in the coordinator's `_pending_timed_out_requests`) for the
     flush later in the iteration. Counting them keeps the fetch from
     blocking on the request queue before that flush runs, and keeps a
     worker with sends outstanding polling them.
@@ -936,11 +936,9 @@ def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
 
 def _disarm_allreduce_size_heuristic() -> None:
     """Turn the process-wide AllReduce size heuristic off, for an executor whose
-    model opts into none of ``_arm_runtime_opt_ins``'s features.
+    model opts into none of `_arm_runtime_opt_ins`'s features.
 
-    The last executor constructed in a process decides it for every model
-    there: a co-resident model's eager AUTO AllReduce follows that executor's
-    model, while CUDA graphs already captured keep the strategy they captured.
+    CUDA graphs already captured keep the strategy they captured.
     """
     from tensorrt_llm._torch.distributed import ops as distributed_ops
     distributed_ops.set_allreduce_size_heuristic(False)
@@ -1097,12 +1095,9 @@ class PyExecutor:
     # Skip the batch wait on busy fetches while context work is held
     # (RuntimeHooks.ctx_batch_wait_skip); read once at construction.
     _ctx_batch_wait_skip = False
-    # In-flight KV sends count as live work in the idle vote, and finished
-    # sends are reaped before the transfer timeout check
-    # (RuntimeHooks.kv_send_reap); read once at construction.
+    # RuntimeHooks.kv_send_reap; read once at construction.
     _kv_send_reap = False
-    # Attention-DP request fetch right after the forward launch
-    # (RuntimeHooks.adp_fetch_after_launch; see _adp_fetch_after_launch).
+    # RuntimeHooks.adp_fetch_after_launch (see _adp_fetch_after_launch).
     # Opted in at construction; armed (None until the overlap loop first asks)
     # when the configuration allows it. The requests an early fetch activated
     # and its fetch counters wait for the next _prepare_and_schedule_batch.
@@ -1111,8 +1106,8 @@ class PyExecutor:
     _adp_fetched_early = False
     _adp_early_requests: List[LlmRequest] = []
     _adp_early_fetch_counts = (0, 0)
-    # Admission's prompt token-range check runs in one pass
-    # (RuntimeHooks.lean_request_admission); read once at construction.
+    # RuntimeHooks.lean_request_admission; read once at construction.
+
     _lean_request_admission = False
     # Post-launch admission on an attention-DP disaggregated generation
     # server; see _init_postlaunch_admit. ``_postlaunch_build`` stages the

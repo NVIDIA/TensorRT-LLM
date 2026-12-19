@@ -196,7 +196,7 @@ class CopyPlan:
     uploads may stage only each row's changed span (see there). ``parallel_scatter``: a segment whose copies are
     order-free is scattered with one program per copy instead of the serial one-CTA scatter. ``final_flush``: ``None``
     issues the step's last segment eagerly before the replay; ``InGraph(...)`` lets the replayed graph issue it (needs
-    ``parallel_scatter``). ``lean_host_staging``: a staged host copy whose source already has its destination's dtype,
+    `parallel_scatter`). `lean_host_staging`: a staged host copy whose source already has its destination's dtype,
     and a dtype numpy can view, is snapshotted into the pinned staging buffer with one numpy byte copy instead of torch
     calls (the same bytes in the same places, less host time per copy).
     """

@@ -536,10 +536,10 @@ def check_adp_group_sampling_agreement(
     model_requires_agreement: bool, mapping: Mapping, spec_config
 ) -> None:
     """Refuse RuntimeHooks.adp_group_sampling_agreement under attention DP with a speculative
-    ``max_concurrency``.
+    `max_concurrency`.
 
     The agreement is an all-gather that only ranks with speculative metadata enter. With
-    ``max_concurrency`` set, each attention-DP rank turns speculation on or off from its own
+    `max_concurrency` set, each attention-DP rank turns speculation on or off from its own
     request count, so one rank could wait in the gather for a peer that skipped it.
     """
     if not (model_requires_agreement and mapping.enable_attention_dp):

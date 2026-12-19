@@ -87,15 +87,14 @@ def set_allreduce_autotuner_tuning_mode(is_tuning_mode: bool) -> None:
     _ALLREDUCE_AUTOTUNER_TUNING_MODE = is_tuning_mode
 
 
-# Whether AllReduce with the AUTO strategy takes the native size and world-size
-# heuristic instead of the autotuned tactic in this process
-# (RuntimeHooks.allreduce_size_heuristic, set by every executor).
+# Set by set_allreduce_size_heuristic.
+
 _ALLREDUCE_SIZE_HEURISTIC = False
 
 
 def set_allreduce_size_heuristic(enabled: bool) -> None:
     """Whether every AUTO-strategy AllReduce in this process takes the native size
-    and world-size heuristic, as ``TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1`` does, so
+    and world-size heuristic, as `TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1` does, so
     every rank and every start picks the same strategy for a shape. An AllReduce
     that excludes NCCL_SYMMETRIC keeps the tactic selection either way.
 

@@ -20,7 +20,7 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _Status:
-    """A transfer status that stays in progress until ``finish`` is called."""
+    """A transfer status that stays in progress until `finish` is called."""
 
     def __init__(self, finish_ok: bool = True) -> None:
         self.in_progress = True

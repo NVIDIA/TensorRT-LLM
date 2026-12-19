@@ -137,18 +137,16 @@ LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
 # Number of worker threads for KV transfer queues (default: 1)
 KV_TRANSFER_NUM_THREADS = int(os.environ.get("TRTLLM_KV_TRANSFER_NUM_THREADS", "1"))
 
-# Per-slice wait deadline of KV sends without physical ownership (RuntimeHooks.kv_send_slice_deadline_s), set by
-# the engine before the KV cache transceiver is created; None waits for every slice. A sender worker submits one
-# slice and waits for it, and a (request, peer) stream is pinned to one worker, so one transfer that does not
-# complete holds every slice queued behind it on that worker, and with them those requests' KV pages. With a
-# deadline, a slice still in flight past it is parked: its task stays TRANSFERRING and its in-flight reservation
-# stays held (cancellation keeps refusing, as while the worker waited), the worker serves the slices queued behind
-# it, and the parked slice completes or fails through the normal delivery once the transfer agent reports a
-# terminal state. Slices of the same (request, peer) wait behind a parked one, so result ordering is kept.
-# Parking is a capability of one kind of write, decided per write at submission: a single KV write without
-# physical ownership, submitted through the transfer agent's fallback path, whose status reports in_progress.
-# Every other write keeps its own wait: direct writes under agent recovery, owned writes, fabric writes, grouped
-# submissions, AUX writes, and statuses without in_progress (the Python NIXL agent's).
+# Per-slice wait deadline of KV sends without physical ownership (RuntimeHooks.kv_send_slice_deadline_s); None
+# waits for every slice. A (request, peer) stream is pinned to one sender worker, so one transfer that does not
+# complete holds every slice queued behind it, and their KV pages. A slice in flight past the deadline is parked:
+# its task stays TRANSFERRING, its in-flight reservation stays held (cancellation keeps refusing), the worker serves
+# the slices queued behind it, and the parked slice completes or fails through the normal delivery once the
+# transfer agent reports a terminal state. Slices of the same stream wait behind a parked one, so result order is
+# kept. Only a single unowned KV write through the agent's fallback path, whose status reports in_progress, can be
+# parked; every other write (direct writes under agent recovery, owned, fabric, grouped and AUX writes, and
+# statuses without in_progress) keeps its own wait.
+
 _model_send_slice_deadline_s: Optional[float] = None
 # Slices a worker parks at most; past that it waits as without a deadline.
 _SEND_PARK_MAX = 8
@@ -157,7 +155,7 @@ _SEND_PARK_POLL_S = 0.002
 
 
 def _send_deadline_unparkable_reason(sender: "Sender", agent: object) -> Optional[str]:
-    """Why ``sender``, with a send deadline, can park none of its KV writes through ``agent``; None when it has
+    """Why `sender`, with a send deadline, can park none of its KV writes through `agent`; None when it has
     no deadline or some writes can be parked (eligibility is still decided per write at submission)."""
     if sender._slice_deadline_ms is None:
         return None
@@ -170,7 +168,7 @@ def _send_deadline_unparkable_reason(sender: "Sender", agent: object) -> Optiona
 
 
 def set_model_send_slice_deadline(seconds: Optional[float]) -> None:
-    """Use ``seconds`` (a model's RuntimeHooks.kv_send_slice_deadline_s; None or <= 0: no deadline) for the
+    """Use `seconds` (a model's RuntimeHooks.kv_send_slice_deadline_s; None or <= 0: no deadline) for the
     Senders created after this call."""
     global _model_send_slice_deadline_s
     _model_send_slice_deadline_s = seconds if seconds is not None and seconds > 0 else None
@@ -248,7 +246,7 @@ class _TransferDeadlineExpired(Exception):
     """A submitted KV slice is still in flight past the per-slice deadline; the worker parks it.
 
     It holds the slice's transfer status, its sender in-flight reservation (released when the slice settles) and
-    the contexts the submission entered (``cleanup``, closed when the slice settles).
+    the contexts the submission entered (`cleanup`, closed when the slice settles).
     """
 
     def __init__(self, status: "TransferStatus", op: object, submitted_at: float) -> None:
@@ -2048,8 +2046,8 @@ class Sender(SenderBase):
         session: Optional["TxSession"] = None,
         may_park: bool = False,
     ) -> tuple[bool, Optional[str]]:
-        """Submit ``request`` and wait for it. With ``may_park`` (KV slices only; the caller parks the slice), a
-        single fallback request still in flight past the send deadline raises ``_TransferDeadlineExpired``."""
+        """Submit `request` and wait for it. With `may_park` (KV slices only; the caller parks the slice), a
+        single fallback request still in flight past the send deadline raises `_TransferDeadlineExpired`."""
         if isinstance(request, fabric_writer.FabricJob):
             # A failed fabric write re-enters this path with its transfer-agent request, so the
             # retry takes the same admission, agent generation check, recovery fencing and bounce
@@ -2420,7 +2418,7 @@ class Sender(SenderBase):
         return idx is not None and len(self._parked_sends[idx]) < _SEND_PARK_MAX
 
     def _stream_has_parked_send(self, thread_idx: int, key: tuple[int, int]) -> bool:
-        """Whether worker ``thread_idx`` holds a parked slice of the (request, peer) stream ``key``, or slices
+        """Whether worker `thread_idx` holds a parked slice of the (request, peer) stream `key`, or slices
         held behind one."""
         return key in self._parked_blocked[thread_idx] or any(
             (rec.write_meta.unique_rid, rec.write_meta.peer_rank) == key
@@ -2481,7 +2479,7 @@ class Sender(SenderBase):
                 del held[key]
 
     def _settle_parked_kv_send(self, rec: _ParkedKvSend, completed: bool) -> None:
-        """Finish a parked slice as ``_submit_fallback_transfer`` and ``_deliver_kv_to_agent`` would have."""
+        """Finish a parked slice as `_submit_fallback_transfer` and `_deliver_kv_to_agent` would have."""
         expired, task = rec.expired, rec.task
         status = expired.status
         try:
@@ -2528,7 +2526,7 @@ class Sender(SenderBase):
             rec.write_meta.task.fail(e)
 
     def _send_rejection(self, record: tuple) -> None:
-        """Send a queued transfer rejection, ``(endpoint, message)`` or ``(endpoint, message, stream key)``."""
+        """Send a queued transfer rejection, `(endpoint, message)` or `(endpoint, message, stream key)`."""
         endpoint, message = record[0], record[1]
         try:
             self._get_or_connect_thread_dealer(endpoint).send(message)
@@ -2899,8 +2897,8 @@ class Sender(SenderBase):
         submitted: list,
         transfer_result,
     ) -> None:
-        """Handle one KV slice's submission outcome (``(finished, last_status)`` from ``_submit_transfer``, or the
-        ``_DestinationDrainUnproven`` / ``_TransferNotSubmittedError`` it raised) and finish its delivery."""
+        """Handle one KV slice's submission outcome (`(finished, last_status)` from `_submit_transfer`, or the
+        `_DestinationDrainUnproven` / `_TransferNotSubmittedError` it raised) and finish its delivery."""
         agent_result = AgentResult.SUCCESS
         drained_failure = AgentResult.FAILED_QUIESCED if requires_drain else AgentResult.FAILED
         submitted_and_completed = False

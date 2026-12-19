@@ -544,8 +544,8 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging: shortest-uncached-first aging and started-request
     # protection; context ordering is the scheduler's.
     ctx_srpt_aging: bool = False
-    # With ctx_srpt_aging: the scheduling passes a waiting context request ages after, in place of 600 (None keeps
-    # 600). TLLM_CTX_SRPT_MAX_WAIT_PASSES still sets it either way.
+    # With ctx_srpt_aging: the scheduling passes a waiting context request ages after (None: 600).
+    # TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides it.
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_max_wait_passes: the aging threshold of shortest-uncached-
     # first ordering; context ordering is the scheduler's.
     ctx_srpt_max_wait_passes: Optional[int] = None
@@ -596,37 +596,27 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV transfer - bounce_scatter_on_order_stream: NIXL bounce scatter on the
     # execution stream / copy engine / default priority; applied before the transfer agent is created.
     bounce_scatter_on_order_stream: bool = False
-    # Under attention DP, the next iteration's request fetch (rank-state gather, request broadcast, routing, request
-    # construction) runs right after the forward launch, overlapping the GPU step, and the next schedule takes its
-    # requests instead of fetching. Each iteration still holds one fetch and the waiting queue is popped in the same
-    # order. Refused (logged) with context parallelism, a KV connector, conditional attention DP, the packed loop-head
-    # exchange or post-launch admission builds. Read by this model's executor at construction.
+    # Under attention DP, run the next iteration's request fetch right after the forward launch, overlapping the GPU
+    # step; the next schedule takes its requests (see PyExecutor._adp_early_fetch_armed for the
+    # configurations that refuse it). Read by this model's executor at construction.
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_fetch_after_launch: the fetch moves after the launch; the
     # loop is the executor's.
     adp_fetch_after_launch: bool = False
-    # Per-slice wait deadline, in seconds, of the native KV sender's writes without physical ownership: a slice still
-    # in flight past it is parked (its pages and in-flight reservation stay held) so the sender worker serves the
-    # slices queued behind it, and it completes or fails through the normal delivery once the transfer agent reports a
-    # terminal state; slices of its (request, peer) stream wait behind it. None waits for every slice. Only a single
-    # unowned KV write through the transfer agent's fallback path, with a status that reports in_progress, can be
-    # parked; every other write keeps its own wait (see native/transfer.py). Applied before the KV cache transceiver
-    # is created (transfer.set_model_send_slice_deadline).
+    # Per-slice wait deadline, in seconds, of the native KV sender's unowned writes; a slice in flight past it is
+    # parked so the worker serves the slices queued behind it (see native/transfer.py). None waits for every slice.
+    # Applied before the KV cache transceiver is created (transfer.set_model_send_slice_deadline).
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_send_slice_deadline_s: the sender's per-slice wait; applied
     # before the transceiver is created.
     kv_send_slice_deadline_s: Optional[float] = None
-    # A generation update of the KV cache manager V2 whose history no longer fits its cache (under attention DP a
-    # vetoed iteration can revert the capacity growth, or recycle the pad dummy's cache, before the held batch is
-    # processed) is clamped or skipped instead of raising "history length cannot exceed capacity"; a skipped update
-    # leaves the request at most the draft width of slack. Set on this model's target and draft managers by the KV
-    # cache creator (KVCacheManagerV2.enable_generation_resize_guard).
+    # Clamp or skip a KV cache manager V2 generation update whose history does not fit its cache, instead of raising
+    # (see KVCacheManagerV2._guard_generation_resize). Set on this model's target and draft managers by the KV cache
+    # creator.
     # MV2-EXCEPTION(modelcore): engine KV cache manager - adp_resize_guard: a generation update that does not fit its
     # cache is clamped or skipped; the resize is the manager's.
     adp_resize_guard: bool = False
-    # A disaggregated worker counts its in-flight KV sends and its buffered transfer-failure responses as live work in
-    # the executor's idle vote (fleet-wide under attention DP), so it neither blocks on the request queue with sends
-    # outstanding nor leaves a failed request's response unsent, and it reaps finished sends before the transfer
-    # timeout check, so a send that finished while the loop sat idle is not reported as timed out. Read by this
-    # model's executor at construction.
+    # A disaggregated worker counts its in-flight KV sends and buffered transfer-failure responses as live work in
+    # the idle vote, and reaps finished sends before the transfer timeout check. Read by this model's executor at
+    # construction.
     # MV2-EXCEPTION(modelcore): engine executor loop - kv_send_reap: in-flight KV sends count as live work in the idle
     # vote and are reaped before the timeout check; both are the executor's.
     kv_send_reap: bool = False
@@ -642,10 +632,8 @@ class RuntimeHooks:
     # layout; the probes are built by the KV cache creator before the model serves.
     kv_estimation_without_host_tier: bool = False
     # Largest GPU physical piece, in MiB (a power of two from 2 to 512), the KV cache manager V2 maps its GPU tier in;
-    # the piece grows with the quota up to it. Fewer, larger mappings for a large pool. None keeps the native default
-    # (32 MiB). Set process-wide by the executor creator, for every model, before any sizing
-    # (set_gpu_phys_piece_max_mib). Every GPU tier of one KV cache manager shares the unit derived from its first
-    # (hot) GPU tier's quota and this cap.
+    # the piece grows with the quota up to it. None keeps the native default (32 MiB). Set process-wide by the
+    # executor creator before any sizing (set_gpu_phys_piece_max_mib).
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_gpu_phys_piece_max_mib: the GPU tier's mapping unit; set
     # before any pool is sized.
     kv_gpu_phys_piece_max_mib: Optional[int] = None
@@ -654,10 +642,8 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - lean_request_admission: admission's token-range check; request
     # admission is the executor's.
     lean_request_admission: bool = False
-    # Every AllReduce with the AUTO strategy takes the native size and world-size heuristic instead of the autotuned
-    # tactic, so every rank and every start picks the same strategy for a shape. An AllReduce whose model excludes
-    # NCCL_SYMMETRIC keeps the tactic selection, which honours the exclusion. Set process-wide by every executor
-    # from its model's hooks (the AllReduce modules of shared layers do not know the model).
+    # Every AUTO-strategy AllReduce takes the native size and world-size heuristic instead of the autotuned tactic
+    # (see distributed.ops.set_allreduce_size_heuristic). Set process-wide by every executor from its model's hooks.
     # MV2-EXCEPTION(modelcore): engine communication - allreduce_size_heuristic: the AllReduce strategy choice of
     # shared layers; armed by the executor before warmup.
     allreduce_size_heuristic: bool = False
@@ -667,9 +653,9 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_steps: context-only and decode-only steps; step composition
     # is the scheduler's.
     no_mix_steps: bool = False
-    # With no_mix_steps: after each context step, context is held back for this many scheduling passes (every pass
-    # counts, with or without generation rows; a pass with generation rows runs decode-only) (0: context is admitted
-    # on every step that has it).
+    # With no_mix_steps: the scheduling passes, with or without generation rows, that hold context back after each
+    # context step (0: none).
+
     # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_decode_interval: decode-only steps after a context step;
     # step composition is the scheduler's.
     no_mix_decode_interval: int = 0
