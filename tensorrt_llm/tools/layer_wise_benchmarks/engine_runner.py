@@ -6,12 +6,11 @@ A modeling_v2 target runs its layers as one forward over its own caches and meta
 per-layer runner cannot call them. Here the first N layers (``layer_indices`` must be
 ``[0, N)``) are built through ``create_py_executor`` exactly as serving builds them -- the
 executor's warmup autotunes and captures the CUDA graphs -- and each run pack replays one
-generation step of a fixed batch through ``model_engine.forward``. The interface matches
+generation or eager prefill step of a fixed batch through ``model_engine.forward``. The interface matches
 ``Runner``: ``create_run_pack(...)`` returns a callable, so ``run.py`` times it the same way.
 
-Every run pack uses the same seeded input token ids and refills every cache pool (KV, indexer,
-recurrent state) with the same seeded random bytes, so the work per step is identical across
-runs; all-zero caches can send data-dependent kernels down other paths. DFlash2 maps every dummy
+Run packs use seeded input tokens and cache bytes. Logical page alignment also makes each
+request's KV history independent of the physical slots allocated by KV manager V2. DFlash2 maps every dummy
 request to its drafter's dummy slot, whose history is zero: the drafter part of the step is
 cheaper than in serving.
 """
@@ -27,6 +26,7 @@ from typing import Any, Optional
 import nvtx
 import torch
 
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
@@ -122,10 +122,61 @@ def fill_random_(regions: list[torch.Tensor], seed: int) -> None:
         region.random_(0, 64, generator=generator)
 
 
+def _fill_slots(
+    views: list[tuple[int, torch.Tensor]], slots: list[int], generator: torch.Generator
+) -> None:
+    """Seed live pages in request order. Never index across unmapped address ranges."""
+    for slot in slots:
+        for first, data in views:
+            if first <= slot < first + len(data):
+                data[slot - first].random_(0, 64, generator=generator)
+                break
+        else:
+            raise RuntimeError(f"KV slot {slot} outside mapped memory")
+
+
+def _fill_logical_pages_(
+    manager, batch: ScheduledRequests, regions: list[torch.Tensor], seed: int
+) -> None:
+    """Make the generated history repeatable as KV manager V2 rotates physical slots."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, CacheTier
+
+    mapped = {region.data_ptr(): region for region in regions}
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    caches = [manager.kv_cache_map[r.py_request_id] for r in batch.generation_requests]
+    if any(not c.is_active or c.has_scratch_slots for c in caches):
+        raise RuntimeError("expected active, committed history without scratch slots")
+    for group in sorted(manager.impl.pool_group_descs, key=lambda g: int(g.pool_group_index)):
+        slots = []
+        for layer in sorted(int(v.layer_group_id) for v in group.slot_desc.variants):
+            for cache in caches:
+                pages = cache.get_base_page_indices(layer)[: cache.num_blocks]
+                # Old SWA blocks can have no backing page. The same logical
+                # positions are absent at every replay of this shape.
+                slots.extend(int(page) for page in pages if page != BAD_PAGE_INDEX)
+        if not slots or len(set(slots)) != len(slots):
+            raise RuntimeError("logical KV fill requires distinct live slots")
+        for pool in sorted(group.pools, key=lambda p: int(p.pool_index)):
+            if pool.storage_medium != CacheTier.GPU_MEM:
+                raise RuntimeError("logical KV fill requires GPU pools")
+            stride = int(pool.slot_bytes)
+            size = int(group.num_slots) * stride
+            views = []
+            for start, end in getattr(pool, "mapped_ranges", None) or ((0, size),):
+                start, end = int(start), min(size, int(end))
+                if start >= end:
+                    continue
+                data = mapped.get(int(pool.base_address) + start)
+                if data is None or data.numel() != end - start or start % stride or end % stride:
+                    raise RuntimeError("incomplete physical KV slot mapping")
+                views.append((start // stride, data.view(-1, stride)))
+            _fill_slots(views, slots, generator)
+
+
 def prefix_num_layers(layer_indices: list[int]) -> int:
     """N for ``layer_indices == [0, N)``; the engine path cannot skip leading layers."""
     n = len(layer_indices)
-    if list(layer_indices) != list(range(n)):
+    if not n or list(layer_indices) != list(range(n)):
         raise ValueError(
             f"layer_indices {layer_indices}: the engine path builds a prefix of the model, so "
             f"they must be 0..N-1; measure a window [a, b) as the difference of two runs"
@@ -133,8 +184,27 @@ def prefix_num_layers(layer_indices: list[int]) -> int:
     return n
 
 
+def validate_dspark(
+    checkpoint_dir: str, depth: int, draft_len: int, query_lengths: list[int] | None = None
+) -> None:
+    """Check the real DSpark target taps before loading a partial checkpoint."""
+    with open(os.path.join(checkpoint_dir, "config.json")) as f:
+        raw = json.load(f)
+    text = raw.get("text_config") or raw
+    taps = text.get("dspark_target_layer_ids") or raw.get("dspark_target_layer_ids") or []
+    missing = [i for i in taps if i >= depth]
+    if missing:
+        raise ValueError(f"DSpark needs target layers {missing} outside the {depth}-layer prefix")
+    if (
+        draft_len is None
+        or draft_len < 1
+        or (query_lengths is not None and query_lengths != [draft_len + 1])
+    ):
+        raise ValueError("DSpark requires a single seq_len_q equal to max_draft_len + 1")
+
+
 class EngineRunner:
-    """Build the first N layers through a real executor and replay fixed generation steps."""
+    """Use the serving executor to measure a prefix on fixed decode steps or fresh prompts."""
 
     def __init__(
         self,
@@ -143,6 +213,7 @@ class EngineRunner:
         llm_args: TorchLlmArgs,
         layer_indices: list[int],
         seed: int = 0,
+        align_kv_pages: bool = False,
     ) -> None:
         self.layer_indices = list(layer_indices)
         n = prefix_num_layers(self.layer_indices)
@@ -154,6 +225,12 @@ class EngineRunner:
             )
         if n > total:
             raise ValueError(f"layer_indices 0..{n - 1}: the checkpoint has {total} layers")
+        spec = getattr(llm_args, "speculative_config", None)
+        if spec is not None and spec.spec_dec_mode.is_dspark():
+            taps = getattr(spec, "target_layer_ids", None)
+            if taps and max(taps) >= n:
+                raise ValueError(f"DSpark target layers {taps} outside the {n}-layer prefix")
+            validate_dspark(pretrained_model_name_or_path, n, spec.max_draft_len)
         num_layers = n if n < total else None
         load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
         executor = None
@@ -192,6 +269,7 @@ class EngineRunner:
             f"Layer-wise benchmarks: {len(self._cache_regions)} cache pools, "
             f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill"
         )
+        self._align_kv_pages = align_kv_pages
         self.seed = seed
         self._batch_stack = contextlib.ExitStack()
         self._static_input_ids: Optional[torch.Tensor] = None
@@ -210,6 +288,65 @@ class EngineRunner:
         if self._nvtx_message is not None:
             nvtx.push_range(self._nvtx_message)
 
+    def _managed_dspark(self):
+        """Select only the embedded, fixed-width V4.1 draft path with shared pages."""
+        spec = self.model_engine.spec_config
+        if spec is None:
+            return None
+        from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
+
+        worker = self.model_engine._get_spec_worker() if spec.spec_dec_mode.is_dspark() else None
+        if not isinstance(worker, DSv41DSparkWorker):
+            if self._align_kv_pages:
+                raise ValueError("logical KV alignment only supports V4.1 DSpark or no drafter")
+            return None
+        if (
+            not spec.draft_is_embedded_in_target
+            or spec.enable_confidence_scheduling
+            or worker._context_kv_only
+            or worker._draft_kv_manager is not self.kv_cache_manager
+            or self.model_config.mapping.enable_attention_dp
+            or not self.model_engine.llm_args.disable_overlap_scheduler
+        ):
+            raise ValueError(
+                "V4.1 DSpark GEN requires shared KV, "
+                "fixed draft width, attention TP and disabled overlap scheduling"
+            )
+        return worker
+
+    @staticmethod
+    def _reset_draft_batch(worker) -> None:
+        """Retire host ownership only. Keep addresses and upload mirrors used by the graphs."""
+        worker._draft_prepared_batch = None
+        worker._managed_residency.clear()
+        worker._private_context_history.clear()
+        worker._chunking_ids.clear()
+        worker._req_to_slot.clear()
+        worker._free_slots.clear()
+        worker._free_slots.extend(range(worker._scratch_slot))
+
+    @staticmethod
+    def _check_draft_batch(worker, batch: ScheduledRequests, history: int) -> None:
+        requests = batch.generation_requests
+        slots = worker._batch_to_slot[: len(requests)].tolist()
+        if len(set(slots)) != len(requests) or any(
+            s < 0 or s >= worker._scratch_slot for s in slots
+        ):
+            raise RuntimeError("DSpark requires a distinct live slot for each generation request")
+        capacities = worker._draft_capacities[: len(requests)].tolist()
+        for req, slot, capacity in zip(requests, slots, capacities, strict=True):
+            rid = req.py_request_id
+            cache = worker._draft_kv_manager.kv_cache_map[rid]
+            if (
+                worker._req_to_slot.get(rid) != slot
+                or worker._managed_residency.get(rid) is not cache
+                or cache.history_length != history
+                or capacity < history + 1 + len(req.py_draft_tokens or [])
+            ):
+                raise RuntimeError(
+                    "DSpark request has stale history or insufficient draft capacity"
+                )
+
     def _build_batch(
         self, batch_size: int, request_id_begin: int, draft_len: int, seq_len_kv_cache: int
     ) -> ScheduledRequests:
@@ -219,11 +356,18 @@ class EngineRunner:
         config = factory._config
         width = factory.get_runtime_tokens_per_gen_step(draft_len) - 1
         add_kwargs = {}
+        is_dspark = config.spec_config is not None and config.spec_config.spec_dec_mode.is_dspark()
         if (
             "materialize_history"
             in inspect.signature(self.kv_cache_manager.add_dummy_requests).parameters
         ):
-            add_kwargs["materialize_history"] = True
+            # DSpark extends the capacity again for verification. Treat the past
+            # as committed, as in graph warmup: SWA scratch cannot rewind a
+            # prompt to zero on that second resize. All mapped pools are seeded.
+            add_kwargs["materialize_history"] = not self._align_kv_pages and not is_dspark
+        if is_dspark:
+            # Request zero is the attention-DP dummy and gets a zero-capacity scratch row.
+            request_id_begin = max(request_id_begin, 1)
         request_ids = list(range(request_id_begin, request_id_begin + batch_size))
         # token_num = history + the one input token: seq_len_kv_cache tokens are cached.
         requests = self.kv_cache_manager.add_dummy_requests(
@@ -256,6 +400,35 @@ class EngineRunner:
             factory.release_batch_context(batch, self.resource_manager)
         )
 
+    def _context_decoder(self) -> DecoderRunner:
+        runner = self.model_engine._runner
+        if not isinstance(runner, DecoderRunner):
+            raise ValueError("engine CTX requires a decoder runner")
+        return runner
+
+    def _build_context_batch(
+        self, batch_size: int, seq_len_q: int, input_ids: torch.Tensor
+    ) -> ScheduledRequests:
+        """Allocate equally sized fresh prompts via the serving runner's own request factory."""
+        factory = self._context_decoder()._dummy_requests
+        batch = factory.create_warmup_request(
+            self.resource_manager,
+            num_tokens=batch_size * seq_len_q,
+            num_gen_requests=0,
+            num_context_requests=batch_size,
+        )
+        if batch is None:
+            raise RuntimeError(f"no CTX batch available for {batch_size} x {seq_len_q} tokens")
+        self._batch_stack.enter_context(factory.release_batch_context(batch, self.resource_manager))
+        for request, ids in zip(batch.context_requests, input_ids.tolist(), strict=True):
+            if request.context_current_position != 0 or request.context_chunk_size != seq_len_q:
+                raise RuntimeError("CTX requires a full prompt with no cached prefix")
+            # Use the same seeded prompt for the packer, the Engram history and any lookahead.
+            request.get_tokens_range = lambda beam, begin, end, row=ids: row[begin:end]
+            request.get_tokens = lambda beam=None, row=ids: [row] if beam is None else row
+            request.get_token = lambda beam, pos, row=ids: row[pos]
+        return batch
+
     def create_run_pack(
         self,
         run_type: str,
@@ -267,42 +440,81 @@ class EngineRunner:
         kv_cache_manager=None,
         attn_workspace=None,
     ):
-        """One generation step of ``batch_size`` requests; the arguments mirror ``Runner``.
-
-        Each request has ``seq_len_kv_cache`` cached tokens and ``seq_len_q`` tokens per step
-        (1 + the draft). Every request's input and draft tokens are seeded random ids, on the
-        CUDA graph and the eager path alike.
-        """
-        if run_type != "GEN":
-            raise NotImplementedError("the engine path measures generation steps only")
+        """Build one seeded decode step or a batch of independent, uncached prompts."""
+        if run_type not in ("GEN", "CTX"):
+            raise ValueError(f"unsupported run_type {run_type}")
+        if batch_size < 1 or seq_len_q < 1 or seq_len_kv_cache < 0:
+            raise ValueError("expected a positive batch and query length and non-negative history")
+        if self._align_kv_pages and (
+            run_type != "GEN"
+            or self.kv_cache_manager.keeps_recurrent_state
+            or not hasattr(self.kv_cache_manager, "kv_cache_map")
+            or self.kv_cache_manager.enable_block_reuse
+        ):
+            raise ValueError(
+                "align_kv_pages requires attention-only GEN with KV V2 and no block reuse"
+            )
+        spec = self.model_engine.spec_config
+        worker = self._managed_dspark()
+        if worker is not None:
+            torch.cuda.synchronize()
         self.release_batch()
-        draft_len = seq_len_q - 1
-        batch = self._build_batch(batch_size, request_id_begin, draft_len, seq_len_kv_cache)
-        # Every problem spec starts from the same cache contents; replays then update the
-        # recurrent state in place, deterministically.
-        fill_random_(self._cache_regions, self.seed)
+        if worker is not None:
+            self._reset_draft_batch(worker)
         graph_runner = self.model_engine.cuda_graph_runner
         expect_graph = graph_runner is not None and graph_runner.enabled
-        # The requests carry the seeded ids, so the engine's own input path (whichever copy
-        # stage it defers to the graph) feeds them; the dummy requests' own tokens are all 1.
         vocab_size = self.model_config.pretrained_config.vocab_size
         generator = torch.Generator().manual_seed(self.seed)
         input_ids = torch.randint(
             0, vocab_size, (batch_size, seq_len_q), dtype=torch.int32, generator=generator
         )
-        fed_ids = []
-        for request, ids in zip(batch.generation_requests, input_ids.tolist()):
-            request.get_last_tokens = lambda beam=0, token=ids[0]: token
-            request.py_draft_tokens = ids[1 : 1 + len(request.py_draft_tokens or [])]
-            fed_ids += [ids[0], *request.py_draft_tokens]
-        fed_ids = torch.tensor(fed_ids, dtype=torch.int32)
-        enable_spec_decode = draft_len > 0 or (
-            self.model_engine.spec_config is not None
-            and self.model_engine.spec_config.spec_dec_mode.use_one_engine()
-        )
+        if run_type == "CTX":
+            if (
+                request_id_begin
+                or seq_len_kv_cache
+                or expect_graph
+                or self.model_engine.spec_config is not None
+            ):
+                raise ValueError(
+                    "engine CTX requires fresh prompts starting at ID 0, eager execution and no drafter"
+                )
+            batch = self._build_context_batch(batch_size, seq_len_q, input_ids)
+            draft_len = 0
+            enable_spec_decode = False
+        else:
+            draft_len = seq_len_q - 1
+            if (
+                spec is not None
+                and spec.spec_dec_mode.is_dspark()
+                and draft_len != spec.max_draft_len
+            ):
+                raise ValueError("DSpark requires seq_len_q equal to max_draft_len + 1")
+            batch = self._build_batch(batch_size, request_id_begin, draft_len, seq_len_kv_cache)
+            fed_ids = []
+            for request, ids in zip(batch.generation_requests, input_ids.tolist(), strict=True):
+                request.get_last_tokens = lambda beam=0, token=ids[0]: token
+                request.py_draft_tokens = ids[1 : 1 + len(request.py_draft_tokens or [])]
+                fed_ids += [ids[0], *request.py_draft_tokens]
+            fed_ids = torch.tensor(fed_ids, dtype=torch.int32)
+            enable_spec_decode = draft_len > 0 or (
+                self.model_engine.spec_config is not None
+                and self.model_engine.spec_config.spec_dec_mode.use_one_engine()
+            )
+        fill_random_(self._cache_regions, self.seed)
+        if self._align_kv_pages:
+            _fill_logical_pages_(self.kv_cache_manager, batch, self._cache_regions, self.seed)
+        batch_stack = self._batch_stack
         checked = [False]
 
         def run_pack(*, check=False, events=None, nvtx_message=None):
+            if batch_stack is not self._batch_stack:
+                raise RuntimeError("stale run pack: the batch has been released")
+            if worker is not None:
+                # Every replay verifies the same input positions. Do not advance the
+                # rolling draft window past the capacity of this fixed batch.
+                with torch.inference_mode():
+                    worker._position_initialized.zero_()
+                    worker._valid_len[:batch_size].fill_(min(seq_len_kv_cache, worker._win))
             # events=(start, end) and the NVTX range open just before the graph replay, after
             # the engine's host-side input preparation, so both cover the step's GPU work only.
             self._replayed = None
@@ -353,6 +565,25 @@ class EngineRunner:
                         "path no longer reads the requests' tokens"
                     )
                 checked[0] = True
+            if check and run_type == "CTX":
+                packed = self._context_decoder()._buffers.input_ids_cuda[: input_ids.numel()]
+                if not torch.equal(packed.cpu(), input_ids.flatten()):
+                    raise RuntimeError("engine CTX did not pack the seeded prompt ids")
+            if check and (
+                draft_len
+                and self.model_engine.spec_config is not None
+                and self.model_engine.spec_config.spec_dec_mode.is_dspark()
+            ):
+                if worker is not None:
+                    self._check_draft_batch(worker, batch, seq_len_kv_cache)
+                drafts = outputs["next_draft_tokens"]
+                if tuple(drafts.shape) != (batch_size, draft_len):
+                    raise RuntimeError(f"DSpark returned draft shape {tuple(drafts.shape)}")
+                if not ((drafts >= 0) & (drafts < vocab_size)).all():
+                    raise ValueError("DSpark returned a token outside the vocabulary")
+                logger.info(
+                    f"Layer-wise benchmarks: checked DSpark proposals {tuple(drafts.shape)}"
+                )
             if check and isinstance(outputs, dict):
                 for name, value in outputs.items():
                     if isinstance(value, torch.Tensor) and value.is_floating_point():

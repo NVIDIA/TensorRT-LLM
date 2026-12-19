@@ -654,7 +654,8 @@ class _Attention(nn.Module):
         self.ratio = cfg.compress_ratios[layer_idx]
         self.ratios = list(cfg.compress_ratios)
         srcs = sorted(cfg.kv_source_layer_ids)
-        self.sources = srcs
+        # The checkpoint lists all KV owners, but only built layers have page tables.
+        self.sources = [i for i in srcs if i < cfg.num_hidden_layers]
         self.owner = max((s for s in srcs if s <= layer_idx), default=None) if self.ratio else None
         self.is_owner = layer_idx in srcs
         self.is_index_source = layer_idx in cfg.index_source_layer_ids

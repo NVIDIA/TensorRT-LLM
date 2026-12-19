@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# DeepSeek-V4.1-Flash-1017-NVFP4 on SM103 (GB300), using the text decoder.
+# Eager prefill of independent prompts, with no cached prefix.
+backend: engine
+run_type: CTX
+load_format: AUTO
+use_cuda_graph: false
+layer_indices:
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+   10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+   20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+   30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+batch_size: [1]
+seq_len_q: [128, 512]
+seq_len_kv_cache: 0
+max_seq_len: 2048
+moe_backend: TRTLLM
+llm_args:
+  tensor_parallel_size: 4
+  moe_expert_parallel_size: 4
+  enable_attention_dp: false
+  modeling_v2: require
+  trust_remote_code: true
+  disable_mm_encoder: true
+  enable_chunked_prefill: true
+  disable_overlap_scheduler: true
+  kv_cache_config:
+    use_kv_cache_manager_v2: true
+    tokens_per_block: 128
+    dtype: fp8_ds_mla
+    enable_block_reuse: false
+    free_gpu_memory_fraction: 0.5
+  sparse_attention_config:
+    algorithm: csa2

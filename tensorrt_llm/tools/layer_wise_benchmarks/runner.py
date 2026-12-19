@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import copy
 import functools
 import inspect
 import itertools
@@ -662,7 +663,6 @@ class Runner:
         if num_layers is None:
             yield
             return
-        from tensorrt_llm._torch import model_config as model_config_module
         from tensorrt_llm._torch.modeling_v2 import _router_index
         from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_module
 
@@ -678,33 +678,33 @@ class Runner:
         def is_target(path) -> bool:
             return path is not None and os.path.realpath(str(path)) == target
 
-        load_pretrained_config_orig = model_config_module.load_pretrained_config
+        checkpoint_configs: dict[int, ModelConfig] = {}
         from_pretrained_orig = ModelConfig.__dict__["from_pretrained"]
         load_checkpoint_orig = model_loader_module._load_checkpoint_into_model
         copy_weights_orig = model_loader_module._copy_weights_into_model
         routes_orig = dict(_router_index.registered_routes())
 
-        def load_pretrained_config(model_name_or_path, *args, **kwargs):
-            config = load_pretrained_config_orig(model_name_or_path, *args, **kwargs)
-            if is_target(model_name_or_path):
-                cut = layer_truncation.truncate_config(config, num_layers)
-                logger.info(f"Layer-wise benchmarks: cut to {num_layers} layers: {', '.join(cut)}")
-            return config
-
         def from_pretrained(cls, checkpoint_dir, *args, **kwargs):
             model_config = from_pretrained_orig.__func__(cls, checkpoint_dir, *args, **kwargs)
             if not is_target(checkpoint_dir):
                 return model_config
-            if model_config.quant_config_dict:
-                layer_truncation.filter_layer_keys(
-                    model_config.quant_config_dict, num_layers, total
-                )
+            # Some loaders derive expert quantization from the layer count. Parse the
+            # checkpoint at its native depth before creating the prefix view.
+            pretrained = model_config.pretrained_config
+            checkpoint_configs[id(pretrained)] = model_config
+            cut = layer_truncation.truncate_config(pretrained, num_layers)
+            logger.info(f"Layer-wise benchmarks: cut to {num_layers} layers: {', '.join(cut)}")
+            per_layer = model_config.quant_config_dict
+            if per_layer:
+                per_layer = per_layer.copy()
+                layer_truncation.filter_layer_keys(per_layer, num_layers, total)
             quant_config = model_config.quant_config
             if quant_config is not None and quant_config.exclude_modules:
+                quant_config = copy.copy(quant_config)
                 quant_config.exclude_modules = layer_truncation.renumber_layer_patterns(
                     quant_config.exclude_modules, num_layers, total
                 )
-            return model_config
+            return model_config.copy_with(quant_config_dict=per_layer, quant_config=quant_config)
 
         def copy_weights(model_load_weights, weights, *args, **kwargs):
             dropped, moved = layer_truncation.filter_layer_keys(weights, num_layers, total)
@@ -733,23 +733,30 @@ class Runner:
                 try:
                     return route(config, *args, **kwargs)
                 except _router_index.NoTarget as why:
+                    checkpoint = checkpoint_configs.get(id(config.pretrained_config))
+                    if checkpoint is None:
+                        raise
                     logger.info(
                         f"Layer-wise benchmarks: the route refused the {num_layers}-layer config "
                         f"({why}); routing on the checkpoint's config, building {num_layers} layers"
                     )
-                    with layer_truncation.untruncated(config.pretrained_config):
-                        return route(config, *args, **kwargs)
+                    # Keep runtime settings resolved after loading. Only the retry sees
+                    # the checkpoint's layer count, expert formats and exclusion patterns.
+                    original = config.copy_with(
+                        quant_config_dict=checkpoint.quant_config_dict,
+                        quant_config=checkpoint.quant_config,
+                    )
+                    with layer_truncation.untruncated(original.pretrained_config):
+                        return route(original, *args, **kwargs)
 
             return wrapped
 
-        model_config_module.load_pretrained_config = load_pretrained_config
         ModelConfig.from_pretrained = classmethod(from_pretrained)
         model_loader_module._load_checkpoint_into_model = load_checkpoint
         _router_index._ROUTES.update({a: route_on_original(r) for a, r in routes_orig.items()})
         try:
             yield
         finally:
-            model_config_module.load_pretrained_config = load_pretrained_config_orig
             ModelConfig.from_pretrained = from_pretrained_orig
             model_loader_module._load_checkpoint_into_model = load_checkpoint_orig
             _router_index._ROUTES.update(routes_orig)
