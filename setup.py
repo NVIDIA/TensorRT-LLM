@@ -633,6 +633,67 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
             if sibling_tmp.exists():
                 shutil.rmtree(sibling_tmp, ignore_errors=True)
 
+    cuda_header_names = tuple(f"cuda_{kind}.{suffix}"
+                              for kind in ("bf16", "fp16", "fp8")
+                              for suffix in ("h", "hpp"))
+    cuda_header_paths = {
+        f"tensorrt_llm/include/{name}"
+        for name in cuda_header_names
+    }
+
+    def _install_cuda_headers(source_include: Path | zipfile.Path) -> None:
+        # fnmatch's '**/' requires a directory; setuptools also selects the
+        # direct-child CUDA headers.
+        headers = []
+        for name in cuda_header_names:
+            relative = f"include/{name}"
+            if not any(
+                    fnmatch.fnmatchcase(relative, pattern) or
+                (pattern == "include/**/*") for pattern in package_data):
+                continue
+            source = source_include / name
+            if not source.exists() and not (isinstance(source, Path)
+                                            and source.is_symlink()):
+                continue
+            if not source.is_file():
+                raise SetupError(
+                    f"CUDA header source is not a readable file: {source}")
+            headers.append((name, source))
+        if not headers:
+            return
+
+        # Parent links need a directory-ownership policy; never write headers
+        # into a toolkit or another checkout through such a link.
+        include = Path("tensorrt_llm/include")
+        for parent in (include.parent, include):
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                raise SetupError(
+                    f"Cannot install CUDA headers: {parent} must be a real "
+                    "directory. Use a checkout with an unlinked package/include directory."
+                )
+        for name, _ in headers:
+            destination = include / name
+            if destination.is_dir() and not destination.is_symlink():
+                raise SetupError(
+                    f"Cannot replace CUDA header directory: {destination}")
+
+        include.mkdir(parents=True, exist_ok=True)
+        # Read every incoming header before publishing any of them. Creating
+        # fresh files honors umask/default ACLs and avoids writing through leaf
+        # symlinks or hard links, even when source and destination share an inode.
+        with tempfile.TemporaryDirectory(prefix=".cuda-headers-",
+                                         dir=include) as tmp:
+            staging = Path(tmp)
+            for name, source in headers:
+                staged = staging / name
+                if link_artifacts and isinstance(source, Path):
+                    staged.symlink_to(source.absolute())
+                else:
+                    with source.open("rb") as src, staged.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+            for name, _ in headers:
+                os.replace(staging / name, include / name)
+
     # Only a local directory can be linked; a wheel or a URL has no build tree
     # to point at.
     link_artifacts = os.getenv("TRTLLM_PRECOMPILED_LINK", "0") not in ("", "0")
@@ -664,12 +725,24 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 f"Directory {precompiled_location} does not contain a tensorrt_llm folder."
             )
 
+        source_fmha = os.path.join(precompiled_location, "3rdparty",
+                                   "fmha_sm100")
+        if not os.path.isdir(source_fmha):
+            raise SetupError(
+                f"Precompiled directory {precompiled_location} predates MSA "
+                "packaging and does not contain 3rdparty/fmha_sm100. Use a "
+                "precompiled source built with MSA packaging support.")
+
+        _install_cuda_headers(Path(source_tensorrt_llm) / "include")
+
         with tempfile.TemporaryDirectory(prefix="engine_v1_gen_stage_",
                                          dir=workspace) as gen_stage_str:
             gen_stage_dir = Path(gen_stage_str)
 
             def _stage_local_file(src_file: str, rel_path: str) -> None:
                 dst_file = rel_path
+                if rel_path.replace(os.sep, "/") in cuda_header_paths:
+                    return
 
                 # Skip yaml files
                 if dst_file.endswith(".yaml"):
@@ -755,13 +828,6 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
 
             _commit_staged_engine_v1_generated(gen_stage_dir)
 
-        source_fmha = os.path.join(precompiled_location, "3rdparty",
-                                   "fmha_sm100")
-        if not os.path.isdir(source_fmha):
-            raise SetupError(
-                f"Precompiled directory {precompiled_location} predates MSA "
-                "packaging and does not contain 3rdparty/fmha_sm100. Use a "
-                "precompiled source built with MSA packaging support.")
         dst_fmha = os.path.join("3rdparty", "fmha_sm100")
         if link_artifacts:
             if os.path.islink(dst_fmha) and os.path.realpath(
@@ -890,6 +956,7 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 f"Precompiled wheel {wheel_path} predates MSA packaging and "
                 "does not contain fmha_sm100. Use a precompiled wheel built "
                 "with MSA packaging support.")
+        _install_cuda_headers(zipfile.Path(wheel, "tensorrt_llm/include/"))
         if os.path.islink(dst_fmha):
             os.unlink(dst_fmha)
         elif os.path.isdir(dst_fmha):
@@ -909,6 +976,8 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                                          dir=workspace) as gen_stage_str:
             gen_stage_dir = Path(gen_stage_str)
             for file, pure in validated_members:
+                if file.filename in cuda_header_paths:
+                    continue
                 # Skip yaml files
                 if file.filename.endswith(".yaml"):
                     continue

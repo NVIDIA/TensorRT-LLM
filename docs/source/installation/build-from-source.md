@@ -143,6 +143,8 @@ TRTLLM_USE_PRECOMPILED=1 pip install -e .
 
 This downloads a precompiled wheel matching the version in `tensorrt_llm/version.py` and extracts its compiled libraries into your working directory. Override the version with `TRTLLM_USE_PRECOMPILED=x.y.z` or specify a custom URL/path with `TRTLLM_PRECOMPILED_LOCATION`.
 
+The install also copies the CUDA headers needed by DeepGEMM into `tensorrt_llm/include`. The `tensorrt_llm` and `tensorrt_llm/include` directories must not be symlinks; container bind mounts are fine.
+
 #### Sharing one build tree between checkouts
 
 `TRTLLM_PRECOMPILED_LOCATION` also accepts a local directory in git-clone layout, which lets a second checkout reuse a build you already have instead of downloading a wheel. By default the compiled artifacts are copied into the checkout, so each one holds its own multi-gigabyte copy. Add `TRTLLM_PRECOMPILED_LINK=1` to symlink them instead:
