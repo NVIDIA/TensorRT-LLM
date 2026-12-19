@@ -20,12 +20,15 @@ from defs.conftest import llm_models_root
 
 
 def test_llm_api_single_gpu_with_mpirun(llmapi_example_root, llm_venv):
-    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
+    # quickstart_example.py resolves this model relative to the MPI command's cwd.
+    model_name = "TinyLlama-1.1B-Chat-v1.0"
+    model_root = os.path.join(llm_models_root(), "llama-models-v2", model_name)
     assert os.path.exists(
-        qwen_model_root
-    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
+        model_root
+    ), f"{model_root} does not exist under NFS LLM_MODELS_ROOT dir"
     src_dst_dict = {
-        qwen_model_root: f"{llm_venv.get_working_directory()}/Qwen3/Qwen3-0.6B",
+        model_root: os.path.join(llm_venv.get_working_directory(), "TinyLlama",
+                                 model_name),
     }
     # quickstart_example.py loads TinyLlama by its Hugging Face name; this local
     # copy, where the models root has one, keeps it from being downloaded.

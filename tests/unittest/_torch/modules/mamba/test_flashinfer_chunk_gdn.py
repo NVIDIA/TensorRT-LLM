@@ -225,7 +225,7 @@ def test_state_workspace_rejects_invalid_buffer(monkeypatch, buffer_index, inval
 @pytest.mark.parametrize("with_offsets", [False, True])
 @pytest.mark.parametrize("with_workspace", [False, True])
 def test_state_workspace_dispatch(monkeypatch, with_workspace, with_offsets):
-    """Do not pass the FlashInfer-only options to the Triton fallback."""
+    """Check workspace and host-offset argument forwarding to a mocked backend."""
     from unittest.mock import Mock
 
     import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
@@ -518,7 +518,7 @@ def test_state_workspace_maximum_batch_and_cuda_graph():
 
 @skip_unsupported
 def test_basic_single_seq_no_l2norm_matches_triton():
-    """Single-seq, no initial state, no L2 norm, no output_final_state."""
+    """Single sequence with explicit zero initial state, no L2 norm, and no final state returned."""
     from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_cgdr
     from tensorrt_llm._torch.modules.fla.flashinfer_chunk import chunk_gated_delta_rule as fi_cgdr
 
@@ -563,7 +563,7 @@ def test_basic_single_seq_no_l2norm_matches_triton():
 
 @skip_unsupported
 def test_basic_single_seq_with_l2norm_matches_triton():
-    """Single-seq, no initial state, with L2 norm (Qwen3.5 production setting)."""
+    """Single sequence with explicit zero initial state and Qwen3.5-style L2 norm."""
     from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_cgdr
     from tensorrt_llm._torch.modules.fla.flashinfer_chunk import chunk_gated_delta_rule as fi_cgdr
 
