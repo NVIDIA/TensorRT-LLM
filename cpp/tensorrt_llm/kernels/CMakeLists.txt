@@ -38,7 +38,13 @@ add_subdirectory(csa2SparseContext)
 add_subdirectory(csa2SparseDecode)
 add_subdirectory(csa2Indexer)
 add_subdirectory(csa2Sm103Kernels)
+add_subdirectory(engramKernels)
 add_subdirectory(fusedSampling)
+
+add_library(bf16_lm_head_sm103_src OBJECT lmHeadArgmax/bf16LmHeadArgmaxSm103.cu)
+set_property(TARGET bf16_lm_head_sm103_src PROPERTY POSITION_INDEPENDENT_CODE
+                                                    ON)
+set_cuda_architectures(bf16_lm_head_sm103_src 103)
 
 add_library(tllm_kernel_kv_cache_copy STATIC kvCachePartialCopy.cu)
 add_library(tllm::kernel_kv_cache_copy ALIAS tllm_kernel_kv_cache_copy)
