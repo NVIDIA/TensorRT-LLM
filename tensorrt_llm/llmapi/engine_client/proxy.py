@@ -363,6 +363,15 @@ def _unique_results(
     return list({id(result): result for result in list(results)}.values())
 
 
+def _unique_result_items(
+        results: Dict[int,
+                      GenerationResult]) -> list[tuple[int, GenerationResult]]:
+    return list({
+        id(result): (getattr(result, "request_id", client_id), result)
+        for client_id, result in list(results.items())
+    }.values())
+
+
 def _signal_terminal_published(result: object) -> None:
     published = getattr(result, "_postproc_terminal_published", None)
     if published is not None:
@@ -840,23 +849,33 @@ class GenerationExecutorProxy(GenerationExecutor):
             # _frontend_postproc_pool, so any result seen here when pool is
             # None cannot have been owned by a detached pool.
             pool = self._frontend_postproc_pool
-            pending_results = _unique_results(self._results.values())
+            if pool is not None:
+                pending_results = _unique_results(self._results.values())
+                pending_items = None
+            else:
+                pending_results = None
+                pending_items = _unique_result_items(self._results)
         dead_error = EngineDeadError(error)
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
-        for result in pending_results:
-            try:
-                if pool is not None:
+        if pool is not None and pending_results is not None:
+            for result in pending_results:
+                try:
                     pool.fail(result, dead_error,
                               self._retire_postprocessed_result)
-                else:
+                except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                    pass
+        else:
+            for client_id, result in pending_items or ():
+                try:
                     try:
                         result.queue.put(dead_error)
                     finally:
+                        self._retire_postprocessed_result(client_id, result)
                         _signal_terminal_published(result)
-            except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
-                pass
+                except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                    pass
         # Release the session's exit joins here, not at teardown: interpreter
         # exit joins non-daemon threads before any teardown code runs, so a
         # wedged pool manager thread must be deregistered while user code is
@@ -1679,37 +1698,31 @@ class GenerationExecutorProxy(GenerationExecutor):
             results_map = getattr(self, "_results", None)
             if not results_map:
                 return
-            if pool is not None:
-                thinking_lock = getattr(self, "_thinking_lock", None)
-                if thinking_lock is not None:
-                    with thinking_lock:
-                        pending_results = _unique_results(results_map.values())
-                        results_map.clear()
-                        if hasattr(self, "_thinking_requests"):
-                            self._thinking_requests.clear()
-                else:
-                    pending_results = _unique_results(results_map.values())
+            thinking_lock = getattr(self, "_thinking_lock", None)
+            if thinking_lock is not None:
+                with thinking_lock:
+                    pending_items = _unique_result_items(results_map)
                     results_map.clear()
                     if hasattr(self, "_thinking_requests"):
                         self._thinking_requests.clear()
-                results = None
             else:
-                results = list(results_map.items())
+                pending_items = _unique_result_items(results_map)
                 results_map.clear()
-                pending_results = None
-        if pool is not None and pending_results is not None:
+                if hasattr(self, "_thinking_requests"):
+                    self._thinking_requests.clear()
+        if pool is not None:
             shutdown_err = EngineDeadError(
                 RuntimeError("Executor proxy shut down"))
-            for result in pending_results:
+            for client_id, result in pending_items:
                 try:
                     pool.fail(result, shutdown_err,
                               self._retire_postprocessed_result)
                 except Exception as e:
                     logger.warning(
                         f"Failed to deliver shutdown error to request "
-                        f"{result.request_id}: {e}")
+                        f"{client_id}: {e}")
             return
-        for client_id, result in results or ():
+        for client_id, result in pending_items:
             try:
                 result.queue.put(
                     ErrorResponse(client_id, 'Executor proxy shut down',
@@ -2814,8 +2827,13 @@ class GenerationExecutorProxy(GenerationExecutor):
                         f"Error fetching runtime metadata via control RPC: {exc}"
                     )
                     return None
-            except (OSError, TimeoutError, zmq.ZMQError, DecodeError,
-                    ValueError, FrameFormatError, RequestError) as exc:
+            except (OSError, TimeoutError, zmq.ZMQError) as exc:
+                logger.debug(
+                    f"Error fetching runtime metadata via control RPC: {exc}")
+                if self._serve_engine_wire_mode != "auto":
+                    return None
+            except (DecodeError, ValueError, FrameFormatError,
+                    RequestError) as exc:
                 logger.debug(
                     f"Error fetching runtime metadata via control RPC: {exc}")
                 return None

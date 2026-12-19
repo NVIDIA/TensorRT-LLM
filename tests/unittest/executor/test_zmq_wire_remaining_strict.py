@@ -568,15 +568,29 @@ def test_metadata_unsupported_falls_back_only_in_auto(
 
     monkeypatch.setattr(control.ZmqControlServer, "_dispatch", old_dispatch)
     legacy = {"dtype": "float16"}
+    disagg = {"ctx_info_endpoint": ["host:9000"]}
     proxy.rpc_client = SimpleNamespace(
-        get_engine_config=lambda: SimpleNamespace(remote=lambda **kwargs: legacy)
+        get_engine_config=lambda: SimpleNamespace(remote=lambda **kwargs: legacy),
+        get_disaggregated_params=lambda: SimpleNamespace(remote=lambda **kwargs: disagg),
     )
     try:
         assert proxy.get_engine_config() == {}
         proxy._serve_engine_wire_mode = "auto"
         assert proxy.get_engine_config() == legacy
+
+        def raise_timeout(*_args: object, **_kwargs: object) -> object:
+            raise TimeoutError("control lane timed out")
+
+        proxy._proto_control_client = cast(
+            control.ZmqControlClient, SimpleNamespace(call=raise_timeout, close=lambda: None)
+        )
+        proxy._serve_engine_wire_mode = "strict"
+        assert proxy.get_disaggregated_params() == {}
+        proxy._serve_engine_wire_mode = "auto"
+        assert proxy.get_disaggregated_params() == disagg
     finally:
         proxy.rpc_client = None
+        proxy._proto_control_client = None
 
 
 def test_control_service_has_no_pickle_imports() -> None:
@@ -2074,6 +2088,7 @@ def test_wait_first_completed_waits_for_terminal_output_after_retire(
     proxy._frontend_postproc_pool = pool
     retire_done = threading.Event()
     allow_put = threading.Event()
+    put_done = threading.Event()
     orig_retire = proxy._retire_postprocessed_result
     orig_put = pool._put_output
 
@@ -2084,6 +2099,7 @@ def test_wait_first_completed_waits_for_terminal_output_after_retire(
     def _paused_put(res_obj: Any, output: object) -> None:
         assert allow_put.wait(timeout=5)
         orig_put(res_obj, output)
+        put_done.set()
 
     monkeypatch.setattr(proxy, "_retire_postprocessed_result", _paused_retire)
     monkeypatch.setattr(pool, "_put_output", _paused_put)
@@ -2091,16 +2107,18 @@ def test_wait_first_completed_waits_for_terminal_output_after_retire(
         request = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=False)
         result = proxy.submit(request)
         assert result._postproc_terminal_published is not None
-        observed_unpublished = threading.Event()
+        unpublished_checks = 0
         returned_early = threading.Event()
-        waiter_checked_or_returned = threading.Event()
+        waiter_retried_or_returned = threading.Event()
 
         class _ObservedEvent(threading.Event):
             def is_set(self) -> bool:
+                nonlocal unpublished_checks
                 ready = super().is_set()
                 if not ready and request.id not in proxy._results:
-                    observed_unpublished.set()
-                    waiter_checked_or_returned.set()
+                    unpublished_checks += 1
+                    if unpublished_checks >= 2:
+                        waiter_retried_or_returned.set()
                 return ready
 
         observed_event = _ObservedEvent()
@@ -2109,9 +2127,9 @@ def test_wait_first_completed_waits_for_terminal_output_after_retire(
 
         def _wait_one() -> Any:
             item = next(proxy.wait_first_completed([waited]))
-            if not allow_put.is_set():
+            if not put_done.is_set():
                 returned_early.set()
-                waiter_checked_or_returned.set()
+                waiter_retried_or_returned.set()
             return item
 
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -2120,13 +2138,14 @@ def test_wait_first_completed_waits_for_terminal_output_after_retire(
                 _step(proxy, request.id, [65], FinishReason.END_ID)
                 assert retire_done.wait(timeout=5)
                 assert request.id not in proxy._results
-                # Wait until wait_first_completed() observes the unset publication
-                # event after retirement (or returns early).
-                assert waiter_checked_or_returned.wait(timeout=5)
+                # Wait until wait_first_completed() re-checks the unset event
+                # after retirement (or returns early).
+                assert waiter_retried_or_returned.wait(timeout=5)
                 assert not returned_early.is_set()
-                assert observed_unpublished.is_set()
+                assert unpublished_checks >= 2
                 allow_put.set()
                 completed = wait_future.result(timeout=5)
+                assert not returned_early.is_set()
                 assert completed is waited
                 assert completed.result(timeout=0.5).outputs[0].token_ids == [65]
             finally:
@@ -2163,18 +2182,25 @@ def test_wait_first_completed_waits_for_all_fanout_candidates_without_postproc_p
     assert cand0_id == request.id
     assert result._postproc_terminal_published is not None
 
-    observed_unpublished = threading.Event()
+    unpublished_checks = 0
     returned_early = threading.Event()
-    waiter_checked_or_returned = threading.Event()
+    waiter_retried_or_returned = threading.Event()
     cand1_finished = threading.Event()
 
     class _ObservedEvent(threading.Event):
         def is_set(self) -> bool:
+            nonlocal unpublished_checks
             ready = super().is_set()
             if not ready and cand0_id not in proxy._results:
-                observed_unpublished.set()
-                waiter_checked_or_returned.set()
+                unpublished_checks += 1
+                if unpublished_checks >= 2:
+                    waiter_retried_or_returned.set()
             return ready
+
+        def set(self) -> None:
+            if cand1_id not in proxy._results:
+                cand1_finished.set()
+            super().set()
 
     observed_event = _ObservedEvent()
     result._postproc_terminal_published = observed_event
@@ -2184,7 +2210,7 @@ def test_wait_first_completed_waits_for_all_fanout_candidates_without_postproc_p
         item = next(proxy.wait_first_completed([waited]))
         if not cand1_finished.is_set():
             returned_early.set()
-            waiter_checked_or_returned.set()
+            waiter_retried_or_returned.set()
         return item
 
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -2193,16 +2219,93 @@ def test_wait_first_completed_waits_for_all_fanout_candidates_without_postproc_p
             _step(proxy, cand0_id, [65], FinishReason.END_ID)
             assert cand0_id not in proxy._results
             assert cand1_id in proxy._results
-            assert waiter_checked_or_returned.wait(timeout=5)
+            assert waiter_retried_or_returned.wait(timeout=5)
             assert not returned_early.is_set()
-            assert observed_unpublished.is_set()
-            cand1_finished.set()
+            assert unpublished_checks >= 2
+            assert not cand1_finished.is_set()
             _step(proxy, cand1_id, [66], FinishReason.END_ID)
             completed = wait_future.result(timeout=5)
+            assert cand1_finished.is_set()
+            assert not returned_early.is_set()
             assert completed is waited
             final_out = completed.result(timeout=0.5)
             assert [out.token_ids for out in final_out.outputs] == [[65], [66]]
             assert not proxy._results and not proxy._thinking_requests
         finally:
             proxy._results.pop(cand0_id, None)
-            observed_event.set()
+            proxy._results.pop(cand1_id, None)
+            threading.Event.set(observed_event)
+
+
+def test_wait_first_completed_unblocks_direct_fanout_on_worker_death(
+    proxy: GenerationExecutorProxy,
+) -> None:
+    assert proxy._frontend_postproc_pool is None
+    request = GenerationRequest(
+        [1, 28],
+        SamplingParams(
+            end_id=2,
+            n=2,
+            top_k=8,
+            logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+        ),
+        streaming=False,
+    )
+    result = proxy.submit(request)
+    assert len(proxy._results) == 2
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        wait_future = executor.submit(lambda: next(proxy.wait_first_completed([result])))
+        try:
+            proxy._mark_engine_dead(RuntimeError("worker died"))
+            completed = wait_future.result(timeout=5)
+            assert completed is result
+            with pytest.raises(EngineDeadError, match="worker died"):
+                completed.result(timeout=0.5)
+            assert not proxy._results and not proxy._thinking_requests
+        finally:
+            proxy._results.clear()
+            if result._postproc_terminal_published is not None:
+                result._postproc_terminal_published.set()
+
+
+def test_finish_pending_requests_fails_direct_fanout_once(
+    proxy: GenerationExecutorProxy,
+) -> None:
+    assert proxy._frontend_postproc_pool is None
+    sampling = SamplingParams(
+        end_id=2,
+        n=2,
+        top_k=8,
+        logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+    )
+    req1 = GenerationRequest([1, 28], sampling, streaming=False)
+    res1 = proxy.submit(req1)
+    assert len(proxy._results) == 2
+    assert req1.id in proxy._thinking_requests
+
+    proxy._finish_pending_requests()
+
+    assert not proxy._results and not proxy._thinking_requests
+    err1 = res1.queue.get_nowait()
+    assert isinstance(err1, ErrorResponse)
+    assert err1.client_id == req1.id and err1.request_id == req1.id
+    assert res1.queue.empty()
+    assert res1._postproc_terminal_published is not None
+    assert res1._postproc_terminal_published.is_set()
+
+    # Candidate 0 finishes first; shutdown must still report the public ID once.
+    req2 = GenerationRequest([1, 28], sampling, streaming=False)
+    res2 = proxy.submit(req2)
+    cand0_id, cand1_id = list(proxy._thinking_requests[req2.id])
+    _step(proxy, cand0_id, [65], FinishReason.END_ID)
+    assert cand0_id not in proxy._results and cand1_id in proxy._results
+    res2.queue.get_nowait()
+
+    proxy._finish_pending_requests()
+
+    assert not proxy._results and not proxy._thinking_requests
+    err2 = res2.queue.get_nowait()
+    assert isinstance(err2, ErrorResponse)
+    assert err2.client_id == req2.id and err2.request_id == req2.id
+    assert res2.queue.empty()
