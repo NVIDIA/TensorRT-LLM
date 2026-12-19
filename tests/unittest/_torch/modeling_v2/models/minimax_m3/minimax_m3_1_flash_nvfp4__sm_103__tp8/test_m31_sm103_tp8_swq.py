@@ -18,7 +18,7 @@ try:
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../.."]
 from _validating import validating  # noqa: E402 -- needs the path declared above
 
 pytestmark = pytest.mark.skipif(
