@@ -94,7 +94,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
         qkv = torch.randn(total + _PAD, width, generator=gen, device="cuda").to(torch.bfloat16)
 
         certifying(op)
-        out = op(backend, qkv, metadata)
+        # Native non-paged context RoPE mutates qkv in-place; clone so the reference sees unrotated inputs.
+        out = op(backend, qkv.clone(), metadata)
         ref = op.reference(backend, qkv, metadata)
         assert out.shape == (total, rt.HEADS * rt.HEAD_DIM) and out.dtype == torch.bfloat16
         assert torch.isfinite(out.float()).all()

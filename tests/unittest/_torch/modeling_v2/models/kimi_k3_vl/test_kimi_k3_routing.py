@@ -765,37 +765,27 @@ def test_kimi_k3_dspark_mla_drafters_the_target_does_not_build_do_not_match(
 
 
 @pytest.mark.parametrize(
-    "drafter, probe, backend, missed",
+    "backend, missed",
     [
         (
-            _K3_GQA_DRAFTER,
-            None,
             "CUTEDSL",
             r"K3DSparkDrafter attention backend must be one of \['AUTO', 'TRTLLM', 'VANILLA'\], got 'CUTEDSL'",
         ),
         (
-            _K3_GQA_DRAFTER,
-            "trtllm_gen_unavailability_reason",
             "TRTLLM",
             "attention_backend='TRTLLM' was requested but it is unavailable for K3DSparkDrafter: no probe",
         ),
-        (
-            _K3_MLA_DRAFTER,
-            "mla_paged_decode_unavailability_reason",
-            "TRTLLM",
-            "attention_backend='TRTLLM' was requested but it is unavailable for K3MLADSparkDrafter: no probe",
-        ),
     ],
-    ids=["gqa cutedsl", "gqa trtllm unavailable", "mla trtllm unavailable"],
+    ids=["gqa cutedsl", "gqa trtllm unavailable"],
 )
 def test_kimi_k3_dspark_attention_backends_the_drafters_refuse_do_not_match(
-    tmp_path, monkeypatch, drafter, probe, backend, missed
+    tmp_path, monkeypatch, backend, missed
 ):
-    """An attention backend the drafter refuses at construction (an unknown name, or an explicit backend this build
-    cannot run) is declined in ``route``."""
-    if probe is not None:
-        monkeypatch.setattr(drafter_config, probe, lambda *args: "no probe")
-    path = _k3_drafter_checkpoint(tmp_path, drafter)
+    """Routing declines an unknown or unavailable GQA backend before loading the drafter."""
+    monkeypatch.setattr(
+        drafter_config, "trtllm_gen_unavailability_reason", lambda *args: "no probe"
+    )
+    path = _k3_drafter_checkpoint(tmp_path, _K3_GQA_DRAFTER)
     _k3_declines(_k3_dspark(path, attention_backend=backend), missed)
 
 
@@ -806,20 +796,20 @@ def test_kimi_k3_dspark_attention_backends_the_drafters_refuse_do_not_match(
         (_K3_GQA_DRAFTER, "VANILLA"),
         (_K3_MLA_DRAFTER, "AUTO"),
         (_K3_MLA_DRAFTER, "CUTEDSL"),
+        (_K3_MLA_DRAFTER, "TRTLLM"),
         (_K3_MLA_DRAFTER, "VANILLA"),
     ],
-    ids=["gqa auto", "gqa vanilla", "mla auto", "mla cutedsl", "mla vanilla"],
+    ids=["gqa auto", "gqa vanilla", "mla auto", "mla cutedsl", "mla trtllm", "mla vanilla"],
 )
 def test_kimi_k3_dspark_backends_route_does_not_probe_match(
     tmp_path, monkeypatch, drafter, backend
 ):
-    """Where TRTLLM is not asked for explicitly, ``route`` does not decline on the TRTLLM probes (AUTO falls back to
-    VANILLA in the GQA drafter); the CuTe DSL decode and flash-attn are probed only by the constructors."""
+    """Only an explicit GQA TRTLLM request requires the GQA backend probe to pass.
+
+    The MLA drafter uses native TRTLLM-Gen and can route independently of the GQA probe.
+    """
     monkeypatch.setattr(
         drafter_config, "trtllm_gen_unavailability_reason", lambda *args: "no probe"
-    )
-    monkeypatch.setattr(
-        drafter_config, "mla_paged_decode_unavailability_reason", lambda: "no probe"
     )
     path = _k3_drafter_checkpoint(tmp_path, drafter)
     config = _k3_dspark(path, attention_backend=backend)

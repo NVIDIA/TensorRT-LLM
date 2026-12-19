@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107_
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
     m3_fullctx_decode as fullctx,
 )
+from tensorrt_llm.bindings.internal import thop
 
 if not torch.cuda.is_available():
     pytest.skip("m3_drafter_attn requires a CUDA device", allow_module_level=True)
@@ -73,6 +74,7 @@ def _attn(qlen: int):
         num_heads=H,
         num_kv_heads=KVH,
         head_dim=D,
+        rope_dim=0,
         q_scaling=1.0,
         attention_chunk_size=None,
         quant_mode=FP8_KV_QUANT_MODE,
@@ -120,6 +122,7 @@ def _run(lib, qlen: int, kv_lens, seed: int, spec: bool = True):
         query_input=None,
         attn=_attn(qlen),
         meta=SimpleNamespace(
+            max_num_sequences=nreq,
             kv_cache_block_offsets=offsets,
             host_kv_cache_pool_pointers=pointers,
             host_kv_cache_pool_mapping=torch.zeros(1, 2, dtype=torch.int32),
@@ -131,7 +134,7 @@ def _run(lib, qlen: int, kv_lens, seed: int, spec: bool = True):
             mrope_position_deltas=None,
         ),
         workspace=_persistent(
-            "workspace", lambda: torch.empty(512 << 20, dtype=torch.uint8, device=dev)
+            f"workspace{qlen}x{nreq}", lambda: torch.empty(0, dtype=torch.uint8, device=dev)
         ),
         sequence_lengths=seq,
         spec_decoding_generation_lengths=(
@@ -165,6 +168,12 @@ def _run(lib, qlen: int, kv_lens, seed: int, spec: bool = True):
         is_cross=False,
         output=out,
     )
+    lib._attn_ref = lambda: params.attn
+    lib.prepare_workspace(qkv, None, None, params.meta, params.fwd, params.workspace)
+    layout = thop.get_trtllm_gen_generation_workspace_layout(
+        qkv.dtype, nreq, ntok, H, D, 0, KVH, skip_fmha_workspace=True
+    )
+    assert params.workspace.nbytes == layout["total_size"]
     lib.run_generation(params)
     torch.cuda.synchronize()
     # fp32 reference over the cache after the append: E4M3 query, unit scales, causal over the step's rows.
