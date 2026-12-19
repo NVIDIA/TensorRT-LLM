@@ -27,12 +27,15 @@ from integration.defs.trt_test_alternative import check_output
 
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.executor.ipc import ZeroMqQueue
-from tensorrt_llm.executor.mpi_session import (_DEFAULT_IDENTITY_TIMEOUT,
-                                               MPINodeState, MpiPoolSession,
-                                               RemoteMpiCommSessionClient,
-                                               RemoteMpiCommSessionServer,
-                                               _identity_barrier_timeout,
-                                               split_mpi_env)
+from tensorrt_llm.executor.mpi_session import (
+    _DEFAULT_IDENTITY_TIMEOUT,
+    MPINodeState,
+    MpiPoolSession,
+    RemoteMpiCommSessionClient,
+    RemoteMpiCommSessionServer,
+    _identity_barrier_timeout,
+    split_mpi_env,
+)
 
 _STOP_HELPER = (Path(__file__).parents[3] / "tensorrt_llm" / "llmapi" /
                 "_llmapi_mpi_stop.py")
@@ -1216,8 +1219,7 @@ def test_split_mpi_env():
 @pytest.mark.parametrize(
     "task_script", ["_run_mpi_comm_task.py", "_run_multi_mpi_comm_tasks.py"])
 def test_llmapi_launch_multiple_tasks(task_script: str):
-    """
-    Test that the trtllm-llmapi-launch can run multiple tasks.
+    """Test that the trtllm-llmapi-launch can run multiple tasks.
     """
     cur_dir = os.path.dirname(os.path.abspath(__file__))
     test_file = os.path.join(cur_dir, task_script)
@@ -1898,3 +1900,110 @@ def test_stop_cli_exit_code_reports_the_ack(monkeypatch, acknowledged,
                         lambda: acknowledged)
     result = CliRunner().invoke(mgmn_leader_node.main, ["--action", "stop"])
     assert result.exit_code == exit_code
+
+
+@pytest.mark.cpu_only
+def test_mpi_session_destructors_survive_cleared_module_globals(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Destructors must not raise when module globals are cleared at shutdown."""
+    from tensorrt_llm.executor import mpi_session
+    from tensorrt_llm.executor.mpi_session import MpiCommSession
+
+    pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    pool_mock = Mock()
+    wait_exit_mock = Mock()
+    pool_session.mpi_pool = pool_mock
+    pool_session.n_workers = 1
+    pool_session._wait_shutdown = True
+    pool_session._worker_identities = ((os.getpid(), 0), )
+    pool_session._wait_workers_exit = wait_exit_mock
+
+    # Normal-runtime control: wait_shutdown=True still invokes _wait_workers_exit().
+    normal_pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    normal_pool_mock = Mock()
+    normal_wait_exit_mock = Mock()
+    normal_pool_session.mpi_pool = normal_pool_mock
+    normal_pool_session.n_workers = 1
+    normal_pool_session._wait_shutdown = True
+    normal_pool_session._worker_identities = ((os.getpid(), 0), )
+    normal_pool_session._wait_workers_exit = normal_wait_exit_mock
+    normal_pool_session.shutdown()
+    normal_pool_mock.shutdown.assert_called_once_with(wait=True)
+    normal_wait_exit_mock.assert_called_once_with()
+
+    # Active finalization (sys present, sys.is_finalizing() is True) skips _wait_workers_exit().
+    finalizing_pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    finalizing_pool_mock = Mock()
+    finalizing_wait_exit_mock = Mock()
+    finalizing_pool_session.mpi_pool = finalizing_pool_mock
+    finalizing_pool_session.n_workers = 1
+    finalizing_pool_session._wait_shutdown = True
+    finalizing_pool_session._worker_identities = ((os.getpid(), 0), )
+    finalizing_pool_session._wait_workers_exit = finalizing_wait_exit_mock
+    finalizing_sys = ModuleType("sys")
+    finalizing_sys.is_finalizing = lambda: True
+    monkeypatch.setattr(mpi_session, "sys", finalizing_sys)
+    finalizing_pool_session.shutdown()
+    finalizing_pool_mock.shutdown.assert_called_once_with(wait=True)
+    finalizing_wait_exit_mock.assert_not_called()
+    assert finalizing_pool_session.mpi_pool is None
+
+    comm_session = MpiCommSession.__new__(MpiCommSession)
+    comm_pool_mock = Mock()
+    dispatcher_mock = Mock()
+    comm_session.mpi_pool = comm_pool_mock
+    comm_session.owns_mpi_pool = True
+    comm_session.n_workers = 2
+    comm_session._rank0_dispatcher = dispatcher_mock
+    comm_session._rank0_futures = set()
+
+    shared_comm_session = MpiCommSession.__new__(MpiCommSession)
+    shared_pool_mock = Mock()
+    shared_dispatcher_mock = Mock()
+    shared_comm_session.mpi_pool = shared_pool_mock
+    shared_comm_session.owns_mpi_pool = False
+    shared_comm_session.n_workers = 2
+    shared_comm_session._rank0_dispatcher = shared_dispatcher_mock
+    shared_comm_session._rank0_futures = set()
+
+    failing_pool_session = MpiPoolSession.__new__(MpiPoolSession)
+    failing_pool = Mock()
+    failing_pool.shutdown.side_effect = AttributeError(
+        "'NoneType' object has no attribute 'shutdown'")
+    failing_pool_session.mpi_pool = failing_pool
+    failing_pool_session.n_workers = 1
+    failing_pool_session._wait_shutdown = False
+
+    remote_client = object.__new__(RemoteMpiCommSessionClient)
+
+    monkeypatch.setattr(mpi_session, "sys", None)
+    monkeypatch.setattr(mpi_session, "logger", None)
+    monkeypatch.setattr(mpi_session, "logger_debug", None)
+    monkeypatch.setattr(mpi_session, "futures_wait", None)
+    monkeypatch.setattr(mpi_session, "time", None)
+
+    pool_session.__del__()
+    pool_mock.shutdown.assert_called_once_with(wait=False)
+    wait_exit_mock.assert_not_called()
+    assert pool_session.mpi_pool is None
+
+    comm_session.__del__()
+    comm_pool_mock.shutdown.assert_called_once_with(wait=False)
+    dispatcher_mock.executor.shutdown.assert_called_once_with(wait=False)
+    assert comm_session.mpi_pool is None
+    assert comm_session._rank0_dispatcher is None
+
+    # Shared-session shutdown(wait=True) must survive futures_wait=None and leave
+    # the shared pool and dispatcher executor untouched.
+    shared_comm_session.shutdown(wait=True)
+    shared_pool_mock.shutdown.assert_not_called()
+    shared_dispatcher_mock.executor.shutdown.assert_not_called()
+    assert shared_comm_session.mpi_pool is None
+    assert shared_comm_session._rank0_dispatcher is None
+
+    failing_pool_session.__del__()
+    failing_pool.shutdown.assert_called_once_with(wait=False)
+    # Prevent real teardown during GC after monkeypatch restores module globals.
+    failing_pool_session.mpi_pool = None
+
+    remote_client.shutdown()
