@@ -115,7 +115,6 @@ def _release_unsubmitted_exports(
     receive their own release while an export shared across both views is
     released once.
     """
-    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
     detached: list[dict[str, Any]] = []
     if multimodal_params is not None:
         try:
@@ -123,16 +122,18 @@ def _release_unsubmitted_exports(
         except Exception as error:
             logger.error(
                 f"Failed to detach unsubmitted request exports: {error}")
-    unmatched = list(detached)
-    handles = list(detached)
-    for handle in _handoff_exports(handoff):
-        for idx, owned in enumerate(unmatched):
-            if handle is owned or handle == owned:
-                unmatched.pop(idx)
-                break
-        else:
-            handles.append(handle)
+    _release_unused_exports(detached, [])
+    _release_unused_exports(_handoff_exports(handoff), detached)
+
+
+def _release_unused_exports(handles: list[dict[str, Any]],
+                            retained: list[dict[str, Any]]) -> None:
+    """Match aliases one for one. Independent exports can have equal descriptors."""
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
     for handle in handles:
+        if handle in retained:
+            retained.remove(handle)
+            continue
         try:
             SharedTensorContainer.release_dict(handle)
         except Exception as error:
@@ -1125,6 +1126,27 @@ class BaseLLM:
                     inputs.prompt_embeds, inputs.prompt_token_ids)
                 submitted_ids = tuple(inputs.prompt_token_ids)
 
+            if (not is_gen_only and disaggregated_params is not None
+                    and disaggregated_params.multimodal_embedding_handles
+                    is not None
+                    and disaggregated_params.multimodal_input_layout is None
+                    and multimodal_params is not None
+                    and multimodal_params.embeddings is None
+                    and multimodal_params.item_metadata is not None):
+                # Without an encoder layout, the expanded IDs cannot reconstruct
+                # the original prompt. Use the prepared media and their positions.
+                unused = _handoff_exports(disaggregated_params)
+                mm_input = multimodal_params.multimodal_input
+                disaggregated_params = replace(
+                    disaggregated_params,
+                    multimodal_hashes=mm_input.multimodal_hashes
+                    if mm_input is not None else None,
+                    multimodal_embedding_handles=None,
+                    mrope_position_ids_handle=None,
+                    mrope_position_deltas_handle=None)
+                mrope = multimodal_params.multimodal_data.get("mrope_config")
+                _release_unused_exports(unused, list((mrope or {}).values()))
+
             if (isinstance(inputs, PreprocessedInputs)
                     and inputs.encoder_input_token_ids is None
                     and (is_gen_only or
@@ -1434,6 +1456,27 @@ class BaseLLM:
                 raise TypeError(
                     "build_disagg_prefill_multimodal_inputs must return "
                     "(prompt_token_ids, MultimodalParams)")
+            mm_input = multimodal_params.multimodal_input
+            uuids = inputs.get("multi_modal_uuids")
+            local = prepared.multimodal_params if prepared is not None else None
+            if (mm_input is not None and local is not None
+                    and local.multimodal_input is not None):
+                multimodal_params.multimodal_input = replace(
+                    mm_input,
+                    multimodal_uuids=local.multimodal_input.multimodal_uuids)
+            elif mm_input is not None and isinstance(uuids, dict) and uuids:
+                # The encoder supplies the digests. Local UUIDs label cache events.
+                refs, _ = multimodal_params.get_item_layout()
+                labels = {
+                    (modality, i): uuid
+                    for modality, values in uuids.items()
+                    for i, uuid in enumerate(
+                        values if isinstance(values, list) else [values])
+                    if isinstance(uuid, str)
+                }
+                multimodal_params.multimodal_input = replace(
+                    mm_input,
+                    multimodal_uuids=[labels.get(ref) for ref in refs])
             prompt = inputs.get("prompt", None)
             # BaseWorker resolves embedding handles to local tensor views.
             multimodal_data = multimodal_params.multimodal_data
@@ -1585,6 +1628,11 @@ class BaseLLM:
             owns_exports = True
 
         if prepared is not None:
+            if (prepared.multimodal_params is not None
+                    and prepared.multimodal_params is not multimodal_params):
+                _release_unused_exports(
+                    prepared.multimodal_params._detach_handles(),
+                    _handoff_exports(disaggregated_params))
             encoder_ids = prepared.encoder_input_token_ids
             if encoder_ids is not None:
                 encoder_ids = self._normalize_token_ids(
