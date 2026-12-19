@@ -15,6 +15,7 @@
 
 import os
 from abc import abstractmethod
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
@@ -1981,6 +1982,12 @@ class MxE4m3MxE2m1BlockScaleMoEInputs:
 
 class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
 
+    # TRTLLM-Gen config IDs are nonnegative. Keep the tile in the usual
+    # position so the selected tactic also identifies the reusable table.
+    DRAFT_TACTIC = [8, -2]
+    # Include the full DSpark k=5 graph buckets alongside power-of-two rows.
+    DRAFT_ROWS = (8, 10, 16, 20, 32, 40)
+
     runner_dict = dict()
     tuning_config = None
 
@@ -2000,7 +2007,8 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
                  tune_max_num_tokens: int = 8192,
                  use_dp: bool = False,
                  do_finalize: bool = True,
-                 cute_fc2_rows: int = 0):
+                 cute_fc2_rows: int = 0,
+                 sm103_draft_moe: bool = False):
 
         self.num_experts = num_experts
         self.top_k = top_k
@@ -2018,6 +2026,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.use_dp = use_dp
         # MoEDecodeOptions.cute_fc2_rows of the calling model (decode_moe.cute_fc2_opt_in).
         self.cute_fc2_rows = cute_fc2_rows
+        self.sm103_draft_moe = sm103_draft_moe
 
         self.tuning_config = MxE4m3MxE2m1BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
@@ -2036,6 +2045,45 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.local_num_experts,
             self.act_type,
         )
+
+    def _draft_geometry(self) -> bool:
+        return (self.sm103_draft_moe and not self.use_dp
+                and self.num_experts == self.local_num_experts == 128
+                and self.local_expert_offset == 0 and self.top_k == 3
+                and self.intermediate_size == 640
+                and self.valid_intermediate_size == 576
+                and self.valid_hidden_size in (None, 5120)
+                and self.act_type == ActType_TrtllmGen.SwiGlu)
+
+    def tactic_space_key(self) -> Optional[Tuple]:
+        if not self.do_finalize and self._draft_geometry():
+            return ("sm103_draft_moe", self.cute_fc2_rows)
+        return None
+
+    @classmethod
+    def _draft_bucket(cls, rows: int) -> int:
+        return max((m for m in cls.DRAFT_ROWS if m <= rows),
+                   default=cls.DRAFT_ROWS[0])
+
+    @classmethod
+    def _draft_layout(cls, rows: int, tables: Optional[torch.Tensor],
+                      tiles: Tuple[int, ...]) -> bool:
+        if tables is not None:
+            return rows == 8 and 8 in tiles
+        return cls.DRAFT_ROWS[0] <= rows <= cls.DRAFT_ROWS[-1]
+
+    def _supports_draft(self, args: MxE4m3MxE2m1BlockScaleMoEInputs) -> bool:
+        x = args.hidden_states
+        return (self._draft_geometry() and x.is_cuda and x.ndim == 2
+                and x.shape[1] == 5120 and x.dtype == torch.float8_e4m3fn
+                and args.gemm1_bias is None and args.gemm2_bias is None
+                and args.gemm1_alpha is None and args.gemm1_beta is None
+                and args.topk_ids is not None and args.topk_weights is not None
+                and args.topk_ids.dtype == torch.int32
+                and args.topk_weights.dtype == torch.bfloat16
+                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and getattr(torch.ops.trtllm, "dsv4_draft_moe_sm103",
+                            None) is not None)
 
     def get_runner(self):
         instance_key = (self.act_type, True)
@@ -2063,6 +2111,36 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
 
         args = MxE4m3MxE2m1BlockScaleMoEInputs(*inputs)
 
+        selected = tactic == self.DRAFT_TACTIC
+        if ((selected or tactic == [-1, -1]) and not self.do_finalize
+                and output is None and self._supports_draft(args)
+                and self._draft_layout(args.hidden_states.shape[0],
+                                       routing_tables, routing_tiles)):
+            table = (None if routing_tables is None else
+                     routing_tables[routing_tiles.index(8)])
+            try:
+                return list(
+                    torch.ops.trtllm.dsv4_draft_moe_sm103(
+                        args.hidden_states, args.hidden_states_scale,
+                        args.gemm1_weights, args.gemm1_weights_scale,
+                        args.gemm2_weights, args.gemm2_weights_scale,
+                        args.gemm1_clamp_limit, args.topk_ids,
+                        args.topk_weights, self.local_expert_offset,
+                        self.local_num_experts, table))
+            except NotImplementedError:
+                # Never time the fallback as the native candidate.
+                if selected and AutoTuner.get().is_tuning_mode:
+                    raise
+        if selected:
+            # Never pass the private config ID to the TRTLLM-Gen runner.
+            tactic = [-1, -1]
+        if self._draft_geometry():
+            # A cached TRTLLM-Gen tactic also requires TMA-aligned weights.
+            # contiguous() preserves the offset of an already contiguous view.
+            if args.gemm1_weights.data_ptr() % 32:
+                args = replace(args, gemm1_weights=args.gemm1_weights.clone())
+            if args.gemm2_weights.data_ptr() % 32:
+                args = replace(args, gemm2_weights=args.gemm2_weights.clone())
         kernel_runner = self.get_runner()
 
         def layout(num_experts, local_expert_offset, routing=True):
@@ -2153,6 +2231,11 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.valid_intermediate_size or self.intermediate_size,
         )
 
+        if (not self.do_finalize and self._supports_draft(args)
+                and self._draft_layout(num_tokens, None, ())
+                and args.gemm1_weights.data_ptr() % 32 == 0
+                and args.gemm2_weights.data_ptr() % 32 == 0):
+            tactics.append(self.DRAFT_TACTIC)
         return tactics
 
     @classmethod
@@ -2404,9 +2487,10 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         use_dp: bool = False,
         routing_tables: Optional[torch.Tensor] = None,
         routing_tiles: Optional[List[int]] = None,
-        cute_fc2_rows: int = 0) -> List[torch.Tensor]:
+        cute_fc2_rows: int = 0,
+        sm103_draft_moe: bool = False) -> List[torch.Tensor]:
     """The finalizing op with ``do_finalize``, ``routing_tables`` and ``cute_fc2_rows``
-    (``MoEDecodeOptions.cute_fc2_rows``), same tuner key: [output], or
+    (``MoEDecodeOptions.cute_fc2_rows``), [output], or
     un-finalized [gemm2 output, weights, permutation]. When ``topk_weights``
     supplies the weights buffer, its result slot is an empty [0, top_k] tensor.
     """
@@ -2428,6 +2512,7 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         use_dp=use_dp,
         do_finalize=do_finalize,
         cute_fc2_rows=cute_fc2_rows,
+        sm103_draft_moe=sm103_draft_moe,
     )
     routing_logits_for_tuner, topk_weights_for_tuner, topk_ids_for_tuner, tuning_config_with_hook = \
         prepare_dummy_topk_and_hook(
@@ -2464,12 +2549,36 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         topk_weights_for_tuner,
         topk_ids_for_tuner,
     ]
-    kernel_runner, best_tactic = tuner.choose_one(
-        "trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
-        [kernel_runner],
-        tuning_config_with_hook,
-        input_tensors,
-    )
+    op_name = "trtllm::mxe4m3_mxe2m1_block_scale_moe_runner"
+    tiles = tuple(routing_tiles or ())
+    if kernel_runner._draft_geometry() and (not do_finalize
+                                            or tuner.is_tuning_mode):
+        eligible = kernel_runner._supports_draft(
+            MxE4m3MxE2m1BlockScaleMoEInputs(*input_tensors))
+        if not do_finalize:
+            eligible = eligible and output is None and kernel_runner._draft_layout(
+                hidden_states.shape[0], routing_tables, tiles)
+            # Each invocation owns its runner. Ineligible calls use the
+            # standard buckets and share the standard tactic cache.
+            kernel_runner.sm103_draft_moe = eligible
+        if eligible:
+            draft_spec = DynamicTensorSpec(2, 0, kernel_runner.DRAFT_ROWS,
+                                           kernel_runner._draft_bucket)
+            draft_config = replace(
+                tuning_config_with_hook,
+                dynamic_tensor_specs=(draft_spec, ),
+                tune_max_num_tokens=kernel_runner.DRAFT_ROWS[-1])
+            if do_finalize:
+                # Generation warmup finalizes the MoE. Also time the separate
+                # unfinalized candidates that graph capture will look up.
+                draft = copy(kernel_runner)
+                draft.do_finalize = False
+                tuner.choose_one(op_name, [draft], draft_config, input_tensors)
+            else:
+                tuning_config_with_hook = draft_config
+    kernel_runner, best_tactic = tuner.choose_one(op_name, [kernel_runner],
+                                                  tuning_config_with_hook,
+                                                  input_tensors)
     input_tensors[0] = routing_logits
     input_tensors[-2] = topk_weights
     input_tensors[-1] = topk_ids
@@ -2478,7 +2587,7 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         tactic=[-1, -1] if best_tactic == -1 else best_tactic,
         output=output,
         routing_tables=routing_tables,
-        routing_tiles=tuple(routing_tiles or ()))
+        routing_tiles=tiles)
     if not isinstance(result, (list, tuple)):
         result = [result]
     if output is not None and do_finalize:
@@ -2524,7 +2633,8 @@ def _(routing_logits,
       use_dp=False,
       routing_tables=None,
       routing_tiles=None,
-      cute_fc2_rows=0) -> List[torch.Tensor]:
+      cute_fc2_rows=0,
+      sm103_draft_moe=False) -> List[torch.Tensor]:
     num_tokens = hidden_states.shape[0]
     hidden_size = hidden_states.shape[1]
     if do_finalize:

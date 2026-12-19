@@ -138,6 +138,15 @@ below the limit, a caller-supplied `moe_output` workspace rules out Triton:
 that path returns its own storage. The same leaf then runs DeepGEMM. A
 construction log alone cannot identify the GEMMs a step ran. For TRTLLM-Gen
 decode, follow `MoEDecodeOptions` into the [runner](moe_op_backend.py).
+[DSpark V4.1](../../models/modeling_dspark_v41.py) also sets `sm103_draft_moe`
+directly on its MXFP4 draft leaf alongside `cute_fc2_rows`. The SM103 pair
+handles unfinalized calls with 8–40 rows, all 128 experts local, top-3
+routing and 576 live channels padded to 640. Generation warmup also profiles
+the unfinalized runner for CUDA graph capture. Its separate tactic space
+includes the native pair and the TRTLLM-Gen tactics. The tuner measures each
+candidate with the same synthetic top-k inputs. The winning tile can reuse
+a matching routing table at execution. A cache miss retains the native
+fallback on supported inputs. Finalized calls keep the standard tactic space.
 
 With `do_finalize=False`, a registered `unfinalized_combine_fn` consumes the
 unfinalized result before combine. It needs `supports_unfinalized_output()`,
@@ -590,7 +599,7 @@ Native source paths in this table are relative to `cpp/tensorrt_llm/`.
 | `kernels/moe/cutlass/` | `moe_gemm_src` and architecture-specific OBJECT libraries |
 | `kernels/moe/trtllmGen/` | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
 | `kernels/moe/cuteDsl/` | `cute_dsl_src` |
-| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; other architectures use placeholders |
+| `kernels/moe/sm103LowM/` | `moe_sm103_lowm_src`; builds without SM103 use placeholders for the NVFP4 ops and omit the MXFP4 draft op and its fake registration |
 | `kernels/moe/communication/` | `tllm_kernel_moe_prepare`, `tllm_kernel_moe_communication` |
 | `kernels/moe/loadBalance/` | `tllm_kernel_moe_load_balance`, `moe_dynamic_eplb_src` |
 | `kernels/moe/routing/` | `tllm_kernel_moe_custom_routing` |
