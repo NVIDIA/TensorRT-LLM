@@ -14,7 +14,6 @@
 # limitations under the License.
 """MoE implementation unit tests."""
 
-import ast
 import collections
 import dataclasses
 import importlib
@@ -63,6 +62,7 @@ from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.core.cutedsl.autotune.runners import nvfp4 as nvfp4_runners
+from tensorrt_llm._torch.moe.core.deepgemm_fp8_block_scales import DeepGemmScratchWorkspace
 from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
@@ -558,78 +558,42 @@ def test_fused_comm_dummy_allreduce_brackets_every_chunk(
         torch.testing.assert_close(output, x[:num_tokens] + 1, atol=0, rtol=0)
 
 
-@pytest.fixture
-def rubin_fused_comm_scheduler_type() -> type:
-    # Importing the GLM Rubin target loads its SM107 native library. Execute just its scheduler
-    # class on top of the real shared scheduler, so this CPU test needs neither.
-    source = (
-        Path(__file__).resolve().parents[4]
-        / "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa"
-        / "glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/megamoe.py"
-    )
-    tree = ast.parse(source.read_text())
-    scheduler = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "RubinFusedCommScheduler"
-    )
-    namespace = {
-        "FusedCommMoEScheduler": FusedCommMoEScheduler,
-        "MoERunContext": MoERunContext,
-        "get_active_route_capture": lambda: None,
-        "ExpertStatistic": SimpleNamespace(should_record=lambda: False),
-        "get_calibrator": lambda: SimpleNamespace(mode=None),
-        "Mode": SimpleNamespace(NONE=None),
-    }
-    exec(compile(ast.Module(body=[scheduler], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["RubinFusedCommScheduler"]
-
-
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("enabled", [False, True])
 def test_fused_comm_dummy_allreduce_covers_forward_chunk_override(
-    monkeypatch: pytest.MonkeyPatch, rubin_fused_comm_scheduler_type: type, enabled: bool
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
-    """A rank on the GLM Rubin direct stage and an idle rank issue the same debug collectives."""
+    """A direct launch and an idle rank must issue the same debug collectives."""
     scheduler_module = importlib.import_module(FusedCommMoEScheduler.__module__)
     monkeypatch.setattr(scheduler_module, "_record_routes", lambda moe, routes, slots: routes)
     monkeypatch.setattr(scheduler_module, "get_active_route_capture", lambda: None)
     token_counts = (5, 0)
     num_chunks = 3
 
-    rank_events = []
-    for rank, num_tokens in enumerate(token_counts):
-        events = []
-        stage = SimpleNamespace(
-            topk_idx=torch.zeros((2, 1), dtype=torch.int32),
-            topk_weights=torch.ones((2, 1)),
-        )
-        prepare_direct_stage = Mock(return_value=stage)
-        moe = _dummy_allreduce_moe(
-            rank,
-            enabled,
-            events,
-            prepare_direct_stage=prepare_direct_stage,
-            route_and_quantize_into=lambda *args: stage,
-            quantize_input_into=lambda x, stage: events.append("quantize_into") or (x, None),
-            set_adaptive_launch_tokens=Mock(),
-        )
-        x, output = _run_dummy_allreduce_scheduler(
-            rubin_fused_comm_scheduler_type(moe), token_counts
+    rank_events: list[list[str]] = [[], []]
+    active = _dummy_allreduce_moe(0, enabled, rank_events[0])
+    idle = _dummy_allreduce_moe(1, enabled, rank_events[1])
+
+    def direct_chunk(x: torch.Tensor, router_logits: torch.Tensor, **_: object) -> torch.Tensor:
+        slots, weights = active.routing_method.apply(router_logits, None)
+        return active.backend.run_moe(
+            MoERunContext(x=x, x_sf=None, token_selected_experts=slots, token_final_scales=weights)
         )
 
-        assert prepare_direct_stage.call_count == (num_chunks if num_tokens else 0)
+    # Only the active rank bypasses the scheduler's routing and quantization.
+    schedulers = (FusedCommMoEScheduler(active), FusedCommMoEScheduler(idle))
+    monkeypatch.setattr(schedulers[0], "_forward_chunk", direct_chunk)
+    for scheduler, num_tokens in zip(schedulers, token_counts, strict=True):
+        x, output = _run_dummy_allreduce_scheduler(scheduler, token_counts)
         torch.testing.assert_close(output, x[:num_tokens] + 1, atol=0, rtol=0)
-        rank_events.append(events)
 
-    def expected(quantize: str) -> List[str]:
-        chunk_events = [quantize, "run_moe"]
+    def expected(*events: str) -> list[str]:
+        chunk_events = list(events)
         if enabled:
             chunk_events = ["allreduce", *chunk_events, "allreduce"]
         return chunk_events * num_chunks
 
-    # Rank 0 runs the direct stage; the idle rank 1 falls back to the base path.
-    assert rank_events == [expected("quantize_into"), expected("quantize")]
+    assert rank_events == [expected("run_moe"), expected("quantize", "run_moe")]
 
 
 @pytest.mark.cpu_only
@@ -4677,6 +4641,59 @@ def test_cutlass_materializes_post_silu_clamp_mode():
 
     assert torch.equal(params.clamp, torch.full((2,), 5.0))
     assert params.clamp_after_silu is True
+
+
+@pytest.mark.cpu_only
+def test_deepgemm_empty_permutation_preserves_input_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the V1 rank and routing arguments at the shared core's CUDA boundary."""
+    backend = DeepGemmFusedMoE(
+        routing_method=RenormalizeMoeRoutingMethod(top_k=1),
+        num_experts=4,
+        hidden_size=128,
+        intermediate_size=128,
+        dtype=torch.float16,
+        model_config=ModelConfig(
+            mapping=Mapping(world_size=2, tp_size=2, moe_ep_size=2, rank=1),
+            moe_backend="DEEPGEMM",
+            quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+        ),
+    )
+    ctx = MoERunContext(
+        x=torch.empty((0, 128), dtype=torch.float16),
+        x_sf=None,
+        token_selected_experts=torch.empty((0, 1), dtype=torch.int32),
+        token_final_scales=torch.empty((0, 1), dtype=torch.float32),
+        output_dtype=torch.bfloat16,
+    )
+    permute = Mock(return_value=(torch.empty(0, dtype=torch.int32), None, None, None, None, None))
+    monkeypatch.setattr(torch.ops.trtllm, "moe_permute_op", permute, raising=False)
+    out = backend.run_moe(
+        ctx,
+        workspace=DeepGemmScratchWorkspace(
+            workspace_0=torch.empty(0, dtype=torch.float8_e4m3fn),
+            workspace_1=torch.empty(0, dtype=torch.bfloat16),
+            workspace_sf=torch.empty(0, dtype=torch.int32),
+        ),
+    )
+    permute.assert_called_once()
+    assert permute.call_args.args[0] is ctx.x
+    assert permute.call_args.args[1] is ctx.token_selected_experts
+    assert permute.call_args.args[2] is ctx.token_final_scales
+    assert permute.call_args.kwargs == {
+        "input_sf": None,
+        "num_experts_on_rank": 2,
+        "tp_size": 1,
+        "tp_rank": 0,
+        "ep_size": 2,
+        "ep_rank": 1,
+        "cluster_size": 1,
+        "cluster_rank": 0,
+        "min_latency_mode": False,
+        "use_fp8_block_scaling": True,
+        "skip_data_expand": True,
+    }
+    assert out.shape == ctx.x.shape
+    assert out.dtype == ctx.x.dtype
 
 
 def test_deepgemm_rejects_post_silu_clamp_materialization():

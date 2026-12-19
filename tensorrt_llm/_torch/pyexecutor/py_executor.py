@@ -3236,20 +3236,33 @@ class PyExecutor:
         from tensorrt_llm._torch.moe.fused_moe.communication.base import \
             CheckpointBlockable
 
-        blockers = []
-        for resource in self._mnnvl_checkpoint_resources(
-                list(ExecutorMemoryType)):
+        blockers: set[str] = set()
+
+        def check(resource: object) -> None:
             if not isinstance(resource, CheckpointBlockable):
-                continue
+                return
             reason = resource.checkpoint_blocked_reason()
             if reason is not None:
-                blockers.append(reason)
+                blockers.add(reason)
+
+        for resource in self._mnnvl_checkpoint_resources(
+                list(ExecutorMemoryType)):
+            check(resource)
+
+        # Fused MoE workspaces can veto sleep without MNNVL hooks.
+        for engine in (self.model_engine, self.draft_model_engine):
+            model = getattr(engine, "model", None)
+            if model is None:
+                continue
+            for module in model.modules():
+                workspace = getattr(module, "workspace", None)
+                if workspace is not None:
+                    check(workspace)
 
         if blockers:
             raise ValueError(
                 "sleep_config was requested, but the engine holds a resource that "
-                "cannot be checkpointed: " + "; ".join(sorted(set(blockers))) +
-                ". "
+                "cannot be checkpointed: " + "; ".join(sorted(blockers)) + ". "
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
