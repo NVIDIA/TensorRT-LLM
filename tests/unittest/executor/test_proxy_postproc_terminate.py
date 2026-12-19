@@ -13,6 +13,8 @@ must drop those late responses via ``self._results.get(client_id)`` rather than
 import pickle
 from types import SimpleNamespace
 
+import pytest
+
 from tensorrt_llm.executor.utils import ErrorResponse, PackedResponses
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
@@ -48,12 +50,30 @@ def _make_proxy():
     return proxy
 
 
+class _ErrorLlmResponse:
+    """Minimal response stub matching bindings.executor.Response error semantics."""
+
+    def __init__(self, client_id: int):
+        self.client_id = client_id
+
+    def has_error(self) -> bool:
+        return True
+
+    @property
+    def result(self):
+        raise RuntimeError("error response has no result")
+
+
 def test_late_response_after_terminate_is_dropped_without_keyerror():
     """A response for an already-popped client_id must be dropped, not crash."""
     proxy = _make_proxy()
     proxy._results = {}  # terminate already finalized + popped this client_id
 
-    late = SimpleNamespace(client_id=999, has_error=False, result=SimpleNamespace(is_final=True))
+    late = SimpleNamespace(
+        client_id=999,
+        has_error=lambda: False,
+        result=SimpleNamespace(is_final=True),
+    )
     proxy.result_queue = _FakeResultQueue([late])
 
     # Must not raise KeyError; the dispatch loop stays alive (returns True).
@@ -70,12 +90,31 @@ def test_final_response_is_delivered_and_popped():
     queue = _RecordingQueue()
     proxy._results = {7: SimpleNamespace(queue=queue)}
 
-    resp = SimpleNamespace(client_id=7, has_error=False, result=SimpleNamespace(is_final=True))
+    resp = SimpleNamespace(
+        client_id=7,
+        has_error=lambda: False,
+        result=SimpleNamespace(is_final=True),
+    )
     proxy.result_queue = _FakeResultQueue([resp])
 
     assert proxy.dispatch_result_task() is True
     assert queue.delivered == [resp]
     assert 7 not in proxy._results  # popped on is_final
+
+
+@pytest.mark.cpu_only
+def test_error_response_is_delivered_and_popped_without_reading_result():
+    """An errored LLM response is delivered and popped without reading ``.result``."""
+    proxy = _make_proxy()
+    queue = _RecordingQueue()
+    proxy._results = {7: SimpleNamespace(queue=queue)}
+
+    resp = _ErrorLlmResponse(client_id=7)
+    proxy.result_queue = _FakeResultQueue([resp])
+
+    assert proxy.dispatch_result_task() is True
+    assert queue.delivered == [resp]
+    assert 7 not in proxy._results
 
 
 def test_packed_responses_are_delivered_like_individual_ones():

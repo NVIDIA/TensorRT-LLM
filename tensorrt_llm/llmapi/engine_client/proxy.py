@@ -28,7 +28,8 @@ import weakref
 from copy import copy
 from dataclasses import replace
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Optional,
+                    Tuple, Union)
 
 import torch
 import zmq
@@ -70,7 +71,7 @@ from ...executor.worker_process_monitor import (WorkerProcessIdentity,
 from ...executor.zmq_wire.transport import (StrictProtoWireError,
                                             get_zmq_wire_mode)
 from ..llm_args import TorchLlmArgs
-from ..thinking_budget import ThinkingBudgetLogitsProcessor
+from ..thinking_budget import split_thinking_budget_processor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
@@ -357,6 +358,26 @@ def _validate_serve_engine_prompt_tail(
             "gen_prompt_tail_tokens in strict mode requires protocol v1.2")
 
 
+def _unique_results(
+        results: Iterable[GenerationResult]) -> list[GenerationResult]:
+    return list({id(result): result for result in list(results)}.values())
+
+
+def _unique_result_items(
+        results: Dict[int,
+                      GenerationResult]) -> list[tuple[int, GenerationResult]]:
+    return list({
+        id(result): (getattr(result, "request_id", client_id), result)
+        for client_id, result in list(results.items())
+    }.values())
+
+
+def _signal_terminal_published(result: object) -> None:
+    published = getattr(result, "_postproc_terminal_published", None)
+    if published is not None:
+        published.set()
+
+
 class GenerationExecutorProxy(GenerationExecutor):
     READY_SIGNAL = b"READY"
     WORKER_PROCESS_IDENTITIES_SIGNAL = b"WORKER_PROCESS_IDENTITIES"
@@ -486,7 +507,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 "yellow")
 
         self._results: Dict[int, GenerationResult] = {}
-        self._thinking_requests: dict[int, ProxyThinkingBudget] = {}
+        self._thinking_requests: dict[int, dict[int, ProxyThinkingBudget]] = {}
         self._thinking_lock = threading.Lock()
         # Sticky engine-dead flag: once a worker death is recorded, pending and
         # new requests fail fast with EngineDeadError instead of blocking on a
@@ -671,8 +692,23 @@ class GenerationExecutorProxy(GenerationExecutor):
                 error = EngineDeadError(RuntimeError("Frontend shut down"))
             pool.shutdown(timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
                           error=error)
-            # Requests with no responses yet never reached the pool.
-            for result in list(self._results.values()):
+            # Requests with no responses yet never reached the pool. Clear
+            # proxy mappings before detaching _frontend_postproc_pool so a
+            # still-running dispatch thread (such as an attached frontend)
+            # cannot observe _frontend_postproc_pool is None while a request
+            # remains mapped and bypass pool terminal ownership.
+            thinking_lock = getattr(self, "_thinking_lock", None)
+            if thinking_lock is not None:
+                with thinking_lock:
+                    pending = _unique_results(self._results.values())
+                    self._results.clear()
+                    self._thinking_requests.clear()
+            else:
+                pending = _unique_results(self._results.values())
+                self._results.clear()
+                if hasattr(self, "_thinking_requests"):
+                    self._thinking_requests.clear()
+            for result in pending:
                 pool.fail(result, error, self._retire_postprocessed_result)
             self._frontend_postproc_pool = None
         if self._proto_admin_client is not None:
@@ -688,12 +724,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         if lock is not None:
             with lock:
                 thinking = self._thinking_requests.pop(client_id, None)
-                active_id = (thinking.active_id
-                             if thinking is not None else client_id)
-                if self._results.get(active_id) is result:
-                    self._results.pop(active_id, None)
-                    if self._wire_decode_logged_handles is not None:
-                        self._wire_decode_logged_handles.discard(active_id)
+                active_ids = thinking if thinking is not None else (client_id, )
+                for active_id in active_ids:
+                    if self._results.get(active_id) is result:
+                        self._results.pop(active_id, None)
+                        if self._wire_decode_logged_handles is not None:
+                            self._wire_decode_logged_handles.discard(active_id)
         elif self._results.get(client_id) is result:
             self._results.pop(client_id, None)
             if self._wire_decode_logged_handles is not None:
@@ -808,21 +844,38 @@ class GenerationExecutorProxy(GenerationExecutor):
             if self._engine_dead:
                 return
             self._engine_dead = True
-            pending_results = list(self._results.values())
+            # Capture the postproc pool BEFORE snapshotting _results;
+            # _close_frontend_services() clears _results before detaching
+            # _frontend_postproc_pool, so any result seen here when pool is
+            # None cannot have been owned by a detached pool.
+            pool = self._frontend_postproc_pool
+            if pool is not None:
+                pending_results = _unique_results(self._results.values())
+                pending_items = None
+            else:
+                pending_results = None
+                pending_items = _unique_result_items(self._results)
         dead_error = EngineDeadError(error)
-        pool = self._frontend_postproc_pool
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
-        for result in pending_results:
-            try:
-                if pool is not None:
+        if pool is not None and pending_results is not None:
+            for result in pending_results:
+                try:
                     pool.fail(result, dead_error,
                               self._retire_postprocessed_result)
-                else:
-                    result.queue.put(dead_error)
-            except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
-                pass
+                except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                    pass
+        else:
+            for client_id, result in pending_items or ():
+                try:
+                    try:
+                        result.queue.put(dead_error)
+                    finally:
+                        self._retire_postprocessed_result(client_id, result)
+                        _signal_terminal_published(result)
+                except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                    pass
         # Release the session's exit joins here, not at teardown: interpreter
         # exit joins non-daemon threads before any teardown code runs, so a
         # wedged pool manager thread must be deregistered while user code is
@@ -1052,6 +1105,22 @@ class GenerationExecutorProxy(GenerationExecutor):
     def resource_governor_queue(self):
         return self._resource_governor_queue
 
+    def _cancel_thinking_candidate(self, request_id: int) -> None:
+        try:
+            self._send_request(CancellingRequest(request_id))
+        except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+            logger.debug(
+                f"Unable to cancel thinking-budget candidate {request_id}: {exc}"
+            )
+
+    def _abort_thinking_candidates(
+            self, thinking: dict[int, "ProxyThinkingBudget"]) -> None:
+        for active_id, budget in thinking.items():
+            if not budget.aborted:
+                budget.aborted = True
+                if budget.submitted:
+                    self._cancel_thinking_candidate(active_id)
+
     def abort_request(self, request_id: int) -> None:
         """Abort a request by sending a cancelling request to the request queue.
 
@@ -1066,10 +1135,10 @@ class GenerationExecutorProxy(GenerationExecutor):
             return
         with self._thinking_lock:
             thinking = self._thinking_requests.get(request_id)
-            if thinking is not None:
-                thinking.aborted = True
-                request_id = thinking.active_id
-            self._send_request(CancellingRequest(request_id))
+            if thinking is None:
+                self._send_request(CancellingRequest(request_id))
+                return
+            self._abort_thinking_candidates(thinking)
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
     # path can take up to PROFILE_STOP_TIMEOUT_S while PyExecutor.stop_profile
@@ -1424,35 +1493,70 @@ class GenerationExecutorProxy(GenerationExecutor):
                 result.request_id) if thinking_requests else None
             if thinking is not None:
                 with self._thinking_lock:
-                    if self._results.get(client_id) is not result:
+                    budget = thinking.get(client_id)
+                    if budget is None or self._results.get(
+                            client_id) is not result:
                         release_undelivered_response(res)
                         return
-                    res, cancel, continuation = thinking.consume(res)
-                    if cancel:
-                        self._send_request(CancellingRequest(client_id))
-                    if continuation is not None:
-                        next_id = self._get_next_client_id()
-                        continuation.set_id(next_id)
-                        self._results[next_id] = result
-                        thinking.active_id = next_id
-                        self._results.pop(client_id, None)
-                        try:
-                            if self._send_request(continuation) is False:
-                                raise StrictProtoWireError(
-                                    "Proxy request sender rejected continuation during shutdown"
-                                )
-                        except (OSError, StrictProtoWireError,
-                                zmq.ZMQError) as exc:
-                            self._results.pop(next_id, None)
-                            self._results[client_id] = result
-                            thinking.active_id = client_id
-                            res = ErrorResponse(client_id, str(exc),
-                                                result.request_id)
+                    try:
+                        if self.doing_shutdown:
+                            self._abort_thinking_candidates(thinking)
+                        res, cancel, continuation = budget.consume(res)
+                        if cancel:
+                            self._send_request(CancellingRequest(client_id))
+                        if continuation is not None:
+                            next_id = self._get_next_client_id()
+                            continuation.set_id(next_id)
+                            # Publish the mapping before sending: dispatch can see
+                            # a fast response before acquiring _thinking_lock.
+                            self._results[next_id] = result
+                            thinking[next_id] = budget
+                            try:
+                                if self._send_request(continuation) is False:
+                                    raise StrictProtoWireError(
+                                        "Proxy request sender rejected continuation during shutdown"
+                                    )
+                            except (OSError, StrictProtoWireError,
+                                    zmq.ZMQError):
+                                self._results.pop(next_id, None)
+                                thinking.pop(next_id, None)
+                                raise
+                            self._results.pop(client_id, None)
+                            thinking.pop(client_id)
+                            if self._wire_decode_logged_handles is not None:
+                                self._wire_decode_logged_handles.discard(
+                                    client_id)
+                    except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+                        release_undelivered_response(res)
+                        res = ErrorResponse(client_id, str(exc),
+                                            result.request_id)
                     if res is None:
                         return
-                    if (frontend_postproc is None
-                            and (isinstance(res, ErrorResponse)
-                                 or res.has_error() or res.result.is_final)):
+                    has_error = isinstance(res,
+                                           ErrorResponse) or res.has_error()
+                    if has_error:
+                        for sibling_id in tuple(thinking):
+                            if sibling_id != client_id:
+                                if thinking[sibling_id].submitted:
+                                    self._cancel_thinking_candidate(sibling_id)
+                                self._results.pop(sibling_id, None)
+                                if self._wire_decode_logged_handles is not None:
+                                    self._wire_decode_logged_handles.discard(
+                                        sibling_id)
+                                thinking.pop(sibling_id)
+                    else:
+                        if result.sampling_params.logprobs is None:
+                            res.result.log_probs = None
+                        res.result.sequence_index = budget.sequence_index
+                        if res.result.is_final and len(thinking) > 1:
+                            thinking.pop(client_id)
+                            self._results.pop(client_id, None)
+                            if self._wire_decode_logged_handles is not None:
+                                self._wire_decode_logged_handles.discard(
+                                    client_id)
+                            res.result.is_final = res.result.is_request_done = False
+                    if frontend_postproc is None and (has_error
+                                                      or res.result.is_final):
                         self._thinking_requests.pop(result.request_id, None)
             if frontend_postproc is not None:
                 frontend_postproc.submit(res, result,
@@ -1469,13 +1573,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
             # FIXME: Add type annotations and make 'res' type more homogeneous (e.g.
             #        include PostprocWorker.Output in is_llm_response and unify is_final APIs).
-            if (is_llm_response(res) and res.result.is_final) or isinstance(
+            if (is_llm_response(res) and
+                (res.has_error() or res.result.is_final)) or isinstance(
                     res,
                     ErrorResponse) or (isinstance(res, PostprocWorker.Output)
                                        and res.is_final):
                 self._results.pop(client_id, None)
                 if self._wire_decode_logged_handles is not None:
                     self._wire_decode_logged_handles.discard(client_id)
+                _signal_terminal_published(result)
 
         res = res if isinstance(res, list) else [res]
 
@@ -1588,12 +1694,35 @@ class GenerationExecutorProxy(GenerationExecutor):
         with self._get_admission_lock():
             if getattr(self, "_engine_dead", False):
                 return
+            pool = getattr(self, "_frontend_postproc_pool", None)
             results_map = getattr(self, "_results", None)
             if not results_map:
                 return
-            results = list(results_map.items())
-            results_map.clear()
-        for client_id, result in results:
+            thinking_lock = getattr(self, "_thinking_lock", None)
+            if thinking_lock is not None:
+                with thinking_lock:
+                    pending_items = _unique_result_items(results_map)
+                    results_map.clear()
+                    if hasattr(self, "_thinking_requests"):
+                        self._thinking_requests.clear()
+            else:
+                pending_items = _unique_result_items(results_map)
+                results_map.clear()
+                if hasattr(self, "_thinking_requests"):
+                    self._thinking_requests.clear()
+        if pool is not None:
+            shutdown_err = EngineDeadError(
+                RuntimeError("Executor proxy shut down"))
+            for client_id, result in pending_items:
+                try:
+                    pool.fail(result, shutdown_err,
+                              self._retire_postprocessed_result)
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to deliver shutdown error to request "
+                        f"{client_id}: {e}")
+            return
+        for client_id, result in pending_items:
             try:
                 result.queue.put(
                     ErrorResponse(client_id, 'Executor proxy shut down',
@@ -1604,6 +1733,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 logger.warning(
                     f"Failed to deliver shutdown error to request {client_id}: {e}"
                 )
+            finally:
+                _signal_terminal_published(result)
 
     def _stop_dispatch_thread(self, *, drain: bool) -> bool:
         """Join the result dispatcher before its socket is closed.
@@ -1846,7 +1977,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _abort_all_requests(self):
         # The results can be finished during this loop, so self._results may be changed.
-        for result in list(self._results.values()):
+        for result in _unique_results(self._results.values()):
             result.abort()
 
     def pre_shutdown(self):
@@ -1855,9 +1986,16 @@ class GenerationExecutorProxy(GenerationExecutor):
         logger_debug('Proxy.pre_shutdown...\n', "yellow")
 
         with self._get_admission_lock():
-            if self.doing_shutdown:
-                return
-            self.doing_shutdown = True
+            lock = getattr(self, "_thinking_lock", None)
+            if lock is not None:
+                with lock:
+                    if self.doing_shutdown:
+                        return
+                    self.doing_shutdown = True
+            else:
+                if self.doing_shutdown:
+                    return
+                self.doing_shutdown = True
 
         self._worker_process_monitor.close()
 
@@ -1941,6 +2079,23 @@ class GenerationExecutorProxy(GenerationExecutor):
             if self._request_sender is not None and getattr(
                     self._request_sender, "_closed", False):
                 return False
+        if (isinstance(request, GenerationRequest)
+                and request.sampling_params._begin_suppress_token_ids):
+            # The legacy worker expects the Whisper mask as a Python callback.
+            from ..._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+            request = copy(request)
+            sp = request.sampling_params = copy(request.sampling_params)
+            callbacks = sp.logits_processor
+            if not isinstance(callbacks, (list, tuple)):
+                callbacks = () if callbacks is None else (callbacks, )
+            sp.logits_processor = [
+                *callbacks,
+                _WhisperSuppressTokensLogitsProcessor(
+                    suppress_token_ids=(),
+                    begin_suppress_token_ids=sp._begin_suppress_token_ids)
+            ]
+            sp._begin_suppress_token_ids = ()
         if self._request_sender is None:
             self.request_queue.put(request)
             return True
@@ -2211,46 +2366,72 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         request.set_id(self._get_next_client_id())
         logprob_params = self._get_logprob_params(request)
-        wire_request = request
+        wire_requests = [request]
         thinking = None
         sp = getattr(request, "sampling_params", None)
-        processor = getattr(sp, "logits_processor", None)
-        if getattr(self, "_serve_engine_wire_mode",
-                   "off") == "strict" and isinstance(
-                       processor, ThinkingBudgetLogitsProcessor):
-            if processor.thinking_token_budget < 0:
+        if (getattr(self, "_serve_engine_wire_mode", "off") == "strict"
+                and sp is not None and sp.logits_processor is not None):
+            processor, remaining_processors = split_thinking_budget_processor(
+                sp.logits_processor)
+            if processor is not None:
                 wire_request = copy(request)
-                wire_request.sampling_params = copy(request.sampling_params)
-                wire_request.sampling_params.logits_processor = None
-            else:
-                from .zmq_wire import ProxyThinkingBudget
-                effective_max_tokens = sp.max_tokens
-                if effective_max_tokens is not None:
-                    effective_max_tokens -= len(sp._decoder_output_token_prefix)
-                if self._engine_max_seq_len:
-                    cp_size = getattr(self, "_engine_cp_size", 1) or 1
-                    prompt_len = len(request.prompt_token_ids)
-                    if getattr(self,
-                               "_engine_max_seq_len_counts_whole_sequence",
-                               False):
-                        budgeted_prompt_len = prompt_len
-                    else:
-                        budgeted_prompt_len = int(prompt_len / cp_size)
-                    available = self._engine_max_seq_len - budgeted_prompt_len
-                    effective_max_tokens = (
-                        available if effective_max_tokens is None else min(
-                            effective_max_tokens, available))
-                thinking = ProxyThinkingBudget(request, processor,
-                                               effective_max_tokens)
-                wire_request = thinking.request
+                wire_sp = wire_request.sampling_params = copy(sp)
+                wire_sp.logits_processor = remaining_processors or None
+                wire_requests = [wire_request]
+                if processor.thinking_token_budget >= 0:
+                    from .zmq_wire import ProxyThinkingBudget
+                    ProxyThinkingBudget.validate_request(request)
+                    effective_max_tokens = sp.max_tokens
+                    if effective_max_tokens is not None:
+                        effective_max_tokens -= len(
+                            sp._decoder_output_token_prefix)
+                    if self._engine_max_seq_len:
+                        cp_size = getattr(self, "_engine_cp_size", 1) or 1
+                        prompt_len = len(request.prompt_token_ids)
+                        if getattr(self,
+                                   "_engine_max_seq_len_counts_whole_sequence",
+                                   False):
+                            budgeted_prompt_len = prompt_len
+                        else:
+                            budgeted_prompt_len = int(prompt_len / cp_size)
+                        available = self._engine_max_seq_len - budgeted_prompt_len
+                        effective_max_tokens = (
+                            available if effective_max_tokens is None else min(
+                                effective_max_tokens, available))
+                    wire_request.streaming = True
+                    candidates = wire_sp.best_of or 1
+                    if candidates > wire_sp.n and wire_sp.logprobs is None:
+                        wire_sp.logprobs = 0
+                        wire_sp.logprobs_simple_format = True
+                    wire_sp.n = wire_sp.best_of = 1
+                    for index in range(1, candidates):
+                        child = copy(wire_request)
+                        child.id = None
+                        child.set_id(self._get_next_client_id())
+                        child.sampling_params = copy(wire_sp)
+                        # Each seeded candidate must get a distinct RNG stream.
+                        if wire_sp.seed is not None:
+                            child.sampling_params.seed = (wire_sp.seed +
+                                                          index) % (1 << 64)
+                        child.sampling_params.return_context_logits = False
+                        wire_requests.append(child)
+                    thinking = {
+                        candidate.id:
+                        ProxyThinkingBudget(candidate, processor,
+                                            effective_max_tokens, index)
+                        for index, candidate in enumerate(wire_requests)
+                    }
 
         prev_wire_generated_only = getattr(request, "_wire_generated_only",
                                            False)
-        if wire_request is not request:
+        if wire_requests[0] is not request:
             request._wire_generated_only = True
 
         result = None
-        sent = False
+        submitted = False
+        send_rejected = False
+        shutdown_rejected = False
+        frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
         try:
             result = GenerationResult(
                 request,
@@ -2258,6 +2439,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 executor=self,
                 disaggregated_params=request.disaggregated_params,
                 logprob_params=logprob_params)
+            if frontend_postproc is not None or thinking is not None:
+                result._postproc_terminal_published = threading.Event()
             lock = getattr(self, "_thinking_lock", None)
             with self._get_admission_lock():
                 if self._engine_dead or self._fatal_error is not None:
@@ -2267,14 +2450,16 @@ class GenerationExecutorProxy(GenerationExecutor):
                         if getattr(self, "doing_shutdown", False):
                             raise EngineDeadError(
                                 RuntimeError("Frontend is shutting down"))
-                        self._results[request.id] = result
+                        for candidate in wire_requests:
+                            self._results[candidate.id] = result
                         if thinking is not None:
                             self._thinking_requests[request.id] = thinking
                 else:
                     if getattr(self, "doing_shutdown", False):
                         raise EngineDeadError(
                             RuntimeError("Frontend is shutting down"))
-                    self._results[request.id] = result
+                    for candidate in wire_requests:
+                        self._results[candidate.id] = result
 
             # Close the submit-vs-death race: _mark_engine_dead() runs on the
             # error-monitor thread and its one-shot sweep snapshots _results, so a
@@ -2286,24 +2471,103 @@ class GenerationExecutorProxy(GenerationExecutor):
 
             # Requests that read their full prompt keep it (see prompt_tail.py).
             prompt_tail = getattr(self, "_prompt_tail", None)
-            if prompt_tail is not None:
-                tail = prompt_tail(request)
-                if tail:
-                    wire_request._prompt_tail_tokens = tail
+            if prompt_tail is not None and (tail := prompt_tail(request)):
+                for candidate in wire_requests:
+                    candidate._prompt_tail_tokens = tail
 
+            finalize_unavailable = None
             with nvtx_range_debug("request_queue.put"):
-                sent = self._send_request(wire_request) is not False
+                for candidate in wire_requests:
+                    if thinking is None:
+                        if self._send_request(candidate) is False:
+                            send_rejected = True
+                            break
+                    else:
+                        with self._thinking_lock:
+                            budget = thinking.get(candidate.id)
+                            if (frontend_postproc is not None
+                                    and frontend_postproc.is_finished(result)):
+                                # Postprocessing already finalized this request
+                                # (for example, a hook terminated before
+                                # shutdown began); cancel any still-running
+                                # siblings and preserve the result.
+                                self._abort_thinking_candidates(thinking)
+                                submitted = True
+                                break
+                            if (budget is None or self._results.get(
+                                    candidate.id) is not result):
+                                # Dispatch or postprocessing already retired
+                                # the remaining candidates.
+                                self._abort_thinking_candidates(thinking)
+                                submitted = True
+                                break
+                            if self.doing_shutdown:
+                                self._abort_thinking_candidates(thinking)
+                                shutdown_rejected = True
+                                break
+                            if frontend_postproc is not None:
+                                available, finalize_unavailable = (
+                                    frontend_postproc.claim_unavailable(
+                                        result,
+                                        self._retire_postprocessed_result))
+                                if not available:
+                                    # Postprocessing became unavailable
+                                    # (hook termination, shutdown, or shard
+                                    # exit); cancel any still-running siblings
+                                    # and finalize outside the lock.
+                                    self._abort_thinking_candidates(thinking)
+                                    submitted = True
+                                    break
+                            if budget.aborted:
+                                raise EngineDeadError(
+                                    RuntimeError(
+                                        "Thinking-budget submission was aborted"
+                                    ))
+                            if self._send_request(candidate) is False:
+                                send_rejected = True
+                                break
+                            budget.submitted = True
+                            if frontend_postproc is not None:
+                                available, finalize_unavailable = (
+                                    frontend_postproc.claim_unavailable(
+                                        result,
+                                        self._retire_postprocessed_result))
+                                if not available:
+                                    self._abort_thinking_candidates(thinking)
+                                    submitted = True
+                                    break
+                else:
+                    submitted = True
+            if finalize_unavailable is not None:
+                finalize_unavailable()
         finally:
-            # A request that never reached the worker gets no response.
-            if not sent:
+            # A failed send can leave an earlier candidate or continuation active.
+            if not submitted:
+                already_finished = False
+                if thinking is not None:
+                    with self._thinking_lock:
+                        self._abort_thinking_candidates(thinking)
                 if result is not None:
-                    self._retire_postprocessed_result(request.id, result)
-                if hasattr(request, "_wire_generated_only"):
+                    if frontend_postproc is not None:
+                        already_finished = not frontend_postproc.discard(
+                            result, self._retire_postprocessed_result)
+                    else:
+                        self._retire_postprocessed_result(request.id, result)
+                        _signal_terminal_published(result)
+                if already_finished and (send_rejected or shutdown_rejected):
+                    # Postprocessing already delivered a terminal result while
+                    # this send failed or shutdown started; preserve it instead
+                    # of raising.
+                    submitted = True
+                elif hasattr(request, "_wire_generated_only"):
                     request._wire_generated_only = prev_wire_generated_only
+
+        if not submitted and shutdown_rejected:
+            raise EngineDeadError(RuntimeError("Frontend is shutting down"))
 
         self._handle_background_error()
 
-        if not sent:
+        if not submitted:
             if self._engine_dead or self._fatal_error is not None:
                 raise EngineDeadError(
                     self._fatal_error or
@@ -2532,20 +2796,76 @@ class GenerationExecutorProxy(GenerationExecutor):
             logger.debug(f"Error fetching kv cache capacity via RPC: {e}")
             return {}
 
+    def _get_runtime_metadata(self,
+                              kind: int,
+                              legacy_method: str,
+                              *,
+                              timeout: float | None = None) -> dict | None:
+        from google.protobuf.message import DecodeError
+
+        from ...contracts.engine.v1.bindings import common_pb2, control_pb2
+        from ...executor.zmq_wire import control as _zmq_control
+        from ...executor.zmq_wire.transport import FrameFormatError
+
+        client = self._proto_control_client
+        if client is not None:
+            try:
+                response = client.call(
+                    _zmq_control.ControlMethod.GET_RUNTIME_METADATA,
+                    control_pb2.GetRuntimeMetadataRequest(kind=kind),
+                    timeout=timeout)
+                assert isinstance(response,
+                                  control_pb2.GetRuntimeMetadataResponse)
+                if not response.HasField("json"):
+                    return None
+                return _zmq_control.decode_runtime_metadata(response.json)
+            except _zmq_control.ZmqControlError as exc:
+                # Old workers do not implement this method. Auto mode can
+                # still speak to them on the legacy control lane.
+                if exc.error.code != common_pb2.ERROR_CODE_UNSUPPORTED:
+                    logger.debug(
+                        f"Error fetching runtime metadata via control RPC: {exc}"
+                    )
+                    return None
+            except (OSError, TimeoutError, zmq.ZMQError) as exc:
+                logger.debug(
+                    f"Error fetching runtime metadata via control RPC: {exc}")
+                if self._serve_engine_wire_mode != "auto":
+                    return None
+            except (DecodeError, ValueError, FrameFormatError,
+                    RequestError) as exc:
+                logger.debug(
+                    f"Error fetching runtime metadata via control RPC: {exc}")
+                return None
+            except RuntimeError as exc:
+                if str(exc) != "Control client is closed":
+                    raise
+                logger.debug(
+                    f"Error fetching runtime metadata via control RPC: {exc}")
+                return None
+
+        if self._serve_engine_wire_mode == "strict":
+            return None
+        rpc_client = self.rpc_client
+        if rpc_client is None:
+            return None
+        try:
+            row = getattr(rpc_client, legacy_method)().remote(timeout=timeout)
+            if isinstance(row, str):
+                row = json.loads(row)
+            return row if isinstance(row, dict) else None
+        except (RPCError, ValueError) as exc:
+            logger.debug(f"Error fetching {legacy_method} via RPC: {exc}")
+            return None
+
     def get_openengine_discovery(self) -> dict:
         """Get startup OpenEngine discovery through its dedicated worker RPC."""
-        if self.rpc_client is None:
-            return {}
-        try:
-            discovery = self.rpc_client.fetch_openengine_discovery_async(
-            ).remote(timeout=1.0)
-            if isinstance(discovery, str):
-                discovery = json.loads(discovery)
-            return discovery if isinstance(discovery, dict) else {}
-        except (RPCError, json.JSONDecodeError) as error:
-            logger.debug(
-                f"Error fetching OpenEngine discovery via RPC: {error}")
-            return {}
+        from ...contracts.engine.v1.bindings import control_pb2
+
+        return self._get_runtime_metadata(
+            control_pb2.RUNTIME_METADATA_KIND_OPENENGINE_DISCOVERY,
+            "fetch_openengine_discovery_async",
+            timeout=1.0) or {}
 
     def get_kv_cache_load(self) -> dict:
         """Get a primary/GPU KV cache load snapshot via RPC."""
@@ -2610,16 +2930,12 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_disaggregated_params(self) -> dict:
         """Get disaggregated params from worker runtime via RPC."""
-        if self.rpc_client is None:
-            logger.warning(
-                "RPC client not initialized, cannot get disaggregated params")
-            return {}
-        try:
-            params = self.rpc_client.get_disaggregated_params().remote()
-            return params if isinstance(params, dict) else {}
-        except RPCError as e:
-            logger.warning(f"Error fetching disaggregated params via RPC: {e}")
-            return {}
+        from ...contracts.engine.v1.bindings import control_pb2
+
+        return self._get_runtime_metadata(
+            control_pb2.RUNTIME_METADATA_KIND_DISAGGREGATED_PARAMS,
+            "get_disaggregated_params",
+        ) or {}
 
     def get_data_transceiver_state(self) -> bytes:
         """Get serialized DataTransceiverState from worker runtime via RPC."""
@@ -2642,27 +2958,21 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def get_startup_metrics(self) -> dict | None:
         """Get rank-0 startup metrics, or ``None`` if the RPC is unavailable."""
-        if self.rpc_client is None:
-            logger.warning(
-                "RPC client not initialized, cannot get startup metrics")
-            return None
-        try:
-            metrics = self.rpc_client.get_startup_metrics().remote()
-            return metrics if isinstance(metrics, dict) else None
-        except RPCError as e:
-            logger.warning(f"Error fetching startup metrics via RPC: {e}")
-            return None
+        from ...contracts.engine.v1.bindings import control_pb2
+
+        return self._get_runtime_metadata(
+            control_pb2.RUNTIME_METADATA_KIND_STARTUP_METRICS,
+            "get_startup_metrics",
+        )
 
     def get_engine_config(self) -> dict:
         """Get rank-0 resolved engine config metadata via RPC."""
-        if self.rpc_client is None:
-            return {}
-        try:
-            config = self.rpc_client.get_engine_config().remote()
-            return config if isinstance(config, dict) else {}
-        except RPCError as e:
-            logger.debug(f"Error fetching engine config via RPC: {e}")
-            return {}
+        from ...contracts.engine.v1.bindings import control_pb2
+
+        return self._get_runtime_metadata(
+            control_pb2.RUNTIME_METADATA_KIND_ENGINE_CONFIG,
+            "get_engine_config",
+        ) or {}
 
     def aget_stats(self, timeout: float) -> IterationResult:
         """Get iteration statistics from the runtime via RPC (async).
@@ -2857,7 +3167,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             self._prompt_tail = PromptTailPolicy(prompt_tail)
             logger.info(f"prompt tail trimming on, tail={prompt_tail} "
                         f"(frontend {frontend_id})")
-        self._thinking_requests: dict[int, ProxyThinkingBudget] = {}
+        self._thinking_requests: dict[int, dict[int, ProxyThinkingBudget]] = {}
         self._thinking_lock = threading.Lock()
         self.garbage_collection_gen0_threshold = None
         self.dispatch_result_thread: Optional[ManagedThread] = None
@@ -2943,9 +3253,15 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         return True
 
     def pre_shutdown(self):
-        if self.doing_shutdown:
+        thinking_lock = getattr(self, "_thinking_lock", None)
+        if thinking_lock is None:
+            # A partially initialized frontend cannot have submitted requests.
+            self.doing_shutdown = True
             return
-        self.doing_shutdown = True
+        with thinking_lock:
+            if self.doing_shutdown:
+                return
+            self.doing_shutdown = True
         # Abort this frontend's in-flight requests so the engine frees their
         # slots. Never send the None engine-shutdown sentinel: the launcher
         # frontend owns the engine lifecycle (see the class docstring).
@@ -2959,19 +3275,26 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             # Drain submitted postprocessing tasks, then fail requests whose
             # terminal reply did not arrive before the pool closed.
             error = EngineDeadError(RuntimeError("Attached frontend shut down"))
+            pool = self._frontend_postproc_pool
             self._close_frontend_services(error)
             if hasattr(self, "_thinking_lock"):
                 with self._thinking_lock:
-                    pending = list(self._results.values())
+                    pending = _unique_results(self._results.values())
                     self._results.clear()
                     self._thinking_requests.clear()
                 for result in pending:
+                    if pool is not None:
+                        pool.fail(result, error,
+                                  self._retire_postprocessed_result)
+                        continue
                     try:
                         result.queue.put(error)
                     except AsyncQueue.EventLoopShutdownError:
                         logger.debug(
                             f"Event loop closed for request {result.request_id}"
                         )
+                    finally:
+                        _signal_terminal_published(result)
         # Send the cancels queued by pre_shutdown before the lane goes idle.
         close_err: Optional[BaseException] = None
         try:
