@@ -72,10 +72,14 @@ class PyStartTracker:
         self._outcomes: dict[str, str] = {}  # context -> pytest outcome (outer pytest only)
         self._taints: set[Taint] = set()
         self._diagnostics: dict[str, dict[str, str]] = {}  # process_uid -> {key: value}
-        # co_filename -> absolute source path, or "" if excluded.
+        # co_filename -> canonicalized source path, or "" if excluded.
         self._source_files: dict[str, str] = {}
         self._active = False
         self._save_lock = threading.Lock()  # serialize periodic-thread and atexit saves
+        self._revision = 0
+        self._saved_revision = -1
+        self._saved_pid: Optional[int] = None
+        self._saved_path: Optional[str] = None
         self._suffix = ""
         self._new_suffix()
 
@@ -129,14 +133,19 @@ class PyStartTracker:
         # an os.register_at_fork handler (which is unsafe to run in an MPI/UCX/Ray process's fork).
         self._suffix = f"{socket.gethostname()}.X{secrets.token_urlsafe(6)}"
 
-    def _in_source(self, filename: str) -> bool:
+    def _resolve_source_file(self, filename: str) -> str:
         if not filename or filename[0] == "<" or not filename.endswith(".py"):
-            return False
+            return ""
         absolute = os.path.realpath(filename)
         if not absolute.startswith(self.source_roots):
-            return False
+            return ""
         relative = canonicalize_path(absolute, self.repository_root)
-        return not self.include or any(fnmatchcase(relative, pattern) for pattern in self.include)
+        if self.include and not any(fnmatchcase(relative, pattern) for pattern in self.include):
+            return ""
+        return relative
+
+    def _in_source(self, filename: str) -> bool:
+        return bool(self._resolve_source_file(filename))
 
     # Skip synthetic genexpr / lambda frames. See COLLECTION.md §5.1 for detail.
     _SKIP_QUALNAMES = frozenset(("<genexpr>", "<lambda>"))
@@ -147,13 +156,15 @@ class PyStartTracker:
             filename = code.co_filename
             fn = self._source_files.get(filename)
             if fn is None:
-                fn = self._source_files[filename] = (
-                    os.path.realpath(filename) if self._in_source(filename) else ""
-                )
+                fn = self._source_files[filename] = self._resolve_source_file(filename)
             if fn:
                 qual = code.co_qualname
                 if qual.rpartition(".")[2] not in self._SKIP_QUALNAMES:
-                    self._data.setdefault(self._ctx, set()).add((fn, qual))
+                    bucket = self._data.setdefault(self._ctx, set())
+                    prev_len = len(bucket)
+                    bucket.add((fn, qual))
+                    if len(bucket) != prev_len:
+                        self._revision += 1
         # Disable this code object's PY_START (for this tool) until the next test's restart_events().
         return _MON.DISABLE
 
@@ -186,7 +197,10 @@ class PyStartTracker:
 
     def record_outcome(self, nodeid: Optional[str], outcome: str) -> None:
         """Record a test's pytest outcome (passed/failed/skipped) for the completeness signal."""
-        self._outcomes[nodeid or ""] = outcome
+        key = nodeid or ""
+        if self._outcomes.get(key) != outcome:
+            self._outcomes[key] = outcome
+            self._revision += 1
 
     def note_taint(
         self, process_uid: Optional[str], nodeid: Optional[str], kind: str, reason: str
@@ -198,9 +212,16 @@ class PyStartTracker:
         rows are in doubt, and an empty string (an unidentified subscriber) must not be
         conflated with "this process" -- only ``None`` substitutes ``self.process_uid``.
         """
-        self._taints.add(
-            (self.process_uid if process_uid is None else process_uid, nodeid or "", kind, reason)
+        entry = (
+            self.process_uid if process_uid is None else process_uid,
+            nodeid or "",
+            kind,
+            reason,
         )
+        prev_len = len(self._taints)
+        self._taints.add(entry)
+        if len(self._taints) != prev_len:
+            self._revision += 1
 
     def note_process_diagnostic(self, process_uid: str, facts: Mapping[str, str]) -> None:
         """Record arbitrary ``{key: value}`` facts about another process.
@@ -210,24 +231,40 @@ class PyStartTracker:
         report. See ``ContextServer.diagnostics`` for the current source.
         """
         if process_uid and facts:
-            self._diagnostics.setdefault(process_uid, {}).update(facts)
+            bucket = self._diagnostics.setdefault(process_uid, {})
+            changed = False
+            for key, value in facts.items():
+                if bucket.get(key) != value:
+                    bucket[key] = value
+                    changed = True
+            if changed:
+                self._revision += 1
 
-    def save(self) -> Optional[str]:
+    def save(self, *, only_if_dirty: bool = False) -> Optional[str]:
         # Write a compact per-process SQLite that downstream reducers can union directly.
         # Serialize saves so the periodic-save thread and the atexit final save never race on the
         # shared temp file (a concurrent os.remove(tmp) mid-write surfaces as a sqlite disk I/O error).
         with self._save_lock:
+            pid = os.getpid()
+            revision = self._revision
+            if (
+                only_if_dirty
+                and revision == self._saved_revision
+                and pid == self._saved_pid
+                and self._saved_path is not None
+            ):
+                return self._saved_path
             # Snapshot inside the lock so an older periodic save cannot replace
             # a newer snapshot already acknowledged to the coordinator.
-            snap = self._data.copy()
+            touches = {context: symbols.copy() for context, symbols in self._data.copy().items()}
             outcomes = dict(self._outcomes)
             taints = set(self._taints)
             diagnostics = {uid: dict(facts) for uid, facts in self._diagnostics.items()}
-            if not snap and not outcomes and not taints and not diagnostics:
+            if not touches and not outcomes and not taints and not diagnostics:
                 return None
             os.makedirs(self.data_dir, exist_ok=True)
             path = os.path.join(
-                self.data_dir, f".cbtscov.{self.stage}.{self._suffix}.pid{os.getpid()}.sqlite"
+                self.data_dir, f".cbtscov.{self.stage}.{self._suffix}.pid{pid}.sqlite"
             )
             # Keep in-progress files outside the .cbtscov.* input namespace. A report or archive
             # running concurrently must only ever discover the atomically published final path.
@@ -239,13 +276,16 @@ class PyStartTracker:
                 tmp,
                 stage=self.stage,
                 process_uid=process_uid,
-                touches={context: symbols.copy() for context, symbols in snap.items()},
+                touches=touches,
                 outcomes=outcomes,
                 taints=taints,
                 diagnostics=diagnostics,
                 repository_root=self.repository_root,
             )
             os.replace(tmp, path)
+            self._saved_revision = revision
+            self._saved_pid = pid
+            self._saved_path = path
         return path
 
     def stop(self) -> None:

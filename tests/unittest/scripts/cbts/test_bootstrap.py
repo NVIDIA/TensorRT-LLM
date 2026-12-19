@@ -148,6 +148,178 @@ def test_note_process_diagnostic_round_trips_through_save(tmp_path):
     ]
 
 
+def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, monkeypatch):
+    """Periodic saves skip rewriting when state is clean, and flush every mutation or fork."""
+    import sqlite3
+
+    from cbts.coverage.collection import pystart as pystart_mod
+
+    repo = tmp_path / "repo"
+    pkg = repo / "tensorrt_llm"
+    pkg.mkdir(parents=True)
+    source = pkg / "sample.py"
+    source.write_text("def first():\n    return 1\n\ndef second():\n    return 2\n")
+    namespace: dict[str, object] = {}
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+
+    writes = 0
+    real_write = pystart_mod.write_leaf_database
+
+    def counting_write(*args, **kwargs):
+        nonlocal writes
+        writes += 1
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(pystart_mod, "write_leaf_database", counting_write)
+
+    tracker = PyStartTracker([str(pkg)], str(tmp_path), stage="unit", repository_root=str(repo))
+    tracker.switch_test_context("unit/test_a.py::test_one")
+
+    # Empty tracker has nothing to persist.
+    assert tracker.save(only_if_dirty=True) is None
+    assert writes == 0
+
+    # New touch marks dirty and records a canonicalized repository-relative path.
+    tracker._on_py_start(namespace["first"].__code__, 0)
+    realpath_calls: list[str] = []
+    real_realpath = os.path.realpath
+
+    def counting_realpath(value):
+        realpath_calls.append(str(value))
+        return real_realpath(value)
+
+    old_umask = os.umask(0o002)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os.path, "realpath", counting_realpath)
+            first_path = tracker.save(only_if_dirty=True)
+    finally:
+        os.umask(old_umask)
+    assert first_path is not None
+    assert tracker._source_files[str(source)] == "tensorrt_llm/sample.py"
+    assert realpath_calls == []
+    assert os.stat(first_path).st_mode & 0o777 == 0o644
+    assert writes == 1
+
+    # Repeat touch of the same function or clean periodic save does not rewrite the file.
+    tracker._on_py_start(namespace["first"].__code__, 0)
+    assert tracker.save(only_if_dirty=True) == first_path
+    assert writes == 1
+
+    # Explicit save (only_if_dirty=False) still writes a fresh atomic snapshot.
+    assert tracker.save() == first_path
+    assert writes == 2
+
+    # Each mutating API marks dirty so the next only_if_dirty save persists it.
+    mutations = [
+        lambda: tracker._on_py_start(namespace["second"].__code__, 0),
+        lambda: tracker.record_outcome("unit/test_a.py::test_one", "passed"),
+        lambda: tracker.note_taint(None, "unit/test_a.py::test_one", "incomplete", "r"),
+        lambda: tracker.note_process_diagnostic("worker-1", {"k": "v"}),
+    ]
+    expected_writes = 2
+    for mutate in mutations:
+        mutate()
+        assert tracker.save(only_if_dirty=True) == first_path
+        expected_writes += 1
+        assert writes == expected_writes
+        # Clean again immediately after save.
+        assert tracker.save(only_if_dirty=True) == first_path
+        assert writes == expected_writes
+
+    # Forked child (new PID) writes its own leaf file even when revision is unchanged.
+    child_pid = os.getpid() + 100_000
+    monkeypatch.setattr(os, "getpid", lambda: child_pid)
+    child_path = tracker.save(only_if_dirty=True)
+    assert child_path is not None and child_path != first_path
+    assert f".pid{child_pid}.sqlite" in child_path
+    assert writes == expected_writes + 1
+
+    with sqlite3.connect(child_path) as connection:
+        touches = sorted(
+            connection.execute("SELECT test, file, qualname FROM touch_rows").fetchall()
+        )
+    assert touches == [
+        ("unit/test_a.py::test_one", "tensorrt_llm/sample.py", "first"),
+        ("unit/test_a.py::test_one", "tensorrt_llm/sample.py", "second"),
+    ]
+
+
+def test_periodic_save_does_not_rewrite_leaf_once_touches_stabilize(cbts_env):
+    """The background periodic-save thread skips clean ticks and still flushes later touches."""
+    env, workdir = cbts_env
+    (workdir / "product" / "steady.py").write_text(
+        "def step(x):\n    return x + 1\n\ndef after_idle(x):\n    return x + 2\n"
+    )
+    env["CBTS_PERIODIC_SAVE_SECONDS"] = "0.1"
+    env["CBTS_TEST_ID"] = "unit/test_steady.py::test_loop"
+    env["PYTHONPATH"] = os.pathsep.join([str(workdir / "product"), env["PYTHONPATH"]])
+    probe = textwrap.dedent(f"""
+        import glob, os, sqlite3, time
+        import steady
+
+        def read_qualnames(path):
+            with sqlite3.connect(path) as db:
+                return {{
+                    row[0]
+                    for row in db.execute(
+                        "SELECT qualname FROM touch_rows WHERE test = ?",
+                        ("unit/test_steady.py::test_loop",),
+                    )
+                }}
+
+        steady.step(1)
+        pattern = {str(workdir / ".cbtscov.*.sqlite")!r}
+        deadline = time.monotonic() + 5.0
+        leaf = None
+        while time.monotonic() < deadline:
+            matches = glob.glob(pattern)
+            if matches:
+                candidate = matches[0]
+                if "step" in read_qualnames(candidate):
+                    leaf = candidate
+                    break
+            time.sleep(0.05)
+        assert leaf is not None, "initial periodic save did not land"
+        # Let one more tick settle in case a late startup touch raced with the first save.
+        time.sleep(0.25)
+        stable_stat = os.stat(leaf)
+        stable_sig = (stable_stat.st_ino, stable_stat.st_mtime_ns)
+        # Repeated calls to an already-recorded function across several periodic intervals
+        # must not trigger additional leaf rewrites.
+        for i in range(10):
+            steady.step(i)
+            time.sleep(0.06)
+        after_stat = os.stat(leaf)
+        after_sig = (after_stat.st_ino, after_stat.st_mtime_ns)
+        assert after_sig == stable_sig, f"leaf rewritten while clean: {{stable_sig}} -> {{after_sig}}"
+
+        # A later new touch before shutdown must still be flushed by a subsequent periodic tick,
+        # proving the background worker remained alive through the clean ticks.
+        steady.after_idle(2)
+        flush_deadline = time.monotonic() + 5.0
+        flushed = False
+        while time.monotonic() < flush_deadline:
+            if "after_idle" in read_qualnames(leaf):
+                flushed = True
+                break
+            time.sleep(0.05)
+        assert flushed, "periodic-save worker did not flush a later new touch before shutdown"
+        final_stat = os.stat(leaf)
+        final_sig = (final_stat.st_ino, final_stat.st_mtime_ns)
+        assert final_sig != stable_sig, "leaf stat did not advance after flushing a new touch"
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=workdir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 _ROLE_REPORTER = """
 def test_role(capsys):
     import os, subprocess, sys
