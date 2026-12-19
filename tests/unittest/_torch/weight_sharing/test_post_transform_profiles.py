@@ -34,6 +34,7 @@ from tensorrt_llm._torch.weight_sharing import (
     PostTransformTransferScope,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -100,6 +101,7 @@ def _runtime_config(**overrides: object) -> PostTransformRuntimeConfig:
         # Constrained rows in this file pin full attention, so the base config
         # realizes it; the loader tests default to `None` for real tiny models.
         "sliding_window": "none",
+        "layerwise_quant_algorithm": "none",
     }
     values.update(overrides)
     return PostTransformRuntimeConfig(**values)
@@ -900,6 +902,151 @@ def test_unconstrained_dsa_indexers_admit_every_layout(
             _runtime_config(
                 dsa_indexer_sharing=dsa_indexer_sharing,
                 dsa_indexer_projection_dtype=dsa_indexer_projection_dtype,
+            )
+        )
+        == frozenset()
+    )
+
+
+def _dense_attention() -> nn.Module:
+    attention = nn.Module()
+    attention.sparse_params = None
+    return attention
+
+
+@pytest.mark.parametrize(
+    "attentions, expected",
+    [
+        pytest.param((_dsa(), _shared_dsa()), "dsa", id="dsa"),
+        pytest.param(
+            (_SparseAttention("deepseek_v4", None), _SparseAttention("deepseek_v4", None)),
+            "deepseek_v4",
+            id="deepseek-v4",
+        ),
+        pytest.param(
+            (_dsa(), _SparseAttention("deepseek_v4", None)), None, id="different-algorithms"
+        ),
+        pytest.param((_dense_attention(), _dense_attention()), None, id="dense-attention"),
+        pytest.param((), None, id="no-attention"),
+    ],
+)
+def test_runtime_config_realizes_sparse_attention_algorithm_from_model(
+    attentions: tuple[nn.Module, ...], expected: str | None
+) -> None:
+    runtime_config = PostTransformRuntimeConfig.from_model_config(
+        SimpleNamespace(), model=_model_with_attention(*attentions)
+    )
+
+    assert runtime_config.sparse_attention_algorithm == expected
+
+
+def test_runtime_config_leaves_sparse_attention_algorithm_unrealized_without_model() -> None:
+    runtime_config = PostTransformRuntimeConfig.from_model_config(SimpleNamespace())
+
+    assert runtime_config.sparse_attention_algorithm is None
+
+
+def _expert_quant_configs(*quant_algos: QuantAlgo | None) -> dict[str, QuantConfig]:
+    return {
+        f"model.layers.{layer_idx}.mlp.experts": QuantConfig(quant_algo=quant_algo)
+        for layer_idx, quant_algo in enumerate(quant_algos)
+    }
+
+
+@pytest.mark.parametrize(
+    "quant_config_dict, expected",
+    [
+        pytest.param(None, "none", id="no-layer-configs"),
+        pytest.param({}, "none", id="empty-layer-configs"),
+        pytest.param(
+            _expert_quant_configs(QuantAlgo.W4A16_MXFP4, QuantAlgo.W4A16_MXFP4),
+            QuantAlgo.W4A16_MXFP4.value,
+            id="one-algorithm",
+        ),
+        pytest.param(
+            _expert_quant_configs(QuantAlgo.W4A16_MXFP4, QuantAlgo.W4A8_MXFP4_MXFP8),
+            "mixed",
+            id="different-algorithms",
+        ),
+        pytest.param(_expert_quant_configs(None), "none", id="unquantized-layer"),
+        pytest.param({"model.layers.0.mlp.experts": SimpleNamespace()}, None, id="no-quant-algo"),
+        pytest.param(["not", "a", "dict"], None, id="unknown-container"),
+    ],
+)
+def test_runtime_config_realizes_layerwise_quant_algorithm(
+    quant_config_dict: object, expected: str | None
+) -> None:
+    runtime_config = PostTransformRuntimeConfig.from_model_config(
+        SimpleNamespace(quant_config_dict=quant_config_dict)
+    )
+
+    assert runtime_config.layerwise_quant_algorithm == expected
+
+
+def test_runtime_config_leaves_layerwise_quant_algorithm_unknown_without_layer_configs() -> None:
+    runtime_config = PostTransformRuntimeConfig.from_model_config(SimpleNamespace())
+
+    assert runtime_config.layerwise_quant_algorithm is None
+
+
+@pytest.mark.parametrize(
+    "overrides, expected_dimensions",
+    [
+        pytest.param(
+            {"sparse_attention_algorithm": "dsa"}, {"sparse_attention_algorithm"}, id="dsa"
+        ),
+        pytest.param(
+            {"sparse_attention_algorithm": None}, {"sparse_attention_algorithm"}, id="dense"
+        ),
+        pytest.param(
+            {"layerwise_quant_algorithm": QuantAlgo.W4A8_MXFP4_MXFP8.value},
+            {"layerwise_quant_algorithm"},
+            id="other-expert-format",
+        ),
+        pytest.param(
+            {"layerwise_quant_algorithm": "mixed"},
+            {"layerwise_quant_algorithm"},
+            id="mixed-expert-formats",
+        ),
+        pytest.param(
+            {"layerwise_quant_algorithm": "none"},
+            {"layerwise_quant_algorithm"},
+            id="no-layer-configs",
+        ),
+    ],
+)
+def test_sparse_algorithm_and_layerwise_quant_constraints_reject_other_values(
+    overrides: dict[str, object], expected_dimensions: set[str]
+) -> None:
+    constraints = PostTransformRuntimeConstraints(
+        sparse_attention_algorithms=frozenset({"deepseek_v4"}),
+        layerwise_quant_algorithms=frozenset({QuantAlgo.W4A16_MXFP4.value}),
+    )
+    qualified = {
+        "sparse_attention_algorithm": "deepseek_v4",
+        "layerwise_quant_algorithm": QuantAlgo.W4A16_MXFP4.value,
+    }
+
+    assert constraints.unsupported_dimensions(_runtime_config(**qualified)) == frozenset()
+    assert constraints.unsupported_dimensions(
+        _runtime_config(**{**qualified, **overrides})
+    ) == frozenset(expected_dimensions)
+
+
+@pytest.mark.parametrize(
+    "sparse_attention_algorithm, layerwise_quant_algorithm",
+    [(None, None), ("dsa", "none"), ("deepseek_v4", QuantAlgo.W4A16_MXFP4.value)],
+)
+def test_unconstrained_sparse_algorithm_and_layerwise_quant_admit_every_value(
+    sparse_attention_algorithm: str | None, layerwise_quant_algorithm: str | None
+) -> None:
+    constraints = PostTransformRuntimeConstraints(dtypes=frozenset({"bfloat16"}))
+
+    assert (
+        constraints.unsupported_dimensions(
+            _runtime_config(
+                sparse_attention_algorithm=sparse_attention_algorithm,
+                layerwise_quant_algorithm=layerwise_quant_algorithm,
             )
         )
         == frozenset()

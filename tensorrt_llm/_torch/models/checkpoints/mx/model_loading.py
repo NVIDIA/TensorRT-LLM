@@ -29,6 +29,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModel
 from tensorrt_llm._torch.moe.fused_moe.weight_owner import is_moe_weight_owner
 from tensorrt_llm._torch.weight_sharing import (
     DEEPSEEK_V3_MLA_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1,
+    DEEPSEEK_V4_MXFP4_SM90_POST_TRANSFORM_LAYOUT_ABI_V1,
     GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1,
     LLAMA_POST_TRANSFORM_LAYOUT_ABI_V1,
     MISTRAL_DENSE_POST_TRANSFORM_LAYOUT_ABI_V1,
@@ -217,6 +218,28 @@ _MX_GLM5_FP8_BLOCK_SM90_CUTLASS_RUNTIME_CONSTRAINTS = replace(
     dsa_indexer_sharing=frozenset({False}),
     dsa_indexer_projection_dtypes=frozenset({"float32"}),
 )
+# DeepSeek-V4 runs its own sparse attention (`deepseek_v4`) and MoE in every
+# layer, with YaRN RoPE that the attention op fuses. On SM90 the model forces
+# the `fp8_ds_mla` KV cache, which the runtime config reports as `FP8`, and its
+# FP8 Linears keep the checkpoint layout. Each routed-expert layer has its own
+# MXFP4 quant config beside the global FP8 config. On SM90 the CUTLASS pin
+# realizes those experts as W4A16 MXFP4, the
+# `trtllm.cutlass.grouped_gemm.w4a16_mxfp4` leaf, which packs them while
+# loading. V4 never reads `first_k_dense_replace` or `moe_layer_freq`, so those
+# dimensions stay unconstrained.
+_MX_DEEPSEEK_V4_MXFP4_SM90_CUTLASS_RUNTIME_CONSTRAINTS = replace(
+    _with_fp8_block_scale_weights(_MX_BF16_DENSE_RUNTIME_CONSTRAINTS, {90}),
+    kv_cache_quant_algorithms=frozenset({QuantAlgo.FP8.value}),
+    layerwise_quantization=frozenset({True}),
+    layerwise_quant_algorithms=frozenset({QuantAlgo.W4A16_MXFP4.value}),
+    sparse_attention_enabled=frozenset({True}),
+    sparse_attention_algorithms=frozenset({"deepseek_v4"}),
+    rope_types=frozenset({"yarn"}),
+    moe_backends=frozenset({"CUTLASS"}),
+    moe_tp_sizes=frozenset({1, 2}),
+    moe_ep_sizes=frozenset({1, 2}),
+    moe_cluster_sizes=frozenset({1}),
+)
 
 # Root classes are named rather than held, so this table costs no model-zoo
 # import; qualify() resolves only the profile whose class name matches the
@@ -381,6 +404,19 @@ MX_POST_TRANSFORM_PROFILE_REGISTRY = PostTransformProfileRegistry(
             transform_abi_id=GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1,
             transfer_scope=PostTransformTransferScope.TARGET_MODEL,
             runtime_constraints=_MX_GLM5_FP8_BLOCK_SM90_CUTLASS_RUNTIME_CONSTRAINTS,
+        ),
+        PostTransformProfile(
+            profile_id="deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1",
+            root_model_class=LazyRootModelIdentity(
+                "tensorrt_llm._torch.models.modeling_deepseekv4", "DeepseekV4ForCausalLM"
+            ),
+            architecture="DeepseekV4ForCausalLM",
+            model_type="deepseek_v4",
+            speculative_mode=None,
+            protocol_version=MX_STAGED_RECEIVER_TRANSFORM_PROTOCOL_VERSION,
+            transform_abi_id=DEEPSEEK_V4_MXFP4_SM90_POST_TRANSFORM_LAYOUT_ABI_V1,
+            transfer_scope=PostTransformTransferScope.TARGET_MODEL,
+            runtime_constraints=_MX_DEEPSEEK_V4_MXFP4_SM90_CUTLASS_RUNTIME_CONSTRAINTS,
         ),
     )
 )

@@ -416,6 +416,50 @@ _MX_CASES = (
         # Each role holds about 10 GiB per GPU.
         marks=[pytest.mark.skip_less_device(4), skip_no_hopper],
     ),
+    # DeepSeek-V4-Flash does not fit one Hopper GPU, so every role loads only the
+    # first four of its 43 decoder layers. They hold every layer type: two
+    # window-only layers, one with compression ratio 4 and an indexer, and one
+    # with compression ratio 128. The first three layers route by hash.
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_DEEPSEEK_V4_MODEL",
+            default_model_subdir="DeepSeek-V4-Flash",
+            repository_cache_prefix="models--trtllm-mx-e2e--deepseek-v4-mxfp4-tp1",
+            tp_size=1,
+            moe_disable_finalize_fusion=True,
+            model_kwargs={"num_hidden_layers": 4},
+        ),
+        id="deepseek-v4-mxfp4-tp1",
+        # Each role holds about 15 GiB on one GPU.
+        marks=[pytest.mark.skip_less_device(2), skip_no_hopper],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_DEEPSEEK_V4_MODEL",
+            default_model_subdir="DeepSeek-V4-Flash",
+            repository_cache_prefix="models--trtllm-mx-e2e--deepseek-v4-mxfp4-tp2",
+            tp_size=2,
+            moe_disable_finalize_fusion=True,
+            model_kwargs={"num_hidden_layers": 4},
+        ),
+        id="deepseek-v4-mxfp4-tp2",
+        # Each role holds about 8 GiB per GPU.
+        marks=[pytest.mark.skip_less_device(4), skip_no_hopper],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_DEEPSEEK_V4_MODEL",
+            default_model_subdir="DeepSeek-V4-Flash",
+            repository_cache_prefix="models--trtllm-mx-e2e--deepseek-v4-mxfp4-tp2-ep2",
+            tp_size=2,
+            moe_ep_size=2,
+            moe_disable_finalize_fusion=True,
+            model_kwargs={"num_hidden_layers": 4},
+        ),
+        id="deepseek-v4-mxfp4-tp2-ep2",
+        # Each role holds about 8 GiB per GPU.
+        marks=[pytest.mark.skip_less_device(4), skip_no_hopper],
+    ),
 )
 
 

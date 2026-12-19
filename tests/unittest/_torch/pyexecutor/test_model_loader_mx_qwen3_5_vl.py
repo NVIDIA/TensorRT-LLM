@@ -241,6 +241,7 @@ def _qwen3_5_vl_runtime_config(**overrides: object) -> PostTransformRuntimeConfi
         "rope_type": "mrope",
         "rope_fusion": False,
         "sliding_window": None,
+        "layerwise_quant_algorithm": "none",
     }
     values.update(overrides)
     return PostTransformRuntimeConfig(**values)
