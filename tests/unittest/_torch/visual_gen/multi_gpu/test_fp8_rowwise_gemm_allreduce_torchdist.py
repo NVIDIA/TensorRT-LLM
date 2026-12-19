@@ -9,7 +9,7 @@ NCCL CUDA backends as VisualGen uses.
 
 Every (stream, width, dtype, tactic) and every prepared binding keeps one of the
 device's 16 GEMM + all-reduce workspace slots for the life of the process, so the
-checks are split across spawned workers that each stay within that budget.
+checks are split across workers that each run on fresh ranks and stay within that budget.
 """
 
 import os
@@ -19,7 +19,6 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import Fp8RowwiseGemmAllreduceRunner
 from tensorrt_llm._torch.modules.linear import FP8RowwiseLinearMethod, Linear, TensorParallelMode
@@ -31,21 +30,14 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ._worker_pool import run_distributed
+
 _WORKER_ENV = {
     "TLLM_DISABLE_MPI": "1",
     "TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED": "1",
 }
 
 DTYPES = (torch.bfloat16, torch.float16)
-
-
-def _init_dist(rank: int, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    os.environ["RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(world_size)
-    torch.cuda.set_device(rank)
-    dist.init_process_group(backend="cuda:nccl,cpu:gloo", rank=rank, world_size=world_size)
 
 
 def _rowwise_config() -> QuantConfig:
@@ -196,6 +188,7 @@ def _run_rejections(rank: int, world_size: int) -> None:
     with pytest.raises(RuntimeError, match="BF16 or FP16 output"):
         torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(torch.float32, process_group.boxed())
     group = dist.new_group(backend="nccl")
+    assert isinstance(group, dist.ProcessGroup)
     try:
         with pytest.raises(RuntimeError, match="CPU collective backend"):
             torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(torch.bfloat16, group.boxed())
@@ -295,8 +288,9 @@ def _run_matches_unfused(rank: int) -> None:
 
 
 def _run_stream_ordering(rank: int) -> None:
-    """Queued launches without a host sync, and one on a side stream, read their own inputs."""
-    act, weight, act_scale, weight_scale = _exact_operands(64, 1024, 1280, 7 + rank)
+    """Queued launches without a host sync, and launches on two streams, read their own inputs."""
+    # 4096 rows give every call a persistent grid that fills all SMs (see the two-stream check).
+    act, weight, act_scale, weight_scale = _exact_operands(4096, 1024, 1280, 7 + rank)
     partial = _partial(act, weight, act_scale, weight_scale)
     factors = (1.0, 2.0, -0.5)
     expected = [_reduced(partial * factor, torch.bfloat16) for factor in factors]
@@ -307,12 +301,28 @@ def _run_stream_ordering(rank: int) -> None:
     for output, reference in zip(outputs, expected):
         torch.testing.assert_close(output, reference, rtol=0, atol=0)
 
+    # Unprepared calls bind a workspace per stream: warm the side stream first.
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         output = _gemm_allreduce(act, weight, act_scale, weight_scale, torch.bfloat16)
     torch.cuda.current_stream().wait_stream(stream)
     torch.testing.assert_close(output, expected[0], rtol=0, atol=0)
+
+    # Both streams wait for the inputs, not for each other's call. The delay on even ranks
+    # outlasts the host all-gather that every unprepared call runs before it launches. Unless
+    # the op orders the launches, even ranks fill the device with the default stream's call
+    # while odd ranks fill it with the side stream's, and the ranks hang until the deadline.
+    scales = [act_scale * factor for factor in factors[1:]]
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        if rank % 2 == 0:
+            torch.cuda._sleep(50_000_000)
+        side_output = _gemm_allreduce(act, weight, scales[0], weight_scale, torch.bfloat16)
+    default_output = _gemm_allreduce(act, weight, scales[1], weight_scale, torch.bfloat16)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.testing.assert_close(side_output, expected[1], rtol=0, atol=0)
+    torch.testing.assert_close(default_output, expected[2], rtol=0, atol=0)
 
 
 def _run_cuda_graph(rank: int, cleanup: ExitStack) -> None:
@@ -457,10 +467,9 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
         torch.testing.assert_close(output.reshape(-1, out_features), expected, rtol=0, atol=0)
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int) -> None:
     cleanup = ExitStack()
     try:
-        _init_dist(rank, world_size, port)
         _run_rejections(rank, world_size)
         _run_exact(rank)
         _run_matches_unfused(rank)
@@ -470,10 +479,9 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         _run_linear_gates(rank, world_size)
         _run_visual_gen_linear(rank, world_size, cleanup)
     finally:
-        # NCCL communicator finalization waits for captured graphs to release it.
+        # The pool destroys the process groups later; NCCL communicator finalization waits for
+        # captured graphs to release it.
         cleanup.close()
-        if dist.is_initialized():
-            dist.destroy_process_group()
 
 
 def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
@@ -564,10 +572,42 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
             assert linear.use_fused_gemm_allreduce
 
 
-def _prepared_worker(rank: int, world_size: int, port: int) -> None:
+def _run_subgroup_bias(rank: int, world_size: int) -> None:
+    """On a group of the last two ranks, its rank 0 adds the bias, not global rank 0."""
+    members = [world_size - 2, world_size - 1]
+    # Every rank creates the group; the runner needs its CPU backend.
+    group = dist.new_group(members, backend="cuda:nccl,cpu:gloo")
+    if rank not in members:
+        return
+    assert isinstance(group, dist.ProcessGroup)
+    try:
+        n = 192
+        # Each member builds both members' operands to form the group sum without a
+        # collective. Every rank passes its own bias; only the first member's is added.
+        operands = [_exact_operands(17, n, 144, 61 + member) for member in members]
+        biases = [_exact_bias(n, torch.bfloat16) + member for member in members]
+        total = _partial(*operands[0]) + _partial(*operands[1]) + biases[0].double()
+        expected = total.to(torch.bfloat16)
+        assert torch.equal(expected.double(), total)
+        runner = Fp8RowwiseGemmAllreduceRunner(torch.bfloat16, group, torch.device("cuda"))
+        assert runner.prepare(n)
+        index = members.index(rank)
+        output = torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
+            *operands[index],
+            torch.bfloat16,
+            group.group_name,
+            biases[index],
+            -1,
+            runner._prepared_token,
+        )
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group(group)
+
+
+def _prepared_worker(rank: int, world_size: int) -> None:
     cleanup = ExitStack()
     try:
-        _init_dist(rank, world_size, port)
         group_name = dist.group.WORLD.group_name
         raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
             torch.bfloat16, dist.group.WORLD.boxed()
@@ -660,6 +700,8 @@ def _prepared_worker(rank: int, world_size: int, port: int) -> None:
 
         torch.testing.assert_close(fused(act, act_scale), replayed[0], rtol=0, atol=0)
 
+        if world_size >= 4:
+            _run_subgroup_bias(rank, world_size)
         if world_size == 2:
             capacity = torch.ops.trtllm.gemm_allreduce_workspace_size()
             row_bytes = n * torch.bfloat16.itemsize
@@ -682,21 +724,21 @@ def _prepared_worker(rank: int, world_size: int, port: int) -> None:
             _run_prepared_linear(rank, world_size, n, k)
     finally:
         cleanup.close()
-        if dist.is_initialized():
-            dist.destroy_process_group()
 
 
-def _workspace_limit_worker(rank: int, port: int) -> None:
+def _workspace_limit_worker(rank: int, world_size: int) -> None:
+    assert world_size == 2
     cleanup = ExitStack()
     try:
-        _init_dist(rank, 2, port)
-        # Width 60 fails to prepare (every run needs N % 8 == 0) without taking a slot, so
-        # all 16 width-64 bindings below still fit.
+        # Widths 60 and 2**32 + 64 fail to prepare (every run needs N % 8 == 0 and an int N)
+        # without taking a slot, so all 16 width-64 bindings below still fit.
         raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
             torch.bfloat16, dist.group.WORLD.boxed()
         )
         with pytest.raises(RuntimeError, match="N % 8"):
             raw.prepare_gemm(60, rank, -1)
+        with pytest.raises(RuntimeError, match="INT_MAX"):
+            raw.prepare_gemm(2**32 + 64, rank, -1)
         act, weight, act_scale, weight_scale = _exact_operands(1, 64, 128, 3 + rank)
         expected = _reduced(_partial(act, weight, act_scale, weight_scale), torch.bfloat16)
         stream = torch.cuda.Stream()
@@ -750,8 +792,20 @@ def _workspace_limit_worker(rank: int, port: int) -> None:
         torch.testing.assert_close(captured, expected, rtol=0, atol=0)
     finally:
         cleanup.close()
-        if dist.is_initialized():
-            dist.destroy_process_group()
+
+
+def _run_on_fresh_ranks(world_size: int, worker) -> None:
+    # Workspace bindings outlive the pool's reset between tests, so every worker gets fresh
+    # ranks with their own slots. Spawned imports inherit these flags; collection and other
+    # tests do not.
+    with patch.dict(os.environ, _WORKER_ENV):
+        run_distributed(
+            world_size,
+            worker,
+            dist_backend="cuda:nccl,cpu:gloo",
+            reuse=False,
+            preload=("tensorrt_llm",),
+        )
 
 
 def _run_multi_gpu(world_size: int) -> None:
@@ -762,30 +816,15 @@ def _run_multi_gpu(world_size: int) -> None:
     if not ipc_nvls_supported():
         pytest.skip("NVLS multicast is not supported")
 
-    from ._visual_gen_dist_utils import spawn_with_retry
-
-    # Spawned imports inherit these flags; collection and other tests do not.
-    with patch.dict(os.environ, _WORKER_ENV):
-        spawn_with_retry(
-            lambda port: mp.spawn(
-                _prepared_worker, args=(world_size, port), nprocs=world_size, join=True
-            )
-        )
-        spawn_with_retry(
-            lambda port: mp.spawn(_worker, args=(world_size, port), nprocs=world_size, join=True)
-        )
+    _run_on_fresh_ranks(world_size, _prepared_worker)
+    _run_on_fresh_ranks(world_size, _worker)
 
 
 @pytest.mark.gpu2
 def test_fp8_rowwise_gemm_allreduce_two_ranks() -> None:
     _run_multi_gpu(world_size=2)
     # Exhaust the process-lifetime slots in fresh workers.
-    from ._visual_gen_dist_utils import spawn_with_retry
-
-    with patch.dict(os.environ, _WORKER_ENV):
-        spawn_with_retry(
-            lambda port: mp.spawn(_workspace_limit_worker, args=(port,), nprocs=2, join=True)
-        )
+    _run_on_fresh_ranks(2, _workspace_limit_worker)
 
 
 @pytest.mark.gpu4
