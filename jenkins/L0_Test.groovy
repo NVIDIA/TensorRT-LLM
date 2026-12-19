@@ -357,6 +357,16 @@ COMMON_SSH_OPTIONS = Utils.DEFAULT_CUSTOM_SSH_OPTIONS
 // Per-stage CBTS coverage exclusions applied on top of the upstream eligibility decision.
 CBTS_EXCLUDE_STAGES = [] as Set
 
+// Every stage that runLLMTestlistWithSbatch runs loads the JIT kernels of earlier runs
+// (tensorrt_llm/kernel_cache.py) from the store of its Slurm cluster, which the Jenkins
+// environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names: comma-separated <cluster>=<directory>
+// entries, each a directory that exists on every node of the cluster and that only the CI user can
+// write to. Only the stages of post-merge pipelines add their kernels to it, and no stage removes
+// any: `python3 -I tensorrt_llm/kernel_cache.py prune` does, from a job of its own. Stages on other
+// clusters share nothing.
+// Where the store is mounted in the test container.
+KERNEL_CACHE_STORE_MOUNT = "/trtllm_ci_kernel_cache_store"
+
 def isInfraDryRun() {
     return testFilter[(INFRA_DRY_RUN)] ?: false
 }
@@ -2108,6 +2118,70 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
     return mounts
 }
 
+// Returns the store directory that TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names for the Slurm cluster,
+// or null when it names none.
+def getKernelCacheHostDir(String clusterName)
+{
+    def setting = env.TRTLLM_CI_KERNEL_CACHE_HOST_DIRS?.toString()?.trim()
+    if (!setting || !clusterName) {
+        return null
+    }
+    for (entry in setting.tokenize(",")) {
+        def parts = entry.tokenize("=")
+        if (parts.size() != 2 || parts[0].trim() != clusterName) {
+            continue
+        }
+        def hostDir = parts[1].trim()
+        if (!(hostDir ==~ /(\/[A-Za-z0-9_][A-Za-z0-9._-]*)+/)) {
+            echo "WARNING: Ignoring the kernel cache store '${hostDir}' of cluster ${clusterName}: not an absolute path of [A-Za-z0-9._-] names."
+            return null
+        }
+        return hostDir
+    }
+    return null
+}
+
+// Returns the container mount and the launch-script exports with which a stage on the Slurm
+// cluster loads the JIT kernels of the cluster's store (jenkins/scripts/slurm_kernel_cache.sh),
+// or null when the cluster has no store. A stage of a post-merge pipeline also adds its kernels;
+// any other stage, such as a post-merge stage that a pull request runs, gets the store read-only
+// and no run name, so it only loads.
+def getKernelCacheLaunch(String stageName, String clusterName)
+{
+    if (isInfraDryRun()) {
+        return null
+    }
+    def hostDir = getKernelCacheHostDir(clusterName)
+    if (!hostDir) {
+        return null
+    }
+    def exports = [
+        "export TRTLLM_CI_KERNEL_CACHE_STORE=${KERNEL_CACHE_STORE_MOUNT}",
+        "export TRTLLM_CI_KERNEL_CACHE_SCOPE=${stageName}",
+    ]
+    // L0_MergeRequest.groovy sets the post-merge build number in post-merge jobs only.
+    def postMergeBuildNumber = globalVars[POST_MERGE_BUILD_NUMBER]?.toString()
+    // DO NOT MERGE: to test the store before this pull request merges, its pre-merge jobs add their
+    // kernels too, under their own build number. Revert this before the merge.
+    if (!(postMergeBuildNumber ==~ /\d+/) && env.BUILD_NUMBER?.toString() ==~ /\d+/) {
+        postMergeBuildNumber = env.BUILD_NUMBER.toString()
+    }
+    if (!(postMergeBuildNumber ==~ /\d+/)) {
+        return [
+            mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}:ro",
+            exports: exports.join("\n"),
+        ]
+    }
+    // The run name starts with the post-merge build number, which tests/integration/defs/perf/
+    // test_perf_sanity.py reports.
+    def jobName = (env.JOB_NAME ?: "job").replaceAll(/[^A-Za-z0-9._-]/, "_")
+    exports.add("export TRTLLM_CI_KERNEL_CACHE_NAME=${postMergeBuildNumber}-${jobName}")
+    return [
+        mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}",
+        exports: exports.join("\n"),
+    ]
+}
+
 // Returns the path of the read helper, jenkins/scripts/fetch_build_artifact.sh from the run's
 // commit, in the node's temporary directory, which workspace resets and package extraction leave
 // alone. Unstashes it there the first time.
@@ -2693,6 +2767,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Generate Job Launch Script
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
+                def kernelCache = getKernelCacheLaunch(stageName, partition.clusterName)
+                if (kernelCache) {
+                    mounts += ",${kernelCache.mount}"
+                }
                 // Request one Slurm segment for multi-node disaggregated/aggregated perf-sanity
                 // and SingleNvlinkDomain stages; the cluster defines its topology constraints.
                 String[] taskArgs = getNodeArgs(nodeCount, gpuCount, disaggMultiNodeMode || aggMultiNodeMode || singleNvlinkDomainMode)
@@ -2858,6 +2936,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
                     "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
+                if (kernelCache) {
+                    envExportStatements += "\n${kernelCache.exports}"
+                }
 
                 def scriptLaunchPrefix = """#!/bin/bash
                     #SBATCH ${exemptionComment}

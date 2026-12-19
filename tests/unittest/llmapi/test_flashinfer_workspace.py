@@ -40,6 +40,7 @@ def _isolate_flashinfer_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         _FLASHINFER_ISOLATION_ENV,
         _FLASHINFER_MANAGED_ENV,
         "TRTLLM_CACHE_DIR",
+        "TRTLLM_KERNEL_CACHE_DIR",
     ):
         monkeypatch.delenv(name, raising=False)
 
