@@ -330,6 +330,50 @@ _MX_CASES = (
         # Each role holds roughly 33 GiB of BF16 weights per GPU.
         marks=[pytest.mark.skip_less_device(4), pytest.mark.skip_less_device_memory(45000)],
     ),
+    # The TP=4 rows qualify the three MoE partitions of TP=4. Each role holds
+    # roughly 17 GiB of BF16 weights per GPU, and with two KV heads each KV
+    # head sits on two ranks.
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN3_5_MOE_MODEL",
+            default_model_subdir="Qwen3.5-35B-A3B",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen3_5-moe-tp4",
+            tp_size=4,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+        ),
+        id="qwen3_5-moe-bf16-tp4",
+        # MoE TP=4.
+        marks=[pytest.mark.skip_less_device(8), pytest.mark.skip_less_device_memory(25000)],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN3_5_MOE_MODEL",
+            default_model_subdir="Qwen3.5-35B-A3B",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen3_5-moe-tp4-ep2",
+            tp_size=4,
+            moe_ep_size=2,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+        ),
+        id="qwen3_5-moe-bf16-tp4-ep2",
+        # MoE TP=2 x MoE EP=2.
+        marks=[pytest.mark.skip_less_device(8), pytest.mark.skip_less_device_memory(25000)],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN3_5_MOE_MODEL",
+            default_model_subdir="Qwen3.5-35B-A3B",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen3_5-moe-tp4-ep4",
+            tp_size=4,
+            moe_ep_size=4,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+        ),
+        id="qwen3_5-moe-bf16-tp4-ep4",
+        # MoE EP=4.
+        marks=[pytest.mark.skip_less_device(8), pytest.mark.skip_less_device_memory(25000)],
+    ),
     # GLM-5-FP8 needs eight H200 GPUs per instance, so every role loads only the
     # first four of its 78 decoder layers: the three dense layers and one MoE layer.
     pytest.param(
