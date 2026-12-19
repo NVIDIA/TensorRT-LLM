@@ -156,33 +156,47 @@ def vision_encoder_forward(self,
         target_dtype = self.img_projection.bias.dtype
 
     # Inference with SigLip Vision Encoder.
-    batch_size = input_embeds.shape[0]
-    input_embeds = input_embeds.flatten(0, 1)
-    flatten_img_attn_mask = image_attention_mask.to(torch.bool).flatten(0, 1)
+    batch_size, max_crops = input_embeds.shape[:2]
+    base_resolution = self.crop_size
+    crop_counts = [max_crops] * batch_size
+    if (batch_size > 1 and not _is_torch_compile()
+            and isinstance(image_sizes, torch.Tensor)
+            and image_sizes.device.type == "cpu"):
+        # Each image has one global crop followed by its local crop grid.
+        crop_counts = [
+            1 + (h // base_resolution) * (w // base_resolution)
+            for h, w in image_sizes.tolist()
+        ]
+
+    if min(crop_counts) < max_crops:
+        input_embeds = torch.cat(
+            [image[:n] for image, n in zip(input_embeds, crop_counts)])
+        flat_mask = torch.cat(
+            [mask[:n] for mask, n in zip(image_attention_mask, crop_counts)])
+    else:
+        input_embeds = input_embeds.flatten(0, 1)
+        flat_mask = image_attention_mask.flatten(0, 1)
     img_features = self.get_img_features(input_embeds,
-                                         attention_mask=flatten_img_attn_mask)
+                                         attention_mask=flat_mask.bool())
 
     # Reshape and combine global/sub image features.
-    base_resolution = self.crop_size
     base_feat_height_reduction = self.base_feat_height_reduction
     base_feat_height = self.base_feat_height_target
-    img_features = img_features.view(batch_size, -1,
-                                     base_feat_height * base_feat_height,
-                                     self.image_dim_out)
+    features_per_image = img_features.split(crop_counts)
     C = self.image_dim_out
     H = base_feat_height
     rh = base_feat_height_reduction
     _h1 = H // rh
     _fused_dim = rh * rh * C
     output_imgs, output_len = [], []
-    for batch_idx in range(batch_size):
+    for batch_idx, features in enumerate(features_per_image):
         h, w = image_sizes[batch_idx]
         h = h // base_resolution
         w = w // base_resolution
         B_ = h * w
 
         # Global image features.
-        global_image_feature = img_features[batch_idx, :1]
+        global_image_feature = features[:1]
         global_image_feature = global_image_feature.reshape(1, H, H, C)
         global_image_feature = global_image_feature.reshape(
             1, _h1, rh, _h1, rh, C)
@@ -194,7 +208,7 @@ def vision_encoder_forward(self,
                                          dim=2).reshape(1, -1, _fused_dim)
 
         # Sub image features.
-        sub_image_feature = img_features[batch_idx, 1:(1 + B_)]
+        sub_image_feature = features[1:(1 + B_)]
         sub_image_feature = sub_image_feature.reshape(B_, H, H, C)
         sub_image_feature = sub_image_feature.reshape(B_, _h1, rh, _h1, rh, C)
         sub_image_feature = sub_image_feature.permute(0, 1, 3, 2, 4, 5)
