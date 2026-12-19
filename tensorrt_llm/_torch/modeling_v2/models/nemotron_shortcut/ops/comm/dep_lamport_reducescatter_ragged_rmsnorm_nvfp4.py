@@ -25,7 +25,8 @@ class DepLamportReducescatterRaggedRmsnormNvfp4(OpWrapper):
     note = (
         "Default `wire_bf16=False` transmits FP32 partials across all ranks. Opting into "
         "`wire_bf16=True` rounds remote peer partials to BF16 before summation, trading precision "
-        "for 2x lower wire bandwidth; all ranks must pass the same `wire_bf16` value."
+        "for 2x lower wire bandwidth; all ranks must pass the same `wire_bf16` value. Returns "
+        "128x4 swizzled block scales and uses `rcp.approx.ftz` to match native CUDA `fp4_quantize`."
     )
 
     def __call__(

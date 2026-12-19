@@ -19,6 +19,11 @@ class DepLamportReducescatterRmsnormFp8(OpWrapper):
     ARCHS = frozenset(Arch)
     CELLS = (Cell(why="batched DEP decode RS+RMSNorm+FP8", spec=dict(rows=4, latent=128)),)
 
+    note = (
+        "All TP ranks and downstream consumers must pass the identical calibrated `fp8_scale`. "
+        "Quantization multiplies by `1.0 / fp8_scale` to match native TRT-LLM static FP8 kernels."
+    )
+
     def __call__(
         self,
         mixed: torch.Tensor,
@@ -45,7 +50,8 @@ class DepLamportReducescatterRmsnormFp8(OpWrapper):
         out_bf16 = dep_lamport_reducescatter_rmsnorm.reference(
             rank_partials, norm_weight, eps, rank
         )
-        scaled = out_bf16.float() / fp8_scale.float()
+        inv_scale = 1.0 / fp8_scale.float().reshape(())
+        scaled = out_bf16.float() * inv_scale
         q = torch.where(scaled == scaled, scaled.clamp(-448.0, 448.0), scaled).to(
             torch.float8_e4m3fn
         )

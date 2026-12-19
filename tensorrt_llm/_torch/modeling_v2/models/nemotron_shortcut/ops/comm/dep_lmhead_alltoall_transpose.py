@@ -42,6 +42,7 @@ class DepLmHeadAlltoallTranspose(OpWrapper):
         return torch.cat([shard[s0:s1] for shard in rank_shards], dim=1)
 
     def is_valid(self, shard_out: torch.Tensor, lam: DepLmHeadLamport) -> None:
+        assert lam.a2a is not None
         assert shard_out.is_cuda and shard_out.ndim == 2
         assert shard_out.dtype in (torch.bfloat16, torch.float16, torch.float32)
         assert shard_out.shape[0] % lam.world == 0

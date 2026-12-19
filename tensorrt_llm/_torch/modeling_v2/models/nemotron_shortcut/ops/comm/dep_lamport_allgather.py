@@ -21,8 +21,8 @@ class DepLamportAllgather(OpWrapper):
         Cell(why="batched DEP decode", spec=dict(rows=8, latent=256, topk=8)),
     )
     note = (
-        "In-band sentinel 0x7FC17FC1 is sanitized identically on local and peer stores to "
-        "0x7FC07FC0 (BF16x2 quiet NaN) or 0x7FC00000 (FP32 quiet NaN)."
+        "In-band sentinel `0xFFC08000` is escaped identically on local and peer stores to "
+        "`0x7FC08000`, flipping only the sign bit of the NaN lane while preserving finite lanes."
     )
 
     def __call__(

@@ -11,7 +11,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
-from ...kernels.comm.dep_lamport import _FALLBACK_FP4_C, SENTINEL, DepLamport
+from ...kernels.comm.dep_lamport import _FALLBACK_FP4_C, SENTINEL_I32, DepLamport
 from ...kernels.comm.dep_lamport import dep_lamport_allgather_nvfp4 as _launch
 
 
@@ -22,9 +22,13 @@ class DepLamportAllgatherNvfp4(OpWrapper):
         Cell(why="batched DEP decode NVFP4 AG", spec=dict(rows=8, latent=256, topk=8)),
     )
     note = (
-        "In-band sentinel 0x7FC17FC1 in packed E2M1x8 is sanitized identically on local and peer "
-        "stores to 0x7FC07FC0, shifting two +0.5 nibbles to +0.0 (~5.7% relative L2 error on the "
-        "colliding word; the 2^-32 rate assumes a uniform packed-word distribution)."
+        "All TP ranks and downstream consumers must share the identical calibrated "
+        "`inv_input_scale` scalar. Returned block scales (`out_sf`) are flattened unpadded "
+        "row-major `[total_rows, latent // 16]` E4M3 bytes (unlike fused RS+RMSNorm+NVFP4, which "
+        "returns 128x4 swizzled scales). In-band sentinel `0xFFC08000` in packed E2M1x8 is "
+        "escaped identically on local and peer stores to `0xFFC00000`, flipping only one `-0.0` "
+        "nibble to `+0.0` with zero decoded numerical error. Quantization uses `rcp.approx.ftz` "
+        "to match native CUDA `fp4_quantize`, including extreme subnormal boundaries."
     )
 
     def __call__(
@@ -52,7 +56,9 @@ class DepLamportAllgatherNvfp4(OpWrapper):
         cat_lat = torch.cat(list(latents), 0).contiguous()
         q, sf = fp4_quantize.reference(cat_lat, inv_input_scale, 16, False, False)
         q_i32 = q.contiguous().view(torch.int32)
-        q_san = torch.where(q_i32 == SENTINEL, int(_FALLBACK_FP4_C.value), q_i32).view(torch.uint8)
+        q_san = torch.where(q_i32 == SENTINEL_I32, int(_FALLBACK_FP4_C.value), q_i32).view(
+            torch.uint8
+        )
         return (
             q_san.view_as(q),
             sf.view(-1),

@@ -11,7 +11,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -152,49 +151,49 @@ def _assert_nvfp4_swizzled_close(
 
 @pytest.mark.cpu_only
 def test_sentinel_collision_accuracy_bounds() -> None:
-    """Verify production sentinel/fallback constants and NVFP4/FP8 sanitization bounds."""
+    """Verify production sentinel/fallback constants and lossless NVFP4/FP8 escaping."""
     sentinel = int(k_lam._SENTINEL_C.value)
     fallback_f32 = int(k_lam._FALLBACK_C.value)
     fallback_fp4 = int(k_lam._FALLBACK_FP4_C.value)
     fallback_fp8 = int(k_lam._FALLBACK_FP8_C.value)
     argmax_sentinel = int(k_lam._ARGMAX_SENTINEL_I32_C.value) & 0xFFFFFFFF
 
-    assert k_lam.SENTINEL == 0x7FC17FC1
-    assert sentinel == k_lam.SENTINEL == 0x7FC17FC1
-    assert fallback_f32 == 0x7FC00000
-    assert fallback_fp4 == 0x7FC07FC0
-    assert (fallback_fp8 & 0xFFFFFFFF) == 0xFFC17FC1
+    assert k_lam.SENTINEL == 0xFFC08000
+    assert sentinel == k_lam.SENTINEL_I32 == -4161536
+    assert (sentinel & 0xFFFFFFFF) == k_lam.SENTINEL
+    assert fallback_f32 == 0x7FC08000
+    assert (fallback_fp4 & 0xFFFFFFFF) == 0xFFC00000
+    assert fallback_fp8 == 0x7FC08000
     assert k_lam._ARGMAX_SENTINEL == 0xFFFFFFFE
     assert argmax_sentinel == k_lam._ARGMAX_SENTINEL
 
-    # 1. FP32 & BF16x2: both halves are quiet NaNs (cannot match any finite float).
+    # 1. FP32, BF16x2, and FP16x2: NaN lane sign flips while finite low half (-0.0) is bit-exact.
     f32 = torch.tensor([sentinel], dtype=torch.int32).view(torch.float32)
+    f32_esc = torch.tensor([fallback_f32], dtype=torch.int32).view(torch.float32)
     bf16 = torch.tensor([sentinel], dtype=torch.int32).view(torch.bfloat16)
-    assert torch.isnan(f32).all()
-    assert torch.isnan(bf16).all()
+    bf16_esc = torch.tensor([fallback_f32], dtype=torch.int32).view(torch.bfloat16)
+    fp16 = torch.tensor([sentinel], dtype=torch.int32).view(torch.float16)
+    fp16_esc = torch.tensor([fallback_f32], dtype=torch.int32).view(torch.float16)
+    assert torch.isnan(f32).all() and torch.isnan(f32_esc).all()
+    assert torch.isnan(bf16[1]) and torch.isnan(bf16_esc[1])
+    assert int(bf16.view(torch.uint16)[0].item()) == int(bf16_esc.view(torch.uint16)[0].item())
+    assert torch.isnan(fp16[1]) and torch.isnan(fp16_esc[1])
+    assert int(fp16.view(torch.uint16)[0].item()) == int(fp16_esc.view(torch.uint16)[0].item())
 
-    # 2. FP8 E4M3x4: escape flips only byte 3's NaN sign, preserving both finite bytes and NaNs.
+    # 2. FP8 E4M3x4: escape flips only byte 3's NaN sign, preserving all 3 finite bytes bit-exact.
     fp8_orig = torch.tensor([sentinel], dtype=torch.int32).view(torch.float8_e4m3fn)
     fp8_esc = torch.tensor([fallback_fp8], dtype=torch.int32).view(torch.float8_e4m3fn)
-    assert torch.isnan(fp8_orig.float())[1] and torch.isnan(fp8_orig.float())[3]
-    assert torch.isnan(fp8_esc.float())[1] and torch.isnan(fp8_esc.float())[3]
-    assert float(fp8_orig[0].float()) == float(fp8_esc[0].float())
-    assert float(fp8_orig[2].float()) == float(fp8_esc[2].float())
+    assert torch.isnan(fp8_orig.float())[3] and torch.isnan(fp8_esc.float())[3]
+    assert torch.equal(fp8_orig.view(torch.uint8)[:3], fp8_esc.view(torch.uint8)[:3])
 
-    # 3. NVFP4 E2M1x8: only the 2 smallest non-zero nibbles (+0.5 -> +0.0) change; +/-6.0 preserved.
-    orig = _decode_e2m1x8(sentinel)
-    sanitized = _decode_e2m1x8(fallback_fp4)
-    assert orig == [0.5, -2.0, -6.0, 6.0, 0.5, -2.0, -6.0, 6.0]
-    assert sanitized == [0.0, -2.0, -6.0, 6.0, 0.0, -2.0, -6.0, 6.0]
-    assert math.copysign(1.0, sanitized[0]) == 1.0
-    assert math.copysign(1.0, sanitized[4]) == 1.0
-    diffs = [abs(a - b) for a, b in zip(orig, sanitized)]
-    assert max(diffs) == 0.5
-    assert sum(d > 0 for d in diffs) == 2
-    rel_l2 = math.sqrt(sum(d * d for d in diffs)) / math.sqrt(sum(a * a for a in orig))
-    assert 0.05 < rel_l2 < 0.06
-    # Expected error per 8-element word under uniform 32-bit occupancy is < 2e-11.
-    assert rel_l2 * (2.0**-32) < 2e-11
+    # 3. NVFP4 E2M1x8: escape flips only nibble 3 (-0.0 -> +0.0) with zero decoded numerical error.
+    orig = _decode_e2m1x8(sentinel & 0xFFFFFFFF)
+    sanitized = _decode_e2m1x8(fallback_fp4 & 0xFFFFFFFF)
+    assert orig == [0.0, 0.0, 0.0, -0.0, 0.0, -2.0, -6.0, -6.0]
+    assert sanitized == [0.0, 0.0, 0.0, 0.0, 0.0, -2.0, -6.0, -6.0]
+    assert math.copysign(1.0, orig[3]) == -1.0
+    assert math.copysign(1.0, sanitized[3]) == 1.0
+    assert all(a == b for a, b in zip(orig, sanitized))
 
 
 @pytest.mark.cpu_only
@@ -224,7 +223,7 @@ def test_opwrapper_metadata_and_references() -> None:
     assert out_ids.shape == (w * rows, topk)
     assert out_w.shape == (w * rows, topk)
 
-    # Verify odd-storage-offset BF16 alignment helper stays zero-copy when aligned and clones when odd.
+    # Verify odd-storage-offset and odd-outer-stride 2D slice alignment stays safe and exact.
     base = torch.arange(130, dtype=torch.bfloat16)
     aligned = base[:128].view(1, 128)
     unaligned = base[1:129].view(1, 128)
@@ -232,16 +231,40 @@ def test_opwrapper_metadata_and_references() -> None:
     unaligned_i32 = k_lam._as_i32_view(unaligned)
     assert unaligned_i32.shape == (1, 64)
     assert torch.equal(unaligned_i32.view(torch.bfloat16), unaligned)
+    odd_outer = torch.arange(2 * 129, dtype=torch.bfloat16).view(2, 129)[:1, :128]
+    assert odd_outer.is_contiguous() and odd_outer.stride(0) == 129
+    odd_outer_i32 = k_lam._as_i32_view(odd_outer)
+    assert odd_outer_i32.shape == (1, 64)
+    assert odd_outer_i32.data_ptr() == odd_outer.data_ptr()
+    assert torch.equal(odd_outer_i32.view(torch.bfloat16), odd_outer)
 
     partials = [torch.randn((w * rows, lat), dtype=torch.float32) for _ in range(w)]
     nw = torch.randn((lat,), dtype=torch.bfloat16)
     s = torch.tensor([1.0], dtype=torch.float32)
+    s_3d = torch.tensor([[[7.0]]], dtype=torch.float32)
     rs = dep_lamport_reducescatter.reference(partials, rank=1)
     assert torch.allclose(rs, partials[0][rows:] + partials[1][rows:])
     rn = dep_lamport_reducescatter_rmsnorm.reference(partials, nw, 1e-6, rank=0)
     assert rn.shape == (rows, lat) and rn.dtype == torch.bfloat16
     rn_b, rn_fp8 = dep_lamport_reducescatter_rmsnorm_fp8.reference(partials, nw, 1e-6, s, rank=0)
     assert rn_b.shape == (rows, lat) and rn_fp8.dtype == torch.float8_e4m3fn
+    # Verify 3D single-element scales stay 2D and match x * (1.0 / scale) for non-power-of-2 scales.
+    rn_b_3d, rn_fp8_3d = dep_lamport_reducescatter_rmsnorm_fp8.reference(
+        partials, nw, 1e-6, s_3d, rank=0
+    )
+    assert rn_fp8_3d.shape == (rows, lat)
+    expected_fp8_7 = (
+        (rn_b_3d.float() * (1.0 / s_3d.float().reshape(())))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
+    _assert_fp8_equal(rn_fp8_3d, expected_fp8_7)
+    rag_b_3d, rag_fp8_3d = dep_lamport_reducescatter_ragged_rmsnorm_fp8.reference(
+        partials, [rows, rows], nw, 1e-6, s_3d, rank=0
+    )
+    assert rag_b_3d.shape == (rows, lat) and rag_fp8_3d.shape == (rows, lat)
+    lm_fp8_3d = dep_lmhead_allgather_fp8.reference(lats, s_3d)
+    assert lm_fp8_3d.shape == (w * rows, lat)
 
     # Verify NaN preservation in FP8 RMSNorm and LM-head FP8 AG references.
     nan_partials = [p.clone() for p in partials]
@@ -361,6 +384,31 @@ def test_capacity_helpers() -> None:
     )
     assert lm.fits_rows(16, 2) and not lm.fits_rows(16, 4) and not lm.fits_rows(0, 2)
 
+    # Verify exact LM-head argmax candidate-ring sizing across all split-policy regimes.
+    for world, max_rows in (
+        (2, 1),
+        (2, 8),
+        (2, 16),
+        (2, 32),
+        (2, 1024),
+        (4, 4),
+        (4, 16),
+        (4, 8192),
+    ):
+        cap = k_lam._lmhead_argmax_max_words(world, max_rows)
+        exact = max(
+            world * k_lam._lmhead_argmax_splits(world * m) * m * 2
+            for m in range(1, min(max_rows, 128) + 1)
+        )
+        exact = max(exact, world * k_lam._lmhead_argmax_splits(world * max_rows) * max_rows * 2)
+        assert cap == exact
+    assert k_lam._lmhead_argmax_max_words(4, 8192) == 4 * 1 * 8192 * 2
+
+    # Verify byte-range overlap detection for aliased out buffers.
+    buf = torch.zeros((4, 8), dtype=torch.float32)
+    assert k_lam._tensors_overlap(buf, buf[1, :4].view(torch.int32))
+    assert not k_lam._tensors_overlap(buf[:2], buf[2:])
+
 
 _STRIP_MPI_PREFIXES = ("SLURM_", "PMIX_", "OMPI_", "PMI_")
 
@@ -389,7 +437,7 @@ def _run_mpi_worker() -> None:
     # 1. Uniform AG (exact SENTINEL BF16x2 injection, odd-offset BF16 view, and reference parity).
     torch.manual_seed(100 + rank)
     x = torch.randn((4, lat), dtype=torch.bfloat16, device=device)
-    x.view(torch.int32)[0, 0] = k_lam.SENTINEL
+    x.view(torch.int32)[0, 0] = k_lam.SENTINEL_I32
     ids = torch.randint(0, 16, (4, topk), dtype=torch.int32, device=device) + rank * 16
     wts = torch.rand((4, topk), dtype=torch.float32, device=device) + float(rank)
     dep_lamport_allgather.is_valid(x, ids, wts, lam)
@@ -407,12 +455,12 @@ def _run_mpi_worker() -> None:
     torch.cuda.synchronize()
     comm.Barrier()
     for r in range(world):
-        assert int(ag_lat.cpu().view(torch.int32)[r * 4, 0].item()) == 0x7FC07FC0
+        assert int(ag_lat.cpu().view(torch.int32)[r * 4, 0].item()) == 0x7FC08000
     for r in range(1, world):
         assert torch.equal(gathered_ag[0].view(torch.int16), gathered_ag[r].view(torch.int16))
     ref_lat, ref_ids, ref_w = dep_lamport_allgather.reference(all_x, all_ids, all_wts)
     ref_lat_i32 = ref_lat.contiguous().view(torch.int32)
-    ref_lat_san = torch.where(ref_lat_i32 == k_lam.SENTINEL, 0x7FC07FC0, ref_lat_i32).view(
+    ref_lat_san = torch.where(ref_lat_i32 == k_lam.SENTINEL_I32, 0x7FC08000, ref_lat_i32).view(
         torch.bfloat16
     )
     assert torch.equal(ag_lat.cpu().view(torch.int16), ref_lat_san.view(torch.int16))
@@ -425,30 +473,67 @@ def _run_mpi_worker() -> None:
     assert torch.equal(ag_odd_ids.cpu(), ref_odd_ids)
     torch.testing.assert_close(ag_odd_w.cpu(), ref_odd_w, atol=0.0, rtol=0.0)
 
-    # 2. Uniform NVFP4 AG with crafted sentinel-colliding BF16 input and reference parity.
+    # 2. Uniform NVFP4 AG: lossless sentinel escape + native fp4_quantize subnormal boundary parity.
     inv_s = torch.tensor([1.0], dtype=torch.float32, device=device)
     x_coll = torch.randn((4, lat), dtype=torch.bfloat16, device=device)
+    # Encodes to exact SENTINEL 0xFFC08000 -> escaped losslessly to 0xFFC00000 (-0.0 -> +0.0).
     x_coll[0, :16] = torch.tensor(
-        [0.5, -2.0, -6.0, 6.0, 0.5, -2.0, -6.0, 6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -0.0, 0.0, -2.0, -6.0, -6.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         dtype=torch.bfloat16,
         device=device,
     )
+    # Subnormal E4M3 block scale (16 * 0.001 with scale=1.0 -> sf rounds to 0, must match native 0x77).
+    x_coll[1, :16].fill_(0.001)
     dep_lamport_allgather_nvfp4.is_valid(x_coll, inv_s, ids, wts, lam)
     fp4_q, fp4_sf, fp4_ids, fp4_w = dep_lamport_allgather_nvfp4(x_coll, inv_s, ids, wts, lam)
+    # Extreme subnormal boundary (scale=2^127, amax=2^-121) matching native CUDA fp4_quantize.
+    ext_scale = torch.tensor([float(2.0**127)], dtype=torch.float32, device=device)
+    x_ext = torch.zeros((1, lat), dtype=torch.bfloat16, device=device)
+    x_ext[0, :16].fill_(float(2.0**-121))
+    ext_q, ext_sf, _, _ = dep_lamport_allgather_nvfp4(x_ext, ext_scale, ids[:1], wts[:1], lam)
     all_x_coll = comm.allgather(x_coll.cpu())
+    all_x_ext = comm.allgather(x_ext.cpu())
     gathered_q = comm.allgather(fp4_q.cpu())
     torch.cuda.synchronize()
     comm.Barrier()
     for r in range(1, world):
         assert torch.equal(gathered_q[0], gathered_q[r])
-    assert int(fp4_q.cpu().view(torch.int32)[0, 0].item()) == 0x7FC07FC0
+    assert (int(fp4_q.cpu().view(torch.int32)[0, 0].item()) & 0xFFFFFFFF) == 0xFFC00000
+    native_sub_q, native_sub_sf = torch.ops.trtllm.fp4_quantize(
+        x_coll[1:2].contiguous(), inv_s, 16, False, False
+    )
+    assert torch.equal(fp4_q[rank * 4 + 1, :8].cpu(), native_sub_q[0, :8].cpu())
+    assert int(fp4_sf.view(world * 4, lat // 16)[rank * 4 + 1, 0].item()) == int(
+        native_sub_sf.view(1, lat // 16)[0, 0].item()
+    )
+    native_ext_q, native_ext_sf = torch.ops.trtllm.fp4_quantize(
+        torch.cat([t.to(device) for t in all_x_ext], 0).contiguous(), ext_scale, 16, False, False
+    )
+    assert torch.equal(ext_q.cpu(), native_ext_q.cpu())
+    assert torch.equal(ext_sf.cpu(), native_ext_sf.view(-1).cpu())
     ref_q, ref_sf, ref_fp4_ids, ref_fp4_w = dep_lamport_allgather_nvfp4.reference(
         [t.to(device) for t in all_x_coll],
         inv_s,
         [t.to(device) for t in all_ids],
         [t.to(device) for t in all_wts],
     )
-    _assert_nvfp4_unswizzled_close(fp4_q, fp4_sf, ref_q, ref_sf, float(inv_s.item()))
+    # Check finite rows (skip row 1 subnormal block where pure-PyTorch reference differs from CUDA).
+    for r in range(world):
+        row0 = r * 4
+        _assert_nvfp4_unswizzled_close(
+            fp4_q[row0 : row0 + 1],
+            fp4_sf.view(world * 4, lat // 16)[row0 : row0 + 1].reshape(-1),
+            ref_q[row0 : row0 + 1],
+            ref_sf.view(world * 4, lat // 16)[row0 : row0 + 1].reshape(-1),
+            float(inv_s.item()),
+        )
+        _assert_nvfp4_unswizzled_close(
+            fp4_q[row0 + 2 : row0 + 4],
+            fp4_sf.view(world * 4, lat // 16)[row0 + 2 : row0 + 4].reshape(-1),
+            ref_q[row0 + 2 : row0 + 4],
+            ref_sf.view(world * 4, lat // 16)[row0 + 2 : row0 + 4].reshape(-1),
+            float(inv_s.item()),
+        )
     assert torch.equal(fp4_ids.cpu(), ref_fp4_ids.cpu())
     torch.testing.assert_close(fp4_w.cpu(), ref_fp4_w.cpu(), atol=0.0, rtol=0.0)
 
@@ -495,11 +580,12 @@ def _run_mpi_worker() -> None:
     )
     torch.testing.assert_close(rn_b8.cpu().float(), ref_b8.float(), atol=2e-2, rtol=2e-2)
     # Compare FP8 quantization against the kernel's own BF16 RMSNorm output for exact quant check.
+    inv_fp8_s = 1.0 / fp8_s.float().reshape(())
     expected_q8 = (
         torch.where(
-            (rn_b8.float() / fp8_s.float()) == (rn_b8.float() / fp8_s.float()),
-            (rn_b8.float() / fp8_s.float()).clamp(-448.0, 448.0),
-            rn_b8.float() / fp8_s.float(),
+            (rn_b8.float() * inv_fp8_s) == (rn_b8.float() * inv_fp8_s),
+            (rn_b8.float() * inv_fp8_s).clamp(-448.0, 448.0),
+            rn_b8.float() * inv_fp8_s,
         )
         .to(torch.float8_e4m3fn)
         .cpu()
@@ -516,6 +602,19 @@ def _run_mpi_worker() -> None:
         rn_b4.contiguous(), inv_s, 16, False, True
     )
     _assert_nvfp4_swizzled_close(rn_q4, rn_sf4, ref_q4_from_b4, ref_sf4_from_b4.view(-1))
+    # Deterministic block away from E2M1 rounding midpoints must match packed bytes bit-for-bit.
+    det_mix = torch.full((world * 2, lat), 1.0 / float(world), dtype=torch.float32, device=device)
+    det_nw = torch.tensor(
+        [2.0 if (c % 2 == 0) else -4.0 for c in range(lat)], dtype=torch.bfloat16, device=device
+    )
+    det_b4, det_q4, det_sf4 = dep_lamport_reducescatter_rmsnorm_nvfp4(
+        det_mix, det_nw, 1e-6, inv_s, lam
+    )
+    torch.cuda.synchronize()
+    comm.Barrier()
+    det_ref_q, det_ref_sf = fp4_quantize.reference(det_b4.contiguous(), inv_s, 16, False, True)
+    assert torch.equal(det_q4.cpu(), det_ref_q.cpu())
+    assert torch.equal(det_sf4.cpu(), det_ref_sf.view(-1).cpu())
 
     # 4. Ragged AG/NVFP4 AG + ragged RS/RS_RMSNorm (BF16, FP8, NVFP4) with full value parity.
     rlam = k_lam.build_dep_lamport_ragged(mapping, lat, topk, 8, 16, device)
@@ -592,9 +691,9 @@ def _run_mpi_worker() -> None:
                 )
                 expected_rq8 = (
                     torch.where(
-                        (rrn_b8.float() / fp8_s.float()) == (rrn_b8.float() / fp8_s.float()),
-                        (rrn_b8.float() / fp8_s.float()).clamp(-448.0, 448.0),
-                        rrn_b8.float() / fp8_s.float(),
+                        (rrn_b8.float() * inv_fp8_s) == (rrn_b8.float() * inv_fp8_s),
+                        (rrn_b8.float() * inv_fp8_s).clamp(-448.0, 448.0),
+                        rrn_b8.float() * inv_fp8_s,
                     )
                     .to(torch.float8_e4m3fn)
                     .cpu()
@@ -654,12 +753,13 @@ def _run_mpi_worker() -> None:
         assert float(wire_default.cpu()[0, 0].float()) > 0.5
         assert float(wire_optin.cpu()[0, 0].float()) == 0.0
 
-    # 5. Delayed 4-call slot-wrap check with empty-rank directions (AG, NVFP4 AG, and RS).
+    # 5. Deterministic 4-call slot-wrap check with empty-rank directions (AG, NVFP4 AG, and RS).
+    # Use an MPI readiness handshake so fast ranks deterministically enqueue before the delayed rank.
     wrap_sizes = [0, 1] + [0] * (world - 2)
     wrap_own = wrap_sizes[rank]
     ag_wrap_outs = []
     if rank == 0:
-        time.sleep(0.05)
+        comm.recv(source=1, tag=101)
     for step in range(4):
         wx = torch.full((wrap_own, lat), float(step + 1), dtype=torch.bfloat16, device=device)
         wids = torch.full((wrap_own, topk), step + 10, dtype=torch.int32, device=device)
@@ -668,6 +768,8 @@ def _run_mpi_worker() -> None:
         )
         ol, oi, ow = dep_lamport_allgather_ragged(wx, wids, ww, wrap_sizes, rlam)
         ag_wrap_outs.append((ol, oi, ow))
+        if rank == 1 and step == 0:
+            comm.send(True, dest=0, tag=101)
     torch.cuda.synchronize()
     comm.Barrier()
     for step, (ol, oi, ow) in enumerate(ag_wrap_outs):
@@ -677,22 +779,27 @@ def _run_mpi_worker() -> None:
 
     ag4_wrap_outs = []
     if rank == 0:
-        time.sleep(0.05)
+        comm.recv(source=1, tag=102)
     for step in range(4):
-        wx = torch.full((wrap_own, lat), float(step + 1), dtype=torch.bfloat16, device=device)
+        step_val = float(step + 1) * 1.5
+        wx = torch.full((wrap_own, lat), step_val, dtype=torch.bfloat16, device=device)
         wids = torch.full((wrap_own, topk), step + 20, dtype=torch.int32, device=device)
         ww = torch.full((wrap_own, topk), float(step + 1) * 0.5, dtype=torch.float32, device=device)
         oq, osf, oi, ow = dep_lamport_allgather_ragged_nvfp4(wx, inv_s, wids, ww, wrap_sizes, rlam)
-        ag4_wrap_outs.append((oq, osf, oi, ow))
+        ag4_wrap_outs.append((step_val, oq, osf, oi, ow))
+        if rank == 1 and step == 0:
+            comm.send(True, dest=0, tag=102)
     torch.cuda.synchronize()
     comm.Barrier()
-    for step, (_oq, _osf, oi, ow) in enumerate(ag4_wrap_outs):
+    for step, (step_val, oq, osf, oi, ow) in enumerate(ag4_wrap_outs):
         assert int(oi.cpu()[0, 0].item()) == step + 20
         assert float(ow.cpu()[0, 0].item()) == float(step + 1) * 0.5
+        dq = _dequant_nvfp4_unswizzled(oq, osf, float(inv_s.item()))
+        torch.testing.assert_close(dq, torch.full_like(dq, step_val), atol=0.5, rtol=5e-2)
 
     rs_wrap_outs = []
     if rank == 1:
-        time.sleep(0.05)
+        comm.recv(source=0, tag=103)
     for step in range(4):
         wmix = torch.full(
             (sum(wrap_sizes), lat),
@@ -702,13 +809,15 @@ def _run_mpi_worker() -> None:
         )
         rrs = dep_lamport_reducescatter_ragged(wmix, wrap_sizes, rlam)
         rs_wrap_outs.append(rrs)
+        if rank == 0 and step == 0:
+            comm.send(True, dest=1, tag=103)
     torch.cuda.synchronize()
     comm.Barrier()
     if rank == 1:
         for step, rrs in enumerate(rs_wrap_outs):
             assert float(rrs.cpu()[0, 0].item()) == float(step + 1)
 
-    # 6. CUDA Graph replay across the 3-slot ring (4 replays).
+    # 6. CUDA Graph replay across the 3-slot ring (4 replays) with full multi-rank & sign checks.
     g_sizes = [1, 0] + [1] * (world - 2)
     g_own = g_sizes[rank]
     g_x = torch.zeros((g_own, lat), dtype=torch.bfloat16, device=device)
@@ -725,19 +834,57 @@ def _run_mpi_worker() -> None:
         g_ol, g_oi, g_ow = dep_lamport_allgather_ragged(g_x, g_ids, g_w, g_sizes, rlam)
         g_rrn = dep_lamport_reducescatter_ragged_rmsnorm(g_mix, g_sizes, ones_nw, 1e-6, rlam)
     for step in range(4):
-        g_x.fill_(float(step + 1))
+        sign = 1.0 if step % 2 == 0 else -1.0
+        g_x.fill_(sign * float(step + 1 + rank))
         g_ids.fill_(step + 30 + rank)
-        g_w.fill_(float(step + 1))
-        g_mix.fill_(float(step + 1))
+        g_w.fill_(float(step + 1) + 0.1 * rank)
+        g_mix.fill_(sign * float(step + 1 + rank))
+        all_gx = comm.allgather(g_x.cpu())
+        all_gids = comm.allgather(g_ids.cpu())
+        all_gw = comm.allgather(g_w.cpu())
+        all_gmix = comm.allgather(g_mix.cpu())
         graph.replay()
         torch.cuda.synchronize()
         comm.Barrier()
-        assert int(g_oi.cpu()[0, 0].item()) == step + 30
-        assert float(g_ol.cpu()[0, 0].float()) == float(step + 1)
+        ref_gol, ref_goi, ref_gow = dep_lamport_allgather_ragged.reference(all_gx, all_gids, all_gw)
+        assert torch.equal(g_ol.cpu().view(torch.int16), ref_gol.view(torch.int16))
+        assert torch.equal(g_oi.cpu(), ref_goi)
+        torch.testing.assert_close(g_ow.cpu(), ref_gow, atol=0.0, rtol=0.0)
+        ref_grrn = dep_lamport_reducescatter_ragged_rmsnorm.reference(
+            all_gmix, g_sizes, ones_nw.cpu(), 1e-6, rank
+        )
         if g_own > 0:
-            assert float(g_rrn.cpu()[0, 0].float()) > 0.5
+            torch.testing.assert_close(g_rrn.cpu().float(), ref_grrn.float(), atol=2e-2, rtol=2e-2)
+    del graph
 
-    # 7. Small-capacity ragged warmup and total-row-bounded RS ring allocation.
+    # 7. Wide-row ragged NVFP4 AG (ROW_TILE >= 512), small-capacity warmup, and RS cap check.
+    wide_lat = 2048
+    wide_rlam = k_lam.build_dep_lamport_ragged(mapping, wide_lat, topk, 2, 2 * world, device)
+    assert all(comm.allgather(wide_rlam is not None))
+    assert wide_rlam is not None
+    w_sizes = [2] + [1] * (world - 1)
+    w_own = w_sizes[rank]
+    wx_wide = torch.randn((w_own, wide_lat), dtype=torch.bfloat16, device=device)
+    wids_wide = torch.randint(0, 16, (w_own, topk), dtype=torch.int32, device=device)
+    ww_wide = torch.rand((w_own, topk), dtype=torch.float32, device=device)
+    wq_wide, wsf_wide, wi_wide, wwt_wide = dep_lamport_allgather_ragged_nvfp4(
+        wx_wide, inv_s, wids_wide, ww_wide, w_sizes, wide_rlam
+    )
+    all_wx_wide = comm.allgather(wx_wide.cpu())
+    all_wi_wide = comm.allgather(wids_wide.cpu())
+    all_ww_wide = comm.allgather(ww_wide.cpu())
+    torch.cuda.synchronize()
+    comm.Barrier()
+    rwq, rwsf, rwi, rww = dep_lamport_allgather_ragged_nvfp4.reference(
+        [t.to(device) for t in all_wx_wide],
+        inv_s,
+        [t.to(device) for t in all_wi_wide],
+        [t.to(device) for t in all_ww_wide],
+    )
+    _assert_nvfp4_unswizzled_close(wq_wide, wsf_wide, rwq, rwsf, float(inv_s.item()))
+    assert torch.equal(wi_wide.cpu(), rwi.cpu())
+    torch.testing.assert_close(wwt_wide.cpu(), rww.cpu(), atol=0.0, rtol=0.0)
+    wide_rlam.close(mapping)
     small_rlam = k_lam.build_dep_lamport_ragged(mapping, lat, topk, 1, world, device)
     assert all(comm.allgather(small_rlam is not None))
     assert small_rlam is not None
@@ -762,10 +909,12 @@ def _run_mpi_worker() -> None:
     if rank == 0:
         assert (cap_rs.cpu() == float(world)).all()
 
-    # 8. LMHead FP8 AG (incl. NaN) + A2A transpose (incl. odd offset & odd vocab_shard) + argmax.
+    # 8. LMHead FP8 AG (incl. NaN) + A2A transpose (world-1 slots, odd offset) + argmax (incl. alias).
     lm = k_lam.build_dep_lmhead_lamport(mapping, 128, 64, 4, 8, device)
     assert all(comm.allgather(lm is not None))
-    assert lm is not None
+    assert lm is not None and lm.a2a is not None
+    assert lm.a2a.max_words == (world - 1) * 8 * 64
+    assert lm.arg.max_words == k_lam._lmhead_argmax_max_words(world, 8)
     hx = torch.randn((2, 128), dtype=torch.bfloat16, device=device)
     hx[1, 3] = float("nan")
     hq = dep_lmhead_allgather_fp8(hx, fp8_s, lm)
@@ -778,10 +927,9 @@ def _run_mpi_worker() -> None:
     all_bf16_odd = comm.allgather(bf16_odd.cpu())
 
     # Argmax with 4 rows per rank: finite values, per-owner NaNs, -0.0/+0.0 tie, and negative
-    # subnormals whose encoded key matches the general SENTINEL (0x7FC17FC1).
+    # subnormals whose encoded key matches the general SENTINEL (0xFFC08000).
     m_arg = 4
     logits = torch.randn((world * m_arg, 64), dtype=torch.float32, device=device)
-    # 0x803E803E (> 0x803E803F) maps to order-preserving key 0x7FC17FC1 (the general SENTINEL).
     sub_neg_1 = torch.tensor([-0x7FC17FC2], dtype=torch.int32).view(torch.float32).item()
     sub_neg_2 = torch.tensor([-0x7FC17FC1], dtype=torch.int32).view(torch.float32).item()
     for owner in range(world):
@@ -803,6 +951,10 @@ def _run_mpi_worker() -> None:
             logits[base_r + 3, 0] = sub_neg_1
     full = dep_lmhead_alltoall_transpose(logits, lm)
     toks = dep_lmhead_argmax_exchange(logits, lm)
+    # Aliased out overlapping shard_out must stay safe via temporary staging.
+    alias_logits = logits.clone()
+    alias_out = alias_logits[0, :m_arg].view(torch.int32)
+    alias_ret = dep_lmhead_argmax_exchange(alias_logits, lm, out=alias_out)
     all_logits = comm.allgather(logits.cpu())
     torch.cuda.synchronize()
     comm.Barrier()
@@ -827,8 +979,26 @@ def _run_mpi_worker() -> None:
     # NaN wins over finite values; ties (including -0.0 vs +0.0) select the smallest global index.
     ref_toks = dep_lmhead_argmax_exchange.reference(all_logits, rank)
     assert torch.equal(toks.cpu(), ref_toks)
+    assert alias_ret.data_ptr() == alias_out.data_ptr()
+    assert torch.equal(alias_out.cpu(), ref_toks)
     assert int(toks.cpu()[2].item()) == 7
     assert int(toks.cpu()[3].item()) == 64
+
+    # Greedy-only LM-head handle (include_transpose=False) skips a2a allocation & warms SPLITS=1.
+    lm_greedy = k_lam.build_dep_lmhead_lamport(
+        mapping, 128, 64, 4, 40, device, include_transpose=False
+    )
+    assert all(comm.allgather(lm_greedy is not None))
+    assert lm_greedy is not None and lm_greedy.a2a is None
+    with pytest.raises(AssertionError):
+        dep_lmhead_alltoall_transpose.is_valid(logits, lm_greedy)
+    g40_logits = torch.randn((world * 40, 64), dtype=torch.float32, device=device)
+    g40_toks = dep_lmhead_argmax_exchange(g40_logits, lm_greedy)
+    all_g40 = comm.allgather(g40_logits.cpu())
+    torch.cuda.synchronize()
+    comm.Barrier()
+    assert torch.equal(g40_toks.cpu(), dep_lmhead_argmax_exchange.reference(all_g40, rank))
+    lm_greedy.close(mapping)
 
     # FP32 LM-head ring with odd vocab_shard=3 skips BF16 transpose warmup and runs FP32 ops.
     lm_odd = k_lam.build_dep_lmhead_lamport(mapping, 128, 3, 4, 4, device)
@@ -843,10 +1013,30 @@ def _run_mpi_worker() -> None:
     ref_odd_full = dep_lmhead_alltoall_transpose.reference(all_odd_logits, rank)
     torch.testing.assert_close(odd_full.cpu(), ref_odd_full, atol=0.0, rtol=0.0)
     assert torch.equal(odd_toks.cpu(), dep_lmhead_argmax_exchange.reference(all_odd_logits, rank))
+    lm_odd.close(mapping)
 
-    # 9. Single-rank fault-injection consensus (IPC open rollback, malloc, RS ring, warmup prep).
+    # 9. Cross-rank geometry mismatch, non-default current device, and fault-injection consensus.
+    bad_rows = 4 if rank == 0 else 8
+    mismatch_lam = k_lam.build_dep_lamport(mapping, lat, topk, bad_rows, device)
+    assert all(comm.allgather(mismatch_lam is None))
+    mismatch_lm = k_lam.build_dep_lmhead_lamport(mapping, 128, 64, 4, bad_rows, device)
+    assert all(comm.allgather(mismatch_lm is None))
+
+    # Verify builders switch current CUDA device to `device` even when caller leaves device 0 active.
+    if rank == 1:
+        torch.cuda.set_device(0)
+    try:
+        devctx_lam = k_lam.build_dep_lamport(mapping, lat, topk, 4, device)
+    finally:
+        torch.cuda.set_device(rank)
+    assert all(comm.allgather(devctx_lam is not None))
+    assert devctx_lam is not None
+    devctx_lam.close(mapping)
+
     orig_open = cudart.cudaIpcOpenMemHandle
+    orig_close = cudart.cudaIpcCloseMemHandle
     open_calls = 0
+    closed_ptrs: list[int] = []
     if rank == 1:
 
         def _fail_open(*args: Any, **kwargs: Any) -> Any:
@@ -856,12 +1046,20 @@ def _run_mpi_worker() -> None:
                 return orig_open(*args, **kwargs)
             return (cudart.cudaError_t.cudaErrorInvalidValue, 0)
 
+        def _track_close(ptr: int) -> Any:
+            closed_ptrs.append(int(ptr))
+            return orig_close(ptr)
+
         cudart.cudaIpcOpenMemHandle = _fail_open
+        cudart.cudaIpcCloseMemHandle = _track_close
     try:
         failed_open = k_lam.build_dep_lamport(mapping, lat, topk, max_rows, device)
     finally:
         cudart.cudaIpcOpenMemHandle = orig_open
+        cudart.cudaIpcCloseMemHandle = orig_close
     assert all(comm.allgather(failed_open is None))
+    if rank == 1 and world > 2:
+        assert len(closed_ptrs) >= 1, "rollback must close previously opened peer IPC handles"
 
     orig_malloc = cudart.cudaMalloc
     if rank == 1:
@@ -894,6 +1092,8 @@ def _run_mpi_worker() -> None:
         cuda.cuMemsetD32 = orig_memset
     ag_only_ok = ag_only is not None and ag_only.rs is None and ag_only.max_rs_rank_rows == 0
     assert all(comm.allgather(ag_only_ok))
+    if ag_only is not None:
+        ag_only.close(mapping)
 
     orig_launch_ag = k_lam._launch_allgather
     if rank == 1:
@@ -910,6 +1110,11 @@ def _run_mpi_worker() -> None:
         k_lam._launch_allgather = orig_launch_ag
     assert all(comm.allgather(failed_warm is None))
 
+    lam.close(mapping)
+    rlam.close(mapping)
+    small_rlam.close(mapping)
+    capped_rlam.close(mapping)
+    lm.close(mapping)
     torch.cuda.synchronize()
     comm.Barrier()
 
@@ -972,19 +1177,30 @@ def _run_multi_gpu_ipc_test(world: int) -> None:
         text=True,
         start_new_session=True,
     )
+
+    def _kill_and_drain() -> tuple[str, str]:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            return proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.wait()
+            return "", "<timed out draining worker output after SIGKILL>"
+
     try:
         stdout, stderr = proc.communicate(timeout=180)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        try:
-            stdout, stderr = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.wait()
-            stdout, stderr = "", "<timed out draining worker output after SIGKILL>"
+        stdout, stderr = _kill_and_drain()
         raise AssertionError(
             f"{world}-rank DEP Lamport MPI test timed out after 180s\n"
             f"stdout:\n{stdout}\nstderr:\n{stderr}"
         ) from None
+    except BaseException:
+        if proc.poll() is None:
+            _kill_and_drain()
+        raise
     assert proc.returncode == 0, (
         f"{world}-rank mpirun exited {proc.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     )

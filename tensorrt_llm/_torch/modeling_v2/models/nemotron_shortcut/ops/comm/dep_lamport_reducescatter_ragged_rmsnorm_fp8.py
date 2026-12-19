@@ -24,7 +24,9 @@ class DepLamportReducescatterRaggedRmsnormFp8(OpWrapper):
     note = (
         "Default `wire_bf16=False` transmits FP32 partials across all ranks. Opting into "
         "`wire_bf16=True` rounds remote peer partials to BF16 before summation, trading precision "
-        "for 2x lower wire bandwidth; all ranks must pass the same `wire_bf16` value."
+        "for 2x lower wire bandwidth; all ranks must pass the same `wire_bf16` and calibrated "
+        "`fp8_scale`. Quantization multiplies by `1.0 / fp8_scale` to match native TRT-LLM static "
+        "FP8 kernels."
     )
 
     def __call__(
@@ -59,7 +61,8 @@ class DepLamportReducescatterRaggedRmsnormFp8(OpWrapper):
         out_bf16 = dep_lamport_reducescatter_ragged_rmsnorm.reference(
             rank_partials, sizes, norm_weight, eps, rank, wire_bf16=wire_bf16
         )
-        scaled = out_bf16.float() / fp8_scale.float()
+        inv_scale = 1.0 / fp8_scale.float().reshape(())
+        scaled = out_bf16.float() * inv_scale
         q = torch.where(scaled == scaled, scaled.clamp(-448.0, 448.0), scaled).to(
             torch.float8_e4m3fn
         )
