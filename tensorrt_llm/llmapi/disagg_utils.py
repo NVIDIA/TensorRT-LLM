@@ -487,15 +487,24 @@ def extract_disagg_cfg(
     gen_router_config = extract_router_config(generation_servers)
     ctx_router_config.server_role = ServerRole.CONTEXT
     gen_router_config.server_role = ServerRole.GENERATION
-    if ctx_router_config.args.get("max_queue_wait_s") is not None:
+    for pooled_key in ("max_queue_wait_s", "queue_order"):
+        if ctx_router_config.args.get(pooled_key) is not None:
+            raise ValueError(
+                f"context_servers.router.{pooled_key} is a generation router "
+                "option (pooled generation dispatch); remove it, or set it on "
+                "generation_servers.router together with max_requests_per_server"
+            )
+        if (gen_router_config.args.get(pooled_key) is not None and
+                gen_router_config.args.get("max_requests_per_server") is None):
+            raise ValueError(f"generation_servers.router.{pooled_key} needs "
+                             "max_requests_per_server")
+    if (output_length_prediction is not None
+            and gen_router_config.args.get("queue_order")
+            == "shortest_previous_turn"):
         raise ValueError(
-            "context_servers.router.max_queue_wait_s is a generation router "
-            "option (pooled generation dispatch); remove it, or set it on "
-            "generation_servers.router together with max_requests_per_server")
-    if (gen_router_config.args.get("max_queue_wait_s") is not None
-            and gen_router_config.args.get("max_requests_per_server") is None):
-        raise ValueError("generation_servers.router.max_queue_wait_s needs "
-                         "max_requests_per_server")
+            "generation_servers.router.queue_order shortest_previous_turn does "
+            "not use the request priority that output_length_prediction sets; "
+            "use one of them")
     if gen_router_config.args.get("max_requests_per_server") is not None:
         # The pooled generation router fails a request that waits for a seat past
         # the context servers' KV transfer timeout. This is the fallback until the

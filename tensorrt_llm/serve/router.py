@@ -46,7 +46,9 @@ from tensorrt_llm.serve.router_utils import (  # noqa: F401
     KV_CACHE_HASH_ALGO_V2_SHA256_64, KV_CACHE_HASH_ALGOS, BlockHash,
     BlockHashMixin, OpenAIRequest, block_key_hasher, get_request_num_tokens,
     hash_v1_block_key, responses_request_text, truncate_sha256_hash_to_int64)
-from tensorrt_llm.serve.seat_pool import (NoGenerationSeatError, SeatPool,
+from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
+                                          ORDER_SHORTEST_PREVIOUS_TURN,
+                                          NoGenerationSeatError, SeatPool,
                                           Waiter, priority_or_default)
 
 _MSGPACK_HEADERS = {"Content-Type": "application/msgpack"}
@@ -1009,8 +1011,10 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     round-robin among ties); otherwise it waits in one queue (:class:`SeatPool`), and
     each finished request gives its seat to the first waiter in order: the highest
     request priority first, ties in arrival order, and with ``max_queue_wait_s`` the
-    requests that waited that long first. In disaggregated serving the coordinator owns
-    the queue; its ``select`` waits for the seat outside the reservation lock.
+    requests that waited that long first. With queue_order shortest_previous_turn, the
+    waiters that are not aged go by their conversation's previous seat time instead (see
+    :mod:`seat_pool`). In disaggregated serving the coordinator owns the queue; its
+    ``select`` waits for the seat outside the reservation lock.
 
     A request whose context phase has finished (``disaggregated_params.orig_elapsed_s``
     set) ages from its arrival at the orchestrator. With ``kv_transfer_timeout_ms`` every
@@ -1040,6 +1044,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                  max_requests_per_server: int = 1,
                  max_queue_wait_s: Optional[float] = None,
                  kv_transfer_timeout_ms: Optional[float] = None,
+                 queue_order: Optional[str] = None,
                  **kwargs: Any) -> None:
         if server_role != ServerRole.GENERATION:
             raise ValueError(
@@ -1059,7 +1064,10 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             max_requests_per_server,
             max_queue_wait_s,
             kv_transfer_timeout_s=(None if kv_transfer_timeout_ms is None else
-                                   kv_transfer_timeout_ms / 1000.0))
+                                   kv_transfer_timeout_ms / 1000.0),
+            order=ORDER_PRIORITY if queue_order is None else queue_order)
+        self._by_previous_turn = (
+            self._pool.order == ORDER_SHORTEST_PREVIOUS_TURN)
         # The server state each granted seat was taken from, by request id.
         self._seat_state: dict[int, ServerState] = {}
         # Removed servers that still have seated requests, by server.
@@ -1160,13 +1168,26 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         params = getattr(request, "disaggregated_params", None)
         return getattr(params, "orig_elapsed_s", None)
 
+    def _conversation_id(self, request: OpenAIRequest) -> Optional[str]:
+        """The request's routing id with shortest_previous_turn, else None."""
+        if (not self._by_previous_turn
+                or getattr(request, "conversation_params", None) is None):
+            return None
+        return get_request_routing_id(request)
+
     def routing_key(self, request: OpenAIRequest) -> dict:
-        """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``."""
+        """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``.
+
+        With shortest_previous_turn, also the request's conversation_id.
+        """
         key = super().routing_key(request)
         key["priority"] = priority_or_default(self._request_priority(request))
         orig_elapsed_s = self._orig_elapsed_s(request)
         if orig_elapsed_s is not None:
             key["orig_elapsed_s"] = orig_elapsed_s
+        conversation_id = self._conversation_id(request)
+        if conversation_id is not None:
+            key["conversation_id"] = conversation_id
         return key
 
     def _on_servers_updated(self, old_servers: list[str],
@@ -1245,7 +1266,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                        priority: Optional[float],
                        exclude_server: Optional[str],
                        orig_elapsed_s: Optional[float] = None,
-                       by_id: bool = False) -> str:
+                       by_id: bool = False,
+                       conversation_id: Optional[str] = None) -> str:
         """Wait for a seat and return its server.
 
         A repeated call for a request that holds a seat returns that seat; one for a
@@ -1269,7 +1291,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 self._refresh_kv_timeout()
                 waiter = self._pool.add(
                     rid, priority, exclude_server,
-                    asyncio.get_running_loop().create_future(), orig_elapsed_s)
+                    asyncio.get_running_loop().create_future(), orig_elapsed_s,
+                    conversation_id)
             waiter.holders += 1
             await self._dispatch_locked()
             waiter.arriving = False
@@ -1289,12 +1312,12 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                     if (waiter.future.done() and not waiter.future.cancelled()
                             and waiter.future.exception() is None):
                         # Placed, but nobody will use the seat: give it back.
-                        await self._release_locked(rid)
+                        await self._release_locked(rid, success=False)
                     elif self._pool.remove(rid) is not None:
                         waiter.future.cancel()
             raise
 
-    async def _release_locked(self, rid: int) -> None:
+    async def _release_locked(self, rid: int, success: bool = True) -> None:
         server = self._req_routing_table.pop(rid, None)
         if server is None:
             # Finished before its placement: drop it from the queue.
@@ -1304,6 +1327,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                     ValueError(
                         "generation request finished while waiting for a seat"))
             return
+        self._pool.release(rid, success)
         # Release on the state the seat was taken from, even if its server has
         # left (and maybe rejoined) since.
         state = self._seat_state.pop(rid, None)
@@ -1320,10 +1344,12 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         del req_id
         self._validate_servers_available()
-        server = await self._acquire(id(request),
-                                     self._request_priority(request),
-                                     exclude_server,
-                                     self._orig_elapsed_s(request))
+        server = await self._acquire(
+            id(request),
+            self._request_priority(request),
+            exclude_server,
+            self._orig_elapsed_s(request),
+            conversation_id=self._conversation_id(request))
         return server, {"server_info": self._server_info.get(server, {})}
 
     async def finish_request(self,
@@ -1331,9 +1357,9 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                              session: Optional[aiohttp.ClientSession] = None,
                              success: bool = True,
                              req_id: Optional[int] = None) -> None:
-        del session, success, req_id
+        del session, req_id
         async with self._lock:
-            await self._release_locked(id(request))
+            await self._release_locked(id(request), success)
 
     async def get_next_server_by_key(
             self,
@@ -1346,11 +1372,13 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 "request ID")
         self._validate_servers_available()
         routing_key = routing_key or {}
-        server = await self._acquire(req_id,
-                                     routing_key.get("priority"),
-                                     exclude_server,
-                                     routing_key.get("orig_elapsed_s"),
-                                     by_id=True)
+        server = await self._acquire(
+            req_id,
+            routing_key.get("priority"),
+            exclude_server,
+            routing_key.get("orig_elapsed_s"),
+            by_id=True,
+            conversation_id=routing_key.get("conversation_id"))
         return server, {
             "server_info": self._server_info.get(server, {})
         }, req_id
@@ -1358,12 +1386,11 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     async def finish_request_by_id(self,
                                    req_id: Optional[int],
                                    success: bool = True) -> None:
-        del success
         if req_id is None:
             return
         async with self._lock:
             self._remember_finished_locked(req_id)
-            await self._release_locked(req_id)
+            await self._release_locked(req_id, success)
 
     def _remember_finished_locked(self, rid: int) -> None:
         now = time.monotonic()

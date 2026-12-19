@@ -32,6 +32,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     ServerRole,
     extract_disagg_cfg,
 )
+from tensorrt_llm.serve import seat_pool
 from tensorrt_llm.serve.coordinator_auth import CoordinatorRequestSigner
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import (
@@ -39,7 +40,11 @@ from tensorrt_llm.serve.disagg_coordinator import (
     DisaggCoordinatorService,
 )
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
-from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
+from tensorrt_llm.serve.openai_protocol import (
+    CompletionRequest,
+    ConversationParams,
+    DisaggregatedParams,
+)
 from tensorrt_llm.serve.router import (
     POOLED_SELECT_TIMEOUT_S,
     CoordinatorDelegatingRouter,
@@ -215,13 +220,94 @@ def test_pool_skips_excluded_server():
     assert pool.pick([]) is None
 
 
+def _seat_turn(pool: SeatPool, clock: _Clock, rid: int, conv: str, seconds: float) -> None:
+    """Run one request of conversation conv that holds its seat for the given seconds."""
+    pool.add(rid, None, None, None, conversation_id=conv)
+    waiter, _ = pool.pick(["s"])
+    assert waiter.rid == rid
+    pool.record_grant(waiter)
+    clock.now += seconds
+    pool.release(rid, success=True)
+
+
+def test_pool_shortest_previous_turn_order():
+    """Shortest previous seat time first; a request without one is not passed by later ones."""
+    clock = _Clock()
+    pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
+    for rid, (conv, seconds) in enumerate([("a", 9.0), ("b", 1.0), ("c", 4.0)]):
+        _seat_turn(pool, clock, 100 + rid, conv, seconds)
+    pool.add(1, 0.9, None, None, conversation_id="a")  # Priority is not used.
+    clock.now += 1
+    pool.add(2, None, None, None, conversation_id="new")  # No size: arrival position.
+    clock.now += 1
+    pool.add(3, None, None, None, conversation_id="c")
+    pool.add(4, None, None, None, conversation_id="b")
+    clock.now += 1
+    pool.add(5, None, None, None)  # No conversation: arrival position.
+    order = []
+    while len(pool):
+        waiter, _ = pool.pick(["s"])
+        pool.record_grant(waiter)
+        order.append(waiter.rid)
+    # 4 and 3 cannot pass 2, which arrived before them; 1 arrived before 5, so 5 cannot pass it.
+    assert order == [2, 4, 3, 1, 5]
+
+
+def test_pool_shortest_previous_turn_ages_and_sizes_on_success_only():
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=30.0, clock=clock, order="shortest_previous_turn")
+    _seat_turn(pool, clock, 100, "long", 20.0)
+    _seat_turn(pool, clock, 101, "short", 1.0)
+    pool.add(102, None, None, None, conversation_id="short")
+    waiter, _ = pool.pick(["s"])
+    pool.record_grant(waiter)
+    clock.now += 50.0
+    pool.release(102, success=False)  # A failed request keeps the previous size.
+    pool.add(1, None, None, None, conversation_id="long")
+    clock.now += 10.0
+    pool.add(2, None, None, None, conversation_id="short")
+    assert pool.pick(["s"])[0].rid == 2
+    clock.now += 20.0  # Request 1 has waited 30 s.
+    waiter, _ = pool.pick(["s"])
+    pool.record_grant(waiter)
+    assert waiter.rid == 1 and pool.aged == 1
+    pool.release(1, success=True)
+    assert pool.pick(["s"])[0].rid == 2
+
+
+def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(monkeypatch):
+    monkeypatch.setattr(seat_pool, "MAX_SIZED_CONVERSATIONS", 2)
+    clock = _Clock()
+    pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
+    for rid, (conv, seconds) in enumerate([("a", 1.0), ("b", 2.0), ("a", 3.0), ("c", 4.0)]):
+        _seat_turn(pool, clock, 100 + rid, conv, seconds)
+    assert pool._sizes == {"a": 3.0, "c": 4.0}
+    assert pool.add(1, None, None, None, conversation_id="b").size_s is None
+
+
+def test_pool_shortest_previous_turn_respects_excluded_servers():
+    clock = _Clock()
+    pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
+    _seat_turn(pool, clock, 100, "a", 1.0)
+    _seat_turn(pool, clock, 101, "b", 5.0)
+    pool.add(1, None, "s0", None, conversation_id="a")
+    pool.add(2, None, None, None, conversation_id="b")
+    assert pool.pick(["s0"])[0].rid == 2
+    waiter, servers = pool.pick(["s0", "s1"])
+    assert waiter.rid == 1 and servers == ["s1"]
+
+
 # ---------------------------------------------------------------------------------- router
 
 
-def _router(servers=("s0", "s1"), seats=1, cap=None, kv_ms=None) -> PooledLoadBalancingRouter:
+def _router(
+    servers=("s0", "s1"), seats=1, cap=None, kv_ms=None, order=None
+) -> PooledLoadBalancingRouter:
     args = {"max_requests_per_server": seats, "max_queue_wait_s": cap}
     if kv_ms is not None:
         args["kv_transfer_timeout_ms"] = kv_ms
+    if order is not None:
+        args["queue_order"] = order
     config = RouterConfig(type="load_balancing", server_role=ServerRole.GENERATION, args=args)
     router = create_router(config, list(servers))
     assert isinstance(router, PooledLoadBalancingRouter)
@@ -260,6 +346,87 @@ def test_create_router():
             ),
             ["s"],
         )
+
+
+def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn():
+    router = _router(order="shortest_previous_turn")
+    request = CompletionRequest(
+        model="m", prompt="x", conversation_params=ConversationParams(conversation_id="c1")
+    )
+    assert router.routing_key(request)["conversation_id"] == "c1"
+    assert "conversation_id" not in router.routing_key(CompletionRequest(model="m", prompt="x"))
+    assert "conversation_id" not in _router().routing_key(request)
+    child = CompletionRequest(
+        model="m",
+        prompt="x",
+        conversation_params=ConversationParams(
+            conversation_id="child", subagent_affinity_id="parent"
+        ),
+    )
+    assert router.routing_key(child)["conversation_id"] == "parent"
+
+
+@pytest.mark.asyncio
+async def test_freed_seat_goes_to_the_shortest_previous_turn():
+    """By request id (the coordinator): the sizes come from each conversation's previous seat time."""
+    clock = _Clock()
+    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router._pool._clock = clock
+    for rid, conv, seconds in [(10, "long", 8.0), (11, "short", 2.0)]:
+        await router.get_next_server_by_key({"conversation_id": conv}, req_id=rid)
+        clock.now += seconds
+        await router.finish_request_by_id(rid)
+    assert (await router.get_next_server_by_key({}, req_id=0))[0] == "s0"
+    waits = {
+        rid: asyncio.create_task(
+            router.get_next_server_by_key({"conversation_id": conv, "priority": 0.9}, req_id=rid)
+        )
+        for rid, conv in [(1, "long"), (2, "short")]
+    }
+    await _settle()
+    await router.finish_request_by_id(0)
+    await _settle()
+    assert waits[2].done() and not waits[1].done()
+    assert waits[2].result()[0] == "s0"
+    clock.now += 50.0
+    await router.finish_request_by_id(2, success=False)
+    await _settle()
+    assert waits[1].result()[0] == "s0"
+    assert router._pool._sizes == {"long": 8.0, "short": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_freed_seat_goes_to_the_shortest_previous_turn_by_request():
+    """By request object: a failed finish frees the seat and keeps the conversation's size."""
+    clock = _Clock()
+    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router._pool._clock = clock
+
+    def request(conv):
+        return CompletionRequest(
+            model="m", prompt="x", conversation_params=ConversationParams(conversation_id=conv)
+        )
+
+    for conv, seconds in [("long", 8.0), ("short", 2.0)]:
+        done = request(conv)
+        await router.get_next_server(done)
+        clock.now += seconds
+        await router.finish_request(done)
+    first = CompletionRequest(model="m", prompt="x")
+    assert (await router.get_next_server(first))[0] == "s0"
+    long, short = request("long"), request("short")
+    long_wait = asyncio.create_task(router.get_next_server(long))
+    short_wait = asyncio.create_task(router.get_next_server(short))
+    await _settle()
+    await router.finish_request(first)
+    await _settle()
+    assert short_wait.done() and not long_wait.done()
+    assert short_wait.result()[0] == "s0"
+    clock.now += 50.0
+    await router.finish_request(short, success=False)
+    await _settle()
+    assert long_wait.result()[0] == "s0"
+    assert router._pool._sizes == {"long": 8.0, "short": 2.0}
 
 
 def test_routing_key_carries_priority():
@@ -377,6 +544,26 @@ async def test_cancellation_releases_queue_place_and_seat():
     with pytest.raises(asyncio.CancelledError):
         await late
     assert router._get_server_load("s0") == 0 and router._req_routing_table == {}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_placement_keeps_the_conversation_size():
+    """A placement whose only caller was cancelled frees its seat without resizing."""
+    clock = _Clock()
+    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router._pool._clock = clock
+    await router.get_next_server_by_key({"conversation_id": "c"}, req_id=1)
+    clock.now += 2.0
+    await router.finish_request_by_id(1)
+    await router.get_next_server_by_key({}, req_id=2)
+    late = asyncio.create_task(router.get_next_server_by_key({"conversation_id": "c"}, req_id=3))
+    await _settle()
+    await router.finish_request_by_id(2)
+    clock.now += 50.0
+    late.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await late
+    assert router._get_server_load("s0") == 0 and router._pool._sizes == {"c": 2.0}
 
 
 @pytest.mark.asyncio
