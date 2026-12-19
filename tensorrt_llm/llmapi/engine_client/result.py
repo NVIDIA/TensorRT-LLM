@@ -1409,28 +1409,33 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                     prompt_text_len = len(
                         os.path.commonprefix((beam_output._wire_prompt_text
                                               or "", beam_output.text)))
+                    # The stop string that completes first in the text ends the
+                    # output. The order of the stop list only breaks ties.
+                    first_stop = None
+                    first_stop_end = len(beam_output.text) + 1
                     for stop_reason, _ in self.sampling_params._get_stop_reasons_and_words(
                     ):
                         if not isinstance(stop_reason, str):
                             continue
                         stop_pos = beam_output.text.find(
                             stop_reason, prompt_text_len)
-                        if stop_pos != -1:
-                            if not self.sampling_params.include_stop_str_in_output:
-                                beam_output.text = beam_output.text[:stop_pos]
-                            else:
-                                beam_output.text = beam_output.text[:stop_pos +
-                                                                    len(stop_reason
-                                                                        )]
+                        stop_end = stop_pos + len(stop_reason)
+                        if stop_pos != -1 and stop_end < first_stop_end:
+                            first_stop = stop_reason
+                            first_stop_end = stop_end
 
-                            beam_output.finish_reason = 'stop'
-                            beam_output.stop_reason = stop_reason
-                            if self.sampling_params.use_beam_search:
-                                if len(self._outputs) == 1:
-                                    self._done = True
-                            else:
-                                str_stopped[output_key] = stop_reason
-                            break
+                    if first_stop is not None:
+                        text_end = first_stop_end
+                        if not self.sampling_params.include_stop_str_in_output:
+                            text_end -= len(first_stop)
+                        beam_output.text = beam_output.text[:text_end]
+                        beam_output.finish_reason = 'stop'
+                        beam_output.stop_reason = first_stop
+                        if self.sampling_params.use_beam_search:
+                            if len(self._outputs) == 1:
+                                self._done = True
+                        else:
+                            str_stopped[output_key] = first_stop
 
             if (not self.sampling_params.use_beam_search and str_stopped
                     and not self._done
