@@ -28,6 +28,7 @@ from tensorrt_llm.executor.grpc import CancelOutcome as CO
 from tensorrt_llm.executor.grpc import direct_adapter as da_mod
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.utils import (
+    EngineDeadError,
     ErrorResponse,
     PostprocWorkerConfig,
     RequestError,
@@ -602,7 +603,7 @@ def test_start_thread_preserves_alive_path_and_raises_after_crash_exit() -> None
         alive.stop()
         alive.join(timeout=2.0)
     assert not alive.is_alive() and alive.ident is not None
-    with pytest.raises(RequestError, match="mid-flight crash"):
+    with pytest.raises(EngineDeadError, match="mid-flight crash"):
         worker_mod.GenerationExecutorWorker.start_thread(
             cast(worker_mod.GenerationExecutorWorker, stub), alive
         )
@@ -727,6 +728,30 @@ def test_step_batch_suppresses_post_final_and_aborts_non_final_decode_error(
         assert sink.items[0].token_ids == ((1,),) and sink.items[0].is_final
         assert sink.items[1].is_error and "corrupt frame" in (sink.items[1].error_message or "")
         assert c2 in w.aborted and c1 not in w.aborted
+
+
+def test_mid_submit_engine_dead_error_finishes_sink_and_drains_queue() -> None:
+    def _mm_req() -> tuple[GenerationRequest, MagicMock]:
+        req, rel = _req(), MagicMock()
+        setattr(req, "multimodal_params", SimpleNamespace(release_handles=rel))
+        return req, rel
+
+    def _dead_submit(_req: GenerationRequest, _w: _FakeWorker) -> None:
+        raise EngineDeadError(RuntimeError("kv oom"))
+
+    sink = _Sink()
+    with _open({"s": sink}, on_before_store=_dead_submit) as (w, a):
+        r0, rel0 = _mm_req()
+        r1, rel1 = _mm_req()
+        r2, rel2 = _mm_req()
+        a.submit_request("s", 0, r0)
+        a.submit_request("s", 1, r1, queued=True)
+        a.submit_request("s", 2, r2, queued=True)
+        assert a.flush_queued() == 0
+        assert [i.handle for i in sink.items] == [0, 1, 2]
+        assert all(i.is_error and "kv oom" in (i.error_message or "") for i in sink.items)
+        assert rel0.call_count == 1 and rel1.call_count == 1 and rel2.call_count == 1
+        assert not w._results and not a._queued
 
 
 def test_unsubmitted_request_multimodal_handles_released() -> None:
