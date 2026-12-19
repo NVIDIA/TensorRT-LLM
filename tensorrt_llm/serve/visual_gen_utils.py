@@ -50,8 +50,9 @@ _LOG_MAX_STR_CHARS = 256
 _LOG_STR_HEAD_CHARS = 32
 # Keys whose base64 string values are decoded at any depth inside a structured extra param
 # whose spec type contains ``bytes`` but is not in ``_TOP_LEVEL_BYTES_TYPES`` (e.g.
-# ``dict_with_bytes``: per-camera ``views[i].control`` / ``views[i].vision``).
-_INLINE_MEDIA_KEYS = frozenset({"control", "vision"})
+# ``dict_with_bytes``: per-camera ``views[i].control`` / ``views[i].vision``, and the
+# ``control`` / ``condition`` input files of a LiDAR block).
+_INLINE_MEDIA_KEYS = frozenset({"control", "vision", "condition"})
 # Extra-param spec types whose value itself may be ``bytes``: a top-level string of such a
 # param is decoded as a whole, and of an object value only a top-level ``control`` string is
 # decoded. Other types that contain ``bytes`` (e.g. ``dict_with_bytes``) only take bytes
@@ -413,10 +414,11 @@ def _decode_inline_media(extra_params: dict | None, specs) -> None:
     object value, only a top-level ``control`` string is decoded. For other spec
     types that contain ``bytes`` (e.g. ``dict_with_bytes``), a string value
     passes through; inside a structured value (objects and lists, at any depth
-    up to ``_MAX_EXTRA_PARAM_DEPTH``), strings under the media keys ``control``
-    and ``vision`` are decoded, into copies of the containers that hold them;
-    strings under other keys are not. Values that are already bytes, ``None``
-    and other types pass through for the pipeline's own validator to judge.
+    up to ``_MAX_EXTRA_PARAM_DEPTH``), strings under the media keys
+    ``_INLINE_MEDIA_KEYS`` are decoded, into copies of the containers that hold them;
+    strings under other keys are not. Values that already arrived as bytes
+    (multipart), ``None`` and other types pass through for the pipeline's own
+    validator to judge.
 
     Raises:
         ValueError: on a media string that is not valid base64, or a structured

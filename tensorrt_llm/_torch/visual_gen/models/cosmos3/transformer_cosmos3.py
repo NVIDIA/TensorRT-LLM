@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import math
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -58,6 +59,12 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.checkpoint_keys import (
     remap_cosmos3_checkpoint_key,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.frame_packing import FramePacking
+from tensorrt_llm._torch.visual_gen.models.cosmos3.lidar_joint import (
+    Cosmos3LidarStreamConfig,
+    embed_lidar_tokens,
+    pack_lidar_latent,
+    unpack_lidar_tokens,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview import (
     Cosmos3MultiviewAttentionPolicy,
     Cosmos3MultiviewRigConfig,
@@ -270,11 +277,44 @@ COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS = {
     "norm.weight": (
         "und final norm; it only feeds lm_head, the generation path reads per-layer und K/V"
     ),
-    "lidar_proj_in.weight": "LiDAR input projection; the LiDAR stream is not supported",
-    "lidar_proj_in.bias": "LiDAR input projection; the LiDAR stream is not supported",
-    "lidar_proj_out.weight": "LiDAR output projection; the LiDAR stream is not supported",
-    "lidar_proj_out.bias": "LiDAR output projection; the LiDAR stream is not supported",
 }
+# LiDAR projection tensors: loaded strictly when the multiview config declares the LiDAR
+# stream, otherwise skipped like the unused keys above.
+COSMOS3_MULTIVIEW_LIDAR_PROJECTION_KEYS = {
+    "lidar_proj_in.weight": "LiDAR input projection; the config declares no LiDAR stream",
+    "lidar_proj_in.bias": "LiDAR input projection; the config declares no LiDAR stream",
+    "lidar_proj_out.weight": "LiDAR output projection; the config declares no LiDAR stream",
+    "lidar_proj_out.bias": "LiDAR output projection; the config declares no LiDAR stream",
+}
+
+
+def multiview_lidar_token_dim(multiview: Any) -> Optional[int]:
+    """Width of one LiDAR token, or ``None`` when the multiview block declares no LiDAR stream.
+
+    The stream is declared by ``multiview.lidar.latent_channels`` together with
+    ``multiview.lidar_latent_patch_size_hw``; a token holds that many latent cells of that
+    many channels. A block that leaves either field out declares no LiDAR stream.
+
+    Raises:
+        ValueError: if both fields are present but the channel count or patch size is invalid.
+    """
+    if not isinstance(multiview, Mapping):
+        return None
+    lidar = multiview.get("lidar")
+    patch = multiview.get("lidar_latent_patch_size_hw")
+    if not isinstance(lidar, Mapping) or lidar.get("latent_channels") is None or patch is None:
+        return None
+    channels = lidar["latent_channels"]
+    values = [channels] + (list(patch) if isinstance(patch, (list, tuple)) else [])
+    if len(values) != 3 or any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in values
+    ):
+        raise ValueError(
+            "Cosmos3 multiview config: a LiDAR stream needs a positive integer "
+            f"lidar.latent_channels and two positive lidar_latent_patch_size_hw, got "
+            f"{channels!r} and {patch!r}."
+        )
+    return channels * patch[0] * patch[1]
 
 
 def resolve_rope_axes_dim(pretrained_config) -> list:
@@ -550,6 +590,9 @@ class TransformerOutput:
     action: Optional[torch.Tensor] = None
     """[B, T_action, action_dim] action velocity prediction, or None."""
 
+    lidar: Optional[torch.Tensor] = None
+    """[B, C, S, h, w] velocity prediction of the LiDAR target item, or None."""
+
 
 def compute_mrope_position_ids_text(
     num_tokens: int,
@@ -761,6 +804,42 @@ def sim_rotary_positions(
         action[0, 0] = vision[0, 0, 0]
     per_frame = torch.cat([action, vision], dim=2)
     return per_frame.reshape(3, packing.num_tokens)
+
+
+def compute_mrope_position_ids_lidar(
+    num_sweeps: int,
+    grid_h: int,
+    grid_w: int,
+    temporal_offset: int | float,
+    lidar_fps: float,
+    base_fps: float,
+    temporal_compression_factor: int,
+    base_temporal_compression_factor: int,
+    enable_fps_modulation: bool,
+    num_items: int = 1,
+) -> torch.Tensor:
+    """mRoPE IDs ``[3, num_items * num_sweeps * grid_h * grid_w]`` of a joint sample's LiDAR items.
+
+    Every LiDAR item starts at the vision start offset ``temporal_offset`` (the camera items'
+    offset), so all items take the same positions. A sweep's temporal position is its latent
+    index scaled from the LiDAR clock (``lidar_fps / temporal_compression_factor`` latent
+    sweeps per second) onto the camera latent clock (``base_fps /
+    base_temporal_compression_factor``); rows and columns restart at 0 per item.
+    """
+    if num_items < 1:
+        raise ValueError(f"num_items must be positive, got {num_items}.")
+    position_ids, _ = compute_mrope_position_ids_vision(
+        grid_t=num_sweeps,
+        grid_h=grid_h,
+        grid_w=grid_w,
+        temporal_offset=temporal_offset,
+        fps=lidar_fps,
+        base_fps=base_fps,
+        temporal_compression_factor=temporal_compression_factor,
+        enable_fps_modulation=enable_fps_modulation,
+        base_temporal_compression_factor=base_temporal_compression_factor,
+    )
+    return torch.cat([position_ids] * num_items, dim=1)
 
 
 class DomainAwareLinear(nn.Module):
@@ -1877,6 +1956,20 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             eps=pretrained_config.rms_norm_eps,
         )
 
+        # LiDAR stream of joint camera + LiDAR checkpoints: its own input and output
+        # projections, built after every camera module; the stream layout is parsed by the
+        # first forward that carries LiDAR.
+        self.lidar_proj_in: Optional[nn.Linear] = None
+        self.lidar_proj_out: Optional[nn.Linear] = None
+        self.lidar_stream: Optional[Cosmos3LidarStreamConfig] = None
+        self._multiview_config = None
+        if self.recipe.multiview:
+            self._multiview_config = getattr(pretrained_config, "multiview", None)
+            lidar_token_dim = multiview_lidar_token_dim(self._multiview_config)
+            if lidar_token_dim is not None:
+                self.lidar_proj_in = nn.Linear(lidar_token_dim, self.hidden_size)
+                self.lidar_proj_out = nn.Linear(self.hidden_size, lidar_token_dim)
+
         self.cached_kv = None
         self.cached_real_text_lens = None
         self.cached_real_text_lens_host = None
@@ -2190,8 +2283,10 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
 
         The key holds the camera rig ids in camera order, each camera's caption length, the
         noisy frames, whether a control item is given, whether it shares the target's temporal
-        positions, and the checkpoint's multiview attention policy. The caption lengths, the
-        control item, the shared positions and the policy change what a captured forward
+        positions, the checkpoint's multiview attention policy and, in a joint camera + LiDAR
+        forward, the clean sweeps of the LiDAR target (``None`` without LiDAR, so a
+        camera-only key is unchanged). The caption lengths, the control item, the shared
+        positions, the policy and the clean LiDAR sweeps change what a captured forward
         computes at equal tensor shapes (caption K/V layout, rotary table, attention plan);
         together with the tensor shapes and ``fps`` they determine the multiview attention
         plan. The rig ids and the noisy frames are keyed conservatively: the captured forward
@@ -2254,6 +2349,20 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             # Read at call time: the policy is set when the checkpoint is loaded.
             return self.multiview_attention
 
+        def _lidar_condition_sweeps_key(*args, **kwargs):
+            # The LiDAR items' layout is in the shape of lidar_latents; the clean prefix of
+            # the LiDAR target is not. None without LiDAR: a camera-only key is unchanged.
+            if kwargs.get("lidar_latents") is None:
+                return None
+            value = kwargs.get("lidar_num_condition_sweeps", 0)
+            # Checked here, before the key is hashed or a graph is captured for it.
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    "Cosmos3 LiDAR: lidar_num_condition_sweeps must be an int, got "
+                    f"{type(value).__name__}."
+                )
+            return value
+
         runner.register_extra_key_fn("multiview_view_ids", _view_ids_key)
         runner.register_extra_key_fn("multiview_caption_lens", _caption_lens_key)
         runner.register_extra_key_fn("multiview_noisy_frames", _noisy_frames_key)
@@ -2262,6 +2371,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             "transfer_share_vision_temporal_positions", _share_positions_key
         )
         runner.register_extra_key_fn("multiview_attention_policy", _attention_policy_key)
+        runner.register_extra_key_fn("lidar_num_condition_sweeps", _lidar_condition_sweeps_key)
 
     def _cuda_graph_constant(self, key: tuple, build: Callable[[], Any]) -> Any:
         """``build()`` for ``key``, built once (outside capture, in the runner's warmup)."""
@@ -2357,6 +2467,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         dtype: torch.dtype,
         num_vision_items: int,
         caption_lens: Optional[Sequence[int]] = None,
+        lidar_items: Optional[Tuple[int, int, int, int]] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
         """mRoPE of one multi-camera sample: ``text_mask`` has one row per camera caption.
 
@@ -2366,6 +2477,10 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         takes the same temporal positions, and all vision items share one grid.
         ``caption_lens`` are the host caption lengths (the row sums of ``text_mask``) when the
         caller already holds them; otherwise they are read from ``text_mask``.
+
+        ``lidar_items`` ``(num_items, num_sweeps, rows, cols)`` appends the LiDAR items of a
+        joint sample after the vision items: each starts at the vision start offset, on the
+        LiDAR clock (:func:`compute_mrope_position_ids_lidar`).
         """
         if text_mask.shape[0] != num_views:
             raise ValueError(
@@ -2393,11 +2508,12 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 padding = torch.zeros(3, S_text - length, dtype=t_pos.dtype)
                 t_pos = torch.cat([t_pos, padding], dim=1)
             text_pos_list.append(t_pos)
+        vision_start = max(lengths) + self.unified_3d_mrope_temporal_modality_margin
         v_pos, _ = compute_mrope_position_ids_vision(
             T,
             Hp,
             Wp,
-            temporal_offset=max(lengths) + self.unified_3d_mrope_temporal_modality_margin,
+            temporal_offset=vision_start,
             fps=fps if fps is not None and frames_per_view > 1 else None,
             base_fps=self.base_fps,
             temporal_compression_factor=self.temporal_compression_factor,
@@ -2405,6 +2521,23 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             temporal_position_period=frames_per_view,
         )
         v_pos = torch.cat([v_pos] * num_vision_items, dim=1)
+        if lidar_items is not None:
+            num_lidar_items, num_sweeps, rows, cols = lidar_items
+            stream = self.lidar_stream
+            lidar_pos = compute_mrope_position_ids_lidar(
+                num_sweeps,
+                rows,
+                cols,
+                temporal_offset=vision_start,
+                lidar_fps=stream.fps,
+                base_fps=self.base_fps,
+                temporal_compression_factor=stream.temporal_compression_factor,
+                base_temporal_compression_factor=self.temporal_compression_factor,
+                enable_fps_modulation=self.enable_fps_modulation,
+                num_items=num_lidar_items,
+            )
+            # Promotes integer camera positions to the LiDAR's float positions, never down.
+            v_pos = torch.cat([v_pos, lidar_pos], dim=1)
 
         text_pos_ids = torch.stack(text_pos_list, dim=1).to(device)  # [3, V, S_text]
         vis_pos_ids = v_pos.unsqueeze(1).to(device)  # [3, 1, S_vis]
@@ -2433,11 +2566,15 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         offload_context: Callable[[str], ContextManager],
         timestep: torch.Tensor,
         host_caption_lens: Optional[Tuple[int, ...]] = None,
+        lidar_items: Optional[Tuple[int, int, int, int]] = None,
     ) -> None:
         """Run the text tower on every camera's caption and build the attention plan.
 
         Each caption row is a separate causal sequence; the cached per-layer K/V are the real
         caption tokens of all cameras concatenated in camera order, ``[1, N_captions, H, D]``.
+        ``lidar_items`` ``(num_items, num_sweeps, rows, cols)`` adds the LiDAR items of a joint
+        sample (controls, then the target) after the camera items: their positions and their
+        attention slot.
 
         ``host_caption_lens`` (set only in calls driven by the CUDA-graph runner: its eager
         warmup calls and the capture) are the caption lengths resolved on the host before the
@@ -2485,6 +2622,16 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 hidden_states.dtype,
                 num_vision_items=num_control_items + 1,
                 caption_lens=caption_lens,
+                lidar_items=lidar_items,
+            )
+
+        lidar_slot = None
+        if lidar_items is not None:
+            num_lidar_items, num_sweeps = lidar_items[:2]
+            lidar_slot = self.lidar_stream.attention_slot(
+                num_sweeps,
+                num_control_items=num_lidar_items - 1,
+                attends_captions=policy.lidar_attends_captions,
             )
 
         def build_plan() -> Cosmos3MultiviewAttentionPlan:
@@ -2499,6 +2646,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 cross_view_window_bounds=policy.cross_view_window_bounds,
                 control_attends_sensor=policy.control_attends_sensor,
                 device=hidden_states.device,
+                lidar=lidar_slot,
             )
 
         layout = (
@@ -2512,6 +2660,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             policy,
             hidden_states.device,
             hidden_states.dtype,
+            lidar_items,
         )
         if host_caption_lens is None:
             freqs_und, freqs_gen = build_freqs()
@@ -2555,6 +2704,88 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 f"T={num_frames}, got {tuple(noisy_frame_mask.shape)}."
             )
         return noisy_frame_mask.reshape(num_frames) != 0
+
+    def require_lidar_stream(self) -> Cosmos3LidarStreamConfig:
+        """The LiDAR stream layout of the checkpoint (``multiview.lidar``).
+
+        Raises:
+            ValueError: if the checkpoint's multiview config declares no LiDAR stream.
+        """
+        if self.lidar_proj_in is None:
+            raise ValueError(
+                "Cosmos3 LiDAR latents need a checkpoint whose multiview config declares the "
+                "LiDAR stream."
+            )
+        if self.lidar_stream is None:
+            self.lidar_stream = Cosmos3LidarStreamConfig.from_multiview_config(
+                self._multiview_config
+            )
+        return self.lidar_stream
+
+    def _check_lidar_forward(
+        self, lidar_latents: torch.Tensor, num_condition_sweeps: int
+    ) -> Tuple[int, int, int, int]:
+        """Validate the LiDAR items of a joint forward; ``(num_items, sweeps, rows, cols)``."""
+        stream = self.require_lidar_stream()
+        if not isinstance(lidar_latents, torch.Tensor) or lidar_latents.ndim != 6:
+            raise ValueError(
+                "Cosmos3 LiDAR latents must be one [num_items, 1, C, S, h, w] tensor, got "
+                f"{type(lidar_latents).__name__} of shape "
+                f"{list(getattr(lidar_latents, 'shape', []))}."
+            )
+        if lidar_latents.shape[0] < 1:
+            raise ValueError("Cosmos3 LiDAR: at least the LiDAR target item is required.")
+        expected = (1, stream.latent_channels, lidar_latents.shape[3])
+        expected += (stream.latent_height, stream.latent_width)
+        if tuple(lidar_latents.shape[1:]) != expected:
+            raise ValueError(
+                f"Cosmos3 LiDAR items must all be [1, C, S, h, w] = {list(expected)} latents, "
+                f"got {list(lidar_latents.shape[1:])}."
+            )
+        num_sweeps = expected[2]
+        if (
+            isinstance(num_condition_sweeps, bool)
+            or not isinstance(num_condition_sweeps, int)
+            or not 0 <= num_condition_sweeps < num_sweeps
+        ):
+            raise ValueError(
+                f"Cosmos3 LiDAR: {num_condition_sweeps!r} condition sweeps must leave at least one "
+                f"of {num_sweeps} target sweeps to denoise."
+            )
+        return lidar_latents.shape[0], num_sweeps, stream.latent_height, stream.latent_width
+
+    def _embed_lidar_items(
+        self,
+        lidar_latents: torch.Tensor,
+        time_embed: torch.Tensor,
+        num_condition_sweeps: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """``[1, N_lidar, D]`` tokens of the stacked LiDAR items, controls first, the target last.
+
+        Every token gets the input projection, then the LiDAR rig row; the target's tokens
+        after its ``num_condition_sweeps`` clean sweeps then get the timestep embedding.
+        """
+        tokens_per_frame = self.lidar_stream.tokens_per_frame
+        items = []
+        for index, latent in enumerate(lidar_latents):
+            # The packed tokens are a strided view; contiguous so nn.Linear runs the fused-bias
+            # GEMM of the reference's 2D projection and rounds like it.
+            packed = pack_lidar_latent(latent.to(device=time_embed.device, dtype=dtype))
+            tokens = self.lidar_proj_in(packed.contiguous())
+            tokens = embed_lidar_tokens(
+                tokens,
+                self.rig_view_embed,
+                self.multiview_rig.lidar_id,
+                tokens_per_frame=tokens_per_frame,
+            )
+            if index == len(lidar_latents) - 1:
+                # The noisy sweeps are the suffix after the clean prefix: a slice, no mask.
+                tokens[:, num_condition_sweeps * tokens_per_frame :] += time_embed.to(dtype)[
+                    :, None, :
+                ]
+            items.append(tokens)
+        return torch.cat(items, dim=1)
 
     def _run_gen_stack(
         self,
@@ -2916,6 +3147,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         transfer_share_vision_temporal_positions: bool = True,
         view_ids: Optional[torch.Tensor] = None,
         multiview_host_inputs: Optional[MultiviewHostInputs] = None,
+        lidar_latents: Optional[torch.Tensor] = None,
+        lidar_num_condition_sweeps: int = 0,
         **kwargs,
     ) -> "TransformerOutput":
         """
@@ -2968,11 +3201,21 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 must describe the same request as the tensors (the multiview pipeline builds
                 both from one request). A replay does not check it, so host values that match
                 a captured graph but differ from the tensors replay that graph silently wrong.
+            lidar_latents: Joint camera + LiDAR checkpoints only: the LiDAR items stacked on a
+                leading dim, ``[num_items, 1, C, S, h, w]``, controls first and the target
+                last. Their tokens follow the camera items in the generation stream and the
+                generation attention is the decomposed multiview attention with the LiDAR
+                slot, for any camera count. Supported under Ulysses sequence parallelism (the
+                camera and LiDAR stream is sharded as one sequence) and under the multiview
+                CUDA-graph runner (``lidar_num_condition_sweeps`` is part of its graph key).
+            lidar_num_condition_sweeps: Clean leading sweeps ``P`` of the LiDAR target; its
+                other sweeps get the timestep embedding. Every control sweep is clean.
 
         Returns:
             TransformerOutput with video (and image alias) always set.
             audio is set to the predicted audio velocity when audio_latents is
             provided; otherwise None.  action is set when action_latents is provided.
+            lidar is the LiDAR target's velocity when lidar_latents is provided.
         """
         del kwargs  # Kept for diffusers API compatibility.
         num_views = 1
@@ -2983,6 +3226,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 "Cosmos3 view_ids and multiview_host_inputs are only accepted by multiview "
                 "checkpoints."
             )
+        lidar_items = None
+        if lidar_latents is not None:
+            if audio_latents is not None or action_latents is not None:
+                raise ValueError(
+                    "Cosmos3 LiDAR latents cannot be combined with audio or action latents."
+                )
+            lidar_items = self._check_lidar_forward(lidar_latents, lidar_num_condition_sweeps)
         if timestep is None:
             raise ValueError("Cosmos3VFMTransformer.forward requires normalized timestep.")
         if raw_timestep is None:
@@ -3054,7 +3304,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         else:
             hidden_gen = hidden_gen + time_embed.unsqueeze(1)
 
-        if self.cached_kv is None and num_views > 1:
+        if self.cached_kv is None and (num_views > 1 or lidar_items is not None):
             if audio_latents is not None or action_latents is not None:
                 raise ValueError(
                     "Cosmos3 multiview transformer forward takes no audio or action latents."
@@ -3073,6 +3323,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 offload_context=offload_context,
                 timestep=timestep,
                 host_caption_lens=host_caption_lens,
+                lidar_items=lidar_items,
             )
         if self.cached_kv is None:
             if host_caption_lens is None:
@@ -3277,6 +3528,16 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             freqs_gen_combined = self.cached_freqs_gen
         else:
             freqs_gen_combined = self.cached_freqs_gen
+
+        # LiDAR items follow the camera items; their positions are part of the cached table.
+        # Under Ulysses the whole stream is sharded in _run_gen_stack and the plan stays global.
+        T_lidar = 0
+        if lidar_items is not None:
+            hidden_lidar = self._embed_lidar_items(
+                lidar_latents, time_embed, lidar_num_condition_sweeps, hidden_gen.dtype
+            )
+            T_lidar = hidden_lidar.shape[1]
+            hidden_gen = torch.cat([hidden_gen, hidden_lidar], dim=1)
         # --------------------------------------------------------------------------
 
         hidden_gen = self._run_gen_stack(
@@ -3314,8 +3575,20 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 )
             )
 
+        lidar_vel = None
+        if lidar_items is not None:
+            # Only the target item is denoised; the controls' outputs are discarded. The
+            # projection reads contiguous tokens, as the input projection does.
+            target_len = T_lidar // lidar_items[0]
+            target_start = T_control + T_vid_tokens + T_lidar - target_len
+            target_tokens = hidden_gen[:, target_start : target_start + target_len].contiguous()
+            lidar_vel = unpack_lidar_tokens(
+                self.lidar_proj_out(target_tokens),
+                lidar_latents[-1].shape,
+            )
+
         return TransformerOutput(
-            video=video_vel, image=video_vel, audio=audio_vel, action=action_vel
+            video=video_vel, image=video_vel, audio=audio_vel, action=action_vel, lidar=lidar_vel
         )
 
     def load_weights(self, weights: dict) -> None:
@@ -3329,10 +3602,15 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         Multiview checkpoints load strictly: every tensor must either map onto a
         constructed parameter with its exact shape or be named in
         ``COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS``; anything else raises ``ValueError``.
+        The ``lidar_proj_*`` tensors load when the multiview config declares the LiDAR
+        stream and are skipped otherwise (``COSMOS3_MULTIVIEW_LIDAR_PROJECTION_KEYS``).
         """
         remapped = {}
         skipped_keys = []
         strict = self.recipe.multiview
+        unused_keys = COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS
+        if self.lidar_proj_in is None:
+            unused_keys = {**unused_keys, **COSMOS3_MULTIVIEW_LIDAR_PROJECTION_KEYS}
         if strict and self.multiview_attention is None:
             raise RuntimeError(
                 "Cosmos3 multiview transformer: the checkpoint's root config.json attention "
@@ -3357,9 +3635,11 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             action, mapped = remap_cosmos3_checkpoint_key(key)
             if strict:
                 normalized = key[len("model.") :] if key.startswith("model.") else key
-                if normalized in COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS:
+                if normalized in unused_keys:
                     skipped_keys.append(normalized)
-                elif normalized.startswith("rig_view_embed."):
+                elif normalized.startswith(
+                    ("rig_view_embed.", "lidar_proj_in.", "lidar_proj_out.")
+                ):
                     _map(normalized, key, value)
                 elif action == "remap":
                     _map(mapped, key, value)
@@ -3534,10 +3814,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             logger.warning(message)
         if strict:
             for k in sorted(set(skipped_keys)):
-                logger.info(
-                    f"Skipped intentionally unused checkpoint tensor {k}: "
-                    f"{COSMOS3_MULTIVIEW_UNUSED_CHECKPOINT_KEYS[k]}"
-                )
+                logger.info(f"Skipped intentionally unused checkpoint tensor {k}: {unused_keys[k]}")
         elif skipped_keys:
             logger.info(
                 f"Skipped {len(skipped_keys)} intentionally unused checkpoint tensors "
@@ -3555,6 +3832,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         self.llm2vae.to(target_dtype)
         if self.recipe.multiview:
             self.rig_view_embed.to(target_dtype)
+        if self.lidar_proj_in is not None:
+            self.lidar_proj_in.to(target_dtype)
+            self.lidar_proj_out.to(target_dtype)
 
         if self.audio_gen:
             self.audio2llm.to(target_dtype)

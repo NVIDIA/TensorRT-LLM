@@ -460,6 +460,9 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_multiview_attention.py
   - unittest/_torch/visual_gen/test_cosmos3_multiview_inputs.py
   - unittest/_torch/visual_gen/test_cosmos3_multiview_pipeline.py
+  - unittest/_torch/visual_gen/test_cosmos3_lidar_joint.py
+  - unittest/_torch/visual_gen/test_cosmos3_lidar_output.py
+  - unittest/_torch/visual_gen/test_cosmos3_lidar_vae.py
   - unittest/_torch/visual_gen/test_control_kernels.py
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_http TIMEOUT (15)

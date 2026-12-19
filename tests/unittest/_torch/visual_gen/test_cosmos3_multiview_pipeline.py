@@ -2728,6 +2728,19 @@ class TestRequestsWithoutControl:
         # The state layout is never assumed: a call without has_control is refused.
         with pytest.raises(TypeError, match="has_control"):
             pipeline.branch_velocity(state, torch.tensor([[500]]), text, **common)
+        # A state that is not exactly [control |] target is refused before the transformer runs,
+        # as an internal error (not a request error).
+        num_calls = len(pipeline.transformer.calls)
+        for bad_state, has_control in (
+            (transfer_state, False),
+            (state, True),
+            (torch.cat([transfer_state, state[:1]]), True),
+        ):
+            with pytest.raises(RuntimeError, match="multiview state holds"):
+                pipeline.branch_velocity(
+                    bad_state, torch.tensor([[500]]), text, has_control=has_control, **common
+                )
+        assert len(pipeline.transformer.calls) == num_calls
 
     def test_attention_plan_without_control_is_the_target_part_of_the_transfer_plan(self):
         # Without a control item a generation query reads its own caption, its own camera's

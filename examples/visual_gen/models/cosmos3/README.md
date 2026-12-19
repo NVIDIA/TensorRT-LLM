@@ -414,6 +414,50 @@ not given fall back to the pipeline defaults (`VisualGen.default_params`). The
 `flow_shift`) do not apply to this pipeline: it samples flow UniPC with the shift given as
 `flow_shift` inside `extra_params["multiview"]`.
 
+### Joint camera + LiDAR transfer
+
+The same checkpoint also generates a LiDAR range-view clip together with the camera videos. A
+joint request adds `extra_params["lidar"]` and `extra_params["wsm"] = {}` to the multiview
+request (`text2video` or `image2video`, a WSM control on every camera):
+
+- `lidar.control`: the HD-map LiDAR control as `bytes` (the file contents,
+  `Path(p).read_bytes()`), either a prepared range-map tar archive (it records the source
+  camera frame of every sweep) or a safetensors file with a `frames` tensor (sweep IDs are then
+  derived from the camera and LiDAR rates). The format is identified from the bytes. A
+  `torch.save` tensor file records no sweep IDs and is rejected.
+- `lidar.condition` (optional): a measured LiDAR clip as `bytes` (a range-map tar archive, or a
+  `torch.save` tensor clip when the control is a safetensors file) whose first
+  `lidar.num_conditional_sweeps` sweeps (default 1) stay fixed.
+
+A range-map tar archive may also be gzip-, bzip2- or xz-compressed or use pre-POSIX headers,
+and a `torch.save` clip may use the legacy (non-zip) format.
+
+File paths are not accepted (`control_path` / `condition_path` are rejected).
+
+The number of sweeps follows the camera frame count and the checkpoint's LiDAR rate (10 Hz: 20
+sweeps for 61 frames at 30 fps). The result carries the camera videos in `video` and the range
+view in `lidar`: `range_m` (float32 `[T, 128, 1800]`, metres, 0 on dropped rays), `intensity`
+(float16, `[0, 1]`) and `frame_ids` (int64 `[T]`), each with a leading batch axis. No video
+container holds a range view, so save the output as a tensor payload, where the LiDAR tensors
+are stored as `lidar.range_m`, `lidar.intensity` and `lidar.frame_ids`:
+
+```python
+extra_params = {
+    "multiview": multiview,  # as above, with model_mode text2video or image2video
+    "wsm": {},
+    "lidar": {"control": Path(f"{SAMPLE}/lidar/control.tar").read_bytes()},
+}
+output = visual_gen.generate(inputs="", params=VisualGenParams(..., extra_params=extra_params))
+output.save("joint.safetensors")  # video, frame_rate and lidar.* in one file
+```
+
+Over `trtllm-serve`, send `lidar.control` and `lidar.condition` as plain single-line base64
+strings (no `data:` URI prefix), which the server decodes to bytes.
+`POST /v1/videos/generations` with `extra_params.lidar` returns a `safetensors` payload when
+`format` is `auto`; `pt` also works, and an encoder format such as `mp4` is rejected with 400. An
+invalid LiDAR request (for example invalid base64, or bytes of an unsupported or corrupt
+format) is a 400 as well.
+
 ### Measuring multiview performance
 
 The commands below measure multiview performance on one B200 node with the request above
@@ -480,8 +524,9 @@ Higher `ulysses_size` values are untested. Each new CUDA graph key costs two eag
 a capture on its first step. The key holds the tensor shapes (camera count, resolution, frame
 count), the camera ids, each camera's caption length, the conditioning frames (set by the mode),
 whether a control video is given, the fps,
-the checkpoint's multi-camera attention policy and, when configured, the step precision,
-attention quantization and sparse-attention phase. A replay saves
+the checkpoint's multi-camera attention policy, with LiDAR the clean sweeps of the LiDAR target
+and, when configured, the step precision, attention quantization and sparse-attention phase. A
+replay saves
 about 0.3-1.2% of a step, so graphs suit workloads that repeat the same key; at most four
 graphs are kept per transformer runner (eight per rank with separate BF16 and quantized runners
 for Linear `quant_config.ignore_steps`).
