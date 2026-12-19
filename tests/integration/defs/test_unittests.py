@@ -586,7 +586,9 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 "-p", "no:xdist", "--xdist-phase=parallel", '--lf',
                 f"--periodic-junit-xmlpath={retry_output_xml}"
             ]
-            exit_code = run_command(retry_command)
+            retry_exit_code = run_command(retry_command)
+            if exit_code == 1:
+                exit_code = retry_exit_code
             passed = exit_code == 0
 
             if os.path.exists(retry_output_xml):
