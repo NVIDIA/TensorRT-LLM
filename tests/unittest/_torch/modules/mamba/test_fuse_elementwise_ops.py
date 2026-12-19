@@ -154,6 +154,54 @@ def test_extract_transpose_large_input_no_overflow(dtype):
     torch.testing.assert_close(out_fused, out_ref, rtol=1e-3, atol=1e-3)
 
 
+# (C - 1) * T = 16383 * 131088 = 2,147,614,704 > INT32_MAX: the element
+# offset of the last rows of a [C, T] tensor needs int64.
+_OVERFLOW_TOKENS, _OVERFLOW_WIDTH = 131088, 16384
+
+
+def _skip_without(gigabytes: float) -> None:
+    free, _ = torch.cuda.mem_get_info()
+    if free < gigabytes * 1e9:
+        pytest.skip(f"needs {gigabytes:.0f} GB of free GPU memory, {free / 1e9:.1f} GB free")
+
+
+@skip_no_cuda
+@pytest.mark.no_xdist
+def test_extract_transpose_dst_offset_past_int32():
+    """The transposed output's offset, conv_dim * num_prefill_tokens, passes
+    INT32_MAX in its last rows."""
+    _skip_without(10)
+    torch.manual_seed(0)
+    T, C = _OVERFLOW_TOKENS, _OVERFLOW_WIDTH
+    src = torch.randn(T, C, dtype=torch.bfloat16, device="cuda")
+    out = extract_transpose_xbc_prefill(src, T, 0, C)
+    torch.testing.assert_close(out[-4:], src[:, -4:].transpose(0, 1), rtol=0, atol=0)
+    torch.testing.assert_close(out[:4], src[:, :4].transpose(0, 1), rtol=0, atol=0)
+
+
+@skip_no_cuda
+@pytest.mark.no_xdist
+def test_split_rearrange_offsets_past_int32():
+    """xbc[conv_dim, T] is read at (conv_dim - 1) * T and x[T, d_inner] is
+    written at (T - 1) * d_inner, both past INT32_MAX."""
+    _skip_without(10)
+    torch.manual_seed(0)
+    T = _OVERFLOW_TOKENS
+    d_inner, n_groups, d_state, head_dim = _OVERFLOW_WIDTH, 1, 128, 64
+    C = d_inner + 2 * n_groups * d_state
+    xbc = torch.randn(C, T, dtype=torch.bfloat16, device="cuda")
+    x, B, Cm = fused_split_rearrange_after_conv1d(
+        xbc, d_inner, n_groups, d_state, d_inner // head_dim, head_dim
+    )
+    rows = slice(T - 4, T)
+    torch.testing.assert_close(
+        Cm.view(T, -1)[rows], xbc[C - d_state :, rows].transpose(0, 1), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        x.view(T, -1)[rows], xbc[:d_inner, rows].transpose(0, 1), rtol=0, atol=0
+    )
+
+
 def ssd_output_transpose_ref(
     out_contig: torch.Tensor,
     num_prefill_tokens: int,
