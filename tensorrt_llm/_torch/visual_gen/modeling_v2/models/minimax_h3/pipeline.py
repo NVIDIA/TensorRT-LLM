@@ -32,7 +32,7 @@ from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
 from tensorrt_llm._torch.visual_gen.cache.seacache import SeaCacheController
-from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import (
     BasePipeline,
@@ -244,6 +244,11 @@ class H3PipelineBase(BasePipeline):
         self._sleep_loading: bool = False
         self.attention_runtime = H3AttentionRuntime()
         super().__init__(pipeline_config)
+
+    def _with_ulysses_ce_context(self, config: DiffusionModelConfig) -> DiffusionModelConfig:
+        # BasePipeline calls this before it constructs the Transformer.
+        self.attention_runtime.ulysses_ce_context = self._ulysses_ce_context
+        return config
 
     def _setup_cache_acceleration(self) -> None:
         # H3's SeaCache hook uses the video latent layout of each request.

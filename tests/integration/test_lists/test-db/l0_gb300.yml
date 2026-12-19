@@ -31,6 +31,15 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_sparse_prefill_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/ops/moe
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/ops/moe
+  # MiniMax-M3.1-Flash sm_103 DEP16 / DEP32 generation ModelCore: the staged router chain against the gate GEMM and the
+  # stock route stage, and the pinned weight-first tactics against FlashInfer's can_implement (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_layers_gpu.py
+  # The same ModelCore's sparse-attention select ids and the cost plan's device schedule against the host (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_attention_gpu.py
+  # The same ModelCore's speculative step: block verification, the step tail's verify / post / forced-acceptance / KV
+  # launches, the FP8 draft-pool append and the drafter's later-key merge and windowed decode against the stock lines
+  # (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_spec_gpu.py
   - unittest/disaggregated/test_mistral_large4_kv_transfer.py
   - unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py
   # ------------- PyTorch tests ---------------
