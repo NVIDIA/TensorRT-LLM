@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.moe.router import (
     MAX_GEMV_ROWS,
@@ -14,7 +17,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.moe.router
     select_experts,
     supports_fused_router,
 )
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import routing_weights
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.moe.fused_router import (
     fused_router,
 )
@@ -34,8 +36,15 @@ def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.shape == b.shape and torch.equal(a.view(torch.int32), b.view(torch.int32))
 
 
+def _ref_routing_weights(
+    logits: torch.Tensor, bias: torch.Tensor, topk: int, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ids = torch.topk(logits + bias, topk, dim=-1, sorted=False).indices
+    return routing_tail.reference(logits, ids, scale)
+
+
 @pytest.mark.parametrize("cell", fused_router.CELLS, ids=lambda c: c.why[:48])
-def test_fused_router_cells(cell, certifying):  # noqa: F811
+def test_fused_router_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(fused_router)
     rows = cell.spec["rows"]
     hidden = cell.spec["hidden"]
@@ -49,7 +58,7 @@ def test_fused_router_cells(cell, certifying):  # noqa: F811
     ref_w, ref_ids = fused_router.reference(x, weight.t(), bias, topk, SCALE)
     torch.testing.assert_close(weights, ref_w, rtol=1e-4, atol=1e-4)
     assert torch.equal(ids, ref_ids)
-    # Exact bitwise check against routing_weights on the kernel's own logits.
+    # Exact bitwise check against pure PyTorch routing on the kernel's own logits.
     if rows <= MAX_GEMV_ROWS:
         part = router_partials(x, weight)
         logits = part[0].clone()
@@ -60,13 +69,13 @@ def test_fused_router_cells(cell, certifying):  # noqa: F811
         )
     else:
         logits = cublas_mm(x, weight.t(), out_dtype=torch.float32)
-    exact_w, exact_ids = routing_weights(logits, bias, topk, SCALE)
+    exact_w, exact_ids = _ref_routing_weights(logits, bias, topk, SCALE)
     assert torch.equal(ids, exact_ids)
     assert _same_bits(weights, exact_w)
 
 
 @pytest.mark.parametrize("cell", routing_tail.CELLS, ids=lambda c: c.why[:48])
-def test_routing_tail_cells(cell, certifying):  # noqa: F811
+def test_routing_tail_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(routing_tail)
     rows = cell.spec["rows"]
     experts = cell.spec["experts"]
@@ -81,7 +90,7 @@ def test_routing_tail_cells(cell, certifying):  # noqa: F811
     assert _same_bits(weights, ref_w)
 
 
-def test_selection_ties_signed_zeros_and_warp_order_bitwise():
+def test_selection_ties_signed_zeros_and_warp_order_bitwise() -> None:
     g = torch.Generator(device="cuda").manual_seed(5)
     experts, topk = 128, 6
     logits = torch.randn(7, experts, generator=g, device="cuda")
@@ -105,14 +114,14 @@ def test_selection_ties_signed_zeros_and_warp_order_bitwise():
     logits[6, selected] = torch.log(probs / (1.0 - probs))
     bias = torch.full((experts,), -0.0, device="cuda")
     weights, ids = select_experts(logits.unsqueeze(0).contiguous(), bias, topk, SCALE)
-    ref_weights, ref_ids = routing_weights(logits, bias, topk, SCALE)
+    ref_weights, ref_ids = _ref_routing_weights(logits, bias, topk, SCALE)
     assert torch.equal(ids, ref_ids)
     assert _same_bits(weights, ref_weights)
     # Signed-zero row keeps -0.0 under -0.0 bias, so all +0.0 even columns win.
     assert torch.equal(ids[3], torch.arange(0, 2 * topk, 2, device="cuda", dtype=torch.int32))
 
 
-def test_fused_router_rejects_invalid_inputs():
+def test_fused_router_rejects_invalid_inputs() -> None:
     x = torch.randn(8, 128, device="cuda", dtype=torch.bfloat16)
     row_major_router = torch.randn(128, 16, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16).t()

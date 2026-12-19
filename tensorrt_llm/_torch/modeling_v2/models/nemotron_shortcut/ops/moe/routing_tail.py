@@ -12,12 +12,18 @@ from ...kernels.moe.routing_tail import MAX_TOPK, selected_weights_launch, suppo
 
 
 class RoutingTail(OpWrapper):
+    """Compute ATen-ordered normalized sigmoid weights for preselected top-k expert ids."""
+
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(why="single-expert decode topk=1", spec=dict(rows=4, experts=128, topk=1)),
         Cell(why="non-power-of-two topk=6", spec=dict(rows=32, experts=128, topk=6)),
         Cell(why="power-of-two topk=8", spec=dict(rows=64, experts=128, topk=8)),
         Cell(why="max supported topk=32", spec=dict(rows=16, experts=128, topk=32)),
+    )
+    note = (
+        "Accepts contiguous or row-strided FP32 logits and int64 expert ids for 1 <= topk <= 32. "
+        "Matches PyTorch butterfly reduction order bitwise."
     )
 
     def __call__(

@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.cute_dsl_utils import set_sm_reserve, sm_reserve
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.moe.small_m_nvfp4_moe import (
     new_state,
@@ -27,7 +31,9 @@ pytestmark = pytest.mark.skipif(
 CLAMP = 7.0
 
 
-def _quantize_experts(weight_bf16: torch.Tensor):
+def _quantize_experts(
+    weight_bf16: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     experts, out_f, in_f = weight_bf16.shape
     packed = []
     scales = []
@@ -46,7 +52,16 @@ def _quantize_experts(weight_bf16: torch.Tensor):
     )
 
 
-def _make_problem(tokens, local_experts, hidden, inter, topk, ep_rank, num_slots, seed=0):
+def _make_problem(
+    tokens: int,
+    local_experts: int,
+    hidden: int,
+    inter: int,
+    topk: int,
+    ep_rank: int,
+    num_slots: int,
+    seed: int = 0,
+) -> tuple[torch.Tensor, ...]:
     g = torch.Generator(device="cuda").manual_seed(seed)
     x = (torch.randn(tokens, hidden, generator=g, device="cuda") * 0.5).to(torch.bfloat16)
     up_w_bf16 = (torch.randn(local_experts, inter, hidden, generator=g, device="cuda") * 0.08).to(
@@ -91,7 +106,7 @@ def _misalign_u8(tensor: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("cell", small_m_nvfp4_moe.CELLS, ids=lambda c: c.why[:48])
-def test_small_m_nvfp4_moe_cells(cell, certifying):  # noqa: F811
+def test_small_m_nvfp4_moe_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(small_m_nvfp4_moe)
     s = cell.spec
     args = _make_problem(
@@ -108,7 +123,16 @@ def test_small_m_nvfp4_moe_cells(cell, certifying):  # noqa: F811
     out_features = s.get("out_features", s["hidden"])
     if in_features < s["hidden"]:
         args = (args[0][:, :in_features].contiguous(), *args[1:])
-    out = small_m_nvfp4_moe(*args, out_features, s["ep_rank"], CLAMP)
+    prev_reserve = sm_reserve()
+    try:
+        if s["local_experts"] >= 32:
+            # Force multi-unit scheduling, ring wrap, and TMEM buffer reuse on two CTAs.
+            sm_count = torch.cuda.get_device_properties(args[0].device).multi_processor_count
+            if sm_count > 2:
+                set_sm_reserve(sm_count - 2)
+        out = small_m_nvfp4_moe(*args, out_features, s["ep_rank"], CLAMP)
+    finally:
+        set_sm_reserve(prev_reserve)
     ref = small_m_nvfp4_moe.reference(*args, out_features, s["ep_rank"], CLAMP)
     assert out.shape == (s["tokens"], out_features)
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
@@ -119,7 +143,7 @@ def test_small_m_nvfp4_moe_cells(cell, certifying):  # noqa: F811
 
 
 @pytest.mark.parametrize("cell", small_m_nvfp4_preq_moe.CELLS, ids=lambda c: c.why[:48])
-def test_small_m_nvfp4_preq_moe_cells(cell, certifying):  # noqa: F811
+def test_small_m_nvfp4_preq_moe_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(small_m_nvfp4_preq_moe)
     s = cell.spec
     (
@@ -198,7 +222,7 @@ def test_small_m_nvfp4_preq_moe_cells(cell, certifying):  # noqa: F811
         assert torch.equal(ref, ref_flat)
 
 
-def test_small_m_empty_local_experts_and_skewed_cuda_graph():
+def test_small_m_empty_local_experts_and_skewed_cuda_graph() -> None:
     # Empty local experts (all tokens routed to ep_rank=0 while running ep_rank=1).
     args = _make_problem(16, 4, 256, 256, 2, ep_rank=1, num_slots=8, seed=101)
     x, ids, scores, *rest = args
@@ -206,7 +230,7 @@ def test_small_m_empty_local_experts_and_skewed_cuda_graph():
     out_zero = small_m_nvfp4_moe(x, remote_ids, scores, *rest, 256, 1, CLAMP)
     assert torch.count_nonzero(out_zero) == 0
 
-    # Skewed routing (all 48 tokens to one local expert, splitting across n_max=32 segments)
+    # Skewed routing (all 48 tokens to two local experts, splitting across n_max=32 segments)
     # captured and replayed inside a CUDA graph.
     args48 = _make_problem(48, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=202)
     x48, _, scores48, *rest48 = args48
@@ -243,7 +267,7 @@ def test_small_m_empty_local_experts_and_skewed_cuda_graph():
     torch.testing.assert_close(graphed, eager_local, rtol=1e-5, atol=1e-5)
 
 
-def test_small_m_rejects_invalid_and_misaligned_inputs():
+def test_small_m_rejects_invalid_and_misaligned_inputs() -> None:
     args = _make_problem(4, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=303)
     bad_scale = torch.ones(4, dtype=torch.float32, device="cuda")
     bad_args = (*args[:9], bad_scale, args[10])
@@ -329,4 +353,34 @@ def test_small_m_rejects_invalid_and_misaligned_inputs():
         0,
         CLAMP,
     )
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+
+
+def test_small_m_per_stream_state_isolation() -> None:
+    """Verify two non-default CUDA streams use independent default scheduling state."""
+    args_a = _make_problem(16, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=401)
+    args_b = _make_problem(16, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=402)
+    ref_a = small_m_nvfp4_moe.reference(*args_a, 256, 0, CLAMP)
+    ref_b = small_m_nvfp4_moe.reference(*args_b, 256, 0, CLAMP)
+    # Pre-compile engine and activation table before concurrent launches.
+    _ = small_m_nvfp4_moe(*args_a, 256, 0, CLAMP)
+    torch.cuda.synchronize()
+
+    stream_a = torch.cuda.Stream()
+    stream_b = torch.cuda.Stream()
+    with torch.cuda.stream(stream_a):
+        out_a = small_m_nvfp4_moe(*args_a, 256, 0, CLAMP)
+    with torch.cuda.stream(stream_b):
+        out_b = small_m_nvfp4_moe(*args_b, 256, 0, CLAMP)
+    stream_a.synchronize()
+    stream_b.synchronize()
+    torch.testing.assert_close(out_a, ref_a, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out_b, ref_b, rtol=2e-2, atol=2e-2)
+
+
+def test_small_m_high_topk_decode_segment_cap() -> None:
+    """Verify small-M decode (n_max=16, mask_words=2) compiles and matches at high topk."""
+    args = _make_problem(16, 32, 256, 256, 22, ep_rank=0, num_slots=32, seed=505)
+    out = small_m_nvfp4_moe(*args, 256, 0, CLAMP)
+    ref = small_m_nvfp4_moe.reference(*args, 256, 0, CLAMP)
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)

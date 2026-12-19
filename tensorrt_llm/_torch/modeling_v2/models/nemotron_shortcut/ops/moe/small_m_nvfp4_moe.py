@@ -17,17 +17,18 @@ from ...kernels.moe.small_m_experts import (
     STATE_WORDS,
     activation_table,
     new_state,
-    small_m_experts,
     small_m_supported,
 )
-from ...moe import clamped_relu2
 from ..gemm.block_scaled import nvfp4_roundtrip
+from .small_m_nvfp4_preq_moe import small_m_nvfp4_preq_moe
 
 _F32_MIN_NORMAL = float.fromhex("0x1p-126")
 _F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
 
 
 class SmallMNvfp4Moe(OpWrapper):
+    """Quantize BF16 tokens to NVFP4 and run persistent swap-AB routed experts up to 256 rows."""
+
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
@@ -63,6 +64,18 @@ class SmallMNvfp4Moe(OpWrapper):
             ),
         ),
         Cell(
+            why="multi-unit multi-K-tile ring and queue reuse",
+            spec=dict(
+                tokens=64,
+                local_experts=32,
+                hidden=1024,
+                inter=1536,
+                topk=4,
+                ep_rank=0,
+                num_slots=32,
+            ),
+        ),
+        Cell(
             why="131-token 8-word mask cross-segment split",
             spec=dict(
                 tokens=131, local_experts=4, hidden=256, inter=256, topk=2, ep_rank=0, num_slots=4
@@ -70,10 +83,11 @@ class SmallMNvfp4Moe(OpWrapper):
         ),
     )
     note = (
-        "When state is None, the engine caches call state per (device, stream) and allocates "
-        "graph-local state during capture on an uncached stream. "
-        "Pass a dedicated state tensor from new_state() when concurrent launches or "
-        "CUDA graph replays can overlap on one device."
+        "Serves up to MAX_TOKENS=256 tokens with 128x4-swizzled weight scales. "
+        "Accumulates FC2 expert outputs directly in FP32 via red.global.add.f32 without BF16 pre-rounding. "
+        "Addition order is non-deterministic for three or more local experts per token; "
+        "disable under deterministic MoE modes (for example moe_disable_finalize_fusion). "
+        "Pass dedicated state from new_state() when concurrent launches or graph replays overlap."
     )
 
     def __call__(
@@ -101,13 +115,11 @@ class SmallMNvfp4Moe(OpWrapper):
         if x.shape[-1] < hidden:
             x = F.pad(x, (0, hidden - x.shape[-1]))
         x_q, x_sf = fp4_quantize(x.contiguous(), up_inv_input_scale, 16, False, False)
-        out = torch.empty((ntokens, hidden), dtype=torch.float32, device=x.device)
-        table = activation_table(clamp, x.device)
-        small_m_experts(
+        return small_m_nvfp4_preq_moe(
             x_q,
             x_sf,
-            expert_ids.contiguous(),
-            scores.contiguous(),
+            expert_ids,
+            scores,
             up_weight,
             up_scales,
             up_alpha,
@@ -115,12 +127,11 @@ class SmallMNvfp4Moe(OpWrapper):
             down_scales,
             down_inv_input_scale,
             down_alpha,
-            out,
-            table,
-            ep_rank=ep_rank,
+            out_features,
+            ep_rank,
+            clamp,
             state=state,
         )
-        return out[:, :out_features]
 
     def reference(
         self,
@@ -159,7 +170,8 @@ class SmallMNvfp4Moe(OpWrapper):
                 continue
             up = nvfp4_gemm._dequantize(up_weight[expert], up_sf[expert])
             h = ((quant_x[token] @ up.T) * up_alpha[expert]).to(x.dtype)
-            h = (clamped_relu2(h, clamp).float() * scores[token, slot, None]).to(x.dtype)
+            act = (clamp * torch.tanh(h.float() / clamp)).to(x.dtype).relu().square()
+            h = (act.float() * scores[token, slot, None]).to(x.dtype)
             quant_h = nvfp4_roundtrip(h, down_inv_input_scale)
             down = nvfp4_gemm._dequantize(down_weight[expert], down_sf[expert])
             slots[token, slot] = (quant_h @ down.T) * down_alpha[expert]

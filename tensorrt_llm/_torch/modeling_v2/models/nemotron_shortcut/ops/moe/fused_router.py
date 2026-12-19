@@ -9,10 +9,12 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.moe.router import _BLOCK_E, MAX_TOPK, fused_router_launch, supports_fused_router
-from ...moe import routing_weights
+from .routing_tail import routing_tail
 
 
 class FusedRouter(OpWrapper):
+    """Compute MoE router logits, top-k expert ids, and ATen-ordered normalized sigmoid weights."""
+
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
@@ -27,6 +29,10 @@ class FusedRouter(OpWrapper):
             spec=dict(rows=64, hidden=1024, experts=128, topk=8),
         ),
         Cell(
+            why="512-expert top-10 GEMV path with BLOCK_T=128 and 8 warps",
+            spec=dict(rows=96, hidden=1024, experts=512, topk=10),
+        ),
+        Cell(
             why="ragged empty K split, non-pow2 rows, block_e=16",
             spec=dict(rows=100, hidden=3100, experts=16, topk=16),
         ),
@@ -38,6 +44,10 @@ class FusedRouter(OpWrapper):
             why="cuBLAS prefill path just above MAX_GEMV_ROWS",
             spec=dict(rows=129, hidden=1024, experts=128, topk=6),
         ),
+    )
+    note = (
+        "Expects column-major router weights whose transpose is contiguous. "
+        "Matches pure-PyTorch top-k sigmoid routing weights bitwise for identical logits."
     )
 
     def __call__(
@@ -59,7 +69,8 @@ class FusedRouter(OpWrapper):
         scale: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         logits = x.float() @ router.float()
-        return routing_weights(logits, bias, topk, scale)
+        ids = torch.topk(logits + bias, topk, dim=-1, sorted=False).indices
+        return routing_tail.reference(logits, ids, scale)
 
     def is_valid(
         self,

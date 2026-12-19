@@ -17,7 +17,6 @@ from ...kernels.moe.small_m_experts import (
     small_m_experts,
     small_m_supported,
 )
-from ...moe import clamped_relu2
 from ..gemm.block_scaled import nvfp4_roundtrip
 
 _F32_MIN_NORMAL = float.fromhex("0x1p-126")
@@ -38,6 +37,8 @@ def _dequantize_linear_nvfp4(x_q: torch.Tensor, x_sf: torch.Tensor) -> torch.Ten
 
 
 class SmallMNvfp4PreQMoe(OpWrapper):
+    """Run persistent swap-AB NVFP4 routed experts on pre-quantized tokens up to 256 rows."""
+
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell(
@@ -60,10 +61,11 @@ class SmallMNvfp4PreQMoe(OpWrapper):
         ),
     )
     note = (
-        "When state is None, the engine caches call state per (device, stream) and allocates "
-        "graph-local state during capture on an uncached stream. "
-        "Pass a dedicated state tensor from new_state() when concurrent launches or "
-        "CUDA graph replays can overlap on one device."
+        "Serves up to MAX_TOKENS=256 tokens with row-major linear x_sf and 128x4-swizzled weight scales. "
+        "Accumulates FC2 expert outputs directly in FP32 via red.global.add.f32 without BF16 pre-rounding. "
+        "Addition order is non-deterministic for three or more local experts per token; "
+        "disable under deterministic MoE modes (for example moe_disable_finalize_fusion). "
+        "Pass dedicated state from new_state() when concurrent launches or graph replays overlap."
     )
 
     def __call__(
@@ -145,7 +147,8 @@ class SmallMNvfp4PreQMoe(OpWrapper):
                 continue
             up = nvfp4_gemm._dequantize(up_weight[expert], up_sf[expert])
             h = ((quant_x[token] @ up.T) * up_alpha[expert]).to(torch.bfloat16)
-            h = (clamped_relu2(h, clamp).float() * scores[token, slot, None]).to(torch.bfloat16)
+            act = (clamp * torch.tanh(h.float() / clamp)).to(torch.bfloat16).relu().square()
+            h = (act.float() * scores[token, slot, None]).to(torch.bfloat16)
             quant_h = nvfp4_roundtrip(h, down_inv_input_scale)
             down = nvfp4_gemm._dequantize(down_weight[expert], down_sf[expert])
             slots[token, slot] = (quant_h @ down.T) * down_alpha[expert]

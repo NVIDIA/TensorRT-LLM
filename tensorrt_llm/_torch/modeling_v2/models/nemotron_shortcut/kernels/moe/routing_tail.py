@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Weights of the selected experts in one launch, matching ``routing_weights`` bitwise.
 
-After top-k selection on corrected logits, ATen reduces up to 32 selected sigmoid scores with
-``half`` threads (the largest power of two not above top-k) in a halving butterfly order.
+After top-k selection on corrected logits, ATen reduces up to 32 selected sigmoid scores.
+It uses ``half`` threads (the largest power of two not above top-k) in a halving butterfly order.
 """
 
 from __future__ import annotations

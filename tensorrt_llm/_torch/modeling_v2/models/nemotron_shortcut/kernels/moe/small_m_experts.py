@@ -2,36 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """Small-batch NVFP4 routed experts: FC1 -> activation -> FC2 in one persistent swap-AB launch.
 
-A family variant of ``kernels/blackwell/moe_nvfp4_engine.py`` on main's unit queue and call
-state (``PersistentMoeEngine``). The weights are the MMA's M operand (128-row tiles) and an expert's
-rows its N (``n_max`` 16, 32 or 64), so an epilogue thread owns one output feature and loops
-over the expert's rows only. Each active expert is one segment with I / 128 FC1 and L / 128
-FC2 units. The units go round-robin over the grid, FC1 units first, and a CTA queues all of its
-units at once: its weight loader streams an FC2 unit's weights while the segment's FC1 units
-finish, and its activation loader acquires the segment's FC1 counter before it reads the
-intermediate rows.
+This engine builds on ``PersistentMoeEngine`` in ``kernels/blackwell/moe_persistent_engine.py``.
+The five pipeline methods ``_setup``, ``_a_atoms``, ``load_a``, ``_b_stage``, and ``mma`` come from
+``kernels/blackwell/moe_nvfp4_engine.py``.
+We keep this subclass decoupled from ``MoeNvfp4Engine`` because FC1 is single-projection (non-gated),
+uses LUT activation, routes inline, and accumulates FP32 atomically.
 
-The engine routes the call itself from the router's ids and weights (``[T, topk]``, global
-expert ids, T <= 256): every CTA ORs a T-bit token mask per local expert into shared memory and
-takes the active experts in ascending order (rows in token order, each expert's rows padded to
-8), split into segments of at most ``n_max`` rows. Up to 64 tokens ``n_max`` holds a whole
-expert; above, it is 32. A row's token is the mask's set bit of its rank, its router weight the
-slot of that token that chose the expert (a token's ids must be distinct, as top-k ids are).
+Weights form the MMA M operand (128-row tiles) and an expert's rows form N (``n_max`` in 16, 32, 64).
+Each active expert splits into segments of at most ``n_max`` rows with ``I / 128`` FC1 and ``L / 128`` FC2 units.
+Each CTA queues its round-robin units, streaming FC2 weights while FC1 finishes.
+The activation loader acquires the segment's FC1 counter before reading intermediate rows.
 
-FC1 epilogue, per feature f of row r (expert e, router weight w_r):
-h = bf16(alpha1[e] * acc); a = bf16(relu(bf16(clamp * tanh(h / clamp)))^2) from the exact
-activation table; w = bf16(a * w_r); then FlashInfer's NVFP4 arithmetic over 16 features,
-sf = e4m3(c * (amax * rcp(6))) and code = e2m1(w * (sf != 0 ? rcp(sf * rcp(c)) : 0)) with
-c = norm_const[e]: the values ``gather_up_clamped_relu2`` writes. The rows go to a row-major
-scratch, their scales to main's 8x4 layout, which FC2 reads back.
+The engine routes tokens inline from ``[T, topk]`` global expert ids (``T <= 256``).
+Each CTA builds a T-bit token mask per local expert in shared memory.
+Active experts appear in ascending order with rows in token order, padded to multiples of 8.
+Token counts 1..32 use ``n_max`` 16 or 32; 33..128 use ``n_max = 32`` (64 above 256 experts);
+129..256 use ``n_max = 64``.
+Each token's top-k expert ids must be distinct.
 
-FC2 epilogue: ``out[token, col] += alpha2[e] * acc`` as FP32 reductions, the values the
-finalize kernel adds. Every CTA zeroes its share of ``out`` after its dependency wait and
-counts itself on the call state; each epilogue thread acquires the full count before its first
-addition.
+The FC1 epilogue computes ``h = bf16(alpha1[e] * acc)`` and ``a = bf16(relu(bf16(clamp * tanh(h / clamp)))^2)``.
+It multiplies by router weight ``w_r`` in BF16 and quantizes 16-wide NVFP4 blocks with scalar ``down_inv_input_scale``.
+Intermediate rows land in row-major scratch with 8x4 scales that FC2 reads back.
+
+The FC2 epilogue accumulates ``out[token, col] += alpha2[e] * acc`` in FP32 with ``red.global.add.f32``.
+Every CTA zeroes its slice of ``out`` and increments the zeroed counter before any epilogue adds.
 """
 
 from __future__ import annotations
+
+import threading
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -56,7 +55,15 @@ from cutlass.pipeline import (
 
 from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr
 from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import _bit, _popc, _red_or_shared
+from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import (
+    _cp_async_4,
+    _e2m1x2,
+    _e4m3_bits,
+    _e4m3_to_f32,
+    _st_global_u8,
+)
 from tensorrt_llm._torch.kernels.blackwell.moe_persistent_engine import (
+    _CNT_OFFSET,
     CNT_CAP,
     EPI_BAR,
     EPI_GROUPS,
@@ -120,19 +127,20 @@ def _bf16_bits(a, *, loc=None, ip=None) -> cutlass.Int32:
 
 SF_VEC = 16
 N_MAX = (16, 32, 64)  # MMA N (rows per segment) the engine compiles for
-#: Tokens per call the engine takes, and the local experts its shared token masks hold for each mask width
-#: (32-bit words per expert): calls of up to 64 tokens keep every expert in one segment (n_max >= T); larger calls
-#: split an expert's rows into segments of n_max = 32.
+#: Maximum tokens per call.
+#: ``LOCAL_CAP`` gives the maximum local experts per mask width (32-bit words per expert).
 MAX_TOKENS = 256
-MASK_WORDS = (2, 4, 8, 16)
-LOCAL_CAP = {2: 512, 4: 256, 8: 256, 16: 128}
+MASK_WORDS = (2, 4, 8)
+LOCAL_CAP = {2: 512, 4: 256, 8: 256}
 MAX_TOPK = 32
-# Call-state bytes of the CTAs' "output zeroed" counts, one int32 per parity (free words of
-# main's state layout: gen, done and the ticket pools take bytes 0-15, the counters start at 64).
+# Call-state bytes of the CTAs' "output zeroed" counts, one int32 per parity.
+# Bytes 0..15 hold gen, done, and the two ticket pools; segment counters begin at _CNT_OFFSET.
 _ZERO_OFFSET = 16
+assert _ZERO_OFFSET + 8 <= _CNT_OFFSET, "zeroed counts must fit before segment counters"
 #: Minimum int32 element count of a call-state tensor from ``new_state``.
-STATE_WORDS = 16 + 2 * CNT_CAP
+STATE_WORDS = _CNT_OFFSET // 4 + 2 * CNT_CAP
 _ACT_TABLES: dict[tuple[float, torch.device], tuple[torch.Tensor, int, int]] = {}
+_ACT_TABLES_LOCK = threading.Lock()
 
 __all__ = [
     "MAX_TOKENS",
@@ -151,12 +159,6 @@ __all__ = [
 # ----------------------------------------------------------------------------------------------------------------
 # PTX helpers
 # ----------------------------------------------------------------------------------------------------------------
-def _st_global_u8(addr: Int64, v) -> None:
-    cute.arch.inline_ptx(
-        "{ .reg .b16 t; cvt.u16.u32 t, {$r1}; st.global.u8 [{$r0}], t; }", read_only_args=[addr, v]
-    )
-
-
 def _st_global_zero_v4(addr: Int64) -> None:
     cute.arch.inline_ptx(
         "{ .reg .b32 z; mov.b32 z, 0; st.global.v4.b32 [{$r0}], {z, z, z, z}; }",
@@ -164,52 +166,19 @@ def _st_global_zero_v4(addr: Int64) -> None:
     )
 
 
-def _cp_async_4(dst: Int32, src: Int64) -> None:
-    cute.arch.inline_ptx(
-        "cp.async.ca.shared.global [{$r0}], [{$r1}], 4;", read_only_args=[dst, src]
-    )
-
-
-def _red_add_f32(addr: Int64, v) -> None:
+def _red_add_f32(addr: Int64, v: cutlass.Float32) -> None:
     cute.arch.inline_ptx("red.global.add.f32 [{$r0}], {$r1};", read_only_args=[addr, v])
 
 
-def _abs_f32(x):
+def _abs_f32(x: cutlass.Float32) -> cutlass.Float32:
     return cute.arch.inline_ptx(
         "abs.f32 {$w0}, {$r0};", write_only_types=[cutlass.Float32], read_only_args=[x]
     )
 
 
-def _max_f32(a, b):
+def _max_f32(a: cutlass.Float32, b: cutlass.Float32) -> cutlass.Float32:
     return cute.arch.inline_ptx(
         "max.f32 {$w0}, {$r0}, {$r1};", write_only_types=[cutlass.Float32], read_only_args=[a, b]
-    )
-
-
-def _e4m3_bits(x):
-    """e4m3 (nearest even, saturating) of x as 0..255."""
-    return cute.arch.inline_ptx(
-        "{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, 0f00000000, {$r0}; cvt.u32.u16 {$w0}, t; }",
-        write_only_types=[Int32],
-        read_only_args=[x],
-    ) & Int32(0xFF)
-
-
-def _e4m3_to_f32(b):
-    return cute.arch.inline_ptx(
-        "{ .reg .b16 t, l, u; .reg .b32 h; cvt.u16.u32 t, {$r0}; cvt.rn.f16x2.e4m3x2 h, t; mov.b32 {l, u}, h;"
-        " cvt.f32.f16 {$w0}, l; }",
-        write_only_types=[cutlass.Float32],
-        read_only_args=[b],
-    )
-
-
-def _e2m1x2(hi, lo):
-    """One byte of two E2M1 codes (lo in the low nibble), nearest even, saturating."""
-    return cute.arch.inline_ptx(
-        "{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, {$r0}, {$r1}; cvt.u32.u8 {$w0}, t; }",
-        write_only_types=[Int32],
-        read_only_args=[hi, lo],
     )
 
 
@@ -217,16 +186,22 @@ def _e2m1x2(hi, lo):
 class SmallMExpertEngine(PersistentMoeEngine):
     """Persistent swap-AB NVFP4 routed-expert engine for small token counts.
 
-    Compile-time configuration: ``hidden`` (FC1 K and FC2 N), ``inter`` (FC1 N and FC2 K),
-    ``n_max`` (MMA N, rows per segment), ``num_stages`` (ring depth), ``tile_k`` (K per ring
-    stage), ``topk``, ``mask_words`` (32-bit token-mask words per expert: up to 32 x mask_words
-    tokens). Warps: 0 weight TMA, 1 activation loader, 2 MMA, 3 unit scheduler, 4-11 two epilogue
-    groups taking alternate units.
+    Compile-time settings specify ``hidden``, ``inter``, ``n_max``, ``num_stages``, ``tile_k``, ``topk``,
+    and ``mask_words``.
+    Warps 0..3 handle weight TMA, activation loading, MMA, and unit scheduling.
+    Warps 4..11 form two epilogue groups taking alternate units.
     """
 
-    fc2_wait_in_scheduler = False
-
-    def __init__(self, hidden, inter, n_max, num_stages, tile_k, topk, mask_words):
+    def __init__(
+        self,
+        hidden: int,
+        inter: int,
+        n_max: int,
+        num_stages: int,
+        tile_k: int,
+        topk: int,
+        mask_words: int,
+    ) -> None:
         assert tile_k in (256, 512) and n_max in N_MAX and 1 <= topk <= MAX_TOPK
         assert mask_words in MASK_WORDS
         super().__init__(hidden, inter, n_max, num_stages, tile_k)
@@ -235,12 +210,14 @@ class SmallMExpertEngine(PersistentMoeEngine):
         self.topk = topk
         self.mask_words = mask_words
         self.local_cap = LOCAL_CAP[mask_words]
-        # segments: one per active expert, plus one per further n_max rows of an expert (calls above
-        # 64 tokens only: below, n_max holds every expert's rows)
-        t_max = 32 * mask_words
+        # Each active expert takes one segment, plus extra segments when rows exceed n_max.
+        # Calls with mask_words == 2 only dispatch with tokens <= n_max, so every expert fits in one segment.
+        t_max = n_max if mask_words == 2 else 32 * mask_words
+        self.t_max = t_max
         slots = t_max * topk
-        extra = slots // n_max if t_max > N_MAX[-1] else 0
-        self.seg_cap = (min(self.local_cap, slots) + extra + 31) // 32 * 32
+        base = min(self.local_cap, slots)
+        extra = (slots - base) // n_max if t_max > n_max else 0
+        self.seg_cap = (base + extra + 31) // 32 * 32
         assert self.seg_cap <= CNT_CAP, "segment counters per call"
         self.groups = inter // 64  # 4-scale groups per intermediate row (8x4 layout)
         self.sfb_n = 128
@@ -1137,7 +1114,7 @@ class SmallMExpertEngine(PersistentMoeEngine):
         )
         lane = cute.arch.lane_idx()
         zero = cutlass.Float32(0.0)
-        first = Int32(0)
+        zero_i32 = Int32(0)
         rcp_six = _rcp(cutlass.Float32(6.0))
         # one line of the activation table per epilogue thread into L1 while the first units load
         line = (grp * 128 + epi_tid) * 32
@@ -1196,9 +1173,9 @@ class SmallMExpertEngine(PersistentMoeEngine):
                             idx = _bf16_bits(h) - table_lo
                             entry = _ld_nc_f32(
                                 table_addr
-                                + Int64(cutlass.min(cutlass.max(idx, first), table_last)) * 4
+                                + Int64(cutlass.min(cutlass.max(idx, zero_i32), table_last)) * 4
                             )
-                            act = _round_bf16(_mul_rn(h, h)) if idx < first else entry
+                            act = _round_bf16(_mul_rn(h, h)) if idx < zero_i32 else entry
                             act = act if h > zero else zero
                             w = _round_bf16(_mul_rn(act, rw))
                             m = _abs_f32(w)
@@ -1206,7 +1183,7 @@ class SmallMExpertEngine(PersistentMoeEngine):
                                 m = _max_f32(m, cute.arch.shuffle_sync_bfly(m, off))
                             sfb = _e4m3_bits(_mul_rn(c, _mul_rn(m, rcp_six)))
                             osc = _rcp(_mul_rn(_e4m3_to_f32(sfb), rc))
-                            osc = osc if sfb != first else zero
+                            osc = osc if sfb != zero_i32 else zero
                             qv = _mul_rn(w, osc)
                             byte = _e2m1x2(cute.arch.shuffle_sync_down(qv, 1), qv)
                             if (lane & 1) == 0:
@@ -1266,41 +1243,48 @@ SmallMExpertEngine.kernel.set_name_prefix(
 def activation_table(clamp: float, device: torch.device) -> tuple[torch.Tensor, int, int]:
     """Build and cache ``(table, first_bit, last_idx)`` for clamped squared ReLU over positive BF16.
 
-    Below ``first_bit``, ``clamped_relu2(h, clamp) == bf16(h * h)``; at or above ``first_bit + last_idx``,
-    values saturate to ``table[last_idx]``.
+    Below ``first_bit``, ``clamped_relu2(h, clamp) == bf16(h * h)``.
+    At or above ``first_bit + last_idx``, values saturate to ``table[last_idx]``.
     """
     key = (float(clamp), device)
     cached = _ACT_TABLES.get(key)
-    if cached is None:
-        with torch.cuda.device(device):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("build the small-M activation table before CUDA graph capture")
-            bits = torch.arange(1, 0x7F80, dtype=torch.int32, device=device)
-            h = bits.to(torch.int16).view(torch.bfloat16)
-            act = (
-                (float(clamp) * torch.tanh(h.float() / float(clamp)))
-                .to(torch.bfloat16)
-                .relu()
-                .square()
-            )
-            differ = (act != h.square()).nonzero()
-            first = int(differ[0]) if differ.numel() else act.numel() - 1
-            unsaturated = (act != act[-1]).nonzero()
-            last = int(unsaturated[-1]) + 1 if unsaturated.numel() else first
-            if last < first:
-                last = first
-            cached = (act[first : last + 1].float().contiguous(), first + 1, last - first)
-            # Wait for the FP32 conversion on the calling stream before publishing to other streams.
-            torch.cuda.current_stream(device).synchronize()
-            _ACT_TABLES[key] = cached
+    if cached is not None:
+        return cached
+    with _ACT_TABLES_LOCK:
+        cached = _ACT_TABLES.get(key)
+        if cached is None:
+            with torch.cuda.device(device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "build the small-M activation table before CUDA graph capture"
+                    )
+                bits = torch.arange(1, 0x7F80, dtype=torch.int32, device=device)
+                h = bits.to(torch.int16).view(torch.bfloat16)
+                act = (
+                    (float(clamp) * torch.tanh(h.float() / float(clamp)))
+                    .to(torch.bfloat16)
+                    .relu()
+                    .square()
+                )
+                differ = (act != h.square()).nonzero()
+                first = int(differ[0]) if differ.numel() else act.numel() - 1
+                unsaturated = (act != act[-1]).nonzero()
+                last = int(unsaturated[-1]) + 1 if unsaturated.numel() else first
+                if last < first:
+                    last = first
+                cached = (act[first : last + 1].float().contiguous(), first + 1, last - first)
+                # Wait for the FP32 conversion on the calling stream before publishing to other streams.
+                torch.cuda.current_stream(device).synchronize()
+                _ACT_TABLES[key] = cached
     return cached
 
 
 def shape_for(tokens: int, experts: int = 0) -> tuple[int, int]:
     """Select ``(n_max, mask_words)`` for a small-M call.
 
-    Up to 32 tokens (or 64 with >256 local experts) uses 2 mask words; 33..128 uses N=32 with 4
-    words; 129..256 uses N=64 with 8 words.
+    Up to 32 tokens use 2 mask words.
+    Counts 33..64 with over 256 local experts use ``(64, 2)``.
+    Counts 33..128 otherwise use ``(32, 4)``, and 129..256 use ``(64, 8)``.
     """
     if tokens <= 32:
         return next(n for n in (16, 32) if tokens <= n), 2
@@ -1308,12 +1292,10 @@ def shape_for(tokens: int, experts: int = 0) -> tuple[int, int]:
         return 64, 2
     if tokens <= 128:
         return 32, 4
-    if tokens <= 256:
-        return 64, 8
-    return 64, next(w for w in MASK_WORDS if tokens <= 32 * w)
+    return 64, 8
 
 
-def tile_k_for(n_max: int, hidden: int, inter: int) -> int:
+def tile_k_for(hidden: int, inter: int) -> int:
     """Return K per ring stage: 512 when both GEMMs' K divide by 512, else 256."""
     return 512 if hidden % 512 == 0 and inter % 512 == 0 else 256
 
@@ -1393,15 +1375,18 @@ def small_m_experts(
     ep_rank: int,
     scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
     state: torch.Tensor | None = None,
+    spare_sms: int = 0,
 ) -> torch.Tensor:
     """Run ``SmallMExpertEngine``; ``out`` (FP32 ``[tokens, hidden]``) receives the rank's partial.
 
-    ``x_q`` / ``x_sf`` are quantized tokens with linear scales, ``ids`` / ``weights`` are int32
-    global expert ids and FP32 router weights ``[tokens, topk]`` (contiguous), of which this rank
-    holds ``[ep_rank * E, (ep_rank + 1) * E)``, ``down_inv_input_scale`` is the scalar ``[1]``
-    FC2 inverse input scale, and ``table`` is from ``activation_table``. Pass ``state`` from
-    ``new_state`` to isolate concurrent launches or graph replays on one device.
+    ``x_q`` and ``x_sf`` hold quantized tokens with row-major linear scales.
+    ``ids`` and ``weights`` hold contiguous int32 global expert ids and FP32 router weights ``[tokens, topk]``.
+    This rank owns experts ``[ep_rank * E, (ep_rank + 1) * E)``.
+    ``down_inv_input_scale`` is the scalar ``[1]`` FC2 inverse input scale.
+    Pass ``state`` from ``new_state`` to isolate concurrent launches, and ``spare_sms`` to reserve SMs.
     """
+    if spare_sms < 0:
+        raise ValueError(f"spare_sms must be non-negative, got {spare_sms}")
     e, inter, half_h = up_weight.shape
     hidden = 2 * half_h
     tokens, topk = ids.shape
@@ -1427,7 +1412,7 @@ def small_m_experts(
             f"with at least {STATE_WORDS} elements"
         )
     n_max, mask_words = shape_for(tokens, e)
-    tile_k = tile_k_for(n_max, hidden, inter)
+    tile_k = tile_k_for(hidden, inter)
     per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
     num_stages = min(10, ring_smem_bytes(dev) // per_stage)
     with torch.cuda.device(dev):
@@ -1481,5 +1466,11 @@ def small_m_experts(
             Int32(e),
         )
         config = (hidden, inter, n_max, num_stages, tile_k, topk, mask_words)
-        launch(lambda: SmallMExpertEngine(*config), (SmallMExpertEngine, e, *config), args, dev)
+        launch(
+            lambda: SmallMExpertEngine(*config),
+            (SmallMExpertEngine, e, *config),
+            args,
+            dev,
+            spare_sms=spare_sms,
+        )
     return out
