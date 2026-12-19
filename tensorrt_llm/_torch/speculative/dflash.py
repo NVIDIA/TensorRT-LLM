@@ -1043,6 +1043,8 @@ class DFlashWorker(SpecWorkerBase):
     Reference: https://arxiv.org/pdf/2602.06036
     """
 
+    commits_recurrent_base_state = True
+
     # Whether the block decode reads _ctx_block_tables_read, the per-slot view
     # rebased past _ctx_base_pages. Only then can a slot on the managed pool
     # start at an absolute position other than 0 (_ctx_store_start,

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from tensorrt_llm._errors import RuntimeInitError
+from tensorrt_llm._errors import RuntimeInitError, UnsupportedError
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_auto import AutoModelForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM, MetaInitMode
@@ -71,7 +71,7 @@ def create_model_with_meta_tensors(
         with MetaInitMode():
             model = AutoModelForCausalLM.from_config(config_copy)
         return model, config_copy, True
-    except RuntimeInitError:
+    except (RuntimeInitError, UnsupportedError):
         raise
     except Exception:
         logger.info(f"Fallback to regular model init: {traceback.format_exc(limit=10)}")

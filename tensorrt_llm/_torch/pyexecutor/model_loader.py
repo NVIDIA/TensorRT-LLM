@@ -2310,6 +2310,38 @@ class ModelLoader:
             config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
             self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
             self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
+        if config.spec_config is not None and config.get_num_mamba_layers() > 0:
+            from tensorrt_llm._torch.models.modeling_utils import \
+                resolve_recurrent_kv_cache_manager_cls
+            from tensorrt_llm._torch.pyexecutor._util import (
+                get_kv_cache_manager_cls, is_disagg_enabled)
+            from tensorrt_llm._torch.speculative.utils import \
+                validate_recurrent_spec_config
+
+            family_cls = resolve_recurrent_kv_cache_manager_cls(
+                config.pretrained_config)
+            supports_tree = getattr(family_cls, "supports_tree_spec_acceptance",
+                                    False)
+            supported_host_modes = frozenset()
+            if config.spec_config.spec_dec_mode.has_spec_drafter():
+                cache_transceiver_config = self.llm_args.cache_transceiver_config
+                manager_cls = get_kv_cache_manager_cls(
+                    config,
+                    self.llm_args.kv_cache_config,
+                    is_disagg=is_disagg_enabled(cache_transceiver_config),
+                    cache_transceiver_config=cache_transceiver_config,
+                    model_declares_manager=config.modeling_v2_target
+                    is not None,
+                )
+                supported_host_modes = getattr(manager_cls,
+                                               "supported_host_drafter_modes",
+                                               frozenset())
+            validate_recurrent_spec_config(
+                config.spec_config,
+                model_config=config,
+                supported_host_drafter_modes=supported_host_modes,
+                supports_tree_spec_acceptance=supports_tree,
+            )
 
         # Shared-weights vanilla MTP: build extra MTP layer instances beyond
         # what the checkpoint provides (one ckpt MTP layer, multiple draft

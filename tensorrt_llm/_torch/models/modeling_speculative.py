@@ -12,6 +12,9 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import LlamaConfig, PretrainedConfig
 
+from tensorrt_llm._errors import UnsupportedError
+from tensorrt_llm._torch.models.modeling_utils import \
+    resolve_recurrent_kv_cache_manager_cls
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (MoeLoadBalancerConfigType,
                                           auto_moe_backend_for_load_balancer)
@@ -39,6 +42,7 @@ from ..pyexecutor.runtime_hooks import RuntimeHooks
 from ..speculative import (SpecMetadata, get_spec_worker,
                            should_use_separate_draft_kv_cache)
 from ..speculative.interface import SpeculativeDecodingMode
+from ..speculative.utils import validate_recurrent_spec_config
 from ..utils import AuxStreamType, is_torch_compiling
 from .checkpoints.base_weight_mapper import BaseWeightMapper
 from .modeling_auto import AutoModelForCausalLM
@@ -2086,6 +2090,16 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         self.spec_decode_fast_paths = False
         key_exchange = None
         if spec_config and spec_config.spec_dec_mode.use_one_engine():
+            if (isinstance(model_config, ModelConfig)
+                    and model_config.get_num_mamba_layers() > 0):
+                family_cls = resolve_recurrent_kv_cache_manager_cls(
+                    model_config.pretrained_config)
+                validate_recurrent_spec_config(
+                    spec_config,
+                    model_config=model_config,
+                    supports_tree_spec_acceptance=getattr(
+                        family_cls, "supports_tree_spec_acceptance", False),
+                )
             self.spec_decode_fast_paths = self.supports_spec_decode_fast_paths(
                 model_config)
             if self.spec_decode_fast_paths:
@@ -2186,6 +2200,16 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
                 elif spec_config.uses_replacement_heads:
                     self.draft_config = _replacement_mtp_model_config(
                         model_config)
+
+                if (isinstance(self.draft_config, ModelConfig)
+                        and (spec_config.uses_external_draft_model
+                             or spec_config.spec_dec_mode.is_external_drafter())
+                        and self.draft_config.get_num_mamba_layers() > 0):
+                    mode_name = (getattr(spec_config, "decoding_type", None)
+                                 or spec_config.spec_dec_mode.name)
+                    raise UnsupportedError(
+                        f"Speculative decoding mode {mode_name!r} does not "
+                        "support a recurrent-state draft model.")
 
                 self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(
                     spec_config)

@@ -21,7 +21,7 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, ClassVar, List, Literal, Optional, Protocol, Tuple
 
 import torch
 
@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.recurrent_state_spec import StatePlaneSpec
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 
@@ -414,6 +415,34 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
 
     keeps_recurrent_state = True
     _supports_additional_snapshot_offsets = False
+    # Host-drafter speculative decoding modes (no SpecWorkerBase) whose
+    # accepted tokens this manager promotes in update_resources().
+    supported_host_drafter_modes: ClassVar[frozenset["SpeculativeDecodingMode"]] = frozenset()
+    # Whether this family's recurrent mixers accept branching tree verification.
+    supports_tree_spec_acceptance: ClassVar[bool] = False
+
+    def _validate_recurrent_spec_config(
+        self,
+        spec_config: Optional["DecodingBaseConfig"],
+        *,
+        is_draft: bool,
+        mamba_layer_mask: Sequence[bool],
+    ) -> None:
+        """Validate target speculative decoding compatibility before pool allocation.
+
+        Model admission enforces ``supports_tree_spec_acceptance``. This check
+        validates worker ``BASE_STATE`` commits, linear verification width, and
+        host-drafter support.
+        """
+        if not is_draft and any(mamba_layer_mask) and spec_config is not None:
+            from tensorrt_llm._torch.speculative.utils import validate_recurrent_spec_config
+
+            validate_recurrent_spec_config(
+                spec_config,
+                supported_host_drafter_modes=self.supported_host_drafter_modes,
+                supports_tree_spec_acceptance=None,
+                context=type(self).__name__,
+            )
 
     @property
     def cuda_state_indices(self) -> torch.Tensor:

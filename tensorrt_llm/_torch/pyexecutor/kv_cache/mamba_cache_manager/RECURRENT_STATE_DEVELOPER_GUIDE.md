@@ -247,7 +247,7 @@ Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependenc
 | `get_recurrent_state_dtype` or `@recurrent_state_dtypes` | Automatic SSM cache dtype and validation or coercion of explicit requests |
 | `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A staticmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. A Modeling V2 family without a built-in class declares a manager selector beside its state selector. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
 | `requires_kv_cache_manager_v2` | Whether V2 is the only route the model supports, which GLM5Next declares. Model loading and `get_kv_cache_manager_cls` then reject a setting that leads to a V1 manager |
-| The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below |
+| The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below. Declare `supports_tree_spec_acceptance = True` only when the family's mixers accept branching tree verification, and declare `supported_host_drafter_modes` for host drafters promoted in `update_resources()` |
 | `MambaState` and the region providers | The family's algorithm over state slots and the memory beyond the base state |
 | `RuntimeHooks`, `get_preferred_kv_cache_manager_version`, `get_preferred_transceiver_runtime` | Unsupported combinations and model-level runtime facts |
 
@@ -474,13 +474,21 @@ Which worker raises which phase when drafting:
 |---|---|---|
 | `MTPWorker` | Before the draft pass | Before the draft pass |
 | `MTPEagleWorker`, `Eagle3OneModelWorker` | Before the draft pass | After the draft loop |
-| `Eagle3OneModelDynamicTreeWorker` | Before the draft pass, without `leaf_positions`: the manager derives the position from the accepted count | After the draft loop |
-| `MTPEagleDynamicTreeWorker` | Before the draft pass, with `leaf_positions` | Not raised |
-| `DFlashWorker`, `DSparkWorker`, `SAWorker` | Before the draft pass | Not raised |
-| `PARDWorker`, `DraftTargetOneModelWorker`, `DSv4DSparkWorker` | Not raised | Not raised |
+| `Eagle3OneModelDynamicTreeWorker` | Before the draft pass, without `leaf_positions` (`commits_recurrent_base_state = False`; rejected on recurrent targets) | After the draft loop |
+| `MTPEagleDynamicTreeWorker` | Before the draft pass, with `leaf_positions` (`commits_recurrent_base_state = True`; branching trees require `supports_tree_spec_acceptance = True`) | Not raised |
+| `DFlashWorker`, `DSparkWorker`, `SAWorker` | Before the draft pass (`commits_recurrent_base_state = True`) | Not raised |
+| `PARDWorker`, `DraftTargetOneModelWorker`, `DSv4DSparkWorker`, `DSv41DSparkWorker` | Not raised (`commits_recurrent_base_state = False`; rejected on recurrent targets) | Not raised |
 
 Each cache manager decides what to commit when a worker raises `AUXILIARY_STATE`.
 If the worker skips this phase, the auxiliary state stays as verification wrote it.
+
+Startup validation (`validate_recurrent_spec_config` in `ModelLoader._load_and_validate_config`,
+`SpecDecOneEngineForCausalLM.__init__`, and
+`MambaHybridCacheManager._validate_recurrent_spec_config`) rejects one-engine workers with
+`commits_recurrent_base_state = False`, sibling-capable branching trees
+(`dynamic_tree_max_topK > 1` with `max_total_draft_tokens > 1`) on families with
+`supports_tree_spec_acceptance = False`, mismatched linear verification widths, unsupported host
+drafters, and recurrent external draft models.
 
 Rules:
 

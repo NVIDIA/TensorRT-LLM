@@ -197,6 +197,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     MambaStateConfig,
     MTPDecodingConfig,
+    NGramDecodingConfig,
     SADecodingConfig,
     SkipSoftmaxAttentionConfig,
     TorchLlmArgs,
@@ -4607,12 +4608,12 @@ def _build_v2_hybrid_with_mamba_layer(
 
     class ModelStateManager(model_cls):
         def _initialize_spec_state(self):
+            if speculative_state is None and not kda_draft_records:
+                return super()._initialize_spec_state()
             if getattr(self, "kda_context_only", False):
                 return None
             if kda_draft_records and speculative_state is None:
                 return KDAIntermediateState()
-            if speculative_state is None:
-                return super()._initialize_spec_state()
             elif isinstance(speculative_state, KDAReplayState):
                 self._kda_replay = speculative_state
                 self._kda_replay.validate(self._state_layout)
@@ -10088,6 +10089,76 @@ def test_v2_kda_worker_role_cache(monkeypatch, role, is_disagg, manager_cls):
             assert cache.prev_num_accepted_tokens[slot].item() == 0
     finally:
         mgr.shutdown()
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
+def test_v2_kda_ngram_admission_by_worker_role(monkeypatch, manager_cls):
+    """Disaggregated context servers admit NGram without KDA replay; verifying workers require KDA replay."""
+    from tensorrt_llm._errors import UnsupportedError
+    from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
+
+    ngram = NGramDecodingConfig(max_draft_len=2)
+    common_kwargs = dict(
+        num_mamba_layers=2,
+        spec_config=ngram,
+        conv_state_layout="q_k_v",
+        mamba_num_heads=6,
+        mamba_n_groups=6,
+        mamba_ssm_cache_dtype=torch.float32,
+        model_manager_cls=manager_cls,
+    )
+
+    # Disaggregated context workers omit replay state and admit NGram whether replay is available or not.
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    ctx_mgr = _build_v2_hybrid_with_mamba_layer(
+        is_disagg=True, kda_replay_num_spec=2, **common_kwargs
+    )
+    try:
+        assert isinstance(ctx_mgr, manager_cls)
+        assert ctx_mgr.kda_context_only
+        assert ctx_mgr._kda_replay is None
+    finally:
+        ctx_mgr.shutdown()
+
+    # Generation disaggregated worker with KDA replay admits NGram.
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    gen_mgr = _build_v2_hybrid_with_mamba_layer(
+        is_disagg=True, kda_replay_num_spec=2, **common_kwargs
+    )
+    try:
+        assert isinstance(gen_mgr, manager_cls)
+        assert not gen_mgr.kda_context_only
+        assert gen_mgr._kda_replay is not None
+    finally:
+        gen_mgr.shutdown()
+
+    # Without fused KDA verify, disaggregated context servers admit NGram while verifying workers reject it.
+    def _raise_missing_kernel() -> int:
+        raise ModuleNotFoundError("cutlass unavailable")
+
+    monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: False)
+    monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", _raise_missing_kernel)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    ctx_no_replay = _build_v2_hybrid_with_mamba_layer(
+        is_disagg=True, kda_replay_num_spec=None, **common_kwargs
+    )
+    try:
+        assert isinstance(ctx_no_replay, manager_cls)
+        assert not ctx_no_replay.kda_context_only
+        assert ctx_no_replay._kda_replay is None
+    finally:
+        ctx_no_replay.shutdown()
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with pytest.raises(UnsupportedError, match="NGram.*fused KDA verification replay state"):
+        _build_v2_hybrid_with_mamba_layer(is_disagg=True, kda_replay_num_spec=None, **common_kwargs)
+
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    with pytest.raises(UnsupportedError, match="NGram.*fused KDA verification replay state"):
+        _build_v2_hybrid_with_mamba_layer(
+            is_disagg=False, kda_replay_num_spec=None, **common_kwargs
+        )
 
 
 @skip_no_cuda

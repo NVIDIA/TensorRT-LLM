@@ -337,6 +337,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         self._mamba_layer_mask = list(resolved_mamba_mask)
         self.spec_config = spec_config
+        # Set before super().__init__() so _validate_speculative_config() can read it.
+        self.is_draft = is_draft
+        self._validate_recurrent_spec_config(
+            spec_config,
+            is_draft=is_draft,
+            mamba_layer_mask=self._mamba_layer_mask,
+        )
         self._recurrent_evicted_blocks_total = 0
         self._recurrent_onboarded_blocks_total = 0
         self._recurrent_dropped_blocks_total = 0

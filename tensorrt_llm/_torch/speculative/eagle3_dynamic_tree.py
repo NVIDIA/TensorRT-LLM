@@ -179,6 +179,8 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
 
     # Tree verification reads the target logits of every tree node itself.
     verifies_on_target_shard = False
+    # Tree verification omits accepted leaf positions from BASE_STATE events.
+    commits_recurrent_base_state = False
 
     def __init__(
         self, spec_config: "EagleDecodingConfig", mapping, use_separate_draft_kv_cache: bool = False

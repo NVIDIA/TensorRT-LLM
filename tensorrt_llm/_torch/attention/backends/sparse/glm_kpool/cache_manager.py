@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -32,11 +33,16 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KDAReplayState,
     _is_disagg_context_server,
     resolve_kda_spec_options,
+    validate_kda_ngram_replay_state,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDAReplayRegion
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _get_local_mamba_cache_layout,
 )
@@ -73,6 +79,12 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
 
     # Its sparse MLA backend does not write or read mixed-precision high layers.
     _supports_mixed_precision_kv = False
+    supported_host_drafter_modes = frozenset({SpeculativeDecodingMode.NGRAM})
+
+    @override
+    def _validate_speculative_config(self, spec_config: DecodingBaseConfig | None) -> None:
+        super()._validate_speculative_config(spec_config)
+        validate_kda_ngram_replay_state(self, spec_config)
 
     @property
     @override
@@ -156,7 +168,10 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
             kda_mtp_replay=kda_mtp_replay,
         )
         self._mamba_ssm_stochastic_rounding = pool_args.pop("mamba_ssm_stochastic_rounding", False)
-        self.kda_context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
+        self._is_disagg_context_server = _is_disagg_context_server(
+            pool_args.get("is_disagg", False)
+        )
+        self.kda_context_only = self._is_disagg_context_server
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
