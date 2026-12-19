@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
 import pytest
 
@@ -16,6 +16,7 @@ pytestmark = pytest.mark.cpu_only
     [
         (2047, {}, 2047),
         (None, {}, None),
+        (0, {}, None),
         (4096, {}, None),
         (2047, {"attention_window_size": 1024}, 1024),
         (2047, {"attention_window_size": None}, None),
@@ -40,7 +41,12 @@ def test_phi3_sliding_window(window, overrides, expected):
 
     with patch.object(Attention, "forward") as forward:
         attention.forward(
-            position_ids=None, hidden_states=object(), attn_metadata=object(), **overrides
+            position_ids=None,
+            hidden_states=object(),
+            attn_metadata=object(),
+            lora_params=sentinel.lora_params,
+            **overrides,
         )
 
     assert forward.call_args.kwargs["attention_window_size"] == expected
+    assert forward.call_args.kwargs["lora_params"] is sentinel.lora_params
