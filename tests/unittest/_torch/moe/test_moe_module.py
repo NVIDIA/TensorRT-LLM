@@ -90,7 +90,7 @@ from tensorrt_llm._torch.moe.fused_moe import (
     SwigluBiasActivation,
     create_moe,
 )
-from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
+from tensorrt_llm._torch.moe.fused_moe.communication import DeepEPLowLatency, NcclEP
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.interface import MoE, MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
@@ -296,6 +296,7 @@ def _create_model_config(
     num_slots=-1,
     layer_updates_per_iter=-1,
     max_num_tokens=None,
+    moe_max_num_tokens=None,
 ):
     """Create PretrainedConfig and ModelConfig for MoE testing."""
     pretrained_config = PretrainedConfig()
@@ -324,6 +325,8 @@ def _create_model_config(
     )
     if max_num_tokens is not None:
         kwargs["max_num_tokens"] = max_num_tokens
+    if moe_max_num_tokens is not None:
+        kwargs["moe_max_num_tokens"] = moe_max_num_tokens
 
     return ModelConfig(**kwargs)
 
@@ -685,6 +688,9 @@ def _test_moe_worker_impl(
             num_slots=num_slots,
             layer_updates_per_iter=layer_updates_per_iter,
             max_num_tokens=test_max_num_tokens,
+            moe_max_num_tokens=(
+                model_config.moe_max_num_tokens if model_config is not None else None
+            ),
         )
 
         # Create MoE load balancer
@@ -826,6 +832,17 @@ def _test_moe_worker_impl(
                 torch.cuda.synchronize()
                 return output
 
+            check_bounded_nccl_ep = (
+                mapping.world_size == 4
+                and model_config is not None
+                and model_config.moe_max_num_tokens is not None
+            )
+            if check_bounded_nccl_ep:
+                assert os.environ.get("TRTLLM_FORCE_COMM_METHOD") == "NCCL_EP"
+                for incomplete_counts in (None, [seq_len]):
+                    with pytest.raises(ValueError, match="one count per DP rank"):
+                        fused_moe.forward(x, router_logits, all_rank_num_tokens=incomplete_counts)
+
             if (
                 bias_dtype == torch.float32
                 and impl_id == "deepgemm.cuda.hopper_grouped_gemm.fp8_block_scales"
@@ -868,8 +885,26 @@ def _test_moe_worker_impl(
                     expected_tuned_ops,
                 )
             else:
-                output = run_forward()
+                if check_bounded_nccl_ep:
+                    with patch.object(
+                        fused_moe.backend, "run_moe", wraps=fused_moe.backend.run_moe
+                    ) as run_moe:
+                        output = run_forward()
+                    run_moe.assert_called_once()
+                    workspace = run_moe.call_args.kwargs["workspace"]
+                    workspace_rows = workspace["workspace_0"].numel() // (
+                        num_local_experts * max(hidden_size, intermediate_size)
+                    )
+                    aligned_limit = (model_config.moe_max_num_tokens + 127) // 128 * 128
+                    assert workspace_rows <= aligned_limit
+                else:
+                    output = run_forward()
                 ref_fused_moe.check_accuracy(output, ref_output)
+
+            if check_bounded_nccl_ep:
+                assert isinstance(fused_moe.comm, NcclEP)
+                assert fused_moe.moe_max_num_tokens == model_config.moe_max_num_tokens
+                assert fused_moe.comm.max_recv_tokens > fused_moe.moe_max_num_tokens
 
             if enable_eplb:
                 _run_eplb_test(
@@ -1227,6 +1262,8 @@ def _get_comm_method_skip_reason(
                 f"DeepEPLowLatency does not support hidden_size={model_config.hidden_size}, "
                 f"requires one of {sorted(DeepEPLowLatency.SUPPORTED_HIDDEN_SIZES)}"
             )
+    if comm_method == "NCCL_EP" and not NcclEP.is_platform_supported():
+        return "NCCL EP is not available on this platform"
     return None
 
 
@@ -1342,6 +1379,7 @@ def generate_multi_gpu_test_params(
     test_families,
     quant_algos,
     routing_methods,
+    include_skipped=False,
 ) -> List:
     """
     Generate test parameter combinations for multi-GPU tests.
@@ -1356,9 +1394,10 @@ def generate_multi_gpu_test_params(
         test_families: Test families to include in the implementation matrix.
         quant_algos: List of quantization algorithms
         routing_methods: List of routing method classes
+        include_skipped: Keep unavailable cases in collection with a skip mark.
 
     Returns:
-        List of pytest.param objects for runnable test configurations only
+        List of pytest.param objects for runnable cases and optionally skipped cases.
     """
     params: List = []
     for parallel_mode, comm_method in product(parallel_modes, comm_methods):
@@ -1467,7 +1506,7 @@ def generate_multi_gpu_test_params(
                         skip_reason = reason
                         break
 
-            if skip_reason:
+            if skip_reason and not include_skipped:
                 continue
 
             test_id = f"parallel={parallel_mode}-comm={comm_method}-{base_test_id}"
@@ -1484,7 +1523,7 @@ def generate_multi_gpu_test_params(
                 swiglu_beta,
                 swiglu_limit,
             )
-            params.append(create_test_param(param_values, test_id))
+            params.append(create_test_param(param_values, test_id, skip_reason))
 
     return params
 
@@ -2236,7 +2275,21 @@ def test_dspark_draft_fused_route_quant_matches_separate_launches(seq_len, monke
 # MoE Multi-GPU Tests
 # ============================================================================
 # Pre-generate multi-GPU test parameters at module load time
+# Run this short-input case first so a larger pooled workspace cannot mask an
+# allocation based on live rows rather than NCCL EP's configured receive capacity.
 MULTI_GPU_TEST_PARAMS = generate_multi_gpu_test_params(
+    parallel_modes=["DEP"],
+    comm_methods=["NCCL_EP"],
+    swiglu_combos=[(1, 0, float("inf"))],
+    model_configs=[MoeModelConfig(8, 1, 512, 512, moe_max_num_tokens=128)],
+    seq_lens=[8],
+    dtypes=[torch.bfloat16],
+    test_families=[MoeTestFamily.DEEPGEMM],
+    quant_algos=[QuantAlgo.FP8_BLOCK_SCALES],
+    routing_methods=[RenormalizeMoeRoutingMethod],
+    include_skipped=True,
+)
+MULTI_GPU_TEST_PARAMS += generate_multi_gpu_test_params(
     parallel_modes=PARALLEL_MODES,
     comm_methods=COMM_METHODS,
     swiglu_combos=SWIGLU_COMBOS,
