@@ -5827,17 +5827,19 @@ def test_a_last_notice_that_lands_during_the_meeting_does_not_fail_the_leader(mo
     ]
 
 
-@pytest.mark.parametrize("case", ["unconfirmed", "teardown", "crash"])
-def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(monkeypatch, case) -> None:
+@pytest.mark.parametrize("case", ["unconfirmed", "unsent", "teardown", "crash"])
+def test_the_executor_contains_the_job_only_for_undelivered_notices(monkeypatch, case) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
 
     # unconfirmed: idle notification's teardown raises after the loop completed,
-    # for unconfirmed last notices. teardown: another teardown error after the
+    # for unconfirmed last notices. unsent: the loop raises before it completes,
+    # for a notice it could not send. teardown: another teardown error after the
     # loop completed, which the wrapper logs without escalating. crash: the loop
     # raises before it completes.
     error = {
         "unconfirmed": runtime.IdleNotificationUndelivered("not confirmed"),
+        "unsent": runtime.IdleNotificationUndelivered("not sent"),
         "teardown": OSError(errno.EIO, "close failed"),
         "crash": ValueError("the loop failed"),
     }[case]
@@ -5886,7 +5888,7 @@ def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(monkeyp
         executor._event_loop_error_delivered.set()
 
     def event_loop() -> None:
-        if case == "crash":
+        if case in ("unsent", "crash"):
             raise error
         executor._event_loop_completed = True
 
@@ -5899,11 +5901,86 @@ def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(monkeyp
         assert events == ["cleanup", "release"] and gates == []
     else:
         assert events == ["watchdog", "cleanup", "kill"]
-        # A crash's kill paths stand down once the error is delivered. For
-        # unconfirmed last notices they get no gate: the parked follower never
-        # sees that error.
-        gate = None if case == "unconfirmed" else executor._event_loop_error_delivered
+        # A crash's kill paths stand down once the error is delivered. For an
+        # undelivered notice they get no gate: the parked follower never sees
+        # that error.
+        gate = None if case in ("unconfirmed", "unsent") else executor._event_loop_error_delivered
         assert gates == [gate, gate]
+
+
+@pytest.mark.parametrize("path", ["fanout", "channel", "queue"])
+def test_a_notice_the_leader_cannot_send_fails_its_loop_as_undelivered(monkeypatch, path) -> None:
+    """A remote follower parks until the leader's notice reaches it: its receive has no bound, and
+    its hang detector is paused. When the leader's send of that notice fails (the wake group's
+    send, a channel's send or a ZeroMqQueue's put), the error that ends the leader's loop never
+    reaches the follower, so the leader raises IdleNotificationUndelivered from it, which keeps
+    the executor's rank-crash kill armed once a client has the error. Fail-before: the send's own
+    error ended the loop, and the kill stood down once a client had it."""
+    import zmq
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    error = {
+        "fanout": OSError(errno.EIO, "the wake group's send failed"),
+        "channel": OSError(errno.ECONNRESET, "the peer reset the connection"),
+        "queue": zmq.ZMQError(errno.ENOTSOCK),
+    }[path]
+    if path == "queue":
+        _, _, queues, comm, executor = _held_notice_group(monkeypatch, met=False)
+        worker = IdleNotificationRuntime(comm, None).worker(executor)
+
+        def fail_the_send() -> None:
+            queues[0].put = Mock(side_effect=error)
+
+    else:
+        fabric = _FakeNiql()
+        _use_fake_niql(monkeypatch, fabric)
+        if path == "fanout":
+
+            class FailingGroup:
+                def __init__(self, library, followers, word) -> None:
+                    pass
+
+                def prepare(self, records) -> None:
+                    pass
+
+                def send(self, record, value=0) -> None:
+                    raise error
+
+                def close(self) -> None:
+                    pass
+
+            monkeypatch.setattr(remote_wake, "NoticeFanout", FailingGroup)
+            monkeypatch.setattr(remote_wake, "group_library", lambda: SimpleNamespace())
+        follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
+        key = remote_wake.new_key()
+        comm = SimpleNamespace(
+            gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", 1, "ib", "", 1)]),
+            scatter=Mock(return_value=None),
+            allgather=Mock(return_value=[(None, {}), (None, {})]),
+            Ibarrier=Mock(),
+            Free=Mock(),
+        )
+        executor = _remote_executor(0, completed=False)
+        tiers = [runtime.WakeTier.REMOTE] * 2
+        worker = IdleNotificationRuntime(comm, None, tiers, None, remote=("rdma",)).worker(executor)
+
+        def fail_the_send() -> None:
+            if path == "channel":  # the leader's channel to the follower, with no wake group
+                fabric.channels[1].send = Mock(side_effect=error)
+
+    with pytest.raises(
+        runtime.IdleNotificationUndelivered, match="could not send a notice to remote followers"
+    ) as raised:
+        with worker:
+            fail_the_send()
+            notification = executor.request_broadcaster.idle_notification
+            notification.count(0, [], Mock(side_effect=[-1]), lambda: ["request"])
+    assert raised.value.__cause__ is error
+    # The loop failed: its ranks do not meet, and no teardown frees the communicator.
+    comm.Ibarrier.assert_not_called()
+    comm.Free.assert_not_called()
 
 
 @pytest.mark.parametrize(

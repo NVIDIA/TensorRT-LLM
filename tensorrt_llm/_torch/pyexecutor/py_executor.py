@@ -2917,12 +2917,12 @@ class PyExecutor:
                 # Mark retention before cleanup wakes shutdown callers.
                 self._kv_connector_failed = True
             if isinstance(e, IdleNotificationUndelivered):
-                # The loop completed, but idle notification could not confirm
-                # its last notices to a remote follower, and not every rank
-                # reached teardown: that follower may wait forever, so contain
-                # the job as for a crash. Unlike a crash's, this kill does not
-                # stand down once a client has the error: delivering it does
-                # not reach that follower.
+                # Idle notification could not send a notice to a remote
+                # follower, or the loop completed but it could not confirm its
+                # last notices to one and not every rank reached teardown: that
+                # follower may wait forever, so contain the job as for a crash.
+                # Unlike a crash's, this kill does not stand down once a client
+                # has the error: delivering it does not reach that follower.
                 crashed = stranded = True
             if crashed:
                 # Armed BEFORE the error is reported and logged and before

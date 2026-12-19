@@ -560,7 +560,11 @@ the rest of the world is left, as for the original wait, to the executor's
 rank-crash kill (``TLLM_RANK_CRASH_HARD_KILL_GRACE``), which aborts the MPI
 world after an executor loop crashes, and otherwise to the launcher (for example
 ``mpirun``'s default teardown or Slurm's ``--kill-on-bad-exit``) and the
-deployment's health checks.
+deployment's health checks. A crash's kill stands down once a client has
+received the error, which a parked follower never sees. So when the leader's
+send of a notice to remote followers fails, its loop fails as for unconfirmed
+last notices (above): the kill then ends the world even when a client has
+received the error.
 
 A parked follower does not delay that containment: the launcher's kill ends it
 as it ends a follower in the original wait. In a two-node test under Slurm

@@ -397,13 +397,15 @@ _RETAINED_COMMS: list[MPI.Comm] = []
 
 
 class IdleNotificationUndelivered(RuntimeError):
-    """The leader of a completed loop could not confirm its last notices to remote followers.
+    """The leader could not deliver a notice that a remote follower may still be waiting for.
 
-    Not every rank reached teardown either, and one more look after the
-    meeting still found them unconfirmed, so such a follower may still be
-    waiting for a notice. The executor treats this error as a crashed loop
-    whose kill does not stand down once a client has the error, so the world
-    ends instead of leaving the follower parked.
+    Either its send of the notice failed, or a completed loop could not
+    confirm its last notices: not every rank reached teardown either, and one
+    more look after the meeting still found them unconfirmed. The error that
+    ends the leader's loop does not reach such a follower, so the executor
+    treats this error as a crashed loop whose kill does not stand down once a
+    client has the error, and the world ends instead of leaving the follower
+    parked.
     """
 
 
@@ -2255,17 +2257,27 @@ class IdleNotificationRuntime:
             # A group's remote followers use their own channels, so with a wake
             # group there are no ZeroMqQueue senders.
             value = 0 if node_group is None else _node_notice(*notice)
-            if fanout is not None:
-                if node_group is not None:
-                    node_group.check_value(value)
-                fanout.send(remote_wake.notice_record(*notice), value)
-                return
-            if direct:
-                record = remote_wake.notice_record(*notice)
-                for _, channel, key in direct:
-                    channel.send(remote_wake.seal(key, record))
-            for queue in senders:
-                queue.put(notice)
+            if fanout is not None and node_group is not None:
+                node_group.check_value(value)
+            try:
+                if fanout is not None:
+                    fanout.send(remote_wake.notice_record(*notice), value)
+                    return
+                if direct:
+                    record = remote_wake.notice_record(*notice)
+                    for _, channel, key in direct:
+                        channel.send(remote_wake.seal(key, record))
+                for queue in senders:
+                    queue.put(notice)
+            except Exception as error:
+                # A remote follower that this notice did not reach stays parked: its
+                # receive has no bound, and the error that ends this loop never reaches
+                # it, even once a client has that error. So the executor's rank-crash
+                # kill must not stand down then.
+                why = _error_name(error) if isinstance(error, OSError) else type(error).__name__
+                raise IdleNotificationUndelivered(
+                    f"MPI idle notification: could not send a notice to remote followers ({why})"
+                ) from error
             if node_group is not None:
                 node_group.publish(value)
 
