@@ -574,7 +574,7 @@ class DecoderRunner(ScheduledModelRunner):
 
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
-            self._host_uploader.synchronize()
+            self._host_uploader.clear()
         if self._h2d_cache is not None:
             # Its shadows keep destinations' storages alive; clear before the
             # graphs' private metadata buffers are released below.
