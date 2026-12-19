@@ -557,6 +557,14 @@ SLURM, launch the VisualGen rank group with `srun --kill-on-bad-exit=1`; without
 this option, surviving ranks can continue running and retain GPU memory after a
 peer or the coordinator exits.
 
+`TRTLLM_VIDEO_ENCODING_PIPE` selects how VisualGen feeds frames to ffmpeg when
+it encodes an MP4: `chunked` (the default) starts ffmpeg first and hands it the
+clip one group of frames at a time, and `serial` lays the whole clip out in host
+memory before it starts ffmpeg. Under `torchrun` or `srun`, rank 0's worker runs
+in the process that encodes, where every group would wait behind that worker's
+GPU work, so VisualGen selects `serial` there unless the variable is set.
+`TRTLLM_VIDEO_ENCODING_X264_PRESET` sets the libx264 preset (default `medium`).
+
 ## Experimental Features
 
 ### Sleep/Wake for VisualGen Models (currently supported for MiniMax H3)
