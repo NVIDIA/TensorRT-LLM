@@ -201,6 +201,31 @@ def test_typed_quantization_preserves_explicit_fields_and_loading_mode(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"quant_config": {"quant_algo": "NVFP4", "activation_4over6": {}}},
+        {"quant_config": QuantConfig(quant_algo="NVFP4", activation_4over6={})},
+        {"quant_config": LinearQuantConfig(quant_algo="NVFP4", activation_4over6={})},
+        {"vae_config": {"quant_conv_config": {"quant_algo": "FP8", "activation_4over6": {}}}},
+        {"vae_config": {"quant_conv_config": QuantConfig(activation_4over6={})}},
+    ],
+    ids=["dict", "quant_config", "linear_quant_config", "vae_dict", "vae_quant_config"],
+)
+def test_activation_4over6_is_rejected(config: dict) -> None:
+    with pytest.raises(ValidationError, match="activation_4over6"):
+        VisualGenArgs(**config)
+
+
+@pytest.mark.cpu_only
+def test_activation_4over6_null_is_accepted() -> None:
+    VisualGenArgs(
+        quant_config={"quant_algo": "NVFP4", "activation_4over6": None},
+        vae_config={"quant_conv_config": {"quant_algo": "FP8", "activation_4over6": None}},
+    )
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("attention_only", [False, True])
 def test_ignore_steps_reject_diffusion_caching(attention_only: bool) -> None:
     config = (

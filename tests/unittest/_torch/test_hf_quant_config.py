@@ -18,7 +18,7 @@ import json
 import pytest
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm.models.modeling_utils import QuantAlgo
+from tensorrt_llm.models.modeling_utils import NVFP4FourOverSixConfig, QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
 
@@ -189,6 +189,61 @@ _HF_EXCLUDE_MODULES = [
     "model.layers.11.mlp.shared_expert_gate",
     "model.layers.2.linear_attn.in_proj_ba",
 ]
+
+
+def test_modelopt_parses_activation_4over6() -> None:
+    quant_config, _ = ModelConfig.load_hf_quant_config(
+        _modelopt_hf_quant_config(
+            "NVFP4", 16, activation_4over6={"err_mode": "MAE", "input_scale_e4m3_max": 256}
+        ),
+        moe_backend="CUTLASS",
+    )
+    assert quant_config.activation_4over6 == NVFP4FourOverSixConfig(
+        err_mode="MAE", input_scale_e4m3_max=256
+    )
+    quant_config, _ = ModelConfig.load_hf_quant_config(
+        _modelopt_hf_quant_config("NVFP4", 16), moe_backend="CUTLASS"
+    )
+    assert quant_config.activation_4over6 is None
+
+
+@pytest.mark.parametrize(
+    ("quant_algo", "entry"),
+    [
+        ("NVFP4", {"e4m3_max": 300}),
+        ("NVFP4", {"err_mode": "L1"}),
+        ("NVFP4", {"search": "true"}),
+        ("NVFP4", {"input_scale_e4m3_max": 128}),
+        ("NVFP4", {"unknown": 1}),
+        ("NVFP4", "MSE"),
+        ("FP8", {}),
+    ],
+)
+def test_modelopt_rejects_invalid_activation_4over6(quant_algo: str, entry: object) -> None:
+    with pytest.raises(ValueError, match="activation_4over6|validation error"):
+        ModelConfig.load_hf_quant_config(
+            _modelopt_hf_quant_config(quant_algo, activation_4over6=entry), moe_backend="CUTLASS"
+        )
+
+
+def test_modelopt_mixed_precision_applies_activation_4over6_per_layer() -> None:
+    quantized_layers = {
+        "model.layers.0.mlp.down_proj": {"quant_algo": "NVFP4"},
+        "model.layers.0.self_attn.o_proj": {"quant_algo": "FP8"},
+        "model.layers.1.mlp.down_proj": {
+            "quant_algo": "NVFP4",
+            "activation_4over6": {"err_mode": "MAE"},
+        },
+    }
+    _, layer_quant_config = ModelConfig.load_hf_quant_config(
+        _modelopt_hf_quant_config(
+            "MIXED_PRECISION", quantized_layers=quantized_layers, activation_4over6={}
+        ),
+        moe_backend="CUTLASS",
+    )
+    assert layer_quant_config["model.layers.0.mlp.down_proj"].activation_4over6.err_mode == "MSE"
+    assert layer_quant_config["model.layers.0.self_attn.o_proj"].activation_4over6 is None
+    assert layer_quant_config["model.layers.1.mlp.down_proj"].activation_4over6.err_mode == "MAE"
 
 
 def _compressed_tensors_fp8_block_config(**overrides):

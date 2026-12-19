@@ -1523,6 +1523,11 @@
             },
             {
               "additionalProperties": true,
+              "properties": {
+                "activation_4over6": {
+                  "type": "null"
+                }
+              },
               "type": "object"
             },
             {
@@ -1899,6 +1904,9 @@
         {
           "additionalProperties": true,
           "properties": {
+            "activation_4over6": {
+              "type": "null"
+            },
             "ignore_steps": {
               "items": {
                 "minimum": 0,

@@ -22,7 +22,8 @@ import os
 import re
 from enum import IntFlag, auto
 from functools import cached_property
-from typing import TYPE_CHECKING, Dict, Generator, List, Optional, Union
+from typing import (TYPE_CHECKING, Dict, Generator, List, Literal, Optional,
+                    Union)
 
 from pydantic import Field, PrivateAttr
 
@@ -123,6 +124,25 @@ class SpeculativeDecodingMode(IntFlag):
             assert False, "Unknown speculative_decoding_mode " + args.speculative_decoding_mode
 
 
+class NVFP4FourOverSixConfig(StrictBaseModel):
+    """Four Over Six activation quantization for NVFP4 linear layers."""
+
+    search: bool = Field(
+        default=True,
+        strict=True,
+        description="Choose between the x6 and x4 block scales. False keeps "
+        "the standard encoding on the same path, as a control.")
+    err_mode: Literal["MAE", "MSE"] = Field(
+        default="MSE", description="Error used to choose the block scale.")
+    e4m3_max: Literal[256, 448] = Field(
+        default=256,
+        description="E4M3 maximum of the global scale, e4m3_max * 6 / amax.")
+    input_scale_e4m3_max: Literal[256, 448] = Field(
+        default=448,
+        description="E4M3 maximum the checkpoint input_scale was computed with."
+    )
+
+
 class QuantConfig(StrictBaseModel):
     """Serializable quantization configuration class, part of the PretrainedConfig."""
 
@@ -153,6 +173,10 @@ class QuantConfig(StrictBaseModel):
     exclude_modules: Optional[List[str]] = Field(
         default=None,
         description="Module name patterns that are skipped in quantization.")
+    activation_4over6: Optional[NVFP4FourOverSixConfig] = Field(
+        default=None,
+        description="Four Over Six activation quantization for NVFP4 linear "
+        "layers.")
     mamba_ssm_cache_dtype: Optional[str] = Field(
         default=None, description="Data type for mamba SSM cache.")
     mamba_ssm_stochastic_rounding: bool = Field(
