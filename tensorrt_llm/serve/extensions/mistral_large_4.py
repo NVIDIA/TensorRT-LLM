@@ -19,7 +19,7 @@ them, it states its tool-call id format and the server chat template it ignores,
 mistral-common builds the grammar that forces a required or named tool call.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from tensorrt_llm.serve.extensions.mistral_native import MistralNativeServingExtension
 from tensorrt_llm.serve.openai_protocol import (
@@ -50,9 +50,7 @@ def native_tool_guided_decoding(request, tokenizer):
     return GuidedDecodingParams(grammar=grammar)
 
 
-@register_serving_extension(
-    model_types=("mistral_large_4",), reasoning_parsers=("mistral_large_4",)
-)
+@register_serving_extension(model_types=("mistral_large_4",))
 class MistralLarge4ServingExtension(MistralNativeServingExtension):
     """Mistral Large 4's hooks on top of the Mistral-native chat rules.
 
@@ -95,17 +93,3 @@ class MistralLarge4ServingExtension(MistralNativeServingExtension):
                 "Mistral required and named tool calls require guided_decoding_backend='llguidance'."
             )
         return native_tool_guided_decoding(request, tokenizer)
-
-    def structured_output_format(
-        self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
-    ) -> Optional[Dict[str, Any]]:
-        """Apply the raw grammar, with no structural tag around it.
-
-        A structural tag cannot open a ``[THINK]`` block before the constraint:
-        ``[THINK]`` and ``[/THINK]`` are control tokens, which the
-        Mistral-Large-4 xgrammar vocabulary holds as empty strings. Under
-        xgrammar the raw grammar constrains the response from the first
-        generated token, so it carries no reasoning; under llguidance a JSON
-        response may open with a reasoning section.
-        """
-        return None
