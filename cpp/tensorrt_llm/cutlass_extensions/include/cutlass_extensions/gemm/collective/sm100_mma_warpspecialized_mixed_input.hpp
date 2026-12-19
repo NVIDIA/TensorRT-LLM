@@ -1,5 +1,5 @@
 /***************************************************************************************************
- * Copyright (c) 2023 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Redistribution and use in source and binary forms, with or without
@@ -976,7 +976,8 @@ public:
             // Copy scale/zero vector from SMEM
             Utils::copy_scale_zeros_for_transform(partitioned_extra_info, load2transform_consumer_index);
 
-            // Loads from SMEM are done. Signal the mainloop load as early as possible
+            // Order each transform thread's shared-memory reads before the producer's TMA refill.
+            cutlass::arch::fence_view_async_shared();
             transform_bar.sync();
             load2transform_pipeline.consumer_release(curr_load2transform_pipeline_consumer_state);
 
