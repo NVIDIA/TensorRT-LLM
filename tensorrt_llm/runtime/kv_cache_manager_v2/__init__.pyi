@@ -306,6 +306,12 @@ class CacheTierConfig(Protocol):
 class GpuCacheTierConfig:
     quota: int
     enable_locality_domains: bool = False
+    max_history_slots: int | None = None
+    codec_index: int | None = None
+    evict: list[int] = ...
+    transfer: list[int] = ...
+    restore: list[int] = ...
+    skip_groups: list[int] = ...
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -316,6 +322,11 @@ class HostCacheTierConfig:
     max_quota: int | None = None
     # Deprecated: set KVCacheManagerConfig.host_mem_backing. False still makes the placement strict.
     allow_remote_numa_fallback: bool = True
+    codec_index: int | None = None
+    evict: list[int] = ...
+    transfer: list[int] = ...
+    restore: list[int] = ...
+    skip_groups: list[int] = ...
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -328,6 +339,11 @@ class DiskCacheTierConfig:
     keep_copy_after_restore: bool = False
     write_through: bool = False
     protected_copy_fraction: float = 1.0
+    codec_index: int | None = None
+    evict: list[int] = ...
+    transfer: list[int] = ...
+    restore: list[int] = ...
+    skip_groups: list[int] = ...
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -828,6 +844,20 @@ def sequence_to_blockchain_keys(
     tokens: Sequence[TokenIdExt],
 ) -> Iterator[tuple[list[TokenIdExt], bytes]]: ...
 
+class LayerGroupLayout:
+    """Per-layer-group layout facts computed from a configuration without allocating pools."""
+
+    @property
+    def read_in_place(self) -> bool: ...
+    @property
+    def full_history(self) -> bool: ...
+    @property
+    def native_page_bytes(self) -> int: ...
+    @property
+    def native_pool_group(self) -> int: ...
+
+def plan_layer_groups(config: KVCacheManagerConfig) -> list[LayerGroupLayout]: ...
+
 # From _core/_kv_cache.py
 class _Status(enum.Enum):
     ACTIVE = enum.auto()
@@ -940,12 +970,39 @@ class _KVCache:
         beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
         valid_only: bool = False,
     ) -> Iterator[int]: ...
+    def get_level_page_indices(
+        self,
+        level: CacheLevel,
+        layer_group_id: LayerGroupId,
+        beam_id: BeamIndex = DEFAULT_BEAM_INDEX,
+    ) -> list[int]:
+        """Slot indices of blocks currently locked at GPU cache level ``level``; -1 for all other blocks."""
+        ...
+
+    def set_block_eviction_target(
+        self,
+        blocks: list[int],
+        target_level: CacheLevel | None,
+        layer_group_ids: list[LayerGroupId] | None = None,
+    ) -> int:
+        """Override the eviction target level for the named blocks without moving data (None restores default)."""
+        ...
+
+    def get_page_info(self, layer_group_id: LayerGroupId, beam_index: int = 0) -> dict[str, Any]:
+        """Placement snapshot of every block of this request for one layer group.
+
+        Numpy arrays under the keys ``level``, ``slot``, ``num_lockers``, ``committed``, and ``restore_level``.
+        """
+        ...
+
     def resize(
         self,
         capacity: int | None = None,
         history_length: int | None = None,
         *,
         complete_optional_recovery: bool = False,
+        incoming_blocks: Sequence[Sequence[int]] | None = None,
+        incoming_level: CacheLevel | None = None,
     ) -> bool:
         """Resize capacity and/or history, preserving OPTIONAL recovery by default.
 
@@ -1888,6 +1945,7 @@ class KVCacheManager:
         config: KVCacheManagerConfig,
         event_manager: KVCacheEventManager | StreamingEventSink | None = None,
         cold_page_codec: IKvCacheColdPageCodec | None = None,
+        cold_page_codecs: Sequence[IKvCacheColdPageCodec | None] | None = None,
     ) -> None: ...
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
@@ -2015,6 +2073,23 @@ class KVCacheManager:
         """
 
     def get_page_stride(self, layer_id: LayerId, data_role: DataRole) -> int: ...
+    def get_level_pool(
+        self, level: CacheLevel, layer_group_id: LayerGroupId
+    ) -> tuple[MemAddress, int]:
+        """Return ``(base_address, page_bytes)`` of a compressed GPU level's pool for a layer group."""
+        ...
+
+    def transfer_blocks(
+        self,
+        kv_caches: Sequence[_KVCache],
+        blocks: Sequence[Sequence[int]],
+        dst_level: CacheLevel,
+        layer_group_ids: Sequence[LayerGroupId] | None = None,
+        allow_destination_eviction: bool = True,
+    ) -> list[tuple[list[int], bool]]:
+        """Move named full committed blocks to ``dst_level``. Returns per-request ``(moved_blocks, retry)``."""
+        ...
+
     def sparse_index_table_specs(self) -> list[IndexTableSpec]:
         """The index table specs every sparse life cycle needs, one per (layer, pool) run.
 

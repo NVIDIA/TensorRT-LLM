@@ -810,3 +810,32 @@ def compute_slots_for_batch(
 def tier_allocation_granularity(tier: Any, quota: int) -> int:
     """Return the unit a ``tier`` of ``quota`` bytes allocates its pools in."""
     return _cpp().tier_allocation_granularity(tier, quota)
+
+
+def get_page_info_detailed(
+    kv_cache: Any, layer_group_id: int, beam_index: int = 0
+) -> dict[str, Any]:
+    """Full diagnostic page snapshot for white-box tests."""
+    return dict(_cpp().get_page_info_detailed(kv_cache, layer_group_id, beam_index))
+
+
+def get_device_level_moves(manager: Any) -> tuple[int, int]:
+    """(demoted, promoted) pages moved between GPU cache levels since construction."""
+    from . import CacheTier
+
+    tiers = list(manager.cache_tier_list)
+    counters = get_level_counters(manager)
+    demoted = 0
+    promoted = 0
+    for src, dst, _lg, _cause, pages in counters["moved"]:
+        if tiers[src] == CacheTier.GPU_MEM and tiers[dst] == CacheTier.GPU_MEM:
+            if src < dst:
+                demoted += int(pages)
+            elif src > dst:
+                promoted += int(pages)
+    return demoted, promoted
+
+
+def get_level_counters(manager: Any) -> dict[str, Any]:
+    """Diagnostic per-level page movement and drop counters."""
+    return dict(_cpp().get_level_counters(manager))
