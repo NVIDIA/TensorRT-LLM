@@ -124,6 +124,10 @@ def test_resolves_the_gated_deployment_to_the_target(
     assert target is not None and target.__name__ == _TARGET
 
 
+def test_admits_chunked_prefill() -> None:
+    assert _route(enable_chunked_prefill=True, max_num_tokens=512).__name__ == _TARGET
+
+
 @pytest.mark.parametrize(
     "kwargs, condition",
     [
@@ -195,7 +199,6 @@ def test_resolves_the_gated_deployment_to_the_target(
             ),
             "no KV cache connector",
         ),
-        (dict(enable_chunked_prefill=True), "no chunked prefill"),
         (dict(cuda_graph_config=CudaGraphConfig()), "no CUDA graphs"),
         (dict(prefill_cuda_graph_backend="piecewise"), "no prefill CUDA graphs"),
         (dict(prefill_cuda_graph_backend="breakable"), "no prefill CUDA graphs"),
@@ -231,7 +234,6 @@ def test_resolves_the_gated_deployment_to_the_target(
         "pool_ratio_arity",
         "disaggregated_serving",
         "kv_cache_connector",
-        "chunked_prefill",
         "cuda_graphs",
         "prefill_cuda_graphs_piecewise",
         "prefill_cuda_graphs_breakable",
