@@ -34,6 +34,7 @@ The following is a table of supported models for the PyTorch backend:
 | `KimiK31ForConditionalGeneration` [^28]| Kimi-K3.1-Pro                     | `moonshotai/Kimi-K3.1-Pro`, `nvidia/Kimi-K3.1-Pro-NVFP4` |
 | `KimiLinearForCausalLM` [^15]        | Kimi-K3 (text decoder)             | `moonshotai/Kimi-K3`                         |
 | `LagunaForCausalLM`                  | Laguna-XS                          | `poolside/laguna-XS.2`                       |
+| `LaraMiniForCausalLM`                | Lara Mini                          | `translated/Lara-4-Mini-Base`                |
 | `LiLiCorrDraftModel`                | [LiLiCorr draft model](../features/speculative-decoding.md#dflash) | Compatible checkpoint via `DFlashDecodingConfig.speculative_model` |
 | `LlamaForCausalLM`                   | Llama 3.1, Llama 3, Llama 2, LLaMA | `meta-llama/Meta-Llama-3.1-70B`              |
 | `Llama4ForConditionalGeneration`     | Llama 4                            | `meta-llama/Llama-4-Scout-17B-16E-Instruct`  |
