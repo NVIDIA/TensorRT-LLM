@@ -71,13 +71,13 @@ from tensorrt_llm.llmapi.disagg_utils import OutputLengthPredictorName as Predic
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
+    from tensorrt_llm.serve._base.service_types import UCompletionResponseOrGenerator
     from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinator
     from tensorrt_llm.serve.openai_protocol import (
         ChatCompletionRequest,
         CompletionRequest,
         ResponsesRequest,
     )
-    from tensorrt_llm.serve.responses_utils import UCompletionResponseOrGenerator
 
     # A request the orchestrator sends to a generation server.
     GenerationRequest = CompletionRequest | ChatCompletionRequest | ResponsesRequest

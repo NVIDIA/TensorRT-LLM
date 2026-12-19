@@ -182,6 +182,61 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="disaggregated modules do not import the Responses implementation",
+        importers=(
+            "tensorrt_llm.serve.openai_client",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.disagg_coordinator",
+            "tensorrt_llm.serve.output_length_predictor",
+            "tensorrt_llm.serve.router",
+        ),
+        forbidden=("tensorrt_llm.serve.responses_utils",),
+        fix=(
+            "Import ResponseHooks, done_generator and UCompletionResponseOrGenerator from "
+            "tensorrt_llm.serve._base.service_types, PeriodicLatencyLogger from "
+            "tensorrt_llm.serve._base.latency_logger and get_steady_clock_now_in_seconds from "
+            "tensorrt_llm._utils. Responses stream code shared with the disaggregated frontend "
+            "belongs in tensorrt_llm/serve/_base/responses_stream.py."
+        ),
+    ),
+    Contract(
+        name="the shared Responses stream module is a leaf below both servers",
+        importers=("tensorrt_llm.serve._base.responses_stream",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.responses_utils",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.openai_client",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.disagg_coordinator",
+            "tensorrt_llm.serve.output_length_predictor",
+            "tensorrt_llm.serve.router",
+            "tensorrt_llm.executor",
+        ),
+        # The stream guard classifies the executor's stream-ending exception types.
+        allowed=frozenset(
+            {
+                ("tensorrt_llm.serve._base.responses_stream", "tensorrt_llm.executor.utils", name)
+                for name in (
+                    "EngineDeadError",
+                    "RequestError",
+                )
+            }
+        ),
+        fix=(
+            "tensorrt_llm/serve/_base/responses_stream.py holds the Responses stream lifecycle "
+            "both servers use (terminal events, termination codes, guard, keepalive, "
+            "renumbering). It imports the protocol models, other serve/_base/ modules and, from the "
+            "executor, only its error contract in tensorrt_llm.executor.utils. Code that needs the "
+            "Responses implementation or more of the executor stays in responses_utils.py; pass a "
+            "callable in instead of importing it here."
+        ),
+    ),
+    Contract(
         name="llmapi/engine_client/grpc/ is a pure protocol client with no serve or commands imports",
         importers=("tensorrt_llm.llmapi.engine_client.grpc",),
         forbidden=(

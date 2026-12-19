@@ -38,9 +38,10 @@ from tensorrt_llm.disaggregated_params import DisaggregatedParams as LlmDisaggre
 from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve import anthropic_adapter, disagg_auth, responses_utils
+from tensorrt_llm.serve import anthropic_adapter, disagg_auth
 from tensorrt_llm.serve import openai_protocol as proto
 from tensorrt_llm.serve import postprocess_handlers as pph
+from tensorrt_llm.serve._base import responses_stream
 from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -698,10 +699,10 @@ async def test_upstream_loggers_sanitize_opaque_state() -> None:
 
     def _terminal_events(cause: str, detail: str, events_sent: int) -> list[bytes]:
         seen_details.append(detail)
-        return responses_utils.stream_error_event(cause, detail, events_sent)
+        return responses_stream.stream_error_event(cause, detail, events_sent)
 
-    with patch("tensorrt_llm.serve.responses_utils.logger.error") as mock_resp_log:
-        guarded = responses_utils.guard_responses_stream(_failing_responses(), _terminal_events)
+    with patch("tensorrt_llm.serve._base.responses_stream.logger.error") as mock_resp_log:
+        guarded = responses_stream.guard_responses_stream(_failing_responses(), _terminal_events)
         with pytest.raises(RequestError):
             _ = [item async for item in guarded]
     assert len(seen_details) == 1 and _no_handoff_leak(seen_details[0])

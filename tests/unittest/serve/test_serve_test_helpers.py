@@ -666,15 +666,75 @@ def test_hold_after_steps_release_and_cancellation():
         assert first.outputs[0].text == "first"
         assert not promise.finished
 
+        rest = []
+
         async def consume_rest():
-            async for _ in promise:
-                pass
+            async for item in promise:
+                rest.append(
+                    (item.finished, item.outputs[0].finish_reason, item.outputs[0].text_diff)
+                )
 
         consumer = asyncio.create_task(consume_rest())
         await asyncio.sleep(0)  # the consumer reaches the hold
         promise.release()
-        await consumer  # release ends the wait with a normal end of stream
+        # release ends the wait with a finished result
+        await asyncio.wait_for(consumer, timeout=1.0)
+        assert rest == [(True, "stop", "")]
         assert promise.finished
+
+        # A pre-existing finish_reason/stop_reason is preserved across release(),
+        # and aresult() finishes with "stop" on release() when unset.
+        llm.script(
+            ScriptedOutput(
+                steps=(
+                    ScriptedStep(
+                        text="cut", token_ids=(5,), finish_reason="length", stop_reason="max_tokens"
+                    ),
+                ),
+                hold_after_steps=True,
+            ),
+            ScriptedOutput(
+                steps=(ScriptedStep(text="wait", token_ids=(5,)),), hold_after_steps=True
+            ),
+            ScriptedOutput(steps=(ScriptedStep(text="ab", token_ids=(5,)),), hold_after_steps=True),
+        )
+        preserved = llm.generate_async({"prompt_token_ids": [1]}, SamplingParams())
+        await preserved.__anext__()
+        preserved_rest = []
+
+        async def consume_preserved():
+            async for item in preserved:
+                preserved_rest.append(
+                    (item.finished, item.outputs[0].finish_reason, item.outputs[0].stop_reason)
+                )
+
+        t_preserved = asyncio.create_task(consume_preserved())
+        await asyncio.sleep(0)
+        preserved.release()
+        await asyncio.wait_for(t_preserved, timeout=1.0)
+        assert preserved_rest == [(True, "length", "max_tokens")]
+
+        awaited = llm.generate_async({"prompt_token_ids": [1]}, SamplingParams())
+        t_awaited = asyncio.create_task(awaited.aresult())
+        await asyncio.sleep(0)
+        awaited.release()
+        awaited_result = await asyncio.wait_for(t_awaited, timeout=1.0)
+        assert awaited_result.finished and awaited_result.outputs[0].finish_reason == "stop"
+
+        aborted = llm.generate_async({"prompt_token_ids": [1]}, SamplingParams())
+        await aborted.__anext__()
+        aborted_rest = []
+
+        async def consume_aborted():
+            async for item in aborted:
+                aborted_rest.append(item)
+
+        t_aborted = asyncio.create_task(consume_aborted())
+        await asyncio.sleep(0)
+        aborted.abort()
+        await asyncio.wait_for(t_aborted, timeout=1.0)
+        assert aborted_rest == []
+        assert aborted.finished and aborted.outputs[0].finish_reason == "cancelled"
 
         llm.script(
             ScriptedOutput(steps=(ScriptedStep(text="x", token_ids=(5,)),), hold_after_steps=True)

@@ -31,6 +31,7 @@ from fastapi import HTTPException
 from openai.types.responses import ResponseCreatedEvent
 from pydantic import ValidationError
 
+from tensorrt_llm.serve._base.responses_stream import responses_done_generator
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_disagg_service import (
     OpenAIDisaggregatedService,
@@ -48,11 +49,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ResponsesResponse,
     UsageInfo,
 )
-from tensorrt_llm.serve.responses_utils import (
-    create_response_non_store,
-    finish_reason_mapping,
-    responses_done_generator,
-)
+from tensorrt_llm.serve.responses_utils import create_response_non_store, finish_reason_mapping
 
 pytestmark = pytest.mark.cpu_only
 

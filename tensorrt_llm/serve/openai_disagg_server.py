@@ -31,6 +31,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
+from tensorrt_llm._utils import get_steady_clock_now_in_seconds
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
 from tensorrt_llm.inputs.chat_template_guard import \
@@ -41,6 +42,10 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
+from tensorrt_llm.serve._base.responses_stream import (guard_responses_stream,
+                                                       stream_error_event)
+from tensorrt_llm.serve._base.service_types import (
+    ResponseHooks, UCompletionResponseOrGenerator)
 from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   AnthropicResponseError,
@@ -68,8 +73,7 @@ from tensorrt_llm.serve.kv_hints import KvHintsRoute
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
-from tensorrt_llm.serve.openai_disagg_service import (
-    OpenAIDisaggregatedService, ResponseHooks)
+from tensorrt_llm.serve.openai_disagg_service import OpenAIDisaggregatedService
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest, ChatCompletionResponse, CompletionRequest,
     ConversationParams, ErrorResponse, ResponsesRequest, UCompletionRequest,
@@ -79,10 +83,6 @@ from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
                                               raw_body_has_prompt_embeds)
-from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
-                                                get_steady_clock_now_in_seconds,
-                                                guard_responses_stream,
-                                                stream_error_event)
 from tensorrt_llm.serve.router import Router
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
