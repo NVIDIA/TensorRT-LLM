@@ -738,7 +738,7 @@ class BaseWorker(GenerationExecutor):
                         logger.warning(
                             f"Request {request.id}: invalid disaggregated_params: "
                             f"{first_line}")
-                        raise RequestError(
+                        raise RequestRejectedError(
                             "Invalid disaggregated_params") from e
                     if (request.prompt_embeds is not None
                             and request.prompt_embeds.embeds is not None):

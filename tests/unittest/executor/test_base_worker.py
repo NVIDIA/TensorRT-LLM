@@ -45,7 +45,8 @@ from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
 from tensorrt_llm.executor.utils import (ErrorResponse, PostprocWorkerConfig,
                                          RequestError, RequestRejectedError,
-                                         context_length_exceeded_message)
+                                         context_length_exceeded_message,
+                                         is_request_rejection)
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
@@ -496,10 +497,11 @@ def test_submit_invalid_disaggregated_params_delivers_error_via_postproc(
             ),
         ).set_id(1)
 
-        with pytest.raises(RequestError) as exc_info:
+        with pytest.raises(RequestRejectedError) as exc_info:
             worker.submit(bad_request)
 
         err = exc_info.value
+        assert is_request_rejection(err)
         assert str(err) == "Invalid disaggregated_params"
         assert isinstance(err.__cause__, RuntimeError)
         assert "Truncated CacheState" in str(err.__cause__)
@@ -529,6 +531,7 @@ def test_submit_invalid_disaggregated_params_delivers_error_via_postproc(
         err_inp = by_client_id[bad_request.id]
         assert isinstance(err_inp, PostprocWorker.Input)
         assert isinstance(err_inp.rsp, ErrorResponse)
+        assert isinstance(err_inp.rsp.error_msg, RequestRejectedError)
         assert str(err_inp.rsp.error_msg) == "Invalid disaggregated_params"
         assert err_inp.sampling_params is None
 
@@ -542,8 +545,9 @@ def test_submit_invalid_disaggregated_params_delivers_error_via_postproc(
             sampling_params=SamplingParams(max_tokens=1),
             disaggregated_params=empty_err_params_mock,
         ).set_id(3)
-        with pytest.raises(RequestError) as empty_exc_info:
+        with pytest.raises(RequestRejectedError) as empty_exc_info:
             worker.submit(empty_err_request)
+        assert is_request_rejection(empty_exc_info.value)
         assert str(empty_exc_info.value) == "Invalid disaggregated_params"
         assert empty_exc_info.value.__cause__ is empty_cause
         assert empty_err_request.id not in worker._results
