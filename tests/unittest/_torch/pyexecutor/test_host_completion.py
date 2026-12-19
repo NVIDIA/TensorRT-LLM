@@ -7,6 +7,7 @@ import contextlib
 import threading
 from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, call
 
 import numpy as np
@@ -17,6 +18,7 @@ from tensorrt_llm._torch import host_completion, route_capture
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.host_completion import (
     HOST_COMPLETION_KINDS,
+    HostCompletionKind,
     host_completion_blocking,
     host_completion_event,
     host_completion_policy,
@@ -169,10 +171,11 @@ def test_a_pinned_executor_thread_keeps_its_result_waits_spinning(
 
 
 def test_unknown_kind_is_rejected() -> None:
+    unknown: Any = "step"  # no HostCompletionKind: the run-time check still rejects it
     with pytest.raises(ValueError, match="Unknown host-completion kind"):
-        host_completion_blocking("step")
+        host_completion_blocking(unknown)
     with pytest.raises(ValueError, match="Unknown host-completion kind"):
-        host_completion_event("step")
+        host_completion_event(unknown)
 
 
 @pytest.mark.parametrize(
@@ -191,7 +194,7 @@ def test_event_constructor_arguments(
     monkeypatch: pytest.MonkeyPatch,
     event_calls: list[dict],
     mode: str,
-    kind: str,
+    kind: HostCompletionKind,
     enable_timing: bool,
     expected: dict,
 ) -> None:
@@ -466,7 +469,7 @@ def test_the_host_function_drain_waits_on_a_result_event(monkeypatch: pytest.Mon
 
 def _event_factory(made: list[tuple]) -> Callable[..., Mock]:
     # Stands in for host_completion_event: records each kind and flags with the event it returns.
-    def make_event(kind: str, **flags) -> Mock:
+    def make_event(kind: HostCompletionKind, **flags: bool) -> Mock:
         made.append((kind, flags, Mock(name=f"{kind}_event")))
         return made[-1][2]
 

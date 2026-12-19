@@ -5,10 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Host Waits on GPU Work
 
-Some threads of the PyTorch backend wait on the host for GPU work to finish:
-the executor waits for a step's sampled tokens, helper threads wait for a copy
-or a connector's save, and the executor checks short ordering fences. A default
-CUDA event makes `Event.synchronize()` spin its CPU thread until the work
+Some threads of the PyTorch backend wait on the host for GPU work to finish.
+The executor waits for a step's sampled tokens, and helper threads wait for a
+copy or a connector's save. The executor also checks short ordering fences. A
+default CUDA event makes `Event.synchronize()` spin its CPU thread until the work
 completes, and `Stream.synchronize()` spins the same way. A blocking event
 (`cudaEventBlockingSync`) puts the thread to sleep in the driver instead, so
 the CPU core is free while the GPU works.
@@ -63,11 +63,10 @@ and its connectors. Other host waits do not change with the setting:
 ## Trade-off
 
 A sleeping thread wakes a little later than a spinning one when the GPU work
-completes, so a wait that sleeps can add a little latency to each step in
+completes. So a wait that sleeps can add a little latency to each step, in
 exchange for the CPU time it saves. `auto` keeps the shortest waits (`fence`)
-spinning for this reason. To compare the two on a deployment, run once with
-`0` and once with `auto`, and compare the CPU time with the time per
-output token.
+spinning for this reason. To compare the two on a deployment, run once with `0`
+and once with `auto`. Then compare the CPU time with the time per output token.
 
 The `enable_low_latency_host_dispatch` option is separate. It spins a CPU core
 in CUDA's host-task dispatch, so that host functions start sooner. It does not

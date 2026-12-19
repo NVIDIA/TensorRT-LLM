@@ -88,7 +88,7 @@ from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
-from ....host_completion import host_completion_event, synchronize_stream
+from ....host_completion import HostCompletionKind, host_completion_event, synchronize_stream
 from ..kv_cache_connector import (
     AllocationFence,
     KvCacheConnectorShutdownIncomplete,
@@ -245,7 +245,9 @@ def _stream_handle(stream: Optional[torch.cuda.Stream]) -> int:
     return int(stream.cuda_stream)
 
 
-def _record_event(stream: Optional[torch.cuda.Stream], kind: str) -> Optional[torch.cuda.Event]:
+def _record_event(
+    stream: Optional[torch.cuda.Stream], kind: HostCompletionKind
+) -> Optional[torch.cuda.Event]:
     """An event marking the work enqueued on `stream` so far; None without a GPU.
 
     `kind` is the host-completion kind of the host's wait on the event.
@@ -1854,7 +1856,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         batch_size: int,
         *,
         recover: bool,
-        wait_kind: str,
+        wait_kind: HostCompletionKind,
         phases: Optional[Dict[str, List[float]]] = None,
     ) -> Tuple[Set[int], int, Optional[str], int, int]:
         """Fetch pages batch by batch, scattering staged ones onto the device.

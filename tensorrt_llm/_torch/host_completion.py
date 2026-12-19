@@ -41,12 +41,14 @@ import os
 import threading
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import Literal, get_args
 
 import torch
 
 from tensorrt_llm.logger import logger
 
-HOST_COMPLETION_KINDS = ("result", "background", "fence")
+HostCompletionKind = Literal["result", "background", "fence"]
+HOST_COMPLETION_KINDS: tuple[HostCompletionKind, ...] = get_args(HostCompletionKind)
 _MODES = {
     "auto": frozenset({"result", "background"}),
     "0": frozenset(),
@@ -91,7 +93,7 @@ def set_executor_thread_pinned(pinned: bool) -> None:
         )
 
 
-def host_completion_blocking(kind: str) -> bool:
+def host_completion_blocking(kind: HostCompletionKind) -> bool:
     """Return whether host waits of ``kind`` sleep instead of spinning.
 
     The selected mode decides (:func:`host_completion_policy`), except that
@@ -107,7 +109,7 @@ def host_completion_blocking(kind: str) -> bool:
 
 
 def host_completion_event(
-    kind: str, *, enable_timing: bool = False, external: bool = False
+    kind: HostCompletionKind, *, enable_timing: bool = False, external: bool = False
 ) -> torch.cuda.Event:
     """Create a CUDA event that a host thread will ``synchronize()`` on.
 
@@ -128,7 +130,7 @@ def host_completion_event(
 
 
 def synchronize_stream(
-    stream: torch.cuda.Stream | int, kind: str, *, device: int | None = None
+    stream: torch.cuda.Stream | int, kind: HostCompletionKind, *, device: int | None = None
 ) -> None:
     """Wait on the host until all work queued on ``stream`` so far completes.
 
