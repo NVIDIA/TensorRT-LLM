@@ -9,8 +9,8 @@ programmatic graph edge.
 * the target's `m3_silu_and_mul` (the family's PDL `silu_and_mul`) against `trtllm::silu_and_mul` at the dense
   MLP's and the shared expert's shapes, eager and in a captured graph;
 * the vocab-dim `allgather_cast` / `allgather_f32` (the family kernel's `peer_ilp` form, PDL launches), the
-  family's tagged-word `allgather_ll` and its `push` / `collect` split (PDL launches) against
-  `torch.cat(shards, -1)`. The TP group is simulated on GPU 0: one workspace stands for every rank's (the ranks'
+  family's tagged-word `allgather_ll` and its `push` / `collect` split (PDL launches, across the epoch wrap)
+  against `torch.cat(shards, -1)`. The TP group is simulated on GPU 0: one workspace stands for every rank's (the ranks'
   slots and flags are disjoint), each rank has its own rank-local flags and launches on its own stream, all ranks
   together, so every rank's CTAs poll the others' writes as over NVLink. The kernels' multimem stores and
   reductions are defined only on a multicast address, so the workspace is a real multicast object: GPU 0's and GPU
@@ -285,8 +285,17 @@ def test_allgather_ll_and_split(rows):
     split = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll_split")
     kern = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll_kernel")
     cols, cap_rows = _LL_COLS, _LL_CAP_ROWS
+    # Start two calls before the epoch wraps, so the four calls cross it. The calls before the first one left buffer
+    # e % BUFFERS holding the tag of call e - BUFFERS, (e - 2) & TAG_MASK, with a zero value.
+    start = kern.EPOCHS - 2
     flags = [torch.zeros(kern.FLAG_WORDS, dtype=torch.int32, device="cuda") for _ in range(WORLD)]
+    for f in flags:
+        f[0] = start
     with _multicast_workspace(kern.workspace_words(cap_rows, cols, WORLD)) as (ws_uc, ws_mc):
+        bufs = ws_uc.view(kern.BUFFERS, -1)
+        for e in range(start, start + kern.BUFFERS):
+            bufs[e % kern.BUFFERS].fill_((e - 2) & kern.TAG_MASK)
+        torch.cuda.synchronize()
         for it in range(4):
             shards = _shards(rows, cols, torch.bfloat16, 7 * rows + it)
             want = torch.cat(shards, -1)
@@ -315,6 +324,8 @@ def test_allgather_ll_and_split(rows):
                 _ranks(lambda r: collects[r][0](*collects[r][1], r, _stream()))
             for r in range(WORLD):
                 assert _equal(outs[r], want), (it, r)
+        for r in range(WORLD):
+            assert flags[r][0].item() == (start + 4) % kern.EPOCHS, r
 
 
 # The gathers' launches are only captured here, never run, so any int32 tensor of the workspace's size stands for it.

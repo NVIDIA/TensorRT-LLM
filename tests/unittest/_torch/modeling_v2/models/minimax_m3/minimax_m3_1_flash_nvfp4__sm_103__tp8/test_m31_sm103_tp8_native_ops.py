@@ -179,24 +179,30 @@ def test_block_verify_matches_the_stock_block_verify(ops, batch, num_drafts, by_
 
 def test_in_place_k_norm_matches_rms_norm(ops):
     store = ops.ctx_store
-    if not store.enable_in_place_k_norm(True):
-        pytest.skip("this torch does not route F.rms_norm to the kernel the store reads in place")
-    norm = store._k_norm_rows[0]
-    layers, head_dim, eps = 4, 128, 1e-6
-    width = layers * 2 * head_dim
-    g = torch.Generator(device="cuda").manual_seed(3)
-    for rows in range(1, 9):
-        x = torch.randn(rows, width, generator=g, device="cuda")
-        heavy = x * torch.exp(1.5 * torch.randn(rows, width, generator=g, device="cuda"))
-        e = torch.randint(-12, 13, (rows * layers * 2, 1), generator=g, device="cuda").float()
-        scaled = x * torch.pow(2.0, e).view(rows, -1).repeat_interleave(head_dim, dim=1)
-        for probe in (x, heavy, scaled):
-            kv = probe.to(torch.bfloat16)
-            want = F.rms_norm(
-                kv.view(rows, layers, 2, head_dim)[:, :, 0].contiguous(), (head_dim,), eps=eps
+    # The switch is process-wide: it is turned off again after the test, whatever the outcome.
+    try:
+        if not store.enable_in_place_k_norm(True):
+            pytest.skip(
+                "this torch does not route F.rms_norm to the kernel the store reads in place"
             )
-            got = norm(kv.view(rows * layers, 2 * head_dim)[:, :head_dim], eps)
-            assert got is not None and _same(got.view_as(want), want), f"{rows} rows"
+        norm = store._k_norm_rows[0]
+        layers, head_dim, eps = 4, 128, 1e-6
+        width = layers * 2 * head_dim
+        g = torch.Generator(device="cuda").manual_seed(3)
+        for rows in range(1, 9):
+            x = torch.randn(rows, width, generator=g, device="cuda")
+            heavy = x * torch.exp(1.5 * torch.randn(rows, width, generator=g, device="cuda"))
+            e = torch.randint(-12, 13, (rows * layers * 2, 1), generator=g, device="cuda").float()
+            scaled = x * torch.pow(2.0, e).view(rows, -1).repeat_interleave(head_dim, dim=1)
+            for probe in (x, heavy, scaled):
+                kv = probe.to(torch.bfloat16)
+                want = F.rms_norm(
+                    kv.view(rows, layers, 2, head_dim)[:, :, 0].contiguous(), (head_dim,), eps=eps
+                )
+                got = norm(kv.view(rows * layers, 2 * head_dim)[:, :head_dim], eps)
+                assert got is not None and _same(got.view_as(want), want), f"{rows} rows"
+    finally:
+        store.enable_in_place_k_norm(False)
 
 
 @pytest.mark.parametrize("rows", [17, 48])
