@@ -10553,6 +10553,68 @@ def test_empty_message_error_response_encodes_and_decodes_as_error_row() -> None
     assert dec_proxy.client_id == 2010
 
 
+def test_a_rejection_keeps_its_type_through_the_proxy_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A RequestRejectedError crosses protobuf IPC as INVALID_ARGUMENT and is rebuilt.
+
+    Its frame also carries another request's error, a third request's output,
+    and a row of the rejected request that fails to decode locally, which keep
+    their kinds.
+    """
+    from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejectedError
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    done = ZmqStepResponse(
+        client_id=2013,
+        request_id=2013,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[5]],
+            finish_reasons=[ZmqFinishReason.LENGTH],
+        ),
+    )
+    smsg = encode_step_responses(
+        [
+            ErrorResponse(2011, RequestRejectedError("bad prompt"), 2011),
+            # Another request's internal error, with the same message.
+            ErrorResponse(2012, RequestError("bad prompt"), 2012),
+            done,
+            dataclasses.replace(done, client_id=2011, request_id=2011),
+        ],
+        frame_seq=1,
+    )
+    rows = wc.decode_frame(smsg.frame)
+    assert [require_row_extra(row).error.code for row in rows[:2]] == [
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        pb.common_pb2.ERROR_CODE_INTERNAL,
+    ]
+
+    key = os.urandom(32)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+
+    def _fail(*args: object) -> None:
+        raise ValueError("unreadable")
+
+    # 2011's output row fails to decode on the proxy.
+    monkeypatch.setattr(proxy_wire, "_apply_empty_additional_outputs", _fail)
+    unreadable = types.SimpleNamespace(sampling_params=types.SimpleNamespace())
+    rejected, failed, output, undecoded = proxy_decode_raw_frame(
+        raw, key, results_map={2011: unreadable}
+    )
+    assert isinstance(rejected, ErrorResponse) and isinstance(failed, ErrorResponse)
+    assert (rejected.client_id, rejected.request_id) == (2011, 2011)
+    assert type(rejected.error_msg) is RequestRejectedError
+    assert str(rejected.error_msg) == "bad prompt"
+    assert (failed.client_id, failed.request_id) == (2012, 2012)
+    assert failed.error_msg == "bad prompt"
+    assert not isinstance(output, ErrorResponse)
+    assert output.client_id == 2013 and not output.has_error()
+    assert undecoded == ErrorResponse(2011, "Failed to decode response payload", 2011)
+
+
 def test_error_row_from_an_independent_protobuf_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     from google.protobuf import descriptor_pool, message_factory
 

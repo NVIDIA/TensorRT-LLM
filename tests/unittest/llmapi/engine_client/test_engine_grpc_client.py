@@ -3346,9 +3346,67 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert list(res_trunc.prompt_token_ids) == [14, 15]
 
 
+def test_a_remote_invalid_argument_logs_as_a_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Both request-error loggers treat a remote non-fatal INVALID_ARGUMENT as a rejection.
+
+    The decoder logs the engine's withheld raw text once; the server logs the
+    request's outcome once.
+    """
+    import logging
+
+    import tensorrt_llm.serve.openai_server as openai_server
+    from tensorrt_llm.executor.utils import is_request_rejection
+    from tensorrt_llm.llmapi.utils import print_traceback_on_error
+
+    logged = []
+    for level in ("error", "warning"):
+        monkeypatch.setattr(openai_server.logger, level, lambda msg, lv=level: logged.append(lv))
+    invalid, internal = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, pb.common_pb2.ERROR_CODE_INTERNAL
+    for code, fatal, rejected in (
+        (invalid, False, True),
+        (invalid, True, False),
+        (internal, False, False),
+    ):
+        logged.clear()
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.errors"
+        ):
+            error = error_info_to_exception(
+                pb.common_pb2.ErrorInfo(code=code, message="raw detail", engine_fatal=fatal)
+            )
+        assert [(r.name, r.levelname, "raw detail" in r.getMessage()) for r in caplog.records] == [
+            (
+                "tensorrt_llm.llmapi.engine_client.grpc.errors",
+                "WARNING" if rejected else "ERROR",
+                True,
+            )
+        ]
+
+        @print_traceback_on_error
+        def fail() -> None:
+            raise error
+
+        try:
+            fail()
+        except EngineRequestError as e:
+            openai_server._log_request_error(e)
+        assert logged == ["warning" if rejected else "error"]
+        assert ("Traceback" in capfd.readouterr().err) != rejected
+
+    class Lookalike(Exception):
+        code_name, engine_fatal = "ERROR_CODE_INVALID_ARGUMENT", False
+
+    assert not is_request_rejection(Lookalike("bad"))  # only a request error can be a rejection
+
+
 def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
     """Check remote prompt limits, arrival timestamps and synchronous shutdown."""
-    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.executor.utils import EngineDeadError, RequestRejectedError
     from tensorrt_llm.llmapi.llm import LLM
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -3365,6 +3423,11 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
             )
 
     _RemoteArgsLLM()._check_arguments(20000, SamplingParams(max_tokens=4), is_gen_only=False)
+    # A local frontend refuses the same prompt as a client error.
+    local = _RemoteArgsLLM()
+    local._is_remote_engine_frontend = False
+    with pytest.raises(RequestRejectedError, match="should not exceed max_num_tokens"):
+        local._check_arguments(20000, SamplingParams(max_tokens=4), is_gen_only=False)
 
     # arrival_time_ns is a same-machine stamp: only Unix-socket endpoints receive it.
     for endpoint, expected in (
