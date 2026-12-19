@@ -576,7 +576,7 @@ def model_streamer_torch_distributed(rank: int, world_size: int) -> Iterator[Non
                 f"does not match the TRT-LLM mapping (rank {rank} of {world_size})"
             )
         backends = dict(entry.split(":", 1) for entry in dist.get_backend_config().split(","))
-        if backends.get("cuda") != "nccl":
+        if backends.get("cuda") not in ("nccl", "nccl2", "nccl-lazy"):
             raise RuntimeError(
                 f"Model Streamer distributed streaming only works with nccl, but got {backends}"
             )

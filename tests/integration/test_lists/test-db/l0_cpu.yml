@@ -24,6 +24,8 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
   # MiniMax-M3.1-Flash sm_103 DEP4 context target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx
+  # MiniMax-M3.1-Flash sm_103 DEP16 / DEP32 generation ModelCore: its device-free (cpu_only) tests.
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep
   - disaggregated/test_aiperf_gate.py::test_fires_on_error_storm
   - disaggregated/test_aiperf_gate.py::test_passes_healthy_run_with_cancellations
   - disaggregated/test_aiperf_gate.py::test_missing_export_raises
@@ -171,9 +173,10 @@ l0_cpu:
   # pytest_ignore_collect drops files without pytest.mark.cpu_only under -m cpu_only.
   # CBTS-keyed entries, partial selectors, slow/subprocess files, and files mutating
   # TLLM_DISABLE_MPI stay separate via --ignore.
-  - unittest/_torch/visual_gen/ --ignore=unittest/_torch/visual_gen/modeling_v2 --ignore=unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/sparse_attention --ignore=unittest/_torch/visual_gen/test_attention_flashinfer.py --ignore=unittest/_torch/visual_gen/test_checkpoint_prefetch.py --ignore=unittest/_torch/visual_gen/test_cosmos3_transfer.py --ignore=unittest/_torch/visual_gen/test_executor_lifecycle.py --ignore=unittest/_torch/visual_gen/test_executor_memory_monitor.py --ignore=unittest/_torch/visual_gen/test_fastwan_dmd_math.py --ignore=unittest/_torch/visual_gen/test_ltx2_pipeline.py --ignore=unittest/_torch/visual_gen/test_native_cmake.py --ignore=unittest/_torch/visual_gen/test_session_executor.py --ignore=unittest/_torch/visual_gen/test_session_state.py --ignore=unittest/_torch/visual_gen/test_wan_timestep_routing.py
+  - unittest/_torch/visual_gen/ --ignore=unittest/_torch/visual_gen/modeling_v2 --ignore=unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/sparse_attention --ignore=unittest/_torch/visual_gen/test_attention_flashinfer.py --ignore=unittest/_torch/visual_gen/test_checkpoint_prefetch.py --ignore=unittest/_torch/visual_gen/test_cosmos3_transfer.py --ignore=unittest/_torch/visual_gen/test_executor_ce_request_agreement.py --ignore=unittest/_torch/visual_gen/test_executor_lifecycle.py --ignore=unittest/_torch/visual_gen/test_executor_memory_monitor.py --ignore=unittest/_torch/visual_gen/test_fastwan_dmd_math.py --ignore=unittest/_torch/visual_gen/test_ltx2_pipeline.py --ignore=unittest/_torch/visual_gen/test_native_cmake.py --ignore=unittest/_torch/visual_gen/test_session_executor.py --ignore=unittest/_torch/visual_gen/test_session_state.py --ignore=unittest/_torch/visual_gen/test_visual_gen_args.py --ignore=unittest/_torch/visual_gen/test_wan_timestep_routing.py --ignore=unittest/_torch/visual_gen/test_warmup.py
   - unittest/_torch/visual_gen/test_checkpoint_prefetch.py
   - unittest/_torch/visual_gen/test_cosmos3_transfer.py
+  - unittest/_torch/visual_gen/test_executor_ce_request_agreement.py
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
   - unittest/_torch/visual_gen/test_executor_memory_monitor.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
@@ -181,15 +184,26 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_session_state.py
   - unittest/_torch/visual_gen/test_ltx2_pipeline.py
   - unittest/_torch/visual_gen/test_native_cmake.py
+  - unittest/_torch/visual_gen/test_visual_gen_args.py
   - unittest/_torch/visual_gen/test_wan_timestep_routing.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py::test_flashinfer_backend_is_registered
-  - unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
+  - unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
   - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_explicit_head_plan_subgroup_rejected
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_fullgraph_plan_validation
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_ce_call_eligibility
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_ce_first_cause_log_once
   - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py
   - unittest/_torch/visual_gen/sparse_attention
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_transformer.py::test_pipeline_passes_runtime_to_h3_attention_without_changing_metadata
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_unsupported_ce_plan_logs_native_fallback_once
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_auto_with_too_few_heads_skips_ce_setup
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_explicit_head_plan_validated_during_construction
+  # -m cpu_only selects the marked cases in this mixed CPU/GPU file.
+  - unittest/_torch/visual_gen/test_warmup.py
   - unittest/evaluate/visual_gen/
   - unittest/_torch/weight_sharing
   - unittest/api_stability
@@ -484,7 +498,7 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_trtllm_context_attention.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_gate_up_swiglu_quack.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3 --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3 --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_minimax_h3_transformer.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/others/test_cache_transceiver_precheck_config.py
   - unittest/visual_gen/test_iteration_stats.py
