@@ -56,6 +56,50 @@ __device__ __forceinline__ void pdlLaunchDependents()
 #endif
 }
 
+__device__ __forceinline__ uint4 ldGlobalCsV4(void const* ptr)
+{
+    uint4 v{};
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint4 ldGlobalCaV4(void const* ptr)
+{
+    uint4 v{};
+    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ void mmaM16n8k16Bf16(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
+    uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void fp8x4ToBf16x4S2(uint32_t x, uint32_t s2, uint32_t& o0, uint32_t& o1)
+{
+    asm("{\n\t"
+        ".reg .b16 lo, hi;\n\t"
+        "mov.b32 {lo, hi}, %2;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 %0, lo;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 %1, hi;\n\t"
+        "mul.rn.bf16x2 %0, %0, %3;\n\t"
+        "mul.rn.bf16x2 %1, %1, %3;\n\t"
+        "}"
+        : "=r"(o0), "=r"(o1)
+        : "r"(x), "r"(s2));
+}
+
+__device__ __forceinline__ uint32_t u8ToS2(uint32_t b)
+{
+    uint32_t const s = (b & 0xFFU) << 23;
+    return s | (s >> 16);
+}
+
 __device__ __forceinline__ bool electOne()
 {
     uint32_t pred = 0U;

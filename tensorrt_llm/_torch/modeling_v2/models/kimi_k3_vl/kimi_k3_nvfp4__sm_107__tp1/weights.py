@@ -24,18 +24,23 @@ import os
 import threading
 import weakref
 from contextlib import ExitStack
+from functools import partial
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 from torch import nn
 
 from tensorrt_llm._torch.mmap_utils import SafetensorsPreader, release_file_page_cache
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import CUTEDSL_GROUPED_GEMM_NVFP4_ID
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
 from ..common.parallel import TensorParallelMode
 from ..common.weight_io import run_concurrently, text_model_weights
+from ..common.weights import K3CuteDslNvfp4WeightsSpec
 from ..ops.gemm.sm107_linear import Bf16Linear, Fp8BlockScaleLinear, shard_range
+
+moe_weights_spec = partial(K3CuteDslNvfp4WeightsSpec, sm=107, impl_id=CUTEDSL_GROUPED_GEMM_NVFP4_ID)
 
 _KIMI_K3_MLA_DERIVED_PARAM_SUFFIXES = (
     ".self_attn.mixer.k_b_proj_trans",

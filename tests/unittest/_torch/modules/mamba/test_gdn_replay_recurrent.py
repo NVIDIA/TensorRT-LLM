@@ -897,3 +897,89 @@ def test_gdn_cached_replay_with_separate_replay_slots_matches_coupled(N, history
                 getattr(coupled, name)[layer][state_rows],
                 getattr(separate, name)[layer][replay_rows],
             ), f"layer {layer} {name}"
+
+
+@pytest.mark.cpu_only
+def test_gdn_commit_tune_applies_only_to_unspecified_args_and_derives_warps(monkeypatch) -> None:
+    """Only opted-in callers get tuned defaults. The final block size determines the warp count."""
+    from tensorrt_llm._torch.modules.fla import cached_replay
+
+    N, num_layers, slots, H, HV, K, V, hist = 32, 2, 32, 8, 32, 128, 128, 8
+    ssm_states = torch.empty((num_layers, slots, HV, V, K), dtype=torch.bfloat16)
+    old_u = torch.empty((num_layers, slots, 2, hist, HV, V), dtype=torch.bfloat16)
+    old_k = torch.empty((num_layers, slots, 2, hist, H, K), dtype=torch.bfloat16)
+    old_G = torch.empty((num_layers, slots, 2, HV, hist), dtype=torch.float32)
+    work_items = torch.zeros((N, 4), dtype=torch.int32)
+    n_writes = torch.tensor([N], dtype=torch.int32)
+
+    launches = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(**kwargs):
+                launches.append((grid, kwargs))
+
+            return _launch
+
+    monkeypatch.setattr(cached_replay, "_cached_replay_layered_commit_kernel", _FakeKernel())
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=132),
+    )
+
+    # Explicit BV=128, stages=1, waves=1 must be preserved, with num_warps=8 derived from BV=128.
+    cached_replay.commit_gdn_cached_replay_history_layers(
+        ssm_states=ssm_states,
+        old_u=old_u,
+        old_k=old_k,
+        old_G=old_G,
+        replay_work_items=work_items,
+        n_writes=n_writes,
+        history_size=hist,
+        tune_small_batch_commit=True,
+        persistent_waves=1,
+        commit_block_v=128,
+        commit_pipeline_stages=1,
+    )
+    grid, kw = launches[-1]
+    assert kw["BV"] == 128
+    assert kw["PIPE_STAGES"] == 1 and kw["num_stages"] == 1
+    assert kw["num_warps"] == 8
+    assert grid == (132,) and kw["NUM_PERSISTENT"] == 132
+
+    # Unspecified args receive tuned defaults (BV=64, stages=3, waves=4), and num_warps=2 is
+    # derived from the final BV=64 rather than the pre-tune BV=128.
+    cached_replay.commit_gdn_cached_replay_history_layers(
+        ssm_states=ssm_states,
+        old_u=old_u,
+        old_k=old_k,
+        old_G=old_G,
+        replay_work_items=work_items,
+        n_writes=n_writes,
+        history_size=hist,
+        tune_small_batch_commit=True,
+    )
+    grid, kw = launches[-1]
+    assert kw["USE_L2_STATE_CACHE"] and kw["USE_L2_STREAMING_INPUTS"]
+    assert kw["BV"] == 64
+    assert kw["PIPE_STAGES"] == 3 and kw["num_stages"] == 3
+    assert kw["num_warps"] == 2
+    assert grid == (528,) and kw["NUM_PERSISTENT"] == 528
+
+    # With tuning disabled, unspecified args fall back to untuned defaults (BV=128, stages=1, waves=2).
+    cached_replay.commit_gdn_cached_replay_history_layers(
+        ssm_states=ssm_states,
+        old_u=old_u,
+        old_k=old_k,
+        old_G=old_G,
+        replay_work_items=work_items,
+        n_writes=n_writes,
+        history_size=hist,
+    )
+    grid, kw = launches[-1]
+    assert kw["BV"] == 128
+    assert kw["PIPE_STAGES"] == 1 and kw["num_stages"] == 1
+    assert kw["num_warps"] == 8
+    assert grid == (264,) and kw["NUM_PERSISTENT"] == 264
+    assert not kw["USE_L2_STATE_CACHE"] and not kw["USE_L2_STREAMING_INPUTS"]

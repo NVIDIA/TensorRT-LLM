@@ -153,6 +153,36 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     ) -> Literal["V1", "V2"] | None:
         return cls.llm_class.get_preferred_kv_cache_manager_version(pretrained_config)
 
+    @classmethod
+    def get_language_model_config(cls, pretrained_config: Any) -> Any:
+        get_cfg = getattr(getattr(cls, "llm_class", None), "get_language_model_config", None)
+        if get_cfg is not None:
+            unwrapped = get_cfg(pretrained_config)
+            if unwrapped is not None and unwrapped is not pretrained_config:
+                return unwrapped
+        return getattr(pretrained_config, "text_config", None) or pretrained_config
+
+    @classmethod
+    def get_num_mtp_layers(cls, pretrained_config: Any) -> int | None:
+        get_layers = getattr(getattr(cls, "llm_class", None), "get_num_mtp_layers", None)
+        if get_layers is None:
+            return None
+        return get_layers(cls.get_language_model_config(pretrained_config))
+
+    @classmethod
+    def get_mtp_hidden_size(cls, pretrained_config: Any) -> int | None:
+        get_hidden = getattr(getattr(cls, "llm_class", None), "get_mtp_hidden_size", None)
+        if get_hidden is None:
+            return None
+        return get_hidden(cls.get_language_model_config(pretrained_config))
+
+    @classmethod
+    def get_mamba_lora_projection_dims(cls, pretrained_config: Any) -> tuple[int, int] | None:
+        get_dims = getattr(getattr(cls, "llm_class", None), "get_mamba_lora_projection_dims", None)
+        if get_dims is None:
+            return None
+        return get_dims(cls.get_language_model_config(pretrained_config))
+
     def __init__(self, model_config: ModelConfig) -> None:
         """Build the decoder and local encoders.
 
