@@ -43,6 +43,22 @@ MS_WEATHER = musespark_block(musespark_invoke("get_weather", city="Paris", days=
 MS_TIME = musespark_block(musespark_invoke("get_time", tz="UTC"))
 
 
+def musespark_strict_call(name, arguments):
+    """A call in the strict-tools form: a bare JSON body between `structure_info` begin and end."""
+    info = MuseSparkToolParser().structure_info()(name)
+    return f" to={name}{MS_M}{info.begin}{json.dumps(arguments)}{info.end}{MS_EOT}"
+
+
+# String arguments that quote the format's own markup.
+MS_MARKUP_VALUES = [
+    "<atem:invoke name=example>",
+    "x</atem:invoke>y",
+    "a</atem:function_calls>b",
+    'say "</atem:invoke>" and \\ </atem:function_calls>',
+    f"see to=self{MS_M}x{MS_EOM}y",
+]
+
+
 @pytest.fixture
 def musespark_sample_tools():
     return [
@@ -393,6 +409,59 @@ def test_musespark_bare_json_invoke_body_from_structural_tag(
     text = info.begin + '{"city": "Paris", "days": 2}' + info.end
     r = musespark_parser.detect_and_parse(text, musespark_sample_tools)
     assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {"city": "Paris", "days": 2})]
+
+
+@pytest.mark.parametrize("value", MS_MARKUP_VALUES)
+def test_musespark_markup_in_a_json_argument_is_argument_text(value, musespark_sample_tools):
+    """Markup quoted in a JSON string argument neither ends nor opens a call."""
+    text = musespark_strict_call("get_weather", {"code": value, "days": 2})
+    expected = [(0, "get_weather", {"code": value, "days": 2})]
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    assert r.normal_text == ""
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [3] * (len(text) // 3)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal == ""
+
+
+def test_musespark_long_json_argument_is_parsed_once(monkeypatch, musespark_sample_tools):
+    """A bare JSON body is parsed when it closes, not on every delta."""
+    parser = MuseSparkToolParser()
+    parsed_lengths = []
+    parse_invoke_content = parser._parse_invoke_content
+
+    def recording_parse_invoke_content(content, *args):
+        parsed_lengths.append(len(content))
+        return parse_invoke_content(content, *args)
+
+    monkeypatch.setattr(parser, "_parse_invoke_content", recording_parse_invoke_content)
+    code = 'if a > b:\n    print("</atem:invoke>")\n' * 1500
+    text = musespark_strict_call("get_weather", {"code": code})
+    _, calls = musespark_stream_chunks(parser, musespark_sample_tools, text, [4] * (len(text) // 4))
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == [(0, "get_weather", {"code": code})]
+    assert len(parsed_lengths) == 1
+
+
+def test_musespark_self_span_in_a_parameter_value_is_argument_text(musespark_sample_tools):
+    """Inside a block only the block's own markup counts, in the one-shot path too."""
+    value = f"see to=self{MS_M}x{MS_EOM}y"
+    text = f" to=get_weather{MS_M}{musespark_block(musespark_invoke('get_weather', code=value))}{MS_EOT}"
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {"code": value})]
+
+
+def test_musespark_unclosed_json_string_ends_at_its_line(musespark_sample_tools):
+    """A raw newline cannot be in a JSON string, so the block still ends where it should."""
+    info = MuseSparkToolParser().structure_info()("get_weather")
+    text = (
+        f" to=get_weather{MS_M}{info.begin}" + '{"code": "abc}' + f"{info.end}{MS_EOM}"
+        f"{MS_S}assistant to=user{MS_M}Done.{MS_EOT}"
+    )
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {})]
+    assert r.normal_text == "Done."
 
 
 def test_musespark_forced_call_prompt_opens_the_call_message(musespark_sample_tools):
@@ -847,6 +916,15 @@ EQUIV_TEXTS = [
     f" to=commentary{MS_M}Checking.{MS_EOM}{MS_S}assistant to=user{MS_M}Done.{MS_EOT}",
     f" to=self{MS_M}Plan: {MS_WEATHER}{MS_EOM}{MS_S}assistant to=user{MS_M}Done.{MS_EOT}",
     f" to=self{MS_M}{MS_TIME}{MS_EOM}{MS_S}assistant to=get_weather{MS_M}{MS_WEATHER}{MS_EOT}",
+    *(musespark_strict_call("get_weather", {"code": value}) for value in MS_MARKUP_VALUES),
+    f" to=get_weather{MS_M}"
+    + musespark_block(musespark_invoke("get_weather", code=f"see to=self{MS_M}x{MS_EOM}y"))
+    + MS_EOT,
+    f" to=get_weather{MS_M}"
+    + MuseSparkToolParser().structure_info()("get_weather").begin
+    + '{"code": "abc}'
+    + MuseSparkToolParser().structure_info()("get_weather").end
+    + f"{MS_EOM}{MS_S}assistant to=user{MS_M}Done.{MS_EOT}",
 ]
 
 
