@@ -39,13 +39,19 @@ _SEPARATORS = re.compile(r"(?:\s|\\n)*")
 _NAME_LINE_END = re.compile(r"\\n|\n")
 
 
-def parse_argument_text(text: str) -> Optional[List[Tuple[str, str]]]:
+def parse_argument_text(
+    text: str, stray_keys: Optional[List[str]] = None
+) -> Optional[List[Tuple[str, str]]]:
     """Read a call's argument text as ``(key, raw value)`` pairs.
 
     The text must be separators and complete
     ``<arg_key>K</arg_key><arg_value>V</arg_value>`` pairs, or None is returned.
     A value runs to the first ``</arg_value>`` that is followed, over separators,
     by the next ``<arg_key>`` or the end of the call, so a value may quote that tag.
+
+    With a ``stray_keys`` list, a key closed as a value, ``<arg_key>K</arg_value>``,
+    is also accepted: it carries no value, so it is left out of the pairs and its
+    key appended to the list.
     """
     pairs = []
     pos = _SEPARATORS.match(text).end()
@@ -54,6 +60,10 @@ def parse_argument_text(text: str) -> Optional[List[Tuple[str, str]]]:
             return None
         key_start = pos + len(_ARG_KEY)
         key_end = text.find("<", key_start)
+        if stray_keys is not None and text.startswith(_ARG_VALUE_END, key_end):
+            stray_keys.append(text[key_start:key_end].strip())
+            pos = _SEPARATORS.match(text, key_end + len(_ARG_VALUE_END)).end()
+            continue
         if not text.startswith(_ARG_KEY_END, key_end):
             return None
         value_start = _SEPARATORS.match(text, key_end + len(_ARG_KEY_END)).end()
@@ -238,6 +248,35 @@ class Glm4ToolParser(BaseToolParser):
             return -1
         return start
 
+    def _pairs_without_stray_keys(
+        self, name: str, argument_text: str, tools: List[Tool]
+    ) -> Optional[List[Tuple[str, str]]]:
+        """The pairs of a declared tool's call whose only flaw is stray keys; None otherwise.
+
+        GLM-4.7 and GLM-5 sometimes write a key they close as a value,
+        ``<arg_key>K</arg_value>``, with no value: a key that delivers no
+        argument. Releasing such a call as text ends an agent's turn on a call
+        it meant to make, so the stray keys are dropped instead, as long as the
+        call names a declared tool and keeps every argument the tool requires.
+        """
+        tool = next((t for t in tools if t.function.name == name), None)
+        if tool is None:
+            return None
+        stray_keys = []
+        pairs = parse_argument_text(argument_text, stray_keys)
+        if pairs is None or not stray_keys:
+            return None
+        required = (tool.function.parameters or {}).get("required") or []
+        if not set(required) <= {key for key, _ in pairs}:
+            return None
+        parser_name = type(self).__name__
+        logger.warning_once(
+            f"{parser_name} dropped a key written without a value from a tool "
+            f"call (first: {stray_keys[0]!r} in {name!r}); later occurrences are not logged",
+            key=f"{parser_name}.stray_key",
+        )
+        return pairs
+
     def _parse_call_segment(
         self, segment: str, tools: List[Tool]
     ) -> Tuple[List[ToolCallItem], str]:
@@ -249,7 +288,8 @@ class Glm4ToolParser(BaseToolParser):
         parsed. Any other ``<tool_call>`` in the argument text is part of a
         value, so a string argument may quote it. A call is released whole as
         text when it is not one (see ``_call_name``) or its argument text is
-        not all pairs (see ``parse_argument_text``).
+        not all pairs (see ``parse_argument_text``), apart from keys written
+        without a value in a declared tool's call (see ``_pairs_without_stray_keys``).
         """
         parts = self._split_call(segment[len(self.bot_token) : -len(self.eot_token)])
         cut = -1
@@ -265,6 +305,8 @@ class Glm4ToolParser(BaseToolParser):
             return calls, segment[:cut] + released
         name = parts and self._call_name(parts[0], parts[1], tools)
         pairs = parse_argument_text(parts[2]) if name else None
+        if pairs is None and name:
+            pairs = self._pairs_without_stray_keys(name, parts[2], tools)
         if pairs is None:
             parser_name = type(self).__name__
             logger.warning_once(
