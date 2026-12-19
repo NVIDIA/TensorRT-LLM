@@ -15,7 +15,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Input processor registry and multimodal preprocessing helpers."""
 
+import copy
 import enum
+import functools
 import importlib
 import threading
 import traceback
@@ -25,8 +27,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
-                    List, Mapping, Optional, Protocol, Tuple, Type, TypeVar,
-                    Union)
+                    List, Mapping, Optional, Protocol, Sequence, Tuple, Type,
+                    TypeVar, Union)
 
 import numpy as np
 import torch
@@ -43,6 +45,8 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
+from .encoded_media import (check_and_strip_encoder_identities,
+                            compute_encoder_identity)
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -268,6 +272,77 @@ class BaseMultimodalInputProcessor(ABC):
     # (num_serve_frontends > 1) start with no visible GPU.
     runs_without_gpu: ClassVar[bool] = False
 
+    # Name prefixes of the vision encoder's tensors in the checkpoint, from
+    # which `encoder_identity` is computed. Empty: the processor has none.
+    vision_weight_prefixes: ClassVar[Tuple[str, ...]] = ()
+
+    # Whether `multimodal_embedding_metadata` holds, for every item, all
+    # metadata that `attach_multimodal_embeddings` needs besides the rows, so
+    # that `MultimodalEncoder.encode_media` returns attachable items.
+    exports_attachable_metadata: ClassVar[bool] = False
+
+    def item_processor_kwargs(
+        self, multi_modal_data: Mapping[str, Sequence[Any]],
+        mm_processor_kwargs: Optional[Mapping[str, Any]]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Per modality, the processor options of each item sent on its own.
+
+        `MultimodalEncoder.encode_media` sends every item as its own request.
+        A processor that decides an option from all items of a request
+        overrides this to give each item the value of one request with all
+        items.
+
+        Args:
+            multi_modal_data: Media per modality, in input order.
+            mm_processor_kwargs: The options for all items, as in a request.
+
+        Returns:
+            Per modality, one options dict per item. Every item gets the
+            options, except `video_metadata`, which holds one record per
+            video, directly or under `videos_kwargs`: each video gets its
+            record and other modalities none.
+        """
+        shared = dict(mm_processor_kwargs or {})
+        scopes: List[Dict[str, Any]] = [shared]
+        if isinstance(shared.get("videos_kwargs"), Mapping):
+            shared["videos_kwargs"] = dict(shared["videos_kwargs"])
+            scopes.append(shared["videos_kwargs"])
+        records = [scope.pop("video_metadata", None) for scope in scopes]
+        result = {}
+        for modality, items in multi_modal_data.items():
+            per_video = {
+                depth: video_metadata_records(metadata, len(items))
+                for depth, metadata in enumerate(records)
+                if metadata is not None and modality == "video"
+            }
+            result[modality] = []
+            for index in range(len(items)):
+                options = copy.deepcopy(shared)
+                option_scopes = [options, options.get("videos_kwargs")]
+                for depth, records_of_videos in per_video.items():
+                    option_scopes[depth]["video_metadata"] = [
+                        copy.deepcopy(records_of_videos[index])
+                    ]
+                result[modality].append(options)
+        return result
+
+    @functools.cached_property
+    def encoder_identity(self) -> Optional[str]:
+        """Fingerprint of this checkpoint's vision encoder, or None.
+
+        See `compute_encoder_identity`. Computed once per processor on first
+        use, since it reads about 16 MB of a large checkpoint.
+        """
+        if not self.vision_weight_prefixes:
+            return None
+        identity = compute_encoder_identity(self._model_path,
+                                            self.vision_weight_prefixes)
+        if identity is None:
+            logger.warning(
+                f"No local safetensors vision weights found in {self._model_path}: "
+                "encoder_identity is neither produced nor checked")
+        return identity
+
     # Set by `_init_tokenization_cache`; None (no cache) for a processor that
     # never calls it.
     _prefix_token_cache: Optional[PrefixTokenCache] = None
@@ -412,7 +487,15 @@ class BaseMultimodalInputProcessor(ABC):
         of its embedding rows and of any metadata passed with them, as
         `apply_mm_hashes` keys media items, so KV-cache reuse matches only
         identical embeddings.
+
+        An item dict may carry `encoder_identity`, as
+        `MultimodalEncoder.encode_media` returns it; an item stamped by another
+        checkpoint's vision encoder is rejected.
         """
+        # Checked and dropped here, so neither the model hook nor the KV
+        # cache key sees the identity.
+        multimodal_embedding = check_and_strip_encoder_identities(
+            multimodal_embedding, lambda: self.encoder_identity)
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
                 and not self.supports_token_id_mm_expansion):
@@ -1668,33 +1751,56 @@ class _InputProcessorCallable(Protocol):
         ...
 
 
-def _validate_media_representations(modality: str, items: list | tuple) -> None:
+def validate_media_representations(modality: str, items: list | tuple) -> None:
+    """Refuse a request that mixes float and byte media of one modality.
+
+    Processors decide rescaling from all items of a modality together, so a
+    mix would leave some items on another scale.
+
+    Args:
+        modality: "image" or "video".
+        items: The modality's items. A video is a `VideoData`, an array, or a
+            list of frames, which are checked one by one.
+
+    Raises:
+        ValueError: For float values and bytes in one modality.
+    """
     from .multimodal_data import VideoData
 
     float_kind = None
     byte_kind = None
-    for item in items:
-        if modality == "video":
-            if isinstance(item, VideoData):
-                item = item.frames
-            if isinstance(item, list) and item:
-                item = item[0]
-        if isinstance(item, Image.Image):
-            byte_kind = "PIL image"
-        elif isinstance(item, torch.Tensor):
-            if item.is_floating_point():
-                float_kind = "float tensor"
-            elif item.dtype == torch.uint8:
-                byte_kind = "uint8 tensor"
-        elif isinstance(item, np.ndarray):
-            if np.issubdtype(item.dtype, np.floating):
-                float_kind = "float array"
-            elif item.dtype == np.uint8:
-                byte_kind = "uint8 array"
-        if float_kind and byte_kind:
-            raise ValueError(
-                f"{modality} inputs in one request must use one representation; "
-                f"got {float_kind} and {byte_kind}")
+    for entry in items:
+        if modality == "video" and isinstance(entry, VideoData):
+            entry = entry.frames
+        # A clip given as frames is checked frame by frame.
+        frames = entry if modality == "video" and isinstance(entry, list) else [
+            entry
+        ]
+        for item in frames:
+            float_kind, byte_kind = _media_kind(item, float_kind, byte_kind)
+            if float_kind and byte_kind:
+                raise ValueError(
+                    f"{modality} inputs in one request must use one representation; "
+                    f"got {float_kind} and {byte_kind}")
+
+
+def _media_kind(
+        item: object, float_kind: Optional[str],
+        byte_kind: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Note whether `item` holds float values or bytes."""
+    if isinstance(item, Image.Image):
+        byte_kind = "PIL image"
+    elif isinstance(item, torch.Tensor):
+        if item.is_floating_point():
+            float_kind = "float tensor"
+        elif item.dtype == torch.uint8:
+            byte_kind = "uint8 tensor"
+    elif isinstance(item, np.ndarray):
+        if np.issubdtype(item.dtype, np.floating):
+            float_kind = "float array"
+        elif item.dtype == np.uint8:
+            byte_kind = "uint8 array"
+    return float_kind, byte_kind
 
 
 def _apply_video_processing_hashes(
@@ -1923,8 +2029,11 @@ def create_input_processor_with_hash(
         mm_data = inputs.get("multi_modal_data", {})
         for modality in ("image", "video"):
             items = mm_data.get(modality)
-            if isinstance(items, (list, tuple)) and len(items) > 1:
-                _validate_media_representations(modality, items)
+            # One clip given as frames can mix them too, also passed bare.
+            if items is not None and not isinstance(items, (list, tuple)):
+                items = [items]
+            if items:
+                validate_media_representations(modality, items)
         # Any subset of the supported modalities is eligible for hashing.
         # ``None`` and empty-container payloads are skipped so an empty bucket
         # doesn't gate off hashing for the modalities that are actually present.

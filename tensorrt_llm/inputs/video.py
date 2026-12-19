@@ -307,17 +307,21 @@ def bind_video_frame_plan(
     return partial(_plan_encoded_video, video_processor, sampler, spec, record)
 
 
-def _source_clock(record: Mapping[str, Any], total: int) -> tuple[Any, Any]:
-    """The FPS and the duration that a record gives a source of ``total`` frames."""
+def _source_clock(record: Mapping[str, Any], total: int) -> tuple[Optional[float], Optional[float]]:
+    """The FPS and the duration that a record gives a source of ``total`` frames.
+
+    Both are Python floats, so a NumPy-typed record gives the same timing as a plain one.
+    """
     fps = record.get("fps")
     duration = record.get("duration")
     if duration is not None and (not math.isfinite(duration) or duration <= 0):
         raise ValueError("Video duration must be finite and positive")
+    duration = None if duration is None else float(duration)
     if fps is None and duration is not None:
         fps = total / duration
     if fps is not None and (not math.isfinite(fps) or fps <= 0):
         raise ValueError("Video source FPS must be finite and positive")
-    return fps, duration
+    return (None if fps is None else float(fps)), duration
 
 
 def _source_count(record: Mapping[str, Any], count: int) -> Any:

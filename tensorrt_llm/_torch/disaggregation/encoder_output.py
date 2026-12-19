@@ -138,7 +138,11 @@ def _model_digest(llm: Any) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def _release(handles: list[dict]) -> bool:
+def release_encoder_exports(handles: list[dict]) -> bool:
+    """Release exported encoder tensors that no consumer will open.
+
+    Logs each failure and goes on. Returns whether every release succeeded.
+    """
     succeeded = True
     for handle in handles:
         try:
@@ -213,7 +217,7 @@ def release_encoder_result(result: Any) -> bool:
         embeddings, mrope = take_encoder_exports(params)
         for handle in [*embeddings, *(handle for handle in mrope if handle is not None)]:
             pending.setdefault(json.dumps(handle, sort_keys=True), handle)
-    return _release(list(pending.values()))
+    return release_encoder_exports(list(pending.values()))
 
 
 class PrefillResultExports:
@@ -262,7 +266,7 @@ class PrefillResultExports:
                     if key not in self._seen:
                         self._seen.add(key)
                         pending.append(handle)
-        return _release(pending)
+        return release_encoder_exports(pending)
 
 
 def _encoder_input_params(params: DisaggregatedParams | None) -> DisaggregatedParams:
@@ -414,7 +418,7 @@ class EncoderCache:
                     raise ValueError("encoder output exceeds the shared-cache tensor limit")
                 tensors[name] = tensor.detach().cpu().contiguous().clone()
         finally:
-            _release(pending)
+            release_encoder_exports(pending)
         metadata = json.dumps(
             {
                 "input_digest": _input_digest(request),
@@ -564,7 +568,7 @@ class EncoderCache:
                 _capture_encoder_decode_state(llm, inputs, mrope_tensors)
             return inputs, params
         finally:
-            _release(exports)
+            release_encoder_exports(exports)
             claimed.unlink(missing_ok=True)
 
 

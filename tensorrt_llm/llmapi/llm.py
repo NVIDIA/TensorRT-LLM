@@ -24,8 +24,8 @@ import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import (Any, Dict, List, Literal, Optional, Sequence, Tuple, Union,
-                    cast, overload)
+from typing import (Any, Callable, Dict, List, Literal, Optional, Sequence,
+                    Tuple, Union, cast, overload)
 
 import torch
 import transformers
@@ -65,6 +65,7 @@ from ..executor.utils import (RequestRejectedError, create_mpi_comm_session,
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
                       create_input_processor, create_input_processor_with_hash,
                       maybe_compute_mm_embed_cumsum, prompt_inputs)
+from ..inputs.encoded_media import ENCODER_IDENTITY_KEY, check_encoder_identity
 from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
@@ -421,12 +422,56 @@ class PreprocessedInputs:
     ``prompt_embeds`` rows, placed on ``prompt_token_ids`` by
     ``LLM.preprocess()``; set it only from there and treat it as opaque.
     ``generate_async`` snapshots its rows again at submission.
+
+    `encoder_identity` is set when the request attached items or took an
+    encoder handoff stamped with one: the producing LLM's, else the items'
+    own. The LLM it is submitted to rejects another. None is not checked.
     """
 
     prompt_token_ids: List[int]
     multimodal_params: Optional[MultimodalParams] = None
     encoder_input_token_ids: Optional[List[int]] = None
     prompt_embeds: Optional[PromptEmbeds] = None
+    encoder_identity: Optional[str] = None
+
+
+def _encoder_identity_stamps(
+        inputs: object,
+        disaggregated_params: Optional[DisaggregatedParams]) -> List[object]:
+    """The identities a request's attached items or encoder handoff carry."""
+    attached = inputs.get("multi_modal_embeddings") if isinstance(
+        inputs, dict) else None
+    items = [
+        item
+        for value in (attached.values() if isinstance(attached, dict) else [])
+        for item in (value if isinstance(value, (list, tuple)) else [value])
+    ]
+    handles = (disaggregated_params.multimodal_embedding_handles
+               if disaggregated_params is not None else None) or []
+    items += [handle.get("metadata") for handle in handles]
+    return [
+        item[ENCODER_IDENTITY_KEY] for item in items
+        if isinstance(item, dict) and ENCODER_IDENTITY_KEY in item
+    ]
+
+
+def _check_encoder_identities_agree(
+        inputs: object, disaggregated_params: Optional[DisaggregatedParams],
+        expected: Callable[[], Optional[str]]) -> None:
+    """Reject a request whose items name different vision encoders.
+
+    Where the items are attached, each one is checked against this
+    checkpoint's identity. This covers a checkpoint without one.
+    """
+    stamps = {
+        stamp
+        for stamp in _encoder_identity_stamps(inputs, disaggregated_params)
+        if isinstance(stamp, str)
+    }
+    if len(stamps) > 1 and expected() is None:
+        raise ValueError("The request's items were encoded by different "
+                         f"vision encoders ({ENCODER_IDENTITY_KEY}s "
+                         f"{', '.join(sorted(stamps))})")
 
 
 def _read_config_eos_token_id(
@@ -1255,6 +1300,11 @@ class BaseLLM:
                 submitted_ids = tuple(inputs["prompt_token_ids"])
 
             if isinstance(inputs, PreprocessedInputs):
+                if inputs.encoder_identity is not None:
+                    check_encoder_identity(
+                        inputs.encoder_identity, lambda: getattr(
+                            self.input_processor, "encoder_identity", None),
+                        "Prepared inputs")
                 prompt_token_ids = inputs.prompt_token_ids
                 prompt = None
                 if inputs.prompt_embeds is not None:
@@ -1341,6 +1391,16 @@ class BaseLLM:
                         disaggregated_params or DisaggregatedParams(
                             request_type="context_and_generation"),
                         multimodal_input_layout=encoder_layout)
+                # Each exported item names the encoder that produced it, so a
+                # prefill worker or an attaching LLM can reject rows from
+                # another checkpoint.
+                exported = multimodal_params.multimodal_data.get(
+                    "multimodal_embedding_metadata")
+                identity = (self.input_processor.encoder_identity
+                            if exported else None)
+                if identity is not None:
+                    for item_metadata in exported:
+                        item_metadata[ENCODER_IDENTITY_KEY] = identity
 
             arrival_time = steady_clock_now(
             ) if self.args.return_perf_metrics else None
@@ -1464,6 +1524,9 @@ class BaseLLM:
         Returns:
             `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`
         """
+        _check_encoder_identities_agree(
+            inputs, disaggregated_params,
+            lambda: getattr(self.input_processor, "encoder_identity", None))
         if isinstance(inputs, dict):
             inputs = self._copy_prompt_inputs(inputs)
             if "encoder_inputs" in inputs:
@@ -1527,6 +1590,13 @@ class BaseLLM:
                     "Multimodal disaggregated inference is not supported for this model"
                 )
             mm_handles = disaggregated_params.multimodal_embedding_handles
+            processor = cast(BaseMultimodalInputProcessor, self.input_processor)
+            for index, handle in enumerate(mm_handles):
+                metadata = handle.get("metadata") or {}
+                if ENCODER_IDENTITY_KEY in metadata:
+                    check_encoder_identity(metadata[ENCODER_IDENTITY_KEY],
+                                           lambda: processor.encoder_identity,
+                                           f"multimodal embedding {index}")
             layout_kwargs = {}
             if disaggregated_params.multimodal_input_layout is not None:
                 layout_kwargs[
@@ -1740,10 +1810,19 @@ class BaseLLM:
                                          disaggregated_params)
             raise
 
+        # The result carries the identity of its stamped items on to the LLM
+        # it is submitted to: this LLM's, which they were checked against,
+        # else their own, which agree.
+        stamps = _encoder_identity_stamps(inputs, disaggregated_params)
+        identity = getattr(self.input_processor, "encoder_identity",
+                           None) if stamps else None
+        if identity is None:
+            identity = next(iter(stamps), None)
         return PreprocessedInputs(
             prompt_token_ids=prompt_token_ids,
             multimodal_params=multimodal_params,
             encoder_input_token_ids=encoder_input_token_ids,
+            encoder_identity=identity,
             prompt_embeds=prompt_embeds,
         )
 

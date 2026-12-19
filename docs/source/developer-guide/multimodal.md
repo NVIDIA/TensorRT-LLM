@@ -145,14 +145,29 @@ A processor that accepts caller-attached embeddings (`multi_modal_embeddings`)
 stores the same record in the `multimodal_data` that
 `_attach_multimodal_embeddings_impl` returns, under
 `MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with the number of attached embeddings
-per item in `output_embedding_lengths`. The wrapper keys each item by the content
-of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
+per item in `output_embedding_lengths`. The wrapper removes each item's
+`encoder_identity` after checking it. It then keys each item by the content
+of its embeddings, the other metadata (such as Qwen-VL's `image_grid_thw`,
 which sets the item's positions), and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
 requests fail for a processor that returns no record. Llama 4 is an exception
 for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
+
+Three class-level hooks serve `MultimodalEncoder.encode_media`:
+
+- `exports_attachable_metadata`: set it to True when
+  `multimodal_embedding_metadata` holds everything that
+  `attach_multimodal_embeddings` needs besides the rows. `encode_media` refuses
+  other processors.
+- `vision_weight_prefixes`: the name prefixes of the vision tensors in the
+  checkpoint. `encoder_identity` is computed from them. Leave it empty for a
+  processor whose vision tower is stored elsewhere.
+- `item_processor_kwargs(multi_modal_data, mm_processor_kwargs)`: the options
+  of each item, which `encode_media` sends as its own request. Override it when
+  the processor decides an option from all items of a request. Qwen-VL pins
+  `do_rescale` there.
 
 ## Video frame selection
 
