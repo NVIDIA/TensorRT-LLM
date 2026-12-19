@@ -11,7 +11,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kv_cache_compression.token_eviction import manager
-from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_kv_layout
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+    TokenCompaction,
+    build_kv_layout,
+)
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 
@@ -26,12 +29,11 @@ from .conftest import (
 
 
 class _FixedPositions(TokenEvictionManager):
-    budget = 3
     positions: torch.Tensor
-    selected: torch.Tensor
 
-    def _select_tokens(self, request_count):
-        self.selected.copy_(self.positions)
+    def select_tokens(self, batch, buffer):
+        assert buffer is None
+        self.compaction.kept_positions[: len(batch)].copy_(self.positions)
 
     def on_request_init(self, request, **kwargs):
         self.evict([request])
@@ -63,11 +65,11 @@ def test_direct_positions_compact_two_rounds() -> None:
     batch = SimpleNamespace(generation_requests=[request], context_requests=[request])
     method = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     method.bind_kv_cache_managers(target)
-    method.selected = torch.empty((1, 3), dtype=torch.int32, device=pool.device)
-    method._allocate_compaction(build_kv_layout(target), method.selected)
+    selected = torch.empty((1, 3), dtype=torch.int32, device=pool.device)
+    method.compaction = TokenCompaction(target, None, build_kv_layout(target), selected)
     table = encode_block_offsets(torch.tensor([[0, 1, 0, 0]], device="cuda", dtype=torch.int32))
-    method._block_offsets_device.copy_(table)
-    address = method.selected.data_ptr()
+    method.compaction.block_offsets.copy_(table)
+    address = method.compaction.kept_positions.data_ptr()
     with mock.patch.object(target, "materialize_block_offsets_snapshot"):
         for iteration, positions in enumerate(([4, 30, 40], [4, 7, 8])):
             if iteration:
@@ -86,9 +88,48 @@ def test_direct_positions_compact_two_rounds() -> None:
                 method.prepare_resources(batch)
             expected = before[:, :, [0, 1, 2, 3, *positions, cache.capacity - 1]]
             assert torch.equal(pool[0, :, :, :8], expected)
-            assert method.selected.data_ptr() == address
+            assert method.compaction.kept_positions.data_ptr() == address
             assert request.py_num_compressed_tokens == (34, 36)[iteration]
     assert cache.resize.call_args_list == [mock.call(8, None)] * 2
+
+
+def test_direct_positions_batch_compacts_sliding_layers_without_scoring():
+    """A position-only policy can compact two requests and sliding layers in one pass."""
+    dense, sliding = make_ramp_pools(2, pages=2, device="cuda")
+    before, window_before = dense.clone(), sliding.clone()
+    manager = make_fake_v2()
+    manager.pp_layers = manager.layer_offsets = [0, 1]
+    manager.layer_to_pool_mapping_dict = {0: 0, 1: 0}
+    manager.num_pools, manager.max_batch_size, manager.max_blocks_per_seq = 1, 2, 4
+    manager.get_buffers = lambda layer, kv_layout: (dense, sliding)[layer]
+    manager._page_table_materializer.uses_device_staging = True
+    manager._stream = torch.cuda.current_stream()
+    requests = [make_request(i, py_prompt_len=4) for i in (0, 1)]
+    manager.kv_cache_map = {
+        i: SimpleNamespace(
+            is_active=True, capacity=11, history_length=4, resize=mock.Mock(return_value=True)
+        )
+        for i in (0, 1)
+    }
+    policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
+    policy.bind_kv_cache_managers(manager)
+    policy.positions = torch.tensor([[4, 6, 8], [5, 7, 9]], dtype=torch.int32, device="cuda")
+    layout = build_kv_layout(manager, [0], [1], swa_window=2)
+    policy.compaction = TokenCompaction(manager, None, layout, torch.empty_like(policy.positions))
+    table = encode_block_offsets(
+        torch.tensor([[0, 0, 0, 0], [1, 0, 0, 0]], device="cuda", dtype=torch.int32)
+    )
+    policy.compaction.block_offsets.copy_(table)
+    with mock.patch.object(manager, "materialize_block_offsets_snapshot") as snapshot:
+        policy.evict(requests, reserved_ids={0, 1})
+    snapshot.assert_called_once()
+    assert snapshot.call_args.args[1] == [0, 1]
+    for i, req in enumerate(requests):
+        assert req.py_num_compressed_tokens == 3
+        manager.kv_cache_map[i].resize.assert_called_once_with(8, None)
+        expected = [0, 1, 2, 3, 4 + i, 6 + i, 8 + i, 10]
+        assert torch.equal(dense[i, :, :, :8], before[i, :, :, expected])
+        assert torch.equal(sliding[i, :, :, 5:8], window_before[i, :, :, 8:11])
 
 
 @pytest.mark.cpu_only
@@ -101,7 +142,8 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
         },
     )
-    with mock.patch.object(method, "_stage_metadata") as execute:
+    method.compaction = SimpleNamespace(keep_count=3)
+    with mock.patch.object(method, "select_tokens") as execute:
         method.evict([make_request(i, py_prompt_len=4) for i in range(3)])
         execute.assert_not_called()
 

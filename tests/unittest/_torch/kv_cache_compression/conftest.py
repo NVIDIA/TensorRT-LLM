@@ -320,7 +320,7 @@ def make_triattention(**overrides):
         TriAttentionCompressionManager,
     )
 
-    with mock.patch.object(TriAttentionCompressionManager, "_initialize_eviction_state"):
+    with mock.patch.object(TriAttentionCompressionManager, "_initialize_triattention"):
         manager = TriAttentionCompressionManager(
             make_tri_config(**overrides),
             pretrained_config=make_test_pretrained_config(),
@@ -350,20 +350,18 @@ def make_request(request_id, **overrides):
 @contextmanager
 def mocked_eviction_gpu(manager):
     """Exercise scheduling, publication and resize without running CUDA."""
+    moves = SimpleNamespace(
+        keep_count=manager.budget,
+        last_use=None,
+        draft_tail=1,
+        params=(),
+        prepare_inputs=mock.Mock(),
+    )
     with (
-        mock.patch.object(torch.cuda, "current_stream"),
-        mock.patch.multiple(
-            manager,
-            _device=None,
-            _compaction_done_event=mock.Mock(),
-            _compaction_params=(),
-            _score_requests=mock.Mock(),
-            _select_tokens=mock.Mock(),
-            create=True,
-        ),
-        mock.patch.object(manager, "_stage_metadata") as stage,
+        mock.patch.object(manager, "compaction", moves, create=True),
+        mock.patch.object(manager, "select_tokens"),
     ):
-        yield stage
+        yield moves.prepare_inputs
 
 
 def torch_tri_score_oracle(
@@ -441,7 +439,10 @@ def make_cute_buffers(
     target=None,
 ):
     """Build a bare manager with a real score pipeline over test pools."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_kv_layout
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+        TokenCompaction,
+        build_kv_layout,
+    )
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
     )
@@ -485,9 +486,8 @@ def make_cute_buffers(
     manager._num_q_heads = num_q_heads
     manager._num_kv_heads = int(layer_pools[0].shape[2])
     manager._device = layer_pools[0].device
-    manager._allocate_phase_buffers(int(q_real.shape[2]))
-    manager._allocate_selection_buffers(tp_size=1)
-    manager._allocate_compaction(layout, manager._kept_ordinal_rows)
+    manager._allocate_score_buffers(tp_size=1, num_freqs=int(q_real.shape[2]))
+    manager.compaction = TokenCompaction(target, None, layout, manager._kept_positions)
     manager._build_score_runtime(
         layout, score_token_capacity=seq_len, resident_requests=max_requests
     )
@@ -496,8 +496,8 @@ def make_cute_buffers(
 
 def write_block_offsets(manager, encoded):
     """Load a test page table into the staged block-offset plane."""
-    manager._block_offsets_device.zero_()
-    manager._block_offsets_device[:, : encoded.shape[1], :, : encoded.shape[-1]].copy_(encoded)
+    manager.compaction.block_offsets.zero_()
+    manager.compaction.block_offsets[:, : encoded.shape[1], :, : encoded.shape[-1]].copy_(encoded)
 
 
 def rect_to_score_scratch(scores, num_kv_heads, padded_head_columns=8):
@@ -524,8 +524,8 @@ def stage_score_metadata(manager, request_count, source_lengths, decode_lengths,
         prompt_lengths[:request_count],
         out=decode_lengths[:request_count],
     )
-    manager._source_lengths_device[:request_count].copy_(source_lengths[:request_count])
-    manager._prompt_lengths_device[:request_count].copy_(prompt_lengths[:request_count])
+    manager.compaction.source_lengths[:request_count].copy_(source_lengths[:request_count])
+    manager.compaction.prompt_lengths[:request_count].copy_(prompt_lengths[:request_count])
 
 
 def launch_split_scores(
@@ -536,7 +536,7 @@ def launch_split_scores(
     manager._mean_cos[:request_count].copy_(mean_cos[:request_count])
     manager._mean_sin[:request_count].copy_(mean_sin[:request_count])
     manager._launch_score(request_count)
-    score_scratch = manager._score_scratch
+    score_scratch = manager._single_request_scores
     score_token_capacity = manager._score_token_capacity
     num_segments = request_count * manager._num_layers
     group_size = manager._num_q_heads // manager._num_kv_heads

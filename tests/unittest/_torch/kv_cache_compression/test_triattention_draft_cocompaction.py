@@ -19,24 +19,26 @@ from .conftest import mocked_eviction_gpu as _mocked_eviction_gpu
 @pytest.mark.cpu_only
 def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     """Keep target and draft work on the caller stream before manager handoff."""
-    event = mock.Mock()
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import TokenCompaction
+
+    event = mock.Mock(device=torch.device("cpu"))
     host = torch.zeros(6, 9, dtype=torch.int32)
     tri = _make_triattention(budget=4, beta=4)
-    tri._swa_window = None
-    tri._device = torch.device("cpu")
-    tri._staging_reuse_event = mock.Mock()
-    tri._compaction_done_event = event
-    tri._request_metadata_host = host
-    tri._request_metadata_host_np = host.numpy()
-    tri._request_metadata_device = metadata_device = mock.Mock()
+    tri.compaction = moves = TokenCompaction.__new__(TokenCompaction)
+    moves.keep_count, moves.window, moves.draft_tail = 4, None, 1
+    moves.host_copy_done = mock.Mock()
+    moves.last_use = event
+    moves.source_lengths = host[1, :8]
+    moves.host, moves.lengths_and_offsets = host, host.numpy()
+    moves.device_rows = metadata_device = mock.Mock()
     manager = tri.kv_cache_manager
     tri.draft_kv_cache_manager = draft_manager = _make_fake_v2(is_draft=True)
-    tri._snapshots = []
+    moves.snapshots = []
     for cache in (manager, draft_manager):
         cache.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=8, history_length=0)}
         cache._page_table_materializer.uses_device_staging = True
         cache.materialize_block_offsets_snapshot = mock.Mock()
-        tri._snapshots.append((cache, None, None))
+        moves.snapshots.append((cache, None, None))
     compute_stream = mock.Mock()
 
     class Boom(RuntimeError):
@@ -44,7 +46,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
 
     with (
         mock.patch(
-            "tensorrt_llm._torch.kv_cache_compression.token_eviction.manager.cudart.cudaMemcpyAsync",
+            "tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.cudart.cudaMemcpyAsync",
             side_effect=Boom,
         ) as upload,
         mock.patch.object(
@@ -58,12 +60,12 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
         cache.materialize_block_offsets_snapshot.assert_called_once_with(
             None, [7], host_staging=None, stream=compute_stream
         )
-    tri._staging_reuse_event.record.assert_called_once_with(compute_stream)
+    moves.host_copy_done.record.assert_called_once_with(compute_stream)
     assert upload.call_args.args[:3] == (metadata_device.data_ptr(), host.data_ptr(), host.nbytes)
     assert upload.call_args.args[-1] == compute_stream.cuda_stream
     # One event records the current execution stream. Only the target manager
     # owns the post-round resize/release handoff.
-    current_stream.assert_called_once_with(tri._device)
+    current_stream.assert_called_once_with(event.device)
     event.record.assert_called_once_with(compute_stream)
     manager._stream.wait_event.assert_called_once_with(event)
 
@@ -164,20 +166,15 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
 
 
 @pytest.mark.cpu_only
-def test_request_admission_does_not_grow_workspace():
+def test_request_admission_does_not_grow_score_buffer():
     manager = _make_triattention(budget=128, beta=64)
     assert manager._selection_width_capacity == 256
     manager._selection_width_capacity = 260
     manager._score_token_capacity = 0
     manager._launch_score = None
-    manager._compaction_done_event = mock.Mock()
     manager.kv_cache_manager = SimpleNamespace(max_seq_len=65536, tokens_per_block=64)
 
-    def publish_score_state(*, score_token_capacity):
-        manager._score_token_capacity = score_token_capacity
-        manager._launch_score = object()
-
-    manager._build_score_runtime = mock.Mock(side_effect=publish_score_state)
+    manager._build_score_runtime = mock.Mock()
     requests = [
         _make_request(1, py_prompt_len=100, py_max_new_tokens=10000),
         _make_request(2, py_prompt_len=700, py_max_new_tokens=10),
@@ -188,7 +185,6 @@ def test_request_admission_does_not_grow_workspace():
         manager.on_request_init(request)
 
     manager._build_score_runtime.assert_not_called()
-    manager._compaction_done_event.synchronize.assert_not_called()
 
     # The largest phase offset must still fit the inclusive FP32 integer bound.
     limit = (1 << 24) - (1 << 16)
@@ -218,14 +214,12 @@ def test_request_admission_accepts_unaligned_sequence_limit_without_growth():
     manager._selection_width_capacity = 256
     manager._score_token_capacity = 0
     manager._launch_score = None
-    manager._compaction_done_event = mock.Mock()
     manager.kv_cache_manager = SimpleNamespace(max_seq_len=1050, tokens_per_block=128)
     manager._build_score_runtime = mock.Mock()
 
     manager.on_request_init(_make_request(1, py_prompt_len=850, py_max_new_tokens=200))
 
     manager._build_score_runtime.assert_not_called()
-    manager._compaction_done_event.synchronize.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -259,7 +253,14 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
                 raise RuntimeError("second request failed")
         completed.append(request.py_request_id)
 
-    with _mocked_eviction_gpu(manager) as stage:
+    manager._single_request_scores = torch.empty(1)
+    with (
+        _mocked_eviction_gpu(manager) as stage,
+        mock.patch(
+            "tensorrt_llm._torch.kv_cache_compression.triattention.triattention.batch_buffer",
+            side_effect=torch.OutOfMemoryError,
+        ),
+    ):
         stage.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
         if fail_second:
@@ -274,18 +275,16 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
 
 
 @pytest.mark.cpu_only
-def test_batch_workspace_reuses_allocator_and_reports_oom():
+def test_batch_scores_reuse_allocator_and_report_oom():
     """Cached allocations bypass driver queries; only allocation OOM is recovered."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
-        get_memory_buffers,
-        logger,
-    )
+    from tensorrt_llm._torch.kv_cache_compression.buffers import get_memory_buffers
+    from tensorrt_llm.logger import logger
 
     manager = _make_triattention()
     manager._request_capacity = 2
     manager._shared_score_mapping = None
-    manager._score_scratch = torch.empty(16, dtype=torch.float32)
-    workspace = torch.empty(32, dtype=torch.float32)
+    manager._single_request_scores = torch.empty(16, dtype=torch.float32)
+    score_buffer = torch.empty(32, dtype=torch.float32)
     with (
         mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")),
         mock.patch.object(
@@ -295,17 +294,17 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
             get_memory_buffers(),
             "get_buffer",
             side_effect=[
-                workspace,
-                workspace,
+                score_buffer,
+                score_buffer,
                 torch.OutOfMemoryError,
                 RuntimeError("unexpected allocation error"),
             ],
         ) as allocate,
         mock.patch.object(logger, "warning_once") as warning,
     ):
-        assert manager._batch_workspace(2) is workspace
-        assert manager._batch_workspace(2) is workspace
-        assert manager._batch_workspace(2) is None
+        assert list(manager._batches([1, 2])) == [([1, 2], score_buffer)]
+        assert list(manager._batches([1, 2])) == [([1, 2], score_buffer)]
+        assert list(manager._batches([1, 2])) == [([1], None), ([2], None)]
         assert allocate.call_count == 3
         allocate.assert_called_with(
             [32], torch.float32, buffer_name="kvcc_batch_scores_42", reserve_buffer=False
@@ -314,6 +313,6 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
         assert "2 requests" in warning.call_args.args[0]
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
-            manager._batch_workspace(2)
+            list(manager._batches([1, 2]))
     assert allocate.call_count == 4
     warning.assert_called_once()

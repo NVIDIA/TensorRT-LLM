@@ -93,7 +93,7 @@ class TestConfigAndFactory:
                 return_value=True,
             ),
             mock.patch.object(
-                TriAttentionCompressionManager, "_initialize_eviction_state"
+                TriAttentionCompressionManager, "_initialize_triattention"
             ) as initialize,
         ):
             mgr = create_kv_cache_compression_manager(
@@ -318,7 +318,7 @@ class TestEvictionLifecycle:
         fake_v2 = _make_fake_v2()
         fake_v2.num_extra_kv_tokens = num_extra_kv_tokens
         fake_v2._generation_kv_capacity_headroom = num_extra_kv_tokens + 1 + kv_reserve_draft_tokens
-        with mock.patch.object(TriAttentionCompressionManager, "_initialize_eviction_state"):
+        with mock.patch.object(TriAttentionCompressionManager, "_initialize_triattention"):
             mgr = TriAttentionCompressionManager(
                 _make_tri_config(budget=8),
                 pretrained_config=_make_test_pretrained_config(),
@@ -454,7 +454,7 @@ class TestEvictionLifecycle:
     @pytest.mark.parametrize("spec_mode", ["mtp", "eagle3"])
     def test_one_model_draft_co_compression_is_accepted(self, spec_mode):
         draft_manager = _make_fake_v2(is_draft=True)
-        with mock.patch.object(TriAttentionCompressionManager, "_initialize_eviction_state"):
+        with mock.patch.object(TriAttentionCompressionManager, "_initialize_triattention"):
             manager = TriAttentionCompressionManager(
                 _make_tri_config(budget=8),
                 pretrained_config=_make_test_pretrained_config(),

@@ -292,15 +292,15 @@ def test_union_fusion_giant_scratch_unaligned_start(max_requests: int) -> None:
         decode_width=decode_window,
     )
     tri = _make_cute_buffers(eviction_mode="union", max_requests=max_requests, **common)
-    assert (tri._score_scratch.numel() > 2**31) == (max_requests == 64)
+    assert (tri._single_request_scores.numel() > 2**31) == (max_requests == 64)
     # The split reference leg only scores the two live requests; its own
     # small per_head buffers keep the giant scratch on the union side.
     ref_tri = _make_cute_buffers(eviction_mode="per_head", max_requests=request_count, **common)
     page_ids = torch.arange(num_pages, dtype=torch.int32, device=device)
     for staged in (tri, ref_tri):
-        staged._block_offsets_device.zero_()
-        staged._block_offsets_device[0, :request_count, 0, :num_pages] = 2 * page_ids
-        staged._block_offsets_device[0, :request_count, 1, :num_pages] = 2 * page_ids + 1
+        staged.compaction.block_offsets.zero_()
+        staged.compaction.block_offsets[0, :request_count, 0, :num_pages] = 2 * page_ids
+        staged.compaction.block_offsets[0, :request_count, 1, :num_pages] = 2 * page_ids + 1
 
     source_lengths = torch.zeros(max_requests, dtype=torch.int32, device=device)
     prompt_lengths = torch.zeros(max_requests, dtype=torch.int32, device=device)

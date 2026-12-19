@@ -55,8 +55,10 @@ def _make_selection_buffers(
     tri._num_layers = num_layers
     tri._num_q_heads = num_query_heads
     tri._num_kv_heads = num_kv_heads
-    tri._prompt_lengths_device = torch.zeros(max_requests, dtype=torch.int32, device=device)
-    tri._allocate_selection_buffers(tp_size=1)
+    tri.compaction = SimpleNamespace(
+        prompt_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
+    )
+    tri._allocate_score_buffers(tp_size=1, num_freqs=1)
     return tri
 
 
@@ -78,7 +80,7 @@ def _select_per_head(tri, scores, *, normalize_scores):
         per_layer=tri.eviction_mode == "per_layer_perhead",
         normalize_scores=normalize_scores,
     )
-    tri._select_kept_ordinals(request_count)
+    tri._select_topk_tokens(request_count)
 
 
 def _stable_topk(row: torch.Tensor, width: int, keep_count: int) -> torch.Tensor:
@@ -165,9 +167,9 @@ def test_per_head_selection_matches_torch_oracle_on_selector_stream(
         scores = scores_cpu.to(device)
         keep_shape = (request_count, tri._selection_rows_per_request, keep_count)
         _select_per_head(tri, scores, normalize_scores=normalize_scores)
-        first = tri._kept_ordinal_rows.view(keep_shape).cpu()
+        first = tri._kept_positions.view(keep_shape).cpu()
         _select_per_head(tri, scores, normalize_scores=normalize_scores)
-        second = tri._kept_ordinal_rows.view(keep_shape).cpu()
+        second = tri._kept_positions.view(keep_shape).cpu()
     stream.synchronize()
 
     assert torch.equal(first, expected)
@@ -200,12 +202,12 @@ def test_union_eager_cuda_resolves_heavy_ties_and_ragged_lengths(keep_count, wid
         max_requests=request_count,
     )
     tri._decode_lengths_device.copy_(torch.tensor(decode_lengths, dtype=torch.int32, device=device))
-    tri._prompt_lengths_device[:request_count].copy_(
+    tri.compaction.prompt_lengths[:request_count].copy_(
         torch.tensor([prompt_len] * request_count, dtype=torch.int32, device=device)
     )
     tri._selection_scores_rows.copy_(scores.amax(dim=1))
-    tri._select_kept_ordinals(request_count)
-    actual = tri._kept_ordinal_rows.cpu()
+    tri._select_topk_tokens(request_count)
+    actual = tri._kept_positions.cpu()
 
     combined = scores.amax(dim=1).cpu()
     for request, decode_length in enumerate(decode_lengths):
@@ -350,16 +352,16 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         normalize_scores=False,
     )
     # No SWA in this layout: no window, no rebase row for the phase gather.
-    assert tri._swa_window is None
-    assert tri._swa_destination_bases is None
+    assert tri.compaction.window is None
+    assert tri.compaction.swa_bases is None
     # Native V2 staging contract: [pool, request, K/V, block] int32 pair with
     # a 4-aligned block width (PackedInt copy ABI) and a pinned host snapshot.
-    _, host, offsets = tri._snapshots[0]
+    _, host, offsets = tri.compaction.snapshots[0]
     assert host.shape == offsets.shape
     assert host.shape[:3] == (2, 1, 2)
     assert host.shape[-1] % 4 == 0
-    assert host.dtype == tri._block_offsets_device.dtype == torch.int32
-    assert host.is_contiguous() and tri._block_offsets_device.is_contiguous()
+    assert host.dtype == tri.compaction.block_offsets.dtype == torch.int32
+    assert host.is_contiguous() and tri.compaction.block_offsets.is_contiguous()
     assert host.is_pinned()
 
     # Stage through the round executor: the gather double writes both
@@ -384,7 +386,7 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         resize=lambda size, _: size == keep_count,
     )
     tri.evict([_make_request(7)])
-    assert torch.equal(tri._kept_ordinal_rows.view_as(expected_keep), expected_keep)
+    assert torch.equal(tri._kept_positions.view_as(expected_keep), expected_keep)
     torch.cuda.synchronize(device)
 
     for before_pool, after_pool, table, layer in zip(
@@ -530,7 +532,7 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
             tri.evict(
                 [_make_request(request_id, py_prompt_len=prompt_len)], reserved_ids={request_id}
             )
-            selected = tri._kept_ordinal_rows[0].clone().to(torch.long)
+            selected = tri._kept_positions[0].clone().to(torch.long)
             torch.cuda.synchronize(device)
             after = snapshot(compacted_capacity)
             source = torch.cat(

@@ -23,6 +23,7 @@ KV pools must be read with ``kv_layout="HND"``. Calibration comes from the
 official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -35,8 +36,9 @@ from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
 from ...modules.top_k import TopK, TopKImplementation
-from ..token_eviction.compaction import build_kv_layout, compact
-from ..token_eviction.manager import TokenEvictionManager
+from ..buffers import batch_buffer, reserve_rows
+from ..token_eviction.compaction import TokenCompaction, build_kv_layout, compact
+from ..token_eviction.manager import EvictionRequest, TokenEvictionManager
 from ..token_eviction.selection import fold_union_ranks, settle_ties
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import compute_mean_phase, reduce_per_head_scores
@@ -107,7 +109,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         )
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._request_capacity = kv_cache_manager.max_batch_size
-        self._initialize_eviction_state()
+        self._initialize_triattention()
 
     def _resolve_attention_layers(self) -> Tuple[List[int], List[int], Optional[int]]:
         """SWA layers here are stored at full length; the window applies only in the kernel."""
@@ -281,27 +283,57 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         )
         self.evict(active, reserved_ids=reserved_ids)
 
-    def _eviction_due(self, request: "LlmRequest", decode_width: int) -> bool:
+    def should_evict(self, request: "LlmRequest", num_decode_tokens: int) -> bool:
         # The last compact ended at budget + compressed_tokens. A suspended
         # request catches up when it crosses that watermark.
         compressed = int(request.py_num_compressed_tokens)
-        if (self.budget + compressed) // self.beta >= (decode_width + compressed) // self.beta:
+        if (self.budget + compressed) // self.beta >= (num_decode_tokens + compressed) // self.beta:
             return False
-        if decode_width > self._selection_width_capacity:
+        if num_decode_tokens > self._selection_width_capacity:
             raise RuntimeError(
                 f"Request {request.py_request_id} TriAttention selection width "
-                f"{decode_width} exceeds compiled capacity {self._selection_width_capacity}"
+                f"{num_decode_tokens} exceeds compiled capacity {self._selection_width_capacity}"
             )
-        return decode_width > self.budget
+        return True
 
-    def _select_tokens(self, request_count: int) -> None:
+    def _batches(
+        self, requests: list[EvictionRequest]
+    ) -> Iterator[tuple[list[EvictionRequest], torch.Tensor | None]]:
+        """Only use a larger score buffer when the entire batch can run together."""
+        count = len(requests)
+        if count > self._request_capacity:
+            raise ValueError("TriAttention request count exceeds batch capacity")
+        if count == 1:
+            yield requests, None
+            return
+        # TP peers must issue the same collectives even if their free memory differs.
+        if self._shared_score_mapping is None:
+            scores = self._single_request_scores
+            try:
+                buffer = batch_buffer(scores, count, name="batch_scores")
+            except torch.OutOfMemoryError:
+                logger.warning_once(
+                    f"Use serial eviction for {count} requests after allocation failure "
+                    f"(required bytes: {scores.nbytes * count})",
+                    key="triattention_batch_scores_oom",
+                )
+            else:
+                yield requests, buffer
+                return
+        for request in requests:
+            yield [request], None
+
+    def select_tokens(self, batch: Sequence[EvictionRequest], buffer: torch.Tensor | None) -> None:
+        """Score locally, combine shared scores and select the retained positions."""
+        request_count = len(batch)
+        self._score_tokens(request_count, buffer)
         if self._shared_score_mapping is not None:
             scores = self._selection_scores_rows
             gathered = allgather(scores[:request_count], self._shared_score_mapping, dim=0)
             fold_union_ranks(gathered, scores, request_count=request_count)
-        self._select_kept_ordinals(request_count)
+        self._select_topk_tokens(request_count)
 
-    def _select_kept_ordinals(self, request_count: int) -> None:
+    def _select_topk_tokens(self, request_count: int) -> None:
         """Select top-k and settle ties by lowest token index."""
         n = request_count * self._selection_rows_per_request
         scores, lengths = self._selection_scores_rows[:n], self._selection_row_lengths[:n]
@@ -320,36 +352,36 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         settle_ties(
             scores,
             lengths,
-            self._prompt_lengths_device,
+            self.compaction.prompt_lengths,
             indices,
-            self._kept_ordinal_rows,
+            self._kept_positions,
             request_count=request_count,
         )
 
-    def _score_requests(
-        self, request_count: int, score_workspace: Optional[torch.Tensor] = None
+    def _score_tokens(
+        self, request_count: int, score_buffer: Optional[torch.Tensor] = None
     ) -> None:
         """Write local selection scores into resident outputs on the current stream."""
         # In-place refresh: the compiled score launches captured these pointers.
         compute_mean_phase(
-            self._logical_source_lengths_device,
+            self.compaction.logical_lengths,
             self._phase_omega,
-            self._source_lengths_device,
-            self._prompt_lengths_device,
+            self.compaction.source_lengths,
+            self.compaction.prompt_lengths,
             self._mean_cos,
             self._mean_sin,
             self._decode_lengths_device,
-            self._swa_destination_bases,
+            None,
             request_count=request_count,
-            swa_rebase_delta=self._swa_rebase_delta,
+            swa_rebase_delta=0,
         )
-        score_scratch = self._score_scratch if score_workspace is None else score_workspace
-        self._launch_score(request_count, score_workspace)
+        scores = self._single_request_scores if score_buffer is None else score_buffer
+        self._launch_score(request_count, score_buffer)
         if self.eviction_mode != "union":
             reduce_per_head_scores(
-                score_scratch,
+                scores,
                 self._decode_lengths_device,
-                self._prompt_lengths_device,
+                self.compaction.prompt_lengths,
                 self._row_mean,
                 self._row_inv_std,
                 self._selection_scores_rows,
@@ -364,7 +396,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     # ---- persistent state + score runtime ----
 
-    def _initialize_eviction_state(self) -> None:
+    def _initialize_triattention(self) -> None:
         """Bind the local calibration and compile the score pipeline."""
         layout = build_kv_layout(self.kv_cache_manager, *self._resolve_attention_layers())
         anchor_pool = layout["layer_pools"][layout["dense_layers"][0]]
@@ -407,9 +439,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._num_layers = len(layout["dense_layers"])
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
-        self._allocate_phase_buffers(num_freqs)
-        self._allocate_selection_buffers(tp_size=tp_size)
-        self._allocate_compaction(layout, self._kept_ordinal_rows)
+        self._allocate_score_buffers(tp_size=tp_size, num_freqs=num_freqs)
+        self.compaction = TokenCompaction(
+            self.kv_cache_manager, self.draft_kv_cache_manager, layout, self._kept_positions
+        )
         self._build_score_runtime(layout, score_token_capacity=self._selection_width_capacity + 128)
         self._warmup_eviction()
 
@@ -427,20 +460,17 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         zero scores so its normal execution path is initialized as well.
         This must run outside graph capture, before requests are admitted.
         """
-        self._request_metadata_device.zero_()
-        self._score_requests(1)
+        self._score_tokens(1)
         self._selection_scores_rows.zero_()
         self._selection_row_lengths.fill_(self._selection_width_capacity)
-        self._select_kept_ordinals(1)
-        compact(self._compaction_params, 1)
-        torch.cuda.current_stream(self._score_scratch.device).synchronize()
+        self._select_topk_tokens(1)
+        compact(self.compaction.params, 1)
+        torch.cuda.current_stream(self._single_request_scores.device).synchronize()
 
-    def _allocate_phase_buffers(self, num_freqs: int) -> None:
-        shape = (self._request_capacity, num_freqs)
-        self._mean_cos = torch.empty(shape, dtype=torch.float32, device=self._device)
+    def _allocate_score_buffers(self, *, tp_size: int, num_freqs: int) -> None:
+        n, device = self._request_capacity, self._device
+        self._mean_cos = reserve_rows(n, num_freqs, dtype=torch.float32, device=device)
         self._mean_sin = torch.empty_like(self._mean_cos)
-
-    def _allocate_selection_buffers(self, *, tp_size: int) -> None:
         union = self.eviction_mode == "union"
         layers = self._num_layers if self.eviction_mode == "per_layer_perhead" else 1
         self._selection_rows_per_request = 1 if union else layers * self._num_kv_heads
@@ -451,24 +481,21 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._selection_top_k = TopK(
             self.budget, decode_implementation=TopKImplementation.CUTE_DSL_RADIX
         )
-        self._selection_scores_rows = torch.empty(
-            (rows, width), dtype=torch.float32, device=self._device
+        self._selection_scores_rows = reserve_rows(rows, width, dtype=torch.float32, device=device)
+        self._selection_row_lengths = reserve_rows(
+            rows, dtype=torch.int32, device=device, fill=width
         )
-        self._selection_row_lengths = torch.full(
-            (rows,), width, dtype=torch.int32, device=self._device
+        self._provisional_rows = reserve_rows(
+            rows, self.budget, dtype=torch.int32, device=device, fill=0
         )
-        self._provisional_rows = torch.zeros(
-            (rows, self.budget), dtype=torch.int32, device=self._device
-        )
-        self._kept_ordinal_rows = torch.empty_like(self._provisional_rows)
+        self._kept_positions = torch.empty_like(self._provisional_rows)
         if union:
             self._decode_lengths_device = self._selection_row_lengths
             return
-        self._decode_lengths_device = torch.full(
-            (self._request_capacity,), width, dtype=torch.int32, device=self._device
+        self._decode_lengths_device = reserve_rows(n, dtype=torch.int32, device=device, fill=width)
+        self._row_mean = reserve_rows(
+            n, self._num_layers, self._num_q_heads, 1, dtype=torch.float32, device=device
         )
-        shape = (self._request_capacity, self._num_layers, self._num_q_heads, 1)
-        self._row_mean = torch.empty(shape, dtype=torch.float32, device=self._device)
         self._row_inv_std = torch.empty_like(self._row_mean)
 
     def _build_score_runtime(
@@ -479,11 +506,11 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         resident_requests: int = 1,
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
-        score_scratch, launch_score = build_score_pipeline(
+        scores, launch_score = build_score_pipeline(
             layout,
-            block_offsets=self._block_offsets_device,
-            source_lengths=self._source_lengths_device,
-            prompt_lengths=self._prompt_lengths_device,
+            block_offsets=self.compaction.block_offsets,
+            source_lengths=self.compaction.source_lengths,
+            prompt_lengths=self.compaction.prompt_lengths,
             mean_cos=self._mean_cos,
             mean_sin=self._mean_sin,
             q_real=self._score_q_real,
@@ -496,6 +523,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             resident_requests=resident_requests,
         )
 
-        self._score_scratch = score_scratch
+        self._single_request_scores = scores
         self._score_token_capacity = score_token_capacity
         self._launch_score = launch_score
