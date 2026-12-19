@@ -85,7 +85,9 @@ MODELS_ROOT_ENV = "LLM_MODELS_ROOT"
 #: How a case names a path under the models root.
 MODELS_ROOT_PREFIX = "${LLM_MODELS_ROOT}"
 #: Where the tree's tests read a benchmark's dataset under the models root.
-DATASET_DIRS: dict[str, str] = {"gsm8k": "datasets/openai/gsm8k"}
+DATASET_DIRS = {
+    name: f"datasets/{info['source']}" for name, info in workload_io.KNOWN_DATASETS.items()
+}
 #: The message of the flow's own commit of the generated files.
 COMMIT_SUBJECT = "[None][test] {target}: the e2e test the trtllm_modeling_v2 run generated"
 
@@ -323,7 +325,7 @@ def portable(value: Any, root: str) -> Any:
         return {str(k): portable(v, root) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [portable(v, root) for v in value]
-    if root and isinstance(value, str) and (value == root or value.startswith(root + "/")):
+    if isinstance(value, str) and _under_models_root(value, root):
         return MODELS_ROOT_PREFIX + value[len(root) :]
     return value
 
@@ -359,14 +361,55 @@ def _generate(spec: Mapping[str, Any], config: Mapping[str, Any], feature: str, 
     }
 
 
+def _under_models_root(path: str, root: str) -> bool:
+    return bool(root) and (path == root or path.startswith(root + "/"))
+
+
+def dataset_inputs(
+    spec: Mapping[str, Any], test: Test, selected: Sequence[str] = ()
+) -> tuple[set[str], set[str]]:
+    """Benchmarks needing a models-root binding, and files or directories read directly."""
+    requested = set(selected or test.datasets)
+    benchmarks = requested.intersection(test.benchmarks)
+    paths: set[str] = set()
+    kwargs = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
+    if benchmarks and "dataset_path" in kwargs:
+        paths.add(str(kwargs["dataset_path"]))
+        benchmarks.clear()
+    if DATASET_ACCEPTANCE in requested and DATASET_ACCEPTANCE in test.datasets:
+        name = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
+        accuracy = spec.get("accuracy") or {}
+        workload = acceptance_checks.resolve_acceptance_workload(
+            accuracy, test.feature, benchmark=name
+        )
+        source = (workload.dataset or {}).get("source")
+        if source == accuracy.get("dataset_path") and source:
+            benchmarks.add(name)
+        elif source:
+            # An accuracy task without a corpus of its own draws acceptance prompts
+            # from the default corpus. Preserve the protocol name when it has one.
+            corpus = name if name in DATASET_DIRS else DEFAULT_BENCHMARK
+            if source == workload_io.KNOWN_DATASETS[corpus]["source"]:
+                benchmarks.add(corpus)
+            else:
+                paths.add(source)
+    return benchmarks, paths
+
+
 def _benchmark(
-    spec: Mapping[str, Any], name: str, test: Test, *, model_name: str | None = None
+    spec: Mapping[str, Any], name: str, test: Test, *, root: str = "", model_name: str | None = None
 ) -> dict:
     """A benchmark dataset: its ``accuracy_core`` task, under the spec's protocol as ``test`` changes it."""
     accuracy = spec.get("accuracy") or {}
     kwargs = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
-    if accuracy.get("dataset_path") and "dataset_path" not in kwargs:
-        kwargs["dataset_path"] = str(accuracy["dataset_path"])
+    given_dataset = accuracy.get("dataset_path")
+    if given_dataset and "dataset_path" not in kwargs:
+        text_path = str(given_dataset)
+        # A known benchmark's host-local `accuracy.dataset_path` outside `LLM_MODELS_ROOT` is
+        # mounted at `$LLM_MODELS_ROOT/datasets/<repo>` by `staged_models_root_env` during the
+        # run; omitting it here keeps the committed `e2e_cases.yaml` free of host-local paths.
+        if name not in DATASET_DIRS or _under_models_root(text_path, root):
+            kwargs["dataset_path"] = text_path
     disc = resolve_discriminators(accuracy, test.feature) or {}
     extra_spec = disc.get("extra_acc_spec")
     dataset = {
@@ -409,13 +452,18 @@ def _acceptance(
         load["prompts"] = list(workload.prompts)
     else:
         dataset = dict(workload.dataset or {})
-        known = {
-            name: f"{MODELS_ROOT_PREFIX}/{where}"
-            for name, where in DATASET_DIRS.items()
-            if root and workload_io.KNOWN_DATASETS.get(name, {}).get("source") == dataset["source"]
-        }
-        if known:
-            dataset["source"] = next(iter(known.values()))
+        source = dataset["source"]
+        known = workload_io.KNOWN_DATASETS.get(benchmark, {})
+        if root and source in {row["source"] for row in workload_io.KNOWN_DATASETS.values()}:
+            dataset["source"] = f"{MODELS_ROOT_PREFIX}/datasets/{source}"
+        elif (
+            benchmark in DATASET_DIRS
+            and source == accuracy.get("dataset_path")
+            and not _under_models_root(source, root)
+        ):
+            dataset["source"] = f"{MODELS_ROOT_PREFIX}/{DATASET_DIRS[benchmark]}"
+            if dataset.get("config") is None and known.get("config") is not None:
+                dataset["config"] = known["config"]
         load["dataset"] = dataset
     return {
         "name": DATASET_ACCEPTANCE,
@@ -470,7 +518,7 @@ def build_case(
             bench = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
             datasets.append(_acceptance(spec, config, feature, features, root, benchmark=bench))
         else:
-            datasets.append(_benchmark(spec, name, test, model_name=model_name))
+            datasets.append(_benchmark(spec, name, test, root=root, model_name=model_name))
     _, size = parse_parallel_segment(member)
     case = {
         "id": case_id(feature, test.name, member),
@@ -529,6 +577,21 @@ def render_cases(document: Mapping[str, Any]) -> str:
     return header + yaml.safe_dump(dict(document), sort_keys=False, width=100)
 
 
+def generated_files(family: str, target: str, document: Mapping[str, Any]) -> dict[str, str]:
+    """Every file the target's generated test needs, by repository path, with its text.
+
+    The test and its cases are wanted as written here; the packages above them
+    (their ``__init__.py``) only to exist.
+    """
+    test_path, cases_path = generated_paths(family, target)
+    return {
+        test_path: render_test(target),
+        cases_path: render_cases(document),
+        f"{target_dir(family, target)}/__init__.py": "",
+        f"{ACCURACY_ROOT}/{family}/__init__.py": "",
+    }
+
+
 def write_generated(
     repo: str | Path, family: str, target: str, document: Mapping[str, Any]
 ) -> list[str]:
@@ -537,18 +600,12 @@ def write_generated(
     The target's test directory gets an empty ``__init__.py`` when it has none.
     """
     root = Path(repo)
-    test_path, cases_path = generated_paths(family, target)
-    wanted = {test_path: render_test(target), cases_path: render_cases(document)}
-    package = f"{target_dir(family, target)}/__init__.py"
-    if not (root / package).is_file():
-        wanted[package] = ""
-    family_package = f"{ACCURACY_ROOT}/{family}/__init__.py"
-    if not (root / family_package).is_file():
-        wanted[family_package] = ""
     changed: list[str] = []
-    for rel, text in wanted.items():
+    for rel, text in generated_files(family, target, document).items():
         path = root / rel
-        if path.is_file() and path.read_text(encoding="utf-8") == text:
+        if path.is_file() and (
+            rel.endswith("/__init__.py") or path.read_text(encoding="utf-8") == text
+        ):
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -761,7 +818,9 @@ __all__ = [
     "case_id",
     "class_name",
     "commit_generated",
+    "dataset_inputs",
     "describe",
+    "generated_files",
     "generated_paths",
     "models_root",
     "node_id",

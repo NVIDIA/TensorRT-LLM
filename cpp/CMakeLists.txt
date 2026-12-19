@@ -301,6 +301,9 @@ include_directories(${CMAKE_BINARY_DIR}/_deps/nanobind-src/include)
 FetchContent_MakeAvailable(cutlass cxxopts flashmla json msa xgrammar)
 # The MiniMax-M3.1 MSA index scorer and sparse prefill (Python packages).
 FetchContent_MakeAvailable(msa_vllm)
+# The MiniMax-M3.1 MSA v1 Q8KV4 sparse decode attention and decode indexer (a
+# Python package).
+FetchContent_MakeAvailable(msa_v1)
 
 # cppzmq (header-only) is the bounce v2 control-plane dependency AND the UCX
 # bootstrap dependency. Make it available whenever NIXL (-> bounce) or UCX is
@@ -510,6 +513,16 @@ else()
   # warning C4100: 'c': unreferenced formal parameter
 
   set(CMAKE_CXX_FLAGS "/wd4996 /wd4505 /wd4100 ${CMAKE_CXX_FLAGS}")
+endif()
+
+# GCC 15 and newer report -Warray-bounds and -Wstringop-overflow on code that
+# GCC 13 accepts. A report depends on the optimizer, so unrelated code in the
+# same function can add or remove it. These two warnings stay visible, and
+# WARNING_IS_ERROR does not make them errors.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION
+                                            VERSION_GREATER_EQUAL 15)
+  set(CMAKE_CXX_FLAGS
+      "-Wno-error=array-bounds -Wno-error=stringop-overflow ${CMAKE_CXX_FLAGS}")
 endif()
 
 # A Windows header file defines max() and min() macros, which break our macro

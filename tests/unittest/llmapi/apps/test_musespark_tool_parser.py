@@ -20,11 +20,11 @@ import time
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import MuseSparkReasoningParser
+from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
-from tensorrt_llm.serve.tool_parser.core_types import StreamingParseResult
-from tensorrt_llm.serve.tool_parser.musespark_parser import MuseSparkToolParser
-from tensorrt_llm.serve.tool_parser.utils import _MAX_REFS_FOLLOWED, _MAX_SCHEMA_DEPTH
+from tensorrt_llm.serve.parsers.tool.core_types import StreamingParseResult
+from tensorrt_llm.serve.parsers.tool.musespark_parser import MuseSparkToolParser
+from tensorrt_llm.serve.parsers.tool.utils import _MAX_REFS_FOLLOWED, _MAX_SCHEMA_DEPTH
 
 pytestmark = pytest.mark.cpu_only
 
