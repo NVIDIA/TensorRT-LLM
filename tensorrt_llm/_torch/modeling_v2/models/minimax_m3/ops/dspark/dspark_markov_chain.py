@@ -17,10 +17,10 @@ Compiled on the first call per shape, which must run outside CUDA-graph capture 
 workspace is collective on its first use: every rank of the TP group calls ``workspace_args`` at the same point.
 
 Variants: batch-1 calls can take ``dspark_markov_chain_kernel_b1`` (``enable_batch1_variant``) and, on top of it, its
-LL flag-in-payload exchange `dspark_markov_chain_kernel_b1_ll` (`enable_ll_exchange`); calls of 2 ..
-`batched_max_batch()` requests can take `dspark_markov_chain_kernel_bn` (`enable_batched_variant`). All variants
-produce bitwise the same tokens. Every rank must run the same variant for a call (the switches are process-wide; set
-them the same way on every rank).
+LL flag-in-payload exchange `dspark_markov_chain_kernel_b1_ll` (`enable_ll_exchange`); calls of 2 .. `max_batch`
+requests can take `dspark_markov_chain_kernel_bn` (`enable_batched_variant`). All variants produce bitwise the same
+tokens. Every rank must run the same variant for a call (the switches are process-wide; set them the same way on every
+rank).
 """
 
 from __future__ import annotations
@@ -146,11 +146,6 @@ def enable_batched_variant(enabled: bool = True, max_batch: int = 4) -> bool:
 def batched_engaged(batch: int) -> bool:
     """Whether a call of ``batch`` requests runs the batched kernel under the current switches."""
     return bool(_batched_variant[0]) and 2 <= int(batch) <= _batched_max[0]
-
-
-def batched_max_batch() -> int:
-    """The batched kernel's largest batch (0 while it is off)."""
-    return _batched_max[0] if _batched_variant[0] else 0
 
 
 def enable_cached_inputs(enabled: bool = True) -> bool:

@@ -22,8 +22,10 @@
 // Block-level top-K. Every candidate packs into ONE unique u32 key: 16-bit
 // score high, ~index low, so a max reduction is a full arg-max and the slot
 // array is already the sorted output: no ties, no histogram, no index recovery.
-// The score is quantized linearly over the row's [min, max], which resolves the
-// exact top-K boundary while keeping the key a single word.
+// The score is quantized linearly over the row's [min, max] to 16 bits, so the
+// contract is MSA's quantized ranking, not the exact FP32 top-K: scores that
+// quantize to the same value rank by id (the lower id wins), even where their
+// FP32 values differ.
 
 namespace minimaxM31Tp8MsaTopk
 {

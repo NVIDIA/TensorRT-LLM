@@ -315,8 +315,6 @@ def _bf16_round(x):
 # on SM107): the gate clamp on the packed bf16 pair, the up clamp as min.xorsign.abs, two rounded multiplies into
 # ex2.approx, div.full for the reciprocal, two rounded multiplies, round to bf16. No multiply feeds an add, so the
 # explicit .rn forms compile to what the Triton kernel's contractable forms do.
-SWIGLU_OAI_ALPHA = 1.702
-SWIGLU_OAI_LIMIT = 7.0
 
 
 @dsl_user_op

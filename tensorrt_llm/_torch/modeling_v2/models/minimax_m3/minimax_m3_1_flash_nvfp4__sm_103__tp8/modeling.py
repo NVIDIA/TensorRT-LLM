@@ -132,8 +132,8 @@ CTXNORMQ_MIN_ROWS = 1024
 # The MSA indexer's prefill tile select serves at least TSEL_MIN_ROWS query rows over at most TSEL_MAX_BLOCKS blocks.
 TSEL_MIN_ROWS = 256
 TSEL_MAX_BLOCKS = 5856
-# Decode steps of up to this many rows pack their layer-boundary stores and gathers (ops/m3_bp_tail).
-BOUNDARY_PACK_MAX_ROWS = 1
+# Decode steps of up to this many requests pack their layer-boundary stores and gathers (ops/m3_bp_tail).
+BOUNDARY_PACK_MAX_REQUESTS = 1
 _BOUNDARY_PACK_MARK = "m31_boundary_pack"
 QKV_PRODUCER_FOLD_PATH = "m3_qkv_producer_fold"
 _QKV_FOLD_ENGAGED: Set[int] = set()
@@ -390,8 +390,10 @@ def plan_for(num_tokens: int) -> DecodePlan:
     raise AssertionError(f"no decode plan covers {num_tokens} tokens")
 
 
-def is_decode_step(num_tokens: int) -> bool:
-    """Whether a pure generation step of `num_tokens` rows runs the decode kernels (else generic layers)."""
+def is_one_request_decode_step(num_tokens: int) -> bool:
+    """Whether a pure generation step of `num_tokens` rows is one request with its drafts (the one-request decode
+    path). Wider steps of up to `WIDE_FUSED_DECODE_MAX_TOKENS` rows run the decode kernels through the wide fused
+    decode."""
     return num_tokens <= min(FUSED_DECODE_MAX_TOKENS, 64)
 
 
@@ -2306,13 +2308,12 @@ class DecodeTarget:
     Up to 8 tokens with 1-D input ids from one request, per layer: attention (o_proj all-reduce deferred, its rows
     pushed into the boundary all-reduce) -> attention boundary (all-reduce + residual + post-attention RMSNorm) ->
     MoE (the 1..8-row engine, pushing its sum into the boundary all-reduce) or dense MLP -> MoE boundary
-    (all-reduce + shared/routed add + residual +
-    the next layer's RMSNorm, emitting the next QKV's MXFP8 activation). A layer whose output Eagle3 captures runs the
-    generic layer, as does the first layer when the fused embedding does not take the step. A wider step (or one
-    carrying embeddings) runs every layer in its generic form, with this target's attention (the decode selection and
-    sparse decode where the producer wrote the caches). A pure generation step of any request count up to
-    WIDE_FUSED_DECODE_MAX_TOKENS rows also runs the decode-kernel layer (from 9 rows: the unfinalized MoE with its
-    finalize in the boundary all-reduce, up to 48 rows).
+    (all-reduce + shared/routed add + residual + the next layer's RMSNorm, emitting the next QKV's MXFP8 activation).
+    The first layer runs the generic layer when the fused embedding does not take the step. A pure generation step of
+    any request count up to WIDE_FUSED_DECODE_MAX_TOKENS rows also runs the decode-kernel layer (from 9 rows: the
+    unfinalized MoE with its finalize in the boundary all-reduce). A wider step, or one carrying embeddings, runs
+    every layer in its generic form, with this target's attention (the decode selection and sparse decode where the
+    producer wrote the caches).
     """
 
     def __init__(self, core: MiniMaxM3Tp8ModelingV2) -> None:
@@ -2380,7 +2381,7 @@ class DecodeTarget:
             inputs_embeds is None
             and input_ids.ndim == 1
             and (
-                (attn_metadata.num_seqs == 1 and is_decode_step(input_ids.numel()))
+                (attn_metadata.num_seqs == 1 and is_one_request_decode_step(input_ids.numel()))
                 or self._wide_takes(input_ids.numel(), attn_metadata.num_seqs)
             )
         )
@@ -3027,10 +3028,10 @@ class DecodeTarget:
         core = self.core
         backend = core.attn[i]
         num_tokens = int(q.shape[0])
-        rows = int(step["num_seqs"])
+        num_seqs = int(step["num_seqs"])
         qlen = int(step["msa_decode_span"].query_len)
-        block_table = step["msa_block_table"][:rows]
-        seq_lens = step["msa_seq_lens_cuda"][:rows]
+        block_table = step["msa_block_table"][:num_seqs]
+        seq_lens = step["msa_seq_lens_cuda"][:num_seqs]
         num_kv_heads = int(backend.indexer.config.num_kv_heads)
         identity = step["msa_short_ok"] and step["msa_short_table"] is not None
         if identity:
@@ -3072,11 +3073,11 @@ class DecodeTarget:
         config = self.core.attn[i].m3_config
         heads = int(config.num_index_heads)
         num_tokens = int(idx_q.shape[0])
-        rows = int(step["num_seqs"])
+        num_seqs = int(step["num_seqs"])
         plans = self.q8kv4_plans
         plan = plans.plan(
-            block_table=step["msa_block_table"][:rows],
-            seq_lens=step["msa_seq_lens_cuda"][:rows],
+            block_table=step["msa_block_table"][:num_seqs],
+            seq_lens=step["msa_seq_lens_cuda"][:num_seqs],
             query_len=int(step["msa_decode_span"].query_len),
             num_heads=heads,
         )
@@ -3304,7 +3305,7 @@ class M3DSparkStepFold(M3SpecStepFold):
         live = (
             rows is not None
             and len(rows) == num_rows
-            and (0 < num_rows <= BOUNDARY_PACK_MAX_ROWS)
+            and (0 < num_rows <= BOUNDARY_PACK_MAX_REQUESTS)
             and all((isinstance(slot, int) and 0 <= slot < num_slots for slot in rows))
         )
         ctl = [rows[0], 1] if live else [self._bp_ctl_host[0], 0]
@@ -3382,7 +3383,7 @@ class M3DSparkStepFold(M3SpecStepFold):
         if any((t.shape[0] != rows for t in srcs)):
             uncovered(path, "the worker outputs disagree on their rows: eager stores and gathers")
             return outputs
-        if not 0 < rows <= BOUNDARY_PACK_MAX_ROWS:
+        if not 0 < rows <= BOUNDARY_PACK_MAX_REQUESTS:
             uncovered(
                 path,
                 f"a {rows}-row decode graph (only batch-1 graphs, which are never padded): eager stores and gathers",
@@ -3707,8 +3708,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Tp8(
             )
         worker = self.spec_worker
         capture = worker.capture_hidden_states
-        if spec_metadata is not None:
-            worker.arm_capture_norm(attn_metadata, spec_metadata, self.lm_head, self.draft_model)
         hidden_states = self.model(
             attn_metadata=attn_metadata,
             input_ids=input_ids,
@@ -3724,19 +3723,16 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Tp8(
             capture(spec_metadata, FINAL_HIDDEN_LAYER_ID, hidden_states, None)
         if attn_metadata.padded_num_tokens is not None:
             hidden_states = hidden_states[: attn_metadata.num_tokens]
-        if worker.tail_eligible(attn_metadata, spec_metadata, self.lm_head):
-            logits = None
-        else:
-            target_logits = getattr(worker, "target_logits", None)
-            logits = (
-                target_logits(hidden_states, attn_metadata, spec_metadata, self.lm_head)
-                if target_logits is not None
-                else None
+        target_logits = getattr(worker, "target_logits", None)
+        logits = (
+            target_logits(hidden_states, attn_metadata, spec_metadata, self.lm_head)
+            if target_logits is not None
+            else None
+        )
+        if logits is None:
+            logits = self.logits_processor.forward(
+                hidden_states[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
             )
-            if logits is None:
-                logits = self.logits_processor.forward(
-                    hidden_states[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
-                )
         spec_input_ids = input_ids if input_ids is not None else kwargs.get("orig_input_ids")
         spec_position_ids = position_ids
         if attn_metadata.padded_num_tokens is not None:

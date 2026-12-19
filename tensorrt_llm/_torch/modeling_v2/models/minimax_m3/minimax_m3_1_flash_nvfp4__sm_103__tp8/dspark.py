@@ -291,16 +291,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             return
         spec_metadata.maybe_capture_hidden_states(layer_id, hidden_states, residual)
 
-    def arm_capture_norm(
-        self, attn_metadata, spec_metadata, lm_head: nn.Module, draft_model
-    ) -> None:
-        """No capture norm: DSpark's fc reads the raw captured layers."""
-        return None
-
-    def tail_eligible(self, attn_metadata, spec_metadata, lm_head: nn.Module) -> bool:
-        """Never: the target logits always go through the logits processor and the in-tree strict accept."""
-        return False
-
     _gather_ws = None
     _draft_gather_cols = 0
 
@@ -622,8 +612,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     def _prebuild_prep_splitk_kv(self, draft_model) -> None:
         """The fused ctx store's K / V GEMM (a cuBLAS split-K GEMM + splitKreduce) on ops/gemm/m3_draft_splitk_seq:
         cuBLAS's split points, per-split k16 MMA order and in-order reduce, with the reduce in the GEMM's launch; routed
-        per row count only where the load-time check against F.linear is bitwise (rank-local; outside capture); logged
-        once.
+        at every row count up to `MAX_ROWS` when `serves` admits the weight (rank-local; outside capture); logged once.
+        No load-time comparison with F.linear runs.
         """
         from .ops.gemm import m3_draft_splitk_seq as _sk
         from .ops.spec_decode.dspark_ctx_store import set_kv_gemm
