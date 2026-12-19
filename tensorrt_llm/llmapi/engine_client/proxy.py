@@ -28,7 +28,8 @@ import weakref
 from copy import copy
 from dataclasses import replace
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Optional,
+                    Tuple, Union)
 
 import torch
 import zmq
@@ -357,6 +358,17 @@ def _validate_serve_engine_prompt_tail(
             "gen_prompt_tail_tokens in strict mode requires protocol v1.2")
 
 
+def _unique_results(
+        results: Iterable[GenerationResult]) -> list[GenerationResult]:
+    return list({id(result): result for result in list(results)}.values())
+
+
+def _signal_terminal_published(result: object) -> None:
+    published = getattr(result, "_postproc_terminal_published", None)
+    if published is not None:
+        published.set()
+
+
 class GenerationExecutorProxy(GenerationExecutor):
     READY_SIGNAL = b"READY"
     WORKER_PROCESS_IDENTITIES_SIGNAL = b"WORKER_PROCESS_IDENTITIES"
@@ -679,11 +691,11 @@ class GenerationExecutorProxy(GenerationExecutor):
             thinking_lock = getattr(self, "_thinking_lock", None)
             if thinking_lock is not None:
                 with thinking_lock:
-                    pending = list(dict.fromkeys(self._results.values()))
+                    pending = _unique_results(self._results.values())
                     self._results.clear()
                     self._thinking_requests.clear()
             else:
-                pending = list(dict.fromkeys(self._results.values()))
+                pending = _unique_results(self._results.values())
                 self._results.clear()
                 if hasattr(self, "_thinking_requests"):
                     self._thinking_requests.clear()
@@ -828,7 +840,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             # _frontend_postproc_pool, so any result seen here when pool is
             # None cannot have been owned by a detached pool.
             pool = self._frontend_postproc_pool
-            pending_results = list(dict.fromkeys(self._results.values()))
+            pending_results = _unique_results(self._results.values())
         dead_error = EngineDeadError(error)
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
@@ -839,7 +851,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                     pool.fail(result, dead_error,
                               self._retire_postprocessed_result)
                 else:
-                    result.queue.put(dead_error)
+                    try:
+                        result.queue.put(dead_error)
+                    finally:
+                        _signal_terminal_published(result)
             except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
                 pass
         # Release the session's exit joins here, not at teardown: interpreter
@@ -1539,13 +1554,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
             # FIXME: Add type annotations and make 'res' type more homogeneous (e.g.
             #        include PostprocWorker.Output in is_llm_response and unify is_final APIs).
-            if (is_llm_response(res) and res.result.is_final) or isinstance(
+            if (is_llm_response(res) and
+                (res.has_error() or res.result.is_final)) or isinstance(
                     res,
                     ErrorResponse) or (isinstance(res, PostprocWorker.Output)
                                        and res.is_final):
                 self._results.pop(client_id, None)
                 if self._wire_decode_logged_handles is not None:
                     self._wire_decode_logged_handles.discard(client_id)
+                _signal_terminal_published(result)
 
         res = res if isinstance(res, list) else [res]
 
@@ -1666,13 +1683,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                 thinking_lock = getattr(self, "_thinking_lock", None)
                 if thinking_lock is not None:
                     with thinking_lock:
-                        pending_results = list(
-                            dict.fromkeys(results_map.values()))
+                        pending_results = _unique_results(results_map.values())
                         results_map.clear()
                         if hasattr(self, "_thinking_requests"):
                             self._thinking_requests.clear()
                 else:
-                    pending_results = list(dict.fromkeys(results_map.values()))
+                    pending_results = _unique_results(results_map.values())
                     results_map.clear()
                     if hasattr(self, "_thinking_requests"):
                         self._thinking_requests.clear()
@@ -1704,6 +1720,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 logger.warning(
                     f"Failed to deliver shutdown error to request {client_id}: {e}"
                 )
+            finally:
+                _signal_terminal_published(result)
 
     def _stop_dispatch_thread(self, *, drain: bool) -> bool:
         """Join the result dispatcher before its socket is closed.
@@ -1946,7 +1964,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _abort_all_requests(self):
         # The results can be finished during this loop, so self._results may be changed.
-        for result in dict.fromkeys(list(self._results.values())):
+        for result in _unique_results(self._results.values()):
             result.abort()
 
     def pre_shutdown(self):
@@ -2399,6 +2417,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         result = None
         submitted = False
         send_rejected = False
+        shutdown_rejected = False
         frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
         try:
             result = GenerationResult(
@@ -2407,7 +2426,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 executor=self,
                 disaggregated_params=request.disaggregated_params,
                 logprob_params=logprob_params)
-            if frontend_postproc is not None:
+            if frontend_postproc is not None or thinking is not None:
                 result._postproc_terminal_published = threading.Event()
             lock = getattr(self, "_thinking_lock", None)
             with self._get_admission_lock():
@@ -2470,8 +2489,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 submitted = True
                                 break
                             if self.doing_shutdown:
-                                raise EngineDeadError(
-                                    RuntimeError("Frontend is shutting down"))
+                                self._abort_thinking_candidates(thinking)
+                                shutdown_rejected = True
+                                break
                             if frontend_postproc is not None:
                                 available, finalize_unavailable = (
                                     frontend_postproc.claim_unavailable(
@@ -2520,12 +2540,17 @@ class GenerationExecutorProxy(GenerationExecutor):
                             result, self._retire_postprocessed_result)
                     else:
                         self._retire_postprocessed_result(request.id, result)
-                if already_finished and send_rejected:
+                        _signal_terminal_published(result)
+                if already_finished and (send_rejected or shutdown_rejected):
                     # Postprocessing already delivered a terminal result while
-                    # this send failed; preserve it instead of raising.
+                    # this send failed or shutdown started; preserve it instead
+                    # of raising.
                     submitted = True
                 elif hasattr(request, "_wire_generated_only"):
                     request._wire_generated_only = prev_wire_generated_only
+
+        if not submitted and shutdown_rejected:
+            raise EngineDeadError(RuntimeError("Frontend is shutting down"))
 
         self._handle_background_error()
 
@@ -3234,7 +3259,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             self._close_frontend_services(error)
             if hasattr(self, "_thinking_lock"):
                 with self._thinking_lock:
-                    pending = list(dict.fromkeys(self._results.values()))
+                    pending = _unique_results(self._results.values())
                     self._results.clear()
                     self._thinking_requests.clear()
                 for result in pending:
@@ -3248,6 +3273,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                         logger.debug(
                             f"Event loop closed for request {result.request_id}"
                         )
+                    finally:
+                        _signal_terminal_published(result)
         # Send the cancels queued by pre_shutdown before the lane goes idle.
         close_err: Optional[BaseException] = None
         try:

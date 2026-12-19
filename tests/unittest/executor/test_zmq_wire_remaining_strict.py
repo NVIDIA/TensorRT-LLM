@@ -1645,6 +1645,94 @@ def test_thinking_budget_hook_terminate_before_pre_shutdown_preserves_filtered_r
         pool.shutdown()
 
 
+@pytest.mark.parametrize("claim_result", [True, False])
+def test_thinking_budget_submit_resolves_pool_claim_before_shutdown_rejection(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+    claim_result: bool,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client import postproc_worker
+
+    monkeypatch.setattr(postproc_worker, "load_hf_tokenizer", lambda _: _SimpleTokenizer())
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1, postprocess_tokenizer_dir="tokenizer")
+    )
+    proxy._frontend_postproc_pool = pool
+    after_is_finished = threading.Event()
+    resume_submit = threading.Event()
+    claimed_in_pool = threading.Event()
+    captured_result: list[Any] = []
+    orig_is_finished = pool.is_finished
+    orig_claim_final = pool._claim_final_locked
+    is_finished_calls = 0
+
+    def _paused_is_finished(res_obj: Any) -> bool:
+        nonlocal is_finished_calls
+        finished = orig_is_finished(res_obj)
+        is_finished_calls += 1
+        if is_finished_calls == 2 and not finished:
+            captured_result.append(res_obj)
+            after_is_finished.set()
+            assert resume_submit.wait(timeout=5)
+        return finished
+
+    def _observed_claim_final(res_obj: Any, retire: Any, *, reason: str = "error") -> Any:
+        claimed = orig_claim_final(res_obj, retire, reason=reason)
+        if claimed is not None and captured_result and res_obj is captured_result[0]:
+            claimed_in_pool.set()
+        return claimed
+
+    monkeypatch.setattr(pool, "is_finished", _paused_is_finished)
+    monkeypatch.setattr(pool, "_claim_final_locked", _observed_claim_final)
+    try:
+        frames = _frames(proxy)
+        request = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                n=2,
+                top_k=8,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=False,
+        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            submit_future = executor.submit(proxy.submit, request)
+            claim_future = None
+            try:
+                assert after_is_finished.wait(timeout=5)
+                if claim_result:
+                    claim_future = executor.submit(
+                        pool.fail,
+                        captured_result[0],
+                        EngineDeadError(RuntimeError("pool claimed terminal")),
+                        proxy._retire_postprocessed_result,
+                    )
+                    assert claimed_in_pool.wait(timeout=5)
+                proxy.doing_shutdown = True
+            finally:
+                resume_submit.set()
+            if claim_future is not None:
+                claim_future.result(timeout=5)
+            if claim_result:
+                result = submit_future.result(timeout=5)
+                with pytest.raises(EngineDeadError, match="pool claimed terminal"):
+                    result.result(timeout=2)
+            else:
+                with pytest.raises(EngineDeadError, match="Frontend is shutting down"):
+                    submit_future.result(timeout=5)
+
+        sent_messages = _decode_all_messages(frames)
+        gen_requests = [m for m in sent_messages if isinstance(m, GenerationRequest)]
+        cancels = [m for m in sent_messages if isinstance(m, CancellingRequest)]
+        assert [req.id for req in gen_requests] == [request.id]
+        assert [c.id for c in cancels] == [request.id]
+        assert not proxy._results and not proxy._thinking_requests
+    finally:
+        resume_submit.set()
+        pool.shutdown()
+
+
 def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
     proxy: GenerationExecutorProxy,
     monkeypatch: pytest.MonkeyPatch,
@@ -1659,6 +1747,7 @@ def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
     proxy._frontend_postproc_pool = pool
     try:
         events: list[tuple[str, bool, bool]] = []
+        tracked_wire_ids: list[int] = []
         orig_retire = proxy._retire_postprocessed_result
         orig_put = pool._put_output
 
@@ -1674,9 +1763,11 @@ def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
             orig_retire(req_id, cast(Any, res_obj))
 
         def _observed_put(res_obj: Any, output: object) -> None:
+            ids_to_check = tuple(tracked_wire_ids) if tracked_wire_ids else (res_obj.request_id,)
             mapped_clean = (
-                res_obj.request_id not in proxy._results
+                all(wid not in proxy._results for wid in ids_to_check)
                 and res_obj.request_id not in proxy._thinking_requests
+                and all(wid not in proxy._thinking_requests for wid in ids_to_check)
             )
             events.append(("put", _lock_free(), mapped_clean))
             orig_put(res_obj, output)
@@ -1700,18 +1791,34 @@ def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
         assert not proxy._results and not proxy._thinking_requests
         assert events == [("retire", True, True), ("put", True, True)]
 
-        # Explicit fail() path.
+        # Explicit fail() path with two fan-out candidates.
         events.clear()
-        request2 = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=False)
-        result2 = proxy.submit(request2)
-        pool.fail(
-            result2,
-            EngineDeadError(RuntimeError("injected fail")),
-            proxy._retire_postprocessed_result,
+        request2 = GenerationRequest(
+            [1, 28],
+            SamplingParams(
+                end_id=2,
+                n=2,
+                top_k=8,
+                logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+            ),
+            streaming=False,
         )
+        result2 = proxy.submit(request2)
+        wire_ids = list(proxy._thinking_requests[request2.id])
+        assert len(wire_ids) == 2
+        assert all(wid in proxy._results for wid in wire_ids)
+        tracked_wire_ids[:] = wire_ids
+        try:
+            pool.fail(
+                result2,
+                EngineDeadError(RuntimeError("injected fail")),
+                proxy._retire_postprocessed_result,
+            )
+        finally:
+            tracked_wire_ids.clear()
         with pytest.raises(EngineDeadError, match="injected fail"):
             result2.result(timeout=2)
-        assert not proxy._results
+        assert not proxy._results and not proxy._thinking_requests
         assert events == [("retire", True, True), ("put", True, True)]
 
         # _on_shard_exit() path.
@@ -1922,18 +2029,21 @@ def test_shutdown_and_death_sweeps_preserve_claimed_unavailable_error(
             proxy._on_dispatch_thread_exit()
             proxy._close_frontend_services()
         else:
-            orig_lock = proxy._get_admission_lock()
+            detached = False
 
-            class _DetachPoolOnLockExit:
-                def __enter__(self) -> None:
-                    orig_lock.acquire()
+            class _DetachPoolAfterSnapshot(dict):
+                def values(self) -> Any:
+                    nonlocal detached
+                    snapshot = list(super().values())
+                    if not detached:
+                        detached = True
+                        proxy._close_frontend_services()
+                    return snapshot
 
-                def __exit__(self, *exc: object) -> None:
-                    orig_lock.release()
-                    proxy._close_frontend_services()
-
-            monkeypatch.setattr(proxy, "_get_admission_lock", lambda: _DetachPoolOnLockExit())
+            proxy._results = _DetachPoolAfterSnapshot(proxy._results)
             proxy._mark_engine_dead(RuntimeError("worker death"))
+            assert detached
+            assert proxy._frontend_postproc_pool is None
 
         finalize()
 
@@ -1980,21 +2090,119 @@ def test_wait_first_completed_waits_for_terminal_output_after_retire(
     try:
         request = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=False)
         result = proxy.submit(request)
+        assert result._postproc_terminal_published is not None
+        observed_unpublished = threading.Event()
+        returned_early = threading.Event()
+        waiter_checked_or_returned = threading.Event()
+
+        class _ObservedEvent(threading.Event):
+            def is_set(self) -> bool:
+                ready = super().is_set()
+                if not ready and request.id not in proxy._results:
+                    observed_unpublished.set()
+                    waiter_checked_or_returned.set()
+                return ready
+
+        observed_event = _ObservedEvent()
+        result._postproc_terminal_published = observed_event
         waited = RequestOutput._from_generation_result(result) if wrap_request_output else result
 
+        def _wait_one() -> Any:
+            item = next(proxy.wait_first_completed([waited]))
+            if not allow_put.is_set():
+                returned_early.set()
+                waiter_checked_or_returned.set()
+            return item
+
         with ThreadPoolExecutor(max_workers=1) as executor:
-            wait_future = executor.submit(lambda: next(proxy.wait_first_completed([waited])))
-            _step(proxy, request.id, [65], FinishReason.END_ID)
-            assert retire_done.wait(timeout=5)
-            assert request.id not in proxy._results
-            # Proxy mappings are retired, but _put_output has not run yet;
-            # wait_first_completed() must not yield the future early.
-            with pytest.raises(TimeoutError):
-                wait_future.result(timeout=0.1)
-            allow_put.set()
-            completed = wait_future.result(timeout=5)
-            assert completed is waited
-            assert completed.result(timeout=0.5).outputs[0].token_ids == [65]
+            wait_future = executor.submit(_wait_one)
+            try:
+                _step(proxy, request.id, [65], FinishReason.END_ID)
+                assert retire_done.wait(timeout=5)
+                assert request.id not in proxy._results
+                # Wait until wait_first_completed() observes the unset publication
+                # event after retirement (or returns early).
+                assert waiter_checked_or_returned.wait(timeout=5)
+                assert not returned_early.is_set()
+                assert observed_unpublished.is_set()
+                allow_put.set()
+                completed = wait_future.result(timeout=5)
+                assert completed is waited
+                assert completed.result(timeout=0.5).outputs[0].token_ids == [65]
+            finally:
+                allow_put.set()
+                proxy._results.pop(request.id, None)
+                observed_event.set()
     finally:
         allow_put.set()
         pool.shutdown()
+
+
+@pytest.mark.parametrize("wrap_request_output", [False, True])
+def test_wait_first_completed_waits_for_all_fanout_candidates_without_postproc_pool(
+    proxy: GenerationExecutorProxy,
+    wrap_request_output: bool,
+) -> None:
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    assert proxy._frontend_postproc_pool is None
+    request = GenerationRequest(
+        [1, 28],
+        SamplingParams(
+            end_id=2,
+            n=2,
+            top_k=8,
+            logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+        ),
+        streaming=False,
+    )
+    result = proxy.submit(request)
+    wire_ids = list(proxy._thinking_requests[request.id])
+    assert len(wire_ids) == 2
+    cand0_id, cand1_id = wire_ids
+    assert cand0_id == request.id
+    assert result._postproc_terminal_published is not None
+
+    observed_unpublished = threading.Event()
+    returned_early = threading.Event()
+    waiter_checked_or_returned = threading.Event()
+    cand1_finished = threading.Event()
+
+    class _ObservedEvent(threading.Event):
+        def is_set(self) -> bool:
+            ready = super().is_set()
+            if not ready and cand0_id not in proxy._results:
+                observed_unpublished.set()
+                waiter_checked_or_returned.set()
+            return ready
+
+    observed_event = _ObservedEvent()
+    result._postproc_terminal_published = observed_event
+    waited = RequestOutput._from_generation_result(result) if wrap_request_output else result
+
+    def _wait_one() -> Any:
+        item = next(proxy.wait_first_completed([waited]))
+        if not cand1_finished.is_set():
+            returned_early.set()
+            waiter_checked_or_returned.set()
+        return item
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        wait_future = executor.submit(_wait_one)
+        try:
+            _step(proxy, cand0_id, [65], FinishReason.END_ID)
+            assert cand0_id not in proxy._results
+            assert cand1_id in proxy._results
+            assert waiter_checked_or_returned.wait(timeout=5)
+            assert not returned_early.is_set()
+            assert observed_unpublished.is_set()
+            cand1_finished.set()
+            _step(proxy, cand1_id, [66], FinishReason.END_ID)
+            completed = wait_future.result(timeout=5)
+            assert completed is waited
+            final_out = completed.result(timeout=0.5)
+            assert [out.token_ids for out in final_out.outputs] == [[65], [66]]
+            assert not proxy._results and not proxy._thinking_requests
+        finally:
+            proxy._results.pop(cand0_id, None)
+            observed_event.set()

@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import os
+import threading
 import time
 import traceback
 import weakref
@@ -1508,6 +1509,7 @@ class GenerationResult(GenerationResultBase):
         # for aborting the request
         self._executor: Optional[weakref.ReferenceType[
             "GenerationExecutor"]] = weakref.ref(executor) if executor else None
+        self._postproc_terminal_published: Optional[threading.Event] = None
 
         mm_input = getattr(
             getattr(generation_request, "multimodal_params", None),
