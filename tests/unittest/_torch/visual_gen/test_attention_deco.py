@@ -117,7 +117,12 @@ def _kernel_recipe(v_dtype: str = "fp8", **overrides) -> DeCoQuantAttentionConfi
     rank = (overrides["q_channels"], overrides["k_channels"]) if "q_channels" in overrides else None
     # The kernel's own minimum for the rank: its count for a sequence shorter than one sample.
     min_rows = deco_attention.sample_count(0, rank)
-    settings = dict(q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=min_rows)
+    settings = dict(
+        q_sample_rate=rate,
+        k_sample_rate=rate,
+        min_sample_rows=min_rows,
+        qk_smoothing=False,
+    )
     return DeCoQuantAttentionConfig(v_dtype=v_dtype, **(settings | overrides))
 
 
@@ -565,7 +570,7 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
     actual = attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
     rows, lengths, grams = kernel_inputs[-1]
     assert rows is None and lengths.tolist() == [valid]
-    expected_grams = deco_attention.modality_grams(
+    expected_grams, expected_k_mean = deco_attention.modality_grams_and_k_mean(
         q,
         k,
         tags,
@@ -576,7 +581,15 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     expected = _kernels(
-        q, k, v, recipe.v_dtype, grams=expected_grams, bases="shared", valid_seq_lens=lengths
+        q,
+        k,
+        v,
+        recipe.v_dtype,
+        grams=expected_grams,
+        bases="shared",
+        qk_smoothing=True,
+        k_mean=expected_k_mean,
+        valid_seq_lens=lengths,
     )
     assert torch.equal(actual, expected)
     assert not expected[:, valid:].any()
@@ -2693,6 +2706,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             q_channels=rank[0],
             k_channels=rank[1],
             basis=basis_kind,
+            qk_smoothing=False,
         )
         cfg_on = DeCoQuantAttentionConfig(
             qk_dtype=qk_dtype,
@@ -2741,6 +2755,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             q_sample_rate=0.25,
             k_sample_rate=0.5,
             min_sample_rows=128,
+            qk_smoothing=False,
         )
         cfg_ut_on = DeCoQuantAttentionConfig(
             qk_dtype="mxfp8",
@@ -2758,7 +2773,10 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
                 q_out, k_out, v, key_padding_mask=mask
             )
         assert spy_prep.call_args.kwargs["grams"] is None
-        assert isinstance(spy_prep.call_args.kwargs["rows"], tuple)
+        if rank == (0, 0):
+            assert spy_prep.call_args.kwargs["rows"] is None
+        else:
+            assert isinstance(spy_prep.call_args.kwargs["rows"], tuple)
         sm_limit = sm_limits[("mxfp8", rank)]
         for b, n in enumerate(lens):
             err_off = float(
@@ -2807,7 +2825,11 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
             ((32, 32), "separate", False, False),
         ):
             cfg_off = DeCoQuantAttentionConfig(
-                v_dtype=v_dtype, q_channels=rank[0], k_channels=rank[1], basis=basis_kind
+                v_dtype=v_dtype,
+                q_channels=rank[0],
+                k_channels=rank[1],
+                basis=basis_kind,
+                qk_smoothing=False,
             )
             cfg_on = DeCoQuantAttentionConfig(
                 v_dtype=v_dtype,
@@ -2882,3 +2904,39 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
     v_in = (ops_c.basis[0][0, 0] @ hadamard(device).float().t()) / (128.0**0.5)
     assert float(v_in[:, :64].pow(2).sum()) < 1e-4
     assert float(v_in[:, 64:].pow(2).sum()) > 31.9
+
+    # Crest-factor reverse amplification, boundary sinks, and short-Q/long-K cross-attention:
+    # Channels 0..3 have large uniform Q and small interior K with leading and trailing sink spikes; channel 8 has a
+    # large K offset and scale imbalance.
+    q_ra, k_ra, v_ra = _random_qkv(1, 2048, num_heads, device, q_scale=2.0, seed=11)
+    q_ra[..., :4] *= 3.0
+    k_ra[..., :4] *= 0.1
+    k_ra[:, :8, :, :2] = 36.0
+    k_ra[:, -8:, :, 2:4] = -36.0
+    q_ra[..., 8] *= 0.02
+    k_ra[..., 8] = k_ra[..., 8] * 8.0 + 120.0
+    ws_ra = torch.empty(
+        deco_attention.workspace_size(1, 2048, num_heads, device, "fp8", (0, 0), qk_smoothing=True),
+        dtype=torch.uint8,
+        device=device,
+    )
+    ops_ra = deco_attention.prepare(q_ra, k_ra, v_ra, ws_ra, "fp8", (0, 0), qk_smoothing=True)
+    d_ra = ops_ra.buffers["transform"][..., :256].view(torch.bfloat16).float()
+    assert bool((d_ra[..., :4] > 1.3).all()), d_ra[..., :4]
+    assert bool((d_ra[..., 8] > 5.0).all()), d_ra[..., 8]
+
+    q_cx = q_ra[:, :256].contiguous()
+    ref_cx = _sdpa(q_cx, k_ra, v_ra)
+    out_cx_off = DeCoAttention(
+        num_heads=num_heads,
+        quant_attention_config=DeCoQuantAttentionConfig(v_dtype="fp8", qk_smoothing=False),
+        is_cross_attention=True,
+    ).forward(q_cx, k_ra, v_ra)
+    out_cx_on = DeCoAttention(
+        num_heads=num_heads,
+        quant_attention_config=DeCoQuantAttentionConfig(v_dtype="fp8"),
+        is_cross_attention=True,
+    ).forward(q_cx, k_ra, v_ra)
+    err_cx_off = _relative_error(out_cx_off, ref_cx)
+    err_cx_on = _relative_error(out_cx_on, ref_cx)
+    assert err_cx_on < 0.5 * err_cx_off and err_cx_on < 0.12, (err_cx_off, err_cx_on)

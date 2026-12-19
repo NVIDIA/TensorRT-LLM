@@ -791,7 +791,7 @@ def smoothing_basis_inputs(
     A tagged sequence gets modality-weighted Grams from modality_grams at VISUAL_WEIGHT, and with qk_smoothing the
     matching K mean from the same sort of token_tags. An untagged sequence gets sampled rows from sample_rows. The
     rows are one draw when Q and K have equal lengths and sample budgets and a pair of draws otherwise. All three
-    results are None without compensation channels and qk_smoothing.
+    results are None without compensation channels (qk_smoothing samples Q and K directly on chip).
 
     * rank is the rank (r_q, r_k) that rank_pair returns for QK format qk.
     * tokens is the caller's mask [B, SK], or None. The sampler keeps its last draws by mask identity and version.
@@ -802,7 +802,7 @@ def smoothing_basis_inputs(
     * kv_token_tags [SK] tags the keys apart from the queries, as in modality_grams.
     * Without tags, cross-attention (SK != SQ) draws the rows of K uniformly over its valid keys.
     """
-    if rank == (0, 0) and not qk_smoothing:
+    if rank == (0, 0):
         return None, None, None
     seq_len, seq_len_kv = q.shape[1], k.shape[1]
     q_budget, k_budget = (

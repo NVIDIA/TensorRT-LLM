@@ -272,9 +272,9 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
 
     nvfp4 or mxfp8 Q/K are Hadamard-rotated and carry compensation channels for the first-order
     quantization error of the scores. The two compensation terms use one shared basis or two
-    separate bases estimated from sampled Q/K rows. qk_smoothing centers K and equalizes the
-    per-channel RMS of Q and K before the rotation. V is smoothed over blocks of keys and
-    quantized to fp8, or to nvfp4 on SM120.
+    separate bases estimated from sampled Q/K rows. qk_smoothing safely centers K and equalizes
+    the per-channel Row-L0.5 relative peaks of Q and K before the rotation. V is smoothed over
+    blocks of keys and quantized to fp8, or to nvfp4 on SM120.
     """
 
     class Config(BaseQuantAttentionConfig.Config):
@@ -339,13 +339,13 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         ),
     )
     qk_smoothing: bool = Field(
-        False,
+        True,
         strict=True,
         status="prototype",
         description=(
-            "Enable fused K-smoothing (subtracting the sampled K channel mean) followed by "
-            "per-channel RMS Q/K equalization (clamped to [1/32, 32]) before Hadamard rotation "
-            "and quantization."
+            "Enable fused safe K-centering (midrange-guarded mean) followed by per-channel "
+            "Row-L0.5 relative-peak Q/K equalization (clamped to [1/32, 32]) over a "
+            "deterministic stratified 512-row draw before Hadamard rotation and quantization."
         ),
     )
     q_sample_rate: DeCoSampleRate = Field(

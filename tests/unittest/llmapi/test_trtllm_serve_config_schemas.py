@@ -895,6 +895,7 @@ _DECO_FIELD_CASES = [
     ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
     ({"basis": "separate", "qk_smoothing": True}, True),
+    ({"qk_smoothing": False}, True),
     ({"basis": "unknown"}, False),
     ({"qk_smoothing": "yes"}, False),
     ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),

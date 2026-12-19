@@ -348,9 +348,10 @@ def prepare(
             * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
               (ValueError otherwise); a clone lies anywhere else.
         qk: QK format ("nvfp4" or "mxfp8", None selects the GPU default).
-        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). K is centered by its
-            sampled channel mean, then each channel of Q is multiplied and that of K divided by a factor in
-            [1/32, 32] that equalizes their RMS, before rotation and quantization. Mutually exclusive with basis.
+        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). Over a deterministic
+            stratified 512-row draw, K is safely centered by m_safe and each channel of Q is multiplied and that of K
+            divided by a factor in [1/32, 32] that equalizes their Row-L0.5 relative peaks, before rotation and
+            quantization. Mutually exclusive with basis.
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
             on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
@@ -452,9 +453,10 @@ def prepare(
         basis = _basis_tensors(basis, bases, shape, device)
     elif needs_stats:
         if rows is None:
-            rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
-            if kv_shape[1] != shape[1]:
-                rows_k = sample_rows(kv_shape[1], device, rank=rank)
+            if compensated:
+                rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
+                if kv_shape[1] != shape[1]:
+                    rows_k = sample_rows(kv_shape[1], device, rank=rank)
         elif isinstance(rows, (tuple, list)):
             if len(rows) != 2:
                 raise ValueError("rows must be one tensor or a pair (rows of Q, rows of K)")
