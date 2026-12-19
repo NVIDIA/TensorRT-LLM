@@ -164,7 +164,7 @@ def test_native_prefetch_skipped_when_checkpoint_exceeds_cgroup_budget(tmp_path,
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ) as load_weights_in_parallel,
         mock.patch.object(loader, "prefetch_files") as prefetch_files,
@@ -205,7 +205,7 @@ def test_rank_striped_fallback_skips_native_prefetch_on_cgroup_budget(tmp_path, 
     with (
         mock.patch.object(
             loader,
-            "_load_weights_in_parallel",
+            "_map_safetensors_files",
             return_value=ConsumableWeightsDict({"foo.weight": object()}),
         ) as load_weights_in_parallel,
         mock.patch.object(loader, "prefetch_files") as prefetch_files,

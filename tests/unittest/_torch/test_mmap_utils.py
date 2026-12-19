@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import errno
+import itertools
 import json
 import mmap
 import os
@@ -462,7 +463,9 @@ def _write_safetensors(path: Path, header: dict, payload: bytes) -> None:
 
 
 def test_safetensors_header_checks(tmp_path: Path) -> None:
-    from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import _first_layer
+    from safetensors import SafetensorError
+
+    from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader, _first_layer
 
     # A header length over the limit fails before a buffer is allocated for it, in both readers.
     huge = tmp_path / "huge.safetensors"
@@ -479,19 +482,54 @@ def test_safetensors_header_checks(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="span 4 bytes"):
         SafetensorsPreader(str(short_span))
 
-    # Offsets that overlap or leave a gap, and a dtype torch has no type for.
-    for name, header in {
-        "overlap": {
-            "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
-            "b": {"dtype": "U8", "shape": [4], "data_offsets": [2, 6]},
-        },
-        "gap": {"a": {"dtype": "U8", "shape": [4], "data_offsets": [2, 6]}},
-        "dtype": {"a": {"dtype": "F4", "shape": [4], "data_offsets": [0, 4]}},
+    def u8(shape: list, begin: int, end: int) -> dict:
+        return {"dtype": "U8", "shape": shape, "data_offsets": [begin, end]}
+
+    # Each header has a fault that the lazy reader and the eager reader must reject at open.
+    for name, (header, payload_bytes) in {
+        "overlap": ({"a": u8([4], 0, 4), "b": u8([4], 2, 6)}, 6),
+        "gap": ({"a": u8([4], 2, 6)}, 6),
+        "unknown_dtype": ({"a": {"dtype": "F99", "shape": [4], "data_offsets": [0, 4]}}, 4),
+        # The file holds fewer bytes, or more bytes, than the header declares.
+        "short_payload": ({"a": u8([8], 0, 8)}, 4),
+        "extra_payload": ({"a": u8([4], 0, 4)}, 6),
+        "inflated": ({"a": u8([64 << 30], 0, 64 << 30)}, 4),
+        # torch infers a dimension of -1, and a dimension of 0 hides it in a product.
+        "inferred_dim": ({"a": u8([-1], 0, 4)}, 4),
+        "two_inferred_dims": ({"a": u8([-1, -1], 0, 1)}, 1),
+        "zero_and_inferred_dim": ({"a": u8([0, -1], 0, 0)}, 0),
+        "float_dim": ({"a": u8([4.0], 0, 4)}, 4),
     }.items():
         path = tmp_path / f"{name}.safetensors"
-        _write_safetensors(path, header, bytes(6))
+        _write_safetensors(path, header, bytes(payload_bytes))
         with pytest.raises(ValueError, match="invalid SafeTensors|unsupported dtype"):
             SafetensorsPreader(str(path))
+        with pytest.raises(SafetensorError):
+            HfWeightLoader._load_safetensors_file(str(path))
+
+
+def test_safetensors_preader_reads_unmapped_dtypes_with_safe_open(tmp_path: Path) -> None:
+    from safetensors import safe_open
+
+    # torch has no element type for packed `F4`: `safe_open` reads its 8 values from 4 bytes.
+    path = tmp_path / "mixed.safetensors"
+    header = {
+        "bytes": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+        "packed": {"dtype": "F4", "shape": [2, 4], "data_offsets": [4, 8]},
+    }
+    _write_safetensors(path, header, bytes(range(8)))
+
+    with (
+        SafetensorsPreader(str(path)) as reader,
+        safe_open(str(path), framework="pt", device="cpu") as reference,
+    ):
+        assert reader.keys() == ["bytes", "packed"]
+        assert reader.get_slice("bytes")[1:3].tolist() == [1, 2]
+        assert reader.get_tensor("bytes").tolist() == [0, 1, 2, 3]
+        packed, expected = reader.get_tensor("packed"), reference.get_tensor("packed")
+        assert packed.dtype == expected.dtype and packed.shape == expected.shape
+        assert packed.view(torch.uint8).tolist() == expected.view(torch.uint8).tolist()
+        assert reader.get_slice("packed").get_shape() == [2, 4]
 
 
 def test_safetensors_preader_reads_a_column_shard_slice_first(
@@ -545,8 +583,15 @@ def test_safetensors_preader_raises_on_a_failed_read(
 
     path = tmp_path / "w.safetensors"
     save_file({"w": torch.zeros(8, 4)}, str(path))
-    path.write_bytes(path.read_bytes()[:-4])  # cut the payload short
-    monkeypatch.setattr(mmap_utils, "_PREAD_CHUNK_BYTES", 16)  # the second of two reads fails
+    monkeypatch.setattr(mmap_utils, "_PREAD_CHUNK_BYTES", 16)  # two reads, one row each
 
-    with SafetensorsPreader(str(path)) as reader, pytest.raises(EOFError):
-        reader.get_slice("w")[6:]
+    with SafetensorsPreader(str(path)) as reader:
+        # The file passed the checks at open. One of the two reads then gets no bytes.
+        preadv, reads = os.preadv, itertools.count()
+        monkeypatch.setattr(
+            os,
+            "preadv",
+            lambda fd, buffers, offset: 0 if next(reads) == 1 else preadv(fd, buffers, offset),
+        )
+        with pytest.raises(EOFError):
+            reader.get_slice("w")[6:]

@@ -557,10 +557,11 @@ class HfWeightLoader(BaseWeightLoader):
             model_type = json.load(f).get("model_type")
         return model_type in _LAZY_SAFETENSORS_MODEL_TYPES
 
-    def _load_lazy_safetensors(
-            self,
-            checkpoint_dir: str,
-            use_consolidated: bool = False) -> dict[str, Any]:
+    def _load_lazy_safetensors(self,
+                               checkpoint_dir: str,
+                               use_consolidated: bool = False,
+                               *,
+                               file_backed: bool = False) -> dict[str, Any]:
         """Return a dict of name -> lazy safetensors slices.
 
         Values are PySafeSlice-like lazy slices (``SafetensorsPreader``):
@@ -568,6 +569,11 @@ class HfWeightLoader(BaseWeightLoader):
         file. This lets a model's ``load_weights`` stream a huge checkpoint
         and read only its rank-local shard (e.g. Kimi K3 expert-parallel
         expert slices) without ever holding the full checkpoint in RAM.
+
+        With `file_backed`, the values are `safetensors.safe_open` slices.
+        Indexing such a slice gives a view of the file mapping. The view
+        uses page cache that the ranks of a node share, not private memory.
+        Use `file_backed` when the model keeps whole tensors on the host.
         """
         weight_files = sorted(glob.glob(f"{checkpoint_dir}/*.safetensors"))
         if not weight_files:
@@ -584,7 +590,9 @@ class HfWeightLoader(BaseWeightLoader):
         handles = []
         with _gc_paused():
             for file_name in weight_files:
-                handle = SafetensorsPreader(file_name)
+                handle = (safetensors.safe_open(
+                    file_name, framework="pt", device="cpu")
+                          if file_backed else SafetensorsPreader(file_name))
                 handles.append(handle)
                 for name in handle.keys():
                     weights[name] = handle.get_slice(name)

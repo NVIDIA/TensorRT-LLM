@@ -33,6 +33,7 @@ import math
 import mmap
 import os
 import struct
+import threading
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -571,17 +572,23 @@ def read_safetensors_header_bytes(fd: int, path: str) -> bytearray:
     return header
 
 
-def safetensors_layout_is_valid(header: dict, payload_bytes: int | None) -> bool:
-    """Whether the tensors' ``data_offsets`` tile ``[0, payload_bytes)`` exactly, as SafeTensors
-    requires; with ``payload_bytes`` None, only that they tile from 0 without overlap or gap."""
+def safetensors_layout_is_valid(header: dict, payload_bytes: int) -> bool:
+    """Whether the tensor entries of `header` describe a payload of `payload_bytes` bytes.
+
+    Each dimension of each `shape` must be a nonnegative integer. The `data_offsets` must tile
+    `[0, payload_bytes)` with no overlap and no gap. SafeTensors requires the two conditions.
+    """
+    tensors = [info for name, info in header.items() if name != "__metadata__"]
+    for info in tensors:
+        # torch infers a dimension of -1. A dimension of 0 hides a negative dimension in a product.
+        if any(type(dim) is not int or dim < 0 for dim in info["shape"]):
+            return False
     end = 0
-    for begin, stop in sorted(
-        info["data_offsets"] for name, info in header.items() if name != "__metadata__"
-    ):
+    for begin, stop in sorted(info["data_offsets"] for info in tensors):
         if begin != end or stop < begin:
             return False
         end = stop
-    return payload_bytes in (None, end)
+    return end == payload_bytes
 
 
 class SafetensorsPreader:
@@ -596,7 +603,7 @@ class SafetensorsPreader:
         import safetensors.torch
         import torch
 
-        self.path, self._mapped = path, None
+        self.path, self._mapped, self._mapped_lock = path, None, threading.Lock()
         # One open per shard: a round trip on NFS.
         self._fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         try:
@@ -607,32 +614,61 @@ class SafetensorsPreader:
             self._dtypes = dict(
                 getattr(safetensors.torch, "_TYPES", {}), F8_E8M0=torch.float8_e8m0fnu
             )
-            # No size lookup: an fstat per shard is a server round trip on NFS. A
-            # short payload still fails at its read.
-            if not safetensors_layout_is_valid(self._header, None):
+            # A read never allocates more than the file holds: the tensors tile the payload.
+            payload_bytes = os.fstat(self._fd).st_size - self._data_start
+            if not safetensors_layout_is_valid(self._header, payload_bytes):
                 raise ValueError(f"invalid SafeTensors tensor layout in {path}")
+            unmapped = None
             for name, info in self._header.items():
                 begin, end = info["data_offsets"]
                 dtype = self._dtypes.get(info["dtype"])
-                if dtype is None:  # safe_open rejects these at open too
-                    raise ValueError(f"{name!r} in {path}: unsupported dtype {info['dtype']}")
+                if dtype is None:
+                    unmapped = name
+                    continue
                 if end - begin != math.prod(info["shape"]) * dtype.itemsize:
                     raise ValueError(
                         f"{name!r} in {path}: data_offsets span {end - begin} bytes, but "
                         f"its {info['dtype']} shape {info['shape']} needs "
                         f"{math.prod(info['shape']) * dtype.itemsize}"
                     )
+            if unmapped is not None:
+                # torch has no type for this dtype, for example packed `F4`. `safe_open` reads
+                # such a tensor, and rejects a dtype that SafeTensors does not define.
+                try:
+                    self._mapping()
+                except safetensors.SafetensorError as error:
+                    raise ValueError(
+                        f"{unmapped!r} in {path}: unsupported dtype "
+                        f"{self._header[unmapped]['dtype']}"
+                    ) from error
         except BaseException:
             self.close()
             raise
 
+    def _mapping(self):
+        """The `safe_open` handle of this file. The first call opens the handle."""
+        with self._mapped_lock:
+            if self._mapped is None:
+                import safetensors
+
+                self._mapped = safetensors.safe_open(self.path, framework="pt", device="cpu")
+            return self._mapped
+
+    def _is_mapped_only(self, name: str) -> bool:
+        """Whether only the `safe_open` handle can read the tensor `name`."""
+        return self._header[name]["dtype"] not in self._dtypes
+
     def keys(self) -> list[str]:
         return sorted(self._header)
 
-    def get_slice(self, name: str) -> "_PreadSlice":
+    def get_slice(self, name: str):
+        if self._is_mapped_only(name):
+            return self._mapping().get_slice(name)
         return _PreadSlice(self, name)
 
     def get_tensor(self, name: str):
+        if self._is_mapped_only(name):
+            return self._mapping().get_tensor(name)
         return self.get_slice(name)[...]
 
     def _read(self, offset: int, nbytes: int):
@@ -702,13 +738,7 @@ class _PreadSlice:
         if rows is None:
             # A column shard: the mapping copies just the shard's bytes, so the
             # rank never holds the whole tensor in host memory.
-            if self._reader._mapped is None:
-                import safetensors
-
-                self._reader._mapped = safetensors.safe_open(
-                    self._reader.path, framework="pt", device="cpu"
-                )
-            return self._reader._mapped.get_slice(self._name)[index]
+            return self._reader._mapping().get_slice(self._name)[index]
         shape = self.get_shape()
         dtype = self._reader._dtypes[self._info["dtype"]]
         row_bytes = math.prod(shape[1:]) * dtype.itemsize
