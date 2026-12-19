@@ -251,6 +251,7 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
     graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
     warmup = object.__new__(DecoderWarmup)
     warmup.model = model
+    warmup.dist = None
     warmup.mapping = (
         Mapping(world_size=2, cp_size=2, cp_config={"cp_type": cp_type}) if cp_type else Mapping()
     )
@@ -258,7 +259,11 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}
     warmup._config = SimpleNamespace(
-        max_beam_width=1, max_batch_size=8, max_num_tokens=64, max_seq_len=128
+        cuda_graph_config=None,
+        max_beam_width=1,
+        max_batch_size=8,
+        max_num_tokens=64,
+        max_seq_len=128,
     )
     warmup._warmup_timer = _WarmupTimer(rank=0)
     warmup._agreement = SimpleNamespace(agree_flag=lambda value: value, agree_shapes=lambda s: s)
