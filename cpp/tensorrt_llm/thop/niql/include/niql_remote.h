@@ -146,8 +146,9 @@ enum {
     NIQL_REMOTE_R_NOT_FABRIC = 18,
     /* rc8.34 (ABI 2.9): a sysfs read the pick needed failed (verbs_errno says why): the listing of
      * the RDMA devices, a device's ports or a port's state, and for NIQL_REMOTE_F_FABRIC every
-     * listing of the topology's (the GPUs' too). ENOMEM is RESOURCES instead. NO_DEVICE and
-     * NO_PORT keep meaning absent */
+     * listing of the topology's (the GPUs' too); rc8.34.7, a RoCE port's GID table where no GID
+     * matched local_ip (a GID, or the type of one that would have matched; rc8.34.6: NO_GID).
+     * ENOMEM is RESOURCES instead. NO_DEVICE, NO_PORT and NO_GID keep meaning absent */
     NIQL_REMOTE_R_SCAN = 19,
 };
 
@@ -177,7 +178,11 @@ typedef struct niql_remote_domain_opts {
      * or Open vSwitch master is none); an interface is in one when its master is one, and the VRF
      * device itself, holding the address, is its own VRF. A labelled address ("eth0:1") is its
      * netdev's (eth0). A domain that names its card (device and port: the card its caller
-     * screened) binds in the VRF where that card holds the address (rc8.34.5). Without such a card,
+     * screened) binds in the VRF where that card holds the address (rc8.34.5): its function's
+     * netdevs of that port, the bond one is in, and (rc8.34.7) the netdevs its port's GID table
+     * names for the address, a VLAN's among them; where that card's lookup fails (its netdevs, a
+     * GID, a master or the address list unreadable), the bind fails with a warning (rc8.34.7;
+     * before, the holders below decided). Without such a card,
      * holders in two VRFs fail the bind (-ENOTUNIQ, with a warning) rather than take either;
      * rc8.34 to rc8.34.4 took the first holder by name's. Where a holder's VRF cannot be read (its
      * master link or sysfs directory, the kernel's answer for a kind, or the address list), the
@@ -904,7 +909,12 @@ niql_remote_why_name(int32_t why);
  * one in a VRF beside one whose VRF cannot be read, which leaves which holder's path a socket of
  * the address takes unsaid, as the TCP bind refuses it; the first holder by name is still named).
  * The holder is looked for among every address the host holds (rc8.34's re-review: the first 256
- * alone before). A holder in no VRF beside one in a VRF is not two VRFs. sys_root as
+ * alone before). A holder in no VRF beside one in a VRF is not two VRFs. rc8.34.7: with more than
+ * one holder, every holder is judged (a plain bind takes the main table's holder, one inside a VRF
+ * the VRF's): the path meets each rule any holder meets, netdev names the first holder by name
+ * that meets a never rule, else the first by name, and a holder that adds a rule or a doubt adds
+ * its own clause to the reason ("eth2: default-route"); clean holders stay clean (rc8.34.6 judged
+ * the first by name alone). sys_root as
  * niql_remote_topo_opts (NULL: ""). 0; -ENODEV when no device holds or routes the address;
  * -EAFNOSUPPORT (IPv6); -EINVAL; -ENOSPC when cap is too small; -ENOMEM; the address list's -errno
  * (getifaddrs, when no <sys_root>/niql-ifaddrs is read); -ENOTSUP off Linux. It applies the
@@ -1481,7 +1491,15 @@ typedef struct niql_pair_pin {
                        default) count as one L2. Will not answer: an effective arp_ignore of 1,
                        2 or 8; and, when the subnet's first route leaves by another port
                        (route_first), arp_filter on or a strict rp_filter, or any rp_filter on a
-                       port holding no IPv4 address. A bond's or a bridge's port is judged by its
+                       port holding no IPv4 address. rc8.34.7: that route is the policy rules'
+                       (ip rule): each table their walk from the card's address to the subnet
+                       reaches (one with no route for an asker passes it on, as the kernel does)
+                       must send the askers away from the port, so a per-rail rule ("from <card>
+                       table N") is judged by its table, and the main table only where the walk
+                       reaches it; a rule NIQL does not model (inverted, goto, suppress_ifgroup)
+                       that can match, a rule or route dump that fails, or a port in a VRF
+                       (whose lookup is its VRF's table) leaves that proof unknown, -1 (rc8.34.6:
+                       the main table alone). A bond's or a bridge's port is judged by its
                        master, which takes its frames and answers in its place (rc8.34's
                        re-review). Another VRF counts (Linux's default rule order looks up local
                        addresses first). 0 fails: an IPoIB port that can answer (arp_dev). -1

@@ -352,6 +352,11 @@ niql_test_set_measure_delay(uint64_t ep_ns, uint64_t fd_ns);
  * never ended. */
 NIQL_API void
 niql_test_set_measure_hold(int kind, int step, uint64_t ns);
+/* rc8.34.7 (#21362 CodeRabbit 6422212074): the timing side's stall: once the call's first pair's
+ * start frame has gone, its thread sleeps ns, once (0 none), as a thread held up inside a pass
+ * (tests). */
+NIQL_API void
+niql_test_set_measure_stall(uint64_t ns);
 /* The measured choice's rule on two medians (tests). */
 NIQL_API int
 niql_test_measure_choose(uint64_t ep_ns, uint64_t fd_ns, int *why);
@@ -391,6 +396,12 @@ niql_test_set_rtnl_link(int (*fn)(const void *req, size_t len, void *reply, size
  * with it set, a test tree reads the dump too (tests, Linux). */
 NIQL_API void
 niql_test_set_rtnl_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                        void *arg);
+/* rc8.34.7 (#21362 CodeRabbit 6422212074): as niql_test_set_rtnl_dump, for gate d's dump of the
+ * IPv4 policy rules (RTM_GETRULE); with it set, a test tree reads the rules too, and the tables
+ * they name through the route dump's stand-in (tests, Linux). */
+NIQL_API void
+niql_test_set_rule_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
                         void *arg);
 /* rc8.32 (#21362 O4): the first listing this thread opens whose path contains path_has fails, after
  * `after` entries that do not begin with '.', with errno err; after -1: its open fails instead

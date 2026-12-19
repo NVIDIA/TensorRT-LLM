@@ -288,11 +288,12 @@ pick(niql_remote_domain *d, struct niqlr_verbs_dom *v, int *err) {
 
 /* The choice among the devices (and opts.device, opts.port): the first ACTIVE port, by name and
  * port, with the best NUMA score. A ports listing or a port's state that could not be read
- * (niqlr_sys_absent's errnos aside) counts as a port that would qualify, with that device's
- * score: if it would have been the choice, the pick fails with its errno (scan_reason); if a port
- * read earlier already outranks it, or one read later does, it changes nothing (rc8.34 review:
- * rc8.34's first candidate failed the whole auto pick for any device, even one that could not
- * win). */
+ * (niqlr_sys_absent's errnos aside), or (rc8.34.7) a RoCE port's GID table that could not be read
+ * whole where no GID matched (niqlr_sys_find_gid's -errno), counts as a port that would qualify,
+ * with that device's score: if it would have been the choice, the pick fails with its errno
+ * (scan_reason); if a port read earlier already outranks it, or one read later does, it changes
+ * nothing (rc8.34 review: rc8.34's first candidate failed the whole auto pick for any device, even
+ * one that could not win). */
 static int
 pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], int n, int *err) {
     const char *root = d->o.sys_root;
@@ -341,6 +342,17 @@ pick_from(niql_remote_domain *d, struct niqlr_verbs_dom *v, char (*names)[64], i
             if (link == 2) {
                 if (gid < 0) {
                     gid = niqlr_sys_find_gid(root, names[i], p, d->o.local_ip);
+                    /* rc8.34.7 (#21362 CodeRabbit 4986737122): a GID table that could not be
+                     * read whole, without a match, counts as a port that would qualify, as an
+                     * unreadable port state does (rc8.34.6: a port without the GID, no-gid) */
+                    if (gid < 0 && gid != -ENOENT) {
+                        if (score > best_score) {
+                            best = -1;
+                            best_score = score;
+                            best_err = -gid;
+                        }
+                        continue;
+                    }
                 }
                 if (gid < 0) {
                     continue;

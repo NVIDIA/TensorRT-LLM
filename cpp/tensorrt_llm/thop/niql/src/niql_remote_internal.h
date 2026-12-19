@@ -217,7 +217,10 @@ niqlr_sys_absent(int r) {
 }
 
 /* RoCE v2 GID index whose IPv4-mapped (or IPv6) address equals local_ip; with
- * local_ip NULL, the first RoCE v2 IPv4 GID. -ENOENT when none. */
+ * local_ip NULL, the first RoCE v2 IPv4 GID. -ENOENT when none. rc8.34.7 (#21362 CodeRabbit
+ * 4986737122): where none matched, the first read that failed for a cause other than absence (a
+ * GID, or the type of one that would have matched) is returned instead, -errno: the table was not
+ * read whole, so "none" is unknown (rc8.34.6: -ENOENT). A match still wins. */
 NIQL_HIDDEN int
 niqlr_sys_find_gid(const char *root, const char *dev, int port, const char *local_ip);
 /* Completion vector k -> (IRQ, single affine CPU or -1), from msi_irqs,
@@ -279,7 +282,8 @@ niqlr_sys_addr_master(const char *root,
                       size_t mcap);
 /* rc8.34.5 (CodeRabbit 6405530601 O6): the VRF where RDMA device dev's port (1 or more) holds IPv4
  * addr, read from that card as the pair's card address reads it (its function's netdevs of that
- * port, or the bond one is in): 1 with the holder in ifname and its VRF in master; 0 the holder is
+ * port, or the bond one is in; rc8.34.7, and the netdevs the port's GID table names for addr, a
+ * VLAN's among them): 1 with the holder in ifname and its VRF in master; 0 the holder is
  * in no VRF; -ENOENT the card holds no such address (or port < 1); -ENOTUNIQ the card's holders
  * are in two VRFs (or one in none); else -errno unknown (both names ""); -ENOTSUP off Linux. */
 NIQL_HIDDEN int

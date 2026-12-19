@@ -498,6 +498,10 @@ niqlr_sys_find_gid(const char *root, const char *dev, int port, const char *loca
         }
     }
     char path[256], b[128];
+    /* rc8.34.7 (#21362 CodeRabbit 4986737122): the first read that failed for a cause other than
+     * absence (niqlr_sys_absent), as topo_gids keeps it: a GID, or the type of a GID that would
+     * have matched; a GID removed between the two reads (EINVAL, ENODATA) is gone, as there */
+    int fault = 0;
     for (int i = 0; i < 1024; ++i) {
         snprintf(path, sizeof path, "/sys/class/infiniband/%s/ports/%d/gids/%d", dev, port, i);
         int r = niqlr_sys_read(root, path, b, sizeof b);
@@ -505,6 +509,9 @@ niqlr_sys_find_gid(const char *root, const char *dev, int port, const char *loca
             break;
         }
         if (r < 0) {
+            if (!fault && !niqlr_sys_absent(r)) {
+                fault = r;
+            }
             continue;
         }
         uint8_t g[16];
@@ -515,21 +522,26 @@ niqlr_sys_find_gid(const char *root, const char *dev, int port, const char *loca
         if (!memcmp(g, zero, 16)) {
             continue;
         }
+        int v4 = !memcmp(g, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
+        const int match = have_want ? !memcmp(g, want, 16) : v4;
         snprintf(path,
                  sizeof path,
                  "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d",
                  dev,
                  port,
                  i);
-        if (niqlr_sys_read(root, path, b, sizeof b) < 0 || strcmp(b, "RoCE v2") != 0) {
+        const int rt = niqlr_sys_read(root, path, b, sizeof b);
+        if (rt < 0 && match && !fault && !niqlr_sys_absent(rt) && rt != -EINVAL && rt != -ENODATA) {
+            fault = rt;
+        }
+        if (rt < 0 || strcmp(b, "RoCE v2") != 0) {
             continue;
         }
-        int v4 = !memcmp(g, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12);
-        if (have_want ? !memcmp(g, want, 16) : v4) {
+        if (match) {
             return i;
         }
     }
-    return -ENOENT;
+    return fault ? fault : -ENOENT;
 }
 
 /* The single CPU of a cpu-list like "90" or "90-90"; -1 for several. */
@@ -945,13 +957,127 @@ niqlr_sys_addr_master(const char *root,
     return unknown ? unknown : cut ? -E2BIG : first < 0 ? -ENOENT : 0;
 }
 
+/* rc8.34.7 (the VLAN point of CodeRabbit 6422212074's check, "V"): the netdevs the port's own GID
+ * table names for IPv4 addr (gid_attrs/ndevs of each entry whose GID is addr, IPv4-mapped), each
+ * once, into names (at most max): ib_core records there the netdev each RoCE address of the port
+ * comes from, a VLAN on the function's netdev among them, which the function's netdevs (device/net)
+ * do not list. The count, or -errno: a GID, or a matching entry's netdev, that could not be read
+ * (absence, and EINVAL or ENODATA for an entry with no netdev or one removed between the reads,
+ * aside, as topo_gids reads them), a name too long, or -E2BIG past max. */
+static int
+card_gid_netdevs(const char *root,
+                 const char *dev,
+                 int port,
+                 const uint8_t addr[16],
+                 char (*names)[IFNAMSIZ],
+                 int max) {
+    uint8_t want[16] = {0};
+    want[10] = want[11] = 0xff;
+    memcpy(want + 12, addr, 4);
+    int n = 0;
+    char path[256], b[128], nd[64];
+    for (int i = 0; i < 1024; ++i) {
+        snprintf(path, sizeof path, "/sys/class/infiniband/%s/ports/%d/gids/%d", dev, port, i);
+        const int r = niqlr_sys_read(root, path, b, sizeof b);
+        if (r == -ENOENT) {
+            break;
+        }
+        if (r < 0) {
+            if (niqlr_sys_absent(r)) {
+                continue;
+            }
+            return r;
+        }
+        uint8_t g[16];
+        if (parse_gid(b, g) < 0 || memcmp(g, want, 16)) {
+            continue;
+        }
+        snprintf(path,
+                 sizeof path,
+                 "/sys/class/infiniband/%s/ports/%d/gid_attrs/ndevs/%d",
+                 dev,
+                 port,
+                 i);
+        const int rn = niqlr_sys_read(root, path, nd, sizeof nd);
+        if (rn < 0 && (niqlr_sys_absent(rn) || rn == -EINVAL || rn == -ENODATA)) {
+            continue;
+        }
+        if (rn < 0) {
+            return rn;
+        }
+        if (rn == 0) {
+            continue;
+        }
+        if (rn >= IFNAMSIZ) {
+            return -ENAMETOOLONG;
+        }
+        int seen = 0;
+        for (int k = 0; k < n && !seen; ++k) {
+            seen = !strcmp(names[k], nd);
+        }
+        if (seen) {
+            continue;
+        }
+        if (n == max) {
+            return -E2BIG;
+        }
+        memcpy(names[n++], nd, (size_t)rn + 1);
+    }
+    return n;
+}
+
+/* niqlr_sys_card_vrf's one candidate c, a netdev of the card: where it holds addr (held, n), its
+ * VRF joins the answer (found -1 none yet; ifname and master the first's); a second answer that
+ * differs is -ENOTUNIQ (names cleared); a VRF that cannot be read, or a name too long, sets
+ * unknown. 0 or -ENOTUNIQ. */
+static int
+card_vrf_take(const char *root,
+              const char *c,
+              char (*held)[IFNAMSIZ],
+              int n,
+              int *found,
+              int *unknown,
+              char *ifname,
+              size_t ifcap,
+              char *master,
+              size_t mcap) {
+    int holds = 0;
+    for (int h = 0; c && h < n && !holds; ++h) {
+        holds = !strcmp(held[h], c);
+    }
+    if (!holds) {
+        return 0;
+    }
+    char vrf[IFNAMSIZ];
+    const int r = holder_vrf(root, c, vrf, sizeof vrf);
+    if (r < 0) {
+        *unknown = *unknown ? *unknown : r;
+        return 0;
+    }
+    if (*found >= 0 && (r != *found || (r && strcmp(vrf, master)))) {
+        ifname[0] = master[0] = 0;
+        return -ENOTUNIQ;
+    }
+    if (*found < 0) {
+        if (strlen(c) >= ifcap || (r && strlen(vrf) >= mcap)) {
+            *unknown = *unknown ? *unknown : -ENAMETOOLONG;
+            return 0;
+        }
+        snprintf(ifname, ifcap, "%s", c);
+        snprintf(master, mcap, "%s", r ? vrf : "");
+        *found = r;
+    }
+    return 0;
+}
+
 /* rc8.34.5 (CodeRabbit 6405530601 O6): the VRF of RDMA device dev's port (1 or
  * more) where it holds IPv4 addr: among the netdevs of its function (niqlr_sys_card_netdevs) that
  * are that port's (niqlr_sys_port_netdev), the one holding addr, or the bond it is in, as the
- * pair's card address reads the card. 1 with that holder in ifname and its VRF in master; 0 it is
- * in no VRF (the main local table has the address); -ENOENT the card holds no such address (or no
- * port is named); -ENOTUNIQ two of its holders are in different VRFs, or one in none; else -errno
- * unknown. */
+ * pair's card address reads the card; rc8.34.7 (V), and the netdevs the port's own GID table
+ * names for addr (card_gid_netdevs: a VLAN's), as the topology's card reads them (topo_gids). 1
+ * with that holder in ifname and its VRF in master; 0 it is in no VRF (the main local table has
+ * the address); -ENOENT the card holds no such address (or no port is named); -ENOTUNIQ two of its
+ * holders are in different VRFs, or one in none; else -errno unknown. */
 int
 niqlr_sys_card_vrf(const char *root,
                    const char *dev,
@@ -991,32 +1117,22 @@ niqlr_sys_card_vrf(const char *root,
         }
         const char *cand[2] = {names[k], up[0] ? up : NULL};
         for (int c = 0; c < 2; ++c) {
-            int holds = 0;
-            for (int h = 0; cand[c] && h < n && !holds; ++h) {
-                holds = !strcmp(held[h], cand[c]);
-            }
-            if (!holds) {
-                continue;
-            }
-            char vrf[IFNAMSIZ];
-            const int r = holder_vrf(root, cand[c], vrf, sizeof vrf);
-            if (r < 0) {
-                unknown = unknown ? unknown : r;
-                continue;
-            }
-            if (found >= 0 && (r != found || (r && strcmp(vrf, master)))) {
-                ifname[0] = master[0] = 0;
+            if (card_vrf_take(
+                    root, cand[c], held, n, &found, &unknown, ifname, ifcap, master, mcap) < 0) {
                 return -ENOTUNIQ;
             }
-            if (found < 0) {
-                if (strlen(cand[c]) >= ifcap || (r && strlen(vrf) >= mcap)) {
-                    unknown = unknown ? unknown : -ENAMETOOLONG;
-                    continue;
-                }
-                snprintf(ifname, ifcap, "%s", cand[c]);
-                snprintf(master, mcap, "%s", r ? vrf : "");
-                found = r;
-            }
+        }
+    }
+    /* rc8.34.7 (V): the netdevs the port's GID table names for addr (a VLAN's), the same way */
+    char gnd[8][IFNAMSIZ];
+    const int ng = card_gid_netdevs(root, dev, port, addr, gnd, 8);
+    if (ng < 0) {
+        unknown = unknown ? unknown : ng;
+    }
+    for (int g = 0; g < ng; ++g) {
+        if (card_vrf_take(root, gnd[g], held, n, &found, &unknown, ifname, ifcap, master, mcap) <
+            0) {
+            return -ENOTUNIQ;
         }
     }
     if (unknown) {
@@ -4063,6 +4179,31 @@ pin_route_via(const pin_routes *pr, const char *dev) {
     return 0;
 }
 
+/* rc8.34.7 (#21362 CodeRabbit 6422212074): gate d's walk of the policy rules, defined with the
+ * rules' dump below (pin_walk_rules). */
+typedef struct pin_walk pin_walk;
+static pin_walk *
+pin_walk_new(const char *root,
+             uint32_t a,
+             uint32_t net,
+             uint32_t mask,
+             int len,
+             const topo_route *mr,
+             int nmr,
+             int *unknown);
+static void
+pin_walk_free(pin_walk *w);
+static int
+pin_routes_away(const pin_walk *w,
+                int unknown,
+                const char *root,
+                const pin_routes *pr,
+                const char *first,
+                const char *a,
+                const char *o);
+static int
+pin_vrf_free(const char *root, const char *a);
+
 /* Gate d for one other port o (see niql_pair_pin.arp_ok): 1 it does not hear the card's ARP or
  * will not answer for the card's address; 0 an IPoIB port on the card's L2 that can answer; -1 a
  * port whose L2 cannot be read that can, or one that can unless it holds no address, which the
@@ -4099,7 +4240,9 @@ pin_port_arp(const char *root,
              const uint8_t mine[8],
              long mkey,
              const char *first,
-             const pin_routes *pr) {
+             const pin_routes *pr,
+             const pin_walk *w,
+             int wunk) {
     uint8_t theirs[8];
     const int known = ib && pin_ib_prefix(root, o, theirs) == 0;
     if (known) {
@@ -4129,13 +4272,23 @@ pin_port_arp(const char *root,
     /* rc8.34.5 (CodeRabbit 6405530601 O2): the first route stands for the route to the asker only
      * where no route inside the subnet leaves by the port (or its master): a narrower route, or
      * another next hop of the first route, reaches some asker by it, and that asker gets an answer
-     * (rc8.34.4 took the filters as proof from the first route alone). */
-    if (first && strcmp(first, a) && !pin_route_via(pr, a) && !pin_route_via(pr, o)) {
+     * (rc8.34.4 took the filters as proof from the first route alone). rc8.34.7 (#21362 CodeRabbit
+     * 6422212074): the route is the policy rules' (pin_routes_away): every table their walk
+     * reaches must send the askers away from the port, the main table only where the walk reaches
+     * it; a walk NIQL could not read or model, or a port in a VRF (whose lookup is its VRF's
+     * table), leaves the filters' proof unknown, -1 (rc8.34.6: the main table alone, a VRF's port
+     * judged by it). */
+    const int away = pin_routes_away(w, wunk, root, pr, first, a, o);
+    if (away != 0) {
         const long rpf = pin_conf(root, a, "rp_filter");
         if (pin_conf(root, a, "arp_filter") >= 1 || rpf == 1 || (!addressed && rpf > 0)) {
-            return 1;
+            if (away > 0 && pin_vrf_free(root, a) > 0) {
+                return 1;
+            }
+            unsure = 1;
+        } else {
+            unsure = addressed < 0 && rpf > 0;
         }
-        unsure = addressed < 0 && rpf > 0;
     }
     return known && !unsure ? 0 : -1;
 }
@@ -4226,6 +4379,9 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
             f->route_first == 0                 ? f->route_dev :
                                                   NULL;
         const pin_routes pr = {r, rwhy ? 0 : nr, best >= 0 ? r[best].group : -1, net, mask};
+        /* rc8.34.7: the policy rules' walk for the filters' lookups (NULL: the main table alone) */
+        int wunk = 0;
+        pin_walk *w = pin_walk_new(root, a, net, mask, len, r, rwhy ? 0 : nr, &wunk);
         int arp = 1;
         for (int k = 0; k < h->nifa && arp != 0; ++k) {
             const stor_ifa *o = &h->ifa[k];
@@ -4243,7 +4399,9 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
                                            mine,
                                            mkey,
                                            first,
-                                           &pr),
+                                           &pr,
+                                           w,
+                                           wunk),
                               o->name);
             }
         }
@@ -4284,7 +4442,9 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
                                                mine,
                                                mkey,
                                                first,
-                                               &pr),
+                                               &pr,
+                                               w,
+                                               wunk),
                                   e->d_name);
                 }
             }
@@ -4296,6 +4456,7 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
             }
         }
         f->arp_ok = arp;
+        pin_walk_free(w);
     }
     free(h);
     free(r);
@@ -4993,8 +5154,11 @@ stor_gds(const char *root, stor_host *h) {
                     j.p++;
                 }
             }
-        } else if (j.p < j.end && strncmp(j.p, "null", 4)) {
-            j.bad = 1; /* a list that is not a list */
+        } else if (j.p >= j.end || strncmp(j.p, "null", 4)) {
+            /* a list that is not a list; rc8.34.7 (#21362 CodeRabbit 6422212074): or no value at
+             * all, a file that ends after the key's colon (a cut write, a NUL there), which read as
+             * no list: every card clean */
+            j.bad = 1;
         }
     }
     if (j.bad) {
@@ -7737,6 +7901,19 @@ path_words(char *r, size_t cap, uint32_t flags, const char *sw, const char *uwhy
     }
 }
 
+/* The NIQL_REMOTE_X_* of the first rule flags meets, NIQL_REMOTE_X_OK none (path_judge's order). */
+static int32_t
+path_why(uint32_t f) {
+    return f & NIQL_REMOTE_CF_DEFAULT_ROUTE ? NIQL_REMOTE_X_DEFAULT_ROUTE :
+        f & NIQL_REMOTE_CF_STORAGE          ? NIQL_REMOTE_X_STORAGE :
+        f & NIQL_REMOTE_CF_LNET             ? NIQL_REMOTE_X_LNET :
+        f & NIQL_REMOTE_CF_STORAGE_USE      ? NIQL_REMOTE_X_STORAGE_USE :
+        f & NIQL_REMOTE_CF_STORAGE_NET      ? NIQL_REMOTE_X_STORAGE_NETWORK :
+        f & NIQL_REMOTE_CF_UNCHECKED        ? NIQL_REMOTE_X_STORAGE_UNCHECKED :
+        f & NIQL_REMOTE_CF_NOT_RULED_OUT    ? NIQL_REMOTE_X_NOT_RULED_OUT :
+                                              NIQL_REMOTE_X_OK;
+}
+
 /* The never rules netdev dev (len bytes, shorter than out->netdev) meets, read as
  * niql_remote_topology reads them for a card's netdevs: a default route on it (defaults), the main
  * table (routes) reaching a mounted file system's server through it, LNet's networks naming it,
@@ -7805,17 +7982,92 @@ path_judge(const char *root,
         }
         path_words(out->reason, sizeof out->reason, out->flags, sw, uwhy);
     }
-    const uint32_t f = out->flags;
-    out->why = f & NIQL_REMOTE_CF_DEFAULT_ROUTE ? NIQL_REMOTE_X_DEFAULT_ROUTE :
-        f & NIQL_REMOTE_CF_STORAGE              ? NIQL_REMOTE_X_STORAGE :
-        f & NIQL_REMOTE_CF_LNET                 ? NIQL_REMOTE_X_LNET :
-        f & NIQL_REMOTE_CF_STORAGE_USE          ? NIQL_REMOTE_X_STORAGE_USE :
-        f & NIQL_REMOTE_CF_STORAGE_NET          ? NIQL_REMOTE_X_STORAGE_NETWORK :
-        f & NIQL_REMOTE_CF_UNCHECKED            ? NIQL_REMOTE_X_STORAGE_UNCHECKED :
-        f & NIQL_REMOTE_CF_NOT_RULED_OUT        ? NIQL_REMOTE_X_NOT_RULED_OUT :
-                                                  NIQL_REMOTE_X_OK;
+    out->why = path_why(out->flags);
     free(storage);
     free(lnet);
+    return 0;
+}
+
+/* rc8.34.7 (#21362 CodeRabbit 6422212074): the path of an address with more than one holder. out
+ * holds the first holder by name's (path_judge); every other holder of ip (addr_holders, in name
+ * order) is judged as it is, since a plain bind takes the main table's holder and a bind inside a
+ * VRF the VRF's, and the screen is told neither. The path meets each rule any holder meets
+ * (flags, why), and netdev names the first holder by name that meets a never rule (PATH_NEVER),
+ * else the first by name, as before; a holder that adds a rule or a doubt adds its own clause to
+ * reason ("eth2: default-route"). Clean holders stay clean. Holders that could not be listed
+ * whole (an error, or more than 64) leave the path unchecked. 0 or -ENOMEM. rc8.34.5 and rc8.34.6
+ * judged the first holder by name alone, so a never rule on another holder went unseen. */
+#define PATH_NEVER                                                                 \
+    (NIQL_REMOTE_CF_DEFAULT_ROUTE | NIQL_REMOTE_CF_STORAGE | NIQL_REMOTE_CF_LNET | \
+     NIQL_REMOTE_CF_STORAGE_USE | NIQL_REMOTE_CF_STORAGE_NET)
+
+static void
+path_clause(niql_remote_path *out, const char *dev, const char *reason) {
+    const size_t l = strlen(out->reason);
+    stor_fmt(out->reason + l, sizeof out->reason - l, "%s%s: %s", l ? "; " : "", dev, reason);
+}
+
+static int
+path_every(const char *root,
+           uint32_t ip,
+           const topo_route *routes,
+           int nroutes,
+           const char *rwhy,
+           const char *w6,
+           const topo_nds *defaults,
+           uint32_t rule,
+           const char *vwhy,
+           niql_remote_path *out) {
+    char names[64][IFNAMSIZ], first[sizeof out->netdev];
+    uint8_t a[16] = {0};
+    memcpy(a, &ip, 4);
+    memcpy(first, out->netdev, sizeof first);
+    int cut = 0;
+    const int n = addr_holders(root, 4, a, names, 64, &cut);
+    if (n < 0 || cut) {
+        out->flags |= NIQL_REMOTE_CF_UNCHECKED;
+        const size_t l = strlen(out->reason);
+        stor_fmt(out->reason + l,
+                 sizeof out->reason - l,
+                 "%sstorage-unchecked (its address's other holders could not all be read: %s)",
+                 l ? ", " : "",
+                 n < 0 ? niqlr_errno_name(n) : "more than 64");
+    }
+    niql_remote_path *t = calloc(1, sizeof *t);
+    if (!t) {
+        return -ENOMEM;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (!strcmp(names[k], first)) {
+            continue;
+        }
+        memset(t, 0, sizeof *t);
+        t->size = out->size;
+        t->rule = out->rule;
+        const int r = path_judge(
+            root, routes, nroutes, rwhy, w6, defaults, names[k], strlen(names[k]), rule, vwhy, t);
+        if (r < 0) {
+            free(t);
+            return r;
+        }
+        if ((t->flags & PATH_NEVER) && !(out->flags & PATH_NEVER)) {
+            /* the first holder by name to meet a never rule names the path */
+            const uint32_t was = out->flags;
+            char wdev[sizeof out->netdev], wreason[sizeof out->reason];
+            memcpy(wdev, out->netdev, sizeof wdev);
+            memcpy(wreason, out->reason, sizeof wreason);
+            *out = *t;
+            if (was & ~t->flags) {
+                out->flags |= was;
+                path_clause(out, wdev, wreason);
+            }
+        } else if (t->flags & ~out->flags) {
+            out->flags |= t->flags;
+            path_clause(out, names[k], t->reason);
+        }
+    }
+    free(t);
+    out->why = path_why(out->flags);
     return 0;
 }
 
@@ -7830,7 +8082,8 @@ niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_p
         goto out;
     }
     /* The holder, the first by name, of every address the host holds; else the main table's
-     * longest matching route. rc8.34.5: an address held in two VRFs is unchecked (path_vrfs). */
+     * longest matching route. rc8.34.5: an address held in two VRFs is unchecked (path_vrfs).
+     * rc8.34.7: with more than one holder, every holder is judged (path_every). */
     path_holder ph = {.ip = ip};
     r = ifaddrs4_each(root, path_holder_fn, &ph);
     if (r < 0) {
@@ -7860,6 +8113,9 @@ niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_p
         goto out;
     }
     r = path_judge(root, routes, nroutes, rwhy, w6, defaults, dev, len, rule, vwhy, out);
+    if (!r && ph.more) {
+        r = path_every(root, ip, routes, nroutes, rwhy, w6, defaults, rule, vwhy, out);
+    }
 out:
     free(routes);
     free(defaults);
@@ -8407,12 +8663,18 @@ route4_dump_wanted(const char *root) {
     return !root || !root[0];
 }
 
-/* One RTM_NEWROUTE of the dump: a unicast route of the main table whose next hops are more than
- * one, or a nexthop object's, to fn (a single next hop is /proc's own line). 0, or -errno: -EPROTO
- * an answer that cannot be read, -E2BIG more next hops than ROUTE6_HOPS, or a nexthop object's
- * lookup's error (an object that names no device, a blackhole, has no netdev to add). */
+/* rc8.34.7: an RTM_NEWROUTE's fields, as the dump's readers take them: its table, destination
+ * (dst, len), metric (prio), type, nexthop object (nhid) and next hops' devices (ifx, nh; over:
+ * more than ROUTE6_HOPS). 1 an IPv4 route, 0 another family, -EPROTO an answer that cannot be
+ * read. route4_msg's reading before rc8.34.7, unchanged. */
+typedef struct route4_rt {
+    uint32_t table, dst, prio, nhid, ifx[ROUTE6_HOPS];
+    uint8_t len, type;
+    int nh, over;
+} route4_rt;
+
 static int
-route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
+route4_parse(const struct nlmsghdr *h, route4_rt *rt) {
     if (h->nlmsg_len < NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)))) {
         return -EPROTO;
     }
@@ -8424,8 +8686,11 @@ route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
     if (rm.dst_len > 32) {
         return -EPROTO;
     }
-    uint32_t table = rm.table, dst = 0, prio = 0, nhid = 0, ifx[ROUTE6_HOPS];
-    int nh = 0, over = 0;
+    rt->table = rm.table;
+    rt->dst = rt->prio = rt->nhid = 0;
+    rt->len = rm.dst_len;
+    rt->type = rm.type;
+    rt->nh = rt->over = 0;
     const uint8_t *p = (const uint8_t *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(rtnl_rtmsg));
     size_t rest = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)));
     while (rest >= (size_t)NLA_HDRLEN) {
@@ -8438,20 +8703,20 @@ route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
         const uint8_t *q = p + NLA_HDRLEN;
         const size_t qr = a.nla_len - NLA_HDRLEN;
         if (qr == 4 && type == RTNL_A_TABLE) {
-            memcpy(&table, q, 4);
+            memcpy(&rt->table, q, 4);
         } else if (qr == 4 && type == RTNL_A_DST) {
-            memcpy(&dst, q, 4);
+            memcpy(&rt->dst, q, 4);
         } else if (qr == 4 && type == RTNL_A_PRIORITY) {
-            memcpy(&prio, q, 4);
+            memcpy(&rt->prio, q, 4);
         } else if (qr == 4 && type == RTNL_A_NH_ID) {
-            memcpy(&nhid, q, 4);
+            memcpy(&rt->nhid, q, 4);
         } else if (qr == 4 && type == RTNL_A_OIF) {
             uint32_t x;
             memcpy(&x, q, 4);
             if (x) {
-                route6_hop(x, ifx, &nh, &over);
+                route6_hop(x, rt->ifx, &rt->nh, &rt->over);
             }
-        } else if (type == RTNL_A_MULTIPATH && rtnl_hops(q, qr, ifx, &nh, &over) < 0) {
+        } else if (type == RTNL_A_MULTIPATH && rtnl_hops(q, qr, rt->ifx, &rt->nh, &rt->over) < 0) {
             return -EPROTO;
         }
         const size_t step = NLA_ALIGN(a.nla_len);
@@ -8461,11 +8726,25 @@ route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
         p += step;
         rest -= step;
     }
-    if (table != RTNL_TABLE_MAIN || rm.type != RTNL_UNICAST) {
+    return 1;
+}
+
+/* One RTM_NEWROUTE of the dump: a unicast route of the main table whose next hops are more than
+ * one, or a nexthop object's, to fn (a single next hop is /proc's own line). 0, or -errno: -EPROTO
+ * an answer that cannot be read, -E2BIG more next hops than ROUTE6_HOPS, or a nexthop object's
+ * lookup's error (an object that names no device, a blackhole, has no netdev to add). */
+static int
+route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
+    route4_rt rt;
+    const int pr = route4_parse(h, &rt);
+    if (pr <= 0) {
+        return pr;
+    }
+    if (rt.table != RTNL_TABLE_MAIN || rt.type != RTNL_UNICAST) {
         return 0;
     }
-    if (nhid && !nh && !over) {
-        const int nr = route6_nexthop(nhid, 0, ifx, &nh, &over);
+    if (rt.nhid && !rt.nh && !rt.over) {
+        const int nr = route6_nexthop(rt.nhid, 0, rt.ifx, &rt.nh, &rt.over);
         if (nr == -ENODEV) {
             return 0;
         }
@@ -8473,21 +8752,37 @@ route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
             return nr;
         }
     }
-    if (over) {
+    if (rt.over) {
         return -E2BIG;
     }
-    if (nh > 1 || nhid) {
-        const uint32_t mask = rm.dst_len ? htonl(0xffffffffu << (32 - rm.dst_len)) : 0;
-        fn(arg, dst & mask, mask, (int)prio, ifx, nh);
+    if (rt.nh > 1 || rt.nhid) {
+        const uint32_t mask = rt.len ? htonl(0xffffffffu << (32 - rt.len)) : 0;
+        fn(arg, rt.dst & mask, mask, (int)rt.prio, rt.ifx, rt.nh);
     }
     return 0;
 }
 
-/* One datagram of the dump (n bytes at b), its routes to fn. 0 (more to come), 1 its end
- * (NLMSG_DONE), or -errno: the dump's error (NLMSG_ERROR, or NLMSG_DONE's), -EAGAIN for a dump the
- * kernel interrupted (NLM_F_DUMP_INTR: the table changed as it was read), or route4_msg's. */
+/* rc8.34.7: a dump's reader, one message of the type it asked for at a time (route4_msg's,
+ * rule4_msg's, pin_rt_msg's): 0 to go on, or -errno. */
+typedef int (*rtnl4_msg_fn)(const struct nlmsghdr *h, void *ctx);
+
+typedef struct route4_cb {
+    route4_fn fn;
+    void *arg;
+} route4_cb;
+
 static int
-route4_batch(const uint8_t *b, size_t n, route4_fn fn, void *arg) {
+route4_msg_cb(const struct nlmsghdr *h, void *ctx) {
+    const route4_cb *c = ctx;
+    return route4_msg(h, c->fn, c->arg);
+}
+
+/* One datagram of the dump (n bytes at b), its messages of type want to msg. 0 (more to come), 1
+ * its end (NLMSG_DONE), or -errno: the dump's error (NLMSG_ERROR, or NLMSG_DONE's), -EAGAIN for a
+ * dump the kernel interrupted (NLM_F_DUMP_INTR: the table changed as it was read), or msg's.
+ * rc8.34.7: route4_batch's, for any dump (the rules' too). */
+static int
+rtnl4_batch(const uint8_t *b, size_t n, uint16_t want, rtnl4_msg_fn msg, void *ctx) {
     int left = (int)n;
     for (const struct nlmsghdr *h = (const struct nlmsghdr *)(const void *)b; NLMSG_OK(h, left);
          h = NLMSG_NEXT(h, left)) {
@@ -8506,10 +8801,10 @@ route4_batch(const uint8_t *b, size_t n, route4_fn fn, void *arg) {
         }
         if (h->nlmsg_type == NLMSG_ERROR) {
             const struct nlmsgerr *e = NLMSG_DATA(h);
-            return h->nlmsg_len < NLMSG_LENGTH(sizeof *e) || e->error >= 0 ? -EPROTO : e->error;
+            return h->nlmsg_len < NLMSG_LENGTH(sizeof e) || e->error >= 0 ? -EPROTO : e->error;
         }
-        if (h->nlmsg_type == RTNL_NEWROUTE) {
-            const int r = route4_msg(h, fn, arg);
+        if (h->nlmsg_type == want) {
+            const int r = msg(h, ctx);
             if (r < 0) {
                 return r;
             }
@@ -8518,22 +8813,27 @@ route4_batch(const uint8_t *b, size_t n, route4_fn fn, void *arg) {
     return 0;
 }
 
-/* The main table's IPv4 routes as the kernel holds them (RTM_GETROUTE's dump), each of more than
- * one next hop or on a nexthop object to fn (route4_msg). 0 when the dump was read whole, else
- * -errno: it could not be asked or read (-ETIMEDOUT for a kernel silent for a second), -EFBIG past
- * ROUTE4_DUMP_MAX, -ENOMEM, or route4_batch's. The test's stand-in (niql_test_set_rtnl_dump)
- * answers in the kernel's place when it is set, the whole dump in one reply. */
+/* A dump of the kernel's (request type ask, AF_INET: RTM_GETROUTE, rc8.34.7 RTM_GETRULE too),
+ * each message of type want to msg. 0 when the dump was read whole, else -errno: it could not be
+ * asked or read (-ETIMEDOUT for a kernel silent for a second), -EFBIG past ROUTE4_DUMP_MAX,
+ * -ENOMEM, or rtnl4_batch's. stand_in (tests: NULL none) answers in the kernel's place, the whole
+ * dump in one reply. route4_dump's body before rc8.34.7. */
 static int
-route4_dump(route4_fn fn, void *arg) {
+rtnl4_dump(uint16_t ask,
+           uint16_t want,
+           rtnl4_msg_fn msg,
+           void *ctx,
+           int (*stand_in)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+           void *stand_in_arg) {
     struct {
         struct nlmsghdr h;
-        rtnl_rtmsg r;
+        rtnl_rtmsg r; /* struct rtmsg, or struct fib_rule_hdr: 12 bytes, family first */
     } req;
 
     memset(&req, 0, sizeof req);
     const size_t len = NLMSG_LENGTH(sizeof req.r);
     req.h.nlmsg_len = (uint32_t)len;
-    req.h.nlmsg_type = RTNL_GETROUTE;
+    req.h.nlmsg_type = ask;
     req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
     req.h.nlmsg_seq = 1;
     req.r.family = AF_INET;
@@ -8547,14 +8847,12 @@ route4_dump(route4_fn fn, void *arg) {
         return -ENOMEM;
     }
     int r = 0;
-#if NIQL_TEST_HOOKS
-    if (g_rtnl_dump_fn) {
-        const int n = g_rtnl_dump_fn(&req, len, reply->b, sizeof reply->b, g_rtnl_dump_arg);
-        r = n < 0 ? n : route4_batch(reply->b, (size_t)n, fn, arg);
+    if (stand_in) {
+        const int n = stand_in(&req, len, reply->b, sizeof reply->b, stand_in_arg);
+        r = n < 0 ? n : rtnl4_batch(reply->b, (size_t)n, want, msg, ctx);
         free(reply);
         return r < 0 ? r : r == 1 ? 0 : -EPROTO; /* the reply holds the whole dump, its end too */
     }
-#endif
     const int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0) {
         r = -errno;
@@ -8584,12 +8882,614 @@ route4_dump(route4_fn fn, void *arg) {
         } else if ((total += (size_t)n) > ROUTE4_DUMP_MAX) {
             r = -EFBIG;
         } else {
-            r = route4_batch(reply->b, (size_t)n, fn, arg);
+            r = rtnl4_batch(reply->b, (size_t)n, want, msg, ctx);
         }
     }
     close(fd);
     free(reply);
     return r < 0 ? r : 0;
+}
+
+/* The main table's IPv4 routes as the kernel holds them (RTM_GETROUTE's dump), each of more than
+ * one next hop or on a nexthop object to fn (route4_msg). 0 when the dump was read whole, else
+ * -errno (rtnl4_dump's). The test's stand-in (niql_test_set_rtnl_dump) answers in the kernel's
+ * place when it is set, the whole dump in one reply. */
+static int
+route4_dump(route4_fn fn, void *arg) {
+    route4_cb c = {fn, arg};
+    int (*stand_in)(const void *, size_t, void *, size_t, void *) = NULL;
+    void *sa = NULL;
+#if NIQL_TEST_HOOKS
+    stand_in = g_rtnl_dump_fn;
+    sa = g_rtnl_dump_arg;
+#endif
+    return rtnl4_dump(RTNL_GETROUTE, RTNL_NEWROUTE, route4_msg_cb, &c, stand_in, sa);
+}
+
+/* ---------------------------------------------- the IPv4 policy rules (gate d)
+ * rc8.34.7 (#21362 CodeRabbit 6422212074): gate d's filters (arp_filter, a strict rp_filter) let a
+ * port answer an asker only where the kernel's route from the card's address to that asker leaves
+ * by it, and the kernel finds that route through the policy rules (ip rule), not the main table
+ * alone. The rules as the kernel holds them: RTM_GETRULE's dump, each an RTM_NEWRULE (struct
+ * fib_rule_hdr, then FRA_* attributes; linux/fib_rules.h). */
+#define RTNL_NEWRULE 32 /* RTM_NEWRULE */
+#define RTNL_GETRULE 34 /* RTM_GETRULE */
+
+enum { /* FRA_*: the attributes of a rule that the walk reads */
+       RULE4_A_DST = 1,
+       RULE4_A_SRC = 2,
+       RULE4_A_IIFNAME = 3,
+       RULE4_A_PRIORITY = 6,
+       RULE4_A_FWMARK = 10,
+       RULE4_A_TUN_ID = 12,
+       RULE4_A_SUPPRESS_IFGROUP = 13,
+       RULE4_A_SUPPRESS_PREFIXLEN = 14,
+       RULE4_A_TABLE = 15,
+       RULE4_A_FWMASK = 16,
+       RULE4_A_OIFNAME = 17,
+       RULE4_A_L3MDEV = 19,
+       RULE4_A_UID_RANGE = 20,
+       RULE4_A_IP_PROTO = 22,
+       RULE4_A_SPORT_RANGE = 23,
+       RULE4_A_DPORT_RANGE = 24,
+       RULE4_A_DSCP = 25,
+       RULE4_A_SPORT_MASK = 28,
+       RULE4_A_DPORT_MASK = 29,
+       RULE4_A_DSCP_MASK = 30,
+       RULE4_A_KNOWN = 30 /* the last attribute NIQL knows; one past it makes a rule unknown */
+};
+
+enum { /* FR_ACT_* */
+       RULE4_TO_TBL = 1,
+       RULE4_NOP = 3,
+       RULE4_BLACKHOLE = 6,
+       RULE4_UNREACHABLE = 7,
+       RULE4_PROHIBIT = 8
+};
+
+#define RULE4_INVERT 0x2u /* FIB_RULE_INVERT: "not" */
+#define RULE4_MAX 4096 /* rules past it: the dump is not read whole (-E2BIG) */
+
+/* A rule as the walk reads it (pin_walk_rules): priority, table, action, its source and
+ * destination prefixes (network order), suppress_prefixlength (sp, -1 none), and two verdicts read
+ * from its other selectors. never: a selector the filters' lookups never meet. Those lookups go
+ * from the card's address to the asker, as the kernel's output route (arp_filter) or its reverse
+ * path check (rp_filter) asks it for an ARP request: iif lo, no oif and no L3 master (a port in
+ * no VRF), mark 0, uid 0, TOS 0, no protocol, no ports, no tunnel. So an iif other than lo, an
+ * oif, an l3mdev rule, a mark not 0 under its mask, a tunnel id, a uid range past 0, a TOS or DSCP
+ * not 0 (under its mask), a protocol, or a port range never match. unknown: suppress_ifgroup, or an
+ * attribute past those NIQL knows; inverted: "not", which matches what its selectors do not. */
+typedef struct rule4 {
+    uint32_t prio, table, src, dst;
+    int sp;
+    uint8_t src_len, dst_len, action, never, unknown, inverted;
+} rule4;
+
+typedef struct rule4_list {
+    rule4 *r;
+    int n, cap;
+} rule4_list;
+
+#if NIQL_TEST_HOOKS
+static int (*g_rule_dump_fn)(const void *req, size_t len, void *reply, size_t cap, void *arg);
+static void *g_rule_dump_arg;
+
+void
+niql_test_set_rule_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                        void *arg) {
+    g_rule_dump_fn = fn;
+    g_rule_dump_arg = arg;
+}
+#endif
+
+/* Whether gate d reads the rules: this host's (root NULL or ""), or a test tree's through its
+ * stand-in only (a tree without one keeps the main table alone, as before rc8.34.7). */
+static int
+rule4_dump_wanted(const char *root) {
+#if NIQL_TEST_HOOKS
+    if (g_rule_dump_fn) {
+        return 1;
+    }
+#endif
+    return !root || !root[0];
+}
+
+/* One RTM_NEWRULE of the dump: an IPv4 rule into the list (ctx). 0, or -errno: -EPROTO an answer
+ * that cannot be read, -E2BIG past RULE4_MAX, -ENOMEM. */
+static int
+rule4_msg(const struct nlmsghdr *h, void *ctx) {
+    rule4_list *list = ctx;
+    uint8_t hdr[12]; /* struct fib_rule_hdr */
+    if (h->nlmsg_len < NLMSG_LENGTH(sizeof hdr)) {
+        return -EPROTO;
+    }
+    memcpy(hdr, NLMSG_DATA(h), sizeof hdr);
+    if (hdr[0] != AF_INET) {
+        return 0;
+    }
+    if (hdr[1] > 32 || hdr[2] > 32) {
+        return -EPROTO;
+    }
+    rule4 x;
+    memset(&x, 0, sizeof x);
+    x.dst_len = hdr[1];
+    x.src_len = hdr[2];
+    x.table = hdr[4];
+    x.action = hdr[7];
+    x.sp = -1;
+    uint32_t flags;
+    memcpy(&flags, hdr + 8, 4);
+    x.inverted = (flags & RULE4_INVERT) != 0;
+    x.never = hdr[3] != 0; /* a TOS */
+    uint32_t mark = 0, mmask = 0xffffffffu;
+    int marked = 0, ranged[2] = {0, 0}, pmasked[2] = {0, 0};
+    uint16_t pstart[2] = {0, 0}, pmask[2] = {0, 0};
+    uint8_t dscp = 0, dmask = 0x3f;
+    const uint8_t *p = (const uint8_t *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof hdr);
+    size_t rest = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof hdr));
+    while (rest >= (size_t)NLA_HDRLEN) {
+        struct nlattr a;
+        memcpy(&a, p, sizeof a);
+        if (a.nla_len < NLA_HDRLEN || a.nla_len > rest) {
+            return -EPROTO;
+        }
+        const int type = a.nla_type & NLA_TYPE_MASK;
+        const uint8_t *q = p + NLA_HDRLEN;
+        const size_t qr = a.nla_len - NLA_HDRLEN;
+        uint32_t v = 0;
+        if (qr >= 4) {
+            memcpy(&v, q, 4);
+        }
+        switch (type) {
+        case RULE4_A_DST:
+        case RULE4_A_SRC:
+            if (qr != 4) {
+                return -EPROTO;
+            }
+            memcpy(type == RULE4_A_DST ? &x.dst : &x.src, q, 4);
+            break;
+        case RULE4_A_IIFNAME: /* "lo" alone meets a lookup of this host's own (iif lo) */
+            x.never |= !(qr >= 3 && q[0] == 'l' && q[1] == 'o' && q[2] == 0);
+            break;
+        case RULE4_A_OIFNAME:
+        case RULE4_A_IP_PROTO:
+        case RULE4_A_L3MDEV:
+            x.never |= qr >= 1 && q[0] != 0;
+            break;
+        case RULE4_A_TUN_ID:
+            for (size_t k = 0; k < qr; ++k) {
+                x.never |= q[k] != 0;
+            }
+            break;
+        case RULE4_A_PRIORITY:
+        case RULE4_A_TABLE:
+            if (qr != 4) {
+                return -EPROTO;
+            }
+            if (type == RULE4_A_PRIORITY) {
+                x.prio = v;
+            } else {
+                x.table = v;
+            }
+            break;
+        case RULE4_A_FWMARK:
+        case RULE4_A_FWMASK:
+            if (qr != 4) {
+                return -EPROTO;
+            }
+            marked = 1;
+            if (type == RULE4_A_FWMARK) {
+                mark = v;
+            } else {
+                mmask = v;
+            }
+            break;
+        case RULE4_A_UID_RANGE: /* struct fib_rule_uid_range: start, end */
+            x.never |= qr >= 4 && v > 0;
+            break;
+        case RULE4_A_SPORT_RANGE:
+        case RULE4_A_DPORT_RANGE: { /* struct fib_rule_port_range: start, end */
+            const int d = type == RULE4_A_DPORT_RANGE;
+            if (qr >= 2) {
+                ranged[d] = 1;
+                memcpy(&pstart[d], q, 2);
+            }
+            break;
+        }
+        case RULE4_A_SPORT_MASK:
+        case RULE4_A_DPORT_MASK: {
+            const int d = type == RULE4_A_DPORT_MASK;
+            if (qr >= 2) {
+                pmasked[d] = 1;
+                memcpy(&pmask[d], q, 2);
+            }
+            break;
+        }
+        case RULE4_A_DSCP:
+            dscp = qr >= 1 ? q[0] : 0;
+            break;
+        case RULE4_A_DSCP_MASK:
+            dmask = qr >= 1 ? q[0] : dmask;
+            break;
+        case RULE4_A_SUPPRESS_PREFIXLEN:
+            x.sp = qr == 4 && v <= 32 ? (int)v : -1; /* -1 (0xffffffff): none */
+            break;
+        case RULE4_A_SUPPRESS_IFGROUP:
+            x.unknown |= qr == 4 && v != 0xffffffffu;
+            break;
+        default:
+            x.unknown |= type > RULE4_A_KNOWN;
+            break;
+        }
+        const size_t step = NLA_ALIGN(a.nla_len);
+        if (step >= rest) {
+            break;
+        }
+        p += step;
+        rest -= step;
+    }
+    x.never |= marked && (mark & mmask) != 0;
+    x.never |= (dscp & dmask) != 0;
+    for (int d = 0; d < 2; ++d) { /* port 0: a range never holds it; a masked value of 0 does */
+        x.never |= ranged[d] && (!pmasked[d] || (pstart[d] & pmask[d]) != 0);
+    }
+    if (list->n == list->cap) {
+        if (list->cap >= RULE4_MAX) {
+            return -E2BIG;
+        }
+        const int cap = list->cap ? list->cap * 2 : 16;
+        rule4 *g = realloc(list->r, (size_t)cap * sizeof *g);
+        if (!g) {
+            return -ENOMEM;
+        }
+        list->r = g;
+        list->cap = cap;
+    }
+    list->r[list->n++] = x;
+    return 0;
+}
+
+/* The IPv4 rules, in the kernel's order (by priority), into list (free list->r). 0, or -errno
+ * (rtnl4_dump's, rule4_msg's). The test's stand-in (niql_test_set_rule_dump) answers in the
+ * kernel's place when it is set. */
+static int
+rule4_dump(rule4_list *list) {
+    int (*stand_in)(const void *, size_t, void *, size_t, void *) = NULL;
+    void *sa = NULL;
+#if NIQL_TEST_HOOKS
+    stand_in = g_rule_dump_fn;
+    sa = g_rule_dump_arg;
+#endif
+    return rtnl4_dump(RTNL_GETRULE, RTNL_NEWRULE, rule4_msg, list, stand_in, sa);
+}
+
+/* ---------------------------------------------- gate d's walk of the rules (rc8.34.7)
+ * The tables the filters' lookups from the card's address to an asker in its subnet (net, len)
+ * consult, the kernel's way (fib_rules_lookup): each rule that can match, in order; a table with
+ * no route for an asker passes the lookup on to the next rule (a throw route too), and the first
+ * table, or failing rule, that decides every asker ends it. pin_walk_rules reads them; pin_tvia
+ * judges a table's routes; pin_routes_away (gate d) needs each table the walk reaches to send the
+ * card's askers away from the port. */
+#define PIN_TABLES 16 /* tables past it in one walk: unknown */
+#define PIN_ROUTES 1024 /* their routes meeting the subnet past it: unknown */
+#define RTNL_BLACKHOLE 6 /* RTN_BLACKHOLE, then RTN_UNREACHABLE and RTN_PROHIBIT */
+#define RTNL_PROHIBIT 8
+#define RTNL_THROW 9 /* RTN_THROW */
+
+struct pin_walk {
+    int unknown; /* the rules or a table could not be read or judged: gate d's filters prove nothing
+                  */
+    int main; /* the main table is reached */
+    int nt;
+    uint32_t table[PIN_TABLES];
+    int sp[PIN_TABLES];
+    int nr; /* routes of those tables that meet the subnet (pin_rt_msg) */
+    route4_rt *r;
+    const char *root;
+    uint32_t net, mask;
+    int len, err;
+};
+
+/* How a rule meets the lookups from address a to the subnet: 0 not at all, 1 every asker, 2 those
+ * in its destination prefix, which lies inside the subnet. */
+static int
+pin_rule_meets(const rule4 *x, uint32_t a, uint32_t net, int len) {
+    if (x->never) {
+        return 0;
+    }
+    const uint32_t sm = x->src_len ? htonl(0xffffffffu << (32 - x->src_len)) : 0;
+    if ((a ^ x->src) & sm) {
+        return 0;
+    }
+    if (x->dst_len <= len) {
+        const uint32_t dm = x->dst_len ? htonl(0xffffffffu << (32 - x->dst_len)) : 0;
+        return (net ^ x->dst) & dm ? 0 : 1;
+    }
+    const uint32_t m = len ? htonl(0xffffffffu << (32 - len)) : 0;
+    return (x->dst & m) == net ? 2 : 0;
+}
+
+static int
+pin_walk_has(const pin_walk *w, uint32_t table) {
+    for (int k = 0; k < w->nt; ++k) {
+        if (w->table[k] == table) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* One RTM_NEWROUTE of the route dump: a route of a table the walk may reach that meets the subnet
+ * (one inside it, or one that covers it), its nexthop object read (route6_nexthop), kept in w. */
+static int
+pin_rt_msg(const struct nlmsghdr *h, void *ctx) {
+    pin_walk *w = ctx;
+    route4_rt rt;
+    const int pr = route4_parse(h, &rt);
+    if (pr <= 0) {
+        return pr;
+    }
+    if (rt.table == RTNL_TABLE_MAIN || !pin_walk_has(w, rt.table) ||
+        (rt.type != RTNL_UNICAST && rt.type != RTNL_THROW &&
+         (rt.type < RTNL_BLACKHOLE || rt.type > RTNL_PROHIBIT))) {
+        return 0; /* the main table is topo_routes'; local and broadcast routes hold no asker */
+    }
+    const uint32_t rm = rt.len ? htonl(0xffffffffu << (32 - rt.len)) : 0;
+    const int covers = rt.len <= w->len && (w->net & rm) == (rt.dst & rm);
+    const int inside = rt.len > w->len && (rt.dst & w->mask) == w->net;
+    if (!covers && !inside) {
+        return 0;
+    }
+    if (rt.type == RTNL_UNICAST && rt.nhid && !rt.nh && !rt.over) {
+        const int nr = route6_nexthop(rt.nhid, 0, rt.ifx, &rt.nh, &rt.over);
+        if (nr < 0) {
+            return nr;
+        }
+    }
+    if (rt.over) {
+        return -E2BIG;
+    }
+    if (w->nr >= PIN_ROUTES) {
+        return -E2BIG;
+    }
+    if (!w->r && !(w->r = calloc(PIN_ROUTES, sizeof *w->r))) {
+        return -ENOMEM;
+    }
+    rt.dst &= rm;
+    w->r[w->nr++] = rt;
+    return 0;
+}
+
+/* Whether table t (its routes in w) decides every asker in the subnet: a route that covers it, not
+ * suppressed (prefix longer than sp), not a throw route. The main table: topo_routes' (mr, nmr). */
+static int
+pin_covers(const pin_walk *w, uint32_t t, int sp, const topo_route *mr, int nmr) {
+    if (t == RTNL_TABLE_MAIN) {
+        for (int k = 0; k < nmr; ++k) {
+            const int l = __builtin_popcount(ntohl(mr[k].mask));
+            if (l <= w->len && l > sp && (w->net & mr[k].mask) == mr[k].dest) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    for (int k = 0; k < w->nr; ++k) {
+        const route4_rt *x = &w->r[k];
+        if (x->table == t && x->type != RTNL_THROW && x->len <= w->len && (int)x->len > sp) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The tables the lookups reach (w->table, w->sp; w->main for the main table, which topo_routes
+ * read: mr, nmr), read from the rules (rule4_dump) and the route dump for their tables. w->unknown
+ * where a rule NIQL does not model can match (inverted, a goto, suppress_ifgroup, an attribute it
+ * does not know), the main table's subnet route may be suppressed, more than PIN_TABLES tables
+ * are reached, or a dump fails. An address in the walk's terms: a, net and mask in network order,
+ * len the subnet's prefix length. */
+static void
+pin_walk_rules(pin_walk *w, uint32_t a, const topo_route *mr, int nmr) {
+    rule4_list list = {NULL, 0, 0};
+    int r = rule4_dump(&list);
+    /* The tables a matching rule names, other than local and main: their routes, one dump. */
+    for (int k = 0; !r && k < list.n; ++k) {
+        const rule4 *x = &list.r[k];
+        if (x->action == RULE4_TO_TBL && x->table != 255 && x->table != RTNL_TABLE_MAIN &&
+            pin_rule_meets(x, a, w->net, w->len) && !pin_walk_has(w, x->table)) {
+            if (w->nt == PIN_TABLES) {
+                r = -E2BIG;
+                break;
+            }
+            w->table[w->nt++] = x->table;
+        }
+    }
+    if (!r && w->nt) {
+        if (!route4_dump_wanted(w->root)) {
+            r = -ENOENT; /* a test tree without the route dump's stand-in: the tables are unread */
+        } else {
+            int (*stand_in)(const void *, size_t, void *, size_t, void *) = NULL;
+            void *sa = NULL;
+#if NIQL_TEST_HOOKS
+            stand_in = g_rtnl_dump_fn;
+            sa = g_rtnl_dump_arg;
+#endif
+            r = rtnl4_dump(RTNL_GETROUTE, RTNL_NEWROUTE, pin_rt_msg, w, stand_in, sa);
+        }
+    }
+    w->nt = 0; /* now the tables the walk reaches, in its order (a table once per rule) */
+    for (int k = 0; !r && k < list.n; ++k) {
+        const rule4 *x = &list.r[k];
+        if (x->inverted) {
+            r = -EOPNOTSUPP; /* "not": it matches what its selectors do not */
+            break;
+        }
+        const int m = pin_rule_meets(x, a, w->net, w->len);
+        if (!m || x->action == RULE4_NOP || (x->action == RULE4_TO_TBL && x->table == 255)) {
+            continue; /* local holds no asker's route */
+        }
+        if (x->unknown) {
+            r = -EOPNOTSUPP;
+        } else if (x->action == RULE4_TO_TBL && x->table == RTNL_TABLE_MAIN) {
+            if (x->sp >= w->len) {
+                r = -EOPNOTSUPP; /* the subnet's own route suppressed: gate d reads main whole */
+            } else {
+                w->main = 1;
+                if (m == 1 && pin_covers(w, RTNL_TABLE_MAIN, x->sp, mr, nmr)) {
+                    break;
+                }
+            }
+        } else if (x->action == RULE4_TO_TBL) {
+            if (w->nt == PIN_TABLES) {
+                r = -E2BIG;
+            } else {
+                w->table[w->nt] = x->table;
+                w->sp[w->nt++] = x->sp;
+                if (m == 1 && pin_covers(w, x->table, x->sp, mr, nmr)) {
+                    break;
+                }
+            }
+        } else if (x->action >= RULE4_BLACKHOLE && x->action <= RULE4_PROHIBIT) {
+            if (m == 1) {
+                break; /* every lookup fails here: the filters refuse every asker */
+            }
+        } else {
+            r = -EOPNOTSUPP; /* a goto, or an action NIQL does not know */
+        }
+    }
+    free(list.r);
+    if (r) {
+        w->unknown = 1;
+        w->err = r;
+    }
+}
+
+/* 1 where table t (sp: its rule's suppress_prefixlength) can send some asker in the subnet by the
+ * netdev of index dev: its longest route covering the subnet (lowest metric among them) or a
+ * narrower route inside it, a next hop of either by dev. */
+static int
+pin_tvia(const pin_walk *w, uint32_t t, int sp, long dev) {
+    int best = -1;
+    for (int k = 0; k < w->nr; ++k) {
+        const route4_rt *x = &w->r[k];
+        if (x->table != t || x->type == RTNL_THROW || (int)x->len <= sp || x->len > w->len) {
+            continue;
+        }
+        if (best < 0 || x->len > w->r[best].len ||
+            (x->len == w->r[best].len && x->prio < w->r[best].prio)) {
+            best = k;
+        }
+    }
+    for (int k = 0; k < w->nr; ++k) {
+        const route4_rt *x = &w->r[k];
+        if (x->table != t || x->type != RTNL_UNICAST || (int)x->len <= sp) {
+            continue;
+        }
+        const int counts = x->len > w->len ||
+            (best >= 0 && x->len == w->r[best].len && x->prio == w->r[best].prio);
+        for (int h = 0; counts && h < x->nh; ++h) {
+            if ((long)x->ifx[h] == dev) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static pin_walk *
+pin_walk_new(const char *root,
+             uint32_t a,
+             uint32_t net,
+             uint32_t mask,
+             int len,
+             const topo_route *mr,
+             int nmr,
+             int *unknown) {
+    *unknown = 0;
+    if (!rule4_dump_wanted(root)) {
+        return NULL; /* the main table alone, as before rc8.34.7 (a test tree without the stand-in)
+                      */
+    }
+    pin_walk *w = calloc(1, sizeof *w);
+    if (!w) {
+        *unknown = 1;
+        return NULL;
+    }
+    w->root = root;
+    w->net = net;
+    w->mask = mask;
+    w->len = len;
+    pin_walk_rules(w, a, mr, nmr);
+    return w;
+}
+
+static void
+pin_walk_free(pin_walk *w) {
+    if (w) {
+        free(w->r);
+        free(w);
+    }
+}
+
+/* Gate d's route condition for port o, a the netdev that answers for it (o, or its master): 1 every
+ * table the lookups reach sends the card's askers away from a and o, 0 one can send some by them,
+ * -1 unknown (the walk, or a netdev's index, could not be read). The main table as before
+ * rc8.34.7: its first route for the subnet (first) leaves by neither, nor does a narrower route or
+ * another next hop of the first (pin_route_via). w NULL (unknown 0): the main table alone. */
+static int
+pin_routes_away(const pin_walk *w,
+                int unknown,
+                const char *root,
+                const pin_routes *pr,
+                const char *first,
+                const char *a,
+                const char *o) {
+    const int main_away =
+        first && strcmp(first, a) && !pin_route_via(pr, a) && !pin_route_via(pr, o);
+    if (unknown || (w && w->unknown)) {
+        return -1;
+    }
+    if (!w) {
+        return main_away;
+    }
+    if (w->main && !main_away) {
+        return 0;
+    }
+    if (!w->nt) {
+        return 1;
+    }
+    const long ai = niqlr_sys_netdev_index(root, a),
+               oi = a == o ? ai : niqlr_sys_netdev_index(root, o);
+    if (ai <= 0 || oi <= 0) {
+        return -1;
+    }
+    for (int k = 0; k < w->nt; ++k) {
+        if (pin_tvia(w, w->table[k], w->sp[k], ai) || pin_tvia(w, w->table[k], w->sp[k], oi)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 1 where netdev a is in no VRF (no master, or a master of another kind), 0 in one (its master's
+ * IFLA_INFO_KIND is vrf), -1 unknown (the master link or its kind cannot be read). A port in a VRF
+ * looks the route to an asker up in its VRF's table (the l3mdev rule), which gate d does not read
+ * (rc8.34.7: its filters prove nothing there). */
+static int
+pin_vrf_free(const char *root, const char *a) {
+    char path[PATH_MAX], target[PATH_MAX], kind[32];
+    if (snprintf(path, sizeof path, "%s/sys/class/net/%s/master", root ? root : "", a) >=
+        (int)sizeof path) {
+        return -1;
+    }
+    const ssize_t len = sys_readlink(path, target, sizeof target - 1);
+    if (len <= 0) {
+        return len < 0 && errno != ENOENT ? -1 : 1;
+    }
+    target[len] = 0;
+    const char *base = strrchr(target, '/');
+    base = base ? base + 1 : target;
+    return link_kind(base, kind, sizeof kind) < 0 ? -1 : strcmp(kind, "vrf") ? 1 : 0;
 }
 
 static int
@@ -9193,6 +10093,12 @@ niql_test_set_rtnl_link(int (*fn)(const void *req, size_t len, void *reply, size
 
 void
 niql_test_set_rtnl_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
+                        void *arg) {
+    (void)fn, (void)arg;
+}
+
+void
+niql_test_set_rule_dump(int (*fn)(const void *req, size_t len, void *reply, size_t cap, void *arg),
                         void *arg) {
     (void)fn, (void)arg;
 }

@@ -342,9 +342,12 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
     port whose L2 cannot be read (Ethernet, RoCE) counts when it holds an address in the card's subnet. A port does
     not answer under `arp_ignore` 1, 2 or 8, or, when the subnet's first route leaves by another port, under
     `arp_filter` or a strict reverse-path filter; a port with no IPv4 address then refuses under any nonzero
-    reverse-path filter. A bond's or a bridge's port is judged by its master, which takes its frames and answers
-    in its place. Where a port whose L2 cannot be read may answer, or a port's answer hangs on addresses past the
-    256 that NIQL lists (on a host with more), the gate is unknown, and the pair does not pin.
+    reverse-path filter. That route is the one the policy rules (`ip rule`) give the card's address: a per-rail
+    rule (`from <card> table N`) is judged by its table (rc8.34.7; before, the main table alone). A bond's or a
+    bridge's port is judged by its master, which takes its frames and answers in its place. Where a port whose L2
+    cannot be read may answer, a port's answer hangs on addresses past the 256 that NIQL lists (on a host with
+    more), a rule NIQL does not model can match, or the port that would refuse is in a VRF (its lookup is its
+    VRF's table), the gate is unknown, and the pair does not pin.
 - **Opening:** the engine opens both ends with `niql_remote_open_ep`, the choice's `bind_device` and
   `NIQL_REMOTE_EP_PIN`. A VRF card's bind is `""`, and the flag is what makes that end take part: as receiver, its
   listener in the VRF is its pinned one; as dialer, it tries the peer's pinned listener first.
@@ -362,7 +365,10 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
   table. A VRF is a network device whose `IFLA_INFO_KIND` is `vrf` (a bond, bridge, team or Open vSwitch master is
   none): a port is in one when its master is one, and the VRF device itself, holding the address, is its own VRF. A
   labelled address (`eth0:1`) is its device's (`eth0`). A domain that names its card (`device` and `port`: the card
-  its caller screened) binds in the VRF where that card holds the address. Without such a card, holders in two VRFs
+  its caller screened) binds in the VRF where that card holds the address, a VLAN's RoCE address included (the port's
+  GID table names its netdev; rc8.34.7); where that card's lookup fails (its netdevs, a GID,
+  a master or the address list cannot be read), the bind fails with a warning (rc8.34.7; before, the holders decided,
+  and one in no VRF took the main table). Without such a card, holders in two VRFs
   fail the bind (`-ENOTUNIQ`, with a warning) rather than take either; rc8.34 to rc8.34.4 took the first holder by
   name's. Where a holder's VRF cannot be read (its master link or sysfs directory, the kernel's answer for a kind, or the
   address list), the socket binds plainly only where `ip_nonlocal_bind` reads 0 and that bind succeeds, and inside

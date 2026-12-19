@@ -82,9 +82,14 @@ bm_first_and(const uint64_t *a, const uint64_t *b) {
     return -1;
 }
 
-/* A kernel CPU list ("0-3,8,10-11") into bm. The number of CPUs set, or -EINVAL. */
+/* A kernel CPU list ("0-3,8,10-11") into bm. The number of CPUs set, or -EINVAL. rc8.34.7
+ * (#21362 CodeRabbit 4986737118): the list is read into a bitmap of its own and merged into bm only
+ * once all of it reads, so a list that fails at a later token ("5,x") leaves bm as it was. Before,
+ * its first ranges stayed set: a vector that failed was marked unknown, yet its CPUs still counted
+ * as targets (the card's affine and vector_cpus). */
 static int
 cpulist_parse(const char *text, uint64_t *bm) {
+    uint64_t list[NIQL_PAIR_CPU_WORDS] = {0};
     int n = 0;
     const char *p = text;
     while (*p) {
@@ -112,10 +117,13 @@ cpulist_parse(const char *text, uint64_t *bm) {
             return -EINVAL;
         }
         for (long c = a; c <= b && c < CPUS; ++c) {
-            if (!bm_test(bm, (int)c)) {
-                bm_set(bm, (int)c);
-                ++n;
-            }
+            bm_set(list, (int)c);
+        }
+    }
+    for (int c = 0; c < CPUS; ++c) {
+        if (bm_test(list, c) && !bm_test(bm, c)) {
+            bm_set(bm, c);
+            ++n;
         }
     }
     return n;

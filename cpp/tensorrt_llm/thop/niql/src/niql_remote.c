@@ -1649,6 +1649,21 @@ tcp_bind_local(const niql_remote_domain *d,
                   d->o.port);
         return card;
     }
+    /* rc8.34.7 (#21362 CodeRabbit 6422212074): the card's lookup failed (its netdevs, a master or
+     * the address list could not be read): where it holds the address is unknown, so the socket is
+     * not bound. Before, every such error fell to the holders' lookup, which binds in the main
+     * table when any holder is in no VRF, though the caller screened the card's route inside its
+     * VRF. */
+    if (card < 0 && card != -ENOENT) {
+        niql__log(NIQL_LOG_WARN,
+                  "niql_remote: tcp: %s: card %s port %d: where it holds the address could not be "
+                  "read (%s); the socket is not bound",
+                  ip,
+                  d->o.device,
+                  d->o.port,
+                  niqlr_errno_name(card));
+        return card;
+    }
     int m = 0;
     if (card != 1) {
         ifname[0] = vrf[0] = 0;
@@ -3704,6 +3719,15 @@ niql_test_set_measure_hold(int kind, int step, uint64_t ns) {
     mq_hold_ns = ns;
 }
 
+/* rc8.34.7 (#21362 CodeRabbit 6422212074): the timing thread's stall, mq_stall_ns once (0 none),
+ * right after the call's first pair's start frame has gone (mq_time). */
+static uint64_t mq_stall_ns;
+
+void
+niql_test_set_measure_stall(uint64_t ns) {
+    mq_stall_ns = ns;
+}
+
 static void
 mq_sleep(uint64_t ns) {
     struct timespec ts = {.tv_sec = (time_t)(ns / 1000000000ull),
@@ -4071,12 +4095,25 @@ mq_time(niql_remote *const *eps,
                 x->room = 1;
             }
 #endif
-            if (x->state == MQ_SEND && x->room) {
+            /* rc8.34.7 (#21362 CodeRabbit 6422212074): the clock before each push: a pass held up
+             * past the deadline sends no later pair's frame (a start, a probe, or a verdict that
+             * would then count at this end alone); the next pass expires them. */
+            if (x->state == MQ_SEND && x->room && niql_now_ns() < deadline) {
+#if NIQL_TEST_HOOKS
+                const int start_frame = x->kind == MQ_START;
+#endif
                 int r = mq_push(x);
                 if (r < 0) {
                     mq_send_failed(&out[i], x, r);
                 } else if (r > 0) {
                     mq_sent(&out[i], x);
+#if NIQL_TEST_HOOKS
+                    if (i == 0 && start_frame && mq_stall_ns) {
+                        const uint64_t s = mq_stall_ns;
+                        mq_stall_ns = 0;
+                        mq_sleep(s);
+                    }
+#endif
                 }
             }
             if (x->state == MQ_SEND) {
@@ -4110,6 +4147,9 @@ mq_time(niql_remote *const *eps,
             break;
         }
         for (uint32_t q = 0; q < m && r > 0; ++q) {
+            if (niql_now_ns() >= deadline) {
+                break; /* rc8.34.7: and before each read; the next pass expires the rest */
+            }
             mq_pair *x = &p[at[q]];
             if (pf[q].revents && x->state == MQ_SEND) {
                 x->room = 1; /* its leg's room (or its error): the next round pushes it */
@@ -4501,6 +4541,11 @@ mq_answer_poll(niql_remote *const *eps,
             }
         }
         for (uint32_t q = 0; q < m; ++q) {
+            /* rc8.34.7 (#21362 CodeRabbit 6422212074): no dispatch past the deadline, a reply
+             * included, as in mq_answer_recv; the next loop expires the rest */
+            if (mq_late(deadline)) {
+                break;
+            }
             mq_ans *x = &a[at[q]];
             const uint32_t i = at[q];
             if (!pf[q].revents || x->stage == MA_DONE) {
