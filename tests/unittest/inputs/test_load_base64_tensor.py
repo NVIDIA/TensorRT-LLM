@@ -19,9 +19,10 @@ from typing import Any, Callable, Optional
 import pytest
 import torch
 
-from tensorrt_llm.inputs import utils
+from tensorrt_llm import inputs
+from tensorrt_llm.inputs import tensor_payload, utils
 from tensorrt_llm.inputs.media_io import BaseMediaIO
-from tensorrt_llm.inputs.utils import (
+from tensorrt_llm.inputs.tensor_payload import (
     async_load_base64_tensor,
     async_load_base64_tensor_sized,
     base64_char_limit,
@@ -256,6 +257,11 @@ def test_hand_built_pickle_accepted() -> None:
     """The hand-built pickle the rejection cases mutate loads when well formed."""
     decoded = load_base64_tensor(_with_pickle(_pickle((4, 2), (2, 1), 8)), max_bytes=_LIMIT)
     assert decoded.shape == (4, 2)
+    # tensorrt_llm.inputs and inputs.utils keep exporting the public names.
+    for name in ("load_base64_tensor", "load_base64_tensor_sized", "async_load_base64_tensor"):
+        assert getattr(utils, name) is getattr(tensor_payload, name)
+        if name != "load_base64_tensor_sized":
+            assert getattr(inputs, name) is getattr(tensor_payload, name)
 
 
 @pytest.mark.parametrize("sized", [False, True], ids=["tensor", "sized"])
@@ -263,7 +269,7 @@ def test_async_round_trip(monkeypatch: pytest.MonkeyPatch, sized: bool) -> None:
     """The async wrappers decode on the media executor, else on the loop's default one."""
     threads = []
     name = "load_base64_tensor_sized" if sized else "load_base64_tensor"
-    load = getattr(utils, name)
+    load = getattr(tensor_payload, name)
 
     def spy(data: str, *, max_bytes: int) -> Any:
         threads.append(threading.current_thread().name)
@@ -278,7 +284,7 @@ def test_async_round_trip(monkeypatch: pytest.MonkeyPatch, sized: bool) -> None:
         assert size == len(base64.b64decode(data))
         return loaded
 
-    monkeypatch.setattr(utils, name, spy)
+    monkeypatch.setattr(tensor_payload, name, spy)
     tensor = torch.arange(12.0).reshape(3, 4)
     with ThreadPoolExecutor(1, thread_name_prefix="media_test") as pool:
         assert torch.equal(asyncio.run(run(pool)), tensor)
@@ -321,7 +327,9 @@ def test_base64_rejected(
 ) -> None:
     """Non-strings, bad characters and sizes over the limit are refused; long text undecoded."""
     monkeypatch.setattr(
-        utils, "_b64decode_strict", None if limit == 1024 else utils._b64decode_strict
+        tensor_payload,
+        "_b64decode_strict",
+        None if limit == 1024 else tensor_payload._b64decode_strict,
     )
     with pytest.raises(error, match=match):
         load_base64_tensor(text, max_bytes=limit)
@@ -338,29 +346,29 @@ def test_base64_decodes_without_strict_mode(monkeypatch: pytest.MonkeyPatch) -> 
             raise binascii.Error("Non-base64 digit found")
         return binascii.a2b_base64(text)
 
-    monkeypatch.setattr(utils.sys, "version_info", (3, 10, 0))
-    monkeypatch.setattr(utils.base64, "b64decode", spy)
+    monkeypatch.setattr(tensor_payload.sys, "version_info", (3, 10, 0))
+    monkeypatch.setattr(tensor_payload.base64, "b64decode", spy)
     tensor = torch.randn(4, 4)
     assert torch.equal(load_base64_tensor(_encode(tensor), max_bytes=_LIMIT), tensor)
     with pytest.raises(ValueError, match="not valid base64"):
         load_base64_tensor("not base64!", max_bytes=_LIMIT)
-    assert utils._b64decode_strict("QUI=") == b"AB"
+    assert tensor_payload._b64decode_strict("QUI=") == b"AB"
     with pytest.raises(ValueError):
-        utils._b64decode_strict("QUI==")
+        tensor_payload._b64decode_strict("QUI==")
     assert calls and all(calls)
 
 
 def test_base64_decoded_in_slices(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each base64 call sees a bounded slice, so a worker thread yields the GIL between them."""
     lengths = []
-    a2b_base64 = utils.binascii.a2b_base64
+    a2b_base64 = tensor_payload.binascii.a2b_base64
 
     def spy(text: str, **kwargs: bool) -> bytes:
         lengths.append(len(text))
         return a2b_base64(text, **kwargs)
 
-    monkeypatch.setattr(utils, "_BASE64_SLICE_CHARS", 64)
-    monkeypatch.setattr(utils.binascii, "a2b_base64", spy)
+    monkeypatch.setattr(tensor_payload, "_BASE64_SLICE_CHARS", 64)
+    monkeypatch.setattr(tensor_payload.binascii, "a2b_base64", spy)
     tensor = torch.randn(100)
     payload = _encode(tensor)
     wrapped = "\n".join(payload[i : i + 76] for i in range(0, len(payload), 76))
@@ -377,16 +385,16 @@ def test_sliced_decoding_matches_whole_text(monkeypatch: pytest.MonkeyPatch, tai
     Sizes 40..51 put the padding of a 64-character text exactly at the slice end,
     so data after it must still be refused.
     """
-    monkeypatch.setattr(utils, "_BASE64_SLICE_CHARS", 64)
+    monkeypatch.setattr(tensor_payload, "_BASE64_SLICE_CHARS", 64)
     for size in range(40, 52):
         raw = bytes(range(size))
         text = base64.b64encode(raw).decode()
         wrapped = "\n".join(text[i : i + 16] for i in range(0, len(text), 16))
         for strip, encoded in [(True, text + tail), (True, wrapped + tail), (not tail, text)]:
-            assert utils._b64decode_strict(encoded, strip_whitespace=strip) == raw
+            assert tensor_payload._b64decode_strict(encoded, strip_whitespace=strip) == raw
             if text.endswith("="):
                 with pytest.raises(ValueError):
-                    utils._b64decode_strict(encoded + "QQ==", strip_whitespace=strip)
+                    tensor_payload._b64decode_strict(encoded + "QQ==", strip_whitespace=strip)
 
 
 def test_whitespace_retry_releases_the_failed_attempt() -> None:
