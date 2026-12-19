@@ -122,9 +122,21 @@ class CuteDslMlaDecode(OpWrapper):
     ``[R * S, num_heads, 576]``; the cache is the layer's paged bf16 pool ``[pages, 1, page_size, 1, >= 576]``,
     request ``r``'s pages in ``page_table[:, r]`` (``[max_pages, R]`` int32)."""
 
-    ARCHS = frozenset({Arch.SM_100})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="MXFP4 dep16 decode without fine-grained sync (sm_107): 96 heads, page 64, 16 requests of 1 token",
+            spec=dict(
+                num_heads=96,
+                seq_len_q=1,
+                kv_lens=(164, 72, 110, 6, 70, 142, 12, 95, 38, 69, 7, 55, 130, 1, 64, 65),
+            ),
+        ),
+        Cell(
+            why="MXFP4 dep16 decode, one request (sm_107): 96 heads, page 64",
+            spec=dict(num_heads=96, seq_len_q=1, kv_lens=(129,)),
+        ),
         Cell(
             why="Kimi K3 decode beyond the decode kernels' 8 requests: 6 heads, page 64, 12 requests of 1 token",
             spec=dict(
