@@ -269,13 +269,16 @@ The bundled adapter reserves two seconds of the capture or restore budget for
 the helper reply. It requires at least one more second for the helper to run.
 Capture also needs 0.25 seconds for the source entrypoint probe. Allow extra
 time for setup, the Snapshot operation and cleanup.
-Before cleanup, it records a validated success or a matching failure that proves
-the executor never started or already committed the broker transaction.
-If cleanup times out, `reconcile` checks this record against the pending
-operation, helper identity and actual exit. This authorizes cleanup only,
-never publication. A missing report, an OOM kill, or an executor error without
-confirmed cleanup does not establish either fact. If broker cleanup is
-unknown, leave a live target isolated. This blocks the entire deployment,
+Before cleanup, the adapter tries to record a verified helper result or proof
+that it did not send the start request. A failure report must prove that the
+executor never started or already committed the broker transaction.
+If the recovery write fails, the live adapter can still check the helper
+and clean up within the original deadline.
+If cleanup is interrupted, `reconcile` needs matching evidence on disk.
+It checks the pending operation, helper identity and actual state. This
+authorizes cleanup only, never publication. Keep the target isolated if the
+evidence is missing or inconsistent, the helper was OOM-killed or broker
+cleanup is otherwise unconfirmed. This blocks the entire deployment,
 including operations on other templates. S4 has no manual release for an
 unknown broker transaction. Do not terminate the target, delete receipts or
 force-remove containers to clear the fence. Inspect the host journal under

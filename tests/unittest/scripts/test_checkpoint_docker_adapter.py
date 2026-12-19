@@ -24,7 +24,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from os import stat_result
 from pathlib import Path
 from types import SimpleNamespace
@@ -1355,6 +1355,116 @@ def test_reconcile_helper_result_after_cleanup_timeout(
         assert host.call("discard") == {"contained": True}
         assert not pending.exists() and not host.objects[TARGET]["state"]["Running"]
     assert HELPER not in host.objects and not (journal / "published.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error", "fenced"),
+    [
+        ("pass", None, False),
+        ("committed", adapter._HelperFailed, False),
+        ("unsent", adapter._DispatchTimeout, False),
+        ("unverified-exit", ValueError, True),
+        ("cleanup-timeout", TimeoutError, True),
+        ("conflict", FileExistsError, True),
+    ],
+)
+def test_helper_cleanup_after_receipt_io_error(
+    host: ExternalHost,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    error: type[Exception] | None,
+    fenced: bool,
+) -> None:
+    """Use only verified live evidence when the recovery record cannot be linked."""
+    captured = host.capture()
+    host.calls.clear()
+    state = host.cfg.root / "warp-state"
+    journal = state / ATTEMPT
+    token = "8" * 32
+    unsent = outcome == "unsent"
+    receipt = journal / (("helper-start-unsent-" if unsent else "helper-exit-") + token)
+    link = coordinator.os.link
+    failures: list[Path] = []
+
+    def fail_link(src: Path, dst: Path) -> None:
+        """Fail only the recovery record, leaving the required journal writes intact."""
+        if dst == receipt:
+            failures.append(dst)
+            if outcome == "conflict":
+                dst.write_text('{"exit_code":1}')
+                return link(src, dst)
+            if outcome == "cleanup-timeout":
+                patch.setattr(adapter, "_remaining", Mock(side_effect=TimeoutError))
+            raise OSError(errno.ENOSPC if unsent else errno.EIO, "receipt write failed")
+        link(src, dst)
+
+    def finish(argv: list[str], request: dict) -> subprocess.CompletedProcess:
+        """Return the helper report independently of the observed Docker exit."""
+        reply = host.run(argv, request["deadline_monotonic"] + 2, json.dumps(request).encode())
+        if outcome == "committed":
+            host.objects[HELPER]["state"]["ExitCode"] = 1
+            failure = {**json.loads(reply), "status": "FAIL", "broker_outcome": "committed"}
+            return subprocess.CompletedProcess(argv, 1, json.dumps(failure).encode())
+        if outcome == "unverified-exit":
+            host.objects[HELPER]["state"]["OOMKilled"] = True
+        return subprocess.CompletedProcess(argv, 0, reply)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "secrets", SimpleNamespace(token_hex=lambda n: token))
+        patch.setattr(coordinator.os, "link", fail_link)
+        use_docker_cli(host, patch, finish)
+        if error is None:
+            assert host.restore(captured)["target"] == TARGET
+        else:
+            # Leave time for cleanup but less than one second for the helper to start.
+            clock = (
+                expire_on_sync(patch, journal / ("helper-" + token), elapsed=197.5)
+                if unsent
+                else nullcontext()
+            )
+            with clock, pytest.raises(error):
+                host.restore(captured)
+
+    if unsent:
+        assert not any(cmd[:2] == ["start", "--attach"] for cmd in host.calls)
+    assert failures == [receipt] and receipt.exists() == (outcome == "conflict")
+    assert not (journal / "published.json").exists()
+    pending = state / "broker-pending.json"
+    if fenced:
+        with pytest.raises(ValueError, match="PageBroker transaction unconfirmed"):
+            host.call("discard")
+        assert pending.is_file() and host.objects[TARGET]["state"]["Running"]
+    else:
+        assert not pending.exists() and HELPER not in host.objects
+        assert host.call("discard") == {"contained": True}
+
+
+def test_helper_start_gate_sync_error(host: ExternalHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not mistake a linked start gate for a dispatched start after a sync error."""
+    captured = host.capture()
+    host.calls.clear()
+    state = host.cfg.root / "warp-state"
+    token = "8" * 32
+    gate = state / ATTEMPT / ("helper-" + token)
+    sync = coordinator._sync_dir
+
+    def fail_gate_sync(path: Path) -> None:
+        """Fail the directory sync immediately after the start gate is linked."""
+        if path == gate.parent and gate.exists():
+            patch.setattr(coordinator, "_sync_dir", sync)
+            raise OSError(errno.EIO, "start gate sync failed")
+        sync(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "secrets", SimpleNamespace(token_hex=lambda n: token))
+        patch.setattr(coordinator, "_sync_dir", fail_gate_sync)
+        with pytest.raises(OSError, match="start gate sync failed"):
+            host.restore(captured)
+
+    assert not any(cmd[:2] == ["start", "--attach"] for cmd in host.calls)
+    assert not (gate.parent / "published.json").exists()
+    assert not (state / "broker-pending.json").exists() and HELPER not in host.objects
+    assert host.call("discard") == {"contained": True}
 
 
 @pytest.mark.parametrize("legacy_fence", [False, True])
