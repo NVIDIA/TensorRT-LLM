@@ -17,6 +17,7 @@
 #pragma once
 
 #include "tensorrt_llm/common/assert.h"
+#include "tensorrt_llm/common/logger.h"
 #include <fcntl.h>
 #include <map>
 #include <memory>
@@ -552,6 +553,14 @@ public:
         return reinterpret_cast<FunctionT>(funcPtr);
     }
 
+    template <typename FunctionT>
+    [[nodiscard]] FunctionT tryGetFunctionPointer(std::string const& libName, std::string const& funcName)
+    {
+        void* handle = getHandle(libName);
+        void* funcPtr = dlSym(handle, funcName.c_str());
+        return reinterpret_cast<FunctionT>(funcPtr);
+    }
+
     ~DynLibLoader();
 
     DynLibLoader() = default;
@@ -599,6 +608,27 @@ template <typename... Args>
         return func(std::forward<Args>(args)...);
     }
     TLLM_THROW("Unknown backend name.");
+}
+
+using InitThreadLoggerWithoutCudaFn = bool (*)(int level, int rank) noexcept;
+
+/// @brief Resolve the optional C-ABI helper exported by transfer-agent wrapper DSOs to initialize their
+/// thread-local common::Logger on a helper thread without invoking CUDA APIs. Uses dlsym rather than a
+/// BaseTransferAgent virtual method so older dlopen wrapper plugins remain ABI-compatible.
+[[nodiscard]] inline InitThreadLoggerWithoutCudaFn tryGetTransferAgentHelperLoggerInit(std::string const& backend)
+{
+    auto& loader = DynLibLoader::getInstance();
+    if (backend == "nixl")
+    {
+        return loader.tryGetFunctionPointer<InitThreadLoggerWithoutCudaFn>(
+            "libtensorrt_llm_nixl_wrapper.so", "initNixlWrapperThreadLoggerWithoutCuda");
+    }
+    if (backend == "mooncake")
+    {
+        return loader.tryGetFunctionPointer<InitThreadLoggerWithoutCudaFn>(
+            "libtensorrt_llm_mooncake_wrapper.so", "initMooncakeWrapperThreadLoggerWithoutCuda");
+    }
+    return nullptr;
 }
 
 } // namespace tensorrt_llm::executor::kv_cache
