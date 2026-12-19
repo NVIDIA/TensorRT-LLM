@@ -395,19 +395,6 @@ def _matching_pending_shm_keys_locked(
     return [frontend_id] if frontend_id in _PROXY_PENDING_SHM else []
 
 
-def _mark_retained_undeferrable_shm_locked(
-    frontend_id: int | None = None,
-    *,
-    session_key: object = None,
-    death_check: Callable[[], bool | None] | None = None,
-) -> None:
-    """Register retained pending SHM scope keys for proxy-independent reaping."""
-    for key in _matching_pending_shm_keys_locked(frontend_id, session_key=session_key):
-        if _PROXY_PENDING_SHM.get(key):
-            if death_check is not None or key not in _RETAINED_UNDEFERRABLE_SHM_KEYS:
-                _RETAINED_UNDEFERRABLE_SHM_KEYS[key] = death_check
-
-
 def _pop_pending_shm_locked(
     frontend_id: int | None = None,
     *,
@@ -415,22 +402,13 @@ def _pop_pending_shm_locked(
 ) -> list[pb.common_pb2.ShmLocation]:
     """Remove and return tracked request SHM locations matching the given scope."""
     stale_locs: list[pb.common_pb2.ShmLocation] = []
-    removed_retained = False
     for key in _matching_pending_shm_keys_locked(frontend_id, session_key=session_key):
-        if key in _RETAINED_UNDEFERRABLE_SHM_KEYS:
-            _RETAINED_UNDEFERRABLE_SHM_KEYS.pop(key, None)
-            removed_retained = True
         by_handle = _PROXY_PENDING_SHM.pop(key, None)
         if by_handle:
             for locs in by_handle.values():
                 stale_locs.extend(locs)
     if session_key is None and frontend_id is None:
         _PROXY_PENDING_SHM.clear()
-        if _RETAINED_UNDEFERRABLE_SHM_KEYS:
-            _RETAINED_UNDEFERRABLE_SHM_KEYS.clear()
-            removed_retained = True
-    if removed_retained and not _has_deferred_remote_shm_locked():
-        _DEFERRED_SHM_WAKE_EVENT.set()
     return stale_locs
 
 
@@ -460,10 +438,6 @@ def _clear_pending_shm_handle(
             by_handle.pop(handle, None)
             if not by_handle:
                 _PROXY_PENDING_SHM.pop(state_key, None)
-                if state_key in _RETAINED_UNDEFERRABLE_SHM_KEYS:
-                    _RETAINED_UNDEFERRABLE_SHM_KEYS.pop(state_key, None)
-                    if not _has_deferred_remote_shm_locked():
-                        _DEFERRED_SHM_WAKE_EVENT.set()
 
 
 def clear_proxy_pending_shm_handle(
@@ -474,26 +448,6 @@ def clear_proxy_pending_shm_handle(
 ) -> None:
     """Clear a tracked request-side SHM record without unlinking once any response arrives."""
     _clear_pending_shm_handle(_seq_state_key(frontend_id, session_key), int(handle))
-
-
-def has_proxy_pending_shm(
-    frontend_id: int | None = None,
-    *,
-    session_key: object = None,
-) -> bool:
-    """Return whether any tracked request-side SHM records remain for the given scope."""
-    with _PROXY_SEQ_LOCK:
-        if session_key is not None:
-            if frontend_id is None:
-                return any(
-                    bool(by_handle)
-                    for k, by_handle in _PROXY_PENDING_SHM.items()
-                    if isinstance(k, tuple) and len(k) == 2 and k[0] is session_key
-                )
-            return bool(_PROXY_PENDING_SHM.get((session_key, frontend_id)))
-        if frontend_id is None:
-            return any(bool(by_handle) for by_handle in _PROXY_PENDING_SHM.values())
-        return bool(_PROXY_PENDING_SHM.get(frontend_id))
 
 
 def _unlink_shm_locations_returning_failed(
@@ -582,17 +536,12 @@ class _DeferredFutureEntry:
         self.worker_identity = worker_identity
 
 
-_DEFERRED_REMOTE_SHM: dict[WorkerProcessIdentity, list[pb.common_pb2.ShmLocation]] = {}
 _DEFERRED_REMOTE_RESPONSE_TOKENS: dict[WorkerProcessIdentity, dict[str, None]] = {}
 _DEFERRED_FUTURE_SHM: dict[tuple[int, ...], _DeferredFutureEntry] = {}
-# Retained pending SHM scope keys and response tokens when rank 0 is unmonitorable
-# (e.g. pid_namespace=None or cross-host). Each optionally maps to a non-consuming
-# worker-death callback returning True (dead), False (alive), or None (expired).
-# Scanned in _reap_deferred_pending_shm_impl() so already-consumed segments and
+# Retained response tokens when rank 0 is unmonitorable (e.g. pid_namespace=None or
+# cross-host). Each maps to a non-consuming worker-death callback returning True (dead),
+# False (alive), or None (expired). Scanned in _reap_deferred_pending_shm_impl() so
 # segments whose worker later died are reclaimed even after the proxy is GC'd.
-_RETAINED_UNDEFERRABLE_SHM_KEYS: dict[
-    int | tuple[object, int], Callable[[], bool | None] | None
-] = {}
 _RETAINED_UNDEFERRABLE_RESPONSE_TOKENS: dict[str, Callable[[], bool | None] | None] = {}
 # Bound on speculative (no on-disk SHM files yet) response tokens retained per alive
 # monitorable worker or globally for unmonitorable remote sessions. Tokens with files
@@ -609,10 +558,8 @@ _DEFERRED_SHM_MAX_BACKOFF_S: float = 5.0
 
 def _has_deferred_remote_shm_locked() -> bool:
     return bool(
-        _DEFERRED_REMOTE_SHM
-        or _DEFERRED_REMOTE_RESPONSE_TOKENS
+        _DEFERRED_REMOTE_RESPONSE_TOKENS
         or _DEFERRED_FUTURE_SHM
-        or _RETAINED_UNDEFERRABLE_SHM_KEYS
         or _RETAINED_UNDEFERRABLE_RESPONSE_TOKENS
     )
 
@@ -681,7 +628,7 @@ def _deferred_shm_reaper_loop() -> None:
                         _DEFERRED_SHM_REAPER_THREAD = None
                         return
                     identities_set: set[WorkerProcessIdentity] = set(
-                        _DEFERRED_REMOTE_SHM.keys() | _DEFERRED_REMOTE_RESPONSE_TOKENS.keys()
+                        _DEFERRED_REMOTE_RESPONSE_TOKENS.keys()
                     )
                     my_pid = os.getpid()
                     for entry in _DEFERRED_FUTURE_SHM.values():
@@ -849,9 +796,9 @@ def ensure_deferred_shm_reaper_running() -> bool:
 def _reap_deferred_pending_shm_impl(
     *, blocking: bool
 ) -> tuple[int, bool, set[WorkerProcessIdentity]]:
-    """Inspect deferred remote SHM/response tokens and unlink only after confirming completion.
+    """Inspect deferred SHM/response tokens and unlink only after confirming completion.
 
-    Entries stay registered in ``_DEFERRED_REMOTE_SHM`` / ``_DEFERRED_REMOTE_RESPONSE_TOKENS``
+    Entries stay registered in ``_DEFERRED_REMOTE_RESPONSE_TOKENS`` / ``_DEFERRED_FUTURE_SHM``
     until unlink/sweep succeeds so concurrent ``atexit`` shutdown cannot miss in-flight work.
     Returns ``(reaped_count, retryable_failures, failed_dead_identities)``.
     """
@@ -859,9 +806,6 @@ def _reap_deferred_pending_shm_impl(
         return (0, False, set())
     try:
         with _PROXY_SEQ_LOCK:
-            shm_snapshot: dict[WorkerProcessIdentity, list[pb.common_pb2.ShmLocation]] = {
-                identity: list(locs) for identity, locs in _DEFERRED_REMOTE_SHM.items()
-            }
             token_snapshot: dict[WorkerProcessIdentity, list[str]] = {
                 identity: list(tokens.keys())
                 for identity, tokens in _DEFERRED_REMOTE_RESPONSE_TOKENS.items()
@@ -878,83 +822,38 @@ def _reap_deferred_pending_shm_impl(
                 fkey: (entry.futures, list(entry.locs), set(entry.tokens), entry.worker_identity)
                 for fkey, entry in _DEFERRED_FUTURE_SHM.items()
             }
-            retained_shm_snapshot: dict[
-                int | tuple[object, int],
-                tuple[list[pb.common_pb2.ShmLocation], Callable[[], bool | None] | None],
-            ] = {}
-            stale_retained_keys: list[int | tuple[object, int]] = []
-            for rkey, death_check in _RETAINED_UNDEFERRABLE_SHM_KEYS.items():
-                by_handle = _PROXY_PENDING_SHM.get(rkey)
-                if not by_handle:
-                    stale_retained_keys.append(rkey)
-                    continue
-                locs_r: list[pb.common_pb2.ShmLocation] = []
-                for h_locs in by_handle.values():
-                    locs_r.extend(h_locs)
-                if locs_r:
-                    retained_shm_snapshot[rkey] = (locs_r, death_check)
-                else:
-                    stale_retained_keys.append(rkey)
-            for rkey in stale_retained_keys:
-                _RETAINED_UNDEFERRABLE_SHM_KEYS.pop(rkey, None)
             retained_token_snapshot: dict[str, Callable[[], bool | None] | None] = dict(
                 _RETAINED_UNDEFERRABLE_RESPONSE_TOKENS
             )
-        identities = shm_snapshot.keys() | token_snapshot.keys()
-        if (
-            not identities
-            and not future_snapshot
-            and not retained_shm_snapshot
-            and not retained_token_snapshot
-        ):
+        identities = token_snapshot.keys()
+        if not identities and not future_snapshot and not retained_token_snapshot:
             return (0, False, set())
 
         reaped_count = 0
         retryable_failures = False
         failed_dead_identities: set[WorkerProcessIdentity] = set()
-        consumed_by_id: dict[WorkerProcessIdentity, set[str]] = {}
         swept_tokens_by_id: dict[WorkerProcessIdentity, set[str]] = {}
         consumed_by_fut: dict[tuple[int, ...], set[str]] = {}
         swept_tokens_by_fut: dict[tuple[int, ...], set[str]] = {}
 
         for identity in identities:
-            locs = shm_snapshot.get(identity, [])
             tokens = token_snapshot.get(identity, [])
             if not is_worker_process_deferrable(identity):
                 logger.warning(
                     "Dropping deferred remote SHM tracking for non-deferrable worker %r "
-                    "(%d request segment(s), %d response token(s)); cannot verify worker "
+                    "(%d response token(s)); cannot verify worker "
                     "liveness across PID namespaces or hosts",
                     identity,
-                    len(locs),
                     len(tokens),
                 )
                 with _PROXY_SEQ_LOCK:
-                    _DEFERRED_REMOTE_SHM.pop(identity, None)
                     _DEFERRED_REMOTE_RESPONSE_TOKENS.pop(identity, None)
                     if not _has_deferred_remote_shm_locked():
                         _DEFERRED_SHM_WAKE_EVENT.set()
                 continue
-            still_present: list[pb.common_pb2.ShmLocation] = []
-            consumed_names: set[str] = set()
-            for loc in locs:
-                try:
-                    if wc._shm_path_for_name(loc.name).exists():
-                        still_present.append(loc)
-                    else:
-                        consumed_names.add(loc.name)
-                except ValueError as exc:
-                    logger.warning("Invalid deferred SHM segment %r (dropping): %r", loc.name, exc)
-                    consumed_names.add(loc.name)
-                except OSError as exc:
-                    logger.debug(
-                        "Failed to stat deferred SHM %r (keeping for retry): %r", loc.name, exc
-                    )
-                    still_present.append(loc)
-                    retryable_failures = True
 
             dead = False
-            if still_present or tokens:
+            if tokens:
                 try:
                     dead = is_worker_process_dead(identity)
                 except Exception as exc:  # noqa: BLE001 - isolate per-identity failures
@@ -967,24 +866,6 @@ def _reap_deferred_pending_shm_impl(
 
             if dead:
                 id_failed = False
-                for loc in still_present:
-                    try:
-                        wc.unlink_shm(loc)
-                        consumed_names.add(loc.name)
-                        reaped_count += 1
-                    except ValueError as exc:
-                        logger.warning(
-                            "Invalid deferred SHM segment %r (dropping): %r", loc.name, exc
-                        )
-                        consumed_names.add(loc.name)
-                    except OSError as exc:
-                        logger.debug(
-                            "Failed to unlink deferred SHM %r (keeping for retry): %r",
-                            loc.name,
-                            exc,
-                        )
-                        retryable_failures = True
-                        id_failed = True
                 swept_tokens: set[str] = set()
                 for token in tokens:
                     try:
@@ -1021,9 +902,6 @@ def _reap_deferred_pending_shm_impl(
                     )
                     if evicted_id:
                         swept_tokens_by_id[identity] = evicted_id
-
-            if consumed_names:
-                consumed_by_id[identity] = consumed_names
 
         for fkey, (futures, locs, tokens, worker_identity) in future_snapshot.items():
             still_present_f: list[pb.common_pb2.ShmLocation] = []
@@ -1108,8 +986,6 @@ def _reap_deferred_pending_shm_impl(
             if consumed_names_f:
                 consumed_by_fut[fkey] = consumed_names_f
 
-        consumed_by_retained: dict[int | tuple[object, int], set[str]] = {}
-        expired_retained_checks: set[int | tuple[object, int]] = set()
         death_check_cache: dict[int, bool | None] = {}
         pinned_death_owners: list[object] = []
 
@@ -1140,48 +1016,6 @@ def _reap_deferred_pending_shm_impl(
                     logger.debug("%s death_check failed (ignored): %r", log_label, exc)
                     death_check_cache[cache_key] = False
             return death_check_cache[cache_key]
-
-        for rkey, (locs_r, death_check) in retained_shm_snapshot.items():
-            still_present_r: list[pb.common_pb2.ShmLocation] = []
-            consumed_names_r: set[str] = set()
-            for loc in locs_r:
-                try:
-                    if wc._shm_path_for_name(loc.name).exists():
-                        still_present_r.append(loc)
-                    else:
-                        consumed_names_r.add(loc.name)
-                except ValueError as exc:
-                    logger.warning("Invalid retained SHM segment %r (dropping): %r", loc.name, exc)
-                    consumed_names_r.add(loc.name)
-                except OSError as exc:
-                    logger.debug(
-                        "Failed to stat retained SHM %r (keeping for retry): %r", loc.name, exc
-                    )
-                    still_present_r.append(loc)
-            if still_present_r and death_check is not None:
-                death_state = _poll_death_check(death_check, log_label="Retained SHM")
-                if death_state is None:
-                    expired_retained_checks.add(rkey)
-                elif death_state:
-                    for loc in still_present_r:
-                        try:
-                            wc.unlink_shm(loc)
-                            consumed_names_r.add(loc.name)
-                            reaped_count += 1
-                        except ValueError as exc:
-                            logger.warning(
-                                "Invalid retained SHM segment %r (dropping): %r", loc.name, exc
-                            )
-                            consumed_names_r.add(loc.name)
-                        except OSError as exc:
-                            logger.debug(
-                                "Failed to unlink retained SHM %r (keeping for retry): %r",
-                                loc.name,
-                                exc,
-                            )
-                            retryable_failures = True
-            if consumed_names_r:
-                consumed_by_retained[rkey] = consumed_names_r
 
         swept_retained_tokens: dict[str, Callable[[], bool | None] | None] = {}
         if retained_token_snapshot:
@@ -1280,25 +1114,8 @@ def _reap_deferred_pending_shm_impl(
                         )
                         retryable_failures = True
 
-        if (
-            consumed_by_id
-            or swept_tokens_by_id
-            or consumed_by_fut
-            or swept_tokens_by_fut
-            or consumed_by_retained
-            or expired_retained_checks
-            or swept_retained_tokens
-        ):
+        if swept_tokens_by_id or consumed_by_fut or swept_tokens_by_fut or swept_retained_tokens:
             with _PROXY_SEQ_LOCK:
-                for identity, names in consumed_by_id.items():
-                    current = _DEFERRED_REMOTE_SHM.get(identity)
-                    if current is None:
-                        continue
-                    remaining = [loc for loc in current if loc.name not in names]
-                    if remaining:
-                        _DEFERRED_REMOTE_SHM[identity] = remaining
-                    else:
-                        _DEFERRED_REMOTE_SHM.pop(identity, None)
                 for identity, swept in swept_tokens_by_id.items():
                     current_tokens = _DEFERRED_REMOTE_RESPONSE_TOKENS.get(identity)
                     if current_tokens is None:
@@ -1319,23 +1136,6 @@ def _reap_deferred_pending_shm_impl(
                         entry.tokens.difference_update(swept_f)
                     if not entry.locs and not entry.tokens:
                         _DEFERRED_FUTURE_SHM.pop(fkey, None)
-                for rkey in expired_retained_checks:
-                    if rkey in _RETAINED_UNDEFERRABLE_SHM_KEYS:
-                        _RETAINED_UNDEFERRABLE_SHM_KEYS[rkey] = None
-                for rkey, names_r in consumed_by_retained.items():
-                    by_handle = _PROXY_PENDING_SHM.get(rkey)
-                    if by_handle is None:
-                        _RETAINED_UNDEFERRABLE_SHM_KEYS.pop(rkey, None)
-                        continue
-                    for handle in list(by_handle.keys()):
-                        remaining_h = [loc for loc in by_handle[handle] if loc.name not in names_r]
-                        if remaining_h:
-                            by_handle[handle] = remaining_h
-                        else:
-                            by_handle.pop(handle, None)
-                    if not by_handle:
-                        _PROXY_PENDING_SHM.pop(rkey, None)
-                        _RETAINED_UNDEFERRABLE_SHM_KEYS.pop(rkey, None)
                 for token, expected_check in swept_retained_tokens.items():
                     if _RETAINED_UNDEFERRABLE_RESPONSE_TOKENS.get(token) is expected_check:
                         _RETAINED_UNDEFERRABLE_RESPONSE_TOKENS.pop(token, None)
@@ -1457,7 +1257,7 @@ def retain_undeferrable_response_shm_token_if_present(
 
 
 def reap_deferred_pending_shm(*, blocking: bool = True) -> int:
-    """Reclaim deferred remote-worker request/response SHM once rank 0 exits or segments are consumed."""
+    """Reclaim deferred remote-worker response SHM once rank 0 exits or segments are consumed."""
     reaped, _, _ = _reap_deferred_pending_shm_impl(blocking=blocking)
     return reaped
 
@@ -1551,119 +1351,21 @@ def defer_remote_response_shm_sweep(
     return registered
 
 
-def defer_proxy_pending_shm(
-    frontend_id: int | None = None,
-    *,
-    session_key: object = None,
-    defer_until_worker_identity: WorkerProcessIdentity | None = None,
-    defer_until_futures: Sequence[object] | None = None,
-    defer_until_death_check: Callable[[], bool | None] | None = None,
-) -> None:
-    """Transfer tracked request SHM into deferred reclamation without resetting wire sequence state.
-
-    Used when shutdown must retain the request lane for sentinel retry (so ``_PROXY_CONSUMED_SEQ``
-    must stay intact) while ensuring unread request SHM is still reclaimed once local MPI futures
-    complete or remote rank 0 exits even if the caller never invokes ``shutdown()`` again.
-    """
-    exiting = False
-    stale_locs: list[pb.common_pb2.ShmLocation] = []
-    futures_tuple = tuple(defer_until_futures) if defer_until_futures else ()
-    unlink_now = bool(
-        futures_tuple and all(getattr(f, "done", lambda: False)() for f in futures_tuple)
-    )
-    can_defer_identity = defer_until_worker_identity is not None and is_worker_process_deferrable(
-        defer_until_worker_identity
-    )
-    attach_futures: tuple[object, ...] = ()
-    try:
-        with _PROXY_SEQ_LOCK:
-            if unlink_now or futures_tuple or can_defer_identity:
-                stale_locs = _pop_pending_shm_locked(frontend_id, session_key=session_key)
-            else:
-                _mark_retained_undeferrable_shm_locked(
-                    frontend_id,
-                    session_key=session_key,
-                    death_check=defer_until_death_check,
-                )
-            exiting = _is_process_exiting()
-            if not unlink_now and stale_locs:
-                if futures_tuple:
-                    fkey = tuple(id(f) for f in futures_tuple)
-                    entry = _DEFERRED_FUTURE_SHM.get(fkey)
-                    if entry is None:
-                        _DEFERRED_FUTURE_SHM[fkey] = _DeferredFutureEntry(
-                            futures_tuple,
-                            list(stale_locs),
-                            set(),
-                            defer_until_worker_identity,
-                        )
-                        attach_futures = futures_tuple
-                    else:
-                        entry.locs.extend(stale_locs)
-                        if (
-                            entry.worker_identity is None
-                            and defer_until_worker_identity is not None
-                        ):
-                            entry.worker_identity = defer_until_worker_identity
-                elif can_defer_identity and defer_until_worker_identity is not None:
-                    _DEFERRED_REMOTE_SHM.setdefault(defer_until_worker_identity, []).extend(
-                        stale_locs
-                    )
-            if not exiting and _has_deferred_remote_shm_locked():
-                _ensure_deferred_shm_reaper_locked()
-    finally:
-        if unlink_now and stale_locs:
-            failed_locs = _unlink_shm_locations_returning_failed(stale_locs)
-            if failed_locs:
-                _requeue_failed_unlink_locs(
-                    failed_locs,
-                    futures_tuple=futures_tuple,
-                    worker_identity=defer_until_worker_identity,
-                    exiting=exiting,
-                )
-    if attach_futures:
-        _attach_deferred_future_callbacks(attach_futures)
-    _reap_deferred_pending_shm_impl(blocking=exiting)
-
-
 def reset_proxy_wire_state(
     frontend_id: int | None = None,
     *,
     session_key: object = None,
     unlink_pending_shm: bool = True,
-    defer_until_worker_identity: WorkerProcessIdentity | None = None,
-    defer_until_futures: Sequence[object] | None = None,
-    retain_pending_if_undeferrable: bool = False,
-    defer_until_death_check: Callable[[], bool | None] | None = None,
 ) -> None:
     """Reset per-session proxy frame sequence tracking and pending request SHM records.
 
     When ``unlink_pending_shm`` is True (default), also unlinks any outstanding request-side SHM
-    segments tracked for this scope. Pass ``unlink_pending_shm=False`` when an attached frontend
-    exits while the worker process stays alive so queued frames remain readable by the worker.
-    When ``defer_until_worker_identity`` or ``defer_until_futures`` is provided with
-    ``unlink_pending_shm=False``, retain ownership of any unconsumed SHM segments until that
-    rank-0 worker exits, all associated futures finish, or the worker consumes them. If a
-    deferral target cannot be monitored (or ``retain_pending_if_undeferrable=True`` with no
-    deferral target), pending SHM records remain tracked for proxy-independent reaping so
-    consumed segments are pruned and unread segments are reclaimed on confirmed worker death.
+    segments tracked for this scope, requeueing transient ``OSError`` failures for deferred retry.
+    Pass ``unlink_pending_shm=False`` when an attached frontend exits while the worker process
+    stays alive so queued frames remain readable by the worker.
     """
     exiting = False
     stale_locs: list[pb.common_pb2.ShmLocation] = []
-    futures_tuple = tuple(defer_until_futures) if defer_until_futures else ()
-    unlink_now = unlink_pending_shm or bool(
-        futures_tuple and all(getattr(f, "done", lambda: False)() for f in futures_tuple)
-    )
-    can_defer_identity = defer_until_worker_identity is not None and is_worker_process_deferrable(
-        defer_until_worker_identity
-    )
-    should_pop_pending = (
-        unlink_now
-        or bool(futures_tuple)
-        or can_defer_identity
-        or (defer_until_worker_identity is None and not retain_pending_if_undeferrable)
-    )
-    attach_futures: tuple[object, ...] = ()
     try:
         with _PROXY_SEQ_LOCK:
             if session_key is not None:
@@ -1682,53 +1384,20 @@ def reset_proxy_wire_state(
                 _AUTO_FALLBACK_LOGGED.clear()
             else:
                 _PROXY_CONSUMED_SEQ.pop(frontend_id, None)
-            if should_pop_pending:
-                stale_locs = _pop_pending_shm_locked(frontend_id, session_key=session_key)
-            else:
-                _mark_retained_undeferrable_shm_locked(
-                    frontend_id,
-                    session_key=session_key,
-                    death_check=defer_until_death_check,
-                )
+            stale_locs = _pop_pending_shm_locked(frontend_id, session_key=session_key)
             exiting = _is_process_exiting()
-            if not unlink_now and stale_locs:
-                if futures_tuple:
-                    fkey = tuple(id(f) for f in futures_tuple)
-                    entry = _DEFERRED_FUTURE_SHM.get(fkey)
-                    if entry is None:
-                        _DEFERRED_FUTURE_SHM[fkey] = _DeferredFutureEntry(
-                            futures_tuple,
-                            list(stale_locs),
-                            set(),
-                            defer_until_worker_identity,
-                        )
-                        attach_futures = futures_tuple
-                    else:
-                        entry.locs.extend(stale_locs)
-                        if (
-                            entry.worker_identity is None
-                            and defer_until_worker_identity is not None
-                        ):
-                            entry.worker_identity = defer_until_worker_identity
-                elif can_defer_identity and defer_until_worker_identity is not None:
-                    _DEFERRED_REMOTE_SHM.setdefault(defer_until_worker_identity, []).extend(
-                        stale_locs
-                    )
             if not exiting and _has_deferred_remote_shm_locked():
                 _ensure_deferred_shm_reaper_locked()
     finally:
-        if unlink_now and stale_locs:
+        if unlink_pending_shm and stale_locs:
             failed_locs = _unlink_shm_locations_returning_failed(stale_locs)
             if failed_locs:
                 _requeue_failed_unlink_locs(
                     failed_locs,
-                    futures_tuple=futures_tuple,
-                    worker_identity=defer_until_worker_identity,
+                    futures_tuple=(),
+                    worker_identity=None,
                     exiting=exiting,
                 )
-    if attach_futures:
-        _attach_deferred_future_callbacks(attach_futures)
-    _reap_deferred_pending_shm_impl(blocking=exiting)
 
 
 def merge_raw_submit_frames(

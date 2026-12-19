@@ -17,6 +17,7 @@ import asyncio
 import atexit
 import os
 import threading
+import weakref
 from typing import Callable, List, Optional
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
@@ -30,6 +31,14 @@ from ..tracer import global_tracer
 from ..utils import AsyncQueue, _SyncQueue
 from .postproc_worker import PostprocWorker
 from .result import GenerationResult
+
+
+def _atexit_shutdown_rpc_proxy(
+    proxy_ref: "weakref.ref[RpcExecutorMixin]",
+) -> None:
+    proxy = proxy_ref()
+    if proxy is not None:
+        proxy.shutdown()
 
 
 class RpcExecutorMixin:
@@ -111,7 +120,7 @@ class RpcExecutorMixin:
             target=_run_main_loop_task, daemon=True, name=thread_name
         )
         self.main_loop_thread.start()
-        atexit.register(self.shutdown)
+        atexit.register(_atexit_shutdown_rpc_proxy, weakref.ref(self))
 
     _accepting_requests: bool = True
 

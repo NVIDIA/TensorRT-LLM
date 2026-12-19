@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from collections import deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
@@ -355,6 +356,67 @@ class MpiSession(abc.ABC):
         self.shutdown(wait=False)
 
 
+def _collect_mpi_pool_threads(mpi_pool) -> Tuple[threading.Thread, ...]:
+    thread = getattr(getattr(mpi_pool, '_pool', None), 'thread', None)
+    return (thread, ) if thread is not None else ()
+
+
+def _collect_thread_pool_threads(executor) -> Tuple[threading.Thread, ...]:
+    return tuple(getattr(executor, '_threads', ()) or ())
+
+
+def _collect_session_exit_threads(session) -> Tuple[threading.Thread, ...]:
+    """Snapshot live worker/manager threads associated with an MpiSession."""
+    threads: List[threading.Thread] = []
+    mpi_pool = getattr(session, 'mpi_pool', None)
+    if mpi_pool is not None:
+        threads.extend(_collect_mpi_pool_threads(mpi_pool))
+    dispatcher = getattr(session, '_rank0_dispatcher', None)
+    if dispatcher is not None:
+        threads.extend(
+            _collect_thread_pool_threads(getattr(dispatcher, 'executor', None)))
+    detached = getattr(session, '_detached_exit_threads', None)
+    if detached:
+        threads.extend(list(detached))
+    return tuple(threads)
+
+
+def _abandon_exit_threads(threads) -> None:
+    """Deregister wedged worker/manager threads from mpi4py, cf.thread, and CPython exit joins."""
+    threads = tuple(t for t in threads if t is not None)
+    if not threads:
+        return
+    try:
+        import concurrent.futures.thread as cf_thread
+        cf_threads_queues = getattr(cf_thread, '_threads_queues', None)
+    except Exception:  # noqa: BLE001 - best-effort cleanup
+        cf_threads_queues = None
+    shutdown_locks = getattr(threading, '_shutdown_locks', None)
+    for thread in threads:
+        # mpi4py's own exit hook (joins all registered manager threads).
+        for mod_name in ('mpi4py.futures._lib', 'mpi4py.futures._core'):
+            mod = sys.modules.get(mod_name)
+            registry = getattr(mod, 'THREADS_QUEUES', None) if mod else None
+            if registry is not None:
+                try:
+                    registry.pop(thread, None)
+                except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug(
+                        f"THREADS_QUEUES cleanup failed (ignored): {e!r}")
+        if cf_threads_queues is not None:
+            try:
+                cf_threads_queues.pop(thread, None)
+            except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                logger.debug(f"_threads_queues cleanup failed (ignored): {e!r}")
+        # CPython's non-daemon thread join at interpreter shutdown.
+        tstate_lock = getattr(thread, '_tstate_lock', None)
+        if tstate_lock is not None and shutdown_locks is not None:
+            try:
+                shutdown_locks.discard(tstate_lock)
+            except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                logger.debug(f"_shutdown_locks cleanup failed (ignored): {e!r}")
+
+
 def _abandon_mpi_pool_threads(mpi_pool) -> None:
     """Let interpreter exit proceed despite a wedged pool manager thread.
 
@@ -369,26 +431,12 @@ def _abandon_mpi_pool_threads(mpi_pool) -> None:
     (``threading._shutdown_locks``, 3.9-3.12). Where a name is absent, that
     mechanism is left alone and exit may still block on it.
     """
-    thread = getattr(getattr(mpi_pool, '_pool', None), 'thread', None)
-    if thread is None:
-        return
-    # mpi4py's own exit hook (joins all registered manager threads).
-    for mod_name in ('mpi4py.futures._lib', 'mpi4py.futures._core'):
-        mod = sys.modules.get(mod_name)
-        registry = getattr(mod, 'THREADS_QUEUES', None) if mod else None
-        if registry is not None:
-            try:
-                registry.pop(thread, None)
-            except Exception as e:  # noqa: BLE001 - best-effort cleanup
-                logger.debug(f"THREADS_QUEUES cleanup failed (ignored): {e!r}")
-    # CPython's non-daemon thread join at interpreter shutdown.
-    tstate_lock = getattr(thread, '_tstate_lock', None)
-    shutdown_locks = getattr(threading, '_shutdown_locks', None)
-    if tstate_lock is not None and shutdown_locks is not None:
-        try:
-            shutdown_locks.discard(tstate_lock)
-        except Exception as e:  # noqa: BLE001 - best-effort cleanup
-            logger.debug(f"_shutdown_locks cleanup failed (ignored): {e!r}")
+    _abandon_exit_threads(_collect_mpi_pool_threads(mpi_pool))
+
+
+def _abandon_thread_pool_threads(executor) -> None:
+    """Let interpreter exit proceed despite a wedged ThreadPoolExecutor worker thread."""
+    _abandon_exit_threads(_collect_thread_pool_threads(executor))
 
 
 def _process_start_time(pid: int) -> Optional[bytes]:
@@ -586,6 +634,12 @@ class MpiPoolSession(MpiSession):
             # what the caller asked for.
             wait = False
         if self.mpi_pool is not None:
+            if not wait:
+                detached = getattr(self, '_detached_exit_threads', None)
+                if detached is None:
+                    detached = weakref.WeakSet()
+                    self._detached_exit_threads = detached
+                detached.update(_collect_mpi_pool_threads(self.mpi_pool))
             logger.info(
                 f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
                 f"(wait={wait})")
@@ -689,6 +743,10 @@ class MpiPoolSession(MpiSession):
     def release_exit_joins(self):
         if self.mpi_pool is not None:
             _abandon_mpi_pool_threads(self.mpi_pool)
+        detached = getattr(self, '_detached_exit_threads', None)
+        if detached:
+            _abandon_exit_threads(list(detached))
+            detached.clear()
         self._pool_dead = True
 
     def abort(self):
@@ -824,7 +882,31 @@ class MpiCommSession(MpiSession):
         futures = self.submit(task, *args, **kwargs)
         return [future.result() for future in futures]
 
+    def release_exit_joins(self):
+        if self.mpi_pool is not None:
+            _abandon_mpi_pool_threads(self.mpi_pool)
+        if self._rank0_dispatcher is not None:
+            _abandon_thread_pool_threads(self._rank0_dispatcher.executor)
+        detached = getattr(self, '_detached_exit_threads', None)
+        if detached:
+            _abandon_exit_threads(list(detached))
+            detached.clear()
+        self._pool_dead = True
+
     def shutdown(self, wait=True):
+        if getattr(self, '_pool_dead', False):
+            wait = False
+        if not wait:
+            detached = getattr(self, '_detached_exit_threads', None)
+            if detached is None:
+                detached = weakref.WeakSet()
+                self._detached_exit_threads = detached
+            if self.mpi_pool is not None:
+                detached.update(_collect_mpi_pool_threads(self.mpi_pool))
+            if self._rank0_dispatcher is not None:
+                detached.update(
+                    _collect_thread_pool_threads(
+                        self._rank0_dispatcher.executor))
         # Only shutdown the mpi_pool if this instance created it
         # For shared global mpi_pool, we don't shut it down
         if self.mpi_pool is not None and self.owns_mpi_pool:

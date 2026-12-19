@@ -1276,12 +1276,11 @@ class GenerationExecutorProxy(GenerationExecutor):
             except Exception as e:  # noqa: BLE001 - best-effort cleanup
                 logger.debug(
                     f"MPI session exit-join release failed (ignored): {e!r}")
-        # Unlink any outstanding request-side SHM segments whose worker died
-        # before reading the queued frame. For RemoteMpiCommSessionClient,
-        # defer unlinking until remote worker death is confirmed so a local
-        # background error cannot delete SHM that a live worker has not read.
-        if self._should_unlink_pending_request_shm_on_reset():
-            self._cleanup_proxy_pending_shm()
+        # Unlink any outstanding request-side SHM segments whose worker did not
+        # consume the queued frame yet. All pending requests were failed above,
+        # so unlinking immediately avoids leaking proxy-PID segments in /dev/shm
+        # if rank 0 outlives this process.
+        self._cleanup_proxy_pending_shm()
 
     def _handle_worker_death(self, error: BaseException) -> None:
         """Event-driven worker-death handler.
@@ -3227,22 +3226,6 @@ class GenerationExecutorProxy(GenerationExecutor):
             return None
         return _RemoteSessionDeathCheck(session_ref)
 
-    def _defer_pending_request_shm(self) -> None:
-        if self._serve_engine_wire_mode == "off":
-            return
-        session_key = getattr(self, "_wire_session_key", None)
-        if session_key is None or sys is None or sys.is_finalizing():
-            return
-        from .zmq_wire import defer_proxy_pending_shm
-        defer_proxy_pending_shm(
-            getattr(self, "_frontend_id", 0),
-            session_key=session_key,
-            defer_until_worker_identity=getattr(self, "_rank0_process_identity",
-                                                None),
-            defer_until_futures=self._local_mpi_futures_snapshot(),
-            defer_until_death_check=self._remote_worker_death_check(),
-        )
-
     def _reset_proxy_wire_state(self,
                                 *,
                                 unlink_pending_shm: bool = True) -> None:
@@ -3255,23 +3238,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if sys is None or sys.is_finalizing():
                     return
                 from .zmq_wire import reset_proxy_wire_state
-                defer_identity = (None if unlink_pending_shm else getattr(
-                    self, "_rank0_process_identity", None))
-                defer_futures = (None if unlink_pending_shm else
-                                 self._local_mpi_futures_snapshot())
-                retain_undeferrable = (
-                    not unlink_pending_shm
-                    and not isinstance(self, GenerationExecutorFrontendProxy))
-                death_check = (self._remote_worker_death_check()
-                               if retain_undeferrable else None)
-                reset_proxy_wire_state(
-                    getattr(self, "_frontend_id", 0),
-                    session_key=session_key,
-                    unlink_pending_shm=unlink_pending_shm,
-                    defer_until_worker_identity=defer_identity,
-                    defer_until_futures=defer_futures,
-                    retain_pending_if_undeferrable=retain_undeferrable,
-                    defer_until_death_check=death_check)
+                reset_proxy_wire_state(getattr(self, "_frontend_id", 0),
+                                       session_key=session_key,
+                                       unlink_pending_shm=unlink_pending_shm)
 
     def _defer_worker_response_shm_sweep(self) -> bool:
         if self._serve_engine_wire_mode == "off":
@@ -3444,25 +3413,6 @@ class GenerationExecutorProxy(GenerationExecutor):
             return True
         return False
 
-    def _should_unlink_pending_request_shm_on_reset(self) -> bool:
-        """Whether resetting wire state may unlink unacknowledged request SHM.
-
-        Preserve unread request SHM while rank 0 may still be alive and
-        draining queued protobuf frames (both for ``RemoteMpiCommSessionClient``,
-        where ``RemoteWorkerDeath`` carries no rank ID, and for local MPI
-        sessions while any ``mpi_futures`` remain pending). Unlink immediately
-        once rank 0 exit is confirmed or all local MPI futures have completed.
-        """
-        session = getattr(self, "mpi_session", None)
-        if isinstance(session, RemoteMpiCommSessionClient):
-            return self._is_remote_rank0_considered_dead()
-        if self._is_rank0_confirmed_dead():
-            return True
-        mpi_futures = getattr(self, "mpi_futures", None)
-        if mpi_futures:
-            return all(f.done() for f in mpi_futures)
-        return True
-
     def _try_deliver_pending_shutdown_sentinel(
             self,
             *,
@@ -3547,11 +3497,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         if request_closed:
             self._cleanup_multi_frontend_ipc_dir()
         if not self._sentinel_retry_required():
-            self._reset_proxy_wire_state(
-                unlink_pending_shm=self.
-                _should_unlink_pending_request_shm_on_reset())
+            self._reset_proxy_wire_state()
         else:
-            self._defer_pending_request_shm()
+            self._cleanup_proxy_pending_shm()
         response_shm_swept = self._maybe_sweep_worker_response_shm(
             dispatcher_still_alive=dispatcher_still_alive)
         deferred_sentinel_err = self._consume_shutdown_sentinel_error()
@@ -3611,15 +3559,14 @@ class GenerationExecutorProxy(GenerationExecutor):
         return False
 
     def _reclaim_retained_remote_shm_if_dead(self) -> bool:
-        """Reclaim retained undeferrable remote wire SHM once a late worker death arrives.
+        """Reclaim retained undeferrable remote response SHM once a late worker death arrives.
 
         When rank 0 is unmonitorable (e.g., ``pid_namespace=None`` or cross-host), a
         healthy shutdown delivers the quit sentinel and marks ``_shutdown_complete=True``
-        while retaining unread request SHM and any response SHM token rather than
-        unlinking them prematurely. Subsequent ``shutdown()`` calls (explicit,
-        ``__del__``, or ``atexit``) run this hook so that if a late
-        ``RemoteWorkerDeath`` arrives, retained SHM is reclaimed without re-running
-        completed teardown or raising on an idempotent call.
+        while retaining any response SHM token rather than sweeping it prematurely.
+        Subsequent ``shutdown()`` calls (explicit, ``__del__``, or ``atexit``) run this
+        hook so that if a late ``RemoteWorkerDeath`` arrives, retained response SHM is
+        reclaimed without re-running completed teardown or raising on an idempotent call.
         """
         if (getattr(self, "_serve_engine_wire_mode", "off") == "off"
                 and not getattr(self, "_worker_response_shm_token", None)):
@@ -3632,18 +3579,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         can_sweep_token = getattr(self, "_num_frontends", 1) <= 1
         token = (getattr(self, "_worker_response_shm_token", None)
                  if can_sweep_token else None)
-        has_token = bool(token)
-        session_key = getattr(self, "_wire_session_key", None)
-        has_pending = False
-        if session_key is not None and self._serve_engine_wire_mode != "off":
-            from .zmq_wire import has_proxy_pending_shm
-            has_pending = has_proxy_pending_shm(getattr(self, "_frontend_id",
-                                                        0),
-                                                session_key=session_key)
-        if not has_token and not has_pending:
+        if not token:
             return False
-        if (has_token and not has_pending
-                and not self._is_remote_rank0_considered_dead()
+        if (not self._is_remote_rank0_considered_dead()
                 and getattr(session, "_worker_death", None) is None):
             from .zmq_wire import has_response_shm_token_files
             if not has_response_shm_token_files(token):
@@ -3651,16 +3589,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         if not self._is_remote_rank0_considered_dead():
             self._observe_remote_worker_death_nonconsuming()
         if not self._is_remote_rank0_considered_dead():
-            if has_token:
-                from .zmq_wire import \
-                    retain_undeferrable_response_shm_token_if_present
-                retain_undeferrable_response_shm_token_if_present(
-                    token, self._remote_worker_death_check())
+            from .zmq_wire import \
+                retain_undeferrable_response_shm_token_if_present
+            retain_undeferrable_response_shm_token_if_present(
+                token, self._remote_worker_death_check())
             return False
-        if has_pending:
-            self._reset_proxy_wire_state(unlink_pending_shm=True)
-        if has_token:
-            self._sweep_worker_response_shm()
+        self._sweep_worker_response_shm()
         return True
 
     def _shutdown_locked(self):

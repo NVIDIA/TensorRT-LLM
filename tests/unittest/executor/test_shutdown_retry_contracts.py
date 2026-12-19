@@ -451,11 +451,71 @@ class _RpcClient:
 
 
 def _rpc_proxy(per_layer_dynamic=True):
+    import atexit
     import concurrent.futures
+    import copy
     import os
+    import sys
     import time
-    from typing import Any, Optional
+    from typing import Any, List, Optional, Tuple
 
+    detach_exc_fn = _extract_function(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
+        "_detach_future_exception",
+        {"copy": copy},
+    )
+    collect_mpi = _extract_function(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "_collect_mpi_pool_threads",
+        {"Tuple": Tuple, "threading": threading},
+    )
+    collect_tp = _extract_function(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "_collect_thread_pool_threads",
+        {"Tuple": Tuple, "threading": threading},
+    )
+    collect_session = _extract_function(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "_collect_session_exit_threads",
+        {
+            "List": List,
+            "Tuple": Tuple,
+            "threading": threading,
+            "_collect_mpi_pool_threads": collect_mpi,
+            "_collect_thread_pool_threads": collect_tp,
+        },
+    )
+    abandon_exit_threads = _extract_function(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "_abandon_exit_threads",
+        {
+            "sys": sys,
+            "threading": threading,
+            "logger": SimpleNamespace(debug=lambda *args, **kwargs: None),
+        },
+    )
+    exit_handle_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
+        "_SharedPoolExitHandle",
+        {
+            "__init__",
+            "snapshot_session_threads",
+            "sync_pending",
+            "_drop_done_future",
+            "clear",
+            "release_at_exit",
+        },
+        {
+            "Any": Any,
+            "Optional": Optional,
+            "MpiSession": object,
+            "threading": threading,
+            "weakref": weakref,
+            "_collect_session_exit_threads": collect_session,
+            "_abandon_exit_threads": abandon_exit_threads,
+            "logger": SimpleNamespace(debug=lambda *args, **kwargs: None),
+        },
+    )
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
@@ -465,6 +525,8 @@ def _rpc_proxy(per_layer_dynamic=True):
             "_is_worker_process_gone",
             "_is_mpi_worker_world_dead",
             "_abandon_mpi_session",
+            "_register_shared_pool_exit_hook",
+            "_release_shared_pool_at_exit",
             "_wait_for_worker_futures",
             "shutdown",
             "_shutdown_rank_local",
@@ -473,9 +535,16 @@ def _rpc_proxy(per_layer_dynamic=True):
             "RpcExecutorMixin": _RpcExecutorMixin,
             "Any": Any,
             "Optional": Optional,
+            "atexit": atexit,
+            "weakref": weakref,
+            "_detach_future_exception": detach_exc_fn,
+            "_SharedPoolExitHandle": exit_handle_cls,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
-            "logger": SimpleNamespace(warning=lambda *args, **kwargs: None),
+            "logger": SimpleNamespace(
+                warning=lambda *args, **kwargs: None,
+                debug=lambda *args, **kwargs: None,
+            ),
             "os": os,
             "threading": threading,
             "concurrent": concurrent,
@@ -1222,6 +1291,531 @@ def test_rpc_rank_local_bounds_stuck_worker_future_after_send_success(
 
         session.shutdown(wait=True)
         fake_pool.shutdown.assert_called_once_with(wait=True)
+
+
+def test_rpc_rank_local_shared_session_releases_exit_joins_at_interpreter_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exit hook releases shared MPI pool exit joins across rank-local, collective, retry, GC, and MpiCommSession."""
+    import atexit
+    import concurrent.futures
+    import concurrent.futures.thread as cf_thread
+    import subprocess
+    import sys
+
+    # 1. Timed-out rank-local shared-session shutdown leaves pool live during normal execution.
+    #    A 1-time transient release_exit_joins() failure recovers within the exit hook itself;
+    #    a persistent failure preserves retry state for a subsequent attempt.
+    proxy = _rpc_proxy(per_layer_dynamic=False)
+    proxy._owns_mpi_session = False
+    proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    proxy.rpc_client = _RpcClient([])
+    proxy.rpc_client.close = Mock()
+    release_calls = 0
+
+    def _persistent_then_ok() -> None:
+        nonlocal release_calls
+        release_calls += 1
+        if release_calls <= 2:
+            raise RuntimeError("persistent release error")
+
+    session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=_persistent_then_ok,
+        check_worker_error=Mock(return_value=None),
+    )
+    proxy.mpi_session = session
+    stuck_future: concurrent.futures.Future = concurrent.futures.Future()
+    proxy.worker_futures = [stuck_future]
+
+    with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+        proxy.shutdown()
+    assert release_calls == 0
+    assert proxy._worker_futures_wait_pending is True
+    assert proxy.mpi_session is session
+
+    # Persistent failure (both attempts raise) -> preserves worker_futures and retry flags.
+    proxy._release_shared_pool_at_exit()
+    assert release_calls == 2
+    assert proxy.worker_futures == [stuck_future]
+    assert proxy._worker_futures_wait_pending is True
+
+    # Next invocation succeeds and clears pending state; subsequent call is an idempotent no-op.
+    proxy._release_shared_pool_at_exit()
+    assert release_calls == 3
+    session.abandon.assert_not_called()
+    session.shutdown.assert_not_called()
+    assert proxy.mpi_session is session
+    assert proxy.worker_futures == []
+    assert not proxy._worker_futures_wait_pending
+    assert not proxy._remote_shutdown_pending
+
+    proxy._release_shared_pool_at_exit()
+    assert release_calls == 3
+
+    # 1b. Single transient failure recovers automatically within one exit hook call.
+    flaky_proxy = _rpc_proxy(per_layer_dynamic=False)
+    flaky_proxy._owns_mpi_session = False
+    flaky_proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    flaky_proxy.rpc_client = _RpcClient([])
+    flaky_proxy.rpc_client.close = Mock()
+    flaky_calls = 0
+
+    def _flaky_once() -> None:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        if flaky_calls == 1:
+            raise RuntimeError("transient release error")
+
+    flaky_proxy.mpi_session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=_flaky_once,
+        check_worker_error=Mock(return_value=None),
+    )
+    flaky_proxy.worker_futures = [concurrent.futures.Future()]
+    with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+        flaky_proxy.shutdown()
+    flaky_proxy._release_shared_pool_at_exit()
+    assert flaky_calls == 2
+    assert flaky_proxy.worker_futures == []
+    assert not flaky_proxy._worker_futures_wait_pending
+
+    # 2. Collective shutdown RPC timeout clears _shutdown_event for retry, yet exit hook
+    #    still releases shared-pool exit joins because _shutdown_started remains True.
+    coll_proxy = _rpc_proxy(per_layer_dynamic=True)
+    coll_proxy._owns_mpi_session = False
+    coll_proxy.rpc_client = _RpcClient([], shutdown_error=TimeoutError("cleanup hung"))
+    coll_session = SimpleNamespace(release_exit_joins=Mock())
+    coll_proxy.mpi_session = coll_session
+    coll_proxy.worker_futures = [concurrent.futures.Future()]
+    with pytest.raises(TimeoutError, match="cleanup hung"):
+        coll_proxy.shutdown()
+    assert not coll_proxy._shutdown_event.is_set()
+    assert coll_proxy._shutdown_started is True
+    coll_proxy._release_shared_pool_at_exit()
+    coll_session.release_exit_joins.assert_called_once()
+    assert coll_proxy.worker_futures == []
+
+    # 2b. Collective shutdown post-commit wedged worker future is bounded by
+    #     _WORKER_SHUTDOWN_TIMEOUT_S (does not block forever) and preserves shared session
+    #     for retry or exit-join release.
+    coll_stuck = _rpc_proxy(per_layer_dynamic=True)
+    coll_stuck._owns_mpi_session = False
+    coll_stuck._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    coll_stuck.rpc_client = _RpcClient([])
+    coll_stuck.rpc_client.close = Mock()
+    coll_stuck_session = SimpleNamespace(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        check_worker_error=Mock(return_value=None),
+    )
+    coll_stuck.mpi_session = coll_stuck_session
+    coll_stuck.worker_futures = [concurrent.futures.Future()]
+    with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+        coll_stuck.shutdown()
+    assert coll_stuck.mpi_session is coll_stuck_session
+    assert coll_stuck._worker_futures_wait_pending is True
+    coll_stuck._release_shared_pool_at_exit()
+    coll_stuck_session.release_exit_joins.assert_called_once()
+    assert coll_stuck.worker_futures == []
+
+    # 3. Healthy shared session (shutdown not started, or worker futures finished) is untouched.
+    healthy = _rpc_proxy(per_layer_dynamic=False)
+    healthy._owns_mpi_session = False
+    healthy_session = SimpleNamespace(release_exit_joins=Mock())
+    healthy.mpi_session = healthy_session
+    healthy.worker_futures = [concurrent.futures.Future()]
+    healthy._release_shared_pool_at_exit()
+    healthy_session.release_exit_joins.assert_not_called()
+
+    done_fut: concurrent.futures.Future = concurrent.futures.Future()
+    done_fut.set_result(None)
+    healthy._shutdown_event.set()
+    healthy.worker_futures = [done_fut]
+    healthy._release_shared_pool_at_exit()
+    healthy_session.release_exit_joins.assert_not_called()
+
+    # 4. Weakref registration uses threading._register_atexit (falling back to atexit.register)
+    #    only for externally owned sessions, does NOT pin the proxy against GC (including via
+    #    RpcExecutorMixin.setup_mainloop()), still releases exit joins if GC'd after a timed-out
+    #    shutdown, and __init__ invokes it after launch_workers() and before _setup_mainloop_with_tasks().
+    registered: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        threading,
+        "_register_atexit",
+        lambda fn: registered.append(("threading", fn)),
+    )
+    monkeypatch.setattr(
+        atexit,
+        "register",
+        lambda fn, *args: registered.append(("atexit", (fn, args))),
+    )
+    owned = _rpc_proxy(per_layer_dynamic=False)
+    owned._owns_mpi_session = True
+    owned.mpi_session = healthy_session
+    owned._register_shared_pool_exit_hook()
+    assert registered == []
+
+    ephemeral = _rpc_proxy(per_layer_dynamic=False)
+    ephemeral._owns_mpi_session = False
+    ephemeral.mpi_session = healthy_session
+    ephemeral._register_shared_pool_exit_hook()
+    assert len(registered) == 1
+    assert registered[0][0] == "threading"
+    hook_fn = registered[0][1]
+    ephemeral_ref = weakref.ref(ephemeral)
+    del ephemeral
+    gc.collect()
+    assert ephemeral_ref() is None
+    # Healthy ephemeral proxy was GC'd without starting shutdown -> safe no-op.
+    hook_fn()
+    healthy_session.release_exit_joins.assert_not_called()
+
+    # Verify RpcExecutorMixin.setup_mainloop registers weakref atexit (never strong self.shutdown).
+    mixin_src = (_ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy_mixin.py").read_text()
+    assert "atexit.register(self.shutdown)" not in mixin_src
+    assert "atexit.register(_atexit_shutdown_rpc_proxy, weakref.ref(self))" in mixin_src
+
+    # Timed-out proxy GC'd before exit still releases exit joins on the surviving shared session.
+    registered.clear()
+
+    class _WeakSession(SimpleNamespace):
+        pass
+
+    gc_session = _WeakSession(
+        shutdown=Mock(),
+        abandon=Mock(),
+        release_exit_joins=Mock(),
+        check_worker_error=Mock(return_value=None),
+    )
+    gc_proxy = _rpc_proxy(per_layer_dynamic=False)
+    gc_proxy._owns_mpi_session = False
+    gc_proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+    gc_proxy.rpc_client = _RpcClient([])
+    gc_proxy.rpc_client.close = Mock()
+    gc_proxy.mpi_session = gc_session
+    gc_proxy.worker_futures = [concurrent.futures.Future()]
+    gc_proxy._register_shared_pool_exit_hook()
+    gc_hook = registered[0][1]
+    with pytest.raises(TimeoutError, match="RPC MPI worker future"):
+        gc_proxy.shutdown()
+    gc_proxy_ref = weakref.ref(gc_proxy)
+    del gc_proxy
+    gc.collect()
+    assert gc_proxy_ref() is None
+    gc_hook()
+    gc_session.release_exit_joins.assert_called_once()
+
+    registered.clear()
+    monkeypatch.delattr(threading, "_register_atexit")
+    healthy._register_shared_pool_exit_hook()
+    assert len(registered) == 1
+    assert registered[0][0] == "atexit"
+
+    init_tree = ast.parse((_ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py").read_text())
+    rpc_cls = next(
+        n
+        for n in init_tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "GenerationExecutorRpcProxy"
+    )
+    init_fn = next(
+        n for n in rpc_cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+    )
+    call_order = [
+        stmt.value.func.attr
+        for stmt in init_fn.body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and isinstance(stmt.value.func.value, ast.Name)
+        and stmt.value.func.value.id == "self"
+    ]
+    assert call_order.index("launch_workers") < call_order.index("_register_shared_pool_exit_hook")
+    assert call_order.index("_register_shared_pool_exit_hook") < call_order.index(
+        "_setup_mainloop_with_tasks"
+    )
+
+    # 5. Real MpiCommSession.release_exit_joins() deregisters both active and detached
+    #    (post-shutdown(wait=False)) mpi_pool and rank-0 ThreadPoolExecutor threads.
+    collect_mpi = _extract_function(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "_collect_mpi_pool_threads",
+        {"Tuple": tuple, "threading": threading},
+    )
+    collect_tp = _extract_function(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "_collect_thread_pool_threads",
+        {"Tuple": tuple, "threading": threading},
+    )
+    abandon_exit_threads = _extract_function(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "_abandon_exit_threads",
+        {
+            "sys": sys,
+            "threading": threading,
+            "logger": SimpleNamespace(debug=lambda *args, **kwargs: None),
+        },
+    )
+    mpi_comm_session_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "MpiCommSession",
+        {"release_exit_joins", "shutdown"},
+        {
+            "weakref": weakref,
+            "logger": SimpleNamespace(info=lambda *args, **kwargs: None),
+            "futures_wait": concurrent.futures.wait,
+            "_collect_mpi_pool_threads": collect_mpi,
+            "_collect_thread_pool_threads": collect_tp,
+            "_abandon_exit_threads": abandon_exit_threads,
+            "_abandon_mpi_pool_threads": lambda pool: abandon_exit_threads(collect_mpi(pool)),
+            "_abandon_thread_pool_threads": lambda ex: abandon_exit_threads(collect_tp(ex)),
+        },
+    )
+    rank0_started = threading.Event()
+    rank0_release = threading.Event()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        rank0_fut = executor.submit(lambda: (rank0_started.set(), rank0_release.wait(timeout=5.0)))
+        assert rank0_started.wait(timeout=2.0)
+        worker_threads = tuple(executor._threads)
+        assert worker_threads
+        assert any(t in cf_thread._threads_queues for t in worker_threads)
+
+        fake_mpi_pool = SimpleNamespace(shutdown=Mock())
+        comm_session = mpi_comm_session_cls()
+        comm_session.n_workers = 2
+        comm_session.mpi_pool = fake_mpi_pool
+        comm_session.owns_mpi_pool = True
+        comm_session._rank0_dispatcher = SimpleNamespace(executor=executor)
+        comm_session._rank0_futures = {rank0_fut}
+
+        # Owner calls shutdown(wait=False) BEFORE release_exit_joins() -> detached threads
+        # remain tracked and are deregistered when release_exit_joins() runs.
+        comm_session.shutdown(wait=False)
+        fake_mpi_pool.shutdown.assert_called_once_with(wait=False)
+        assert comm_session.mpi_pool is None
+        assert comm_session._rank0_dispatcher is None
+        assert any(t in cf_thread._threads_queues for t in worker_threads)
+
+        comm_session.release_exit_joins()
+        assert comm_session._pool_dead is True
+        assert all(t not in cf_thread._threads_queues for t in worker_threads)
+    finally:
+        rank0_release.set()
+        executor.shutdown(wait=True)
+
+    # 6. Real subprocess interpreter-exit verification across open session, pre-closed
+    #    session (shutdown(wait=False)), 1-time flaky release_exit_joins(), post-timeout proxy GC,
+    #    simultaneous session shutdown + proxy & session GC ("both"), and failed-future exception
+    #    traceback GC ("error").
+    sub_code = f"""
+import ast, concurrent.futures, gc, pathlib, sys, threading, time, weakref
+from types import SimpleNamespace
+from typing import Any, List, Optional, Tuple
+from unittest.mock import Mock
+
+root = pathlib.Path({str(_ROOT)!r})
+def load_defs(path, names, ns):
+    tree = ast.parse((root / path).read_text())
+    selected = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
+    mod = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, str(path), 'exec'), ns)
+    return ns
+
+ns = {{
+    'sys': sys, 'threading': threading, 'weakref': weakref, 'List': List, 'Tuple': Tuple,
+    'logger': SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None),
+    'futures_wait': concurrent.futures.wait,
+}}
+load_defs('tensorrt_llm/executor/mpi_session.py', {{
+    '_collect_mpi_pool_threads', '_collect_thread_pool_threads', '_collect_session_exit_threads',
+    '_abandon_exit_threads', '_abandon_mpi_pool_threads', '_abandon_thread_pool_threads',
+}}, ns)
+tree = ast.parse((root / 'tensorrt_llm/executor/mpi_session.py').read_text())
+comm_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MpiCommSession')
+comm_cls.bases = []
+comm_cls.body = [
+    n for n in comm_cls.body
+    if isinstance(n, ast.FunctionDef) and n.name in {{'release_exit_joins', 'shutdown'}}
+]
+exec(compile(ast.Module(body=[comm_cls], type_ignores=[]), 'mpi_session.py', 'exec'), ns)
+MpiCommSession = ns['MpiCommSession']
+
+import atexit, copy, os
+mode = sys.argv[1]
+collective_modes = (
+    'collective_error',
+    'collective_retry_error',
+    'collective_mixed_retry_error',
+)
+pns = {{
+    'Any': Any, 'Optional': Optional, 'MpiSession': object, 'atexit': atexit, 'copy': copy, 'weakref': weakref,
+    'os': os, 'threading': threading, 'concurrent': concurrent, 'time': time,
+    '_collect_session_exit_threads': ns['_collect_session_exit_threads'],
+    '_abandon_exit_threads': ns['_abandon_exit_threads'],
+    'uses_collective_shutdown': lambda _args: mode in collective_modes,
+    'logger_debug': lambda *a, **k: None,
+    'logger': SimpleNamespace(warning=lambda *a, **k: None, debug=lambda *a, **k: None),
+}}
+load_defs(
+    'tensorrt_llm/llmapi/engine_client/rpc_proxy.py',
+    {{'_detach_future_exception', '_SharedPoolExitHandle'}},
+    pns,
+)
+ptree = ast.parse((root / 'tensorrt_llm/llmapi/engine_client/rpc_proxy.py').read_text())
+pcls = next(n for n in ptree.body if isinstance(n, ast.ClassDef) and n.name == 'GenerationExecutorRpcProxy')
+pcls.bases = []
+keep = {{
+    '_uses_collective_shutdown', 'shutdown_remote', '_is_worker_process_gone',
+    '_is_mpi_worker_world_dead', '_abandon_mpi_session', '_register_shared_pool_exit_hook',
+    '_release_shared_pool_at_exit', '_wait_for_worker_futures', 'shutdown', '_shutdown_rank_local',
+}}
+pcls.body = [n for n in pcls.body if isinstance(n, ast.FunctionDef) and n.name in keep]
+exec(compile(ast.Module(body=[pcls], type_ignores=[]), 'rpc_proxy.py', 'exec'), pns)
+Proxy = pns['GenerationExecutorRpcProxy']
+Proxy._COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
+Proxy._RANK_LOCAL_SHUTDOWN_TIMEOUT_S = 30.0
+Proxy._WORKER_SHUTDOWN_TIMEOUT_S = 0.02
+
+started = threading.Event()
+ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+if mode in ('error', 'collective_error'):
+    fut = ex.submit(started.set)
+    fut.result()
+    fut = concurrent.futures.Future()
+    fut.set_exception(RuntimeError('worker failed'))
+elif mode in ('collective_retry_error', 'collective_mixed_retry_error'):
+    fut = ex.submit(started.set)
+    fut.result()
+    fut = concurrent.futures.Future()
+    second = concurrent.futures.Future() if mode == 'collective_mixed_retry_error' else None
+else:
+    fut = ex.submit(lambda: (started.set(), threading.Event().wait()))
+    assert started.wait(timeout=2.0)
+
+s = MpiCommSession()
+s.n_workers = 2
+s.mpi_pool = SimpleNamespace(shutdown=lambda wait=True: None)
+s.owns_mpi_pool = True
+s._rank0_dispatcher = SimpleNamespace(executor=ex)
+s._rank0_futures = {{fut, second}} if mode == 'collective_mixed_retry_error' else {{fut}}
+s.check_worker_error = lambda: None
+
+p = Proxy()
+p.llm_args = SimpleNamespace()
+p._shutdown_event = threading.Event()
+p._shutdown_lock = threading.Lock()
+p._get_shutdown_lock = lambda: p._shutdown_lock
+p._close_request_admission = lambda: None
+p._close_rpc_client = lambda: None
+p._rpc_client_close_pending = False
+p.main_loop = None
+p.main_loop_task_obj = None
+p.main_loop_thread = None
+p._owns_mpi_session = False
+p.mpi_session = s
+p.worker_futures = [fut, second] if mode == 'collective_mixed_retry_error' else [fut]
+p.rpc_client = SimpleNamespace(
+    shutdown=lambda: SimpleNamespace(remote=lambda **k: None),
+    commit_shutdown=lambda: SimpleNamespace(remote=lambda **k: None),
+    close=lambda: None,
+)
+p._register_shared_pool_exit_hook()
+if mode == 'collective_error':
+    try:
+        p.shutdown()
+        raise AssertionError('expected RuntimeError')
+    except RuntimeError as exc:
+        assert str(exc) == 'worker failed'
+elif mode == 'collective_retry_error':
+    try:
+        p.shutdown()
+        raise AssertionError('expected TimeoutError')
+    except TimeoutError:
+        pass
+    fut.set_exception(RuntimeError('worker failed'))
+    try:
+        p.shutdown()
+        raise AssertionError('expected RuntimeError on retry')
+    except RuntimeError as exc:
+        assert str(exc) == 'worker failed'
+    assert p.mpi_session is None
+elif mode == 'collective_mixed_retry_error':
+    try:
+        p.shutdown()
+        raise AssertionError('expected TimeoutError on attempt 1')
+    except TimeoutError:
+        pass
+    fut.set_exception(RuntimeError('worker failed'))
+    try:
+        p.shutdown()
+        raise AssertionError('expected TimeoutError on retry 1 while second pending')
+    except TimeoutError:
+        pass
+    second.set_result(None)
+    try:
+        p.shutdown()
+        raise AssertionError('expected deferred RuntimeError on retry 2')
+    except RuntimeError as exc:
+        assert str(exc) == 'worker failed'
+    assert p.mpi_session is None
+    p.shutdown()  # subsequent idempotent shutdown succeeds cleanly
+else:
+    try:
+        p.shutdown()
+    except TimeoutError:
+        pass
+
+if mode == 'closed':
+    s.shutdown(wait=False)
+elif mode == 'flaky':
+    orig_release = s.release_exit_joins
+    def _flaky():
+        s.release_exit_joins = orig_release
+        raise RuntimeError('transient exit failure')
+    s.release_exit_joins = _flaky
+elif mode == 'gc':
+    ref = weakref.ref(p)
+    del p
+    gc.collect()
+    assert ref() is None
+elif mode == 'both':
+    s.shutdown(wait=False)
+    p_ref = weakref.ref(p)
+    s_ref = weakref.ref(s)
+    del p, s
+    gc.collect()
+    assert p_ref() is None and s_ref() is None
+elif mode in ('error', 'collective_error', 'collective_retry_error', 'collective_mixed_retry_error'):
+    p_ref = weakref.ref(p)
+    del p, fut
+    gc.collect()
+    assert p_ref() is None, 'failed future traceback must not pin proxy'
+    ex.shutdown(wait=True)
+"""
+    for mode in (
+        "open",
+        "closed",
+        "flaky",
+        "gc",
+        "both",
+        "error",
+        "collective_error",
+        "collective_retry_error",
+        "collective_mixed_retry_error",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", sub_code, mode],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        assert proc.returncode == 0, f"mode={mode} rc={proc.returncode} stderr={proc.stderr}"
 
 
 def test_rpc_rank_local_shared_session_concurrent_retry_preserves_failed_release_exit_joins() -> (

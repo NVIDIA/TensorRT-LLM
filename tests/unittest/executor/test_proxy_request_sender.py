@@ -3959,8 +3959,8 @@ def test_proxy_shutdown_sender_sentinel_error_survives_error_monitor_drain(monke
 
 
 @pytest.mark.cpu_only
-def test_proxy_shutdown_remote_mpi_late_sender_exit_preserves_retry_and_pending_shm(monkeypatch):
-    """Late _RequestSender exit under Remote MPI HWM keeps request_queue & pending SHM alive for retry."""
+def test_proxy_shutdown_remote_mpi_late_sender_exit_preserves_retry(monkeypatch):
+    """Late _RequestSender exit under Remote MPI HWM keeps request_queue & wire sequence state for retry."""
     import zmq
 
     from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
@@ -4061,7 +4061,7 @@ def test_proxy_shutdown_remote_mpi_late_sender_exit_preserves_retry_and_pending_
     assert proxy._request_queue_closed is False
     assert proxy._shutdown_complete is False
     assert "request_queue_closed" not in events
-    # Wire state (including pending request SHM) must NOT be unlinked while retry remains pending.
+    # Wire sequence state must NOT be reset while retry remains pending.
     assert reset_calls == 0
 
     # Once peer drains, retry shutdown() delivers the sentinel, closes the lane, and resets wire state.
@@ -4086,19 +4086,22 @@ def test_proxy_shutdown_remote_mpi_late_sender_exit_preserves_retry_and_pending_
         "rank0_sigkilled_without_remote_death_notice",
     ],
 )
-def test_proxy_shutdown_remote_mpi_preserves_unread_request_shm_until_worker_death(
+def test_proxy_shutdown_remote_mpi_unlinks_request_shm_and_defers_response_shm(
     monkeypatch, scenario
 ):
-    """Strict-mode Remote MPI preserves unread request SHM until rank 0 exits, then reclaims it.
+    """Strict-mode Remote MPI unlinks unread request SHM at shutdown and defers response SHM until rank 0 exits.
 
     Exercises real ``_register_worker_processes`` under ``RemoteMpiCommSessionClient`` where
     ``_can_monitor_worker_processes()`` is False, proving:
-    - Live rank 0 preserves unread SHM and parks ownership for deferred reclamation.
+    - Unread request SHM is unlinked immediately at shutdown so proxy-PID segments cannot leak
+      in ``/dev/shm`` if rank 0 outlives this process.
+    - Live rank 0 preserves worker response SHM and parks its token for deferred reclamation.
     - Non-zero rank death with successful sentinel still polls ``check_worker_error()``,
-      surfaces remote death, preserves SHM while rank 0 is alive, and reclaims it once rank 0 exits.
-    - Confirmed rank-0 exit before shutdown reclaims SHM immediately without manual flags.
+      surfaces remote death, preserves response SHM while rank 0 is alive, and sweeps it once
+      rank 0 exits.
+    - Confirmed rank-0 exit before shutdown reclaims request + response SHM immediately.
     - Confirmed rank-0 exit even WITHOUT a RemoteWorkerDeath notice stops sentinel retries,
-      closes request_queue, and reclaims unread SHM immediately.
+      closes request_queue, and reclaims unread request + response SHM immediately.
     """
     import subprocess
     import sys
@@ -4185,8 +4188,8 @@ def test_proxy_shutdown_remote_mpi_preserves_unread_request_shm_until_worker_dea
         proxy._fatal_error = None
         proxy._error_queue = queue.Queue()
         if scenario == "live_local_error":
-            # A local background error drained during shutdown must NOT unlink
-            # unread request SHM while the remote MPI worker is still alive.
+            # A local background error drained during shutdown unlinks unread request SHM
+            # immediately while preserving worker response SHM while rank 0 is still alive.
             proxy._error_queue.put_nowait(RuntimeError("local dispatch warning"))
         proxy._serve_engine_wire_mode = "strict"
         proxy._frontend_id = 0
@@ -4247,7 +4250,8 @@ def test_proxy_shutdown_remote_mpi_preserves_unread_request_shm_until_worker_dea
             assert not response_shm_path.exists()
         elif scenario == "remote_rank1_death_then_rank0_exits":
             # Sentinel succeeded, yet shutdown() still polls check_worker_error(),
-            # surfaces remote death, and preserves SHM while rank 0 is still alive.
+            # surfaces remote death, unlinks unread request SHM immediately, and
+            # preserves worker response SHM while rank 0 is still alive.
             with pytest.raises(
                 RuntimeError, match="remote rank 1 died while rank 0 still draining"
             ):
@@ -4255,25 +4259,20 @@ def test_proxy_shutdown_remote_mpi_preserves_unread_request_shm_until_worker_dea
             assert death_checks >= 1
             assert proxy._shutdown_complete is True
             assert proxy._remote_worker_dead is True
-            assert shm_path.exists()
+            assert not shm_path.exists()
             assert response_shm_path.exists()
-            assert rank0_identity in proxy_wire._DEFERRED_REMOTE_SHM
             assert rank0_identity in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
             # Once the remote server aborts rank 0, the event-driven daemon reaper
-            # automatically unlinks BOTH deferred request SHM and response SHM without any manual reap call.
+            # automatically sweeps deferred response SHM without any manual reap call.
             child.terminate()
             child.wait(timeout=5)
             deadline = time.monotonic() + 5.0
             while (
-                shm_path.exists()
-                or response_shm_path.exists()
-                or rank0_identity in proxy_wire._DEFERRED_REMOTE_SHM
+                response_shm_path.exists()
                 or rank0_identity in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
             ) and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert not shm_path.exists()
             assert not response_shm_path.exists()
-            assert rank0_identity not in proxy_wire._DEFERRED_REMOTE_SHM
             assert rank0_identity not in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
         else:
             with pytest.raises(RuntimeError, match="local dispatch warning"):
@@ -4281,18 +4280,7 @@ def test_proxy_shutdown_remote_mpi_preserves_unread_request_shm_until_worker_dea
             assert death_checks >= 1
             assert proxy._shutdown_complete is True
             assert proxy._remote_worker_dead is False
-            assert shm_path.exists()
-            assert response_shm_path.exists()
-            assert rank0_identity in proxy_wire._DEFERRED_REMOTE_SHM
-            assert rank0_identity in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
-            # Simulate rank 0 consuming & unlinking request SHM while staying alive:
-            # request SHM record is pruned automatically while response SHM stays deferred
-            # until rank 0 exits.
-            shm_path.unlink()
-            deadline = time.monotonic() + 5.0
-            while rank0_identity in proxy_wire._DEFERRED_REMOTE_SHM and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert rank0_identity not in proxy_wire._DEFERRED_REMOTE_SHM
+            assert not shm_path.exists()
             assert response_shm_path.exists()
             assert rank0_identity in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
             # Once rank 0 exits later, response SHM is automatically swept too.
@@ -4502,8 +4490,8 @@ def test_proxy_shutdown_late_local_rank0_exit_clears_stale_sentinel_timeout(
             assert queue_closed is True
             assert proxy._shutdown_sentinel_pending is False
             assert proxy._shutdown_complete is True
-            # Rank 0 is still alive so SHM remains preserved and deferred to reaper.
-            assert shm_path.exists()
+            # Request SHM is unlinked at shutdown; response SHM remains deferred while rank 0 is alive.
+            assert not shm_path.exists()
             assert response_shm_path.exists()
         else:
             proxy.shutdown()
@@ -4557,14 +4545,15 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
         id_b = capture_worker_process_identity(rank=0, pid=child_b.pid)
         monkeypatch.setattr(proxy_wire, "_DEFERRED_SHM_REAP_POLL_S", 0.05)
 
-        # Part 1: Transient unlink OSError on shm_name_a must not kill the reaper;
-        # next iteration succeeds and ALSO sweeps standalone response-only token.
+        # Part 1: Transient unlink OSError on shm_name_a requeues into the reaper and
+        # must not kill the reaper; a subsequent iteration succeeds and ALSO sweeps
+        # standalone response-only token once child_a exits.
         orig_unlink = wc.unlink_shm
-        fail_once = {"failed": False}
+        fail_count = {"n": 0}
 
         def _flaky_unlink(loc):
-            if loc.name == shm_name_a and not fail_once["failed"]:
-                fail_once["failed"] = True
+            if loc.name == shm_name_a and fail_count["n"] < 2:
+                fail_count["n"] += 1
                 raise OSError("transient unlink failure")
             return orig_unlink(loc)
 
@@ -4574,9 +4563,7 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
             1,
             [proxy_wire.pb.common_pb2.ShmLocation(name=shm_name_a, offset=0, size=64)],
         )
-        proxy_wire.reset_proxy_wire_state(
-            0, session_key=session_a, unlink_pending_shm=False, defer_until_worker_identity=id_a
-        )
+        assert proxy_wire.cleanup_proxy_pending_shm(0, session_key=session_a) == 0
         assert proxy_wire.defer_remote_response_shm_sweep(resp_only_token, id_a) is True
         child_a.terminate()
         child_a.wait(timeout=5)
@@ -4584,11 +4571,11 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
         while (
             shm_path_a.exists()
             or resp_only_path.exists()
-            or id_a in proxy_wire._DEFERRED_REMOTE_SHM
+            or () in proxy_wire._DEFERRED_FUTURE_SHM
             or id_a in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
         ) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert fail_once["failed"] is True
+        assert fail_count["n"] == 2
         assert not shm_path_a.exists()
         assert not resp_only_path.exists()
 
@@ -4596,9 +4583,13 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
         # reaper unlink instead of returning early before unlink completes.
         in_unlink = threading.Event()
         release_unlink = threading.Event()
+        b_calls = {"n": 0}
 
         def _blocking_unlink(loc):
             if loc.name == shm_name_b:
+                b_calls["n"] += 1
+                if b_calls["n"] == 1:
+                    raise OSError("transient unlink failure to requeue for reaper")
                 in_unlink.set()
                 release_unlink.wait(timeout=5.0)
             return orig_unlink(loc)
@@ -4609,11 +4600,7 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
             2,
             [proxy_wire.pb.common_pb2.ShmLocation(name=shm_name_b, offset=0, size=64)],
         )
-        proxy_wire.reset_proxy_wire_state(
-            0, session_key=session_b, unlink_pending_shm=False, defer_until_worker_identity=id_b
-        )
-        child_b.terminate()
-        child_b.wait(timeout=5)
+        assert proxy_wire.cleanup_proxy_pending_shm(0, session_key=session_b) == 0
         assert in_unlink.wait(timeout=5.0)
 
         atexit_done = threading.Event()
@@ -4629,7 +4616,7 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
         t.join(timeout=5.0)
         assert atexit_done.is_set()
         assert not shm_path_b.exists()
-        assert id_b not in proxy_wire._DEFERRED_REMOTE_SHM
+        assert () not in proxy_wire._DEFERRED_FUTURE_SHM
         assert proxy_wire._DEFERRED_SHM_ATEXIT_RUNNING is True
 
         # Part 3: Invalid SHM name (ValueError) must be dropped without blocking
@@ -4637,6 +4624,8 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
         # until a subsequent pass succeeds (with exponential backoff, no busy-loop).
         proxy_wire._DEFERRED_SHM_ATEXIT_RUNNING = False
         proxy_wire._DEFERRED_SHM_STOP_EVENT.clear()
+        child_b.terminate()
+        child_b.wait(timeout=5)
         resp_retry_path.write_bytes(b"d" * 64)
         bad_loc = proxy_wire.pb.common_pb2.ShmLocation(name="invalid/no_prefix", offset=0, size=1)
         monkeypatch.setattr(wc, "unlink_shm", orig_unlink)
@@ -4653,14 +4642,15 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
             return orig_sweep(token, raise_on_error=raise_on_error)
 
         monkeypatch.setattr(wc, "sweep_shm_token", _flaky_sweep)
-        with proxy_wire._PROXY_SEQ_LOCK:
-            proxy_wire._DEFERRED_REMOTE_SHM.setdefault(id_b, []).append(bad_loc)
+        proxy_wire._requeue_failed_unlink_locs(
+            [bad_loc], futures_tuple=(), worker_identity=None, exiting=False
+        )
         t_start = time.monotonic()
         assert proxy_wire.defer_remote_response_shm_sweep(resp_retry_token, id_b) is True
         deadline = time.monotonic() + 5.0
         while (
             resp_retry_path.exists()
-            or id_b in proxy_wire._DEFERRED_REMOTE_SHM
+            or () in proxy_wire._DEFERRED_FUTURE_SHM
             or id_b in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
         ) and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -4668,7 +4658,7 @@ def test_deferred_shm_reaper_atexit_coordination_and_transient_error_resilience(
         assert sweep_calls["count"] == 3
         assert elapsed >= 0.05  # backed off instead of tight busy-loop
         assert not resp_retry_path.exists()
-        assert id_b not in proxy_wire._DEFERRED_REMOTE_SHM
+        assert () not in proxy_wire._DEFERRED_FUTURE_SHM
         assert id_b not in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
     finally:
         for ch in (child_a, child_b):
@@ -5034,7 +5024,7 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
     """Covers four shutdown contracts across remote/local MPI and deferred SHM reaping.
 
     1. Remote non-zero rank death with monitorable living rank 0 keeps retrying HWM sentinel.
-    2. Local background error while mpi_futures are pending preserves unread strict request SHM.
+    2. Local background error while mpi_futures are pending unlinks unread strict request SHM.
     3. _engine_dead wait loop honors _ENGINE_DEAD_WAIT_TIMEOUT_S even when _request_send_lock is held.
     4. Last-session shutdown keeps _shutdown_complete=False on reaper start failure and retries cleanly.
     """
@@ -5124,7 +5114,7 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
         assert p1._shutdown_sentinel_dispatched is True
         assert p1._shutdown_complete is True
 
-        # (2) Local background error while mpi_futures pending preserves unread request SHM.
+        # (2) Local background error while mpi_futures pending unlinks unread request SHM immediately.
         loc_session_key = object()
         proxy_wire._track_pending_shm(
             proxy_wire._seq_state_key(0, session_key=loc_session_key),
@@ -5143,7 +5133,7 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
         p2.mpi_session = SimpleNamespace()
         p2.mpi_futures = [concurrent.futures.Future()]
         p2._mark_engine_dead(RuntimeError("local dispatcher failed"))
-        assert local_shm_path.exists()
+        assert not local_shm_path.exists()
         p2._shutdown_complete = True
 
         # (3) First shutdown() (doing_shutdown=False -> pre_shutdown()) AND retry
@@ -5278,11 +5268,19 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
         monkeypatch.setattr(threading.Thread, "start", _gated_reaper_start)
         monkeypatch.setattr(proxy_module, "_send_shutdown_sentinel", lambda *a, **kw: True)
 
-        # Multi-frontend path with only deferred request SHM (no response token sweep).
+        # Multi-frontend path with requeued failed-unlink SHM (no response token sweep).
         mf_shm_name = f"{wc._SHM_DEFAULT_PREFIX}mf_bg_{uuid.uuid4().hex[:12]}"
         mf_shm_path = wc._shm_path_for_name(mf_shm_name)
         mf_shm_path.write_bytes(b"m" * 64)
+        orig_unlink_4 = wc.unlink_shm
+
+        def _fail_mf_while_gated(loc):
+            if loc.name == mf_shm_name and not allow_reaper_start:
+                raise OSError("transient unlink failure on mf_shm_name")
+            return orig_unlink_4(loc)
+
         try:
+            monkeypatch.setattr(wc, "unlink_shm", _fail_mf_while_gated)
             mf_session_key = object()
             proxy_wire._track_pending_shm(
                 proxy_wire._seq_state_key(0, session_key=mf_session_key),
@@ -5325,7 +5323,11 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             allow_reaper_start = True
             p4_mf.shutdown()
             assert p4_mf._shutdown_complete is True
-            assert proxy_wire._DEFERRED_SHM_REAPER_THREAD is not None
+            deadline_mf = time.monotonic() + 3.0
+            while mf_shm_path.exists() and time.monotonic() < deadline_mf:
+                time.sleep(0.02)
+            assert not mf_shm_path.exists()
+            monkeypatch.setattr(wc, "unlink_shm", orig_unlink_4)
 
             # Reset reaper state for single-frontend + response token verification.
             proxy_wire._atexit_reap_deferred_shm()
@@ -5372,22 +5374,20 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             assert p4._shutdown_complete is True
             assert proxy_wire._DEFERRED_SHM_REAPER_THREAD is not None
 
-            # Killing rank 0 lets the recovered reaper clean up request and response SHM.
+            # Killing rank 0 lets the recovered reaper clean up deferred response SHM.
             child.kill()
             child.wait(timeout=5)
             deadline = time.monotonic() + 3.0
-            while (
-                local_shm_path.exists() or resp_path.exists() or mf_shm_path.exists()
-            ) and time.monotonic() < deadline:
+            while resp_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert not local_shm_path.exists()
             assert not resp_path.exists()
-            assert not mf_shm_path.exists()
         finally:
+            monkeypatch.setattr(wc, "unlink_shm", orig_unlink_4)
             mf_shm_path.unlink(missing_ok=True)
 
-        # (5) Local same-PID rank 0 (MpiCommSession): deferred request + response SHM are
-        # reclaimed once pending local mpi_futures complete, even though host PID stays alive.
+        # (5) Local same-PID rank 0 (MpiCommSession): unread request SHM is unlinked at
+        # shutdown while deferred response SHM is reclaimed once pending local mpi_futures
+        # complete, even though host PID stays alive.
         same_pid_req_name = f"{wc._SHM_DEFAULT_PREFIX}samepid_req_{uuid.uuid4().hex[:10]}"
         same_pid_req_path = wc._shm_path_for_name(same_pid_req_name)
         same_pid_req_path.write_bytes(b"s" * 64)
@@ -5432,54 +5432,38 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
 
             p5.shutdown()
             assert p5._shutdown_complete is True
-            # Still alive while future has not completed.
-            assert same_pid_req_path.exists()
+            # Request SHM is unlinked at shutdown; response SHM stays deferred until future finishes.
+            assert not same_pid_req_path.exists()
             assert same_pid_resp_path.exists()
 
-            # Once local MPI future finishes after shutdown(), both SHM artifacts are reclaimed.
+            # Once local MPI future finishes after shutdown(), response SHM is reclaimed.
             delayed_fut.set_result(None)
             deadline = time.monotonic() + 3.0
-            while (
-                same_pid_req_path.exists() or same_pid_resp_path.exists()
-            ) and time.monotonic() < deadline:
+            while same_pid_resp_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert not same_pid_req_path.exists()
             assert not same_pid_resp_path.exists()
 
-            # (5b) Race where last local MPI future completes between unlink decision and
+            # (5b) Race where last local MPI future completes between sweep decision and
             # deferred registration: stable futures snapshot still reclaims immediately and
-            # does not strand SHM in _DEFERRED_REMOTE_SHM[same_pid].
-            race_req_name = f"{wc._SHM_DEFAULT_PREFIX}race_req_{uuid.uuid4().hex[:10]}"
-            race_req_path = wc._shm_path_for_name(race_req_name)
-            race_req_path.write_bytes(b"u" * 64)
+            # does not strand tokens in _DEFERRED_REMOTE_RESPONSE_TOKENS[same_pid].
             race_tok = f"rc{uuid.uuid4().hex[:8]}"
             race_resp_path = wc._shm_path_for_name(f"{wc._SHM_DEFAULT_PREFIX}{race_tok}_0001")
             race_resp_path.write_bytes(b"v" * 64)
             try:
-                race_session_key = object()
-                proxy_wire._track_pending_shm(
-                    proxy_wire._seq_state_key(0, session_key=race_session_key),
-                    1,
-                    [proxy_wire.pb.common_pb2.ShmLocation(name=race_req_name, offset=0, size=64)],
-                )
                 done_fut: concurrent.futures.Future = concurrent.futures.Future()
                 done_fut.set_result(None)
                 p5_race = _bare_proxy()
                 p5_race._serve_engine_wire_mode = "strict"
-                p5_race._wire_session_key = race_session_key
+                p5_race._wire_session_key = object()
                 p5_race._frontend_id = 0
                 p5_race._rank0_process_identity = same_pid_id
                 p5_race._worker_response_shm_token = race_tok
                 p5_race.mpi_futures = [done_fut]
-                p5_race._reset_proxy_wire_state(unlink_pending_shm=False)
                 assert p5_race._defer_worker_response_shm_sweep() is True
-                assert not race_req_path.exists()
                 assert not race_resp_path.exists()
-                assert same_pid_id not in proxy_wire._DEFERRED_REMOTE_SHM
                 assert same_pid_id not in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
                 p5_race._shutdown_complete = True
             finally:
-                race_req_path.unlink(missing_ok=True)
                 race_resp_path.unlink(missing_ok=True)
         finally:
             same_pid_req_path.unlink(missing_ok=True)
@@ -5542,12 +5526,15 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
         assert p6._shutdown_complete is True
 
         # (7) Persistent HWM on local MPI where shutdown() exhausts budget with
-        # _shutdown_sentinel_pending=True still registers unread request SHM so
-        # delayed future completion reclaims it without any second shutdown() call.
+        # _shutdown_sentinel_pending=True unlinks unread request SHM immediately
+        # while deferring worker response SHM until delayed future completion.
         monkeypatch.setattr(proxy_module, "_send_shutdown_sentinel", lambda *a, **kw: False)
         hwm_req_name = f"{wc._SHM_DEFAULT_PREFIX}hwm_req_{uuid.uuid4().hex[:10]}"
         hwm_req_path = wc._shm_path_for_name(hwm_req_name)
         hwm_req_path.write_bytes(b"h" * 64)
+        hwm_resp_tok = f"hwmresp_{uuid.uuid4().hex[:8]}"
+        hwm_resp_path = wc._shm_path_for_name(f"{wc._SHM_DEFAULT_PREFIX}{hwm_resp_tok}_0")
+        hwm_resp_path.write_bytes(b"r" * 64)
         try:
             hwm_session_key = object()
             proxy_wire._track_pending_shm(
@@ -5565,6 +5552,7 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             p7._rank0_process_identity = wpm.capture_worker_process_identity(0, pid=os.getpid())
             p7._serve_engine_wire_mode = "strict"
             p7._wire_session_key = hwm_session_key
+            p7._worker_response_shm_token = hwm_resp_tok
             p7._frontend_id = 0
             p7._error_queue = queue.Queue()
             p7._results = {}
@@ -5587,17 +5575,19 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
 
             p7.shutdown()
             assert p7._shutdown_sentinel_pending is True
-            assert hwm_req_path.exists()
+            assert not hwm_req_path.exists()
+            assert hwm_resp_path.exists()
 
-            # Worker finishes later with NO second shutdown(): request SHM is reclaimed.
+            # Worker finishes later with NO second shutdown(): response SHM is reclaimed.
             hwm_fut.set_result(None)
             deadline = time.monotonic() + 3.0
-            while hwm_req_path.exists() and time.monotonic() < deadline:
+            while hwm_resp_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            assert not hwm_req_path.exists()
+            assert not hwm_resp_path.exists()
             p7._shutdown_complete = True
         finally:
             hwm_req_path.unlink(missing_ok=True)
+            hwm_resp_path.unlink(missing_ok=True)
 
         # (8) Remote MPI where rank 0 stays alive & monitorable, rank 1 dies during
         # sentinel retry, and sentinel keeps hitting HWM: remote worker death takes
@@ -6182,11 +6172,11 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
                 )
             assert p9f._shutdown_complete is True
 
-        # (10) Immediate unlink_now path with completed futures preserves failed SHM locations
-        # on transient OSError and lets the deferred reaper reclaim them once the error clears.
+        # (10) Immediate unlink paths preserve failed SHM locations on transient OSError
+        # and let the deferred reaper reclaim them once the error clears.
         real_unlink_shm = wc.unlink_shm
         for fn_name, fn_call in (
-            ("defer", proxy_wire.defer_proxy_pending_shm),
+            ("cleanup", proxy_wire.cleanup_proxy_pending_shm),
             ("reset", proxy_wire.reset_proxy_wire_state),
         ):
             tr_name = f"{wc._SHM_DEFAULT_PREFIX}tr_{fn_name}_{uuid.uuid4().hex[:10]}"
@@ -6199,8 +6189,6 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
                     1,
                     [proxy_wire.pb.common_pb2.ShmLocation(name=tr_name, offset=0, size=64)],
                 )
-                done_fut_10: concurrent.futures.Future = concurrent.futures.Future()
-                done_fut_10.set_result(None)
                 allow_unlink = threading.Event()
 
                 def _flaky_unlink(loc, *, _target=tr_name, _allow=allow_unlink):
@@ -6209,13 +6197,7 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
                     return real_unlink_shm(loc)
 
                 monkeypatch.setattr(wc, "unlink_shm", _flaky_unlink)
-                kwargs_10: dict = {
-                    "session_key": tr_session_key,
-                    "defer_until_futures": (done_fut_10,),
-                }
-                if fn_name == "reset":
-                    kwargs_10["unlink_pending_shm"] = False
-                fn_call(0, **kwargs_10)
+                fn_call(0, session_key=tr_session_key)
                 # While OSError persists, location stays on disk and tracked in _DEFERRED_FUTURE_SHM.
                 assert tr_path.exists()
                 with proxy_wire._PROXY_SEQ_LOCK:
@@ -6234,10 +6216,10 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
                 monkeypatch.setattr(wc, "unlink_shm", real_unlink_shm)
                 tr_path.unlink(missing_ok=True)
 
-        # (11) Same-host remote MPI with unmonitorable rank 0 (pid_namespace=None):
-        # defer_proxy_pending_shm and reset_proxy_wire_state(..., unlink_pending_shm=False)
-        # must retain pending SHM records instead of dropping them, and a subsequent
-        # confirmed RemoteWorkerDeath reclaims both unread request SHM and response SHM.
+        # (11) End-to-end proxy shutdown retry with same-host pid_namespace=None rank 0:
+        # first shutdown times out on sentinel (unlinking unread request SHM immediately
+        # while retaining worker response SHM), then worker exits and RemoteWorkerDeath
+        # lets retry shutdown sweep response SHM.
         unmon_id = wpm.WorkerProcessIdentity(
             rank=0,
             pid=child.pid,
@@ -6246,49 +6228,6 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             pid_namespace=None,
         )
         assert wpm.is_worker_process_deferrable(unmon_id) is False
-        for fn_name, fn_call in (
-            ("defer", proxy_wire.defer_proxy_pending_shm),
-            ("reset", proxy_wire.reset_proxy_wire_state),
-        ):
-            u_name = f"{wc._SHM_DEFAULT_PREFIX}unmon_{fn_name}_{uuid.uuid4().hex[:10]}"
-            u_path = wc._shm_path_for_name(u_name)
-            u_path.write_bytes(b"u" * 64)
-            u_session_key = object()
-            u_state_key = proxy_wire._seq_state_key(0, session_key=u_session_key)
-            try:
-                proxy_wire._track_pending_shm(
-                    u_state_key,
-                    1,
-                    [proxy_wire.pb.common_pb2.ShmLocation(name=u_name, offset=0, size=64)],
-                )
-                kwargs_11: dict = {
-                    "session_key": u_session_key,
-                    "defer_until_worker_identity": unmon_id,
-                }
-                if fn_name == "reset":
-                    kwargs_11["unlink_pending_shm"] = False
-                fn_call(0, **kwargs_11)
-                # Pending SHM must still be tracked and untouched on disk.
-                assert u_path.exists()
-                with proxy_wire._PROXY_SEQ_LOCK:
-                    assert u_state_key in proxy_wire._PROXY_PENDING_SHM
-                # Subsequent confirmed-death reset pops and unlinks the retained SHM.
-                proxy_wire.reset_proxy_wire_state(
-                    0, session_key=u_session_key, unlink_pending_shm=True
-                )
-                assert not u_path.exists()
-                with proxy_wire._PROXY_SEQ_LOCK:
-                    assert u_state_key not in proxy_wire._PROXY_PENDING_SHM
-            finally:
-                proxy_wire.reset_proxy_wire_state(
-                    0, session_key=u_session_key, unlink_pending_shm=True
-                )
-                u_path.unlink(missing_ok=True)
-
-        # End-to-end proxy shutdown retry with same-host pid_namespace=None rank 0:
-        # first shutdown times out on sentinel (retaining unread request SHM), then
-        # worker exits before reading and RemoteWorkerDeath lets retry shutdown unlink
-        # both unread request SHM and response SHM.
         u_req_name = f"{wc._SHM_DEFAULT_PREFIX}unmon_e2e_{uuid.uuid4().hex[:10]}"
         u_req_path = wc._shm_path_for_name(u_req_name)
         u_req_path.write_bytes(b"q" * 64)
@@ -6358,20 +6297,17 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             with pytest.raises(TimeoutError, match="Remote MPI shutdown sentinel"):
                 p11.shutdown()
             assert p11._shutdown_complete is False
-            assert u_req_path.exists()
+            assert not u_req_path.exists()
             assert u_resp_path.exists()
             with proxy_wire._PROXY_SEQ_LOCK:
-                assert u_e2e_key in proxy_wire._PROXY_PENDING_SHM
+                assert u_e2e_key not in proxy_wire._PROXY_PENDING_SHM
 
             u_remote_dead["dead"] = True
             with pytest.raises(RuntimeError, match="remote worker exited before reading"):
                 p11.shutdown()
             assert p11._shutdown_complete is True
             assert p11.request_queue.closed is True
-            assert not u_req_path.exists()
             assert not u_resp_path.exists()
-            with proxy_wire._PROXY_SEQ_LOCK:
-                assert u_e2e_key not in proxy_wire._PROXY_PENDING_SHM
         finally:
             proxy_wire.reset_proxy_wire_state(0, session_key=u_e2e_session, unlink_pending_shm=True)
             u_req_path.unlink(missing_ok=True)
@@ -6477,9 +6413,9 @@ def test_deferred_shm_reaper_unverified_gone_pid_backs_off_and_atexit_does_not_s
 
     # Part 2: First deferred registration triggered from GenerationExecutor's atexit
     # callback must NOT spawn a daemon reaper and must synchronously drain dead SHM.
-    shm_name = f"{wc._SHM_DEFAULT_PREFIX}atexit_exec_{uuid.uuid4().hex[:12]}"
-    shm_path = wc._shm_path_for_name(shm_name)
-    shm_path.write_bytes(b"e" * 64)
+    atexit_resp_tok = f"atexitexec_{uuid.uuid4().hex[:10]}"
+    atexit_resp_path = wc._shm_path_for_name(f"{wc._SHM_DEFAULT_PREFIX}{atexit_resp_tok}_0")
+    atexit_resp_path.write_bytes(b"e" * 64)
     try:
         orig_atexit_flag = executor_mod._EXECUTOR_ATEXIT_RUNNING
         seen_reaper_started = False
@@ -6487,17 +6423,12 @@ def test_deferred_shm_reaper_unverified_gone_pid_backs_off_and_atexit_does_not_s
         class _DummyExec:
             def shutdown(self):
                 nonlocal seen_reaper_started
-                session_key = object()
-                proxy_wire._track_pending_shm(
-                    proxy_wire._seq_state_key(0, session_key=session_key),
-                    1,
-                    [proxy_wire.pb.common_pb2.ShmLocation(name=shm_name, offset=0, size=64)],
-                )
-                proxy_wire.reset_proxy_wire_state(
-                    0,
-                    session_key=session_key,
-                    unlink_pending_shm=False,
-                    defer_until_worker_identity=self_id._replace(pid=child.pid, start_time=1),
+                assert (
+                    proxy_wire.defer_remote_response_shm_sweep(
+                        atexit_resp_tok,
+                        self_id._replace(pid=child.pid, start_time=1),
+                    )
+                    is True
                 )
                 seen_reaper_started = proxy_wire._DEFERRED_SHM_REAPER_THREAD is not None
 
@@ -6506,12 +6437,12 @@ def test_deferred_shm_reaper_unverified_gone_pid_backs_off_and_atexit_does_not_s
         executor_mod._atexit_shutdown_executor(weakref.ref(dummy), _DummyExec.shutdown)
         assert executor_mod._EXECUTOR_ATEXIT_RUNNING is True
         assert seen_reaper_started is False
-        assert not shm_path.exists()
+        assert not atexit_resp_path.exists()
     finally:
         executor_mod._EXECUTOR_ATEXIT_RUNNING = orig_atexit_flag
         proxy_wire._DEFERRED_SHM_ATEXIT_RUNNING = False
         proxy_wire._DEFERRED_SHM_STOP_EVENT.clear()
-        shm_path.unlink(missing_ok=True)
+        atexit_resp_path.unlink(missing_ok=True)
 
 
 @pytest.mark.cpu_only
@@ -7649,29 +7580,26 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
         old_a = _make_proxy(sess_a, session_key_a, resp_token_a)
         active_a = _make_proxy(sess_a, object(), None)
 
-        # 1. Healthy shutdown delivers sentinel and completes cleanly while retaining SHM.
+        # 1. Healthy shutdown delivers sentinel, unlinks unread request SHM immediately,
+        #    and completes cleanly while retaining worker response SHM.
         old_a.shutdown()
         assert old_a._shutdown_complete is True
-        assert req_path_a.exists()
+        assert not req_path_a.exists()
         assert resp_path_a.exists()
-        assert proxy_wire.has_proxy_pending_shm(0, session_key=session_key_a) is True
         assert old_a._worker_response_shm_token == resp_token_a
 
-        # 2. Idempotent shutdown while worker is still alive keeps SHM intact.
+        # 2. Idempotent shutdown while worker is still alive keeps response SHM intact.
         old_a.shutdown()
         assert old_a._shutdown_complete is True
-        assert req_path_a.exists()
         assert resp_path_a.exists()
 
         # 3. Late RemoteWorkerDeath arrives on shared singleton client.
-        #    Closed old proxy observes death via has_worker_death() and reclaims its SHM,
+        #    Closed old proxy observes death via has_worker_death() and sweeps response SHM,
         #    while active sibling proxy STILL receives the death via check_worker_error().
         ctrl_q_a.msgs.append(RemoteWorkerDeath.from_exception(RuntimeError("second worker failed")))
         old_a.shutdown()
         assert old_a._shutdown_complete is True
-        assert not req_path_a.exists()
         assert not resp_path_a.exists()
-        assert proxy_wire.has_proxy_pending_shm(0, session_key=session_key_a) is False
         assert old_a._worker_response_shm_token is None
         assert active_a._check_remote_worker_death() is True
         assert active_a._remote_worker_dead is True
@@ -7695,7 +7623,7 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
 
         old_b.shutdown()
         assert old_b._shutdown_complete is True
-        assert req_path_b.exists()
+        assert not req_path_b.exists()
         assert resp_path_b.exists()
 
         ctrl_q_b.msgs.append(RemoteWorkerDeath.from_exception(RuntimeError("worker crashed")))
@@ -7704,11 +7632,9 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
         with pytest.raises(RuntimeError, match="worker crashed"):
             active_b.shutdown()
 
-        # Old closed proxy still observes death via has_worker_death() and reclaims retained SHM.
+        # Old closed proxy still observes death via has_worker_death() and reclaims retained response SHM.
         old_b.shutdown()
-        assert not req_path_b.exists()
         assert not resp_path_b.exists()
-        assert proxy_wire.has_proxy_pending_shm(0, session_key=session_key_b) is False
         assert old_b._worker_response_shm_token is None
 
         # --- Case C ---
@@ -7737,20 +7663,18 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
         assert old_c._shutdown_complete is False
         assert old_c._shutdown_sentinel_pending is False
         assert old_c._mpi_session_closed is True
-        assert req_path_c.exists()
+        assert not req_path_c.exists()
         assert resp_path_c.exists()
 
         ctrl_q_c.msgs.append(
             RemoteWorkerDeath.from_exception(RuntimeError("sibling worker failed"))
         )
-        # Retry finishes local RPC cleanup and reclaims retained SHM via non-consuming check,
+        # Retry finishes local RPC cleanup and reclaims retained response SHM via non-consuming check,
         # without raising the sibling's error or clearing _worker_death_unreported.
         old_c.shutdown()
         assert old_c._shutdown_complete is True
         assert flaky_rpc.close_calls == 2
-        assert not req_path_c.exists()
         assert not resp_path_c.exists()
-        assert proxy_wire.has_proxy_pending_shm(0, session_key=session_key_c) is False
         assert old_c._worker_response_shm_token is None
         assert sess_c._worker_death_unreported is True
 
@@ -7784,18 +7708,12 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
             active_d.shutdown()
 
         # --- Case E ---
-        # Proxy is GC'd after healthy unmonitorable shutdown before consumption or worker death:
-        # (E1) Consumed SHM files are pruned from _PROXY_PENDING_SHM without leaking session keys.
-        # (E2) Late RemoteWorkerDeath after proxy GC reclaims both unread request SHM and response
-        #      SHM via reap_deferred_pending_shm() while preserving check_worker_error() for active sibling.
+        # Proxy is GC'd after healthy unmonitorable shutdown before worker death:
+        # unread request SHM is unlinked at shutdown, and late RemoteWorkerDeath after
+        # proxy GC reclaims retained response SHM via reap_deferred_pending_shm() while
+        # preserving check_worker_error() for active sibling.
         import gc
         import weakref
-
-        req_name_e1 = f"{wc._SHM_DEFAULT_PREFIX}late_unmon_req_e1_{uuid.uuid4().hex[:10]}"
-        req_path_e1 = wc._shm_path_for_name(req_name_e1)
-        req_path_e1.write_bytes(b"q" * 64)
-        session_key_e1 = object()
-        state_key_e1 = proxy_wire._seq_state_key(0, session_key=session_key_e1)
 
         req_name_e2 = f"{wc._SHM_DEFAULT_PREFIX}late_unmon_req_e2_{uuid.uuid4().hex[:10]}"
         req_path_e2 = wc._shm_path_for_name(req_name_e2)
@@ -7815,31 +7733,7 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
                 reaper.join(timeout=2.0)
 
         try:
-            # E1: worker consumes SHM after proxy GC -> tracking pruned with zero leaked keys.
-            proxy_wire._track_pending_shm(
-                state_key_e1,
-                1,
-                [proxy_wire.pb.common_pb2.ShmLocation(name=req_name_e1, offset=0, size=64)],
-            )
-            sess_e1, _ = _make_remote_session()
-            old_e1 = _make_proxy(sess_e1, session_key_e1, None)
-            old_e1.shutdown()
-            assert old_e1._shutdown_complete is True
-            assert state_key_e1 in proxy_wire._PROXY_PENDING_SHM
-            assert state_key_e1 in proxy_wire._RETAINED_UNDEFERRABLE_SHM_KEYS
-            ref_e1 = weakref.ref(old_e1)
-            del old_e1
-            gc.collect()
-            assert ref_e1() is None
-
-            # Remote worker consumes & unlinks the SHM file after old proxy is gone.
-            req_path_e1.unlink()
-            proxy_wire.reap_deferred_pending_shm()
-            assert state_key_e1 not in proxy_wire._PROXY_PENDING_SHM
-            assert state_key_e1 not in proxy_wire._RETAINED_UNDEFERRABLE_SHM_KEYS
-            _join_reaper_if_idle()
-
-            # E2: remote worker dies after proxy GC while unread SHM & response SHM exist on disk.
+            # E2: remote worker dies after proxy GC while response SHM exists on disk.
             with monkeypatch.context() as mp:
                 mp.setattr(proxy_wire, "_ensure_deferred_shm_reaper_locked", lambda: True)
                 proxy_wire._track_pending_shm(
@@ -7852,9 +7746,8 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
                 active_e2 = _make_proxy(sess_e2, object(), None)
                 old_e2.shutdown()
                 assert old_e2._shutdown_complete is True
-                assert req_path_e2.exists()
+                assert not req_path_e2.exists()
                 assert resp_path_e2.exists()
-                assert state_key_e2 in proxy_wire._RETAINED_UNDEFERRABLE_SHM_KEYS
                 assert resp_token_e2 in proxy_wire._RETAINED_UNDEFERRABLE_RESPONSE_TOKENS
                 ref_e2 = weakref.ref(old_e2)
                 del old_e2
@@ -7865,11 +7758,9 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
                     RemoteWorkerDeath.from_exception(RuntimeError("post-gc worker failed"))
                 )
                 reaped_e2 = proxy_wire.reap_deferred_pending_shm()
-                assert reaped_e2 >= 2
-                assert not req_path_e2.exists()
+                assert reaped_e2 >= 1
                 assert not resp_path_e2.exists()
                 assert state_key_e2 not in proxy_wire._PROXY_PENDING_SHM
-                assert state_key_e2 not in proxy_wire._RETAINED_UNDEFERRABLE_SHM_KEYS
                 assert resp_token_e2 not in proxy_wire._RETAINED_UNDEFERRABLE_RESPONSE_TOKENS
                 # Active sibling still receives RemoteWorkerDeath via check_worker_error().
                 assert sess_e2._worker_death_unreported is True
@@ -7879,13 +7770,9 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
                     active_e2.shutdown()
         finally:
             proxy_wire.reset_proxy_wire_state(
-                0, session_key=session_key_e1, unlink_pending_shm=True
-            )
-            proxy_wire.reset_proxy_wire_state(
                 0, session_key=session_key_e2, unlink_pending_shm=True
             )
             proxy_wire.clear_retained_undeferrable_response_shm_token(resp_token_e2)
-            req_path_e1.unlink(missing_ok=True)
             req_path_e2.unlink(missing_ok=True)
             resp_path_e2.unlink(missing_ok=True)
             _join_reaper_if_idle()
@@ -7933,10 +7820,12 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
         f5_present_token = f"lateunmonrf5p_{uuid.uuid4().hex[:10]}"
         f5_present_path = wc._shm_path_for_name(f"{wc._SHM_DEFAULT_PREFIX}{f5_present_token}_0")
         try:
-            # F1: 4 proxies sharing one singleton session (2 with request SHM, all 4 with response SHM).
+            # F1: 4 proxies sharing one singleton session (all 4 with response SHM;
+            # request SHM on the first 2 is unlinked immediately on shutdown).
             with monkeypatch.context() as mp:
                 mp.setattr(proxy_wire, "_ensure_deferred_shm_reaper_locked", lambda: True)
                 f1_refs = []
+                f1_req_paths: list[Path] = []
                 for idx in range(4):
                     skey = object()
                     f1_session_keys.append(skey)
@@ -7949,7 +7838,7 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
                         qname = f"{wc._SHM_DEFAULT_PREFIX}late_unmon_req_f1_{idx}_{uuid.uuid4().hex[:8]}"
                         qpath = wc._shm_path_for_name(qname)
                         qpath.write_bytes(b"q" * 64)
-                        f1_paths.append(qpath)
+                        f1_req_paths.append(qpath)
                         proxy_wire._track_pending_shm(
                             proxy_wire._seq_state_key(0, session_key=skey),
                             1,
@@ -7962,22 +7851,23 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
                     del p
                 gc.collect()
                 assert all(r() is None for r in f1_refs)
+                assert all(not path.exists() for path in f1_req_paths)
                 for tok in f1_tokens:
                     assert tok in proxy_wire._RETAINED_UNDEFERRABLE_RESPONSE_TOKENS
 
-                # Healthy reap pass polls the shared singleton control socket ONCE across all 6 items.
+                # Healthy reap pass polls the shared singleton control socket ONCE across all 4 tokens.
                 polls_before = ctrl_q_f1.poll_calls
                 assert proxy_wire.reap_deferred_pending_shm() == 0
                 assert ctrl_q_f1.poll_calls == polls_before + 1
                 assert all(path.exists() for path in f1_paths)
 
-                # Late RemoteWorkerDeath reclaims all files in 1 poll without stealing sibling death.
+                # Late RemoteWorkerDeath reclaims all response files in 1 poll without stealing sibling death.
                 ctrl_q_f1.msgs.append(
                     RemoteWorkerDeath.from_exception(RuntimeError("singleton worker crashed"))
                 )
                 polls_before_death = ctrl_q_f1.poll_calls
                 reaped_f1 = proxy_wire.reap_deferred_pending_shm()
-                assert reaped_f1 >= 6
+                assert reaped_f1 >= 4
                 assert ctrl_q_f1.poll_calls == polls_before_death + 1
                 assert all(not path.exists() for path in f1_paths)
                 for tok in f1_tokens:
@@ -8351,14 +8241,10 @@ def test_deferred_shm_reaper_drops_entries_when_pid_namespace_mismatch_revealed(
     from tensorrt_llm.executor import worker_process_monitor as wpm
     from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
 
-    req_name = f"{wc._SHM_DEFAULT_PREFIX}ns_mismatch_req_{uuid.uuid4().hex[:10]}"
-    req_path = wc._shm_path_for_name(req_name)
-    req_path.write_bytes(b"n" * 64)
     resp_token = f"nsmismatch_{uuid.uuid4().hex[:10]}"
     resp_path = wc._shm_path_for_name(f"{wc._SHM_DEFAULT_PREFIX}{resp_token}_0")
     resp_path.write_bytes(b"m" * 64)
     session_key = object()
-    state_key = proxy_wire._seq_state_key(0, session_key=session_key)
 
     self_id = wpm.capture_worker_process_identity(0)
     other_ns_id = wpm.WorkerProcessIdentity(
@@ -8411,17 +8297,9 @@ def test_deferred_shm_reaper_drops_entries_when_pid_namespace_mismatch_revealed(
     monkeypatch.setattr(os, "pidfd_open", _fake_pidfd_open, raising=False)
 
     try:
-        proxy_wire._track_pending_shm(
-            state_key,
-            1,
-            [proxy_wire.pb.common_pb2.ShmLocation(name=req_name, offset=0, size=64)],
-        )
         # While /proc/self/ns/pid is transiently unreadable, identity is deferrable but not monitorable.
         assert wpm.is_worker_process_deferrable(other_ns_id) is True
         assert wpm.is_worker_process_monitorable(other_ns_id) is False
-        proxy_wire.defer_proxy_pending_shm(
-            0, session_key=session_key, defer_until_worker_identity=other_ns_id
-        )
         assert proxy_wire.defer_remote_response_shm_sweep(resp_token, other_ns_id) is True
         assert three_waits_seen.wait(timeout=3.0), (
             f"expected >=3 backoff waits, got {backoff_waits}"
@@ -8432,7 +8310,6 @@ def test_deferred_shm_reaper_drops_entries_when_pid_namespace_mismatch_revealed(
         assert backoff_waits[2] == pytest.approx(0.08)
         # Must not call pidfd_open on an unverified PID namespace and must not unlink SHM.
         assert pidfd_calls == []
-        assert req_path.exists()
         assert resp_path.exists()
 
         # Once /proc/self/ns/pid becomes readable with a different namespace, reaper drops
@@ -8441,21 +8318,16 @@ def test_deferred_shm_reaper_drops_entries_when_pid_namespace_mismatch_revealed(
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             with proxy_wire._PROXY_SEQ_LOCK:
-                remaining = (
-                    other_ns_id in proxy_wire._DEFERRED_REMOTE_SHM
-                    or other_ns_id in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
-                )
+                remaining = other_ns_id in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
                 reaper = proxy_wire._DEFERRED_SHM_REAPER_THREAD
             if not remaining and (reaper is None or not reaper.is_alive()):
                 break
             time.sleep(0.02)
 
         with proxy_wire._PROXY_SEQ_LOCK:
-            assert other_ns_id not in proxy_wire._DEFERRED_REMOTE_SHM
             assert other_ns_id not in proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS
             reaper = proxy_wire._DEFERRED_SHM_REAPER_THREAD
             assert reaper is None or not reaper.is_alive()
-        assert req_path.exists()
         assert resp_path.exists()
         assert pidfd_calls == []
         assert any("non-deferrable worker" in msg for msg in warnings_logged)
@@ -8465,10 +8337,8 @@ def test_deferred_shm_reaper_drops_entries_when_pid_namespace_mismatch_revealed(
         if reaper is not None and reaper.is_alive():
             reaper.join(timeout=2.0)
         with proxy_wire._PROXY_SEQ_LOCK:
-            proxy_wire._DEFERRED_REMOTE_SHM.pop(other_ns_id, None)
             proxy_wire._DEFERRED_REMOTE_RESPONSE_TOKENS.pop(other_ns_id, None)
         orig_stop_event.clear()
         proxy_wire._DEFERRED_SHM_WAKE_EVENT.clear()
         proxy_wire.reset_proxy_wire_state(0, session_key=session_key, unlink_pending_shm=True)
-        req_path.unlink(missing_ok=True)
         resp_path.unlink(missing_ok=True)

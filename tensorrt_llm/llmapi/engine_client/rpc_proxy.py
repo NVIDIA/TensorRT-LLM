@@ -12,15 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import atexit
 import concurrent.futures
+import copy
 import json
 import os
 import threading
 import time
+import weakref
 from typing import Any, List, Optional, Union
 
 from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.mpi_session import (MpiPoolSession, MpiSession,
+                                     _abandon_exit_threads,
+                                     _collect_session_exit_threads,
                                      validate_session_world_size)
 from ...executor.rpc.rpc_common import RPCError
 from ...executor.rpc_worker import RpcWorker
@@ -33,6 +38,94 @@ from ..utils import logger_debug, print_colored
 from .executor import GenerationExecutor
 from .result import IterationResult
 from .rpc_proxy_mixin import RpcExecutorMixin
+
+
+def _detach_future_exception(exc: BaseException) -> BaseException:
+    """Copy a Future's exception so raising it cannot attach caller frames to Future._exception."""
+    try:
+        copied = copy.copy(exc)
+        copied.__traceback__ = None
+        return copied
+    except Exception:  # noqa: BLE001 - best-effort detach
+        return RuntimeError(f"{type(exc).__name__}: {exc}")
+
+
+class _SharedPoolExitHandle:
+    """Weakref exit hook state that releases shared-pool exit joins without pinning the proxy."""
+
+    def __init__(self, proxy: "GenerationExecutorRpcProxy",
+                 session: MpiSession) -> None:
+        self.proxy_ref: "weakref.ref[GenerationExecutorRpcProxy]" = weakref.ref(
+            proxy)
+        try:
+            self.session_ref: "Optional[weakref.ref[MpiSession]]" = weakref.ref(
+                session)
+        except TypeError:
+            self.session_ref = None
+        self.shutdown_started: bool = False
+        self.pending_futures: list[Any] = []
+        self.exit_threads: "weakref.WeakSet[threading.Thread]" = (
+            weakref.WeakSet())
+        self.snapshot_session_threads(session)
+        self.sync_pending(getattr(proxy, "worker_futures", None) or ())
+
+    def snapshot_session_threads(self, session: Optional[MpiSession]) -> None:
+        if session is not None:
+            self.exit_threads.update(_collect_session_exit_threads(session))
+
+    def sync_pending(self, futures) -> None:
+        pending = [
+            f for f in (futures or ())
+            if not (callable(getattr(f, "done", None)) and f.done())
+        ]
+        self.pending_futures = pending
+        for fut in pending:
+            add_cb = getattr(fut, "add_done_callback", None)
+            if callable(add_cb):
+                try:
+                    add_cb(self._drop_done_future)
+                except Exception:  # noqa: BLE001 - best-effort callback registration
+                    pass
+
+    def _drop_done_future(self, fut: Any) -> None:
+        self.pending_futures = [f for f in self.pending_futures if f is not fut]
+
+    def clear(self) -> None:
+        self.pending_futures = []
+        self.exit_threads.clear()
+
+    def release_at_exit(self) -> None:
+        proxy = self.proxy_ref()
+        if proxy is not None:
+            proxy._release_shared_pool_at_exit()
+            return
+        if not self.shutdown_started:
+            self.clear()
+            return
+        pending = [
+            f for f in self.pending_futures
+            if not (callable(getattr(f, "done", None)) and f.done())
+        ]
+        if not pending:
+            self.clear()
+            return
+        session = self.session_ref() if self.session_ref is not None else None
+        if session is not None:
+            self.snapshot_session_threads(session)
+            release_exit_joins = getattr(session, "release_exit_joins", None)
+            if callable(release_exit_joins):
+                for attempt in range(2):
+                    try:
+                        release_exit_joins()
+                        break
+                    except Exception as exc:  # noqa: BLE001 - best-effort interpreter-exit hook
+                        logger.debug(
+                            f"Shared MPI session exit-join release attempt "
+                            f"{attempt + 1} failed after proxy GC (ignored): {exc!r}"
+                        )
+        if self.exit_threads:
+            _abandon_exit_threads(list(self.exit_threads))
+        self.clear()
 
 
 class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
@@ -81,6 +174,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         self.worker_kwargs = worker_kwargs
 
         self.launch_workers()
+        self._register_shared_pool_exit_hook()
 
         # Invoke model creation on the remote
         # TBD: Move model creation to the mpi task, or left in RPC?
@@ -431,9 +525,67 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         if clear_session:
             self.mpi_session = None
 
+    def _register_shared_pool_exit_hook(self) -> None:
+        """Register exit-join release after worker launch for externally owned pools."""
+        if self._owns_mpi_session or self.mpi_session is None:
+            return
+        handle = _SharedPoolExitHandle(self, self.mpi_session)
+        self._shared_pool_exit_handle = handle
+        # MPI registers its joiner using threading._register_atexit if possible.
+        # Register after launch_workers() so reverse-order execution releases
+        # shared-pool exit joins before mpi4py's join_threads blocks exit.
+        try:
+            threading._register_atexit(  # type: ignore[attr-defined]
+                handle.release_at_exit)
+        except AttributeError:
+            atexit.register(handle.release_at_exit)
+
+    def _release_shared_pool_at_exit(self) -> None:
+        """Let interpreter exit pass worker tasks that a started shutdown stopped waiting for."""
+        if (self._owns_mpi_session or self.mpi_session is None
+                or not (self._shutdown_event.is_set()
+                        or getattr(self, "_shutdown_started", False))):
+            return
+        with self._get_shutdown_lock():
+            if (self._owns_mpi_session or self.mpi_session is None
+                    or not (self._shutdown_event.is_set()
+                            or getattr(self, "_shutdown_started", False))):
+                return
+            pending = [
+                f for f in (getattr(self, "worker_futures", None) or ())
+                if not (callable(getattr(f, "done", None)) and f.done())
+            ]
+            if (not pending and
+                    not getattr(self, "_mpi_session_abandon_pending", False)):
+                return
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    self._abandon_mpi_session(clear_session=False)
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001 - best-effort interpreter-exit hook
+                    last_exc = exc
+                    logger.debug(
+                        f"Shared MPI session exit-join release attempt "
+                        f"{attempt + 1} failed at exit (ignored): {exc!r}")
+            if last_exc is not None:
+                return
+            self.worker_futures = []
+            self._worker_futures_wait_pending = False
+            self._remote_shutdown_pending = False
+            self._mpi_session_abandon_pending = False
+            exit_handle = getattr(self, "_shared_pool_exit_handle", None)
+            if exit_handle is not None:
+                exit_handle.clear()
+
     def _wait_for_worker_futures(
-            self, timeout: float) -> tuple[list[Any], Optional[TimeoutError]]:
-        """Bound waiting for rank-local MPI worker futures to finish teardown."""
+        self,
+        timeout: float,
+        *,
+        raise_worker_errors: bool = False
+    ) -> tuple[list[Any], Optional[BaseException]]:
+        """Bound waiting for MPI worker futures to finish teardown."""
         futures = list(getattr(self, "worker_futures", None) or ())
         if not futures:
             return [], None
@@ -445,35 +597,60 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             f for f in futures if not isinstance(f, concurrent.futures.Future)
         ]
         pending: list[Any] = []
+        worker_err: Optional[BaseException] = None
         if real_futures:
             done, still_pending = concurrent.futures.wait(
                 real_futures, timeout=max(0.0, deadline - time.monotonic()))
-            if not self._owns_mpi_session:
+            if raise_worker_errors or not self._owns_mpi_session:
                 for future in done:
                     try:
-                        future.result(timeout=0)
-                    except Exception as e:
+                        exc = future.exception(timeout=0)
+                    except BaseException as e:
+                        exc = e
+                    if exc is None:
+                        continue
+                    if raise_worker_errors:
+                        if worker_err is None:
+                            worker_err = _detach_future_exception(exc)
+                    elif isinstance(exc, Exception):
                         logger.warning(
                             f"RPC worker task raised during shutdown on "
-                            f"shared MPI session: {e}")
+                            f"shared MPI session: {exc}")
+                    else:
+                        raise exc
             pending.extend(still_pending)
-        if not self._owns_mpi_session:
+        if raise_worker_errors or not self._owns_mpi_session:
             for future in other_futures:
                 remaining = max(0.0, deadline - time.monotonic())
                 try:
                     future.result(timeout=remaining)
                 except (concurrent.futures.TimeoutError, TimeoutError):
                     pending.append(future)
-                except Exception as e:
-                    logger.warning(f"RPC worker task raised during shutdown on "
-                                   f"shared MPI session: {e}")
+                except BaseException as e:
+                    if raise_worker_errors:
+                        if worker_err is None:
+                            worker_err = e
+                    elif isinstance(e, Exception):
+                        logger.warning(
+                            f"RPC worker task raised during shutdown on "
+                            f"shared MPI session: {e}")
+                    else:
+                        raise
         if pending:
+            if raise_worker_errors and worker_err is not None:
+                if getattr(self, "_collective_worker_error", None) is None:
+                    self._collective_worker_error = worker_err
             stuck = [i for i, f in enumerate(futures) if f in pending]
             msg = (f"RPC MPI worker future(s) {stuck} did not complete within "
                    f"{timeout}s of shutdown")
             logger.warning(msg)
             return pending, TimeoutError(msg)
-        return [], None
+        if raise_worker_errors:
+            prior_err = getattr(self, "_collective_worker_error", None)
+            self._collective_worker_error = None
+            if prior_err is not None:
+                worker_err = prior_err
+        return [], worker_err
 
     def shutdown(self):
         self._close_request_admission()
@@ -508,6 +685,13 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                         getattr(self, "_mpi_retry_inflight", 0) + 1)
             else:
                 self._shutdown_event.set()
+                self._shutdown_started = True
+                exit_handle = getattr(self, "_shared_pool_exit_handle", None)
+                if exit_handle is not None:
+                    exit_handle.shutdown_started = True
+                    exit_handle.snapshot_session_threads(self.mpi_session)
+                    exit_handle.sync_pending(
+                        getattr(self, "worker_futures", None) or ())
                 retry_remote = None
                 retry_workers = None
                 retry_mpi_graceful = None
@@ -592,14 +776,21 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                     if (retry_workers and not remote_still_pending
                             and workers_still_pending and retry_err is None):
                         try:
-                            pending, wait_err = self._wait_for_worker_futures(
-                                self._WORKER_SHUTDOWN_TIMEOUT_S)
+                            if self._uses_collective_shutdown():
+                                pending, wait_err = (
+                                    self._wait_for_worker_futures(
+                                        self._WORKER_SHUTDOWN_TIMEOUT_S,
+                                        raise_worker_errors=True))
+                            else:
+                                pending, wait_err = (
+                                    self._wait_for_worker_futures(
+                                        self._WORKER_SHUTDOWN_TIMEOUT_S))
                         except BaseException as exc:
                             retry_err = exc
                         else:
                             world_dead_after_wait = (
                                 self._is_mpi_worker_world_dead())
-                            if wait_err is not None:
+                            if pending:
                                 self.worker_futures = pending
                                 retry_err = wait_err
                                 if (not self._owns_mpi_session
@@ -611,6 +802,8 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                                     except BaseException:
                                         mpi_abandon_failed = True
                             else:
+                                if wait_err is not None:
+                                    retry_err = wait_err
                                 if (world_dead_after_wait
                                         and not self._owns_mpi_session
                                         and not retry_mpi_abandon):
@@ -684,6 +877,11 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                                         False)):
                             logger_debug("Mpi session shutdown", color="yellow")
                             self.mpi_session = None
+                            exit_handle = getattr(self,
+                                                  "_shared_pool_exit_handle",
+                                                  None)
+                            if exit_handle is not None:
+                                exit_handle.clear()
             elif retry_client:
                 try:
                     self._close_rpc_client()
@@ -728,13 +926,64 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         # Worker futures complete only after followers observe the commit and
         # rank zero has joined its RPC server. Always converge them, including
         # for an externally owned pool, before allowing that pool to be reused.
-        for future in getattr(self, "worker_futures", []):
+        # Bound waiting on real Future objects so a wedged post-commit teardown
+        # cannot block shutdown or interpreter exit indefinitely.
+        all_futures = list(getattr(self, "worker_futures", None) or ())
+        real_futures = [
+            f for f in all_futures if isinstance(f, concurrent.futures.Future)
+        ]
+        other_futures = [
+            f for f in all_futures
+            if not isinstance(f, concurrent.futures.Future)
+        ]
+        pending_futures: list[Any] = []
+        if real_futures:
+            done, still_pending = concurrent.futures.wait(
+                real_futures, timeout=self._WORKER_SHUTDOWN_TIMEOUT_S)
+            for future in done:
+                try:
+                    exc = future.exception(timeout=0)
+                except BaseException as error:
+                    exc = error
+                if exc is not None:
+                    shutdown_errors.append(_detach_future_exception(exc))
+            pending_futures.extend(still_pending)
+        for future in other_futures:
             try:
                 future.result()
             except BaseException as error:
                 shutdown_errors.append(error)
 
-        if self.mpi_session is not None:
+        if pending_futures:
+            stuck = [
+                i for i, f in enumerate(all_futures) if f in pending_futures
+            ]
+            msg = (f"RPC MPI worker future(s) {stuck} did not complete within "
+                   f"{self._WORKER_SHUTDOWN_TIMEOUT_S}s of shutdown")
+            logger.warning(msg)
+            shutdown_errors.append(TimeoutError(msg))
+            if self.mpi_session is not None:
+                if self._owns_mpi_session:
+                    try:
+                        self._abandon_mpi_session()
+                    except BaseException as error:
+                        with self._get_shutdown_lock():
+                            self._mpi_session_abandon_pending = True
+                        shutdown_errors.append(error)
+                else:
+                    mpi_abandon_err: Optional[BaseException] = None
+                    if self._is_mpi_worker_world_dead():
+                        try:
+                            self._abandon_mpi_session(clear_session=False)
+                        except BaseException as error:
+                            mpi_abandon_err = error
+                            shutdown_errors.append(error)
+                    with self._get_shutdown_lock():
+                        self.worker_futures = pending_futures
+                        self._worker_futures_wait_pending = True
+                        if mpi_abandon_err is not None:
+                            self._mpi_session_abandon_pending = True
+        elif self.mpi_session is not None:
             if self._owns_mpi_session:
                 logger_debug("Shutting down mpi session", color="yellow")
                 try:
@@ -748,6 +997,9 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             else:
                 logger_debug("Mpi session shutdown", color="yellow")
                 self.mpi_session = None
+                exit_handle = getattr(self, "_shared_pool_exit_handle", None)
+                if exit_handle is not None:
+                    exit_handle.clear()
 
         try:
             self._close_rpc_client()
@@ -838,6 +1090,11 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                         if not pending and mpi_abandon_err is None:
                             logger_debug("Mpi session shutdown", color="yellow")
                             self.mpi_session = None
+                            exit_handle = getattr(self,
+                                                  "_shared_pool_exit_handle",
+                                                  None)
+                            if exit_handle is not None:
+                                exit_handle.clear()
             else:
                 wait_err: Optional[BaseException] = None
                 try:
@@ -897,6 +1154,10 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                     else:
                         logger_debug("Mpi session shutdown", color="yellow")
                         self.mpi_session = None
+                        exit_handle = getattr(self, "_shared_pool_exit_handle",
+                                              None)
+                        if exit_handle is not None:
+                            exit_handle.clear()
 
         if not keep_rpc_client_open:
             try:
