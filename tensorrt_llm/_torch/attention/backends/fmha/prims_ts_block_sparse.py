@@ -16,7 +16,7 @@
 """TRT-LLM FMHA adapter for the vendored PrimTS block-sparse kernels."""
 
 import math
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Literal, cast
 
 import torch
@@ -607,16 +607,13 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
         )
         wrapper = cast("BlockSparseTSWrapper", self._get_or_plan_wrapper(key, metadata))
         sage_params = None
+        quantized = None
         if key.sage is not None:
             quantized = forward_args.sage_quantized
             assert quantized is not None, "Sage inputs are quantized before the FMHA forward"
             query = quantized.q.view_as(query)
             key_states = quantized.k.view_as(key_states)
             value_states = quantized.v.view_as(value_states)
-            if inputs is not None and inputs.use_proxy_routes:
-                inputs = replace(
-                    inputs, k_summary=quantized.k_summary, v_summary=quantized.v_summary
-                )
             sage_params = SageAttentionParams(
                 q_scale=quantized.q_scale,
                 k_scale=quantized.k_scale,
@@ -625,14 +622,16 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
                 v_mean=quantized.v_mean,
             )
         # A dense plan takes no routes.
-        routes = {}
-        if inputs is not None:
+        if inputs is None:
+            routes = {}
+        else:
+            summaries = quantized if quantized is not None and inputs.use_proxy_routes else inputs
             routes = {
                 "block_indptr": inputs.block_indptr,
                 "block_indices": inputs.block_indices,
                 "exact_block_bits": inputs.exact_block_bits,
-                "k_summary": inputs.k_summary,
-                "v_summary": inputs.v_summary,
+                "k_summary": summaries.k_summary,
+                "v_summary": summaries.v_summary,
                 "kv_valid_bits": inputs.kv_valid_bits,
             }
         wrapper.run(
