@@ -7387,10 +7387,14 @@ class KVCacheManagerV2(BaseResourceManager):
         Setting an active cache's stream makes the new stream wait for the old
         one, so the forward pass stays ordered behind the allocation.
         """
+        self._adopt_allocation_stream_ids(
+            [req.py_request_id for req in scheduled_batch.context_requests]
+        )
+
+    def _adopt_allocation_stream_ids(self, request_ids: Iterable[int]) -> None:
+        """Adopt the side-stream caches of ``request_ids``; see `_adopt_allocation_stream`."""
         adopted = [
-            req.py_request_id
-            for req in scheduled_batch.context_requests
-            if req.py_request_id in self._on_allocation_stream
+            request_id for request_id in request_ids if request_id in self._on_allocation_stream
         ]
         if not adopted:
             return
@@ -7402,6 +7406,49 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache = self.kv_cache_map.get(request_id)
             if kv_cache is not None:
                 kv_cache.cuda_stream = self._stream.cuda_stream
+
+    # ---- KV connector early admission ----
+
+    def can_park_for_connector_load(self) -> bool:
+        """Whether `park_for_async_connector_load` may run in a scheduling pass.
+
+        It queries the connector there, so the query must enter no collective
+        (`KvCacheConnectorManager.can_park_async_loads`), and it needs the
+        final-batch query path, since source reservations accept their loads
+        only once the batch is final.
+        """
+        connector = self.kv_connector_manager
+        return (
+            connector is not None
+            and not self.is_draft
+            and not connector.capacity_only
+            and not connector.prefix_reservations_enabled
+            and connector.can_park_async_loads()
+        )
+
+    def park_for_async_connector_load(self, req: LlmRequest) -> bool:
+        """Run the final-batch connector query for a just-allocated first chunk now.
+
+        When the connector loads its prefix asynchronously, the request keeps
+        its pages, moves to the loading state and its load starts at once; it
+        re-enters scheduling when the load lands, as from the final-batch path.
+        Otherwise it stays in the batch with its allocation already reported.
+
+        Returns:
+            Whether the request was parked.
+        """
+        if req.py_connector_allocation_reported:
+            return False
+        self._report_connector_allocation(req)
+        connector = self.kv_connector_manager
+        if req.request_id not in connector.new_async_requests.loading:
+            return False
+        # No batch reports this cache, so adopt it here: the load's allocation
+        # fence then waits for its allocation alone.
+        self._adopt_allocation_stream_ids((req.py_request_id,))
+        req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        connector.start_parked_load(req, self.wait_allocation_fences)
+        return True
 
     def is_attention_layer(self, layer_idx: int) -> bool:
         """Return whether ``layer_idx`` uses attention KV cache storage."""
@@ -9994,29 +10041,7 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         served_any = False
         for request in scheduled_batch.context_requests:
-            # An allocation is asked about and reported exactly once, and it
-            # takes all three guards. The first two describe a fresh allocation
-            # -- a request whose asynchronous load has completed re-enters on
-            # its first chunk with the same pages and nothing left to load.
-            # `should_add_sequence` only goes false once that load *completes*,
-            # so a batch dropped between here and the forward pass brings every
-            # context request back with both predicates still true; the memo is
-            # what stops `update_state_after_alloc` reporting the same pages
-            # twice.
-            if not request.is_first_context_chunk:
-                continue
-            if not self.kv_connector_manager.should_add_sequence(request):
-                continue
-            if request.py_connector_allocation_reported:
-                continue
-            served_any |= self._apply_connector_matched_prefix(request)
-            request.py_connector_allocation_reported = True
-            # Both forms are offered; the manager picks the one this connector
-            # implements. With several layer groups the flat list is empty,
-            # because a page index is scoped to a group.
-            by_group = self.get_page_indices_by_layer_group(request)
-            flat = by_group[0] if len(by_group) == 1 else []
-            self.kv_connector_manager.update_state_after_alloc(request, flat, by_group)
+            served_any |= self._report_connector_allocation(request)
 
         if served_any:
             # A served prefix can carry a request past its last chunk boundary,
@@ -10024,6 +10049,36 @@ class KVCacheManagerV2(BaseResourceManager):
             # `context_requests_last_chunk`. `build_scheduler_output` walks
             # those two lists, so the split has to be rebuilt before it runs.
             scheduled_batch.reset_context_requests()
+
+    def _report_connector_allocation(self, request: LlmRequest) -> bool:
+        """Query the connector for a first chunk's allocation and report it, once.
+
+        Returns whether a served prefix moved the request's chunk.
+        """
+        # An allocation is asked about and reported exactly once, and it
+        # takes all three guards. The first two describe a fresh allocation
+        # -- a request whose asynchronous load has completed re-enters on
+        # its first chunk with the same pages and nothing left to load.
+        # `should_add_sequence` only goes false once that load *completes*,
+        # so a batch dropped between here and the forward pass brings every
+        # context request back with both predicates still true; the memo is
+        # what stops `update_state_after_alloc` reporting the same pages
+        # twice.
+        if (
+            not request.is_first_context_chunk
+            or not self.kv_connector_manager.should_add_sequence(request)
+            or request.py_connector_allocation_reported
+        ):
+            return False
+        served = self._apply_connector_matched_prefix(request)
+        request.py_connector_allocation_reported = True
+        # Both forms are offered; the manager picks the one this connector
+        # implements. With several layer groups the flat list is empty,
+        # because a page index is scoped to a group.
+        by_group = self.get_page_indices_by_layer_group(request)
+        flat = by_group[0] if len(by_group) == 1 else []
+        self.kv_connector_manager.update_state_after_alloc(request, flat, by_group)
+        return served
 
     def report_batch_to_connector(
         self, scheduled_batch: ScheduledRequests, *, finalize_prefix_reservations: bool = True
