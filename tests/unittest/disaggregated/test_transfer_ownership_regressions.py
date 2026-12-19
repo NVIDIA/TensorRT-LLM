@@ -20,7 +20,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import DEFAULT, Mock
 
 import numpy as np
@@ -2998,8 +2998,24 @@ def test_terminal_sender_settles_known_unsubmitted_aux_peer_once(owned: bool) ->
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("session_still_registered", [True, False])
+@pytest.mark.parametrize(
+    ("need_aux", "aux_unclaimed", "context_first", "include_aux"),
+    [
+        (True, True, False, True),
+        # An in-flight auxiliary write reports for this peer itself.
+        (True, False, False, False),
+        # A context_first sender owes a generation_first receiver this failure,
+        # and a context_first receiver none.
+        (False, False, False, True),
+        (False, False, True, False),
+    ],
+)
 def test_late_request_data_to_terminal_sender_settles_aux(
     session_still_registered: bool,
+    need_aux: bool,
+    aux_unclaimed: bool,
+    context_first: bool,
+    include_aux: bool,
 ) -> None:
     rid = 105
     info = transfer_mod.RecvReqInfo(
@@ -3008,6 +3024,7 @@ def test_late_request_data_to_terminal_sender_settles_aux(
         instance_rank=2,
         block_ids_per_layer_groups=[],
         unique_rid=rid,
+        context_first=context_first,
     )
     sender = _make_owned_sender()
     sender._save_peer_req_info = Mock()
@@ -3017,8 +3034,12 @@ def test_late_request_data_to_terminal_sender_settles_aux(
         _closed=False,
         kv_tasks=[],
         has_failed=Mock(return_value=True),
-        _claim_unsubmitted_aux_failures_locked=Mock(return_value=[info]),
+        _claim_unsubmitted_aux_failures_locked=Mock(return_value=[info] if aux_unclaimed else []),
+        _need_aux=need_aux,
+        _reported_aux_peer_ranks=set(),
     )
+    for name in ("_claim_mismatched_aux_locked", "_claim_aux_terminal_result_locked"):
+        setattr(session, name, MethodType(getattr(transfer_mod.TxSession, name), session))
     sender._get_session = Mock(side_effect=[session, session if session_still_registered else None])
 
     sender._respond_with_kv(
@@ -3031,7 +3052,11 @@ def test_late_request_data_to_terminal_sender_settles_aux(
     else:
         sender._save_peer_req_info.assert_not_called()
     session._claim_unsubmitted_aux_failures_locked.assert_called_once_with((info,))
-    sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=True)
+    sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=include_aux)
+    claimed = not need_aux and not context_first
+    assert session._reported_aux_peer_ranks == ({info.instance_rank} if claimed else set())
+    # A publication whose report an in-flight write owns stays unclaimed.
+    assert session._claim_mismatched_aux_locked(info, None) is None
 
 
 def _make_sender_with_cleared_session(rid: int) -> transfer_mod.Sender:
