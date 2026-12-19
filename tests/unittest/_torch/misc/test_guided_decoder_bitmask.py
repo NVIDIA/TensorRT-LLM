@@ -20,6 +20,7 @@ The vocabulary is one token per byte (token id = byte value) plus an EOS token (
 import json
 import math
 from typing import List, NamedTuple
+from unittest.mock import MagicMock, Mock
 
 import llguidance
 import numpy as np
@@ -175,6 +176,38 @@ def _make_decoder(backend, num_sequences, num_draft, missing="", native_threads=
         )
         decoder._native_plan = lambda rest: (native_threads, 1e9) if rest >= 2 else (0, 0.0)
     return decoder
+
+
+@pytest.mark.cpu_only
+def test_pp_microbatches_wait_for_bitmask_copy_before_reuse(monkeypatch):
+    """Two pipeline microbatches share the same host buffers."""
+    decoder = object.__new__(GuidedDecoder)
+    decoder.stream = Mock()
+    decoder.token_event = Mock()
+    decoder.bitmask_event = Mock()
+    decoder.apply_bitmask = Mock()
+    monkeypatch.setattr(torch.cuda, "stream", MagicMock())
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+
+    pending = []
+    host_masks = [0, 0]
+    masks = iter([(1, 0), (2, 1)])
+
+    def build():
+        assert not pending, "The previous copy still reads the host buffers"
+        host_masks[:] = next(masks)
+        return []
+
+    decoder.build = build
+    decoder.copy_bitmask = lambda: pending.append(host_masks)
+    decoder.bitmask_event.synchronize.side_effect = pending.clear
+
+    logits = torch.empty(0)
+    decoder.execute(logits)
+    assert pending == [[1, 0]]
+    decoder.bitmask_event.record.assert_called_once()
+    decoder.execute(logits)
+    assert pending == [[2, 1]]
 
 
 # --- dead-end check of a bitmask row ------------------------------------------------------------------------------
