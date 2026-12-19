@@ -121,13 +121,35 @@ def test_unsupported_deployments_decline(tmp_path, ckpt, monkeypatch):
             TARGET.check_deployment(model_config, llm_args, "tp1", (10, 3))
 
     declined(ckpt, "load_format", options=dict(load_format="dummy"))
+    claimed(TARGET, ckpt, member="tp1", options=dict(moe_config=dict(max_num_tokens=8192)))
+    claimed(
+        TARGET,
+        ckpt,
+        member="tp1",
+        options=dict(max_num_tokens=16384, moe_config=dict(max_num_tokens=8192)),
+    )
     declined(ckpt, "max_num_tokens", options=dict(moe_config=dict(max_num_tokens=128)))
+    declined(
+        ckpt,
+        "max_num_tokens",
+        options=dict(
+            **mtp_options(3),
+            max_num_tokens=16384,
+            moe_config=dict(max_num_tokens=8192),
+        ),
+    )
+    claimed(
+        TARGET,
+        ckpt,
+        member="tp1",
+        options=dict(orchestrator_type="ray", ray_worker_extension_cls=""),
+    )
     declined(
         ckpt,
         "ray_worker_extension_cls",
         options=dict(
             orchestrator_type="ray",
-            ray_worker_extension_cls="tensorrt_llm._torch.pyexecutor.rlhf_utils.Ext",
+            ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
         ),
     )
 
