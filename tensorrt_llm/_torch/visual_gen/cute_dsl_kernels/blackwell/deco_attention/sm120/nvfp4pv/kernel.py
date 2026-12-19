@@ -49,7 +49,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
-from ...common.expmath import bf16x2, f2u, subnormal_scale, u2f
+from ...common.expmath import bf16x2, f2u, quad_sum, subnormal_scale, u2f
 from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
 from ...common.state import State
 from ...constants import E2M1_MAX, E4M3_MAX, LSE_LANDING_BIAS_LOG2_NVFP4
@@ -619,13 +619,6 @@ def attn_kernel(
 
 
 # ------------------------------------------------------------------------------------------------ epilogues
-def row_sum(st, rr):
-    """Return the row sum of the thread's row rr (0: row g, 1: row g + 8) over the four lanes of the row."""
-    l = st.lsum[rr]
-    l = l + cute.arch.shuffle_sync_bfly(l, offset=1)
-    return l + cute.arch.shuffle_sync_bfly(l, offset=2)
-
-
 @cute.jit
 def store_lse(st, anchors, sums):
     """Store the log2 LSE of the thread's rows g and g + 8 into FP32 [B, SQ, H] at st.lse_base, by lane t = 0.
@@ -667,7 +660,7 @@ def store_o(st, word):
 def epilogue_final(st):
     """o = O * v4_scale / l, l the row sum over the four lanes of the row."""
     O = st.O
-    ls = [row_sum(st, rr) for rr in range(2)]
+    ls = [quad_sum(st.lsum[rr]) for rr in range(2)]
     if cutlass.const_expr(st.lse_base is not None):
         store_lse(st, [st.anchor[0], st.anchor[1]], ls)
     inv = [st.vscale * cute.arch.rcp_approx(ls[rr]) for rr in range(2)]
@@ -698,7 +691,7 @@ def epilogue_partial(st, slot, part):
     second (a device-scope counter per unit) merges both halves, in key order, to the new common anchor and stores o."""
     O = st.O
     anchor = st.anchor
-    ls = [row_sum(st, rr) for rr in range(2)]
+    ls = [quad_sum(st.lsum[rr]) for rr in range(2)]
     mine = st.ws + Int64((slot * 2 + (part - 1)) * NTHREADS + st.tidx) * PART_BYTES
     for i in cutlass.range_constexpr(16):
         store_vector(gptr(Uint32, mine + 16 * i, 16), [f2u(O[4 * i + x]) for x in range(4)])
