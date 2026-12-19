@@ -26,33 +26,36 @@ import pytest
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionToolsParam,
                                                 FunctionDefinition)
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
+    _MAX_FINISH_PASSES, BaseToolParser)
+from tensorrt_llm.serve.parsers.tool.core_types import (StreamingParseResult,
+                                                        StructureInfo)
+from tensorrt_llm.serve.parsers.tool.deepseekv3_parser import DeepSeekV3Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv4_parser import DeepSeekV4Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv31_parser import DeepSeekV31Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv32_parser import DeepSeekV32Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv41_parser import DeepSeekV41Parser
+from tensorrt_llm.serve.parsers.tool.gemma4_parser import Gemma4ToolParser
+from tensorrt_llm.serve.parsers.tool.glm4_parser import Glm4ToolParser
+from tensorrt_llm.serve.parsers.tool.glm47_parser import Glm47ToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k2_tool_parser import KimiK2ToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import KimiK3ToolParser
+from tensorrt_llm.serve.parsers.tool.minimax_m2_parser import \
+    MiniMaxM2ToolParser
+from tensorrt_llm.serve.parsers.tool.minimax_m3_parser import \
+    MiniMaxM3ToolParser
+from tensorrt_llm.serve.parsers.tool.poolside_v1_parser import \
+    PoolsideV1ToolParser
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import \
+    Qwen3CoderToolParser
+from tensorrt_llm.serve.parsers.tool.qwen3_tool_parser import Qwen3ToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.postprocess_handlers import (ChatPostprocArgs,
                                                      forced_tool_arguments_end)
-from tensorrt_llm.serve.tool_parser.base_tool_parser import (_MAX_FINISH_PASSES,
-                                                             BaseToolParser)
-from tensorrt_llm.serve.tool_parser.core_types import (StreamingParseResult,
-                                                       StructureInfo)
-from tensorrt_llm.serve.tool_parser.deepseekv3_parser import DeepSeekV3Parser
-from tensorrt_llm.serve.tool_parser.deepseekv4_parser import DeepSeekV4Parser
-from tensorrt_llm.serve.tool_parser.deepseekv31_parser import DeepSeekV31Parser
-from tensorrt_llm.serve.tool_parser.deepseekv32_parser import DeepSeekV32Parser
-from tensorrt_llm.serve.tool_parser.deepseekv41_parser import DeepSeekV41Parser
-from tensorrt_llm.serve.tool_parser.gemma4_parser import Gemma4ToolParser
-from tensorrt_llm.serve.tool_parser.glm4_parser import Glm4ToolParser
-from tensorrt_llm.serve.tool_parser.glm47_parser import Glm47ToolParser
-from tensorrt_llm.serve.tool_parser.kimi_k2_tool_parser import KimiK2ToolParser
-from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import KimiK3ToolParser
-from tensorrt_llm.serve.tool_parser.minimax_m2_parser import MiniMaxM2ToolParser
-from tensorrt_llm.serve.tool_parser.minimax_m3_parser import MiniMaxM3ToolParser
-from tensorrt_llm.serve.tool_parser.poolside_v1_parser import \
-    PoolsideV1ToolParser
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import \
-    Qwen3CoderToolParser
-from tensorrt_llm.serve.tool_parser.qwen3_tool_parser import Qwen3ToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.tokenizer.deepseek_v32.encoding import encode_messages
 
-from tensorrt_llm.serve.tool_parser.gemma4_parser import (  # isort: skip
+from tensorrt_llm.serve.parsers.tool.gemma4_parser import (  # isort: skip
     BOT_TOKEN, CALL_PREFIX, EOT_TOKEN, STRING_DELIM, _extract_tool_calls,
     _find_matching_brace, _parse_gemma4_args, _parse_gemma4_array,
     _parse_gemma4_value,
@@ -371,7 +374,7 @@ class TestBaseToolParser:
         parser = ConcreteToolParser()
         parser._buffer = "[TOOL_"
 
-        with patch("tensorrt_llm.serve.tool_parser.base_tool_parser.logger"
+        with patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger"
                    ) as mock_logger:
             result = parser.finish(sample_tools)
 
@@ -397,7 +400,7 @@ class TestBaseToolParser:
 
         parser = NeverConvergingParser()
 
-        with patch("tensorrt_llm.serve.tool_parser.base_tool_parser.logger"
+        with patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger"
                    ) as mock_logger:
             parser.finish(sample_tools)
 
@@ -2396,7 +2399,7 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
             closer_ends.append(end)
             pos = end
         with patch(
-                "tensorrt_llm.serve.tool_parser.base_tool_parser.logger.error"
+                "tensorrt_llm.serve.parsers.tool.base_tool_parser.logger.error"
         ) as mock_error:
             for chunk_size in (1, 1024):
                 content, calls = self._run_stream(text, chunk_size,
@@ -3884,7 +3887,7 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
         )
         body = ("\n<function=f>\n<parameter=a>\n1\n</parameter>\n"
                 "<parameter=b>\nnever closed\n" + function_end)
-        logger_path = "tensorrt_llm.serve.tool_parser.qwen3_coder_parser.logger"
+        logger_path = "tensorrt_llm.serve.parsers.tool.qwen3_coder_parser.logger"
 
         with patch(logger_path) as mock_logger:
             whole = parser.detect_and_parse(
@@ -5954,13 +5957,13 @@ class TestGlm47ToolParserFactory:
 
     def test_glm47_registered(self):
         """Test that glm47 parser is registered in factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "glm47" in ToolParserFactory.parsers
 
     def test_create_glm47_parser(self):
         """Test creating glm47 parser via factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("glm47")
         assert isinstance(parser, Glm47ToolParser)
@@ -6239,23 +6242,23 @@ class TestPoolsideV1ToolParserFactory:
     """Test that Poolside v1 parser is registered in the factory."""
 
     def test_poolside_v1_registered(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "poolside_v1" in ToolParserFactory.parsers
 
     def test_create_poolside_v1_parser(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("poolside_v1")
         assert isinstance(parser, PoolsideV1ToolParser)
 
     def test_laguna_model_type_mapping(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             MODEL_TYPE_TO_TOOL_PARSER
         assert MODEL_TYPE_TO_TOOL_PARSER["laguna"] == "poolside_v1"
 
     def test_auto_detect_laguna(self, tmp_path):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             resolve_auto_tool_parser
         model_dir = tmp_path / "Laguna"
         model_dir.mkdir()
@@ -6276,7 +6279,7 @@ class TestNemotronShortcutToolParserFactory:
     @pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
     def test_auto_detect_nemotron_shortcut(self, tmp_path, model_type):
         """Both Shortcut checkpoint types select the same parser."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             resolve_auto_tool_parser
         (tmp_path / "config.json").write_text(
             json.dumps({"model_type": model_type}))
@@ -6695,20 +6698,116 @@ class TestMiniMaxM2ToolParser:
 
     def test_parse_param_value_string_not_coerced(self):
         """Test that string-typed params are not coerced by json.loads."""
-        from tensorrt_llm.serve.tool_parser.minimax_m2_parser import \
+        from tensorrt_llm.serve.parsers.tool.minimax_m2_parser import \
             _parse_param_value
 
         # Values that json.loads would coerce if not short-circuited.
         assert _parse_param_value("42", "string") == "42"
+        assert _parse_param_value("  line  ", "string") == "  line  "
+        assert _parse_param_value("NaN", "string") == "NaN"
         assert _parse_param_value("true", "string") == "true"
         assert _parse_param_value("null", "string") == "null"
         assert _parse_param_value('{"k": 1}', "string") == '{"k": 1}'
         assert _parse_param_value("[1,2]", "string") == "[1,2]"
-        # Non-string types should still be parsed.
+        # Non-string types should still be parsed, excluding non-finite floats.
         assert _parse_param_value("42", "integer") == 42
         assert _parse_param_value("3.14", "number") == 3.14
+        assert _parse_param_value("NaN", "number") == "NaN"
+        assert _parse_param_value("Infinity", "number") == "Infinity"
         assert _parse_param_value("true", "boolean") is True
         assert _parse_param_value('{"k": 1}', "object") == {"k": 1}
+
+    def test_ref_schema_and_strict_json_and_repeated_param_parity(self):
+        """Cover $defs $ref resolution, non-finite numbers, and repeated params."""
+        tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function=FunctionDefinition(
+                    name="compute",
+                    description="Compute",
+                    parameters={
+                        "type": "object",
+                        "$defs": {
+                            "CodeStr": {
+                                "type": "string"
+                            }
+                        },
+                        "properties": {
+                            "code": {
+                                "$ref": "#/$defs/CodeStr"
+                            },
+                            "x": {
+                                "type": "number"
+                            },
+                        },
+                    },
+                ),
+            ),
+        ]
+
+        def _strict_loads(s: str):
+
+            def _reject(token: str):
+                raise ValueError(f"Non-standard JSON constant: {token}")
+
+            return json.loads(s, parse_constant=_reject)
+
+        # $ref into $defs keeps numeric-looking value and indentation as string,
+        # and non-finite numeric arg followed by a valid call both emit strict JSON.
+        text = ('<minimax:tool_call>'
+                '<invoke name="compute">'
+                '<parameter name="code">  42</parameter>'
+                '<parameter name="x">NaN</parameter>'
+                '</invoke>'
+                '<invoke name="compute">'
+                '<parameter name="x">3.5</parameter>'
+                '</invoke>'
+                '</minimax:tool_call>')
+        one_shot = MiniMaxM2ToolParser().detect_and_parse(text, tools)
+        assert len(one_shot.calls) == 2
+        assert _strict_loads(one_shot.calls[0].parameters) == {
+            "code": "  42",
+            "x": "NaN",
+        }
+        assert _strict_loads(one_shot.calls[1].parameters) == {"x": 3.5}
+
+        def _streamed_strict(chunks: list[str]) -> list[tuple[str, dict]]:
+            parser = MiniMaxM2ToolParser()
+            acc: dict[int, list[str]] = {}
+            names: dict[int, str] = {}
+            for chunk in chunks:
+                res = parser.parse_streaming_increment(chunk, tools)
+                for call in res.calls:
+                    if call.name:
+                        names[call.tool_index] = call.name
+                    if call.parameters:
+                        acc.setdefault(call.tool_index,
+                                       []).append(call.parameters)
+            return [(names[i], _strict_loads("".join(acc.get(i, []))))
+                    for i in sorted(names)]
+
+        streamed = _streamed_strict([text[:45], text[45:]])
+        assert streamed == [
+            ("compute", {
+                "code": "  42",
+                "x": "NaN"
+            }),
+            ("compute", {
+                "x": 3.5
+            }),
+        ]
+
+        # Repeated parameter split across streaming increments matches one-shot.
+        dup_chunks = [
+            '<minimax:tool_call><invoke name="compute">'
+            '<parameter name="x">1</parameter>',
+            '<parameter name="x">2</parameter></invoke></minimax:tool_call>',
+        ]
+        dup_text = "".join(dup_chunks)
+        dup_whole = _whole_calls(MiniMaxM2ToolParser(), dup_text, tools)
+        dup_streamed = _streamed_calls(MiniMaxM2ToolParser(), dup_chunks, tools)
+        assert dup_streamed == dup_whole == [("compute", {"x": 1})]
+        assert _streamed_strict(dup_chunks) == [("compute", {"x": 1})]
 
     def test_detect_and_parse_preserves_suffix(self, sample_tools):
         """Test that text after </minimax:tool_call> is preserved."""
@@ -6773,17 +6872,17 @@ class TestInterleavedThinkingReasoningParsers:
 
     def test_minimax_m2_reasoning_parser_registered(self):
         """Test that minimax_m2 reasoning parser is registered."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         assert "minimax_m2" in ReasoningParserFactory.keys()
 
     def test_minimax_m2_append_think_reasoning_parser_registered(self):
         """Test that minimax_m2_append_think reasoning parser is registered."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         assert "minimax_m2_append_think" in ReasoningParserFactory.keys()
 
     def test_minimax_m2_parser_handles_think_tags(self):
         """Test MiniMax-M2 reasoning parser correctly extracts thinking content."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         parser = ReasoningParserFactory.create_reasoning_parser("minimax_m2")
 
         text = "Let me reason about this...</think>Here is the answer."
@@ -6794,7 +6893,7 @@ class TestInterleavedThinkingReasoningParsers:
 
     def test_interleaved_thinking_minimax_with_tool_call(self):
         """Test MiniMax-M2 reasoning + tool parsing pipeline."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         parser = ReasoningParserFactory.create_reasoning_parser(
             "minimax_m2_append_think")
@@ -7136,16 +7235,22 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
         assert result.calls[0].name == "get_weather"
 
     def test_parse_streaming_increment_multi_chunk(self, sample_tools, parser):
-        """Tool call split across two chunks."""
-        chunk1 = (f'{BOT_TOKEN}{CALL_PREFIX}'
-                  f'get_weather{{location:')
-        result1 = parser.parse_streaming_increment(chunk1, sample_tools)
-        assert len(result1.calls) == 1
-        assert result1.calls[0].name == "get_weather"
-
-        chunk2 = f'{_g4_s("Tokyo")}}}{EOT_TOKEN}'
-        result2 = parser.parse_streaming_increment(chunk2, sample_tools)
-        assert len(result2.calls) >= 1
+        """Tool call split across multiple chunks concatenates to valid JSON."""
+        full = _g4_tc("get_weather", f'location:{_g4_s("Tokyo")}')
+        cut1 = full.index("{") + len("{location:")
+        cut2 = full.index("Tokyo") + 2
+        chunks = [full[:cut1], full[cut1:cut2], full[cut2:]]
+        names = []
+        args_by_idx = {}
+        for chunk in chunks:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            for call in res.calls:
+                if call.name:
+                    names.append(call.name)
+                args_by_idx[call.tool_index] = args_by_idx.get(
+                    call.tool_index, "") + call.parameters
+        assert names == ["get_weather"]
+        assert json.loads(args_by_idx[0]) == {"location": "Tokyo"}
 
     def test_parse_streaming_increment_multiple_tools(self, sample_tools,
                                                       parser):
@@ -7181,14 +7286,49 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
             "unit": "fahrenheit",
         }
 
+    def test_streaming_multi_chunk_and_non_finite_emit_strict_json(
+            self, sample_tools):
+        """Multi-chunk streaming and overflowing numeric literals emit strict JSON."""
+
+        def _strict_loads(raw: str) -> dict:
+
+            def _reject(token: str):
+                raise ValueError(f"non-standard JSON constant: {token}")
+
+            return json.loads(raw, parse_constant=_reject)
+
+        text = _g4_tc("get_weather", f'location:{_g4_s("NYC")},x:1e400')
+        one_shot = Gemma4ToolParser().detect_and_parse(text, sample_tools)
+        assert len(one_shot.calls) == 1
+        assert _strict_loads(one_shot.calls[0].parameters) == {
+            "location": "NYC",
+            "x": "1e400",
+        }
+
+        parser = Gemma4ToolParser()
+        acc: dict[int, list[str]] = {}
+        names: dict[int, str] = {}
+        for chunk in [text[:28], text[28:46], text[46:]]:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            for call in res.calls:
+                if call.name:
+                    names[call.tool_index] = call.name
+                if call.parameters:
+                    acc.setdefault(call.tool_index, []).append(call.parameters)
+        assert names == {0: "get_weather"}
+        assert _strict_loads("".join(acc[0])) == {
+            "location": "NYC",
+            "x": "1e400",
+        }
+
     def test_factory_creates_gemma4_parser(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         p = ToolParserFactory.create_tool_parser("gemma4")
         assert isinstance(p, Gemma4ToolParser)
 
     def test_model_type_mapping(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             MODEL_TYPE_TO_TOOL_PARSER
         assert MODEL_TYPE_TO_TOOL_PARSER.get("gemma4") == "gemma4"
         assert MODEL_TYPE_TO_TOOL_PARSER.get("gemma4_text") == "gemma4"
@@ -7199,18 +7339,95 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
 # ============================================================================
 
 
+class TestAutoToolParserDeepSeekAndMiniMax:
+    """Choose the parser for the template that actually renders tool calls."""
+
+    V31 = "{{ name + '<｜tool▁sep｜>' + arguments }}"
+    V3 = "{{ type + '<｜tool▁sep｜>' + name + '\\n```json\\n' + arguments }}"
+
+    @pytest.mark.parametrize(("tokenizer_template", "jinja", "expected"), [
+        (V31, None, "deepseek_v31"),
+        ("{# ```json #}" + V31, None, "deepseek_v31"),
+        (V3, None, "deepseek_v3"),
+        (None, None, "deepseek_v3"),
+        (None, V31, "deepseek_v31"),
+        (V3, V31, "deepseek_v31"),
+        (V31, V3, "deepseek_v3"),
+        ("{{ messages }}", None, "deepseek_v3"),
+        ([{
+            "name": "default",
+            "template": V31
+        }], None, "deepseek_v31"),
+        ([{
+            "name": "default",
+            "template": V3
+        }, {
+            "name": "tool_use",
+            "template": V31
+        }], None, "deepseek_v31"),
+        ([{
+            "name": "default",
+            "template": V31
+        }, {
+            "name": "tool_use",
+            "template": V3
+        }], None, "deepseek_v3"),
+        ([{
+            "name": "other",
+            "template": V31
+        }], None, "deepseek_v3"),
+    ])
+    def test_deepseek_v3(self, tmp_path, tokenizer_template, jinja, expected):
+        from tensorrt_llm.serve.parsers.tool.registry import \
+            resolve_auto_tool_parser
+
+        (tmp_path / "config.json").write_text('{"model_type":"deepseek_v3"}')
+        if tokenizer_template is not None:
+            (tmp_path / "tokenizer_config.json").write_text(
+                json.dumps({"chat_template": tokenizer_template}))
+        if jinja is not None:
+            (tmp_path / "chat_template.jinja").write_text(jinja)
+        assert resolve_auto_tool_parser(str(tmp_path)) == expected
+
+    def test_registry(self, tmp_path, sample_tools):
+        from tensorrt_llm.serve.parsers.tool.deepseekv3_parser import _TOOL_SEP
+        from tensorrt_llm.serve.parsers.tool.registry import (
+            MODEL_TYPE_TO_TOOL_PARSER, TOOL_PARSERS, resolve_auto_tool_parser)
+
+        v31_dir = tmp_path / "v31"
+        v31_dir.mkdir()
+        (v31_dir / "config.json").write_text('{"model_type":"deepseek_v3"}')
+        (v31_dir / "chat_template.jinja").write_text(self.V31)
+        resolved = resolve_auto_tool_parser(str(v31_dir))
+        assert resolved == "deepseek_v31"
+        parser = ToolParserFactory.create_tool_parser(resolved)
+        call_text = (
+            f"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather{_TOOL_SEP}"
+            f'{{"location": "Tokyo"}}<｜tool▁call▁end｜><｜tool▁calls▁end｜>')
+        parsed = parser.detect_and_parse(call_text, sample_tools)
+        assert len(parsed.calls) == 1
+        assert parsed.calls[0].name == "get_weather"
+        assert json.loads(parsed.calls[0].parameters) == {"location": "Tokyo"}
+        assert TOOL_PARSERS.has_resolver("deepseek_v3")
+        assert MODEL_TYPE_TO_TOOL_PARSER["minimax_m2"] == "minimax_m2"
+        m2_dir = tmp_path / "m2"
+        m2_dir.mkdir()
+        (m2_dir / "config.json").write_text('{"model_type":"minimax_m2"}')
+        assert resolve_auto_tool_parser(str(m2_dir)) == "minimax_m2"
+
+
 class TestToolParserFactory:
     """Test that the tool parser factory registers all expected parsers."""
 
     def test_minimax_m2_registered(self):
         """Test that minimax_m2 parser is registered in factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "minimax_m2" in ToolParserFactory.parsers
 
     def test_create_minimax_m2_parser(self):
         """Test creating minimax_m2 parser via factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("minimax_m2")
         assert isinstance(parser, MiniMaxM2ToolParser)
@@ -7564,7 +7781,7 @@ class TestBuildForcedToolCallDecoding:
         from tensorrt_llm.sampling_params import GuidedDecodingParams
         from tensorrt_llm.serve.openai_server import \
             _build_forced_tool_call_decoding
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
 
         tools = _make_tools(("get_weather", _SCHEMA_LOCATION),
@@ -7749,7 +7966,7 @@ class TestForcedToolCallStreamingFinishReason:
 
         rsp = Mock()
         rsp.outputs = [output]
-        rsp._done = finish_reason is not None
+        rsp.finished = finish_reason is not None
         rsp.cached_tokens = 0
         rsp.prompt_token_ids = [1, 2, 3]
         # Read via getattr() and fed straight into a pydantic model, so it must
@@ -7909,7 +8126,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         """Parse ``text`` whole; return its calls and the warnings it logged."""
         from unittest.mock import patch
 
-        with patch("tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser.logger"
+        with patch("tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser.logger"
                    ) as mock_logger:
             result = KimiK3ToolParser().detect_and_parse(text, tools)
         calls = [(call.tool_index, call.name, call.parameters)
@@ -8083,7 +8300,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         The reasoning parser preserves the tools section verbatim for this
         parser.
         """
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         completion = (
             "Need the weather.<|close|>think<|sep|>"
@@ -8284,7 +8501,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         Asserts that the stream, split every way, reads like the whole text, and
         returns the whole-text reading: (text, [(tool_index, name, arguments)]).
         """
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         def reading(text, calls):
             return text, [(call.tool_index, call.name,
@@ -8477,7 +8694,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         """A call read without its close tags is logged with the tags it lacks."""
         log = Mock()
         monkeypatch.setattr(
-            "tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser.logger", log)
+            "tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser.logger", log)
 
         result = parser.detect_and_parse(
             self.BOT + self.WEATHER + self.LOCATION_LA + self.EOT, sample_tools)
@@ -8574,7 +8791,7 @@ class TestForcedToolChoicePostprocessing:
             rsp = SimpleNamespace(outputs=[output],
                                   cached_tokens=0,
                                   id="test-request",
-                                  _done=last)
+                                  finished=last)
             for line in chat_stream_post_processor(rsp, args):
                 payloads.append(json.loads(line[len("data: "):]))
         return payloads
@@ -9037,7 +9254,7 @@ class TestChatStreamFinishChunk:
             rsp = SimpleNamespace(outputs=outputs,
                                   cached_tokens=0,
                                   id="test-request",
-                                  _done=last)
+                                  finished=last)
             for line in chat_stream_post_processor(rsp, args):
                 payloads.append(json.loads(line[len("data: "):]))
         return payloads
@@ -9360,7 +9577,7 @@ class TestParserExtractsForcedToolCalls:
         assert _parser_extracts_forced_tool_calls("kimi_k3") is True
         # Guard the premise: K3 has no structural-tag support, so without the
         # routing above it would be rejected outright.
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert ToolParserFactory.parsers["kimi_k3"]().supports_structural_tag(
         ) is False
@@ -9490,16 +9707,14 @@ class TestUnparsedToolCallWarning:
     @pytest.fixture(autouse=True)
     def _register_parser(self) -> Iterator[None]:
         """Register the markup-only parsers with the factory for each test."""
-        from unittest.mock import patch
+        from tensorrt_llm.serve.parsers.tool import TOOL_PARSERS
 
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
-            ToolParserFactory
-
-        with patch.dict(
-                ToolParserFactory.parsers, {
-                    self._PARSER_NAME: self._MarkupOnlyParser,
-                    self._OTHER_PARSER_NAME: self._MarkupOnlyParser,
-                }):
+        with TOOL_PARSERS.isolated({
+                self._PARSER_NAME:
+                self._MarkupOnlyParser,
+                self._OTHER_PARSER_NAME:
+                self._MarkupOnlyParser,
+        }):
             yield
 
     @staticmethod
@@ -9515,7 +9730,7 @@ class TestUnparsedToolCallWarning:
         """Patch the logger the warning helper writes to."""
         from unittest.mock import patch
 
-        return patch("tensorrt_llm.serve.tool_parser.base_tool_parser.logger")
+        return patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger")
 
     def test_chat_non_streaming_warns_and_names_parser(self) -> None:
         """Chat, non-streaming: one warning that names the parser and the flag."""
@@ -10595,6 +10810,56 @@ def test_deepseek_streaming_reports_each_call_of_the_last_increment(
 
     assert len(streamed) > 1
     assert streamed == _whole_calls(test.make_parser(), text, sample_tools)
+
+
+def test_deepseek_v31_streaming_keeps_call_open_until_closing_marker(
+        sample_tools):
+    """A closing marker arriving in the next chunk must not leak as normal text."""
+    calls_begin = "<｜tool▁calls▁begin｜>"
+    calls_end = "<｜tool▁calls▁end｜>"
+    call_begin = "<｜tool▁call▁begin｜>"
+    call_end = "<｜tool▁call▁end｜>"
+    sep = "<｜tool▁sep｜>"
+    chunks = [
+        f"{calls_begin}{call_begin}get_weather{sep}",
+        '{"location": "Paris"}',
+        f"{call_end[:6]}",
+        f'{call_end[6:]}{call_begin}search_web{sep}{{"query": "AI"}}{call_end}',
+        f"{calls_end[:8]}",
+        f"{calls_end[8:]}",
+    ]
+    full_text = "".join(chunks)
+    for stream in (chunks, list(full_text)):
+        parser = DeepSeekV31Parser()
+        normal_text = ""
+        names = {}
+        args = {}
+        for chunk in stream:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            normal_text += res.normal_text
+            for c in res.calls:
+                if c.name:
+                    names[c.tool_index] = c.name
+                args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+        tail = parser.finish(sample_tools)
+        normal_text += tail.normal_text
+        for c in tail.calls:
+            if c.name:
+                names[c.tool_index] = c.name
+            args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+
+        assert normal_text == ""
+        assert names == {0: "get_weather", 1: "search_web"}
+        assert json.loads(args[0]) == {"location": "Paris"}
+        assert json.loads(args[1]) == {"query": "AI"}
+
+    # Truncated stream ending with a partial end marker must flush prefix and tail.
+    trunc_parser = DeepSeekV31Parser()
+    first = trunc_parser.parse_streaming_increment(f"hello {calls_end[:8]}",
+                                                   sample_tools)
+    end = trunc_parser.finish(sample_tools)
+    assert first.normal_text == "hello "
+    assert first.normal_text + end.normal_text == f"hello {calls_end[:8]}"
 
 
 def _minimax_m2_invoke(name, key, value):

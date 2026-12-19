@@ -29,6 +29,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "attention_dp_config.enable_cuda_graph_bucket_routing"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "attention_dp_config.enable_kv_balanced_admission"
     },
     {
@@ -221,7 +226,8 @@
       "allowed_values": [
         "auto",
         "native",
-        "rank_striped_read_ahead"
+        "rank_striped_read_ahead",
+        "model_streamer"
       ],
       "capture_policy": "enum[CheckpointIOPolicy]",
       "kind": "categorical",
@@ -1735,7 +1741,22 @@
         "gemma4",
         "kimi_k2",
         "kimi_k25",
-        "k-exaone"
+        "k-exaone",
+        "beam_harmony_text",
+        "deepseek_v4",
+        "deepseek_v41",
+        "glm",
+        "glm45",
+        "glm47",
+        "glm_moe_dsa",
+        "inkling",
+        "kimi_k3",
+        "kimi_k31",
+        "minimax_m3",
+        "mistral_large_4",
+        "musespark",
+        "nemotron-v3",
+        "qwen4"
       ],
       "capture_policy": "allowlist|none",
       "kind": "categorical",

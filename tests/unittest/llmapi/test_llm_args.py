@@ -158,6 +158,32 @@ def test_checkpoint_io_policy_rejects_unknown_value() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("kwargs", [
+    {
+        "load_format": "DUMMY"
+    },
+    {
+        "checkpoint_format": "MX"
+    },
+    {
+        "checkpoint_loader": object()
+    },
+    {
+        "model_kwargs": {
+            "num_hidden_layers": 1
+        }
+    },
+])
+def test_model_streamer_policy_rejects_incompatible_config(
+        kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValidationError,
+                       match="checkpoint_io_policy='model_streamer'"):
+        TorchLlmArgs(model=llama_model_path,
+                     checkpoint_io_policy="model_streamer",
+                     **kwargs)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("model_kwargs", "expected"),
     [
@@ -2075,7 +2101,7 @@ class TestModelDefaults:
             ("gemma4", 100, "trtllm", False, "trtllm", True),
             ("gemma4", 100, None, True, "FLASHINFER", False),
             ("gemma4", 100, "TRTLLM", True, "TRTLLM", False),
-            ("gemma3_vlm", 100, None, False, "TRTLLM", False),
+            ("gemma3_vlm", 100, None, False, "FLASHINFER", False),
             ("gemma4_vlm", 100, None, False, "TRTLLM", False),
             ("gemma4_unified", 100, None, False, "TRTLLM", False),
         ],
@@ -2132,6 +2158,8 @@ class TestModelDefaults:
             and not args.kv_cache_config.enable_block_reuse)
         if kv_setting != "omitted":
             assert args.kv_cache_config.enable_block_reuse is enable_block_reuse
+        elif model == "gemma3_vlm":
+            assert args.kv_cache_config.enable_block_reuse is False
 
     @pytest.mark.parametrize("model", ["gemma3", "gemma4"])
     @pytest.mark.parametrize("kv_setting", ["dict", "object"])
@@ -2183,11 +2211,17 @@ class TestModelDefaults:
         assert llm_args.model_fields_set == before | {"enable_chunked_prefill"}
         assert "modeling_v2" not in llm_args.model_fields_set
 
-    def test_applied_defaults_leave_nested_fields_unset(self):
+    @pytest.mark.parametrize("as_object", [False, True], ids=["dict", "object"])
+    def test_applied_defaults_leave_nested_fields_unset(
+            self, as_object: bool) -> None:
         """Nested configs keep only the fields the user set or a default applied."""
+        kv_cache_config = (KvCacheConfig(
+            free_gpu_memory_fraction=0.5) if as_object else {
+                "free_gpu_memory_fraction": 0.5
+            })
         llm_args = TorchLlmArgs(
             model="/tmp/dummy_model",
-            kv_cache_config={"free_gpu_memory_fraction": 0.5},
+            kv_cache_config=kv_cache_config,
             sparse_attention_config={
                 "algorithm": "deepseek_v4",
                 "index_n_heads": 64,

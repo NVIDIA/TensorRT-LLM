@@ -43,7 +43,10 @@ from torch.cuda import device_count
 
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._torch.mmap_utils import \
+    RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
 from tensorrt_llm._utils import set_prometheus_multiproc_dir
@@ -78,11 +81,13 @@ from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
-from tensorrt_llm.llmapi.reasoning_parser import (
-    DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
-    ReasoningParserFactory, detect_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning import (ReasoningParserFactory,
+                                           detect_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning.registry import REASONING_PARSERS
+from tensorrt_llm.llmapi.reasoning.resolvers import DEEPSEEK_R1_ONLY_MODEL_TYPES
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
+from tensorrt_llm.media.encoding import _x264_preset
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
@@ -93,9 +98,8 @@ from tensorrt_llm.serve.middleware.user_middleware import \
 from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
                                                LAUNCHER_UDS_NAME,
                                                MultiFrontendServing)
-from tensorrt_llm.serve.tool_parser import ToolParserFactory
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
-    MODEL_TYPE_TO_TOOL_PARSER, resolve_auto_tool_parser)
+from tensorrt_llm.serve.parsers.tool.registry import (TOOL_PARSERS,
+                                                      resolve_auto_tool_parser)
 from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
@@ -106,6 +110,8 @@ from tensorrt_llm.usage import (get_observed_signal,
 from tensorrt_llm.usage.usage_lib import _mark_visual_gen
 
 if TYPE_CHECKING:
+    from mpi4py import MPI
+
     # Type-only: the visual_gen tree is imported lazily inside the VisualGen
     # code paths so plain LLM serving never pays its import cost.
     from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -674,6 +680,45 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
     llm_args["cache_transceiver_config"] = config
 
 
+def _apply_default_checkpoint_page_cache_release(llm_args: dict,
+                                                 default_value: str = "auto"
+                                                 ) -> None:
+    """Propagate effective TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE via env_overrides.
+
+    Precedence is explicit ``llm_args["env_overrides"]`` (server YAML), then
+    the current process ``os.environ``, then ``default_value``. Forwarding the
+    effective value through ``env_overrides`` ensures existing MPI workers
+    observe the same setting as rank 0.
+    """
+    overrides = llm_args.get("env_overrides")
+    if overrides and _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in overrides:
+        return
+    env_value = envs.TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE
+    effective_value = default_value if env_value is None else env_value
+    llm_args["env_overrides"] = {
+        **(overrides or {}),
+        _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: effective_value,
+    }
+
+
+def _has_colocated_disagg_instances(world_comm: "MPI.Intracomm",
+                                    sub_comm: "MPI.Intracomm",
+                                    instance_idx: int) -> bool:
+    """Return whether any host running ``sub_comm`` also hosts another instance.
+
+    Collective over ``world_comm`` and ``sub_comm``: every rank must call this
+    before branching on leader vs. worker roles.
+    """
+    from mpi4py import MPI
+
+    host_comm = world_comm.Split_type(MPI.COMM_TYPE_SHARED)
+    try:
+        local_colocated = len(set(host_comm.allgather(instance_idx))) > 1
+    finally:
+        host_comm.Free()
+    return any(sub_comm.allgather(local_colocated))
+
+
 def launch_server(
         host: str,
         port: int,
@@ -805,7 +850,14 @@ def launch_server(
                   owns_engine=not multi_frontend.is_attached_frontend
                   and envs.TLLM_ENGINE_ENDPOINT is None) as llm_args):
             if backend == 'pytorch':
+                llm_args = dict(llm_args)
                 llm_args.pop("build_config", None)
+                default_page_cache = ("0" if (
+                    envs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT == "1"
+                    and envs.TLLM_DISAGG_COLOCATED_INSTANCES == "1") else
+                                      "auto")
+                _apply_default_checkpoint_page_cache_release(
+                    llm_args, default_value=default_page_cache)
                 llm = PyTorchLLM(**llm_args)
             else:
                 raise click.BadParameter(
@@ -1230,14 +1282,16 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
-    # Refuse a misconfigured path-response switch before the model loads.
+    # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
+    _x264_preset()
 
     # Only global rank 0 serves HTTP; in external multi-rank launch ranks > 0
     # must become workers before binding, else every rank on a multi-GPU node
     # races the same port and all but one die EADDRINUSE. VisualGen() on a
     # worker rank never returns (sys.exit in __init__).
-    from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
+    from tensorrt_llm._torch.visual_gen.executor import (
+        _detect_external_launch, visual_gen_args_log_record)
     from tensorrt_llm.visual_gen import VisualGen
     ext = _detect_external_launch()
     if ext is not None and ext[0] != 0:
@@ -1261,6 +1315,10 @@ def launch_visual_gen_server(
             visual_gen_model = VisualGen(model=model, args=visual_gen_args)
 
             n_workers = visual_gen_model.args.parallel_config.n_workers
+            logger.info(
+                work_log.format_work_record(
+                    work_log.ARGS_TAG,
+                    visual_gen_args_log_record(visual_gen_model.args)))
             logger.info(f"World size: {n_workers}")
             logger.info(
                 f"CFG size: {visual_gen_model.args.parallel_config.cfg_size}")
@@ -1285,6 +1343,30 @@ def launch_visual_gen_server(
                 signal.SIG_DFL if previous_sigterm_handler is None else
                 previous_sigterm_handler,
             )
+
+
+class _DeferredParserChoice(click.Choice):
+    """Choice type whose validation runs after ``--custom_module_dirs`` loads plugins."""
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return None
+        return str(value)
+
+
+def _validate_parser_choice(value: str, choices: list[str],
+                            param_name: str) -> str:
+    ctx = click.get_current_context(silent=True)
+    param = (next((p for p in ctx.command.params
+                   if p.name == param_name), None) if ctx is not None else None)
+    try:
+        return click.Choice(choices).convert(value, param, ctx)
+    except click.BadParameter as exc:
+        if exc.param is None and exc.param_hint is None:
+            raise click.BadParameter(exc.message,
+                                     ctx=ctx,
+                                     param_hint=f"'--{param_name}'") from exc
+        raise
 
 
 @click.command("serve")
@@ -1496,16 +1578,15 @@ def launch_visual_gen_server(
     "applied after --config and dedicated CLI flags. Not supported for "
     "startup, telemetry, environment, server-only, or VisualGen settings.",
     status="prototype")
-@stability_option("--reasoning_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ReasoningParserFactory.keys())),
-                  default=None,
-                  help="Specify the parser for reasoning models. "
-                  "Use 'auto' to automatically select based on the model.",
-                  status="prototype")
+@stability_option(
+    "--reasoning_parser",
+    type=_DeferredParserChoice(["auto"] + list(ReasoningParserFactory.keys())),
+    default=None,
+    help="Specify the parser for reasoning models. "
+    "Use 'auto' to automatically select based on the model.",
+    status="prototype")
 @stability_option("--tool_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ToolParserFactory.parsers.keys())),
+                  type=_DeferredParserChoice(["auto"] + TOOL_PARSERS.names()),
                   default=None,
                   help="Specify the parser for tool models. "
                   "Use 'auto' to automatically select based on the model.",
@@ -1860,16 +1941,32 @@ def serve(
             "no longer supported. This option will be removed in a future release."
         )
 
+    for custom_module_dir in custom_module_dirs:
+        try:
+            import_custom_module_from_dir(custom_module_dir)
+        except Exception as e:
+            logger.error(
+                f"Failed to import custom module from {custom_module_dir}: {e}")
+            raise e
+
+    if tool_parser is not None:
+        tool_parser = _validate_parser_choice(tool_parser,
+                                              ["auto"] + TOOL_PARSERS.names(),
+                                              "tool_parser")
+    if reasoning_parser is not None:
+        reasoning_parser = _validate_parser_choice(
+            reasoning_parser, ["auto"] + list(ReasoningParserFactory.keys()),
+            "reasoning_parser")
+
     if tool_parser == "auto":
         resolved = resolve_auto_tool_parser(model)
         if resolved is None:
-            supported_model_types = ", ".join(
-                sorted(MODEL_TYPE_TO_TOOL_PARSER.keys()))
+            supported_model_types = ", ".join(TOOL_PARSERS.model_types())
             raise click.BadParameter(
                 f"Cannot auto-detect tool parser for model '{model}'. "
                 f"Supported model types for auto-detection: {supported_model_types}. "
                 f"Please specify a parser explicitly: "
-                f"{list(ToolParserFactory.parsers.keys())}",
+                f"{TOOL_PARSERS.names()}",
                 param_hint="--tool_parser")
         logger.info(f"Auto-detected tool parser: {resolved}")
         tool_parser = resolved
@@ -1885,7 +1982,7 @@ def serve(
             supported_model_types = ", ".join(
                 f"{model_type} (R1 only)" if model_type in
                 DEEPSEEK_R1_ONLY_MODEL_TYPES else model_type
-                for model_type in sorted(MODEL_TYPE_TO_REASONING_PARSER))
+                for model_type in REASONING_PARSERS.model_types())
             raise click.BadParameter(
                 f"Cannot auto-detect reasoning parser for model '{model}'. "
                 f"Supported model types for auto-detection: "
@@ -1896,14 +1993,6 @@ def serve(
         reasoning_parser = detected.parser
     if "--revision" in sys.argv:
         logger.warning("--revision is deprecated, use --hf_revision instead.")
-
-    for custom_module_dir in custom_module_dirs:
-        try:
-            import_custom_module_from_dir(custom_module_dir)
-        except Exception as e:
-            logger.error(
-                f"Failed to import custom module from {custom_module_dir}: {e}")
-            raise e
 
     explicit_cli_keys = collect_explicit_cli_keys(
         exclude=("extra_llm_api_options", "config", "config_overrides"))
@@ -2212,6 +2301,8 @@ def serve(
             except KeyError:
                 raise ValueError(f"Invalid server role: {server_role}. " \
                                 f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+        _apply_default_checkpoint_page_cache_release(llm_args,
+                                                     default_value="auto")
         if grpc:
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)
@@ -3605,8 +3696,12 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         _launch_disaggregated_server(config_file, llm_args)
         return
 
+    from mpi4py import MPI
+
     is_leader, instance_idx, sub_comm = split_world_comm(
         disagg_cfg.server_configs)
+    colocated_instances = _has_colocated_disagg_instances(
+        MPI.COMM_WORLD, sub_comm, instance_idx)
 
     logger.set_level(log_level)
     set_mpi_comm(sub_comm)
@@ -3619,6 +3714,8 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     if is_leader:
         os.environ[DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX] = str(
             instance_idx)
+        os.environ[DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES] = (
+            "1" if colocated_instances else "0")
         server_cfg = disagg_cfg.server_configs[instance_idx]
 
         # NOTE: the resulting llm_args is currently unused; _launch_disaggregated_leader
@@ -3642,6 +3739,7 @@ class DisaggLauncherEnvs(StrEnum):
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT = "TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT"
     TLLM_DISAGG_DEPLOYMENT_ID = "TRTLLM_DISAGG_DEPLOYMENT_ID"
     TLLM_DISAGG_ROLE = "TRTLLM_DISAGG_ROLE"
+    TLLM_DISAGG_COLOCATED_INSTANCES = "TLLM_DISAGG_COLOCATED_INSTANCES"
 
 
 class DisaggWorkerEnvs(StrEnum):

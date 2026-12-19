@@ -1,25 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+"""Compatibility shim for tensorrt_llm.serve.parsers.tool.deepseekv41_parser. Add new code there."""
 
-from .deepseekv32_parser import DeepSeekV32Parser
+import warnings
 
+from tensorrt_llm.serve.parsers.tool.deepseekv41_parser import DeepSeekV41Parser
 
-class DeepSeekV41Parser(DeepSeekV32Parser):
-    """Tool parser for the DeepSeek V4.1 spaced DSML format.
+warnings.warn(
+    "tensorrt_llm.serve.tool_parser.deepseekv41_parser has moved to "
+    "tensorrt_llm.serve.parsers.tool.deepseekv41_parser and will be removed in a future release.",
+    FutureWarning,
+    stacklevel=2,
+)
 
-    V4.1 retains V4's DSML structure but puts a leading space in each tag
-    name: `` calls``, `` invoke``, and `` parameter``. Those spaces are part
-    of the model's token contract, not cosmetic formatting.
-    """
-
-    _INVOKE_HEADER_PREFIX = '<｜DSML｜ invoke name="'  # nosec B105
-    _INVOKE_BEGIN_TEMPLATE = '<｜DSML｜ invoke name="{name}">'  # nosec B105
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.bot_token = "<｜DSML｜ calls>"  # nosec B105
-        self.eot_token = "</｜DSML｜ calls>"  # nosec B105
-        self.invoke_begin_regex = r'<｜DSML｜ invoke\s+name="([^"]+)"\s*>'
-        self.invoke_end_token = "</｜DSML｜ invoke>"  # nosec B105
-        self.param_begin_regex = r'<｜DSML｜ parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>'
-        self.param_end_token = "</｜DSML｜ parameter>"  # nosec B105
+__all__ = ["DeepSeekV41Parser"]

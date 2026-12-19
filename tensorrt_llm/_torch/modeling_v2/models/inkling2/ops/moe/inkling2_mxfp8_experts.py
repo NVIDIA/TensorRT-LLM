@@ -15,9 +15,12 @@ at row `2j` and up `j` at row `2j + 1`, `w2` `[E, H, I]`, and UE8M0 scale expone
 K / 32]` (scale `2 ** (s - 127)`).
 
 The routes are grouped by expert on the device and both GEMMs run as one Triton launch each
-(`kernels/mxfp8_moe.py`): the kernels expand the E4M3 weights to bf16 in registers, which is
-exact, and accumulate in fp32, so only the summation order differs from an MXFP8 MMA. Experts'
-outputs meet in fp32 atomic adds. Nothing synchronizes with the host.
+(`kernels/mxfp8_moe.py`), as block-scaled MXFP8 MMAs with fp32 accumulation. Experts' outputs
+meet in fp32 atomic adds. Nothing synchronizes with the host.
+
+The op quantizes `x` with the catalog's MXFP8 kernel (`Mxfp8Quantize`, linear scale layout), which
+rounds as `mxfp8_quantize` below does. `reference` quantizes with `mxfp8_quantize`, so the op test
+also checks the kernel.
 """
 
 from __future__ import annotations
@@ -25,6 +28,9 @@ from __future__ import annotations
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import (
+    mxfp8_quantize as mxfp8_quantize_kernel,
+)
 
 from ...kernels.mxfp8_moe import K_TILE, grouped_mxfp8_moe
 
@@ -104,9 +110,11 @@ class Inkling2Mxfp8Experts(OpWrapper):
         gate_softcap: float,
         up_softcap: float,
     ) -> torch.Tensor:
-        x_hat = mxfp8_dequantize(*mxfp8_quantize(x), dtype=torch.bfloat16)
+        x_q, x_s = mxfp8_quantize_kernel(x.contiguous(), swizzled_layout=False)
+        x_s = x_s.view(x.shape[0], x.shape[1] // BLOCK)
         out = grouped_mxfp8_moe(
-            x_hat,
+            x_q,
+            x_s,
             topk_ids,
             topk_weights,
             w13,
