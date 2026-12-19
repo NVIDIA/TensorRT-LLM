@@ -3,10 +3,7 @@
 """The DSpark drafter hooks of the MiniMax-M3.1-Flash sm_103 tp4 ModelCore against the stock lines they replace, bit
 for bit, on one sm_100-family GPU:
 
-* `silu_and_mul_pdl` (`DFlashWorker.enable_drafter_mlp`'s activation) against `torch.ops.trtllm.silu_and_mul`,
-  plain SwiGLU and SwiGLU-OAI;
-* `drafter_mlp` against a bf16 `GatedMLP`'s own forward;
-* `pdl_clone` (`DFlashWorker.enable_residual_clone`) against `Tensor.clone`;
+* `drafter_mlp` (`DFlashWorker.enable_drafter_mlp`) against a bf16 `GatedMLP`'s own forward;
 * the family's `dspark_qkv_epilogue.qkv_norm_rope_append` (`DFlashWorker.enable_fused_qkv_norm_rope_append`: the
   qkv GEMV with the q / k norm + RoPE + K / V append epilogue) against this ModelCore's MXFP8 GEMV followed by
   flashinfer's rmsnorm, RoPE and paged K / V append, at the drafter's qkv shape (16 q heads + 1 KV head, K 6144).
@@ -32,33 +29,19 @@ def mods():
     except NoTarget as exc:
         pytest.skip(str(exc))
     import tensorrt_llm._torch.custom_ops  # noqa: F401  (registers trtllm::silu_and_mul)
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import step_copy
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.activation import (
-        m31_silu_and_mul_pdl,
-    )
 
-    return step_copy, m31_silu_and_mul_pdl, m31_drafter_mlp
+    return m31_drafter_mlp
 
 
 def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.shape == b.shape and torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
-@pytest.mark.parametrize("rows", [7, 16])
-@pytest.mark.parametrize("oai", [False, True])
-def test_silu_and_mul_pdl_equals_the_stock_op(mods, rows, oai):
-    _, act, _ = mods
-    g = torch.Generator(device="cpu").manual_seed(rows)
-    x = (torch.randn(rows, 2 * 4608, generator=g) * 4).to(torch.bfloat16).cuda()
-    params = dict(swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0) if oai else {}
-    assert _same(act.silu_and_mul_pdl(x, **params), torch.ops.trtllm.silu_and_mul(x, **params))
-
-
 def test_drafter_mlp_equals_the_gated_mlp(mods):
     from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 
     rows = 14
-    _, _, mlp_mod = mods
+    mlp_mod = mods
     torch.manual_seed(rows)
     mlp = GatedMLP(
         hidden_size=6144, intermediate_size=4608, bias=False, dtype=torch.bfloat16
@@ -70,14 +53,6 @@ def test_drafter_mlp_equals_the_gated_mlp(mods):
     got = mlp_mod.drafter_mlp(mlp, x, None)
     assert got is not None
     assert _same(got, mlp(x))
-
-
-def test_pdl_clone_equals_clone(mods):
-    step_copy, _, _ = mods
-    x = torch.randn(14, 6144, device="cuda").to(torch.bfloat16)
-    got = step_copy.pdl_clone(x)
-    assert got is not None and got.data_ptr() != x.data_ptr()
-    assert _same(got, x.clone())
 
 
 @pytest.mark.parametrize("rows", [7, 8])

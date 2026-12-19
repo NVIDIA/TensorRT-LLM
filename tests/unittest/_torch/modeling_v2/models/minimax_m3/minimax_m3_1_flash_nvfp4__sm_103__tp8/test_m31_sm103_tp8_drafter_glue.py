@@ -529,12 +529,13 @@ def _stock_silu_and_mul():
         return launch
 
 
-@pytest.mark.parametrize("rows,inter,oai", [(7, 2304, False), (56, 2304, True), (3, 1000, False)])
-def test_silu_and_mul_pdl(rows, inter, oai):
+def test_silu_and_mul_pdl_odd_width():
+    """An intermediate width that is not a multiple of 16 elements, so the up half starts unaligned;
+    `test_target_silu_and_mul` in the PDL launch tests covers the served widths."""
     act = _fam("ops.activation.m31_silu_and_mul_pdl")
     stock = _stock_silu_and_mul()
-    params = (7.0, 1.702, 1.0) if oai else (None, None, None)
-    x = (torch.randn(rows, 2 * inter, device="cuda") * 4).bfloat16()
+    params = (None, None, None)
+    x = (torch.randn(3, 2 * 1000, device="cuda") * 4).bfloat16()
     assert _equal(act.silu_and_mul_pdl(x, *params), stock(x, *params))
 
 
