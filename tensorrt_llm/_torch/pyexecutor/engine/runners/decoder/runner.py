@@ -282,9 +282,10 @@ class DecoderRunner(ScheduledModelRunner):
 
         self._config = config
         self.runtime_hooks = runtime_hooks_of(model)
-        check_adp_group_sampling_agreement(
-            self.runtime_hooks.adp_group_sampling_agreement, mapping, config.spec_config
-        )
+        if self.runtime_hooks.adp_group_sampling_agreement:
+            check_adp_group_sampling_agreement(
+                self.runtime_hooks.adp_group_sampling_agreement, mapping, config.spec_config
+            )
         self._h2d_cache = (
             H2DSkipCache(changed_span=self.runtime_hooks.h2d_changed_span)
             if self.runtime_hooks.skip_unchanged_h2d
