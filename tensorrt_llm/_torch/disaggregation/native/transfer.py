@@ -156,6 +156,19 @@ _SEND_PARK_MAX = 8
 _SEND_PARK_POLL_S = 0.002
 
 
+def _send_deadline_unparkable_reason(sender: "Sender", agent: object) -> Optional[str]:
+    """Why ``sender``, with a send deadline, can park none of its KV writes through ``agent``; None when it has
+    no deadline or some writes can be parked (eligibility is still decided per write at submission)."""
+    if sender._slice_deadline_ms is None:
+        return None
+    if getattr(sender, "_recover_agent", None) is not None:
+        return "agent recovery is on, so writes without physical ownership take the direct path"
+    if not hasattr(agent, "bounce_enabled"):
+        # The pure-Python NIXL agent: its transfer status does not report in_progress.
+        return "the transfer agent's status does not report in_progress"
+    return None
+
+
 def set_model_send_slice_deadline(seconds: Optional[float]) -> None:
     """Use ``seconds`` (a model's RuntimeHooks.kv_send_slice_deadline_s; None or <= 0: no deadline) for the
     Senders created after this call."""
@@ -2351,11 +2364,11 @@ class Sender(SenderBase):
                         time.sleep(0.01)
                     continue
                 if isinstance(write_meta, tuple):
-                    endpoint, message = write_meta
-                    try:
-                        self._get_or_connect_thread_dealer(endpoint).send(message)
-                    except Exception as e:
-                        logger.warning(f"failed to send transfer rejection: {e}")
+                    if held and len(write_meta) == 3 and write_meta[2] in held:
+                        # A rejection of a stream with a parked write: it must not overtake that write's report.
+                        held[write_meta[2]].append(write_meta)
+                        continue
+                    self._send_rejection(write_meta)
                     continue
                 if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                     self._emit_kv_transfer_event(
@@ -2405,6 +2418,14 @@ class Sender(SenderBase):
             return False
         idx = getattr(self._thread_local, "worker_idx", None)
         return idx is not None and len(self._parked_sends[idx]) < _SEND_PARK_MAX
+
+    def _stream_has_parked_send(self, thread_idx: int, key: tuple[int, int]) -> bool:
+        """Whether worker ``thread_idx`` holds a parked slice of the (request, peer) stream ``key``, or slices
+        held behind one."""
+        return key in self._parked_blocked[thread_idx] or any(
+            (rec.write_meta.unique_rid, rec.write_meta.peer_rank) == key
+            for rec in self._parked_sends[thread_idx]
+        )
 
     def _park_kv_send(self, rec: _ParkedKvSend) -> None:
         idx = self._thread_local.worker_idx
@@ -2506,8 +2527,20 @@ class Sender(SenderBase):
             )
             rec.write_meta.task.fail(e)
 
-    def _dispatch_write_meta(self, write_meta: WriteMeta) -> None:
-        """Deliver a write meta released from behind a parked slice of its stream."""
+    def _send_rejection(self, record: tuple) -> None:
+        """Send a queued transfer rejection, ``(endpoint, message)`` or ``(endpoint, message, stream key)``."""
+        endpoint, message = record[0], record[1]
+        try:
+            self._get_or_connect_thread_dealer(endpoint).send(message)
+        except Exception as e:
+            logger.warning(f"failed to send transfer rejection: {e}")
+
+    def _dispatch_write_meta(self, write_meta: WriteMeta | tuple) -> None:
+        """Deliver a write meta, or a queued transfer rejection, released from behind a parked slice of its
+        stream."""
+        if isinstance(write_meta, tuple):
+            self._send_rejection(write_meta)
+            return
         try:
             if write_meta.meta_type == WriteMetaType.AUX:
                 self._deliver_aux_to_agent(write_meta)
@@ -3840,6 +3873,9 @@ class Sender(SenderBase):
             for pending in self._pending_settlements[thread_idx].values()
         ):
             return False
+        if self._slice_deadline_ms is not None and self._stream_has_parked_send(thread_idx, key):
+            # A parked write of this stream may still access the destination.
+            return False
         try:
             self._get_or_connect_thread_dealer(marker.endpoint).send(
                 [
@@ -4132,9 +4168,16 @@ class Sender(SenderBase):
         if defer_to_worker or self.ownership_enabled(info.context_first):
             # Listener-side rejection must share the worker's ordered stream;
             # it cannot overtake an ambiguous write's pending IN_DOUBT report.
-            thread_idx = hash((info.unique_rid, info.instance_rank)) % self._num_threads
+            key = (info.unique_rid, info.instance_rank)
+            thread_idx = hash(key) % self._num_threads
             for message in messages:
-                self._send_task_queues[thread_idx].put((endpoint, message))
+                # With a send deadline the record also names its stream, so the worker holds it behind a parked
+                # write of that stream (_process_task_queue).
+                self._send_task_queues[thread_idx].put(
+                    (endpoint, message)
+                    if self._slice_deadline_ms is None
+                    else (endpoint, message, key)
+                )
             return
         dealer = self._get_or_connect_dealer(endpoint)
         for message in messages:
@@ -7798,6 +7841,13 @@ class TransferWorker:
                         if not getattr(self._agent, "supports_handle_retirement", False)
                         else "NIXL agent recovery unavailable without an executor fatal handler"
                     )
+            unparkable = _send_deadline_unparkable_reason(self._sender, self._agent)
+            if unparkable is not None:
+                logger.warning(
+                    "TransferWorker: a KV send slice deadline is set "
+                    f"({self._sender._slice_deadline_ms} ms), but no KV write of this worker can be "
+                    f"parked: {unparkable}. Every slice is waited for."
+                )
         except Exception:
             # shutdown()'s getattr guards handle whichever attrs got set before the failure.
             try:
