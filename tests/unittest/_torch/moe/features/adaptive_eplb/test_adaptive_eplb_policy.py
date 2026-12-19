@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adaptive EPLB placement policy and route tables."""
 
-import importlib.util
 import itertools
 import math
-import pathlib
 import random
 import unittest
 from dataclasses import replace
 
 import numpy as np
 import pytest
+from _torch.moe.features.adaptive_eplb import test_adaptive_eplb_router_reference as rr
 
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
     CostGrowth,
@@ -624,13 +623,6 @@ def test_shares_refuse_invalid_inputs():
 
 # Router route tables
 
-
-_SPEC = importlib.util.spec_from_file_location(
-    "router_route",
-    pathlib.Path(__file__).resolve().parents[2] / "adaptive_eplb_router_reference.py",
-)
-rr = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(rr)
 
 Q32 = 1 << 32
 MAX = Q32 - 1

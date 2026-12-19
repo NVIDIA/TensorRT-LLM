@@ -23,7 +23,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from _torch.moe.megamoe_ugpu_test_utils import (
+from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_ugpu_helpers import (
     MockVmm,
     _backend,
     _localized,
