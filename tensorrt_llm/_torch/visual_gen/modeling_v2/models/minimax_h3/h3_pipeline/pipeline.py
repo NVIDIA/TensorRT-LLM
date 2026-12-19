@@ -51,6 +51,8 @@ if TYPE_CHECKING:
 class MiniMaxH3Pipeline(H3PipelineBase):
     """MiniMax H3 functional pipeline for text and reference conditioning."""
 
+    _supports_seacache = True
+
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         self.text_encoder_tp_size = int(
             getattr(getattr(pipeline_config, "parallel", None), "text_encoder_tp_size", 1)
@@ -104,16 +106,18 @@ class MiniMaxH3Pipeline(H3PipelineBase):
 
     @property
     def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
+        specs = super().extra_param_specs
         if self.workflow != "ref2va":
-            return {}
+            return specs
         return {
+            **specs,
             "reference_order": ExtraParamSchema(
                 type="list",
                 default=None,
                 validator=validate_reference_order,
                 description="Ordered image:N/video:N/audio:N references (zero-based); "
                 "defaults to images, videos, then audio, preserving each slot's order.",
-            )
+            ),
         }
 
     def _init_transformer(self) -> None:

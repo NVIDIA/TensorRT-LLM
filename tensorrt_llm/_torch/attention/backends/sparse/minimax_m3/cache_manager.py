@@ -1224,6 +1224,10 @@ class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):
         if guard is not None:
             guard.record(self.host_kv_cache_block_offsets, key=key)
 
+    def forget_block_offsets(self, dst_tensor: torch.Tensor) -> None:
+        """Drop cached unchanged-copy bookkeeping for a retired block-offset buffer."""
+        self._unchanged_copies.pop(dst_tensor.untyped_storage().data_ptr(), None)
+
     def update_resources(self, scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None):
         # Only tree acceptance relocates draft KV, which M3's pool layout cannot do.
         if any(r.py_num_accepted_draft_tokens_indices for r in scheduled_batch.generation_requests):
@@ -1899,6 +1903,10 @@ class MiniMaxM3DraftKVCacheView:
             )
         if guard is not None:
             guard.record(self.host_kv_cache_block_offsets, key=key)
+
+    def forget_block_offsets(self, dst_tensor: torch.Tensor) -> None:
+        """Drop cached unchanged-copy bookkeeping for a retired draft block-offset buffer."""
+        self._unchanged_copies.pop(dst_tensor.untyped_storage().data_ptr(), None)
 
 
 def get_minimax_m3_kv_cache_manager_cls():

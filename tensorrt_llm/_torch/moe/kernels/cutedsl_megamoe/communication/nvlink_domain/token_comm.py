@@ -181,6 +181,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
+        self.poll_ns = 32 if impl_desc.get("tight_spin", False) else 150
         self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
         self.world_size = problem_desc["world_size"]
         self.ranks_per_node = impl_desc.get("ranks_per_node", self.world_size)
@@ -728,7 +729,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             source_base_ready = self._device_workspace.ptr(self.source_base_ready_region)
             if self._router_thread_idx == Int32(0):
                 while cute.arch.load(source_base_ready, Int32, sem="acquire", scope="gpu") != Int32(1):
-                    nanosleep(150)
+                    nanosleep(self.poll_ns)
             cute.arch.sync_threads()
             iket.range_pop()
 
@@ -771,7 +772,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             while cute.arch.load(histogram_done, Int32, sem="acquire", scope="gpu") != Int32(
                 self.router_data_cta_count
             ):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
         cute.arch.sync_threads()
         iket.range_pop()
 
@@ -838,9 +839,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             while cute.arch.load(sorted_metadata_ready, Int32, sem="acquire", scope="gpu") != Int32(
                 self.router_data_cta_count
             ):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
             while cute.arch.load(push_table_ready, Int32, sem="acquire", scope="gpu") != Int32(1):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
         cute.arch.sync_threads()
 
         # Partition the push by route index, not by expert: one warp per expert serialises that expert's whole route
@@ -1033,7 +1034,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         iket.range_push("router.wait_sizes_ready")
         if self._router_thread_idx == Int32(0):
             while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.ranks_per_node):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
             # The acquire made the peers' rows visible to this thread's generic proxy; the bulk
             # copy below reads them through the async proxy (fence.proxy.async.global orders the two).
             cute.arch.fence_proxy("async.global")
@@ -1536,8 +1537,8 @@ class TokenCommNonDeterministic(KernelComponent):
         self.dispatch_sf_group = impl_desc.get("dispatch_sf_group", 1)
         self.token_in_stage_split = impl_desc.get("token_in_stage_split", False)
         self._token_in_stage_chunk_count = 2 if self.token_in_stage_split else 1
-        # One-round push dispatch (``_OneRoundRouter``): the router launch pushes payloads and records, and
-        # ``token_in`` copies rows from the local received plane instead of pulling them from the peers.
+        # One-round pull uses the peer addresses of the metadata path. Only push allocates a local payload plane.
+        self.one_round_pull = bool(impl_desc.get("one_round_pull", False))
         self.one_round_dispatch = bool(impl_desc.get("one_round_dispatch", False))
         # Tail parity (the kernel enables it on its workspace): the shared tail-reset counters are kept twice and
         # selected by a per-rank call epoch. Call n zeroes the copy call n + 1 uses right after its pulls, so the
@@ -1933,6 +1934,7 @@ class TokenCommNonDeterministic(KernelComponent):
         activation_scales: Optional[cute.Tensor] = None,
         adaptive_route: Optional[tuple] = None,  # iff adaptive_route_experts > 0 (_MetadataPushRouter.launch_router)
         tmp_buffer: Optional[cute.Pointer] = None,  # caller-owned tmp buffer; None: the data stays in local_workspace
+        router_pdl: cutlass.Constexpr = False,
     ) -> None:
         if cutlass.const_expr(self.one_round_dispatch):
             self._router.launch_router(
@@ -1947,6 +1949,7 @@ class TokenCommNonDeterministic(KernelComponent):
                 device_workspace,
                 stream,
                 tmp_buffer=tmp_buffer,
+                router_pdl=router_pdl,
                 # Only an adaptive-route build passes it: every other router keeps its signature.
                 **({} if adaptive_route is None else {"adaptive_route": adaptive_route}),
             )
@@ -3004,7 +3007,7 @@ class TokenCommNonDeterministic(KernelComponent):
                     token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes),
                     wide_topk=self.wide_topk_records,
                 )
-                if cutlass.const_expr(self.one_round_dispatch):
+                if cutlass.const_expr(self.one_round_dispatch and not self.one_round_pull):
                     # The source rank already pushed this row into its plane of the local workspace.
                     plane_row = Int64(metadata.src_rank) * Int64(self.max_tokens_per_rank) + Int64(metadata.src_token)
                     remote_activation_address = (

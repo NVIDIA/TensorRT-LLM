@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -38,6 +39,15 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import GdnIterationContext
 
 
+class GDNVerifyMode(str, Enum):
+    """Speculative verification variant selected for a GDN cache manager."""
+
+    INTERMEDIATE = "intermediate"
+    CACHED_REPLAY = "cached_replay"
+    FLASHINFER_RING_REPLAY = "flashinfer_ring_replay"
+    MTP_REPLAY = "mtp_replay"
+
+
 class GdnCopySite(CopySiteEnum):
     """GDN metadata uploads."""
 
@@ -63,6 +73,10 @@ class InforwardSnapshotSplit(NamedTuple):
     cu_tail: torch.Tensor
     tail_slots: torch.Tensor
     conv_win: torch.Tensor
+    # Host ints, set when exactly one request is split: its tail tokens are the
+    # packed rows [tail_lo, tail_hi), so a consumer can slice instead of gather.
+    tail_lo: int = -1
+    tail_hi: int = -1
 
 
 # Fields of InforwardSnapshotSplit, in upload order.
@@ -254,8 +268,10 @@ class GDNMambaMetadata(Mamba2Metadata):
         self, kv_cache_manager, batch_size: int, num_contexts: int
     ) -> None:
         self.replay_num_decodes = 0
-        get_replay_metadata = getattr(kv_cache_manager, "get_replay_state_update_metadata", None)
-        replay_metadata = get_replay_metadata() if get_replay_metadata is not None else None
+        mode = getattr(kv_cache_manager, "gdn_verify_mode", None)
+        if mode in (None, GDNVerifyMode.INTERMEDIATE):
+            return
+        replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
         if replay_metadata is None:
             return
         num_decodes = batch_size - num_contexts
@@ -263,13 +279,13 @@ class GDNMambaMetadata(Mamba2Metadata):
         if num_decodes == 0:
             return
         # FlashInfer ring replay folds in-kernel and never reads work items.
-        if getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False):
+        if mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             return
-        use_mtp = getattr(kv_cache_manager, "use_gdn_mtp_replay", False)
+        use_mtp = mode is GDNVerifyMode.MTP_REPLAY
         # Fused small-batch replay reads the slots directly in the forward.
         if (
             not use_mtp
-            and getattr(kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False)
+            and kv_cache_manager.use_gdn_cached_replay_all_layer_commit
             and not kv_cache_manager.gdn_replay_partitioned(num_decodes)
         ):
             return
@@ -329,6 +345,14 @@ class GDNMambaMetadata(Mamba2Metadata):
         vals["cu_tail"].append(0)
         start = 0
         for rid, length, entry in zip(request_ids, lens, entries):
+            if entry is not None:
+                before, after = entry.num_before, entry.num_after
+                if before + after != length or before < width or after <= 0:
+                    raise RuntimeError(
+                        f"In-forward Mamba snapshot: request {rid} chunk of "
+                        f"{length} tokens does not match the plan ({before} + "
+                        f"{after}, window {width})"
+                    )
             slot = kv_cache_manager.state_index(rid)
             vals["live"].append(slot)
             vals["main_rows"].append(len(vals["gather"]))
@@ -337,12 +361,6 @@ class GDNMambaMetadata(Mamba2Metadata):
                 vals["cu"].append(start + length)
             else:
                 before, after = entry.num_before, entry.num_after
-                if before + after != length or before < width:
-                    raise RuntimeError(
-                        f"In-forward Mamba snapshot: request {rid} chunk of "
-                        f"{length} tokens does not match the plan ({before} + "
-                        f"{after}, window {width})"
-                    )
                 vals["split_rows"].append(len(vals["gather"]) - 1)
                 vals["stage_rows"].append(entry.row)
                 vals["cu"].append(start + before)
@@ -394,7 +412,11 @@ class GDNMambaMetadata(Mamba2Metadata):
             name: self._inforward_split_buf[start : start + len(vals[name])]
             for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets)
         }
-        self.inforward_split = InforwardSnapshotSplit(k=k, num_tail_tokens=num_tail_tokens, **views)
+        tail_lo = vals["tail_tok"][0] if k == 1 and vals["tail_tok"] else -1
+        tail_hi = vals["tail_tok"][-1] + 1 if k == 1 and vals["tail_tok"] else -1
+        self.inforward_split = InforwardSnapshotSplit(
+            k=k, num_tail_tokens=num_tail_tokens, **views, tail_lo=tail_lo, tail_hi=tail_hi
+        )
 
     @staticmethod
     def _warmup_inforward_split_plan(
@@ -441,6 +463,7 @@ def gdn_metadata_for_batch(attn_metadata: AttentionMetadata) -> GDNMambaMetadata
 
 __all__ = [
     "GDNMambaMetadata",
+    "GDNVerifyMode",
     "GdnCopySite",
     "InforwardSnapshotSplit",
     "gdn_metadata_for_batch",

@@ -1935,19 +1935,21 @@ class TorchDist(Distributed):
 
     @log_op
     def allgather(self, obj):
+        """Gather one object per rank over the world group.
+
+        Like MPIDist.allgather, every object, tensors included, goes through
+        the object collective (pickle, a size exchange and a byte gather), so
+        ranks may pass different kinds or shapes of payload. That costs more
+        than NCCL ``all_gather`` for a tensor; a hot path that gathers tensors
+        of one shape on every rank should call ``torch.distributed.all_gather``
+        on its process group instead.
+        """
         vote_pg = self._cuda_obj_pg("world")
-        if isinstance(obj, torch.Tensor):
-            output_list = [
-                torch.empty_like(obj) for _ in range(self.world_size)
-            ]
-            dist.all_gather(output_list, obj)
-            return output_list
-        elif vote_pg is not None:
+        if vote_pg is not None:
             return self._cuda_allgather_object(obj, vote_pg)
-        else:
-            obj_list = [None] * self.world_size
-            dist.all_gather_object(obj_list, obj)
-            return obj_list
+        obj_list = [None] * self.world_size
+        dist.all_gather_object(obj_list, obj)
+        return obj_list
 
     @log_op
     def barrier(self):
@@ -1970,10 +1972,20 @@ class TorchDist(Distributed):
 
     @log_op
     def recv(self, buf: np.ndarray, src, tag=0):
-        # in-place recv numpy buffer
-        tensor = torch.empty_like(torch.from_numpy(buf))
-        dist.recv(tensor, src=src, tag=tag)
-        return tensor.numpy()
+        """Receive into a writable NumPy buffer and return it."""
+        if not buf.flags.writeable:
+            raise ValueError("TorchDist.recv requires a writable NumPy buffer")
+
+        if buf.flags.c_contiguous:
+            # A contiguous singleton can still have a negative NumPy stride.
+            target = np.ndarray(buf.shape, dtype=buf.dtype, buffer=buf)
+        else:
+            target = np.empty(buf.shape, dtype=buf.dtype)
+
+        dist.recv(torch.from_numpy(target), src=src, tag=tag)
+        if not buf.flags.c_contiguous:
+            np.copyto(buf, target)
+        return buf
 
     @log_op
     def isend_tensor(self, tensor: torch.Tensor, dest, tag=0):

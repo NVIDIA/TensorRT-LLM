@@ -373,6 +373,10 @@ class PARDWorker(SpecWorkerBase):
         # (possibly preallocated, non-empty) draft_tokens buffer.
         return torch.empty((0, K), dtype=torch.int32, device=device)
 
+    def _verified_rows_per_request(self, spec_metadata: PARDSpecMetadata) -> Optional[int]:
+        """The K + 1 rows ``_reshape_logits_for_accept`` keeps of each request's 2K."""
+        return spec_metadata.runtime_draft_len + 1
+
     def _reshape_logits_for_accept(self, logits, num_contexts, num_gens, spec_metadata):
         # logits have 2K entries per gen request; extract K+1 for acceptance.
         if num_gens == 0:
