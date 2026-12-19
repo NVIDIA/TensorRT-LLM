@@ -4,9 +4,9 @@
 
 Mistral-Large-4 (mistral-common Tekken v15) writes a call as the control tokens
 ``[TOOL_CALLS]`` and ``[ARGS]`` around the function name, followed by the JSON arguments.
-Parallel calls repeat the block, and nothing closes the last one but the end of sequence::
+Parallel calls repeat the block, and nothing closes the last one but the end of the output::
 
-    optional content[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]...</s>
+    optional content[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]...
 
 The rules follow vLLM's Mistral parser for v11+ tokenizers
 (``vllm/parser/mistral.py``):
@@ -19,8 +19,9 @@ The rules follow vLLM's Mistral parser for v11+ tokenizers
   complete are returned as their stripped raw text, and missing ones as ``{}``.
 
 The control tokens reach the parser only while the request keeps special tokens in its
-decoded text (``needs_raw_special_tokens``), which also keeps the end-of-sequence
-``</s>``; the parser drops it.
+decoded text (``needs_raw_special_tokens``). The serving extension sets ``omit_chat_eos``,
+so the end-of-sequence token is dropped by id before detokenization, and a ``</s>`` the
+model wrote as text is ordinary content or arguments here.
 
 Streaming returns each name once it is complete and then the arguments as they arrive,
 and yields exactly the calls the one-shot parse finds, however the text is split.
@@ -37,7 +38,6 @@ from .core_types import StreamingParseResult, StructureInfo, ToolCallItem, _GetI
 
 TOOL_CALLS = "[TOOL_CALLS]"
 ARGS = "[ARGS]"
-EOS = "</s>"
 
 _CONTENT, _NAME, _ARGUMENTS, _END = "content", "name", "arguments", "end"
 _DECODER = json.JSONDecoder()
@@ -177,14 +177,7 @@ class MistralLarge4ToolParser(BaseToolParser):
         if self._state == _CONTENT:
             index = buffer.find(TOOL_CALLS)
             if index == -1:
-                keep = (
-                    0
-                    if final
-                    else max(
-                        self._ends_with_partial_token(buffer, TOOL_CALLS),
-                        self._ends_with_partial_token(buffer, EOS),
-                    )
-                )
+                keep = 0 if final else self._ends_with_partial_token(buffer, TOOL_CALLS)
                 self._content(buffer[: len(buffer) - keep], content)
                 self._buffer = buffer[len(buffer) - keep :]
                 if final:
@@ -199,7 +192,7 @@ class MistralLarge4ToolParser(BaseToolParser):
             return True
 
         if self._state == _NAME:
-            found = [(buffer.find(marker), marker) for marker in (ARGS, "{", TOOL_CALLS, EOS)]
+            found = [(buffer.find(marker), marker) for marker in (ARGS, "{", TOOL_CALLS)]
             found = [(index, marker) for index, marker in found if index != -1]
             if not found:
                 if final:
@@ -218,20 +211,11 @@ class MistralLarge4ToolParser(BaseToolParser):
             else:
                 self._close_call(calls)
                 self._buffer = buffer[index + len(marker) :]
-                self._state = _NAME if marker == TOOL_CALLS else _END
             return True
 
-        found = [(buffer.find(marker), marker) for marker in (TOOL_CALLS, EOS)]
-        found = [(index, marker) for index, marker in found if index != -1]
-        if not found:
-            keep = (
-                0
-                if final
-                else max(
-                    self._ends_with_partial_token(buffer, TOOL_CALLS),
-                    self._ends_with_partial_token(buffer, EOS),
-                )
-            )
+        index = buffer.find(TOOL_CALLS)
+        if index == -1:
+            keep = 0 if final else self._ends_with_partial_token(buffer, TOOL_CALLS)
             self._arguments.feed(buffer[: len(buffer) - keep])
             self._buffer = buffer[len(buffer) - keep :]
             if final:
@@ -240,20 +224,18 @@ class MistralLarge4ToolParser(BaseToolParser):
             else:
                 self._send_arguments(self._arguments.ready(), calls)
             return False
-        index, marker = min(found)
         self._arguments.feed(buffer[:index])
-        if marker == TOOL_CALLS and self._arguments._in_string:
-            self._arguments.feed(marker)
-            self._buffer = buffer[index + len(marker) :]
+        self._buffer = buffer[index + len(TOOL_CALLS) :]
+        if self._arguments._in_string:
+            self._arguments.feed(TOOL_CALLS)
             return True
         self._close_call(calls)
-        self._buffer = buffer[index + len(marker) :]
-        self._state = _NAME if marker == TOOL_CALLS else _END
+        self._state = _NAME
         return True
 
     def _content(self, text: str, content: List[str]) -> None:
         """Pass content on, holding back trailing whitespace a call would strip."""
-        combined = self._held_space + text.replace(EOS, "")
+        combined = self._held_space + text
         body = combined.rstrip()
         self._held_space = combined[len(body) :]
         if body:

@@ -297,6 +297,13 @@ def validate_tools_for(reasoning_parser: Optional[str], tools: Optional[List[Any
         extension.validate_tools(tools)
 
 
+def omit_chat_eos_for(reasoning_parser: Optional[str]) -> bool:
+    """Whether the extension registered for ``reasoning_parser`` omits the chat EOS token."""
+    _load_builtin_extensions()
+    extension = _BY_REASONING_PARSER.get(reasoning_parser) if reasoning_parser else None
+    return extension is not None and extension.omit_chat_eos
+
+
 def structured_output_format_for(
     reasoning_parser: Optional[str],
 ) -> Optional[Callable[[Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]]:

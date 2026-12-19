@@ -24,6 +24,7 @@ from tensorrt_llm.serve import serving_extensions
 from tensorrt_llm.serve.serving_extensions import (
     ServingExtension,
     apply_model_chat_extensions,
+    omit_chat_eos_for,
     register_serving_extension,
     required_tool_choice_mode,
     structured_output_format_for,
@@ -285,6 +286,20 @@ class TestBuiltinExtensions:
     )
     def test_required_tool_choice_loads_builtins(self, clean_registry, model_type, expected):
         assert required_tool_choice_mode(model_type) == expected
+
+    @pytest.mark.parametrize(
+        "reasoning_parser,expected",
+        [
+            ("mistral_large_4", True),
+            ("kimi_k31", True),
+            ("qwen4", True),
+            ("kimi_k3", False),
+            ("deepseek-r1", False),
+            (None, False),
+        ],
+    )
+    def test_omit_chat_eos_for_loads_builtins(self, clean_registry, reasoning_parser, expected):
+        assert omit_chat_eos_for(reasoning_parser) is expected
 
     @pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text"])
     def test_deepseek_v41_resolves_to_its_extension(self, clean_registry, model_type) -> None:

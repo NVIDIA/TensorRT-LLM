@@ -43,8 +43,9 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
     * reasoning loses its trailing whitespace.
 
     The delimiters reach the parser only with special tokens kept in the
-    decoded text, which also keeps the end-of-sequence ``</s>``; it is
-    dropped.
+    decoded text. The serving extension sets ``omit_chat_eos``, so the
+    end-of-sequence token is dropped by id before detokenization and a
+    ``</s>`` the model wrote as text stays in the output.
     """
 
     needs_raw_special_tokens = True
@@ -52,7 +53,6 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
     THINK_START = "[THINK]"
     THINK_END = "[/THINK]"
     TOOL_CALLS = "[TOOL_CALLS]"
-    EOS = "</s>"
 
     def __init__(self, *, chat_template_kwargs: Optional[dict[str, Any]] = None) -> None:
         super().__init__(chat_template_kwargs=chat_template_kwargs)
@@ -86,11 +86,12 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
     def _step(self, content: list[str], reasoning: list[str], final: bool) -> bool:
         """Consume the buffer up to the next marker; False when it needs more."""
         buffer = self._buffer
-        markers = (
-            (self.EOS,)
-            if self._in_tool_calls
-            else (self.THINK_START, self.THINK_END, self.TOOL_CALLS, self.EOS)
-        )
+        if self._in_tool_calls:
+            # Everything from [TOOL_CALLS] on is content for the tool parser.
+            self._emit(buffer, content, reasoning)
+            self._buffer = ""
+            return False
+        markers = (self.THINK_START, self.THINK_END, self.TOOL_CALLS)
         found = [(buffer.find(marker), marker) for marker in markers]
         found = [(index, marker) for index, marker in found if index != -1]
         if not found:

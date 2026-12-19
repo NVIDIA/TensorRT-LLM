@@ -380,20 +380,26 @@ def test_special_token_reasoning_delimiters_stay_in_the_text():
     wrapper = _make_reasoning_wrapper("mistral_large_4")
     out = wrapper._get_sampling_params({"max_gen_toks": 512, "until": ["</s>"]})
     assert out.skip_special_tokens is False
+    # The end-of-sequence token is dropped by id, as trtllm-serve does for this model, so
+    # the parser never sees it as text.
+    assert out._omit_chat_eos is True
     for reasoning_parser in (None, "deepseek-r1"):
         out = _make_reasoning_wrapper(reasoning_parser)._get_sampling_params({"max_gen_toks": 512})
         assert out.skip_special_tokens is True
+        assert out._omit_chat_eos is False
 
 
 @pytest.mark.parametrize(
     "text, response",
     [
-        # The answer after the reasoning block; the end of sequence is dropped.
-        ("[THINK]Option B is wrong, so C.[/THINK]Answer: C</s>", "Answer: C"),
+        # The answer after the reasoning block (the end-of-sequence token is omitted by id).
+        ("[THINK]Option B is wrong, so C.[/THINK]Answer: C", "Answer: C"),
         # A reasoning block cut off by max_tokens leaves no response.
         ("[THINK]Option B is wrong, so", ""),
         # No reasoning block: the whole text is the response.
-        ("Answer: C</s>", "Answer: C"),
+        ("Answer: C", "Answer: C"),
+        # A </s> the model wrote as text is part of the response.
+        ("[THINK]HTML-like tags.[/THINK]Answer: <s>C</s>", "Answer: <s>C</s>"),
     ],
 )
 def test_outputs_are_scored_on_the_response_the_parser_separates(text, response):

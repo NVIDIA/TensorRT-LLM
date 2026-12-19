@@ -35,13 +35,14 @@ from tensorrt_llm.serve.postprocess_handlers import (
     apply_reasoning_parser,
     apply_tool_parser,
 )
+from tensorrt_llm.serve.serving_extensions import get_serving_extension, omit_chat_eos_for
 from tensorrt_llm.serve.tool_parser.mistral_large_4_parser import MistralLarge4ToolParser
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 
 pytestmark = pytest.mark.cpu_only
 
 PARSER = "mistral_large_4"
-MARKERS = ("[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]", "</s>")
+MARKERS = ("[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]")
 
 
 def _tool(name, strict=None):
@@ -65,7 +66,7 @@ TOOLS = [
 COMBINED_CASES = [
     # The call after reasoning stays out of the reasoning.
     (
-        '[THINK]Need weather.[/THINK]Checking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>',
+        '[THINK]Need weather.[/THINK]Checking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}',
         "Need weather.",
         "Checking.",
         [("get_weather", '{"city": "Paris"}')],
@@ -94,7 +95,7 @@ COMBINED_CASES = [
     # Escaped quotes keep [TOOL_CALLS] inside the string; a real call right after still splits.
     (
         '[TOOL_CALLS]echo[ARGS]{"text":"say \\"[TOOL_CALLS]\\""}'
-        '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>',
+        '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}',
         "",
         "",
         [
@@ -191,7 +192,7 @@ def test_markers_never_reach_the_client():
 
 
 def test_tool_calls_marker_inside_json_string_split_across_chunks():
-    pieces = ['[TOOL_CALLS]echo[ARGS]{"text":"print [TOOL_', 'CALLS] please"}</s>']
+    pieces = ['[TOOL_CALLS]echo[ARGS]{"text":"print [TOOL_', 'CALLS] please"}']
     reasoning, content, calls = _parse_stream(pieces, reasoning_parser=False)
     assert (reasoning, content, calls) == (
         "",
@@ -200,9 +201,55 @@ def test_tool_calls_marker_inside_json_string_split_across_chunks():
     )
 
 
+# The extension sets omit_chat_eos, so the end-of-sequence token is dropped by id before
+# detokenization and never reaches the parsers. Tekken encodes the text </s> as ordinary
+# tokens that decode to the same string, so every </s> the parsers see is model output.
+LITERAL_EOS_CASES = [
+    (
+        'Strike it with <s>x</s>.[TOOL_CALLS]echo[ARGS]{"text": "<s>old</s> new"}',
+        "",
+        "Strike it with <s>x</s>.",
+        [("echo", '{"text": "<s>old</s> new"}')],
+    ),
+    (
+        '[TOOL_CALLS]echo[ARGS]{"text": "a </s> b"}[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}',
+        "",
+        "",
+        [("echo", '{"text": "a </s> b"}'), ("get_weather", '{"city": "Paris"}')],
+    ),
+    (
+        "[THINK]Llama 2 ends a turn with </s>.[/THINK]Close the turn with </s>.",
+        "Llama 2 ends a turn with </s>.",
+        "Close the turn with </s>.",
+        [],
+    ),
+    # A trailing literal </s> is kept, as when generation stops on length or a stop string.
+    ("<s>x</s>", "", "<s>x</s>", []),
+    ("<s>x</s></s>", "", "<s>x</s></s>", []),
+    ("[THINK]a[/THINK]<s>x</s>", "a", "<s>x</s>", []),
+    # A </s> before a reasoning block stays where the model wrote it.
+    ("a</s>[THINK]b[/THINK]c", "b", "a</s>c", []),
+]
+
+
+@pytest.mark.parametrize("text,reasoning,content,calls", LITERAL_EOS_CASES)
+def test_literal_eos_text_is_kept(text, reasoning, content, calls):
+    assert _parse_whole(text) == (reasoning, content, calls)
+    _assert_stream_matches(text)
+    if "[THINK]" not in text:
+        assert _parse_whole(text, reasoning_parser=False) == (reasoning, content, calls)
+        _assert_stream_matches(text, reasoning_parser=False)
+
+
+def test_extension_omits_the_chat_eos_token():
+    """The end-of-sequence token is dropped by id, for serving and for lm_eval."""
+    assert get_serving_extension(PARSER).omit_chat_eos is True
+    assert omit_chat_eos_for(PARSER) is True
+
+
 def test_tool_choice_none_strips_the_calls():
     args = _args(tool_choice="none")
-    text = 'Sure.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>'
+    text = 'Sure.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
     content, reasoning = apply_reasoning_parser(args, 0, text, streaming=False)
     assert apply_tool_parser(args, 0, content, streaming=False) == ("Sure.", [])
 
@@ -243,7 +290,11 @@ def tokenizer():
 
 
 def _assistant_ids(tokenizer, assistant, after):
-    """The ids mistral-common writes for an assistant turn, through its end of sequence."""
+    """The ids mistral-common writes for an assistant turn, without its end of sequence.
+
+    The extension sets omit_chat_eos, so the server drops the final eos_token_id before
+    detokenization; the ids before it are what the parsers read.
+    """
     from mistral_common.protocol.instruct.messages import UserMessage
     from mistral_common.protocol.instruct.request import ChatCompletionRequest
     from mistral_common.protocol.instruct.tool_calls import Function, Tool
@@ -257,7 +308,7 @@ def _assistant_ids(tokenizer, assistant, after):
     )
     ids = tokenizer.mistral.encode_chat_completion(request).tokens
     start = ids.index(tokenizer.tokenizer.get_control_token("[/INST]")) + 1
-    return ids[start : ids.index(tokenizer.tokenizer.eos_id, start) + 1]
+    return ids[start : ids.index(tokenizer.tokenizer.eos_id, start)]
 
 
 def _streamed_deltas(tokenizer, ids):
@@ -281,6 +332,10 @@ def _assistant_cases():
     from mistral_common.protocol.instruct.messages import AssistantMessage, ToolMessage, UserMessage
     from mistral_common.protocol.instruct.tool_calls import FunctionCall, ToolCall
 
+    literal = ToolCall(
+        id="litEOS456",
+        function=FunctionCall(name="echo", arguments='{"text": "<s>old</s> new"}'),
+    )
     calls = [
         ToolCall(
             id="abcDEF123",
@@ -298,6 +353,15 @@ def _assistant_cases():
     thanks = [UserMessage(content="Thanks")]
     return [
         (AssistantMessage(content="It is 4."), thanks, "", "It is 4.", []),
+        # A </s> written as text is ordinary tokens, so it survives the omitted end of sequence.
+        (
+            AssistantMessage(content="Close the turn with </s>."),
+            thanks,
+            "",
+            "Close the turn with </s>.",
+            [],
+        ),
+        (AssistantMessage(content="<s>x</s>"), thanks, "", "<s>x</s>", []),
         (AssistantMessage(content=None, tool_calls=calls), results, "", "", calls),
         (
             AssistantMessage(content="Let me check.", tool_calls=calls[:1]),
@@ -319,6 +383,13 @@ def _assistant_cases():
             "Need both.",
             "",
             calls,
+        ),
+        (
+            AssistantMessage(content="Strike it with </s>.", tool_calls=[literal]),
+            [ToolMessage(content="ok", tool_call_id=literal.id)],
+            "",
+            "Strike it with </s>.",
+            [literal],
         ),
     ]
 

@@ -51,6 +51,7 @@ from ..llmapi import RequestOutput
 from ..llmapi.reasoning_parser import ReasoningParserFactory
 from ..logger import logger
 from ..sampling_params import SamplingParams
+from ..serve.serving_extensions import omit_chat_eos_for
 from .interface import (Evaluator, dump_inference_results,
                         get_chat_template_kwargs)
 
@@ -395,6 +396,10 @@ class LmEvalWrapper(TemplateLM):
             # The reasoning delimiters are special tokens: keep them in the
             # text for _response_text, as trtllm-serve does for this parser.
             sampling_params.skip_special_tokens = False
+            # And drop the end-of-sequence token by id where the serving
+            # extension does, so the parser never sees it as text.
+            sampling_params._omit_chat_eos = omit_chat_eos_for(
+                self.reasoning_parser)
         return sampling_params
 
     def _response_text(self, output: RequestOutput) -> str:
