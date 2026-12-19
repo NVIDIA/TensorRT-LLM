@@ -114,7 +114,12 @@ def gdp_gated_rmsnorm_fast(
     """Run CuTe DSL ``gdp_gated_rmsnorm`` on sm_100/sm_103, else Triton butterfly gated RMSNorm."""
     if _supports_cute_gated_rmsnorm(x, z, weight, eps, out):
         flat = x.flatten(1) if x.ndim == 3 else x
-        return _FAST_GATED_RMSNORM(flat, z, weight, float(eps), out=out, enable_pdl=_ENABLE_PDL)
+        z_2d = z.flatten(1) if z.ndim == 3 else z
+        out_2d = out.flatten(1) if out is not None and out.ndim == 3 else out
+        fast = _FAST_GATED_RMSNORM(
+            flat, z_2d, weight, float(eps), out=out_2d, enable_pdl=_ENABLE_PDL
+        )
+        return out if out is not None else fast
     x_3d = x
     if x.ndim == 2 and x.shape[1] > 0 and x.shape[1] % _CUTE_HEAD_DIM == 0:
         x_3d = (x if x.is_contiguous() else x.contiguous()).view(

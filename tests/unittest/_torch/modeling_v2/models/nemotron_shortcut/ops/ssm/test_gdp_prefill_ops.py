@@ -188,6 +188,14 @@ def test_gdp_replay_provider_vendor_lock_and_copy_sites(monkeypatch):
         ring_start_modulus=lambda r, c: c,
         workspace_bytes=lambda t, b, h: 1024,
     )
+    fake_submodule = SimpleNamespace(
+        gdp_conv_replay=object(),
+        gdp_gated_rmsnorm=object(),
+        hist_slots=lambda t: 8 + t,
+        conv_state_rows=lambda t: 8,
+        ring_start_modulus=lambda r, c: c,
+        workspace_bytes=lambda t, b, h: 1024,
+    )
     gdp_replay_state.get_gdp_replay_kernels.cache_clear()
     try:
         monkeypatch.setattr(
@@ -200,6 +208,52 @@ def test_gdp_replay_provider_vendor_lock_and_copy_sites(monkeypatch):
         op_mod, geom = gdp_replay_state.get_gdp_replay_kernels()
         assert op_mod is fake_public
         assert geom == gdp_replay_state.GDP_REPLAY_GEOMETRY
+
+        # Package lacking required symbols falls back to flashinfer.gdp_conv_replay_kernels.
+        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+        monkeypatch.setattr(
+            gdp_replay_state.importlib,
+            "import_module",
+            lambda name: (
+                SimpleNamespace()
+                if name == "flashinfer"
+                else (fake_submodule if name == "flashinfer.gdp_conv_replay_kernels" else None)
+            ),
+        )
+        op_mod, _ = gdp_replay_state.get_gdp_replay_kernels()
+        assert op_mod is fake_submodule
+
+        # Absent replay submodule falls back to bundled gdp_conv_replay_kernels.
+        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+
+        def _missing_submod(name):
+            if name == "flashinfer":
+                return SimpleNamespace()
+            if name == "flashinfer.gdp_conv_replay_kernels":
+                raise ModuleNotFoundError("no submod", name="flashinfer.gdp_conv_replay_kernels")
+            raise AssertionError(name)
+
+        monkeypatch.setattr(gdp_replay_state.importlib, "import_module", _missing_submod)
+        op_mod, _ = gdp_replay_state.get_gdp_replay_kernels()
+        from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
+            gdp_conv_replay_kernels as bundled_mod,
+        )
+
+        assert op_mod is bundled_mod
+
+        # Unrelated ModuleNotFoundError inside replay submodule import must propagate.
+        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+
+        def _broken_submod(name):
+            if name == "flashinfer":
+                return SimpleNamespace()
+            if name == "flashinfer.gdp_conv_replay_kernels":
+                raise ModuleNotFoundError("missing inner dep", name="unrelated_dep")
+            raise AssertionError(name)
+
+        monkeypatch.setattr(gdp_replay_state.importlib, "import_module", _broken_submod)
+        with pytest.raises(ModuleNotFoundError, match="missing inner dep"):
+            gdp_replay_state.get_gdp_replay_kernels()
     finally:
         gdp_replay_state.get_gdp_replay_kernels.cache_clear()
 
@@ -459,19 +513,28 @@ def test_gdp_gated_rmsnorm_padded_gate_dispatch():
     ref_unaligned = gated_rmsnorm(x, z_unaligned, w, 1e-6)
     torch.testing.assert_close(got_unaligned, ref_unaligned, atol=1e-3, rtol=1e-3)
 
-    # Unaligned output stride must also fall back cleanly without ValueError.
-    out_unaligned = torch.empty((rows, cols + 1), dtype=torch.bfloat16, device=dev)[:, :cols]
-    assert _supports_cute_gated_rmsnorm(x, z_unaligned, w, 1e-6, out=out_unaligned) is False
-    res_out = gdp_gated_rmsnorm_fast(x, z_unaligned, w, 1e-6, out=out_unaligned)
-    assert res_out is out_unaligned
-    torch.testing.assert_close(out_unaligned, ref_unaligned, atol=1e-3, rtol=1e-3)
-
     # 16-byte aligned padded gate (stride 520) matches reference and takes CuTe on SM100/SM103.
     z_aligned = torch.randn((rows, cols + 8), dtype=torch.bfloat16, device=dev)[:, :cols]
     assert z_aligned.stride(0) == 520
     got_aligned = gdp_gated_rmsnorm_fast(x, z_aligned, w, 1e-6)
     ref_aligned = gdp_gated_rmsnorm.reference(x, z_aligned, w, 1e-6)
     torch.testing.assert_close(got_aligned, ref_aligned, atol=2e-2, rtol=2e-2)
+
+    # Isolate output-stride rejection using an aligned gate with an unaligned output buffer.
+    out_unaligned = torch.empty((rows, cols + 1), dtype=torch.bfloat16, device=dev)[:, :cols]
+    assert _supports_cute_gated_rmsnorm(x, z_aligned, w, 1e-6, out=out_unaligned) is False
+    res_out = gdp_gated_rmsnorm_fast(x, z_aligned, w, 1e-6, out=out_unaligned)
+    assert res_out is out_unaligned
+    torch.testing.assert_close(out_unaligned, ref_aligned, atol=2e-2, rtol=2e-2)
+
+    # 3-D gate and 3-D output preserve caller shape and satisfy the 2-D CuTe kernel contract.
+    z_3d = torch.randn((rows, heads, dv), dtype=torch.bfloat16, device=dev)
+    out_3d = torch.empty((rows, heads, dv), dtype=torch.bfloat16, device=dev)
+    ref_3d = gdp_gated_rmsnorm.reference(x, z_3d.flatten(1), w, 1e-6).view(rows, heads, dv)
+    got_3d = gdp_gated_rmsnorm_fast(x, z_3d, w, 1e-6, out=out_3d)
+    assert got_3d is out_3d and got_3d.shape == (rows, heads, dv)
+    torch.testing.assert_close(got_3d, ref_3d, atol=2e-2, rtol=2e-2)
+
     if torch.cuda.get_device_capability(dev) in ((10, 0), (10, 3)):
         from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm import (
             gdp_norm as gdp_norm_op,
@@ -479,6 +542,7 @@ def test_gdp_gated_rmsnorm_padded_gate_dispatch():
 
         if gdp_norm_op._FAST_GATED_RMSNORM is not None:
             assert _supports_cute_gated_rmsnorm(x, z_aligned, w, 1e-6) is True
+            assert _supports_cute_gated_rmsnorm(x, z_3d, w, 1e-6, out=out_3d) is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -573,6 +637,79 @@ def test_gdp_chunked_prefill_cells(cell):
     )
     torch.testing.assert_close(pad_pool_got[0], pad_pool_ref[0], atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(pad_pool_got[1], torch.full_like(pad_pool_got[1], 1.25))
+
+    # Non-prefix padding ([-1, 0]) without slots_cpu exercises device detection and index_select/copy.
+    if len(lengths) >= 2:
+        non_prefix_slots = torch.tensor(
+            [-1, 0] + [-1] * (len(lengths) - 2), dtype=torch.int32, device=dev
+        )
+        np_pool_got = torch.full((2, h, dv, dk), 1.25, dtype=torch.float32, device=dev)
+        np_pool_ref = np_pool_got.clone()
+        np_out_got = gdp_chunked_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            np_pool_got,
+            non_prefix_slots,
+            resumed,
+            cu,
+            True,
+            cu_seqlens_cpu=torch.tensor(bounds, dtype=torch.int32),
+        )
+        np_out_ref = gdp_chunked_prefill.reference(
+            q, k, v, g, beta, np_pool_ref, non_prefix_slots, resumed, cu, True
+        )
+        start, end = lengths[0], lengths[0] + lengths[1]
+        torch.testing.assert_close(
+            np_out_got[start:end], np_out_ref[start:end], atol=2e-2, rtol=2e-2
+        )
+        torch.testing.assert_close(np_pool_got[0], np_pool_ref[0], atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(np_pool_got[1], torch.full_like(np_pool_got[1], 1.25))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdp_replay_region_bind_and_prepare():
+    """Exercise GdpReplayRegion.bind and prepare uploads, -1 padding, and unchanged-vector reuse."""
+    dev = torch.device("cuda")
+    spec = gdp_replay_state.GdpReplaySpec(
+        tokens=3,
+        heads=4,
+        value_dim=64,
+        key_dim=128,
+        householder=3,
+        conv_channels=4 * gdp_replay_state.GDP_REPLAY_GEOMETRY.C_HEAD,
+        ring_slots=12,
+        conv_rows=12,
+        base_modulus=4,
+        own_slots=True,
+    )
+    region = GdpReplayRegion(spec, local_layers=[0], max_living_caches=4, max_util_for_resume=0.5)
+    region.bind(group_ids=[7], batch_capacity=4, device=dev)
+    assert region.cuda_indices.tolist() == [-1, -1, -1, -1]
+
+    def _req(rid: int):
+        return SimpleNamespace(py_request_id=rid)
+
+    def _cache(slot: int):
+        return SimpleNamespace(get_ssm_block_base_index=lambda gid: slot if gid == 7 else -1)
+
+    reqs1 = [_req(10), _req(11)]
+    caches1 = {10: _cache(2), 11: _cache(0)}
+    region.prepare(reqs1, caches1)
+    assert region.cuda_indices.tolist() == [2, 0, -1, -1]
+    assert region.slots([10, 11]) == [2, 0]
+
+    # Unchanged slot vector reuse keeps device indices and mappings intact.
+    region.prepare(reqs1, caches1)
+    assert region.cuda_indices.tolist() == [2, 0, -1, -1]
+    assert region.slots([10, 11]) == [2, 0]
+
+    # Shrinking to a single request updates slot 0 and restores -1 padding on slot 1.
+    region.prepare([_req(12)], {12: _cache(1)})
+    assert region.cuda_indices.tolist() == [1, -1, -1, -1]
+    assert region.slots([12]) == [1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
