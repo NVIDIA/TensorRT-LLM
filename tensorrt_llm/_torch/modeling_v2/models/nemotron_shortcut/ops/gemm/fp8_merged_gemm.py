@@ -163,6 +163,9 @@ class Fp8MergedGemm(OpWrapper):
             and weight.is_contiguous()
         ), "weight must be a contiguous 2-D CUDA FP8 E4M3 tensor on the input device"
         assert weight.shape[1] == x.shape[1], "weight K must match x.shape[1]"
+        assert segment_rows and all(r > 0 for r in segment_rows), (
+            "segment_rows must contain positive widths"
+        )
         assert sum(segment_rows) == weight.shape[0], "segment_rows must sum to weight.shape[0]"
         assert 0 < split_out < weight.shape[0], "split_out must lie inside (0, weight.shape[0])"
         assert (

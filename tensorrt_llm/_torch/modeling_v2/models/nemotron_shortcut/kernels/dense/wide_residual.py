@@ -649,7 +649,7 @@ def supports_wide_residual_reads(
     if pending is not None and keep and not broadcast:
         if tokens > 1 and streams.stride(0) < n * hidden:
             return False
-        if any(act_quant.tensors_overlap(streams, src) for src in live_inputs):
+        if act_quant.overlaps_any(streams, live_inputs, same_device=True):
             return False
     return True
 

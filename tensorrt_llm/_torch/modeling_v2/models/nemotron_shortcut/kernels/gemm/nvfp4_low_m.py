@@ -1151,7 +1151,7 @@ def _deepest(tile_n, local, ksplit=2):
 
 def supported(n_pad: int, k: int, rows: int) -> bool:
     """Return True when shape ``(n_pad, k, rows)`` fits the low-M kernel constraints."""
-    if n_pad % TILE_M or k % 64 or not 1 <= rows <= TILE_NS[-1]:
+    if n_pad <= 0 or k <= 0 or n_pad % TILE_M or k % 64 or not 1 <= rows <= TILE_NS[-1]:
         return False
     tile_n = next(t for t in TILE_NS if t >= rows)
     k_tiles = -(-k // TILE_K)
@@ -1569,7 +1569,7 @@ def _tuning():
             )
 
             x, weight, weight_scale, inverse_input_scale, alpha = inputs
-            packed, scales = fp4_quantize(x, inverse_input_scale.reshape(1), 16)
+            packed, scales = fp4_quantize(x.contiguous(), inverse_input_scale.reshape(1), 16)
             return _direct_cublaslt_nvfp4_gemm(packed, weight, scales, weight_scale, alpha, x.dtype)
 
     config = TuningConfig(
@@ -1720,6 +1720,7 @@ def tuned_nvfp4_preq_low_m(
         or k % TILE_K != 0
         or not (x_q.is_contiguous() and x_sf.is_contiguous())
         or (x_q.data_ptr() | x_sf.data_ptr()) % 16 != 0
+        or x_sf.numel() < 128 * padded_scale_cols(k)
         or not supported(n_pad, k, rows)
     ):
         return None

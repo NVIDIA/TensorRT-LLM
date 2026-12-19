@@ -13,7 +13,7 @@ in registers and can write quantized outputs explicitly for the downstream proje
   the 128x4-swizzled layout with zeros in padding rows.
 """
 
-from typing import Optional
+from typing import Optional, Sequence
 
 import cutlass.cute as cute
 import torch
@@ -225,10 +225,13 @@ def alloc_nvfp4(rows: int, k: int, device: torch.device) -> tuple[torch.Tensor, 
 
 def _byte_span(t: torch.Tensor) -> Optional[tuple[int, int]]:
     """Return the inclusive-exclusive byte range ``[start, end)`` of ``t``, or None if empty."""
-    if t.numel() == 0:
+    numel = t.numel()
+    if numel == 0:
         return None
     elem = t.element_size()
     base = t.data_ptr()
+    if t.is_contiguous():
+        return base, base + numel * elem
     low = 0
     high = 0
     for size, stride in zip(t.shape, t.stride()):
@@ -241,12 +244,34 @@ def _byte_span(t: torch.Tensor) -> Optional[tuple[int, int]]:
     return base + low, base + high + elem
 
 
+def overlaps_any(
+    t: torch.Tensor, others: Sequence[torch.Tensor], *, same_device: bool = False
+) -> bool:
+    """Return True when ``t`` shares any byte range with a same-device tensor in ``others``."""
+    span_t = _byte_span(t)
+    if span_t is None:
+        return False
+    t_start, t_end = span_t
+    t_dev = None if same_device else t.device
+    for other in others:
+        if t_dev is not None and other.device != t_dev:
+            continue
+        numel = other.numel()
+        if numel == 0:
+            continue
+        if other.is_contiguous():
+            o_start = other.data_ptr()
+            o_end = o_start + numel * other.element_size()
+        else:
+            span_o = _byte_span(other)
+            if span_o is None:
+                continue
+            o_start, o_end = span_o
+        if t_start < o_end and o_start < t_end:
+            return True
+    return False
+
+
 def tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return True when two tensors on the same device share any byte range."""
-    if a.device != b.device:
-        return False
-    span_a = _byte_span(a)
-    span_b = _byte_span(b)
-    if span_a is None or span_b is None:
-        return False
-    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
+    return overlaps_any(a, (b,))

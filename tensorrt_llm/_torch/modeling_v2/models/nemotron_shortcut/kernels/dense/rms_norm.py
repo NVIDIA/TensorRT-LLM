@@ -451,7 +451,7 @@ def supports_row_rms_norm(
         live = [x, weight, *addends]
         if quant != NONE and q_scale is not None:
             live.append(q_scale)
-        if any(act_quant.tensors_overlap(out, src) for src in live):
+        if act_quant.overlaps_any(out, live, same_device=True):
             return False
     return True
 

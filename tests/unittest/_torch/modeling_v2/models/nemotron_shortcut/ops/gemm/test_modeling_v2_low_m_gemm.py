@@ -9,11 +9,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.fp8_merged import (
+    merged_fp8,
+    run_merged_fp8,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
-    _inline_cta_cap,
-    _preq_cta_cap,
-    default_tactic,
+    supported as nvfp4_supported,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
+    tuned_nvfp4_preq_low_m,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8_merged_gemm import (
     fp8_merged_gemm,
@@ -106,7 +112,7 @@ def test_fp8_merged_gemm_certified_cells(cell, certifying) -> None:  # noqa: F81
 @pytest.mark.parametrize(
     "cell", nvfp4_low_m_gemm.CELLS, ids=[c.why[:48] for c in nvfp4_low_m_gemm.CELLS]
 )
-def test_nvfp4_low_m_gemm_certified_cells(cell, certifying) -> None:  # noqa: F811
+def test_nvfp4_low_m_gemm_certified_cells(cell, certifying, monkeypatch) -> None:  # noqa: F811
     """Matches true-FP32 NVFP4 reference across K-split cluster reduction and LUT epilogue."""
     certifying(nvfp4_low_m_gemm)
     s = cell.spec
@@ -121,17 +127,25 @@ def test_nvfp4_low_m_gemm_certified_cells(cell, certifying) -> None:  # noqa: F8
     act_table = (
         build_activation_table(lambda v: v.relu().square(), x.device) if s["with_act"] else None
     )
-    got = nvfp4_low_m_gemm(x, w_q, w_sf, inv_scale, alpha, act_table=act_table, tactic=s["tactic"])
     ref = nvfp4_low_m_gemm.reference(
         x, w_q, w_sf, inv_scale, alpha, act_table=act_table, tactic=s["tactic"]
     )
-    if got is None and s["tactic"] is None:
-        # AutoTuner selected the cuBLASLt fallback runner; still verify kernel numerics directly.
-        fallback_tactic = default_tactic(
-            s["n"], s["k"], s["rows"], max_ctas=_inline_cta_cap(s["rows"])
+    if s["tactic"] is None:
+        # Deterministically verify both automatic-dispatch outcomes without silent fallback retries.
+        monkeypatch.setattr(
+            AutoTuner, "choose_one", lambda self, op, runners, cfg, inp: (runners[1], 0)
         )
+        assert (
+            nvfp4_low_m_gemm(x, w_q, w_sf, inv_scale, alpha, act_table=act_table, tactic=None)
+            is None
+        )
+        monkeypatch.setattr(
+            AutoTuner, "choose_one", lambda self, op, runners, cfg, inp: (runners[0], -1)
+        )
+        got = nvfp4_low_m_gemm(x, w_q, w_sf, inv_scale, alpha, act_table=act_table, tactic=None)
+    else:
         got = nvfp4_low_m_gemm(
-            x, w_q, w_sf, inv_scale, alpha, act_table=act_table, tactic=fallback_tactic
+            x, w_q, w_sf, inv_scale, alpha, act_table=act_table, tactic=s["tactic"]
         )
     assert got is not None
     assert_within_ulp(got, ref, element_ulp=4.0, rms_ulp=2.0)
@@ -140,7 +154,7 @@ def test_nvfp4_low_m_gemm_certified_cells(cell, certifying) -> None:  # noqa: F8
 @pytest.mark.parametrize(
     "cell", nvfp4_preq_low_m_gemm.CELLS, ids=[c.why[:48] for c in nvfp4_preq_low_m_gemm.CELLS]
 )
-def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying) -> None:  # noqa: F811
+def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying, monkeypatch) -> None:  # noqa: F811
     """Matches true-FP32 NVFP4 reference when consuming pre-quantized (x_q, x_sf)."""
     certifying(nvfp4_preq_low_m_gemm)
     s = cell.spec
@@ -157,16 +171,6 @@ def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying) -> None:  # noq
         build_activation_table(lambda v: v.relu().square(), x.device) if s["with_act"] else None
     )
     allow_high_m = s.get("allow_high_m", False)
-    got = nvfp4_preq_low_m_gemm(
-        x_q,
-        x_sf,
-        w_q,
-        w_sf,
-        alpha,
-        act_table=act_table,
-        allow_high_m=allow_high_m,
-        tactic=s["tactic"],
-    )
     ref = nvfp4_preq_low_m_gemm.reference(
         x_q,
         x_sf,
@@ -177,10 +181,25 @@ def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying) -> None:  # noq
         allow_high_m=allow_high_m,
         tactic=s["tactic"],
     )
-    if got is None and s["tactic"] is None:
-        # AutoTuner selected the cuBLASLt fallback runner; still verify kernel numerics directly.
-        fallback_tactic = default_tactic(
-            s["n"], s["k"], s["rows"], max_ctas=_preq_cta_cap(s["rows"])
+    if s["tactic"] is None:
+        monkeypatch.setattr(
+            AutoTuner, "choose_one", lambda self, op, runners, cfg, inp: (runners[1], 0)
+        )
+        assert (
+            nvfp4_preq_low_m_gemm(
+                x_q,
+                x_sf,
+                w_q,
+                w_sf,
+                alpha,
+                act_table=act_table,
+                allow_high_m=allow_high_m,
+                tactic=None,
+            )
+            is None
+        )
+        monkeypatch.setattr(
+            AutoTuner, "choose_one", lambda self, op, runners, cfg, inp: (runners[0], -1)
         )
         got = nvfp4_preq_low_m_gemm(
             x_q,
@@ -190,7 +209,18 @@ def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying) -> None:  # noq
             alpha,
             act_table=act_table,
             allow_high_m=allow_high_m,
-            tactic=fallback_tactic,
+            tactic=None,
+        )
+    else:
+        got = nvfp4_preq_low_m_gemm(
+            x_q,
+            x_sf,
+            w_q,
+            w_sf,
+            alpha,
+            act_table=act_table,
+            allow_high_m=allow_high_m,
+            tactic=s["tactic"],
         )
     assert got is not None
     assert_within_ulp(got, ref, element_ulp=4.0, rms_ulp=2.0)
@@ -306,3 +336,65 @@ def test_low_m_gemm_guards() -> None:
     assert w0.data_ptr() == ptr0 and w1.data_ptr() == ptr1
     with pytest.raises(ValueError, match="non-empty"):
         pack_merged_fp8_weights([], split_out=128)
+
+    # Successful FP8 packing preserves distinct source values and rebinds each weight to its slice.
+    w_a = torch.full((128, 512), 1.0, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    w_b = torch.full((128, 512), -2.0, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    w_a_orig = w_a.clone()
+    w_b_orig = w_b.clone()
+    shared_in = torch.tensor([0.25], dtype=torch.float32, device="cuda")
+    pa = SimpleNamespace(
+        weight=w_a,
+        weight_scale=torch.tensor([0.2], dtype=torch.float32, device="cuda"),
+        input_scale=shared_in,
+    )
+    pb = SimpleNamespace(
+        weight=w_b,
+        weight_scale=torch.tensor([0.6], dtype=torch.float32, device="cuda"),
+        input_scale=shared_in.clone(),
+    )
+    packed_fp8 = pack_merged_fp8_weights([pa, pb], split_out=128)
+    assert packed_fp8.segment_rows == (128, 128)
+    assert torch.equal(w_a.view(torch.uint8), w_a_orig.view(torch.uint8))
+    assert torch.equal(w_b.view(torch.uint8), w_b_orig.view(torch.uint8))
+    assert torch.equal(packed_fp8.weight[:128].view(torch.uint8), w_a_orig.view(torch.uint8))
+    assert torch.equal(packed_fp8.weight[128:].view(torch.uint8), w_b_orig.view(torch.uint8))
+    assert w_a.data_ptr() == packed_fp8.weight[:128].data_ptr()
+    assert w_b.data_ptr() == packed_fp8.weight[128:].data_ptr()
+    torch.testing.assert_close(
+        packed_fp8.scales_rel[:128], torch.ones(128, device="cuda", dtype=torch.float32)
+    )
+    torch.testing.assert_close(
+        packed_fp8.scales_rel[128:], torch.full((128,), 3.0, device="cuda", dtype=torch.float32)
+    )
+
+    # Non-positive segment_rows must be rejected by both is_valid and kernel validation.
+    neg_seg = (256, -128, 384)
+    with pytest.raises(AssertionError, match="positive"):
+        with validating(fp8_merged_gemm):
+            fp8_merged_gemm(x, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, neg_seg)
+    with pytest.raises(ValueError, match="positive"):
+        fp8_merged_gemm(x, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, neg_seg)
+    fp8_merged_gemm.is_valid(x, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, seg)
+
+    # merged_fp8 must reject explicit tactics that do not divide segment_rows.
+    w64 = torch.randn((64, 512), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    ws2 = torch.tensor([0.2, 0.3], dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="does not fit"):
+        merged_fp8(x, w64, ws2, in_scale, 16, (16, 48), (1, 4, 1, False, 1))
+    ok_pair = merged_fp8(x, w64, ws2, in_scale, 16, (16, 48), (1, 2, 1, False, 1))
+    assert ok_pair is not None and ok_pair[0].shape == (4, 16) and ok_pair[1].shape == (4, 48)
+
+    # run_merged_fp8 must return None (not raise) for misaligned BF16 data pointers.
+    x_mis = torch.randn((4 * 512 + 4,), device="cuda", dtype=torch.bfloat16)[4:].view(4, 512)
+    assert x_mis.is_contiguous() and x_mis.data_ptr() % 16 != 0
+    assert run_merged_fp8(x_mis, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, seg) is None
+
+    # supported() must reject non-positive N or K and accept valid shapes.
+    assert nvfp4_supported(256, 512, 4) is True
+    assert nvfp4_supported(256, 0, 4) is False
+    assert nvfp4_supported(0, 512, 4) is False
+
+    # Direct tuned_nvfp4_preq_low_m call (without OpWrapper validation) returns None on short x_sf.
+    short_sf = torch.empty((512,), dtype=x_sf.dtype, device="cuda")
+    assert tuned_nvfp4_preq_low_m(x_q, short_sf, w_q, w_sf, alpha) is None

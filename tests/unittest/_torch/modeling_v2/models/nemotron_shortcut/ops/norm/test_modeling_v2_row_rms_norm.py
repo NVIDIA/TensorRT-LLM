@@ -89,10 +89,25 @@ def test_row_rms_norm_nvfp4_certified_cells(cell, certifying) -> None:  # noqa: 
     """Bit-identical BF16 output, packed NVFP4 codes, and 128x4-swizzled E4M3 scales."""
     certifying(row_rms_norm_nvfp4)
     s = cell.spec
-    x, weight, _ = _make_inputs(s["rows"], s["width"], s["dtype"], cell.seed_base())
+    use_addends = s["rows"] == 1
+    x, weight, addends = _make_inputs(
+        s["rows"], s["width"], s["dtype"], cell.seed_base(), num_addends=2 if use_addends else 0
+    )
+    out_buf = (
+        torch.empty((s["rows"], s["width"]), dtype=torch.bfloat16, device="cuda")
+        if use_addends
+        else None
+    )
+    ref_buf = torch.empty_like(out_buf) if out_buf is not None else None
     nvfp4_scale = torch.tensor([1.5], dtype=torch.float32, device="cuda")
-    out, q_data, q_sf = row_rms_norm_nvfp4(x, weight, 1e-6, nvfp4_scale)
-    ref_out, ref_q, ref_sf = row_rms_norm_nvfp4.reference(x, weight, 1e-6, nvfp4_scale)
+    out, q_data, q_sf = row_rms_norm_nvfp4(
+        x, weight, 1e-6, nvfp4_scale, addends=addends, out=out_buf
+    )
+    ref_out, ref_q, ref_sf = row_rms_norm_nvfp4.reference(
+        x, weight, 1e-6, nvfp4_scale, addends=addends, out=ref_buf
+    )
+    if out_buf is not None:
+        assert out is out_buf and ref_out is ref_buf
     torch.testing.assert_close(out, ref_out, rtol=0.0, atol=0.0)
     assert q_data.dtype == torch.uint8 and ref_q.dtype == torch.uint8
     assert q_sf.dtype == ref_sf.dtype

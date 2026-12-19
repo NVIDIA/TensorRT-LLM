@@ -89,8 +89,11 @@ def _validate_scales_and_weight(
         and input_scale.numel() == 1
     ):
         raise ValueError("input_scale must be a 1-element CUDA FP32 tensor on the input device")
-    if segment_rows is not None and sum(segment_rows) != n_tot:
-        raise ValueError("segment_rows must sum to weight.shape[0]")
+    if segment_rows is not None:
+        if not segment_rows or any(r <= 0 for r in segment_rows):
+            raise ValueError("segment_rows must contain positive widths")
+        if sum(segment_rows) != n_tot:
+            raise ValueError("segment_rows must sum to weight.shape[0]")
     if weight_scales is not None:
         if not (
             weight_scales.is_cuda
@@ -395,7 +398,11 @@ def _compile(rows, k, n, split_out, segment_rows, tactic, use_pdl, device):
 
 def fits(tactic: tuple[int, ...], segment_rows: Sequence[int]) -> bool:
     """Return True when every projection spans whole CTAs of ``tactic``."""
-    return all(width % (8 * tactic[1]) == 0 for width in segment_rows)
+    return (
+        len(tactic) == 5
+        and tactic[1] > 0
+        and all(width % (8 * tactic[1]) == 0 for width in segment_rows)
+    )
 
 
 def merged_fp8(
@@ -443,6 +450,8 @@ def merged_fp8(
         and 1 <= rows <= MAX_ROWS
     ):
         raise ValueError(f"unsupported merged FP8 input shape={tuple(x.shape)} dtype={x.dtype}")
+    if not fits(tactic, seg):
+        raise ValueError(f"tactic={tactic} does not fit segment_rows={seg}")
     fn = _compiled(rows, k, n, split_out, seg, tuple(tactic), ENABLE_PDL, x.device)
     if fn is None:
         return None
@@ -724,7 +733,7 @@ def run_merged_fp8(
                 x_fp8, weight, input_scale, ws0, scales_rel, split_out, x.dtype
             )
         return None
-    if rows > MAX_ROWS:
+    if rows > MAX_ROWS or x.data_ptr() % 16 != 0:
         return None
     from tensorrt_llm._torch.autotuner import AutoTuner
 

@@ -137,9 +137,10 @@ def test_wide_residual_reads_fp8_certified_cells(cell, certifying) -> None:  # n
     for g, r in zip(got_outs, ref_outs, strict=True):
         assert_within_ulp(g, r, element_ulp=2.0, rms_ulp=0.5)
     for g, gq, rq, qs in zip(got_outs, got_qs, ref_qs, fp8_scales, strict=True):
-        if rq is None:
-            assert gq is None
+        if qs is None:
+            assert gq is None and rq is None
         else:
+            assert gq is not None and rq is not None
             assert gq.dtype == torch.float8_e4m3fn and rq.dtype == torch.float8_e4m3fn
             assert gq.shape == rq.shape
             exp_q, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(g, qs)
