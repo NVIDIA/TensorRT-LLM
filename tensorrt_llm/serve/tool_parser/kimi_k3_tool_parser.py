@@ -177,6 +177,12 @@ class KimiK3ToolParser(BaseToolParser):
         self._open_element_regex = re.compile(
             r"\s*<\|open\|>(?P<kind>argument|json)" + attrs_pattern + r"<\|sep\|>", re.DOTALL
         )
+        # The same opener for search(): no leading whitespace, which would make
+        # a search over a long whitespace run quadratic.
+        self._element_opener_regex = re.compile(
+            r"<\|open\|>(?P<kind>argument|json)(?=\s|<\|sep\|>)" + attrs_pattern + r"<\|sep\|>",
+            re.DOTALL,
+        )
         # A call header followed straight by an element opener: used inside a
         # matched element so an unclosed value does not swallow the next call's
         # close tag, without tripping on a literal quoted `<|open|>call` value.
@@ -348,7 +354,15 @@ class KimiK3ToolParser(BaseToolParser):
 
     def _parse_call_arguments(self, body: str) -> str:
         """Reconstruct the OpenAI ``function.arguments`` JSON string from a call body."""
-        json_match = self._json_regex.search(body)
+        # The JSON form is a call body whose first element is the json block; a
+        # json block quoted inside an argument value, closed or not, is part of
+        # that value.
+        first = self._element_opener_regex.search(body)
+        json_match = (
+            self._json_regex.match(body, first.start())
+            if first is not None and first.group("kind") == "json"
+            else None
+        )
         if json_match is not None:
             raw = json_match.group("value").strip()
             try:
