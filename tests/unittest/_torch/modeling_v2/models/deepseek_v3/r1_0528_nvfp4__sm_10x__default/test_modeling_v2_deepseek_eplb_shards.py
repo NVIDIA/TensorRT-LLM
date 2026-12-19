@@ -13,7 +13,9 @@ balancer handle this rank's share of the experts.
 
 from __future__ import annotations
 
+import inspect
 from collections import Counter
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -30,9 +32,13 @@ from test_modeling_v2_deepseek_default_shards import (
 )
 from torch import nn
 
+from tensorrt_llm._torch.modeling_v2.catalog.moe import trtllm_gen_nvfp4_moe as nvfp4_op
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
+    modeling as M,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (
     weights as D,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.modeling import (  # noqa: E501
@@ -379,3 +385,270 @@ def test_dp_rows_pad_to_the_largest_rank_and_name_the_token_rows(counts, rows, w
     are each rank's first `count` rows of its block; with equal counts nothing is padded and
     every gathered row is a token. A wrong range would skew the online EPLB statistic."""
     assert _DpRows.of(counts, rows) == want
+
+
+@pytest.fixture
+def nvfp4_layer():
+    """A routed R1 layer whose first rank holds an expert twice in a shuffled placement. Its
+    per-slot output scales are read through the weight table, as `load` reads them, from
+    expert scalars whose gate and up `weight_scale_2` differ."""
+    cfg = SimpleNamespace(
+        **_TINY, num_experts_per_tok=2, n_group=2, topk_group=1, routed_scaling_factor=2.5
+    )
+    core, _ = _eplb_core(_EPLB_LAYOUTS[0], 0, cfg, mtp=True)
+    i = cfg.first_k_dense_replace
+    core.w = D.MODEL_WEIGHTS.declare(core.dims)
+    for j in range(cfg.num_hidden_layers):
+        core.w[f"l{j}_mlp_isc1"].fill_(0.25)
+        core.w[f"l{j}_mlp_isc2"].fill_(0.5)
+        core.w[f"l{j}_mlp_ws2_1"].fill_(1.0)
+        core.w[f"l{j}_mlp_ws2_2"].fill_(1.0)
+    # Expert e's gate and down `weight_scale_2` are e + 1 and its up one e + 3; its FC2
+    # `input_scale` is 0.5 and the shared expert's FC1 `input_scale` 0.25, as above.
+    scalars = {}
+    for j in range(i, cfg.num_hidden_layers):
+        scalars[f"model.layers.{j}.mlp.shared_experts.gate_proj.input_scale"] = 0.25
+        for e in range(cfg.n_routed_experts):
+            q = f"model.layers.{j}.mlp.experts.{e}"
+            scalars[f"{q}.gate_proj.weight_scale_2"] = e + 1.0
+            scalars[f"{q}.up_proj.weight_scale_2"] = e + 3.0
+            scalars[f"{q}.down_proj.input_scale"] = 0.5
+            scalars[f"{q}.down_proj.weight_scale_2"] = e + 1.0
+    ckpt = {key: torch.tensor(value) for key, value in scalars.items()}
+    manifest = D.MODEL_WEIGHTS.manifest(core)
+    for j in range(i, cfg.num_hidden_layers):
+        for name in ("out1_scale", "out1_gate_scale", "out2_scale"):
+            param = core.w[f"l{j}_{name}"]
+            for key, index, cut, transform in manifest[f"l{j}_{name}"]:
+                param.data[index].copy_(D.MODEL_WEIGHTS.read(ckpt, key, cut, transform, core))
+    return core, i, M._layer_views(core)
+
+
+def test_nvfp4_layer_binds_final_slot_scales_and_uses_shared_launcher(nvfp4_layer, monkeypatch):
+    core, i, layers = nvfp4_layer
+    layer = layers[i]
+    weights = layer.moe
+    slot_experts = core.dims.slots[i].slot_experts
+    assert slot_experts != tuple(sorted(slot_experts))
+    assert len(set(slot_experts)) < len(slot_experts)
+    assert len(layers) == core.dims.num_layers and all(item.moe is None for item in layers[:i])
+    assert weights is not None
+    assert tuple(entry.name for entry in D.MODEL_WEIGHTS.MOE_SPEC.entries()) == tuple(
+        D.MODEL_WEIGHTS.slot_weights(core, i)
+    )
+    direct = D.MODEL_WEIGHTS.moe_weights(core, i)
+    assert direct.fc1_weight is weights.fc1_weight and direct.fc2_weight is weights.fc2_weight
+    assert direct.fc1_alpha is weights.fc1_alpha and direct.fc1_scale_c is weights.fc1_scale_c
+    assert weights.layout is core.dims.moe_launch_layout
+    assert direct.layout is core.dims.moe_launch_layout
+    assert weights.fc1_weight is core.w[f"l{i}_fc1_w"]
+    assert weights.fc2_weight is core.w[f"l{i}_fc2_w"]
+    assert weights.fc1_weight_scale.data_ptr() == core.w[f"l{i}_fc1_s"].data_ptr()
+    assert weights.fc2_weight_scale.data_ptr() == core.w[f"l{i}_fc2_s"].data_ptr()
+    # The output scales are the slot weights themselves, which online EPLB rewrites in place
+    # when it moves an expert, not copies of them.
+    assert weights.fc1_alpha is core.w[f"l{i}_out1_gate_scale"]
+    assert weights.fc1_scale_c is core.w[f"l{i}_out1_scale"]
+    assert weights.fc2_alpha is core.w[f"l{i}_out2_scale"]
+    expected = torch.tensor(slot_experts, dtype=torch.float32) + 1
+    assert weights.input_quant_scale is not None
+    torch.testing.assert_close(weights.input_quant_scale, torch.tensor([4.0]))
+    torch.testing.assert_close(weights.fc1_alpha, expected * 0.25)
+    torch.testing.assert_close(weights.fc1_scale_c, (expected + 2.0) * 0.5)
+    torch.testing.assert_close(weights.fc2_alpha, expected * 0.5)
+
+    d = core.dims
+    hidden = torch.empty(1, d.hidden, dtype=torch.bfloat16)
+    x_fp4 = torch.empty(1, d.hidden // 2, dtype=torch.uint8)
+    x_sf = torch.empty(d.hidden // 16, dtype=torch.uint8)
+    topk_weights = torch.tensor([[0.5, 0.5]])
+    expert_ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    slot_ids = torch.tensor([[d.slot_offset + 1, d.slot_offset]], dtype=torch.int32)
+
+    def quantize(chunk, scale, sf_vec, use_ue8m0, swizzled):
+        assert chunk.data_ptr() == hidden.data_ptr()
+        assert scale is weights.input_quant_scale
+        assert (sf_vec, use_ue8m0, swizzled) == (16, False, False)
+        return x_fp4, x_sf
+
+    @contextmanager
+    def map_experts_to_slots(eplb, ids, *, rows, last):
+        assert ids is expert_ids and eplb is layer.eplb
+        # One chunk of rows that are all tokens: it is the layer's last call this step.
+        assert rows is None and last is True
+        yield slot_ids, None
+
+    launch_sig = inspect.signature(nvfp4_op.launcher.run_fp4_block_scale_moe)
+    launch_calls = []
+
+    def launch(*args, **kwargs):
+        launch_calls.append((args, kwargs, launch_sig.bind(*args, **kwargs).arguments))
+        return [hidden]
+
+    monkeypatch.setattr(M, "cublas_mm", lambda *_: None)
+    monkeypatch.setattr(M, "noaux_tc_op", lambda *_: (topk_weights, expert_ids))
+    monkeypatch.setattr(M, "eplb_call", map_experts_to_slots)
+    monkeypatch.setattr(M, "fp4_quantize", quantize)
+    monkeypatch.setattr(nvfp4_op.launcher, "run_fp4_block_scale_moe", launch)
+    assert M._experts(core, layer, hidden) is hidden
+    [(args, kwargs, bound)] = launch_calls
+    assert not kwargs
+    assert args[:2] == (None, None)
+    assert bound["hidden_states"] is x_fp4
+    assert (
+        bound["hidden_states_scale"].dtype == torch.float8_e4m3fn
+        and bound["hidden_states_scale"].data_ptr() == x_sf.data_ptr()
+    )
+    assert (
+        bound["gemm1_weights"] is weights.fc1_weight
+        and bound["output1_scale_scalar"] is weights.fc1_scale_c
+        and bound["output1_scale_gate_scalar"] is weights.fc1_alpha
+    )
+    assert bound["num_experts"] == d.num_slots
+    assert (bound["local_expert_offset"], bound["local_num_experts"]) == (
+        d.slot_offset,
+        d.local_slots,
+    )
+    assert bound["do_finalize"] is True
+    assert bound["topk_ids"] is slot_ids and bound["topk_weights"] is topk_weights
+
+
+def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkeypatch):
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.attention.weights.mla import MlaAttentionWeights
+    from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
+        build_mla_attention_weight_layout,
+    )
+    from tensorrt_llm._torch.moe.core.cutlass.unquantized import CutlassUnquantizedMoEWeights
+    from tensorrt_llm._torch.moe.core.gated_mlp import (
+        Nvfp4GatedMlpWeights,
+        UnquantizedGatedMlpWeights,
+    )
+
+    core, i, layers = nvfp4_layer
+    d = core.dims
+    j = d.num_layers
+
+    # Trunk attention + dense/shared MLP bundles carry their layout contracts and zero-copy views.
+    assert isinstance(layers[0].attn, MlaAttentionWeights)
+    assert layers[0].attn.layout is d.attn_layout
+    assert layers[0].attn.k_b_proj_trans.data_ptr() == core.w["l0_kvb"].data_ptr()
+    assert isinstance(layers[0].mlp, Nvfp4GatedMlpWeights)
+    assert layers[0].mlp.layout is d.mlp_layout
+    assert isinstance(layers[i].mlp, Nvfp4GatedMlpWeights)
+    assert layers[i].mlp.layout is d.mlp_layout
+
+    # MTP attention, bf16 routed experts, and bf16 shared expert carry their layout contracts.
+    mtp = M._mtp_views(core)
+    assert isinstance(mtp.attn, MlaAttentionWeights)
+    assert mtp.attn.layout is d.attn_layout
+    assert isinstance(mtp.moe, CutlassUnquantizedMoEWeights)
+    assert mtp.moe.layout is d.mtp_moe_launch_layout
+    assert mtp.moe.fc1_weight is core.w[f"l{j}_fc1"]
+    assert mtp.moe.fc2_weight is core.w[f"l{j}_fc2"]
+    assert isinstance(mtp.shared, UnquantizedGatedMlpWeights)
+    assert mtp.shared.layout is d.mtp_shared_layout
+    assert mtp.shared.fc1_weight.data_ptr() == core.w[f"l{j}_sh_gu"].data_ptr()
+    assert mtp.shared.fc2_weight.data_ptr() == core.w[f"l{j}_sh_dn"].data_ptr()
+
+    core._mtp = mtp
+    M._validate_core_weight_contracts(core, layers)
+
+    # _validate_core_weight_contracts fails fast when any attached layout contract drifts.
+    bad_attn = layers[0]._replace(
+        attn=replace(
+            layers[0].attn,
+            layout=build_mla_attention_weight_layout(
+                num_heads=d.heads,
+                qk_nope_head_dim=d.nope,
+                v_head_dim=d.v_dim,
+                has_q_lora=d.q_lora is not None,
+                dtype=d.dtype,
+                kv_b_group_order="interleaved",
+            ),
+        ),
+    )
+    with pytest.raises(AssertionError, match="MLA attention weight layout mismatch"):
+        M._validate_core_weight_contracts(core, [bad_attn, *layers[1:]])
+
+    bad_mlp = layers[0]._replace(
+        mlp=replace(layers[0].mlp, layout=replace(d.mlp_layout, fc1_half_order="up_gate")),
+    )
+    with pytest.raises(AssertionError, match="NVFP4 gated MLP weight layout mismatch"):
+        M._validate_core_weight_contracts(core, [bad_mlp, *layers[1:]])
+
+    core._mtp = mtp._replace(
+        moe=replace(mtp.moe, layout=replace(d.mtp_moe_launch_layout, fc1_half_order="gate_up")),
+    )
+    with pytest.raises(AssertionError, match="CUTLASS unquantized MoE weight layout mismatch"):
+        M._validate_core_weight_contracts(core, layers)
+
+    trimmed_slots = d.local_slots - 1
+    trimmed_trunk = replace(
+        layers[i].moe,
+        fc1_weight=layers[i].moe.fc1_weight[:trimmed_slots].contiguous(),
+        fc1_weight_scale=layers[i].moe.fc1_weight_scale[:trimmed_slots].contiguous(),
+        fc2_weight=layers[i].moe.fc2_weight[:trimmed_slots].contiguous(),
+        fc2_weight_scale=layers[i].moe.fc2_weight_scale[:trimmed_slots].contiguous(),
+        fc1_alpha=layers[i].moe.fc1_alpha[:trimmed_slots].contiguous(),
+        fc1_scale_c=layers[i].moe.fc1_scale_c[:trimmed_slots].contiguous(),
+        fc2_alpha=layers[i].moe.fc2_alpha[:trimmed_slots].contiguous(),
+    )
+    with pytest.raises(AssertionError, match=r"layer\.moe\.local_num_experts.*d\.local_slots"):
+        M._validate_core_weight_contracts(
+            core, [*layers[:i], layers[i]._replace(moe=trimmed_trunk), *layers[i + 1 :]]
+        )
+
+    trimmed_mtp = replace(
+        mtp.moe,
+        fc1_weight=mtp.moe.fc1_weight[:trimmed_slots].contiguous(),
+        fc2_weight=mtp.moe.fc2_weight[:trimmed_slots].contiguous(),
+    )
+    core._mtp = mtp._replace(moe=trimmed_mtp)
+    with pytest.raises(AssertionError, match=r"core\._mtp\.moe\.local_num_experts.*d\.local_slots"):
+        M._validate_core_weight_contracts(core, layers)
+    core._mtp = mtp
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.ops.moe.fused_moe import (  # noqa: E501
+        fused_moe,
+    )
+
+    with pytest.raises(AssertionError, match=r"input\.shape\[-1\].*weights\.hidden_size"):
+        fused_moe.is_valid(
+            torch.empty((1, d.hidden // 2), dtype=d.dtype),
+            torch.zeros((1, 2), dtype=torch.int32),
+            torch.ones((1, 2), dtype=torch.float32),
+            None,
+            None,
+            None,
+            None,
+            d.dtype,
+            [],
+            weights=mtp.moe,
+        )
+
+    # _mtp_experts forwards the tagged CutlassUnquantizedMoEWeights bundle to fused_moe.
+    hidden = torch.empty(1, d.hidden, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5, 0.5]])
+    expert_ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    slot_ids = torch.tensor([[d.slot_offset + 1, d.slot_offset]], dtype=torch.int32)
+    calls = []
+
+    @contextmanager
+    def map_slots(eplb, ids, *, rows, last=False):
+        yield slot_ids, None
+
+    def fake_fused_moe(*args, **kwargs):
+        calls.append((args, kwargs))
+        return [hidden]
+
+    monkeypatch.setattr(M, "cublas_mm", lambda *_: None)
+    monkeypatch.setattr(M, "noaux_tc_op", lambda *_: (topk_weights, expert_ids))
+    monkeypatch.setattr(M, "eplb_call", map_slots)
+    monkeypatch.setattr(M, "fused_moe", fake_fused_moe)
+    assert M._mtp_experts(core, mtp, hidden) is hidden
+    assert len(calls) == 1
+    assert calls[0][1]["weights"] is mtp.moe
+    assert calls[0][1]["fc1_expert_weights"] is None
+    assert calls[0][1]["fc2_expert_weights"] is None

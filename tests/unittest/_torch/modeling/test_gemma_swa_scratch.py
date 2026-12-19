@@ -6,8 +6,7 @@ from copy import deepcopy
 import pytest
 import torch
 import transformers
-from _torch.modeling.test_modeling_gemma3 import GEMMA3_1B_CONFIG
-from _torch.modeling.test_modeling_gemma4 import GEMMA4_SMALL_CONFIG
+from _gemma_test_utils import GEMMA3_1B_CONFIG, GEMMA4_SMALL_CONFIG
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
@@ -71,7 +70,8 @@ def _make_model(
             Gemma4ForCausalLM,
             Gemma4HfWeightMapper,
         )
-    reference = hf_cls(config).to(dtype=torch.bfloat16, device="cuda").eval()
+    reference: torch.nn.Module = hf_cls(config)
+    reference = reference.to(dtype=torch.bfloat16, device="cuda").eval()
     model_config = ModelConfig(
         pretrained_config=config,
         attn_backend="TRTLLM",

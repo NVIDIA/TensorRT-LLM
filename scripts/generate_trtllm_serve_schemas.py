@@ -319,6 +319,58 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # MooncakeStoreConfig._check_host_tier_chain().
+    chain = _is_set_to("host_tier_chain", {"const": True})
+    definitions["MooncakeStoreConfig"].setdefault("allOf", []).extend(
+        [
+            when(_is_set_to("exclusive_pool", {"const": True}), chain),
+        ]
+    )
+    # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
+    donor = definitions["StoreHostDonorConfig"]
+    donor.setdefault("allOf", []).extend(
+        [
+            when(
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+                _is_set_to("late_auto", {"type": "object"}),
+            ),
+            when(
+                _is_set_to("late_auto", {"type": "object"}),
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+            ),
+        ]
+    )
+    for branch in donor["properties"]["numa_nodes"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
+    # Integer sizes, from the _check_size() validators of both donor models;
+    # string sizes are parsed at runtime.
+    size_minima = {
+        "StoreHostDonorConfig": {
+            "startup_size_per_node": 0,
+            "late_size_per_node": 0,
+            "local_buffer_size": 1,
+        },
+        "StoreHostDonorLateAutoConfig": {
+            "host_budget_per_gpu": 1,
+            "store_per_gpu": 0,
+            "process_peak_per_gpu": 0,
+            "head_process_peak_per_gpu": 0,
+            "margin_per_gpu": 0,
+            "granularity": 1,
+            "job_memory_limit": 1,
+        },
+    }
+    for model, fields in size_minima.items():
+        for name, minimum in fields.items():
+            for branch in definitions[model]["properties"][name]["anyOf"]:
+                if branch.get("type") == "integer":
+                    branch["minimum"] = minimum
+    # StoreHostDonorLateAutoConfig._check_head_hosts().
+    late_auto = definitions["StoreHostDonorLateAutoConfig"]
+    for branch in late_auto["properties"]["head_hosts"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(
@@ -454,6 +506,7 @@ def _serve_schema() -> dict:
         _NVFP4_COLD_PAGE_OPTIONS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
+        MoeAdaptiveLoadBalancerConfig,
         MoeLoadBalancerConfig,
         MoePerLayerDynamicLoadBalancerConfig,
         TorchLlmArgs,
@@ -475,17 +528,31 @@ def _serve_schema() -> dict:
     # Serving treats null as unset before constructing the non-optional telemetry model.
     properties["telemetry_config"] = _nullable(properties["telemetry_config"])
     # Keep accepted forms aligned with TorchLlmArgs.validate_load_balancer(): a mapping
-    # without mode is standard EPLB, so only the per-layer dynamic form requires it.
-    standard, per_layer_dynamic = (
+    # without mode is standard EPLB, so only the other forms require it.
+    standard, per_layer_dynamic, adaptive = (
         {"$ref": f"#/$defs/{model.__name__}"}
-        for model in (MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig)
+        for model in (
+            MoeLoadBalancerConfig,
+            MoePerLayerDynamicLoadBalancerConfig,
+            MoeAdaptiveLoadBalancerConfig,
+        )
     )
     inline_dynamic = {**per_layer_dynamic, "required": ["mode"]}
     schema["$defs"]["MoeConfig"]["properties"]["load_balancer"]["anyOf"] = [
         standard,
         inline_dynamic,
+        {**adaptive, "required": ["mode"]},
         {"type": ["string", "null"]},
     ]
+    # Mirror MoeConfig._check_adaptive_backend(): an inline adaptive balancer needs the backend that
+    # supports it, or AUTO (which selects it); a tactic is left to the runtime.
+    inline_adaptive = _required_property("mode", {"const": "adaptive"})
+    schema["$defs"]["MoeConfig"].update(
+        {
+            "if": _required_property("load_balancer", inline_adaptive),
+            "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
+        }
+    )
     # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
     # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
     schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(
@@ -668,19 +735,32 @@ def _serve_schema() -> dict:
 
 
 def _router_schema(router_type: dict) -> dict:
-    """A disaggregated server block's ``router`` mapping, with pooled generation dispatch's startup rules.
+    """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
     Mirrors extract_disagg_cfg() (``max_queue_wait_s`` needs ``max_requests_per_server``), create_router()
     (pooling needs the ``load_balancing`` type, matched case-insensitively), PooledLoadBalancingRouter (no
     ``use_tokens``) and SeatPool (seats an integer >= 1, wait > 0). A null value is unset, as at runtime.
     """
-    pooled_type = "load_balancing"
-    any_case = "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in pooled_type)
+    pooled_type = _any_case("load_balancing")
+    conversation_type = _any_case("conversation")
     falsy = [False, None, 0, "", [], {}]
     return {
         "type": "object",
         "properties": {
             "type": router_type,
+            "args": False,
+            "active_kv_ttl_s": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+            },
+            "active_kv_inflight_weight": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0.5,
+                "description": "Weight of normalized in-flight requests in the active KV score.",
+            },
             "max_requests_per_server": {
                 "type": ["integer", "null"],
                 "minimum": 1,
@@ -697,6 +777,15 @@ def _router_schema(router_type: dict) -> dict:
         "additionalProperties": True,
         "allOf": [
             {
+                "if": {
+                    "anyOf": [
+                        {"required": ["active_kv_ttl_s"]},
+                        {"required": ["active_kv_inflight_weight"]},
+                    ]
+                },
+                "then": _is_set_to("type", {"type": "string", "pattern": f"^{conversation_type}$"}),
+            },
+            {
                 "if": _is_set_to("max_queue_wait_s", {"type": "number"}),
                 "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
             },
@@ -704,7 +793,7 @@ def _router_schema(router_type: dict) -> dict:
                 "if": _is_set_to("max_requests_per_server", {"type": "integer"}),
                 "then": {
                     "properties": {
-                        "type": {"type": "string", "pattern": f"^{any_case}$"},
+                        "type": {"type": "string", "pattern": f"^{pooled_type}$"},
                         "use_tokens": {"enum": falsy},
                     },
                     "required": ["type"],
@@ -716,8 +805,8 @@ def _router_schema(router_type: dict) -> dict:
 
 def generate_disagg_schema() -> dict:
     """Describe orchestrator options and the inherited per-role worker options."""
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
     from tensorrt_llm.llmapi.disagg_utils import (
-        DISAGG_NODE_ID_BITS,
         ConditionalDisaggConfig,
         OtlpConfig,
         RouterConfig,
@@ -884,6 +973,32 @@ def generate_visual_gen_schema() -> dict:
                 }
             },
         }
+    )
+    # Mirror ParallelConfig's Ulysses mode validation for YAML editor feedback.
+    schema["$defs"]["ParallelConfig"].setdefault("allOf", []).extend(
+        [
+            {
+                "if": _is_set_to("ulysses_head_plan", {"type": "string"}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "async_ulysses": {"const": False},
+                    },
+                },
+            },
+            {
+                "if": _is_set_to("async_ulysses", {"const": True}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "ulysses_head_plan": {"type": "null"},
+                        "ring_size": {"const": 1},
+                    },
+                },
+            },
+        ]
     )
     return schema
 

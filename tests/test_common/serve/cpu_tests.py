@@ -20,7 +20,10 @@ Reads the CPU test-db list, keeps the entries whose files are serve CPU tests,
 and runs one pytest process per kept entry from ``tests/`` with
 ``tests/unittest`` on ``PYTHONPATH`` — one process per entry, as the CPU stage
 does — so process-global state does not leak between entries. Extra arguments go
-to every process. Exits with the first non-zero pytest exit code, or 0.
+to every process. Each command has a 3600-second bound. A timeout returns
+124 for that entry, and later entries still run. Exits with the first non-zero
+entry status, or 0. This local runner uses subprocess.run's direct-child
+timeout handling; it does not provide detached-descendant containment.
 """
 
 import argparse
@@ -38,6 +41,7 @@ __all__ = ["Entry", "select_entries"]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CPU_LIST = REPO_ROOT / "tests" / "integration" / "test_lists" / "test-db" / "l0_cpu.yml"
+_ENTRY_TIMEOUT_SECONDS = 3600
 
 _MODULE_MARKERS = (
     "tensorrt_llm.serve",
@@ -188,9 +192,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for entry in kept:
         command = [sys.executable, "-m", "pytest", "-m", "cpu_only", *entry.targets, *pytest_args]
         print(f"[{entry.entry}] {' '.join(command)}")
-        result = subprocess.run(command, cwd=REPO_ROOT / "tests", env=env)
-        if result.returncode != 0 and first_failure == 0:
-            first_failure = result.returncode
+        try:
+            result = subprocess.run(
+                command, cwd=REPO_ROOT / "tests", env=env, timeout=_ENTRY_TIMEOUT_SECONDS
+            )
+            returncode = result.returncode
+        except subprocess.TimeoutExpired:
+            returncode = 124
+            print(
+                f"[{entry.entry}] timed out after {_ENTRY_TIMEOUT_SECONDS} seconds",
+                file=sys.stderr,
+            )
+        if returncode != 0 and first_failure == 0:
+            first_failure = returncode
     return first_failure
 
 

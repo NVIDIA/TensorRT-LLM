@@ -9,7 +9,9 @@ then quantized with the Lloyd-Max codebook of that density. Codebooks here are e
 ``sqrt(n)``-scaled units, where the density is close to N(0, 1).
 
 Every matrix is a pure function of (seed, dimension, purpose), generated in float64 on the CPU,
-so equal configurations produce equal cold-page bytes in every process.
+so equal configurations produce equal cold-page bytes in every process with integer bit widths.
+Fractional bit widths also store the channel split each KV head chose from the first values it
+encoded.
 """
 
 import functools
@@ -18,7 +20,9 @@ import math
 import torch
 
 ROTATION = 0
-"""Purpose of the Haar rotation of a TurboQuant instance."""
+"""Purpose of the Haar rotation of a group with a single instance (or of the outlier group)."""
+REGULAR_ROTATION = 1
+"""Purpose of the Haar rotation of the regular-channel group of a fractional-bit setting."""
 
 _MAX_SUPPORT = 12.0
 _GRID_POINTS = 1 << 18

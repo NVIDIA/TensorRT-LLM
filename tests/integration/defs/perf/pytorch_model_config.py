@@ -250,6 +250,7 @@ _PERF_PRESETS = {
         10,
     },
     'qwen38_flash_next_tep4': {
+        'disable_mm_encoder': True,
         'speculative_config.decoding_type': 'MTP',
         'speculative_config.max_draft_len': 3,
         'enable_chunked_prefill': True,
@@ -404,6 +405,7 @@ def get_perf_config_preset(selection: str) -> dict:
         elif name in _PERF_PRESETS:
             fields = _PERF_PRESETS[name].copy()
             if sm_overrides := fields.pop('_sm_overrides', None):
+                assert isinstance(sm_overrides, dict)
                 fields.update(sm_overrides.get(get_sm_version(), {}))
             for field, value in fields.items():
                 _update_field(config, field, copy.deepcopy(value))
@@ -444,6 +446,7 @@ def get_model_yaml_config(model_label: str,
             recursive_update(config, get_perf_config_preset(preset))
 
     spec = config.get('speculative_config') or {}
+    assert isinstance(spec, dict)
     for key in ('speculative_model', 'speculative_model_dir'):
         checkpoint = spec.get(key)
         if isinstance(checkpoint,

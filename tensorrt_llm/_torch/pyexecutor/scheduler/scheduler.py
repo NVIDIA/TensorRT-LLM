@@ -292,6 +292,10 @@ class ScheduledRequests:
         self.recompute_paused_requests: RequestList = []
         self.failed_requests: RequestList = []
         self.added_inflight_req_ids: list[int] = []
+        # Widths before input preparation advances each request to the next step.
+        self.gate_draft_lens: dict[int, int] | None = None
+        # Uniform verification width from this batch's completed forward.
+        self.gate_verify_draft_len: int = 0
         self.scheduled_mm_encoder_items: dict[int, list[int]] | None = None
         self.paused_in_place_ids: frozenset[int] = frozenset()
 
@@ -425,11 +429,13 @@ class RequestScheduler(ABC):
         pass
 
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        """Requests whose KV pages a failed remote cache level took, which the
-        executor must fail, with their error messages.
+        """Requests the scheduler could not schedule, which the executor must
+        fail one by one, with their error messages: requests whose KV pages a
+        failed remote cache level took, and requests whose completion no longer
+        fits the KV cache.
 
-        Only the KV cache manager V2 scheduler loses pages this way; the
-        default has none.
+        Only the KV cache manager V2 scheduler reports these; the default has
+        none.
         """
         return []
 
@@ -1419,7 +1425,7 @@ class MultimodalScheduler(RequestScheduler):
 
 
 class MultimodalEagerEncoderScheduler(MultimodalScheduler):
-    """Eagerly schedule encoder work for already-active MM requests.
+    """Eagerly schedule encoder work for active MM requests in local prefill.
 
     With context chunking, this policy first serves the items that the
     proposed LLM chunks use, then spends leftover encoder budget on later

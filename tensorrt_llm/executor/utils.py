@@ -23,6 +23,7 @@ import threading
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from http import HTTPStatus
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
@@ -32,16 +33,16 @@ from strenum import StrEnum
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.llmapi.utils import enable_llm_debug, logger_debug
 
-from ..llmapi.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
-                                  RemoteMpiCommSessionClient)
 from ..llmapi.utils import logger_debug
 from ..logger import logger
 from ..metrics.enums import RequestEventTiming
+from .mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
+                          RemoteMpiCommSessionClient)
 
 if TYPE_CHECKING:
     from ..bindings import executor as tllm
+    from ..llmapi.engine_client.postproc_worker import PostprocWorker
     from .logprobs import LogProbsResult
-    from .postproc_worker import PostprocWorker
 
 
 class LlmLauncherEnvs(StrEnum):
@@ -143,6 +144,21 @@ class RequestError(RuntimeError):
     ''' The error raised when the request is failed. '''
 
 
+class RequestRejectedError(RequestError):
+    """The error raised when a request is invalid for this engine; a client error."""
+
+
+def is_request_rejection(error: BaseException) -> bool:
+    """Whether a request failed as a client error, here or on a remote engine.
+
+    A remote (gRPC) engine refuses it with a non-fatal INVALID_ARGUMENT error.
+    """
+    return isinstance(error, RequestRejectedError) or (
+        isinstance(error, RequestError)
+        and not getattr(error, "engine_fatal", False)
+        and getattr(error, "code_name", None) == "ERROR_CODE_INVALID_ARGUMENT")
+
+
 # Machine-readable error code the OpenAI-compatible server attaches to
 # over-length-prompt rejections (mirrors OpenAI's "context_length_exceeded").
 CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
@@ -191,9 +207,9 @@ def context_length_exceeded_counts(message: str) -> tuple[int, int] | None:
 def is_context_length_exceeded_message(message: str) -> bool:
     """True if ``message`` contains a ``context_length_exceeded_message``.
 
-    Substring search rather than equality: the message crosses the executor
-    IPC boundary as a plain string (``RequestError``) and may arrive wrapped
-    in extra context.
+    Substring search rather than equality: the message may arrive wrapped in
+    extra context, and some transports carry only the message, not the
+    exception.
     """
     return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
 
@@ -213,6 +229,8 @@ class EngineDeadError(RuntimeError):
             msg += f": {type(root_cause).__name__}: {root_cause}"
         super().__init__(msg)
         self.root_cause = root_cause
+
+    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
 
 
 class ProcessPoolExecutorSession(MpiSession):
@@ -244,7 +262,9 @@ class ProcessPoolExecutorSession(MpiSession):
 
 class ErrorResponse(NamedTuple):
     client_id: int
-    error_msg: str
+    # A RequestError subclass carries structured error fields (for example an
+    # engine error code) to the caller; GenerationResult re-raises it as is.
+    error_msg: str | RequestError
     request_id: int
 
 

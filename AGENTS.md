@@ -46,6 +46,12 @@ Python and C++ codebase with a PyTorch execution path.
 - Put a change's rationale and history (why it was made, what it replaces, ticket/PR references) in the PR
   description, not in code comments. Code comments should explain the code as it stands for a future reader,
   not narrate how it got there.
+- Write technical content in agreement with ASD-STE100, Simplified Technical English (STE). This rule
+  applies to the documentation, specifications, code comments, docstrings, commit messages, and PR
+  descriptions that you write or change. Use one word for one meaning. Use the active voice. Give one
+  instruction in each sentence. Write a maximum of 20 words in each sentence of a procedure. Write a
+  maximum of 25 words in each sentence of a description. This rule does not apply to code,
+  identifiers, commands, quoted text, generated text, PR titles, or text that you do not change.
 - Set `LLM_MODELS_ROOT` env var when running tests that need model weights
 - **Minimize the runtime and hardware of every new test**: smallest model, inputs, and parameter
   matrix; fewest and cheapest GPUs (none if possible); pre-merge CI only if it must block merges.
@@ -57,7 +63,7 @@ Python and C++ codebase with a PyTorch execution path.
 | Task | Command |
 |------|---------|
 | Unit tests | `pytest tests/unittest/` |
-| C++ component tests | `cmake --build cpp/build_RelWithDebInfo --target common-tests` (also `runtime-tests`, `executor-tests`, `batch-manager-tests`, `kernel-tests`) |
+| C++ component tests | `cmake --build cpp/build_RelWithDebInfo --target common-tests` (also `runtime-tests`, `executor-tests`, `batch-manager-tests`, `kernel-tests`, `thop-tests`) |
 | C++ test scheduling | `ctest --test-dir cpp/build_RelWithDebInfo -L common --output-on-failure` (build the selected tests first) |
 | Specific test | `pytest tests/unittest/llmapi/test_llm_args.py` |
 | Pattern match | `pytest tests/unittest -k "test_llm_args"` |
@@ -122,7 +128,7 @@ Encoder and LLM forward Params are execution views.
 | `tensorrt_llm/llmapi/llm_args.py` | Complete configuration schema (Pydantic) |
 | `tensorrt_llm/llmapi/llm_utils.py` | Model loading, model-specific default overrides |
 | `tensorrt_llm/models/modeling_utils.py` | Base classes for all models (`PretrainedConfig`, `PretrainedModel`) |
-| `tensorrt_llm/executor/executor.py` | Execution abstraction (`GenerationExecutor`) |
+| `tensorrt_llm/llmapi/engine_client/executor.py` | Execution abstraction (`GenerationExecutor`) |
 | `tensorrt_llm/models/automodel.py` | Auto-discovery and model registry |
 | `tensorrt_llm/_torch/models/` | PyTorch backend model implementations (distinct from the top-level `models/` package) |
 | `tensorrt_llm/_torch/attention/ATTENTION_DEVELOPER_GUIDE.md` | Attention, MLA, backend families, sparse backends, metadata contracts, and KV-cache behavior - **read before modifying anything under `tensorrt_llm/_torch/attention/`** |
@@ -130,7 +136,7 @@ Encoder and LLM forward Params are execution views.
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/PAGE_TABLE_SPEC_GUIDE.md` | The page table spec each KV cache manager states for disaggregated transfer and KV cache sharing — **read before changing a KV cache manager's roles, layer naming or page table spec** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md` | KV cache regions: persistent state declared with a life cycle of its own and laid out as native regions — **read before adding model- or backend-specific state to the KV cache managers** |
 | `tensorrt_llm/_torch/pyexecutor/kv_cache/mamba_cache_manager/RECURRENT_STATE_DEVELOPER_GUIDE.md` | Recurrent state (Mamba2, GDN, KDA): the state a model declares, how shared runtime code finds the declaration, and what a family provides to its cache manager — **read before adding a recurrent family or a check on a recurrent model or cache manager** |
-| `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md` | What Modeling V2 code has to satisfy when it merges: rules, suggestions and allowed exceptions per layer — **read when a Modeling V2 pull request is cleaned up for merging or reviewed, not while the code is being explored**; the `modeling-v2-code-rules` skill says when they apply and what has to be true at the end |
+| `tensorrt_llm/_torch/modeling_v2/CODE_RULES.md` | What Modeling V2 code has to satisfy when it merges: rules, suggestions and allowed exceptions per layer, plus support-matrix update requirements — **read when a Modeling V2 pull request is cleaned up for merging or reviewed, not while the code is being explored**; the `modeling-v2-code-rules` skill says when they apply and what has to be true at the end |
 | `CODING_GUIDELINES.md` | C++ and Python coding standards (referenced throughout, must read before contributing) |
 
 ## Design Patterns
@@ -242,7 +248,7 @@ lists are selected from each configuration's `project-includes`; full-project mo
 runs both passes.
 `[tool.pyrefly-exclusions]` defines additional symbol exclusions for the wrapper.
 Pyrefly is pinned in `requirements-dev.txt`. Missing imports are reported except for
-PyTorch, generated bindings, and configured third-party libraries. In test file-list
+generated bindings and configured third-party libraries. In test file-list
 mode, missing imports of declared dependencies that are not installed are also
 filtered; full-project scans retain them. Release-Check installs pytest so that
 `pytest.skip()` remains recognizable as a terminating call.

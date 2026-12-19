@@ -33,6 +33,7 @@ class PerLayerDynamicMoeLayerLoadBalancer:
 
     # ``route`` publishes a ``MoEReplicaPlan`` that the caller must finish.
     produces_replica_plan = True
+    stages_routes = False
 
     def __init__(
         self,
@@ -97,6 +98,10 @@ class PerLayerDynamicMoeLayerLoadBalancer:
         broader: it enables CPU statistics and host-weight migration, neither
         of which belongs to the per-layer dynamic CUDA planner.
         """
+        return False
+
+    def records_statistics(self) -> bool:
+        """The CUDA planner keeps its own statistics: no statistics hooks."""
         return False
 
     def need_load_shared_weights(self) -> bool:
@@ -268,7 +273,7 @@ class PerLayerDynamicMoeLayerLoadBalancer:
             arena=arena,
             manager=self.manager,
             mapping=backend.mapping,
-            ep_process_group=backend.ep_process_group,
+            ep_process_group=getattr(backend, "ep_process_group", None),
             home_experts=self.resident_experts_per_rank,
             helper_slots=self.helper_slots_per_rank,
             topk=self.top_k,

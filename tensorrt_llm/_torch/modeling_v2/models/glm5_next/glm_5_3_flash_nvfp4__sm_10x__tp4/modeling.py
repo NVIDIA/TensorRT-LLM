@@ -10,8 +10,8 @@ Sinkhorn-normalized mixing at every sublayer boundary), dense MLPs in layers 0-2
 12288) and 288-expert MoE layers 3-44 (top 8 sigmoid noaux_tc routing, scale 2.5, one shared
 expert of 2048), clamped SwiGLU (10), and one MTP layer (index 45). Routed experts and the dense
 MLPs are W4A4 NVFP4; attention, router, shared experts and the whole MTP layer are BF16. The
-checkpoint is the text half of `Glm5NextForConditionalGeneration`; the vision tower is not built,
-and a request that carries media is refused at admission (`validate_multimodal_request_data`).
+checkpoint is the text half of `Glm5NextForConditionalGeneration`; it builds only the language model. The executor
+rejects requests carrying multimodal input at admission.
 
 A forward is one call into this target's step program (`csrc/`: the decoder layers, the
 vocabulary-parallel LM head and the MTP draft chain as CUDA kernels, built for sm_100a and sm_103a
@@ -69,12 +69,18 @@ from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import (
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import (
+    KDAVerifyMode,
+    KimiK3MambaMetadata,
+)
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused_sampling
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    _flag_nonfinite_rows,
+    _publish_nonfinite_request_flags,
     get_force_num_accepted_tokens_float,
 )
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, prefer_pinned
@@ -120,8 +126,6 @@ IDX_SPLIT_MIN_T = 1024
 ATTN_TILED_MIN = 64
 # temperatures below this are greedy (the runtime's sampler threshold)
 GREEDY_TEMPERATURE = 1e-4
-# `multimodal_data` entries that carry media for an encoder, or encoder output in place of it
-MEDIA_KEYS = frozenset({"audio", "image", "video", "multimodal_embedding"})
 
 
 def _runtime_model_config(model_config: ModelConfig) -> ModelConfig:
@@ -256,7 +260,9 @@ class _Pools:
         assert self.prev_accepted is None or self.prev_accepted.dtype == torch.int32
         self.prev_stride = self.prev_accepted.stride(0) if spec else 0
         self.dummy = mgr._dummy_request_mask if spec else None
-        assert not spec or (mgr.use_kda_replay_update and self.dummy.dtype == torch.bool)
+        assert not spec or (
+            mgr.kda_verify_mode is not KDAVerifyMode.INTERMEDIATE and self.dummy.dtype == torch.bool
+        )
         # fresh pools may hold garbage, which warmup steps (forced has_initial_states, dummy
         # requests' never-written rows) would otherwise read
         with torch.no_grad():
@@ -426,6 +432,8 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         hfin, tokens, drafts, accepted = step.outputs()
         self.out_tokens = _view(tokens, i32, [smax])
         if self.mtp_enabled:
+            # every token's final norm; the draft passes read it and leave it intact
+            self.final_rows = _view(hfin, torch.bfloat16, [T, H])
             self.out_drafts = _view(drafts, i32, [MAX_BATCH + 1, MTP_DRAFTS])
             self.out_accepted = _view(accepted, i32, [MAX_BATCH + 1])
             # what the forward hands the runtime (spec_accept): each sequence's head tokens, their
@@ -762,9 +770,10 @@ class Glm5NextTp4ModelingV2(DecoderModel):
         greedy / temperature head; -1: `sample(head rows) -> tokens` (the runtime's sampler over
         gathered logits) between the decoder layers and the draft passes. Returns, per sequence,
         what the runtime's speculative sampler reads: the head's tokens [B, 4], how many of them
-        to keep (accepted drafts + 1) [B], the next step's input tokens [B, 4] and the drafts
-        [B, 3]."""
-        s, S, row0 = self._select_target(md).spec_in(md, input_ids, position_ids, spec_metadata)
+        to keep (accepted drafts + 1) [B], the next step's input tokens [B, 4], the drafts
+        [B, 3], and the verified rows' final norm [S, H]."""
+        target = self._select_target(md)
+        s, S, row0 = target.spec_in(md, input_ids, position_ids, spec_metadata)
         B = s.B
         s.S, s.Bs, s.head, s.force_accept = S, B, head, force
         if head == 1:
@@ -797,7 +806,15 @@ class Glm5NextTp4ModelingV2(DecoderModel):
             _ptr(pools.dummy), _ptr(pools.prev_accepted), pools.prev_stride, B, B - s.nd,
             MTP_DRAFTS,
         )  # fmt: skip
-        return self.spec_new[:B], self.spec_lens[:B], self.spec_next[:B], self.out_drafts[:B]
+        # (the verified rows from final_rows, not head_buf(): the draft passes reuse head_buf())
+        if isinstance(target, DecodeTarget):
+            verified = self.final_rows[:S]
+        else:
+            verified = self.final_rows[spec_metadata.gather_ids[:S].long()]
+        return (
+            self.spec_new[:B], self.spec_lens[:B], self.spec_next[:B], self.out_drafts[:B],
+            verified,
+        )  # fmt: skip
 
 
 class PrefillTarget:
@@ -956,7 +973,14 @@ def _sample_rows(logits: torch.Tensor, spec_metadata) -> torch.Tensor:
     mode = spec_metadata.advanced_sampling_mode
     if mode.is_fused:
         return fused_sampling.fused_sample_from_logits(
-            logits, temperatures, top_ks, top_ps, spec_metadata.min_ps[:n], seed=seed, offset=offset
+            logits,
+            temperatures,
+            top_ks,
+            top_ps,
+            spec_metadata.min_ps[:n],
+            seed=seed,
+            offset=offset,
+            greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
         )
     top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(mode, top_ks, top_ps)
     return flashinfer_sampling.sample_from_logits_op(
@@ -1102,6 +1126,8 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
             self._temperature_only = sampling == AdvancedSamplingMode.NO_TOPK_NO_TOPP
             # TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, read once as the runtime's workers do
             self._force_accept = get_force_num_accepted_tokens_float()
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def set_guided_decoder(self, guided_decoder) -> bool:
         """The engine's hook for a guided decoder inside one-model speculative decoding: refused,
@@ -1135,18 +1161,6 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
                 "return_context_logits / prompt_logprobs are not supported by the GLM-5.3-Flash "
                 "ModelingV2 target: it computes the logits of each sequence's last token only. "
                 "Drop them from the request."
-            )
-
-    def validate_multimodal_request_data(self, mm_data: dict) -> None:
-        """Admission check of a request's multimodal payload, run by the executor: a payload that
-        carries media is refused, as that request's own error. The target builds no vision tower,
-        so the forward would serve the request's text without the media. A payload without media
-        is admitted."""
-        media = sorted(key for key in MEDIA_KEYS if mm_data.get(key) is not None)
-        if media:
-            raise ValueError(
-                f"{type(self).__name__} serves this checkpoint's language model only and does not "
-                f"accept multimodal input; the request carries {', '.join(media)}"
             )
 
     def forward(
@@ -1198,11 +1212,11 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
         # KDA replay record) and _prepare_next_new_tokens are part of spec_accept. The step never
         # saves the attention metadata's spec-dec state (prepare_for_spec_dec), so a failed step
         # leaves nothing to restore.)
-        new_tokens, new_tokens_lens, next_new_tokens, drafts = self.model.spec_step(
+        new_tokens, new_tokens_lens, next_new_tokens, drafts, verified = self.model.spec_step(
             attn_metadata, input_ids, position_ids, spec_metadata, head, force, sample
         )
         attn_metadata.use_spec_decoding = True
-        return {
+        outputs = {
             # (no logits: the head samples on the vocabulary shards; the runtime reads them only
             # for requests that return logits)
             "logits": torch.empty(max(int(input_ids.numel()), 1), 0, device=new_tokens.device),
@@ -1211,6 +1225,11 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
             "next_draft_tokens": drafts,
             "next_new_tokens": next_new_tokens,
         }
+        # The step program runs in place of a speculative worker, so its verified rows get the worker's
+        # non-finite row check: one row per context request, then 4 per generation request.
+        flags = _flag_nonfinite_rows(verified, self.model.mapping)
+        _publish_nonfinite_request_flags(outputs, flags, spec_metadata, attn_metadata.num_contexts)
+        return outputs
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.load(self.model, weights)

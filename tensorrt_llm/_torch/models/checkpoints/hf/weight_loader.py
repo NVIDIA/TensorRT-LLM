@@ -55,13 +55,17 @@ _WEIGHT_CACHE_ENV = "TRTLLM_HF_WEIGHT_CACHE"
 _WEIGHT_CACHE_MAX_ENTRIES_ENV = "TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES"
 _SUPPORTED_IO_POLICIES = (CheckpointIOPolicy.NATIVE,
                           CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD)
+# If the user requests ``MODEL_STREAMER``, `HfWeightLoader` can still be used
+# to read a draft checkpoint.
 _SUPPORTED_REQUESTED_IO_POLICIES = (
-    CheckpointIOPolicy.AUTO, ) + _SUPPORTED_IO_POLICIES
+    CheckpointIOPolicy.AUTO,
+    CheckpointIOPolicy.MODEL_STREAMER) + _SUPPORTED_IO_POLICIES
 # Model families whose checkpoints are too large to materialize in host RAM;
 # their models stream rank-local slices out of the lazy mmapped handles. The
 # gate reads the raw config.json, so it names the checkpoint's own model_type.
 _LAZY_SAFETENSORS_MODEL_TYPES = ("kimi_k3", "kimi_k31", "kimi_linear",
-                                 "glm5_next", "glm5_next_text", "muse_spark")
+                                 "glm5_next", "glm5_next_text", "muse_spark",
+                                 "nemotron4", "nemotron4_text", "inkling2")
 # Default to a single cached checkpoint: each entry pins a full copy of the
 # raw weights in CPU RAM, so callers wanting cross-model caching must opt in
 # via TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES.
@@ -978,6 +982,7 @@ class HfWeightLoader(BaseWeightLoader):
         self._last_checkpoint_io_status.selected = CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
         session = None
         setup_error = None
+        plan = None
         try:
             plan = build_local_plan(file_sizes, local_rank, local_size)
             session = RankStripedReadAheadSession(
@@ -997,7 +1002,7 @@ class HfWeightLoader(BaseWeightLoader):
                                             active_communicator,
                                             node_communicator, session,
                                             **kwargs), None
-        assert session is not None
+        assert session is not None and plan is not None
 
         status = self._last_checkpoint_io_status
         status.activated = True

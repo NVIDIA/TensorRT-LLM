@@ -127,10 +127,10 @@ _f8_logged = False
 # next_new_tokens is written by the tail's launch (the same index arithmetic) instead of a launch of its own.
 # Default ON; kill switch TRTLLM_M31_DISABLE_FOLD_NEXT_TOKENS_IN_TAIL=1, read at import.
 FOLD_F2 = not m31_disabled("FOLD_NEXT_TOKENS_IN_TAIL")
-# FOLD_F3: R1's Philox window (offsets[:k + 1] + first * SPAN) is computed by the accept's rejection launch (REJ_MC,
-# ops/sampling/m31_chain_spec_mc), which also writes it for the draft block, instead of an add of its own; taken only
-# while REJ_MC is the sampler's override (every accept offset reaches it, and it writes the window before declining).
-# Default ON; kill switch TRTLLM_M31_DISABLE_FOLD_PHILOX_IN_REJECTION=1, read at import.
+# FOLD_F3: one_request_rng_rows's Philox window (offsets[:k + 1] + first * SPAN) is computed by the accept's rejection
+# launch (REJ_MC, ops/sampling/m31_chain_spec_mc), which also writes it for the draft block, instead of an add of its
+# own; taken only while REJ_MC is the sampler's override (every accept offset reaches it, and it writes the window
+# before declining). Default ON; kill switch TRTLLM_M31_DISABLE_FOLD_PHILOX_IN_REJECTION=1, read at import.
 FOLD_F3 = not m31_disabled("FOLD_PHILOX_IN_REJECTION")
 # FOLD_F7: FC_SHARD's output gather (the NCCL all-gather and the concat copy after it) as one multicast launch on its
 # own workspace: the bf16 rows viewed as fp32 words, which allgather_f32 copies as 16-byte vectors, so the gathered
@@ -436,7 +436,6 @@ def _n3p_log_once() -> None:
 _WORKER_HOOKS = (
     "enable_lean_glue",
     "enable_window_capped_decode",
-    "enable_full_slot_arena",
     "enable_fc_tp_split",
     "enable_fused_ar_norm",
     "enable_fused_ar_norm_op",
@@ -466,9 +465,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     chain (``S4WorkerMixin``, switch ``TRTLLM_M31_DISABLE_DRAFT_S4``). N3 A2: the strict acceptance and the next-step
     input tokens in one launch each (switch ``TRTLLM_M31_DISABLE_STRICT_ACCEPT_FUSED``). N3 P / A1: the verify logits
     (switches ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_COPY_FUSED`` / ``TRTLLM_M31_DISABLE_VERIFY_LOGITS_ALLGATHER_MC``).
-    TAILBK R1 / Z1: the one-request Philox rows from the per-token window and no padding-row zeroing in captured batch-1
-    graphs, bitwise (spec_metadata's tail_bookkeep; switch ``TRTLLM_M31_DISABLE_TAIL_BOOKKEEP``). Everything else is the
-    in-tree path."""
+    TAILBK one_request_rng_rows / skip_pad_row_zeroing: the one-request Philox rows from the per-token window and no
+    padding-row zeroing in captured batch-1 graphs, bitwise (spec_metadata's tail_bookkeep; switch
+    ``TRTLLM_M31_DISABLE_TAIL_BOOKKEEP``). Everything else is the in-tree path."""
 
     _ctxlen_on = (
         False  # TP8 CTXLEN_FUSE: the resume update in one launch (prebuild compiled its kernels)
@@ -594,8 +593,6 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         # bitwise: the TRTLLM-Gen tile / KV split changes, not the keys read).
         s5_max_batch = s5_max_batch_for(k) if m31_enabled("DRAFT_WINDOW_CAPPED_DECODE") else 0
         self.enable_window_capped_decode(draft_model, s5_max_batch)
-        # The context arena spans every seq slot (CUDA graph metadata narrows max_num_requests to its bucket).
-        self.enable_full_slot_arena()
         # DRAFT_FC_TP_SPLIT (opt-in): the drafter's replicated fc split row-parallel with one fp32 all-reduce (not
         # bitwise: the partial-sum order changes). Collective.
         s2 = self.enable_fc_tp_split(draft_model, m31_enabled("DRAFT_FC_TP_SPLIT"))
@@ -1184,13 +1181,15 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             accepted_tokens, next_draft_tokens, batch_indices_cuda, batch_size, num_accepted_tokens
         )
 
-    # TAILBK (RuntimeHooks.spec_tail_bookkeep, armed by modeling.py's TAILBK; spec_metadata.tail_bookkeep): R1 and Z1,
-    # this worker's part of the sampler tail bookkeeping (B1 / S1 / A1 are the shared branches in interface.py).
-    _tailbk_win = None  # R1: (spec_metadata, offsets window) the accept call left for this forward's draft block
+    # TAILBK (RuntimeHooks.spec_tail_bookkeep, armed by modeling.py's TAILBK; spec_metadata.tail_bookkeep):
+    # one_request_rng_rows and skip_pad_row_zeroing, this worker's part of the sampler tail bookkeeping
+    # (draft_param_views / int32_draft_tokens / accept_outputs_as_result are the shared branches in interface.py).
+    # one_request_rng_rows: (spec_metadata, offsets window) the accept call left for this forward's draft block.
+    _tailbk_win = None
 
     def _forward_impl(self, *args, **kwargs):
-        """The S4 / DFlash step; R1's offsets window lives for one step only (set by its accept call, read by its
-        draft block), so a step whose accept did not stash one recomputes it."""
+        """The S4 / DFlash step; one_request_rng_rows's offsets window lives for one step only (set by its accept call,
+        read by its draft block), so a step whose accept did not stash one recomputes it."""
         self._tailbk_win = None
         try:
             return super()._forward_impl(*args, **kwargs)
@@ -1198,8 +1197,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             self._tailbk_win = None
 
     def _rng_state_per_request(self, spec_metadata, start=0, end=None, repeat=1, *, slot):
-        """TAILBK R1: at one decode request, the accept and draft-block Philox (seed, offset) rows read from the
-        per-token buffers (one int64 add per step instead of eight launches), else the in-tree expansion.
+        """TAILBK one_request_rng_rows: at one decode request, the accept and draft-block Philox (seed, offset) rows
+        read from the per-token buffers (one int64 add per step instead of eight launches), else the in-tree expansion.
 
         ``_populate_request_rng_state`` writes row r (0..K) of the request's per-token window as
         ``seeds[r] = seed`` and ``offsets[r] = o + r * SPAN`` (o = ``request_offsets[0]``; the host sum fits int64,
@@ -1216,7 +1215,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         return super()._rng_state_per_request(spec_metadata, start, end, repeat, slot=slot)
 
     def _tailbk_rng_window(self, spec_metadata, start, end, repeat: int, slot: int):
-        """R1's (seed, offset) rows, or None (the in-tree expansion) outside its preconditions."""
+        """one_request_rng_rows's (seed, offset) rows, or None (the in-tree expansion) outside its preconditions."""
         k = tail_bookkeep_draft_len(spec_metadata, start, end)
         if k == 0:
             return None
@@ -1237,7 +1236,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         else:
             win = spec_metadata.offsets[: k + 1] + first * _RNG_SLOT_SPAN
         tail_bookkeep_log_once(
-            "R1", "Philox seeds / offsets from the per-token window (one add per step)"
+            "one_request_rng_rows",
+            "Philox seeds / offsets from the per-token window (one add per step)",
         )
         if accept:
             self._tailbk_win = (spec_metadata, win)
@@ -1255,7 +1255,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         *,
         packed_verify: bool = False,
     ):
-        """TAILBK Z1: no padding-row zeroing while a batch-1 decode graph is captured, else the in-tree zeroing.
+        """TAILBK skip_pad_row_zeroing: no padding-row zeroing while a batch-1 decode graph is captured, else the
+        in-tree zeroing.
 
         Why the in-tree result is a bitwise copy of ``logits`` on every replay of such a graph:
         (i) a batch-1 graph replays exactly one real request. ``CUDAGraphRunner._get_padded_batch`` only appends
@@ -1274,7 +1275,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         Eager steps (the graph warmup's dummy included) keep the in-tree zeroing; so do padded graphs (2..8), which
         can hold dummies, and ragged verification (its layout check). Host state only, fixed per captured graph."""
         if self._tailbk_skips_padding_rows(logits, spec_metadata, num_contexts, batch_size):
-            tail_bookkeep_log_once("Z1", "padding-row zeroing skipped in captured batch-1 graphs")
+            tail_bookkeep_log_once(
+                "skip_pad_row_zeroing", "padding-row zeroing skipped in captured batch-1 graphs"
+            )
             return logits
         return super()._zero_padding_rows(
             logits,
@@ -1288,9 +1291,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     def _tailbk_skips_padding_rows(
         self, logits, spec_metadata, num_contexts: int, batch_size: int
     ) -> bool:
-        """Z1's exact condition: tail bookkeeping on, one generation request and no context rows (num_gens == 1),
-        no ragged verification, a non-fused sampling mode, no attention DP, contiguous 256-byte aligned logits and a
-        capturing stream."""
+        """skip_pad_row_zeroing's exact condition: tail bookkeeping on, one generation request and no context rows
+        (num_gens == 1), no ragged verification, a non-fused sampling mode, no attention DP, contiguous 256-byte aligned
+        logits and a capturing stream."""
         if not getattr(spec_metadata, "tail_bookkeep", False):
             return False
         if not logits.is_contiguous() or logits.data_ptr() % 256 != 0:

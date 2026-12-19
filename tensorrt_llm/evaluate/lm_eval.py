@@ -285,8 +285,7 @@ class LmEvalWrapper(TemplateLM):
     def apply_chat_template(self,
                             chat_history: List[Dict[str, str]],
                             add_generation_prompt: bool = True) -> str:
-        """
-        Method to apply a chat template to a list of chat history between user and model.
+        """Method to apply a chat template to a list of chat history between user and model.
         """
         chat_template_kwargs = get_chat_template_kwargs(
             self.llm.tokenizer, self.chat_template_kwargs)
@@ -347,6 +346,15 @@ class LmEvalWrapper(TemplateLM):
         #   temperature <- gen_kwargs.get("temperature", 0)
         #   stop <- gen_kwargs.get("until", ...)
         # See: https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/models/openai_completions.py
+
+        # lm-eval passes the same gen_kwargs dict for every repeat of a
+        # request and logs it with the samples, so leave it untouched.
+        gen_kwargs = dict(gen_kwargs)
+        # As in lm-eval's HF and vLLM backends (normalize_gen_kwargs),
+        # do_sample=False means greedy decoding whatever the temperature:
+        # the LongBench tasks set temperature 1 with do_sample False.
+        if gen_kwargs.pop("do_sample", None) is False:
+            gen_kwargs["temperature"] = 0.0
 
         if self.sampling_params is None:
             sampling_params = SamplingParams(
@@ -604,8 +612,7 @@ class LmEvalWrapper(TemplateLM):
 
 
 class MultimodalLmEvalWrapper(LmEvalWrapper):
-    """
-    Multimodal wrapper for lm-evaluation-harness that handles vision-language models.
+    """Multimodal wrapper for lm-evaluation-harness that handles vision-language models.
 
     This wrapper extends the base LmEvalWrapper to support multimodal inputs,
     particularly for tasks that require both text and image processing.
@@ -626,8 +633,7 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
                  partial_scores_every: Optional[int] = None,
                  partial_scoring_task_dict: Optional[dict] = None,
                  reasoning_parser: Optional[str] = None):
-        """
-        Initialize the multimodal wrapper.
+        """Initialize the multimodal wrapper.
 
         Args:
             llm: The language model instance (either TensorRT or PyTorch)
@@ -726,8 +732,7 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
     def apply_chat_template(self,
                             chat_history: List[Dict[str, str]],
                             add_generation_prompt: bool = True) -> str:
-        """
-        Apply chat template to multimodal conversation history.
+        """Apply chat template to multimodal conversation history.
 
         Converts text with image placeholders into structured format expected by
         the multimodal processor.
@@ -893,8 +898,7 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
             })
 
     def generate_until(self, requests, disable_tqdm: bool = False) -> List[str]:
-        """
-        Generate text responses for multimodal requests.
+        """Generate text responses for multimodal requests.
 
         This method processes multimodal requests that include both text prompts
         and visual data (images).
@@ -991,6 +995,13 @@ def _override_stop_strings(task_obj, stop_strings: List[str]) -> None:
     task_obj.set_config(key="generation_kwargs", value=generation_kwargs)
     logger.info(
         f"generation_kwargs['until'] overridden to {list(stop_strings)}")
+
+
+def _evaluated_samples(results: dict) -> Optional[int]:
+    """Count examples scored across all tasks after each task's sample limit."""
+    counts = results.get("n-samples")
+    return sum(count["effective"]
+               for count in counts.values()) if counts else None
 
 
 class LmEvalEvaluator(Evaluator):
@@ -1228,10 +1239,11 @@ class LmEvalEvaluator(Evaluator):
                 [acc for m, acc in scores.items() if "_stderr" not in m])
             logger.info(
                 f"lm-eval {self.task_name} average accuracy: {result_acc:.2f}")
+        self.evaluated_samples = _evaluated_samples(results)
         return result_acc
 
     @classmethod
-    def command_harness(cls, ctx, **kwargs):
+    def command_harness(cls, ctx, **kwargs) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
 
         # Resolve the post-processor: accept a callable (already-bound) or a
@@ -1250,6 +1262,8 @@ class LmEvalEvaluator(Evaluator):
                     f"Unknown --post_process_fn={post_process_fn!r}; expected "
                     "'strip_thinking_mmmu' or 'kimi_k3_mmmu'.")
 
+        # Each CLI subclass supplies task_name in its constructor.
+        # pyrefly: ignore [missing-argument]
         evaluator = cls(
             dataset_path=kwargs.pop("dataset_path", None),
             num_samples=kwargs.pop("num_samples", None),
@@ -1291,10 +1305,11 @@ class LmEvalEvaluator(Evaluator):
             truncate_prompt_tokens=kwargs.pop("max_input_length"),
             stop=kwargs.pop("stop", None),
             **sp_kwargs)
-        evaluator.evaluate(llm,
-                           sampling_params,
-                           sampling_override=sampling_override)
+        score = evaluator.evaluate(llm,
+                                   sampling_params,
+                                   sampling_override=sampling_override)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples
 
 
 def _parse_stop_strings(ctx, param, value):
@@ -1413,12 +1428,12 @@ class GSM8K(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        GSM8K.command_harness(ctx, **kwargs)
+        return GSM8K.command_harness(ctx, **kwargs)
 
 
 class GSM8KInferenceX(LmEvalEvaluator):
@@ -1533,12 +1548,12 @@ class GSM8KInferenceX(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        GSM8KInferenceX.command_harness(ctx, **kwargs)
+        return GSM8KInferenceX.command_harness(ctx, **kwargs)
 
 
 class GPQADiamond(LmEvalEvaluator):
@@ -1617,8 +1632,8 @@ class GPQADiamond(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQADiamond.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQADiamond.command_harness(ctx, **kwargs)
 
 
 class GPQAMain(LmEvalEvaluator):
@@ -1697,8 +1712,8 @@ class GPQAMain(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQAMain.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQAMain.command_harness(ctx, **kwargs)
 
 
 class GPQAExtended(LmEvalEvaluator):
@@ -1777,8 +1792,8 @@ class GPQAExtended(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQAExtended.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQAExtended.command_harness(ctx, **kwargs)
 
 
 class MMMUPro(LmEvalEvaluator):
@@ -1884,14 +1899,14 @@ class MMMUPro(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         kwargs["is_multimodal"] = True
         kwargs["apply_chat_template"] = True
         kwargs["stop"] = "<|endoftext|>"
-        MMMUPro.command_harness(ctx, **kwargs)
+        return MMMUPro.command_harness(ctx, **kwargs)
 
     @classmethod
-    def command_harness(cls, ctx, **kwargs):
+    def command_harness(cls, ctx, **kwargs) -> tuple[float, Optional[int]]:
         llm = ctx.obj
         subset = kwargs.pop("subset", "standard_10")
 
@@ -1929,10 +1944,11 @@ class MMMUPro(LmEvalEvaluator):
             truncate_prompt_tokens=kwargs.pop("max_input_length"),
             stop=kwargs.pop("stop", None),
             **sp_kwargs)
-        evaluator.evaluate(llm,
-                           sampling_params,
-                           sampling_override=sampling_override)
+        score = evaluator.evaluate(llm,
+                                   sampling_params,
+                                   sampling_override=sampling_override)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples
 
 
 class MMMU(LmEvalEvaluator):
@@ -2018,18 +2034,17 @@ class MMMU(LmEvalEvaluator):
         "strip_thinking cascade when no channel is present.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         # NOTE: MMMU is a multimodal task, so we need to set the is_multimodal and apply_chat_template flags to True
         kwargs["is_multimodal"] = True
         kwargs["apply_chat_template"] = True
         kwargs[
             "stop"] = "<|endoftext|>"  # NOTE: https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/mmmu/_template_yaml#L10
-        MMMU.command_harness(ctx, **kwargs)
+        return MMMU.command_harness(ctx, **kwargs)
 
 
 class LongBenchV1(LmEvalEvaluator):
-    """
-    LongBench v1 evaluation via lm-evaluation-harness.
+    """LongBench v1 evaluation via lm-evaluation-harness.
 
     Notes:
       - In lm-eval, `longbench` is typically a *group task* that expands into many
@@ -2056,8 +2071,7 @@ class LongBenchV1(LmEvalEvaluator):
     def _get_group_score(metrics: Dict[str, Any],
                          *,
                          preferred_filter: str = "none") -> Optional[float]:
-        """
-        lm-eval stores group metrics as "<metric>,<filter>" (e.g., "score,none").
+        """lm-eval stores group metrics as "<metric>,<filter>" (e.g., "score,none").
         Prefer "score,none" (matches printed table), otherwise accept any
         "score,<filter>" key.
         """
@@ -2130,6 +2144,7 @@ class LongBenchV1(LmEvalEvaluator):
         logger.info(
             f"lm-eval {self.task_name} average 'score' across {len(subgroup_scores)} subgroups: {result_acc:.2f}"
         )
+        self.evaluated_samples = _evaluated_samples(results)
         return result_acc
 
     @click.command("longbench_v1")
@@ -2180,7 +2195,7 @@ class LongBenchV1(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         llm: PyTorchLLM = ctx.obj
 
         evaluator = LongBenchV1(
@@ -2197,8 +2212,9 @@ class LongBenchV1(LmEvalEvaluator):
         # Let lm-eval task configs control sampling via gen_kwargs.
         sampling_params = None
 
-        evaluator.evaluate(llm, sampling_params)
+        score = evaluator.evaluate(llm, sampling_params)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples
 
 
 class AIME2026(LmEvalEvaluator):
@@ -2316,12 +2332,12 @@ class AIME2026(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        AIME2026.command_harness(ctx, **kwargs)
+        return AIME2026.command_harness(ctx, **kwargs)
 
 
 class AIME2025(LmEvalEvaluator):
@@ -2433,9 +2449,9 @@ class AIME2025(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        AIME2025.command_harness(ctx, **kwargs)
+        return AIME2025.command_harness(ctx, **kwargs)

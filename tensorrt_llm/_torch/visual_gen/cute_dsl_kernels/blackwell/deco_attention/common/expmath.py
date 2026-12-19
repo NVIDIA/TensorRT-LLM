@@ -34,7 +34,7 @@ from cutlass.cute.typing import (
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .. import target
-from ..constants import E4M3_MAX, SUBNORMAL_ULPS
+from ..constants import E4M3_MAX, QK_SMOOTHING_MAX_FACTOR, QK_SMOOTHING_MIN_RMS, SUBNORMAL_ULPS
 from .dsl import (
     FPRoundingMode,
     SaturationMode,
@@ -161,6 +161,30 @@ def scale_bf16x2(x, a):
     lo = u2f(Uint32(x) << Uint32(16))
     hi = u2f(Uint32(x) & Uint32(0xFFFF0000))
     return Int32(bf16x2(*cute.arch.mul_packed_f32x2((lo, hi), (a, a))))
+
+
+def smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live):
+    """Return (d_bits, d_q, inv_bits, d_k) for one channel under fused Q/K smoothing (constants.py).
+
+    ga_diag, gk_diag are the diagonal sums (or mean outer products with nq_f = nk_f = 1, sa = m) of Q and K;
+    d_q and d_k are the exact FP32 values of the rounded BF16 bits d_bits and inv_bits.
+    """
+    one = Float32(1.0)
+    zero = Float32(0.0)
+    rms_q = cute.math.sqrt(cute.arch.fmax(ga_diag / nq_f, zero))
+    rms_k = cute.math.sqrt(cute.arch.fmax((gk_diag - (sa + sa) * m + nk_f * m * m) / nk_f, zero))
+    min_rms = Float32(QK_SMOOTHING_MIN_RMS)
+    max_f = Float32(QK_SMOOTHING_MAX_FACTOR)
+    inv_max_f = Float32(1.0 / QK_SMOOTHING_MAX_FACTOR)
+    active = (live != 0) & ((rms_q >= min_rms) | (rms_k >= min_rms))
+    ratio = rms_k / cute.arch.fmax(rms_q, Float32(1.0e-30))
+    d_raw = cute.arch.fmin(cute.arch.fmax(cute.math.sqrt(ratio), inv_max_f), max_f)
+    d = Float32(cutlass.select_(active & (d_raw - d_raw == zero), d_raw, one))
+    d_bits = d.to(BFloat16).bitcast(Uint16)
+    d_q = u2f(d_bits.to(Uint32) << Uint32(16))
+    inv_bits = (one / d_q).to(BFloat16).bitcast(Uint16)
+    d_k = u2f(inv_bits.to(Uint32) << Uint32(16))
+    return d_bits, d_q, inv_bits, d_k
 
 
 def warp_sum(x):

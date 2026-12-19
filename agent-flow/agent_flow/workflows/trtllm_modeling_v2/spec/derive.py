@@ -34,9 +34,8 @@ import yaml
 from ..operators import tree_anchors
 from .schema_keys import reject_unknown_keys
 from .task_schema import (
+    DEPLOYMENT_FILES,
     DISAGG_FEATURE,
-    DISAGG_FILES,
-    DISAGG_KEYS,
     FEATURE_FAMILIES,
     PARALLEL_PATTERN,
     PROFILE_CERTIFIED,
@@ -44,6 +43,21 @@ from .task_schema import (
     PROFILE_STANDARD,
     PROFILES,
     SPECULATORS,
+    widest_world_size,
+)
+from .verification import DEFAULT_BENCHMARK
+
+SITE_DISAGG_KEYS: tuple[str, ...] = (
+    *DEPLOYMENT_FILES,
+    "pytest",
+    "test",
+    "devices",
+    "nodes",
+    "timeout",
+    "env",
+    "datasets",
+    "evaluator_kwargs",
+    "stage",
 )
 
 #: The derived spec and its report, in the workspace.
@@ -61,12 +75,11 @@ DEFAULT_WORKLOAD: dict[str, int] = {"isl": 4096, "osl": 1024, "max_batch_size": 
 #: Tokens between Mamba state snapshots on a hybrid checkpoint with block
 #: reuse: without a snapshot policy the engine turns reuse off.
 DEFAULT_SNAPSHOT_INTERVAL = 2048
-#: The boot gate's prompts when the site declares none: two short continuations.
+#: The boot prompts when the site declares none: two short continuations.
 DEFAULT_BOOT: dict[str, Any] = {
     "prompts": ["The capital of France is", "In one sentence, photosynthesis is"],
     "max_tokens": 32,
 }
-DEFAULT_BENCHMARK = "gsm8k"
 
 #: Goal word -> its runtime switch: ``-<word>`` turns a core one off; naming a non-core
 #: one (:data:`NON_CORE_SWITCHES`) adds its configuration variant.
@@ -256,27 +269,103 @@ def _key_value(goal: Goal, word: str, errors: list[str]) -> None:
         errors.append(f"goal: {word!r} needs a number")
 
 
-def read_config(checkpoint: str | Path) -> dict[str, Any] | None:
-    """The checkpoint's ``config.json``, its ``text_config`` lifted to the top; None if unreadable."""
+def checkpoint_config_path(checkpoint: str | Path) -> Path:
+    """The metadata the loader reads. Hugging Face takes precedence when both files exist."""
+    path = Path(checkpoint) / "config.json"
+    native = path.with_name("params.json")
+    return native if not path.exists() and native.is_file() else path
+
+
+def load_checkpoint_config(checkpoint: str | Path) -> tuple[Path, dict[str, Any]]:
+    """Read checkpoint metadata for intake without importing the engine on the controller."""
+    path = checkpoint_config_path(checkpoint)
     try:
-        data = json.loads((Path(str(checkpoint)) / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise DeriveError(f"{path.parent}: no config.json or params.json") from exc
+    except (OSError, ValueError) as exc:
+        raise DeriveError(f"cannot read {path} as valid JSON: {exc}") from exc
     if not isinstance(data, dict):
-        return None
-    # A multimodal checkpoint keeps the language model's shape under text_config.
+        raise DeriveError(f"{path} must hold a JSON object")
+    if path.name == "params.json":
+        for key in ("dim", "n_layers"):
+            if type(data.get(key)) is not int or data[key] <= 0:
+                raise DeriveError(f"{path}: Mistral-native {key} must be a positive integer")
+        for key, native in (
+            ("num_attention_heads", "n_heads"),
+            ("num_key_value_heads", "n_kv_heads"),
+            ("vision_config", "vision_encoder"),
+        ):
+            if native in data:
+                data.setdefault(key, data[native])
+        if isinstance(data.get("moe"), dict):
+            data.setdefault("num_experts", data["moe"].get("num_experts"))
+        if isinstance(data.get("mtp"), dict):
+            data.setdefault("num_nextn_predict_layers", data["mtp"].get("n_layers"))
+        # These are the distinguishing fields used by the tree's Mistral Large 4 loader.
+        if (
+            isinstance(data.get("dsa"), dict)
+            and data["dsa"]
+            and data.get("kv_lora_rank")
+            and data.get("lerope")
+        ):
+            data.setdefault("architectures", ["MistralLarge4ForCausalLM"])
+            if data["dsa"].get("fp8_kv_cache") and isinstance(
+                data.get("quantization_config"), dict
+            ):
+                data["quantization_config"].setdefault("kv_cache_quant_algo", "FP8")
+    return path, data
+
+
+def _text_config(data: dict[str, Any]) -> dict[str, Any]:
     if isinstance(data.get("text_config"), dict):
-        data = {**data["text_config"], **{k: v for k, v in data.items() if k != "text_config"}}
+        return {**data["text_config"], **{k: v for k, v in data.items() if k != "text_config"}}
     return data
+
+
+def read_config(checkpoint: str | Path) -> dict[str, Any] | None:
+    """The checkpoint's language-model metadata, or None when unreadable."""
+    try:
+        _, data = load_checkpoint_config(checkpoint)
+    except DeriveError:
+        return None
+    return _text_config(data)
+
+
+def _positive(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def draft_layers(config: Mapping[str, Any]) -> int:
     """How many draft (MTP) layers the checkpoint carries; 0 for none."""
     for key in DRAFT_LAYER_KEYS:
-        value = config.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-            return value
+        if _positive(config.get(key)):
+            return config[key]
     return 0
+
+
+def checkpoint_drafter(config: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """The drafter the checkpoint carries: ``("dspark" | "dflash" | "mtp", draft length)``, else ``(None, None)``.
+
+    Only the embedded rnn_hidden format counts the anchor in its window.
+    A DFly layer count identifies a drafter but not its draft length.
+    """
+    native = config.get("mtp")
+    if isinstance(native, Mapping) and isinstance(native.get("dspark"), Mapping):
+        return "dspark", _positive(native.get("depth")) or None
+    nested = config.get("dspark_config")
+    dspark = nested if isinstance(nested, Mapping) else {}
+    size = _positive(dspark.get("block_size")) or _positive(config.get("dspark_block_size"))
+    if size or dspark.get("target_layer_ids") or config.get("dspark_target_layer_ids"):
+        return "dspark", size or None
+    block = config.get("mtp_config")
+    if isinstance(block, Mapping) and block.get("markov_head_type") == "rnn_hidden":
+        size = _positive(block.get("block_size"))
+        return "dspark", size - 1 if size > 1 else None
+    if _positive(config.get("dfly_num_hidden_layers")):
+        return "dflash", None
+    layers = draft_layers(config)
+    return ("mtp", layers) if layers else (None, None)
 
 
 @dataclass(frozen=True)
@@ -285,12 +374,13 @@ class CheckpointFacts:
 
     config: dict[str, Any]
     architecture: str
+    native_mistral: bool
     #: The weight format and the KV-cache format the checkpoint was quantized to.
     quant_algo: str | None
     kv_cache_quant_algo: str | None
     #: A quantization the checkpoint declares without a readable ``quant_algo``.
     unread_quantization: str | None
-    #: ``mtp`` or ``dspark`` for draft layers in the checkpoint, and their depth.
+    #: Embedded speculative method and draft token count, when known.
     speculator: str | None
     draft_len: int | None
     towers: tuple[str, ...]
@@ -301,10 +391,9 @@ class CheckpointFacts:
 
 
 def inspect_checkpoint(path: Path) -> CheckpointFacts:
-    """Read ``path``'s config files. Raises :class:`DeriveError` without a ``config.json``."""
-    config = read_config(path)
-    if config is None:
-        raise DeriveError(f"{path}: no readable config.json; this is not a HuggingFace checkpoint")
+    """Read the checkpoint shape, capabilities and reference discriminators for intake."""
+    metadata, config = load_checkpoint_config(path)
+    config = _text_config(config)
     quant = config.get("quantization_config")
     quant = dict(quant) if isinstance(quant, Mapping) else {}
     try:
@@ -316,14 +405,11 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
     method = str(quant.get("quant_method") or "").lower()
     if not quant_algo and method == "fp8":
         quant_algo = "FP8_BLOCK_SCALES" if quant.get("weight_block_size") else "FP8"
-    speculator, draft_len = None, None
-    if any(str(k).startswith("dspark") for k in config):
-        speculator, draft_len = "dspark", config.get("dspark_block_size")
-    elif draft_layers(config):
-        speculator, draft_len = "mtp", draft_layers(config)
+    speculator, draft_len = checkpoint_drafter(config)
     name = config.get("_name_or_path")
     return CheckpointFacts(
         config=config,
+        native_mistral=metadata.name == "params.json",
         architecture=str((config.get("architectures") or ["?"])[0]),
         quant_algo=str(quant_algo) if quant_algo else None,
         kv_cache_quant_algo=str(quant.get("kv_cache_quant_algo") or "") or None,
@@ -331,7 +417,7 @@ def inspect_checkpoint(path: Path) -> CheckpointFacts:
         if quant and not quant_algo
         else None,
         speculator=speculator,
-        draft_len=int(draft_len) if isinstance(draft_len, int) and draft_len > 0 else None,
+        draft_len=draft_len,
         towers=tuple(k for k in ("vision_config", "audio_config") if k in config),
         hybrid=hybrid_marker(config),
         name=str(name) if isinstance(name, str) and _REPO_NAME.match(name) else None,
@@ -372,7 +458,7 @@ def validate_site(site: Any) -> list[str]:
         ("workload", WORKLOAD_KEYS),
         ("accuracy", SITE_ACCURACY_KEYS),
         ("boot", None),
-        ("disagg", DISAGG_KEYS),
+        ("disagg", SITE_DISAGG_KEYS),
     ):
         block = defaults.get(key)
         if block is not None and not isinstance(block, Mapping):
@@ -488,10 +574,17 @@ def derive_spec(
                 "speculative: the goal asks for speculative decoding and the checkpoint carries "
                 "no draft layers; name the algorithm (mtp, eagle3, dflash or dspark)"
             )
+    params = dict(goal.params)
     if speculator:
         built.append(speculator)
-        if "draft_len" not in goal.params and facts.draft_len and speculator == facts.speculator:
-            goal.params["draft_len"] = note("draft_len", facts.draft_len, "checkpoint")
+        if "draft_len" not in params:
+            if facts.draft_len and speculator == facts.speculator and not params.get("drafter"):
+                params["draft_len"] = note("draft_len", facts.draft_len, "checkpoint")
+            elif speculator in ("dflash", "dspark"):
+                questions.append(
+                    "draft_len: confirm the drafter's token count; pass "
+                    "draft_len=<N> in --goal or set speculative_config.max_draft_len"
+                )
     multimodal = goal.units.get("multimodal")
     if multimodal is None and facts.towers and listed:
         multimodal = False
@@ -537,9 +630,10 @@ def derive_spec(
         if key not in goal.accuracy:
             note(f"accuracy.{key}", value, "site")
     anchor = {**site_accuracy, **goal.accuracy}
-    benchmark = anchor.get("benchmark") or note("accuracy.benchmark", DEFAULT_BENCHMARK, "default")
+    benchmark = anchor.get("benchmark") or note(
+        "verification.core.e2e.datasets", DEFAULT_BENCHMARK, "default"
+    )
     accuracy: dict[str, Any] = {
-        "benchmark": benchmark,
         "reference_yaml": anchor.get("reference_yaml")
         or f"{_tree_path(site, 'accuracy_references')}/{benchmark}.yaml",
     }
@@ -554,8 +648,9 @@ def derive_spec(
             "--goal): the reference rows are keyed by it, and config.json names none (the "
             "fallback, the checkpoint path's last two components, is no model's name)"
         )
-    if (anchor.get("protocol") or {}).get("chat_template"):
-        accuracy["benchmark_args"] = ["--apply_chat_template"]
+    protocol = anchor.get("protocol") or {}
+    if "chat_template" in protocol:
+        accuracy["evaluator_kwargs"] = {"apply_chat_template": protocol["chat_template"]}
     if max_seq_len:
         accuracy["max_seq_len"] = max_seq_len
     if max_batch_size:
@@ -567,8 +662,10 @@ def derive_spec(
         accuracy["boot"] = note("accuracy.boot", dict(defaults["boot"]), "site")
     else:
         accuracy["boot"] = note("accuracy.boot", json.loads(json.dumps(DEFAULT_BOOT)), "default")
+
+    verification: dict[str, Any] = {}
     if DISAGG_FEATURE in built:
-        accuracy["disagg"] = _disagg(defaults, facts, site, note, questions, checkpoint)
+        verification[DISAGG_FEATURE] = {"e2e": _disagg(defaults, site, note, questions, checkpoint)}
 
     spec: dict[str, Any] = {
         "checkpoint_path": str(checkpoint),
@@ -620,9 +717,33 @@ def derive_spec(
     chosen = {u: p for u, p in goal.unit_profiles.items() if u in built}
     if chosen:
         spec["profile"] = {"default": spec.get("profile") or PROFILE_STANDARD, **chosen}
+    if benchmark != DEFAULT_BENCHMARK:
+        # Change only the benchmark of cases the flow actually generates. A
+        # deployment's explicit datasets and a pytest node belong to the site.
+        from ..run.validation.contract import flow_tests
+
+        for test in flow_tests(spec, widest_world_size(spec, 1)):
+            if DEFAULT_BENCHMARK not in test.datasets:
+                continue
+            entry = verification.setdefault(test.feature, {}).setdefault(test.name, {})
+            if test.feature != DISAGG_FEATURE or entry.get("deployment"):
+                entry.setdefault(
+                    "datasets", [benchmark if d == DEFAULT_BENCHMARK else d for d in test.datasets]
+                )
+    if verification:
+        spec["verification"] = verification
     # The chunk size is the chunked variant's, not core's.
-    params = {k: v for k, v in goal.params.items() if not (chunked and k == "chunk_tokens")}
-    options = _llm_api_options(runtime, built, kv_dtype, params, snapshot, max_batch_size)
+    if chunked:
+        params.pop("chunk_tokens", None)
+    options = _llm_api_options(
+        runtime, built, kv_dtype, params, snapshot, max_batch_size, facts.config
+    )
+    if facts.native_mistral:
+        for settings in options.values():
+            settings["checkpoint_format"] = "mistral"
+        note("llm_api_options.checkpoint_format", "mistral", "params.json")
+        if facts.architecture == "?":
+            questions.append("target.family: name the package family for this native checkpoint")
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     derived = {
         "checkpoint": str(checkpoint),
@@ -679,6 +800,7 @@ def _llm_api_options(
     params: Mapping[str, Any],
     snapshot: int | None,
     max_batch_size: Any,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Each unit's LLM-API options: the runtime switches, the KV cache, and its speculator.
 
@@ -713,12 +835,20 @@ def _llm_api_options(
     draft: dict[str, Any] | None = None
     for unit in built:
         if unit in SPEC_DEC_ALGO:
-            draft = {
-                "decoding_type": SPEC_DEC_ALGO[unit],
-                "max_draft_len": int(params.get("draft_len") or 1),
-            }
+            draft = {"decoding_type": SPEC_DEC_ALGO[unit]}
+            if params.get("draft_len"):
+                draft["max_draft_len"] = int(params["draft_len"])
             if params.get("drafter"):
                 draft["speculative_model"] = str(params["drafter"])
+            elif unit == "dflash" and config:
+                mask_id = config.get("dfly_mask_token_id")
+                if isinstance(mask_id, int) and not isinstance(mask_id, bool) and mask_id >= 0:
+                    draft["mask_token_id"] = mask_id
+                layer_ids = config.get("dfly_target_kv_layers") or config.get(
+                    "dfly_target_index_layer"
+                )
+                if isinstance(layer_ids, list) and layer_ids:
+                    draft["target_layer_ids"] = [int(i) for i in layer_ids]
         options[unit] = {**base, **({"speculative_config": dict(draft)} if draft else {})}
     return options
 
@@ -754,27 +884,28 @@ def disagg_layout(
 
 def _disagg(
     defaults: Mapping[str, Any],
-    facts: CheckpointFacts,
     site: Mapping[str, Any],
     note,
     questions: list[str],
     checkpoint: Path | None = None,
 ) -> dict[str, Any]:
-    """The disaggregated-serving test the run writes: the site's settings, its node id, its layout.
-
-    The node id defaults to a class named for the architecture, in the file whose
-    tests share the tree's disaggregated launcher (``launch_disaggregated_llm``).
-    The layout (:func:`disagg_layout`) is derived from the checkpoint's size:
-    one node when a context and a generation engine fit it, more only when they
-    do not.
-    """
-    block = dict(defaults.get("disagg") or {})
-    if block:
-        note("accuracy.disagg", dict(block), "site")
-    if block.get(DISAGG_FILES[0]):
-        # A stated deployment: no test to size.
-        return block
-    if "devices" not in block and "nodes" not in block and checkpoint is not None:
+    """The disaggregated-serving test entry for ``verification.disagg.e2e``."""
+    raw = dict(defaults.get("disagg") or {})
+    if raw:
+        note("verification.disagg.e2e", dict(raw), "site")
+    if any(key in raw for key in DEPLOYMENT_FILES):
+        entry: dict[str, Any] = {
+            "deployment": {key: raw[key] for key in DEPLOYMENT_FILES if key in raw}
+        }
+        for key in ("env", "timeout", "datasets", "evaluator_kwargs", "stage"):
+            if key in raw:
+                entry[key] = raw[key]
+        return entry
+    entry = {}
+    for key in ("env", "timeout", "devices", "nodes", "stage"):
+        if key in raw:
+            entry[key] = raw[key]
+    if "devices" not in entry and "nodes" not in entry and checkpoint is not None:
         from .sizing import checkpoint_weight_bytes
 
         environment = site.get("environment") or {}
@@ -786,27 +917,18 @@ def _disagg(
         )
         if layout is not None:
             devices, nodes = layout
-            block["devices"] = note("accuracy.disagg.devices", devices, "checkpoint size")
+            entry["devices"] = note("verification.disagg.e2e.devices", devices, "checkpoint size")
             if nodes > 1:
-                block["nodes"] = note("accuracy.disagg.nodes", nodes, "checkpoint size")
-    if block.get("test"):
-        return block
-    launcher = tree_anchors.resolve(site.get("trtllm_repo_path"), "disagg_launcher")
-    if launcher.found:
-        name = re.sub(r"\W|For(?:CausalLM|ConditionalGeneration)$", "", facts.architecture)
-        name = name or "Model"
-        block["test"] = note(
-            "accuracy.disagg.test",
-            f"{launcher.paths[0]}::Test{name}::test_auto_dtype",
-            "default",
-        )
-    else:
-        questions.append(
-            "accuracy.disagg.test: name the node id of the disaggregated-serving accuracy test "
-            "the run will write, beside the tree's tests that serve through "
-            "`trtllm-serve disaggregated`"
-        )
-    return block
+                entry["nodes"] = note("verification.disagg.e2e.nodes", nodes, "checkpoint size")
+    node_id = raw.get("pytest") or raw.get("test")
+    if node_id:
+        entry["pytest"] = node_id
+        return entry
+    questions.append(
+        "verification.disagg.e2e: name an existing disaggregated-serving pytest node, "
+        "or supply the config, context and generation files of its deployment"
+    )
+    return entry
 
 
 def render_report(derivation: Derivation, spec_path: Path) -> str:
@@ -914,6 +1036,7 @@ __all__ = [
     "Derivation",
     "Goal",
     "derive_spec",
+    "checkpoint_drafter",
     "draft_layers",
     "inspect_checkpoint",
     "parse_goal",

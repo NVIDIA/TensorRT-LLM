@@ -31,10 +31,13 @@ from . import (
     gpt_oss,
     kimi_k3,
     kimi_k31,
+    minimax_m3,
     mistral_large_4,
     mistral_native,
     musespark,
     nemotron,
+    qwen3_8,
+    qwen4,
 )
 
 __all__ = [
@@ -43,8 +46,11 @@ __all__ = [
     "gpt_oss",
     "kimi_k3",
     "kimi_k31",
+    "minimax_m3",
     "mistral_large_4",
     "mistral_native",
     "musespark",
     "nemotron",
+    "qwen3_8",
+    "qwen4",
 ]

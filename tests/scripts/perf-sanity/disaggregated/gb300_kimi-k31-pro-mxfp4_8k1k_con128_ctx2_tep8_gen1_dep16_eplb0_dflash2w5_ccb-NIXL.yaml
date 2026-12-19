@@ -1,0 +1,139 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Kimi K3.1 Pro MXFP4, GB300 standard 8k1k disaggregated perf-sanity case.
+# Mirrors the flagship disaggregated recipe validated in PR #22660 and the K3.1
+# deployment guide: 2 x TEP8 ctx (kimi_k31_pro_mxfp4__sm_103__tep) + 1 x DEP16 gen
+# (kimi_k31_pro_mxfp4__sm_103__dep), 32 GPUs across 8 4-GPU nodes, concurrency 128,
+# DFlash2 verify width 5 (max_draft_len 4) with drafter context transfer (DCX) and
+# forced accepted draft count 2.25 (official InferenceX w5 AL 3.25).
+# Block reuse is disabled for fixed-ISL/OSL random prompts.
+metadata:
+  architecture: KimiK31ForConditionalGeneration
+  model_name: kimi_k3.1_pro_mxfp4
+  precision: fp4
+  model_dir_name: Kimi-K3.1-Pro
+  supported_gpus:
+  - GB300
+  script_file: disaggr_torch.slurm
+  benchmark_type: 8k1k
+slurm:
+  script_file: disaggr_torch.slurm
+  partition: <partition>
+  account: <account>
+  job_time: 02:00:00
+  job_name: unified-benchmark
+  extra_args: --gres=gpu:4
+  numa_bind: true
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  multi_round: 5
+  benchmark_ratio: 0.0
+  streaming: true
+  concurrency_list: '128'
+  input_length: 8192
+  output_length: 1024
+  dataset_file: <dataset_file>
+hardware:
+  gpus_per_node: 4
+  num_ctx_servers: 2
+  num_gen_servers: 1
+environment:
+  container_mount: <container_mount>
+  container_image: <container_image>
+  model_path: <model_path>
+  trtllm_repo: ''
+  build_wheel: false
+  work_dir: <full_path_to_work_dir>
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes NCCL_GRAPH_MIXING_SUPPORT=0 MIMALLOC_ARENA_RESERVE=0 OMP_NUM_THREADS=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TRTLLM_KV_TRANSFER_NUM_THREADS=8 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.25
+  ctx_worker_env_var: TRTLLM_DISAGG_ROLE=context CUDA_SCALE_LAUNCH_QUEUES=4x TLLM_MULTIMODAL_DISAGGREGATED=1 TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=100 TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=2147483648
+  gen_worker_env_var: TRTLLM_DISAGG_ROLE=generation TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912 TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1
+  server_env_var: TRTLLM_SERVER_DISABLE_GC=1
+profiling:
+  nsys_on: false
+ctx_router_config:
+  type: conversation
+server_config_extra:
+  gen_strip_message_history: true
+  gen_tokids_ctxbytes: true
+  server_keep_alive_timeout: 3600
+worker_config:
+  gen:
+    modeling_v2: require
+    trust_remote_code: true
+    print_iter_log: true
+    tensor_parallel_size: 16
+    moe_expert_parallel_size: 16
+    pipeline_parallel_size: 1
+    enable_attention_dp: true
+    disable_overlap_scheduler: false
+    disable_mm_encoder: true
+    max_batch_size: 32
+    max_num_tokens: 256
+    max_seq_len: 16384
+    stream_interval: 100
+    num_serve_frontends: 8
+    num_postprocess_workers: 4
+    cuda_graph_config:
+      enable_padding: true
+      batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      dtype: fp8
+      tokens_per_block: 64
+      enable_block_reuse: false
+      mamba_ssm_cache_dtype: float32
+      free_gpu_memory_fraction: 0.9
+    attention_dp_config:
+      enable_kv_balanced_admission: true
+    sparse_attention_config:
+      algorithm: dsa
+      indexer_k_dtype: fp8
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+      kv_cache_bounce_size_mb: 0
+      kv_transfer_timeout_ms: 600000
+    speculative_config: &dflash2
+      decoding_type: DFlash
+      max_draft_len: 4
+      speculative_model: Kimi-K3.1-Dflash2-Preview
+      use_rejection_sampling: true
+  ctx:
+    modeling_v2: require
+    trust_remote_code: true
+    print_iter_log: true
+    tensor_parallel_size: 8
+    moe_expert_parallel_size: 8
+    pipeline_parallel_size: 1
+    enable_attention_dp: false
+    disable_overlap_scheduler: true
+    enable_chunked_prefill: true
+    disable_mm_encoder: true
+    cuda_graph_config:
+      max_batch_size: 1
+    max_batch_size: 8
+    max_num_tokens: 16384
+    max_seq_len: 16384
+    stream_interval: 10
+    num_serve_frontends: 8
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      dtype: fp8
+      tokens_per_block: 64
+      enable_block_reuse: false
+      mamba_ssm_cache_dtype: float32
+      free_gpu_memory_fraction: 0.65
+    moe_config:
+      max_num_tokens: 33024
+    sparse_attention_config:
+      algorithm: dsa
+      indexer_k_dtype: fp8
+      q_split_threshold: 1024
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+      kv_cache_bounce_size_mb: 0
+      kv_transfer_timeout_ms: 600000
+    speculative_config: *dflash2

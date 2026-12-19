@@ -130,7 +130,7 @@ def test_fp8_cells(cell, certifying):  # noqa: F811
 def test_fp8_decode_query_from_the_shared_latent(m):
     """The decode form: `x_mxfp8` (the latent `csa2_rms_norm_mxfp8` normalized once for q_b and the index q_b) gives the
     same E4M3 query bit for bit, with and without the `amax` word."""
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
         csa2_rms_norm_mxfp8,
     )
 

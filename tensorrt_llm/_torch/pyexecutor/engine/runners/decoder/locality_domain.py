@@ -86,10 +86,10 @@ def locality_domain_row_splits(
     chunked prefill break that, and then the rows are split by position
     instead, which is still correct and only costs locality.
     """
-    if not positional:
-        dispatch = [request.py_locality_domain_id for request in packed_requests]
-        positional = dispatch != sorted(dispatch)
-    if positional:
+    dispatch = (
+        None if positional else [request.py_locality_domain_id for request in packed_requests]
+    )
+    if dispatch is None or dispatch != sorted(dispatch):
         dispatch = balanced_generation_dispatch(len(packed_requests), num_locality_domains)
     per_domain_reqs = [0] * num_locality_domains
     per_domain_tokens = [0] * num_locality_domains

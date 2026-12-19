@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Attention Developer Guide
 
 ## Scope
@@ -217,13 +220,18 @@ registration alone.
 
 | Algorithm | Sparse backend | Metadata | Cache manager |
 |---|---|---|---|
-| `csa2` | `CSA2TrtllmAttention`, with hardware-selected Flash helpers | `CSA2TrtllmMetadata` | `CSA2CacheManager` (V2) |
+| `csa2` | `CSA2TrtllmAttention`, with hardware-selected PrimTS/Flash helpers | `CSA2TrtllmMetadata` | `CSA2CacheManager` (V2) |
 
 CSA2 implements DeepSeek-V4.1 compressed sparse MLA. Its module adapter owns
 compression and shared KV/index sources; per-phase query tiles feed selected
-rows to attention. See the [CSA2 implementation guide](backends/sparse/csa2/README.md)
+rows to attention. SM100, SM103 and SM107 default to PrimTS sparse MLA reading
+the persistent FP8 SWA / NVFP4 MAIN records directly;
+`TRTLLM_CSA2_COMPUTE_BACKEND=trtllm` selects native compute for A/B testing or
+rollback without changing the public backend configuration. PrimTS plans and
+their serialized scratch arenas belong to CSA2 metadata and must be warmed before
+CUDA Graph capture. See the [CSA2 implementation guide](backends/sparse/csa2/README.md)
 for SM90, SM100-family and SM120/121 routing (candidate-consumer layers need
-SM100-family GPUs), persistent cache formats, and replay.
+SM100-family GPUs), provider overrides, persistent cache formats, and replay.
 
 Block-sparse FMHA is a kernel-library contract rather than a sparse algorithm.
 Algorithms lower their live routing state to an algorithm-neutral
@@ -499,7 +507,7 @@ reuse is enabled (Encoder SWA is `PRIVATE` when reuse is disabled):
 | Storage | Ownership and format | Reuse policy |
 |---|---|---|
 | GLOBAL main/index | KV-source layers; 288-byte main and 68-byte index records sharing physical pages | `REQUIRED` |
-| Encoder SWA | Per layer; 528-byte E4M3 rows | `REQUIRED`, or `OPTIONAL` with Encoder replay |
+| Encoder SWA | Per layer; 512-byte unit-scale E4M3 for explicit `fp8`, otherwise legacy 528-byte MXFP8 (`fp8_ds_mla`, `auto`, `bfloat16`) | `REQUIRED`, or `OPTIONAL` with Encoder replay |
 | Decoder SWA | Per layer; same row format | `PRIVATE` for eligible bounded replay; ordinary lifecycle for full prefill |
 | Embedded DSpark draft KV | One BF16 key buffer per draft stage in the target manager | `PRIVATE` with decoder bounded replay, `REQUIRED` otherwise |
 | Ratio-two compressor state | Source owners; FP32 partial-group values/scores | Managed with the owner's page lifecycle |
@@ -635,11 +643,19 @@ accepts separate Q/K/V only for cross attention or SageAttention, and `MLA`
 declines custom masks. Both then call `TrtllmAttention::checkFeatureParams()`,
 which declines raw FP8 E4M3 query input and runs the static `checkParams()`
 every `AttentionFeature` declares: `CustomMaskFeature` declines custom masks,
-`PagedKVCacheFeature` requires self-attention to update the KV cache and declines
+`PagedKVCacheFeature` requires self-attention to update the KV cache unless it
+is a read-only Q-only context call, and declines
 a paged prefill on a page size the KV manager lists in
 `trtllm_gen_extra_tokens_per_block`, `SpecDecodingFeature` declines a helix
 verify group whose KV straddles CP ranks, and `SparseMlaFeature` declines DSA
 and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
+
+Native library selection and direct `FallbackFmha.attention` calls both support
+read-only Q-only MHA context calls. They supply a two-dimensional Q tensor of
+width `num_heads * head_dim`, no K/V inputs, a complete paged cache and
+paged-context FMHA, and disable fused-QKV input and cache updates. Generation
+and mixed context/generation batches do not use this mode. The remaining
+feature and kernel checks still apply.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
@@ -800,10 +816,10 @@ every tensor reference so cached parameters never pin a layer's activations.
 Streams are not part of the key so CUDA graph capture reuses runners
 initialized during warmup.
 
-`FallbackFmha._is_supported()` accepts separate Q/K/V only for MLA, cross
-attention, or SageAttention; self-attention requires KV-cache updates. It rejects
-raw FP8 E4M3 query input and custom masks. Keep this admission contract aligned
-with the native `AttentionOp` input requirements.
+`FallbackFmha._is_supported()` follows the native input checks described above,
+including read-only Q-only MHA context calls over an existing paged cache.
+Separate Q/K/V remain limited to MLA, cross attention, or SageAttention.
+Raw FP8 E4M3 query input and custom masks are rejected.
 
 ##### 3.2.2.6 Package layout
 
@@ -859,7 +875,9 @@ The FMHA package is split by role:
   The cache manager settles the layout of an NVFP4 DSA cache and publishes it
   as `mla_kv_cache_layout`. `TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT` defaults to
   `auto`: `DSACacheManagerV2` stores `fp8rope` records where generation reads
-  them in place. It keeps the `residual` layout, as `DSACacheManager` always
+  them in place. For aggregated serving, `auto` selects `residual` for the
+  target model's cache if the target declares `prefers_nvfp4_mla_residual_layout = True`.
+  It keeps the `residual` layout, as `DSACacheManager` always
   does, when the cache cannot hold records (a latent other than 512 + 64, a
   mixed-precision KV cache, or KV-cache offload, whose arena reads NVFP4
   latents with a block-scale pool) and when
@@ -1008,6 +1026,22 @@ MLA fit cannot be judged from attention math alone. The module and backend must
 agree on the shared-KV representation, paged-KV read/write paths, auxiliary
 pools, and cached/chunked-context behavior. Read `mla.py` and the relevant
 backend code for the current implementation details.
+
+`TRTLLM_MLA_ROPE_HADAMARD=1` stores the rotated RoPE part of the MLA keys and
+queries in a mixed basis (`mla_rope_hadamard.py`). The MLA RoPE kernels in
+`cpp/tensorrt_llm/kernels/mlaKernels.cu` that rotate both Q and K of a 512 + 64
+latent apply the mixing, and the other MLA RoPE kernels there reject the switch.
+`MLA` rejects it when a backend of the layer does not answer
+`supports_mla_rope_mixing()` (only `TrtllmAttention` does, for that latent), for
+the `fp8_ds_mla` cache and for dense FP4 MLA. The switch is read once per
+process, in C++; Python asks for that value (`mla_rope_hadamard_enabled()`). A
+new path of the built-in implementations that applies the MLA RoPE with its own
+kernels must apply the same mixing or call `reject_mla_rope_hadamard()`. A
+Modeling V2 ModelCore decides for itself whether it follows the switch, and has
+to keep one basis across the prefill, decode and fallback kernels that share its
+KV cache: the route of a ModelCore whose own RoPE kernels do not mix raises
+`NoTarget` while the switch is on (as in
+`tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/routing.py`).
 
 fp8 context-MLA also stages a K/V dequant workspace sized by summed attended KV
 length; it is declared through the workspace memory-accounting contract (§2.3).
@@ -1256,6 +1290,33 @@ Working rules:
 - Test fresh context, cached context, chunked context, and generation
   separately.
 - Any dispatch change touching `forward_context()` needs chunked-context tests.
+
+JIT kernels (PrimTS and other CuTe DSL kernels, FlashInfer, Triton) compile cold
+in every CI run, so a kernel test's cost is the number of distinct kernels it
+builds, not its problem size. One PrimTS specialization takes from a few seconds
+to over a minute to compile; running it takes milliseconds.
+
+- Count compiles, not cases. A new head count, head dim, page size, dtype, query
+  layout, or a plan that selects a different tile or split policy is a new
+  compile. Changing only tensor values, scales, or lengths under the same plan
+  is nearly free.
+- Parametrize over configurations that dispatch can reach, such as the gate in
+  `supports_dsv4_epilogue_fusion`, and reuse geometries across tests in a file
+  so they share compiled kernels.
+- In a test of one kernel or backend, compare against the Vanilla golden or a
+  PyTorch reference. Adding another JIT backend as a second comparison also
+  builds that backend's kernels; cross-backend consistency is checked in
+  `test_attention_backends.py`.
+- Test planning, caching, and dispatch logic with fakes rather than real
+  compiles.
+- Measure the cold and warm cost before adding a test: starting from an empty
+  `<dir>`, run
+  `TRTLLM_CACHE_DIR=<dir> TRTLLM_CUTE_DSL_CACHE_DIR=<dir>/cute_dsl_kernels pytest --durations=0 <file>`
+  twice. The first run is cold, the second warm. `TRTLLM_CACHE_DIR` does not
+  set `TRTLLM_CUTE_DSL_CACHE_DIR`, and it only fills in cache variables that are
+  unset, so unset `FLASHINFER_WORKSPACE_BASE`, `TRITON_CACHE_DIR` and
+  `CUTE_DSL_CACHE_DIR` first; see
+  [Unified Cache for Compiled Artifacts](../../../docs/source/llm-api/index.md#unified-cache-for-compiled-artifacts).
 
 Keep reusable sparse computation in the root `test_sparse_mla_forward.py`,
 `test_sparse_mqa_gqa.py`, and `test_sparse_mha.py` modules. Shared framework

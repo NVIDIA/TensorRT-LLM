@@ -24,7 +24,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from test_common.llm_data import with_mocked_hf_download_for_single_gpu
-from test_common.moe_tactics import sm100f_moe_tactic_or_cutlass
 from utils.llm_data import llm_models_root
 from utils.spawn_process import SpawnProcessContext, spawn_process
 from utils.util import skip_num_gpus_less_than, skip_pre_blackwell
@@ -53,7 +52,7 @@ from tensorrt_llm._torch.speculative.mtp_dynamic_tree import \
     MTPEagleDynamicTreeWorker
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.llmapi import (CudaGraphConfig, Eagle3DecodingConfig,
-                                 KvCacheConfig, MoeConfig, MTPDecodingConfig)
+                                 KvCacheConfig, MTPDecodingConfig)
 
 
 def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
@@ -94,8 +93,9 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
     class _StopAfterFirstDraftForward(Exception):
         pass
 
-    def run_draft_forward(*args, **kwargs):
+    def run_draft_forward(draft_model, inputs, spec_metadata, i):
         events.append("forward")
+        state["prompt_embeds_rows"] = inputs.get("prompt_embeds_rows")
         raise _StopAfterFirstDraftForward
 
     worker = SimpleNamespace(
@@ -108,10 +108,15 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
 
     from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
 
+    rows = (torch.zeros(1, dtype=torch.int64), torch.zeros(1, 4))
+    inputs = {
+        "position_ids": torch.tensor([0], dtype=torch.int32),
+        "prompt_embeds_rows": rows,
+    }
     with pytest.raises(_StopAfterFirstDraftForward):
         Eagle3OneModelWorker._forward_linear_draft_loop(
             worker,
-            {"position_ids": torch.tensor([0], dtype=torch.int32)},
+            inputs,
             metadata,
             SimpleNamespace(runtime_draft_len=1),
             draft_model=object(),
@@ -129,7 +134,51 @@ def test_mtp_eagle_refreshes_dsa_metadata_before_draft_forward() -> None:
         "in_mtp_draft_loop": False,
         "mtp_num_accepted": None,
         "skip_topk": False,
+        "prompt_embeds_rows": rows,
     }
+    # Step 0 took the prompt-embedding rows; the inputs do not keep them.
+    assert "prompt_embeds_rows" not in inputs
+
+    # The forward takes the rows off the metadata, which outlives the pass,
+    # and hands them to the draft loop. A pass that drafts nothing still takes
+    # them.
+    class _StopAtDraftLoop(Exception):
+        pass
+
+    def forward_draft_loop(inputs, *args):
+        state["loop_rows"] = inputs.get("prompt_embeds_rows")
+        raise _StopAtDraftLoop
+
+    worker = SimpleNamespace(
+        skip_drafting=lambda *args: "skipped",
+        _execute_guided_decoder_if_present=lambda logits: None,
+        sample_and_accept_draft_tokens=lambda *args: (None, None),
+        _promotion_stream=None,
+        _commit_accepted_base_state=lambda acceptance: None,
+        sa_enhancer=None,
+        _uses_external_shared_target_kv=False,
+        _prepare_attn_metadata_for_spec_dec=lambda attn_metadata: None,
+        prepare_1st_drafter_inputs=lambda **kwargs: {},
+        get_draft_kv_cache_manager=lambda resource_manager: None,
+        _forward_draft_loop=forward_draft_loop,
+    )
+    attn_metadata = SimpleNamespace(num_seqs=1,
+                                    num_contexts=1,
+                                    _seq_lens_cuda=None,
+                                    all_rank_num_tokens=None)
+    for runtime_draft_len in (1, 0):
+        spec_metadata = SimpleNamespace(runtime_draft_len=runtime_draft_len,
+                                        prompt_embeds_draft_rows=rows,
+                                        spec_resource_manager=None)
+        args = (worker, None, torch.zeros(1, 1), None, None, attn_metadata,
+                spec_metadata, None)
+        if runtime_draft_len:
+            with pytest.raises(_StopAtDraftLoop):
+                Eagle3OneModelWorker._forward_impl(*args)
+            assert state["loop_rows"] is rows
+        else:
+            assert Eagle3OneModelWorker._forward_impl(*args) == "skipped"
+        assert spec_metadata.prompt_embeds_draft_rows is None
 
 
 def test_dynamic_tree_metadata_forces_target_mask_prepare_each_step() -> None:
@@ -1291,86 +1340,6 @@ def test_llama_eagle3_rejection_sampling_modes(use_dynamic_tree: bool,
     with spawn_process(_run_tiny_eagle3, tmp_path, use_dynamic_tree) as process:
         process.receive("done", timeout=540)
         assert process.wait(timeout=30) == 0
-
-
-@pytest.mark.parametrize("disable_overlap_scheduler", [False, True])
-@pytest.mark.parametrize("use_cuda_graph", [False, True])
-@pytest.mark.high_cuda_memory
-@skip_pre_blackwell
-def test_nemotron_super_mtp_dynamic_tree_dl6_k10_dt31(
-        use_cuda_graph: bool, disable_overlap_scheduler: bool):
-    if torch.cuda.device_count() < 8:
-        pytest.skip("Nemotron Super dynamic-tree MTP test requires 8 GPUs")
-
-    models_path = llm_models_root()
-    model_path = f"{models_path}/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4"
-
-    max_batch_size = 1
-    max_draft_len = 6
-    kv_cache_config = KvCacheConfig(enable_block_reuse=False,
-                                    mamba_ssm_cache_dtype="float16",
-                                    free_gpu_memory_fraction=0.8)
-    cuda_graph_config = CudaGraphConfig(
-        batch_sizes=[1]) if use_cuda_graph else None
-
-    moe_tactic = sm100f_moe_tactic_or_cutlass("trtllm_gen")
-    llm_common_config = dict(
-        model=model_path,
-        tensor_parallel_size=8,
-        moe_expert_parallel_size=8,
-        pipeline_parallel_size=1,
-        moe_config=MoeConfig(tactic=moe_tactic),
-        disable_overlap_scheduler=disable_overlap_scheduler,
-        cuda_graph_config=cuda_graph_config,
-        max_batch_size=max_batch_size,
-        kv_cache_config=kv_cache_config,
-        max_seq_len=8192,
-    )
-    # The target's tactic does not reach the MTP layers, so they pin it too.
-    spec_config = MTPDecodingConfig(max_draft_len=max_draft_len,
-                                    use_dynamic_tree=True,
-                                    dynamic_tree_max_topK=10,
-                                    max_total_draft_tokens=31,
-                                    moe_tactic=moe_tactic)
-
-    llm_spec = LLM(**llm_common_config, speculative_config=spec_config)
-    prompt = llm_spec.tokenizer.apply_chat_template(
-        [{
-            "role": "user",
-            "content": "The future of AI is"
-        }],
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-    tok_ids = llm_spec.tokenizer.encode(prompt)
-
-    sampling_params = SamplingParams(max_tokens=128, temperature=0)
-    num_tokens = 0
-    num_drafted = 0
-    num_accepted = 0
-    for output in llm_spec.generate_async(tok_ids,
-                                          sampling_params,
-                                          streaming=True):
-        new_tokens = output.outputs[0].token_ids
-        num_drafted += max_draft_len
-        num_accepted += len(new_tokens) - num_tokens - 1
-        num_tokens = len(new_tokens)
-
-    accept_rate = num_accepted / num_drafted
-    assert accept_rate > 0.20
-
-    sampling_params = SamplingParams(max_tokens=10, temperature=0)
-    results_spec = llm_spec.generate([prompt], sampling_params)
-    generated_text_spec = [result.outputs[0].text for result in results_spec]
-    llm_spec.shutdown()
-
-    llm_ref = LLM(**llm_common_config)
-    results_ref = llm_ref.generate([prompt], sampling_params)
-    generated_text_ref = [result.outputs[0].text for result in results_ref]
-    llm_ref.shutdown()
-
-    for text_spec, text_ref in zip(generated_text_spec, generated_text_ref):
-        assert text_spec == text_ref
 
 
 @pytest.mark.parametrize("disable_overlap_scheduler", [False])

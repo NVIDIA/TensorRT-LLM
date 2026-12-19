@@ -65,6 +65,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicUsage,
     anthropic_sse,
 )
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -1501,7 +1502,10 @@ async def _reframe_openai_stream(
         for frame in reframer.error(str(e)):
             yield frame
     except Exception as e:  # noqa: BLE001 - stream must end with an event
-        logger.error(f"Anthropic stream reframing failed: {e}\n{traceback.format_exc()}")
+        logger.error(
+            f"Anthropic stream reframing failed: {sanitize_opaque_state_text(str(e))}\n"
+            f"{sanitize_opaque_state_text(traceback.format_exc())}"
+        )
         if done:
             # The response was complete at [DONE], so a failure while reading
             # the rest of the upstream is logged and the message still closes.

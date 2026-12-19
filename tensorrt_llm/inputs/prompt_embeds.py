@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 # Bump when the bytes hashed by ``_digest`` change; the version is part of every
 # digest so old and new identities never compare equal.
 PROMPT_EMBEDS_IDENTITY_VERSION = 1
+# Token id scheduled at embedding positions unless the caller gives prompt_token_ids.
+PLACEHOLDER_TOKEN_ID = 0
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -166,7 +168,7 @@ def build_prompt_embeds(
     prompt_token_ids: list[int] | None,
     prompt_embeds: torch.Tensor,
     prompt_embeds_mask: Sequence[bool] | torch.Tensor | None = None,
-    placeholder_token_id: int = 0,
+    placeholder_token_id: int = PLACEHOLDER_TOKEN_ID,
 ) -> tuple[list[int], PromptEmbeds]:
     """Validate a ``TokensPrompt``/``EmbedsPrompt`` request and snapshot its rows.
 
@@ -201,6 +203,15 @@ def build_prompt_embeds(
     num_rows, hidden_size = prompt_embeds.shape
     if num_rows == 0 or hidden_size == 0:
         raise ValueError("prompt_embeds must have at least one row and column")
+    # The snapshot below materialises the view; one larger than its backing
+    # storage (expand, stride 0) would allocate more than the caller holds.
+    if num_rows * hidden_size * prompt_embeds.element_size() > (
+        prompt_embeds.untyped_storage().nbytes()
+    ):
+        raise ValueError(
+            "prompt_embeds is a view larger than its backing storage, for example "
+            "an expand() result; pass prompt_embeds.contiguous()"
+        )
 
     if prompt_token_ids is None:
         if prompt_embeds_mask is not None:
@@ -266,6 +277,15 @@ def prebuild_prompt_embeds(
     token_ids, snapshot = build_prompt_embeds(prompt_token_ids, prompt_embeds, prompt_embeds_mask)
     fields = {f.name: getattr(snapshot, f.name) for f in dataclasses.fields(snapshot)}
     return token_ids, PrebuiltPromptEmbeds(**fields)
+
+
+def prompt_embeds_transfer_identity(prompt_embeds: PromptEmbeds | None) -> bytes | None:
+    """Return the identity the two disaggregated roles compare, or None without prompt_embeds.
+
+    It is the raw 32-byte form of ``digest``, so it covers the dtype, shape,
+    positions and rows.
+    """
+    return None if prompt_embeds is None else bytes.fromhex(prompt_embeds.digest)
 
 
 def prompt_embeds_cache_salt(user_salt: str | None, digest: str) -> str:

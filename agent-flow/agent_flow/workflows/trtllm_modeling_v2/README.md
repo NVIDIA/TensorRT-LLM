@@ -5,164 +5,177 @@ SPDX-License-Identifier: Apache-2.0
 
 # trtllm-modeling-v2
 
-Build a TensorRT-LLM ModelingV2 target from a HuggingFace checkpoint: reuse or certify catalog
-operators, assemble the model and prove the requested features. Performance tuning is not part of
-the flow: it runs on the delivered target, with the tools of your choice.
-Agents write code; Python owns scheduling, integration and correctness verdicts.
+This workflow onboards a Hugging Face checkpoint to TensorRT-LLM Modeling V2. Your coding agent
+writes the ModelCore. The workflow writes the task file, generates the accuracy test and verifies
+the committed ModelCore on GPUs.
+
+## Quick start
+
+Start your coding agent, for example Claude Code or Codex, in a TensorRT-LLM checkout. Give it a
+prompt like this one:
+
+```text
+Onboard <checkpoint> to Modeling V2 with trtllm-modeling-v2.
+GPUs: <type and count>. Parallel layouts: <for example tp1, tep8>. Workload: <isl, osl, concurrency>.
+Features: <features, or "text core only">. Accuracy: <benchmark and reference score>.
+Report the accepted commit, the scores and anything not done.
+```
+
+The agent reads this README and the guides and skills that it needs. It confirms the facts of the
+task from the checkpoint and the checkout. It asks you only about what it cannot confirm. Then it
+does the steps below and reports the result.
+
+The onboarding is done when `accept` exits with 0 and `journal.md` shows `delivered`.
+
+## Requirements
+
+- The agent-flow CLI. `pip install -e /path/to/agent-flow` installs the `trtllm-modeling-v2`
+  command.
+- A TensorRT-LLM checkout with a matching native build.
+- The checkpoint, the benchmark dataset (offline), and a reference score for these weights in
+  `tests/integration/defs/accuracy/references/`.
 
 ## Terms
 
-| Term | Meaning |
-|---|---|
-| Target | Model implementation for a checkpoint family and supported deployment configurations |
-| Unit | Core implementation or one feature added to it |
-| Member | One parallel configuration, such as `tp4`, `tep4` or `dep4` |
-| Coverage | Each requested unit or variant, with the required checks behind it |
-| Entry | A kernel wrapper with executable input, architecture and correctness contracts |
-| Receipt | A task's recorded decision, commits and checks |
-| Session | A process on a compute node that watches a spool and runs its queued commands |
+- **ModelCore**: the new model directory,
+  `tensorrt_llm/_torch/modeling_v2/models/<family>/<model_core>/`.
+- **Feature**: `core` (the base model), or a feature that the task adds, such as `mtp` or
+  `multimodal`.
+- **Layout**: a parallel layout, such as `tp1`, `tep8` or `dep16`. The task lists them under
+  `members`.
+- **Check**: one test of a feature at a layout, written `<feature>:<test>@<layout>`. The task
+  compiles to a contract of required checks.
 
-## Use through your agent
+## Steps
 
-Open Claude Code or Codex in the TensorRT-LLM checkout. Choose the model, reasoning effort and
-execution permissions appropriate for your environment, then describe the task. Provide checkpoint,
-checkout and workspace paths, compute configuration, feature/parallelism scope and accuracy reference.
-The agent prepares the spec and launches the workflow; missing inputs must be resolved, not guessed.
+The coding agent does these steps. It writes the code itself, or it starts the flow's planner and
+worker agents for parallel work or disaggregated serving. The checks are the same.
 
-**The agent writes the spec by following [spec/INTAKE.md](spec/INTAKE.md)**: `trtllm-modeling-v2 intake
-derive` writes a starting spec (no `site.yaml` needed). The spec should be the smallest contract
-that covers the request: one check of any kind covers a feature, and `--dry-run` journals the
-contract's checks per unit and variant before anything is spent. Preflight reads the checkpoint and the spec and loads no model. On a `local`
-host it also claims the devices and runs one NCCL collective across the ranks; on a session the
-allocation is the claim and nothing probes its host. A host fault appears at the first load,
-where the first thing to settle is whether it is the host's or the target's.
+### 1. Write the task
 
-**Example prompt** — replace placeholders and omit requirements you do not need.
-
-```text
-Use the trtllm_modeling_v2 agent flow to onboard <model> from <checkpoint path>.
-
-Requirements:
-- Platform: <GPU type and count>; parallelism: <TP / TEP / attention-DP modes and sizes>.
-- Workload: <input/output tokens>; weight precision: <dtype>; KV cache: <formats to support>.
-- Features: <e.g. core, chunked prefill, block reuse, disagg, multimodality>.
-- Exclude: <e.g. speculative decoding>.
-
-Validation:
-- Fully validate <features/configurations>; limit <others> to <aggregated text-only / smoke>.
-- Accuracy reference: <benchmark and reference/config>. Report unsupported or unverified cases.
-
+```bash
+trtllm-modeling-v2 intake derive --checkpoint "$CHECKPOINT" --repo "$REPO" \
+    --goal "arch=sm_100 tp1 text_only -spec" --out "$RUN/intake"
+TASK="$RUN/intake/task.derived.yaml"
 ```
 
-Roles run on the backend, model and reasoning effort the spec states in `agents.defaults` (the
-launching agent writes its own: [spec/INTAKE.md](spec/INTAKE.md), section 7), with per-role
-overrides under `agents.roles`; the keys are in [task.example.yaml](task.example.yaml). Nothing
-is inherited from the launching session or the environment, and a role whose model the spec does
-not state stops the run before any worker starts. Roles load the run's own skills only:
-preflight's agent probe reads the skills a session would load and turns off the user's, and Codex
-roles run without the user's plugins and apps. Both backends use their native CLI's login,
-configuration and state directories from the launching environment. Set up those CLIs before
-launching the flow; preflight checks whether they can perform the required work. The workflow
-never copies credentials, parses native state configuration or chooses storage locations. It also
-leaves sandbox/approval policy to the native CLI, never silently upgrades the runtime on PATH,
-and surfaces startup errors to the workflow's recovery logic. Configure permissions before
-launching; an unattended capability probe must complete without interactive approval.
+On a cluster with a `site.yaml`, use `--site` instead of `--repo`. The result is a draft. Answer
+the open questions in `derive.report.md`. Then set the interpreter, `TMPDIR`, the workload and the
+reference row. Put all layouts of the ModelCore in one task.
 
-**Compute.** `environment.kind: local` runs every job on the orchestrator's own host and devices.
-`session_spool` runs GPU jobs through compute sessions: processes on GPU nodes, each running the
-run's spool scheduler on a directory, started however your cluster starts work (a batch scheduler,
-a container runtime, a shell). The run needs:
+### 2. Implement the ModelCore
 
-- each session to run its entry script, `trtllm-modeling-v2 session render --task task.yaml
-  --name <session>` (render it again after changing `environment.env`);
-- a session to stay up while the run needs it: jobs queued on a session that is gone wait
-  `environment.session_wait`, then come back without a verdict;
-- a session with a `time_limit` to be followed before its end: from `handover_lead` before then it
-  starts only jobs that fit, and the next session started on the same spool takes the rest;
-- one orchestrator per workspace (a new one resumes from it), on a host that sees the run
-  directory, checkout and checkpoints at the same paths as every session;
-- for anything wider than one node (`environment.gpus_per_node`), a gates session of that many
-  nodes (`nodes: N`, a watcher on each) **and its lead**. A member wider than a node (`dep16` on
-  4-GPU nodes) and a disaggregated deployment across nodes are jobs of whole nodes. A watcher
-  runs inside the container on one node and nothing it starts reaches another, so the lead runs
-  such a job once: the same scheduler with no devices, on the allocation's batch host, outside
-  the container. `session render` writes its entry beside the session's (`session_lead.sh`):
-  run it once there, beside the step that runs the entry on each node. The run's paths are the
-  same inside and outside the container: the lead enters a job's tree by its path.
-  Each world of such a job is a **step** of the allocation: `srun --overlap` (it shares its
-  nodes with the watchers' step) `--mpi=pmix`, with the counts and the hosts, which are the
-  flow's. `environment.step_args` states the site's words, whatever a step needs to see what
-  the watchers' step sees: `--container-image=...`, `--container-name=...`, and where the site
-  needs them the mounts (a step without them dies at once: `cd: <the job's tree>: No such file
-  or directory`) and an account. A step's shell is a fresh one, so `session render` also
-  writes `session_env.sh`, the entry's exports and setup lines, which every step reads first:
-  render again after changing either. A step's `PYTHONPATH` is its job's, so a directory the
-  ranks import from goes into `environment.env`. Every step keeps its Triton cache under its node's
-  `TMPDIR` when the run declares one, so that is a directory of each node. This is Slurm with
-  a named container; the flow starts a world across nodes no other way.
+Name the directory `models/<family>/<checkpoint_segment>__<arch>__<parallel>`. Do not import
+Modeling V1 model code. Load the model with `modeling_v2="require"` in tests.
 
-**Disaggregation.** `accuracy.disagg` states a deployment, which the flow serves and scores
-through its proxy, or a `test` the run writes: `task.example.yaml` says how each is written.
+When a family already routes the architecture, start from its closest ModelCore:
 
-`trtllm-modeling-v2 monitor status` shows each session, and raises `SESSION_ENDING` while one is in
-hand-over with no newer session on its spool. A gate or test job the run has
-waited on for 15 minutes writes a `waiting` event: the job, its spool, queued or running and since
-when, why the session holds it when its `status.json` says, and for a queued job what runs on its
-spool meanwhile; then at most one every 15 minutes while the wait lasts.
+1. Choose the sibling with the same attention kind, MoE routing, quantization and layout.
+2. Diff the new checkpoint against it: dimensions, weight keys, quantization and sharding.
+3. Copy its structure and fast kernel paths into the new directory. Derive every value from the
+   new checkpoint.
+4. Reuse family and catalog operations. Do not import the sibling or change its files.
+5. Add a branch to the `route` of the family that returns the new ModelCore. Add mirrored unit
+   tests.
 
-**While it runs**, you or the launching agent keep the sessions alive and leave the work to the run. Never cancel
-a job the run submitted (a gate, a worker's test) or run a replacement check beside it: a cancelled
-check proves nothing, runs again, and the planner never learns why. To change the direction, send
-`trtllm-modeling-v2 feedback --workspace <ws> "<what to change and why>"`: a few sentences naming
-any evidence by its path, not status reports (past 1200 characters the planner reads the head and
-the path of the whole). A message rides with the planner's next turn; `--now` wakes it, for what
-must change before that.
+For a new family, add `models/<family>/routing.py` with `@routes("<Architecture>")`. Copy patterns
+from ModelCores of other families that have similar parts.
 
-**Existing families.** When `target.family` already has a sibling target, adapt
-its structure and fast kernel paths while leaving sibling files untouched
-(cross-target hoisting stays for PR clean-up). Record any fix outside
-`modeling_v2/` in the task receipt for splitting.
+### 3. Generate the e2e test
 
-## Design
+```bash
+trtllm-modeling-v2 intake e2e --task "$TASK"
+```
 
-1. **Specify and prepare:** derive or validate `task.yaml`, check the environment and agent access,
-   survey available operators, and compile a contract of required checks. A unit is core or a
-   feature; a member is a parallel configuration. One check of any kind covers a feature.
-2. **Plan and execute:** the planner proposes a dependency graph; Python admits and schedules it.
-   Workers use separate worktrees. Kernel tasks certify or add operators; assemblers build the
-   target. Commits are audited and integrated. What a change to shared code does to other
-   models is the pull request's CI to show, not the run's. A kernel task on a shared
-   catalog entry lands a local variant in the target's own `ops/`, and the target is delivered
-   with it: the run never changes a shared entry, so other models are not disturbed mid-run.
-3. **Prove and deliver:** checks measure fixed-commit snapshots against framework-owned references.
-   Three rules decide when a check runs:
-   - *A pass is kept.* Every required check passes once. A pass does not run again because
-     other code changed; a check that has not passed (it failed, or no landing ran it) runs
-     again on what the work left.
-   - *Whoever lands code names its checks.* A task's `satisfies` is the planner's guess; its
-     worker answers with the checks of `contract.yaml` its change can affect, and they run on
-     what it landed, passed before or not. A run that gives no result leaves them owed.
-   - *The final code is scored once.* Before delivery a benchmark has passed on the final
-     tree; if none has, the cheapest one runs.
+This writes `test_e2e.py` and `e2e_cases.yaml` into
+`tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/`. Do not edit them by hand.
+Run the command again after each change to the task.
 
-   The report names the commit each check measured. Delivery requires the contract, tests
-   and files to agree.
-4. **Resume:** checkpoints, decision identities and task receipts recover completed work without
-   adopting another attempt's answer. Compute sessions own resource allocation and safe cancellation;
-   you or the launching agent handle cluster allocations and session renewal.
+### 4. Test on GPUs before you commit
+
+`accept` measures only committed code, and a full benchmark can take an hour or more. Use `gate`
+to find problems early. It runs one check of the task on the checkout as it is, with the same
+environment and launch settings as `accept`:
+
+```bash
+trtllm-modeling-v2 gate e2e --task "$TASK" --unit core --member tp1 \
+    --tree "$REPO" --datasets generate --workdir "$RUN/gate"
+```
+
+This command loads the model at `tp1`, sends the boot prompts and requires a non-empty answer to
+each. It also confirms that each rank loaded the new ModelCore. It usually takes a few minutes.
+It prints the verdict and exits with 0 on a pass.
+
+- Add the benchmark with `--datasets generate,gsm8k`, or remove `--datasets` to run the whole
+  case.
+- Select another feature with `--unit` and another layout with `--member`.
+
+Repeat until the checks that you need pass. A `gate` result is for debugging only. Delivery needs
+`accept`.
+
+### 5. Commit and accept
+
+Add the cases to a test list in `tests/integration/test_lists/test-db/`, by case ID
+(`.../test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`). Commit the code, the tests and the
+generated files with `git commit -s`. Then run `accept` on the clean checkout:
+
+```bash
+trtllm-modeling-v2 accept --task "$TASK" --workspace "$RUN/accept-1"
+```
+
+`accept` measures each required check once, on a snapshot of HEAD. It confirms that each rank
+loaded the new ModelCore. Then it runs the delivery checks: routing, test registration, commit
+sign-off and the delivered tests at HEAD. It starts no agent. If a check fails, fix the code,
+commit and run `accept` again in a new workspace.
+
+## Where GPU jobs run
+
+`environment.kind` in the task sets where GPU jobs run. `local` runs them on the host where you
+run the command. `session_spool` runs them on cluster nodes through compute sessions.
+
+A compute session is a process on a GPU node that runs the spool scheduler of the flow. Start
+sessions in the way that your cluster starts work. Write the entry script of each session with:
+
+```bash
+trtllm-modeling-v2 session render --task "$TASK" --name <session>
+```
+
+Keep the sessions running while the run needs them.
+
+### Anything wider than one node
+
+A layout wider than `environment.gpus_per_node`, such as `dep16` on 4-GPU nodes, runs as one
+engine across nodes:
+
+1. Define a `gates` session with `nodes: N`.
+2. Set `environment.step_args` to the `srun` container options of your site.
+3. Run `session render`. It also writes `session_lead.sh` and `session_env.sh`.
+4. Start the entry script on each node.
+5. Run `session_lead.sh` once on the batch host, outside the container.
+
+The flow starts these jobs as Slurm steps (`srun --overlap --mpi=pmix`). Paths must be the same
+inside and outside the container. `TMPDIR` must allow running files, because Triton loads its
+compiled kernels from `$TMPDIR/triton-cache`.
+
+## Guides and skills
+
+| Read | When |
+|---|---|
+| [Intake](spec/INTAKE.md) and [task.example.yaml](task.example.yaml) | You write the task file. |
+| [Modeling V2 README](../../../../tensorrt_llm/_torch/modeling_v2/README.md) | Always: families, ModelCores, routing and test locations |
+| [Native build guide](../../../../cpp/tensorrt_llm/modeling_v2/README.md) | You change C++ or CUDA code. |
+| [`trtllm-modeling-v2-entry`](agents/skills/trtllm-modeling-v2-entry/SKILL.md) | You add, change or certify an `OpWrapper`. |
+| [`trtllm-modeling-v2-features`](agents/skills/trtllm-modeling-v2-features/SKILL.md) | You implement or debug a runtime feature. |
 
 ## Code map
 
-| Location | Responsibility |
+| Location | Contents |
 |---|---|
-| `cli.py`, `spec/` | Entry point; task schema, derivation and configuration variants |
-| `agents/` | Role/model routing, turns, slots, decision protocols, prompts and entry skill |
-| `operators/` | Inventory and operator coverage (`vocabulary.yaml`) |
-| `run/workflow.py`, `orchestrator.py`, `graph.py`, `inbox.py` | Lifecycle; scheduling; graph rules; operator input |
-| `run/startup/` | Bootstrap, preflight, agent probes and role primers |
-| `run/execution/` | Task dispatch, kernel-specific preparation and decision/receipt handoffs |
-| `run/validation/` | Contract, check runner, test jobs, completion and coverage |
-| `run/workspace/`, `run/records/` | Worktrees/snapshots; recovery state, journal and metrics |
-| `checks/`, `checks/harness/` | Verdict rules and evidence; programs executed in the measured environment |
-| `infra/compute/`, `infra/monitor/` | Execution, sessions, scheduler and provenance; status and heartbeat |
-| `infra/git.py`, `infra/files.py` | Shared Git/worktree operations and atomic file I/O |
+| [`cli.py`](cli.py) | The `trtllm-modeling-v2` command and its subcommands |
+| [`spec/`](spec/) | Task schema, task derivation and the intake guide |
+| [`run/`](run/) | `accept`, the planner loop, preflight, the contract, snapshots and the journal |
+| [`checks/`](checks/) | Gates, scoring, delivery checks and the programs that run on GPUs |
+| [`infra/`](infra/) | Job execution, compute sessions, multi-node steps, monitoring and Git |
+| [`agents/`](agents/) | Agent roles, prompts and the packaged skills |
+
+The tests are in `agent-flow/tests/workflows/trtllm_modeling_v2/`. They need no GPU.
