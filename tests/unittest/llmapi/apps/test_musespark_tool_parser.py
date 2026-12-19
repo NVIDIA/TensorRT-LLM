@@ -536,6 +536,36 @@ def test_musespark_parameter_name_runs_to_its_closing_quote(musespark_parser, na
     assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
 
 
+@pytest.mark.parametrize(
+    "invoke_attr,param_attr",
+    [
+        (' note="temp < 10"', ""),
+        ("", ' note="temp < 10"'),
+        (' note="temp < 10"', ' hint="a < b"'),
+    ],
+)
+def test_musespark_trailing_attributes_with_less_than(
+    musespark_parser, musespark_sample_tools, invoke_attr, param_attr
+):
+    """Trailing attributes containing '<' on invoke or parameter tags stay accepted."""
+    text = musespark_block(
+        f'<atem:invoke name="get_weather"{invoke_attr}>'
+        f'<atem:parameter name="city"{param_attr}>Paris</atem:parameter>'
+        "</atem:invoke>"
+    )
+    expected = [(0, "get_weather", {"city": "Paris"})]
+    assert (
+        musespark_calls_as_dicts(
+            musespark_parser.detect_and_parse(text, musespark_sample_tools).calls
+        )
+        == expected
+    )
+    _, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [4] * (len(text) // 4)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+
+
 def test_musespark_repeated_parameter_keeps_its_first_value(musespark_sample_tools):
     """A repeated parameter name keeps its first value in both paths.
 
