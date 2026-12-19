@@ -891,6 +891,23 @@ _DISP2K_INLINE_PASS1 = os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1
 _DISP_PF_LINES = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
 #: Opt-in late shared-expert overlap on TEP decode blocks (default off; set =1 to enable).
 _TEP_LATE_SHARED = os.environ.get("TRTLLM_QWEN4_EXP_TEP_LATE_SHARED", "0") != "0"
+#: Opt-in route-first MoE launch order on TEP decode blocks (default off; "1" = shape-gated
+#: proven wins: TEP4 rows<=4 [-37 us], TEP8 rows<=4 or >=12 [-3/-11/-26 us]; "all" = every row).
+TEP_ROUTE_FIRST_ENV = "TRTLLM_QWEN4_EXP_TEP_ROUTE_FIRST"
+_TEP_ROUTE_FIRST = os.environ.get(TEP_ROUTE_FIRST_ENV, "0").strip().lower()
+
+
+def _tep_route_first_active(core, rows: int) -> bool:
+    if _TEP_ROUTE_FIRST in ("", "0", "false", "off"):
+        return False
+    if _TEP_ROUTE_FIRST == "all":
+        return True
+    tp = getattr(core, "attn_tp_size", core.mapping.tp_size)
+    if tp == 4:
+        return rows <= 4
+    if tp == 8:
+        return rows <= 4 or rows >= 12
+    return rows <= 4
 #: Context-side CuTe RoPE, FP8 metadata cache, fused unpermute+HC inject, and MTP pruning (default on).
 _CTX_CUTE_ROPE = os.environ.get("TRTLLM_QWEN4_EXP_CTX_CUTE_ROPE", "1") != "0"
 _CTX_FP8_META_CACHE = os.environ.get("TRTLLM_QWEN4_EXP_CTX_FP8_META_CACHE", "1") != "0"
@@ -9881,6 +9898,7 @@ def _route_front_run(
     finalize=True,
     routed=None,
     lowm=True,
+    after_route=None,
 ):
     """The route front and the pre-routed runner over rows `x` (a built row count) and their
     router logits: `(out, xq, xsf, ids, wts)`. The runner runs this rank's window numbered from
@@ -9921,6 +9939,8 @@ def _route_front_run(
             st.fast2.get(rows, 0),
             rows in st.early,
         )
+    if after_route is not None:
+        after_route()
     xq_in, xsf_in = (xq, xsf) if fp4 is None else fp4
     head = (
         None,
@@ -12097,6 +12117,8 @@ def _tep_finar_routed(
     hc_next=None,
     ext_shared_operands=None,
     pf_cfg=None,
+    after_route=None,
+    quarter_box=None,
 ):
     """A tep4/tep8 captured block's routed experts summed over the group in one launch (the route
     front, the runner without its finalize, `tep_finalize_allreduce`), or None where the block
@@ -12115,7 +12137,11 @@ def _tep_finar_routed(
         )
     fin.prev = layer
     logits = _tep_front_logits(st, x, L, router_mm)
-    fc2, _, _, _, wts = _route_front_run(core, st, x, L, layer, logits, fp4, finalize=False)
+    fc2, _, _, _, wts = _route_front_run(
+        core, st, x, L, layer, logits, fp4, finalize=False, after_route=after_route
+    )
+    if quarter_box is not None:
+        quarter = quarter_box[0]
     perm = st.views[rows][layer][0].view(rows, core.topk)
     slot = layer % _TEP_FINAR.SLOTS
     if hc_next is not None:
@@ -14081,10 +14107,12 @@ def _moe_block(
     main = torch.cuda.current_stream()
     side = core._side_stream
     fin = getattr(core, "_tep_finar", None)
+    serves_finar = fin is not None and _tep_finar_serves(core, fin, x, L, fp4, router_mm)
     # `TEP_FINAR_SHARED_ENV`: this rank's quarter of the shared expert, which the fused launch adds.
-    quarter = _tep_finar_takes_quarter(core, x) and _tep_finar_serves(
-        core, fin, x, L, fp4, router_mm
-    )
+    quarter = _tep_finar_takes_quarter(core, x) and serves_finar
+    # `TEP_ROUTE_FIRST_ENV`: defer shared launch after route_front on served TEP blocks while
+    # preserving the pre-router side.wait_stream(main) fork (ABBA-verified on TEP4/TEP8).
+    tep_rf = serves_finar and core.dp_size == 1 and _tep_route_first_active(core, x.shape[0])
     # Fork: the side stream reads `x` only after everything queued on `main` so far. What it
     # allocates is consumed on `main` after the join below.
     side.wait_stream(main)
@@ -14105,20 +14133,27 @@ def _moe_block(
 
     tep_hc_next = (
         rs_next
-        if (
-            rs_next is not None
-            and core.dp_size == 1
-            and fin is not None
-            and _tep_finar_serves(core, fin, x, L, fp4, router_mm)
-        )
+        if (rs_next is not None and core.dp_size == 1 and serves_finar)
         else None
     )
     tep_late = False
+    rf_after_route = None
+    rf_quarter_box = None
     if quarter:
         # A tep4/tep8 rank only (`TEP_FINAR_SHARED_ENV` never serves attention DP): the side stream
         # runs this rank's shard, which the fused launch adds; the next site needs no shared addend.
-        with torch.cuda.stream(side):
-            quarter = _tep_finar_quarter(core, x, L)
+        if tep_rf:
+            quarter = None
+            rf_quarter_box = [None]
+
+            def _rf_quarter() -> None:
+                with torch.cuda.stream(side):
+                    rf_quarter_box[0] = _tep_finar_quarter(core, x, L)
+
+            rf_after_route = _rf_quarter
+        else:
+            with torch.cuda.stream(side):
+                quarter = _tep_finar_quarter(core, x, L)
         forked.append((None, None))
     else:
         quarter = None
@@ -14128,12 +14163,15 @@ def _moe_block(
         # until fc2 completes so fc1/fc2 run uncontended and shared_expert overlaps TepFinar.
         tep_late = (
             tep_hc_next is None
-            and fin is not None
             and x.shape[0] >= 32
             and _TEP_LATE_SHARED
-            and _tep_finar_serves(core, fin, x, L, fp4, router_mm)
+            and serves_finar
         )
-        late = (getattr(core, "dp_launch_order", False) and core.dp_size > 1) or tep_late
+        if tep_rf and not tep_late:
+            rf_after_route = shared_expert
+            late = True
+        else:
+            late = (getattr(core, "dp_launch_order", False) and core.dp_size > 1) or tep_late
         if not late:
             shared_expert()
     routed = None
@@ -14148,14 +14186,18 @@ def _moe_block(
             _finar_kw["late_shared"] = shared_expert
         if tep_hc_next is not None:
             _finar_kw["hc_next"] = tep_hc_next
-            if quarter is None:
+            if quarter is None and rf_quarter_box is None:
                 _finar_kw["ext_shared_operands"] = _ext_sh_ops
         if pf_cfg is not None:
             _finar_kw["pf_cfg"] = pf_cfg
+        if rf_after_route is not None:
+            _finar_kw["after_route"] = rf_after_route
+        if rf_quarter_box is not None:
+            _finar_kw["quarter_box"] = rf_quarter_box
         routed = _tep_finar_routed(core, fin, x, L, fp4, router_mm, quarter, **_finar_kw)
         if type(routed) is _SiteBFolded:
             return routed, None, None
-    if tep_late and not forked:
+    if (tep_late or (rf_after_route is not None)) and not forked:
         shared_expert()
     a2a = getattr(core, "_dp_a2a", None)
     if routed is None and a2a is not None and a2a.takes(x.shape[0] + pad_rows):
@@ -14275,7 +14317,8 @@ def _moe_block(
                 return routed, None, None
     if not forked:
         shared_expert()
-    main.wait_stream(side)
+    if rf_quarter_box is None:
+        main.wait_stream(side)
     shared, gate_logits = forked[0]
     return routed, gate_logits, shared
 
