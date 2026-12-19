@@ -2,7 +2,8 @@ sphinx>=7.0,<9
 sphinx-argparse
 sphinx-click
 nvidia-sphinx-theme
-myst_parser
+# CI builds the docs with Sphinx 7.4.7; myst_parser 5 requires Sphinx 8.
+myst_parser<5
 breathe
 pygit2
 sphinx_copybutton

@@ -55,8 +55,11 @@ _WEIGHT_CACHE_ENV = "TRTLLM_HF_WEIGHT_CACHE"
 _WEIGHT_CACHE_MAX_ENTRIES_ENV = "TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES"
 _SUPPORTED_IO_POLICIES = (CheckpointIOPolicy.NATIVE,
                           CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD)
+# If the user requests ``MODEL_STREAMER``, `HfWeightLoader` can still be used
+# to read a draft checkpoint.
 _SUPPORTED_REQUESTED_IO_POLICIES = (
-    CheckpointIOPolicy.AUTO, ) + _SUPPORTED_IO_POLICIES
+    CheckpointIOPolicy.AUTO,
+    CheckpointIOPolicy.MODEL_STREAMER) + _SUPPORTED_IO_POLICIES
 # Model families whose checkpoints are too large to materialize in host RAM;
 # their models stream rank-local slices out of the lazy mmapped handles. The
 # gate reads the raw config.json, so it names the checkpoint's own model_type.
