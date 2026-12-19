@@ -88,6 +88,7 @@ from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
+from ....host_completion import host_completion_event, synchronize_stream
 from ..kv_cache_connector import (
     AllocationFence,
     KvCacheConnectorShutdownIncomplete,
@@ -121,7 +122,6 @@ from .staging import (
     stage_batch_for_put,
     unstage_batch_after_get,
 )
-from .staging import sync_stream as _sync_stream
 from .validation import (
     validate_attention_dp_config,
     validate_layout,
@@ -244,11 +244,14 @@ def _stream_handle(stream: Optional[torch.cuda.Stream]) -> int:
     return int(stream.cuda_stream)
 
 
-def _record_event(stream: Optional[torch.cuda.Stream]) -> Optional[torch.cuda.Event]:
-    """An event marking the work enqueued on `stream` so far; None without a GPU."""
+def _record_event(stream: Optional[torch.cuda.Stream], kind: str) -> Optional[torch.cuda.Event]:
+    """An event marking the work enqueued on `stream` so far; None without a GPU.
+
+    `kind` is the host-completion kind of the host's wait on the event.
+    """
     if not torch.cuda.is_available():
         return None
-    event = torch.cuda.Event()
+    event = host_completion_event(kind)
     event.record(stream if stream is not None else torch.cuda.default_stream())
     return event
 
@@ -1605,6 +1608,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             handle,
             self._batch_size,
             recover=self._recover_failed_loads,
+            wait_kind="result",
             phases=phases,
         )
         if phases is not None:
@@ -1808,7 +1812,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 finally:
                     # Also when a decode raised: the ones enqueued before it
                     # still read this half.
-                    last = _record_event(decode_stream)
+                    last = _record_event(decode_stream, "result")
                     self._load_half_ready[which] = last
         except BaseException:
             # Earlier batches may still be decoding out of the arena; nothing
@@ -1841,6 +1845,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         batch_size: int,
         *,
         recover: bool,
+        wait_kind: str,
         phases: Optional[Dict[str, List[float]]] = None,
     ) -> Tuple[Set[int], int, Optional[str], int, int]:
         """Fetch pages batch by batch, scattering staged ones onto the device.
@@ -1870,6 +1875,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 quiescent miss (see `_QUIESCENT_GET_FAILURES`) is handed back:
                 after any other failure the native transfer may still write the
                 destination, and a restart would recompute into those pages.
+            wait_kind: The host-completion kind of each staged scatter's wait
+                (`synchronize_stream`): "result" on the executor's synchronous
+                path, whose forward pass reads the pages, and "background" on a
+                load thread.
             phases: Per-phase totals the describe, get, unstage and sync
                 phases add to, or None to time nothing; see `_timed_phase`.
 
@@ -1969,7 +1978,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                             staging, batch_addresses, batch_sizes, handle, only=landed
                         )
                     with _timed_phase(phases, "sync"):
-                        _sync_stream(handle)
+                        synchronize_stream(handle, wait_kind)
                 except BaseException:
                     # Copies already submitted may still read the slots and
                     # write the device pages, so neither may be reused or freed.
@@ -2172,6 +2181,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 handle,
                 self._async_batch_size,
                 recover=True,
+                wait_kind="background",
                 phases=phases,
             )
             failed = bool(failed_requests)
@@ -2353,7 +2363,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
         # pass retires, without the executor loop waiting for it.
-        event = torch.cuda.Event()
+        event = host_completion_event("background")
         event.record(stream)
 
         with self._save_lock:
@@ -2545,7 +2555,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     staging, source_addresses, source_sizes, handle
                 )
                 # The store reads the slots on this thread, so fill them first.
-                _sync_stream(handle)
+                synchronize_stream(handle, "background")
             put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
             if self._group_blocks:
                 # One group per key that survived the existence filter.
@@ -2640,7 +2650,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         group.pages,
                         handle,
                     )
-                encoded = _record_event(self._save_stream)
+                encoded = _record_event(self._save_stream, "background")
                 if written is not None:
                     # Overlaps the encode above, which fills the other half.
                     self._put_staged(*written, groups)
@@ -2653,7 +2663,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # for the next batch may still be reading this request's GPU pages;
             # drain it before the caller retires the request.
             if self._save_stream is not None:
-                self._save_stream.synchronize()
+                synchronize_stream(self._save_stream, "background")
 
     def _put_staged(self, batch: EncodedBatch, base: int, groups: Optional[Dict[str, str]]) -> None:
         """Write one encoded batch from the arena; a failed write is only a future miss.

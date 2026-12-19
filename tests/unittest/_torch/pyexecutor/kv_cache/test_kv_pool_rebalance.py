@@ -51,6 +51,14 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheEventManager, OutOfP
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.fixture(autouse=True)
+def stream_tail_waits(monkeypatch):
+    """The executor's stream-tail waits, recorded: these CPU tests have no CUDA stream to wait on."""
+    waits = MagicMock()
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.py_executor.synchronize_stream", waits)
+    return waits
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
@@ -1132,7 +1140,9 @@ class TestMaybeFinishPpRebalance:
         exe.kv_cache_manager.suspend_request.assert_not_called()
         assert exe._pp_rebalance_drain_iters is None
 
-    def test_sample_stream_is_synced_when_multi_stream_sampling(self, monkeypatch):
+    def test_sample_stream_is_synced_when_multi_stream_sampling(
+        self, monkeypatch, stream_tail_waits
+    ):
         # Sampling for the last microbatch runs on its own stream; its writes
         # must land before adjust() moves pages underneath them.
         exe = self._exe(
@@ -1145,9 +1155,14 @@ class TestMaybeFinishPpRebalance:
 
         PyExecutor._maybe_finish_pp_rebalance(exe)
 
-        exe.sample_stream.synchronize.assert_called_once()
+        assert stream_tail_waits.call_args_list == [
+            call(torch.cuda.current_stream(), "result"),
+            call(exe.sample_stream, "result"),
+        ]
 
-    def test_sample_stream_untouched_without_multi_stream_sampling(self, monkeypatch):
+    def test_sample_stream_untouched_without_multi_stream_sampling(
+        self, monkeypatch, stream_tail_waits
+    ):
         exe = self._exe(
             monkeypatch,
             num_micro_batches=2,
@@ -1158,7 +1173,7 @@ class TestMaybeFinishPpRebalance:
 
         PyExecutor._maybe_finish_pp_rebalance(exe)
 
-        exe.sample_stream.synchronize.assert_not_called()
+        assert stream_tail_waits.call_args_list == [call(torch.cuda.current_stream(), "result")]
 
     def test_previous_batch_is_not_consumed(self, monkeypatch):
         """The PP path must not run the overlap loop's drain helper.

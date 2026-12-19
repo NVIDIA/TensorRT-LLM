@@ -63,6 +63,8 @@ import triton.language as tl
 
 from tensorrt_llm._utils import prefer_pinned
 
+from ..host_completion import host_completion_event
+
 
 # One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
 # new kernel when a step's pack first holds a new number of copies, after the warm-up.
@@ -211,7 +213,7 @@ class StepInputPack:
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
-            self.ghost_free = torch.cuda.Event(external=True)
+            self.ghost_free = host_completion_event("fence", external=True)
         self.host = [
             torch.empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
@@ -401,7 +403,7 @@ class StepInputPack:
             torch.ops.trtllm.step_inputs_scatter(self.dev)
         event = self.events[self.parity]
         if event is None:
-            event = self.events[self.parity] = torch.cuda.Event()
+            event = self.events[self.parity] = host_completion_event("fence")
         event.record()
         self.parity = (self.parity + 1) % self.RING
         self._release_after_submission(self.staged)

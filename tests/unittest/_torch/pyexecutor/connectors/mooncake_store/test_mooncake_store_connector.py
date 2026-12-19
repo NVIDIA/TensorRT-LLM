@@ -35,6 +35,7 @@ from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1357,6 +1358,9 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
     """Only saves `wait_for_save` handed to the save thread are reported, once."""
 
     class FakeEvent:
+        def __init__(self, **flags):
+            pass
+
         def record(self, stream):
             pass
 
@@ -1392,6 +1396,9 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
     """A pass with nothing to save still reports the requests it was bound to confirm."""
 
     class FakeEvent:
+        def __init__(self, **flags):
+            pass
+
         def record(self, stream):
             pass
 
@@ -2195,7 +2202,7 @@ def staged_copies(monkeypatch):
         lambda dst, src, size, kind, stream: copies.append((int(dst), int(src), int(size))),
     )
     # Imported into the worker by name, so replace the worker's binding.
-    monkeypatch.setattr(worker_module, "_sync_stream", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "synchronize_stream", lambda _stream, _kind: None)
     return copies
 
 
@@ -2337,7 +2344,7 @@ def test_staged_load_raising_mid_transfer_keeps_its_buffers(
         elif failing == "scatter":
             monkeypatch.setattr(staging_module, "_memcpy_async", fail)
         else:
-            monkeypatch.setattr(worker_module, "_sync_stream", fail)
+            monkeypatch.setattr(worker_module, "synchronize_stream", fail)
         worker.bind_connector_meta(
             SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
         )
@@ -2351,6 +2358,35 @@ def test_staged_load_raising_mid_transfer_keeps_its_buffers(
         assert not fake_store.closed
         assert fake_store.unregistered == []
         assert worker._load_staging is staging
+
+
+@pytest.mark.parametrize("path", ["executor", "load_thread"])
+def test_a_staged_scatter_waits_with_its_callers_kind(
+    store_config, fake_store, staged_copies, monkeypatch, path
+):
+    """A staged scatter's host wait takes the kind of the wait it serves: "result" on the executor's
+    synchronous load, whose forward pass reads the pages, and "background" on a load thread, a
+    connector handoff off the executor thread."""
+    waits = []
+
+    def record_wait(stream, kind):
+        waits.append((kind, threading.current_thread().name.startswith("mooncake-store-load-")))
+
+    monkeypatch.setattr(worker_module, "synchronize_stream", record_wait)
+    if path == "load_thread":
+        enable_async_load(store_config, workers=1)
+    with make_staged_worker(fake_store, store_config, layout=make_layout()) as worker:
+        block_hash = b"\x0c" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        transfers = RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])
+        if path == "executor":
+            worker.bind_connector_meta(SimpleNamespace(loads=[transfers], saves=[]))
+            worker.start_load_kv(None)
+        else:
+            queue_async(worker, transfers)
+            wait_async_idle(worker)
+    assert waits == ([("result", False)] if path == "executor" else [("background", True)])
+    assert len(staged_copies) == 1
 
 
 def test_staging_scatters_only_the_pages_that_landed(store_config, fake_store, staged_copies):
@@ -4693,7 +4729,7 @@ def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, mo
     set_pool_setting(store_config, transfer_batch_size=1)
     codec = FakeCodec({0: 24})
     events: list[str] = []
-    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream, _kind: None)
     monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
 
     class RecordingLoadStream:
@@ -4768,8 +4804,15 @@ def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_
     codec = FakeCodec({0: 24})
     sync_entered = threading.Event()
     release_sync = threading.Event()
-    monkeypatch.setattr(worker_module, "_record_event", lambda _stream: None)
+    monkeypatch.setattr(worker_module, "_record_event", lambda _stream, _kind: None)
     monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+    drains = []
+
+    def drain(stream, kind):
+        drains.append(kind)
+        stream.synchronize()
+
+    monkeypatch.setattr(worker_module, "synchronize_stream", drain)
 
     class GatedStream:
         cuda_stream = 17
@@ -4804,6 +4847,151 @@ def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_
         while worker._outstanding_saves.get(1) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert worker.get_finished([], []) == ([1], [])
+    # The save thread drains the stream as a background wait.
+    assert drains == ["background"]
+
+
+class TimelineCodec(FakeCodec):
+    """A FakeCodec that also logs each decode as ("decode",) and each encode as ("encode",)."""
+
+    def __init__(self, page_bytes, log):
+        super().__init__(page_bytes)
+        self._log = log
+
+    def encode(self, layer_group_id, base, slots, pages, stream):
+        super().encode(layer_group_id, base, slots, pages, stream)
+        self._log.append(("encode",))
+
+    def decode(self, layer_group_id, base, pages, slots, stream):
+        super().decode(layer_group_id, base, pages, slots, stream)
+        self._log.append(("decode",))
+
+
+def _host_wait_events(monkeypatch, log):
+    """Stand in for the worker's event factory and for plain CUDA events.
+
+    Each factory event is logged with its kind and index when it is recorded,
+    and as ("wait", index) when the host synchronizes on it. A plain event is
+    logged as ("plain",) and reads as complete, so no host wait reaches it.
+    """
+    events = []
+
+    def make_event(kind):
+        index = len(events)
+        event = Mock(name=f"{kind}_event{index}")
+        event.query.return_value = False
+        event.record.side_effect = lambda _stream: log.append((kind, index))
+        event.synchronize.side_effect = lambda: log.append(("wait", index))
+        events.append(event)
+        return event
+
+    monkeypatch.setattr(worker_module, "host_completion_event", make_event)
+    monkeypatch.setattr(torch.cuda, "Event", lambda **_flags: log.append(("plain",)) or Mock())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    return events
+
+
+def test_codec_load_refills_a_half_after_a_host_wait_on_its_result_event(monkeypatch):
+    """Each batch's event is recorded after its decode, and the store reads into an arena half
+    again only after the host waits on the event of the decode that last read it."""
+    log = []
+    events = _host_wait_events(monkeypatch, log)
+    decode_stream = SimpleNamespace(cuda_stream=23)
+    worker = SimpleNamespace(
+        _resolve_pages=lambda _transfers: [(f"k{page}", 0, page) for page in (1, 2, 3)],
+        get_allocation_fence=lambda: lambda _request_ids: None,
+        _load_stream=decode_stream,
+        _load_arena=SimpleNamespace(base=0x1000, device_base=0x9000, capacity=512),
+        _codec=TimelineCodec({0: 24}, log),
+        _batch_size=1,
+        _store=SimpleNamespace(
+            batch_get_into_multi_buffers=lambda keys, _addresses, sizes: (
+                log.append(("get", keys[0])) or [size for (size,) in sizes]
+            )
+        ),
+        _load_half_ready=[None, None],
+        _rank=0,
+    )
+    forward = Mock(name="forward_stream")
+    pages = [SimpleNamespace(layer_group_id=0, page_index=page) for page in (1, 2, 3)]
+
+    MooncakeStoreConnectorWorker._load_encoded(
+        worker, [SimpleNamespace(request_id=7, pages=pages)], forward, recover=False
+    )
+
+    # Batches alternate halves 0, 1, 0: each event is recorded after its batch's
+    # decode, and the third read refills half 0 only after the wait on the first
+    # batch's event.
+    assert log == [
+        ("get", "k1"),
+        ("decode",),
+        ("result", 0),
+        ("get", "k2"),
+        ("decode",),
+        ("result", 1),
+        ("wait", 0),
+        ("get", "k3"),
+        ("decode",),
+        ("result", 2),
+    ]
+    for event in events:
+        event.record.assert_called_once_with(decode_stream)
+    forward.wait_event.assert_called_once_with(events[2])
+
+
+def test_codec_save_lets_the_store_read_a_half_after_a_host_wait_on_its_background_event(
+    monkeypatch,
+):
+    """Each batch's event is recorded after its encode, the store writes a batch from the arena
+    only after the host waits on that event, and the save stream is drained as a background
+    wait."""
+    log = []
+    events = _host_wait_events(monkeypatch, log)
+    monkeypatch.setattr(
+        worker_module, "synchronize_stream", lambda _stream, kind: log.append(("drain", kind))
+    )
+    save_stream = SimpleNamespace(cuda_stream=17, synchronize=lambda: log.append(("sync",)))
+    worker = SimpleNamespace(
+        _resolve_pages=lambda _transfers: [(f"k{page}", 0, page) for page in (1, 2, 3)],
+        _store=SimpleNamespace(
+            batch_is_exist=lambda keys: [0] * len(keys),
+            batch_put_from_multi_buffers=lambda keys, _addresses, _sizes: (
+                log.append(("put", keys[0])) or [0] * len(keys)
+            ),
+        ),
+        _save_arena=SimpleNamespace(base=0x2000, device_base=0xA000, capacity=512),
+        _save_stream=save_stream,
+        _codec=TimelineCodec({0: 24}, log),
+        _batch_size=1,
+        _group_blocks=False,
+        _put_config=None,
+        _rank=0,
+    )
+    worker._put_staged = lambda batch, base, groups: MooncakeStoreConnectorWorker._put_staged(
+        worker, batch, base, groups
+    )
+
+    MooncakeStoreConnectorWorker._put_encoded(worker, [SimpleNamespace(request_id=1)])
+
+    # Each event is recorded after its batch's encode, and each batch's write
+    # follows the wait on that event.
+    assert log == [
+        ("encode",),
+        ("background", 0),
+        ("wait", 0),
+        ("encode",),
+        ("background", 1),
+        ("put", "k1"),
+        ("wait", 1),
+        ("encode",),
+        ("background", 2),
+        ("put", "k2"),
+        ("wait", 2),
+        ("put", "k3"),
+        ("drain", "background"),
+    ]
+    for event in events:
+        event.record.assert_called_once_with(save_stream)
 
 
 def test_encoded_staging_arena_closes_buffer_when_store_registration_fails(monkeypatch):
