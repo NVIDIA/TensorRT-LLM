@@ -156,6 +156,8 @@ class KvSizingBudget:
     before_limits: int
     #: Configured max_gpu_total_bytes passed to the KV cache manager.
     final_budget: int
+    #: Driver safety margin reserved before applying the fraction.
+    driver_safety_margin: int = 0
 
     @property
     def profiled_peak(self) -> int:
@@ -174,7 +176,13 @@ class KvSizingBudget:
             - self.encoder
             - self.attention
             - self.penalty
+            - self.driver_safety_margin
             - self.before_fraction
+        )
+        driver_reserve = (
+            f", driver safety margin {self.driver_safety_margin / GIB:.3f}"
+            if self.driver_safety_margin
+            else ""
         )
         other_reserve = f", other {other / GIB:.3f}" if other else ""
         return [
@@ -183,7 +191,8 @@ class KvSizingBudget:
             f"(PyTorch allocated peak {self.torch_peak / GIB:.3f} + estimated outside PyTorch "
             f"{self.outside_torch / GIB:.3f}); temporary KV added back {self.temporary_kv / GIB:.3f}",
             f"    Reserves before fraction: multimodal encoder {self.encoder / GIB:.3f}, "
-            f"fixed attention {self.attention / GIB:.3f}, sampler penalty {self.penalty / GIB:.3f}{other_reserve}",
+            f"fixed attention {self.attention / GIB:.3f}, sampler penalty {self.penalty / GIB:.3f}"
+            f"{driver_reserve}{other_reserve}",
             f"    Available {self.before_fraction / GIB:.3f} x {self.fraction:.6g} "
             f"= {self.fraction_budget / GIB:.3f} for KV "
             f"({(self.before_fraction - self.fraction_budget) / GIB:.3f} held back)",

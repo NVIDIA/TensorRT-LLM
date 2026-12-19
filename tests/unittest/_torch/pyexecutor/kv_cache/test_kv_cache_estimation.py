@@ -59,6 +59,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -460,6 +461,7 @@ def test_multimodal_profiling_sizes_cache_without_a_temporary_pool(
     class Model(_MultimodalModel):
         dtype = torch.float32
         mm_encoder = object()
+        runtime_hooks = RuntimeHooks(torch_mem_safety_margin=0)
 
         def encode_multimodal_inputs(self, multimodal_params):
             assert multimodal_params[0].multimodal_data["image"]["item_count"] == 2
@@ -1851,6 +1853,7 @@ def _run_mla_workspace_estimation(
         fp8_context_mla_kv_len_cap=kv_len_cap_override,
     )
     model_engine = Mock()
+    model_engine.model.runtime_hooks = RuntimeHooks(torch_mem_safety_margin=0)
     model_engine.model.model_config.attn_backend = "TRTLLM"
     sparse_config = (
         DeepSeekSparseAttentionConfig(index_n_heads=64, index_head_dim=128, index_topk=2048)
@@ -3116,6 +3119,7 @@ def test_cache_estimation_uses_fraction_only_for_active_disagg_helix(
     """A CP setting on a single rank must leave profiling enabled."""
     kv_cache_config = KvCacheConfig(enable_block_reuse=False)
     model_engine = Mock()
+    model_engine.model.runtime_hooks = RuntimeHooks(torch_mem_safety_margin=0)
     model_engine.model.model_config.attn_backend = "TRTLLM"
     model_engine.model.model_config.is_encoder_decoder = False
     model_engine.model.model_config.quant_config = None
@@ -3220,6 +3224,7 @@ def _configure_context_mla_capacity(
     """
     kv_cache_config = KvCacheConfig(enable_block_reuse=False)
     model_engine = Mock()
+    model_engine.model.runtime_hooks = RuntimeHooks(torch_mem_safety_margin=0)
     model_engine.model.model_config.attn_backend = "TRTLLM"
     model_engine.model.model_config.is_encoder_decoder = False
     model_engine.model.model_config.quant_config = None

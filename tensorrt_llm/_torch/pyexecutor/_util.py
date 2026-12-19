@@ -1831,14 +1831,9 @@ class KvCacheCreator:
             # from target (e.g. hybrid target + plain transformer draft).
             # The target model's RuntimeHooks.kv_cache_manager_cls does not
             # apply to it.
-            draft_kv_cache_manager_cls = get_kv_cache_manager_cls(
-                effective_draft_config,
-                draft_kv_cache_config,
-                is_disagg=self._is_disagg,
-                cache_transceiver_config=self._cache_transceiver_config)
-            draft_kv_cache_manager_cls = self._validate_or_fallback_kv_cache_manager_v2(
-                draft_kv_cache_manager_cls, effective_draft_config,
-                draft_kv_cache_config)
+            draft_kv_cache_manager_cls = (
+                self._get_one_model_draft_kv_cache_manager_cls(
+                    effective_draft_config, draft_kv_cache_config))
             if self._speculative_config.spec_dec_mode.is_external_drafter():
                 # External drafter: layers start from 0, normal PP distribution
                 if self._is_standalone_draft_pool():
@@ -2387,12 +2382,26 @@ class KvCacheCreator:
                 "activations. Set kv_cache_config.max_tokens or "
                 "max_gpu_total_bytes to override.")
         free_mem, _total = torch.cuda.mem_get_info()
-        budget_bytes = int(free_mem * fraction)
-        if budget_bytes <= 0:
+        driver_safety_margin_reserve = (
+            _model_engine_torch_mem_safety_margin_kv_reserve(
+                self._model_engine))
+        usable_free = max(free_mem - driver_safety_margin_reserve, 0)
+        budget_bytes = int(usable_free * fraction)
+        exhausted = budget_bytes <= 0
+        if _any_rank_failed(exhausted, self._mapping):
+            if exhausted:
+                raise ValueError(
+                    "Helix CP: fraction-based KV sizing found no usable free "
+                    f"memory after reserving {driver_safety_margin_reserve / GB:.2f} GiB "
+                    "for the PyTorch driver safety margin; set "
+                    "kv_cache_config.max_tokens or max_gpu_total_bytes.")
             raise ValueError(
-                "Helix CP: fraction-based KV sizing found no usable free "
-                "memory; set kv_cache_config.max_tokens or "
-                "max_gpu_total_bytes.")
+                "Helix CP: fraction-based KV sizing exhausted available GPU "
+                "memory on another rank; see that rank's error.")
+        if driver_safety_margin_reserve > 0:
+            logger.info(
+                f"Helix CP: reserving {driver_safety_margin_reserve / GB:.2f} GiB "
+                "for the PyTorch driver safety margin before fraction sizing.")
         logger.warning(
             "Helix CP: sizing the KV cache without profiling as fraction "
             f"{fraction} of free memory -> "
@@ -2401,6 +2410,38 @@ class KvCacheCreator:
             "Set kv_cache_config.max_tokens or max_gpu_total_bytes to "
             "override.")
         self._kv_cache_config.max_gpu_total_bytes = budget_bytes
+
+    def _get_one_model_draft_kv_cache_manager_cls(
+        self,
+        draft_model_config: ModelConfig,
+        draft_kv_config: KvCacheConfig,
+    ) -> type:
+        """Resolve the KV cache manager class for a separate one-model draft pool."""
+        draft_cls = get_kv_cache_manager_cls(
+            draft_model_config,
+            draft_kv_config,
+            is_disagg=self._is_disagg,
+            cache_transceiver_config=self._cache_transceiver_config)
+        return self._validate_or_fallback_kv_cache_manager_v2(
+            draft_cls, draft_model_config, draft_kv_config)
+
+    def _uses_v1_vswa_kv_cache(self) -> bool:
+        """Whether this creator builds a V1 VSWA KV cache manager."""
+        if (not self._is_kv_cache_manager_v2 and uses_vswa_kv_cache_layout(
+                self._kv_cache_config.max_attention_window)):
+            return True
+        if not self._should_create_separate_draft_kv_cache():
+            return False
+        draft_kv_config = self._get_one_model_draft_kv_cache_config(
+            self._kv_cache_config, self._unification_max_seq_len)
+        if not uses_vswa_kv_cache_layout(draft_kv_config.max_attention_window):
+            return False
+        draft_model_config = self._get_draft_kv_model_config()
+        if draft_model_config is None:
+            return False
+        draft_cls = self._get_one_model_draft_kv_cache_manager_cls(
+            draft_model_config, draft_kv_config)
+        return not issubclass(draft_cls, KVCacheManagerV2)
 
     def configure_kv_cache_capacity(
         self,
@@ -2581,6 +2622,16 @@ class KvCacheCreator:
                 "workspace of the overlap-headroom seats, which is allocated on "
                 "the first penalized request.")
 
+        driver_safety_margin_reserve = (
+            0 if self._uses_v1_vswa_kv_cache() else
+            _model_engine_torch_mem_safety_margin_kv_reserve(
+                self._model_engine))
+        peak_memory += driver_safety_margin_reserve
+        if driver_safety_margin_reserve:
+            logger.info(
+                f"Reserving {driver_safety_margin_reserve / GB:.2f} GiB for the "
+                "PyTorch driver safety margin before KV cache sizing.")
+
         # calculate max memory from peak memory and free gpu memory fraction
         before_fraction, fraction_budget = self._cal_max_memory(
             peak_memory, total_gpu_memory, fraction, allocated_bytes)
@@ -2608,8 +2659,18 @@ class KvCacheCreator:
             workspace_memory = get_indexer_mqa_logits_workspace_bytes(
                 self._max_num_tokens, reserve_max_seq_len)
             budget_before = kv_cache_max_memory
-            workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
-                budget_before, workspace_memory)
+            indexer_error: Optional[ResourceError] = None
+            try:
+                workspace_reserve = get_indexer_mqa_logits_workspace_reserve(
+                    budget_before, workspace_memory)
+            except ResourceError as error:
+                indexer_error = error
+                workspace_reserve = 0
+            if _any_rank_failed(indexer_error is not None, self._mapping):
+                raise indexer_error or ResourceError(
+                    "The DeepSeek-V4 Indexer MQA-logits workspace exhausted "
+                    "the KV cache budget on another rank; see that rank's "
+                    "error.")
             if workspace_reserve > 0:
                 kv_cache_max_memory = int(budget_before - workspace_reserve)
                 indexer_reserve = workspace_reserve
@@ -2761,6 +2822,25 @@ class KvCacheCreator:
 
         before_limits = kv_cache_max_memory
 
+        exhausted = kv_cache_max_memory <= 0
+        if _any_rank_failed(exhausted, self._mapping):
+            if exhausted:
+                advice = ("Lower max_batch_size or max_num_tokens."
+                          if before_fraction <= 0 else
+                          "Lower max_batch_size or max_num_tokens, or increase "
+                          "kv_cache_config.free_gpu_memory_fraction.")
+                reserve_note = (
+                    f" (including {driver_safety_margin_reserve / GB:.2f} GiB for the "
+                    "PyTorch driver safety margin)"
+                    if driver_safety_margin_reserve > 0 else "")
+                raise ResourceError(
+                    f"Estimated KV cache GPU memory ({kv_cache_max_memory / GB:.2f} GiB) "
+                    f"is exhausted after accounting for profiled peak memory and reserves{reserve_note}. "
+                    f"{advice}")
+            raise ResourceError(
+                "Estimated KV cache GPU memory is exhausted on another rank; "
+                "see that rank's error.")
+
         # NOTE:
         # For KVCacheManager, KvCacheCreator currently controls capacity using two parameters in KVCacheConfig:
         #   • max_tokens
@@ -2831,6 +2911,7 @@ class KvCacheCreator:
                 indexer=indexer_reserve,
                 context_mla=budget_before - before_limits,
                 final_budget=kv_cache_max_memory,
+                driver_safety_margin=driver_safety_margin_reserve,
             )
             monitor_startup.record_memory_plan(budget.non_kv_peak,
                                                activation_bytes, budget)
@@ -4104,13 +4185,9 @@ class KvCacheCreator:
                 f"draft manager: {draft_kv_config.max_attention_window}")
         # Get the appropriate KV cache manager class for the draft model (the
         # target model's RuntimeHooks.kv_cache_manager_cls does not apply).
-        draft_kv_cache_manager_cls = get_kv_cache_manager_cls(
-            effective_draft_config,
-            draft_kv_config,
-            is_disagg=self._is_disagg,
-            cache_transceiver_config=self._cache_transceiver_config)
-        draft_kv_cache_manager_cls = self._validate_or_fallback_kv_cache_manager_v2(
-            draft_kv_cache_manager_cls, effective_draft_config, draft_kv_config)
+        draft_kv_cache_manager_cls = (
+            self._get_one_model_draft_kv_cache_manager_cls(
+                effective_draft_config, draft_kv_config))
 
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
         # For MTP with models using sparse attention (e.g., DeepSeek V3 with DSA),
@@ -4517,6 +4594,15 @@ class KvCacheCreator:
                     f"{draft_budget / GB:.2f} GiB.")
                 draft_budget = draft_cap
                 target_budget = total_budget - draft_budget
+
+        if budget_attr == "max_gpu_total_bytes" and (target_budget <= 0
+                                                     or draft_budget <= 0):
+            raise ResourceError(
+                f"KV cache GPU budget ({total_budget / GB:.2f} GiB) cannot be "
+                f"split into positive target ({target_budget / GB:.2f} GiB) "
+                f"and draft ({draft_budget / GB:.2f} GiB) shares. Increase "
+                "free_gpu_memory_fraction or max_gpu_total_bytes, or adjust "
+                "TLLM_DRAFT_KV_GPU_BUDGET_GIB / max_batch_size.")
 
         logger.info(
             f"Splitting KV cache {budget_attr}: total={total_budget / GB:.2f} GiB, "
@@ -4947,10 +5033,18 @@ class KvCacheCreator:
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                self_kv_cache_config, draft_kv_cache_config = (
-                    self._split_kv_cache_budget_for_draft(
-                        "max_gpu_total_bytes", self_kv_cache_config,
-                        draft_kv_cache_config))
+                split_error: Optional[Exception] = None
+                try:
+                    self_kv_cache_config, draft_kv_cache_config = (
+                        self._split_kv_cache_budget_for_draft(
+                            "max_gpu_total_bytes", self_kv_cache_config,
+                            draft_kv_cache_config))
+                except (ResourceError, ValueError) as error:
+                    split_error = error
+                if _any_rank_failed(split_error is not None, self._mapping):
+                    raise split_error or ResourceError(
+                        "Splitting the KV cache GPU budget between target and "
+                        "draft failed on another rank; see that rank's error.")
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(
@@ -6888,6 +6982,43 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 
 
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
+# Cap automatic KV-sizing reserves at 1 GiB independently of the default PyTorch
+# margin so models declaring a larger driver margin (e.g. 4 GiB) do not give up
+# the entire excess from KV capacity.
+_MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE = 1024**3
+
+
+def _resolve_torch_mem_safety_margin(safety_margin: Optional[int]) -> int:
+    """Resolve ``RuntimeHooks.torch_mem_safety_margin`` to a concrete byte margin."""
+    if safety_margin is None:
+        return _DEFAULT_TORCH_MEM_SAFETY_MARGIN
+    resolved = int(safety_margin)
+    if resolved < 0:
+        raise ValueError(
+            f"torch_mem_safety_margin must be non-negative, got {resolved}.")
+    return resolved
+
+
+def _torch_mem_safety_margin_kv_reserve(safety_margin: Optional[int]) -> int:
+    """Bytes creator-side automatic KV fraction sizing reserves for the PyTorch driver safety margin.
+
+    ``None`` and an explicit 1 GiB reserve 1 GiB identically; smaller explicit margins
+    reserve their exact value; larger explicit margins cap the KV-sizing reserve at
+    ``_MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE`` (1 GiB), so only ``fraction * 1 GiB``
+    is shifted from KV capacity back to PyTorch and the remaining
+    ``margin - fraction * 1 GiB`` is still deducted from PyTorch's post-KV headroom.
+    """
+    return min(_resolve_torch_mem_safety_margin(safety_margin),
+               _MAX_TORCH_MEM_SAFETY_MARGIN_KV_RESERVE)
+
+
+def _model_engine_torch_mem_safety_margin_kv_reserve(
+    model_engine: Optional[ModelEngine], ) -> int:
+    """Resolve the creator-side KV driver safety margin reserve for ``model_engine``."""
+    declared_margin = (runtime_hooks_of(
+        model_engine.model).torch_mem_safety_margin if model_engine is not None
+                       and model_engine.model is not None else None)
+    return _torch_mem_safety_margin_kv_reserve(declared_margin)
 
 
 def _adjust_torch_mem_fraction(
@@ -6938,8 +7069,7 @@ def _adjust_torch_mem_fraction(
     # Keep room outside the PyTorch cap for driver allocations made after setup
     # (streams, events, copy launches in the KV cache manager and transfer agents),
     # up to the free memory, so the cap never drops below what PyTorch holds.
-    if safety_margin is None:
-        safety_margin = _DEFAULT_TORCH_MEM_SAFETY_MARGIN
+    safety_margin = _resolve_torch_mem_safety_margin(safety_margin)
     safety_margin = min(safety_margin, mem_free)
     mem_torch_max = mem_free + mem_reserved - safety_margin
     mem_torch_fraction = mem_torch_max / mem_total
